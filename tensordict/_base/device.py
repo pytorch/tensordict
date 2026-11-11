@@ -1174,6 +1174,9 @@ class _DeviceOps:
                             stacklevel=4,
                         )
 
+        if inplace:
+            # For a lazy stack, _fast_apply returns a new stack of its members (#3702)
+            result = self
         if batch_size is not None:
             result.batch_size = batch_size
         if (

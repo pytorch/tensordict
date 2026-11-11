@@ -2199,6 +2199,173 @@ class TestLazyStackedTensorDict:
             )(source, out)
             torch.testing.assert_close(result.to_tensordict(), dense + 1)
 
+    @staticmethod
+    def _inplace_stack(kind):
+        def member(i, n=3):
+            return TensorDict(
+                a=torch.full((n,), float(i)), n=TensorDict(b=torch.arange(2) + i)
+            )
+
+        if kind == "tensorclass":
+            return lazy_stack(
+                [_NestedGetTC(a=torch.zeros(3)), _NestedGetTC(a=torch.ones(3))]
+            )
+        if kind == "ragged":
+            return lazy_stack([member(0), member(1, 4)])
+        if kind == "nested_stack":
+            return lazy_stack(
+                [
+                    lazy_stack([member(0), member(1)]),
+                    lazy_stack([member(2), member(3)]),
+                ]
+            )
+        if kind == "dim1":
+            return lazy_stack(
+                [
+                    TensorDict(a=torch.zeros(2, 3), batch_size=[2]),
+                    TensorDict(a=torch.ones(2, 3), batch_size=[2]),
+                ],
+                1,
+            )
+        return lazy_stack([member(0), member(1)])
+
+    @classmethod
+    def _inplace_leaves(cls, td):
+        # The tensors that the members hold, in order, without stacking them
+        if is_tensorclass(td):
+            td = td._tensordict
+        if isinstance(td, LazyStackedTensorDict):
+            return [
+                leaf
+                for member in td.tensordicts
+                for leaf in cls._inplace_leaves(member)
+            ]
+        return list(td.values(True, True))
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("use_file", [False, True])
+    @pytest.mark.parametrize(
+        "kind", ["tensordict", "tensorclass", "ragged", "nested_stack", "dim1"]
+    )
+    def test_consolidate_inplace_lazy_stack_returns_self(
+        self, kind, use_file, num_threads, tmp_path
+    ):
+        # #3702: consolidate(inplace=True) on a lazy stack returned a new stack
+        # of its members. That stack was the consolidated one: the stack
+        # itself was locked and not consolidated, and a second call raised.
+        stack = self._inplace_stack(kind)
+        expected = self._inplace_leaves(self._inplace_stack(kind))
+        inner = stack._tensordict if is_tensorclass(stack) else stack
+        members = list(inner.tensordicts)
+        kwargs = {"filename": tmp_path / "stack.bin"} if use_file else {}
+        result = stack.consolidate(inplace=True, num_threads=num_threads, **kwargs)
+        assert result is stack
+        assert stack.is_consolidated()
+        assert stack.is_locked
+        assert all(a is b for a, b in zip(inner.tensordicts, members, strict=True))
+        storage = inner._consolidated["storage"]
+        leaves = self._inplace_leaves(stack)
+        for leaf, value in zip(leaves, expected, strict=True):
+            assert leaf.untyped_storage().data_ptr() == storage.data_ptr()
+            assert leaf.dtype == value.dtype
+            assert (leaf == value).all()
+        # A second call returns the stack, as for a TensorDict
+        assert stack.consolidate(inplace=True) is stack
+        # The stack is the consolidated one for the calls that follow
+        assert stack.to("meta").is_consolidated()
+        restored = pickle.loads(pickle.dumps(stack))
+        assert type(restored) is type(stack)
+        assert restored.is_consolidated()
+        for leaf, value in zip(self._inplace_leaves(restored), expected, strict=True):
+            assert (leaf == value).all()
+
+    @pytest.mark.parametrize("num_threads", [None, 2])
+    @pytest.mark.parametrize("target", ["meta", "cpu", torch.float64])
+    @pytest.mark.parametrize(
+        "kind", ["tensordict", "tensorclass", "ragged", "nested_stack", "dim1"]
+    )
+    def test_to_inplace_lazy_stack_returns_self(self, kind, target, num_threads):
+        # #3702: to(device or dtype, inplace=True) on a lazy stack cast the
+        # stack and returned a new stack of its members. The stacks have no
+        # device, so "cpu" is a change of device too.
+        stack = self._inplace_stack(kind)
+        expected = self._inplace_leaves(
+            self._inplace_stack(kind).to(target, num_threads=num_threads)
+        )
+        inner = stack._tensordict if is_tensorclass(stack) else stack
+        members = list(inner.tensordicts)
+        result = stack.to(target, inplace=True, num_threads=num_threads)
+        assert result is stack
+        assert all(a is b for a, b in zip(inner.tensordicts, members, strict=True))
+        assert not stack.is_locked
+        assert not stack.is_consolidated()
+        device = None if target is torch.float64 else torch.device(target)
+        assert stack.device == device
+        for leaf, value in zip(self._inplace_leaves(stack), expected, strict=True):
+            assert leaf.device == value.device
+            assert leaf.dtype == value.dtype
+            assert leaf.shape == value.shape
+            if target != "meta":
+                assert (leaf == value).all()
+
+    def test_inplace_lazy_stack_unchanged_calls(self):
+        # #3702: the calls that the fix leaves as they were
+        def calls(stack, **kwargs):
+            return (
+                lambda: stack.consolidate(**kwargs),
+                lambda: stack.to("meta", **kwargs),
+                lambda: stack.to(torch.float64, **kwargs),
+            )
+
+        def check_unchanged(stack):
+            assert not stack.is_consolidated()
+            assert stack.device is None
+            leaves = self._inplace_leaves(stack)
+            expected = self._inplace_leaves(self._inplace_stack("tensordict"))
+            for leaf, value in zip(leaves, expected, strict=True):
+                assert leaf.dtype == value.dtype
+                assert (leaf == value).all()
+
+        # Without inplace: a new stack, and the stack is left as it was
+        stack = self._inplace_stack("tensordict")
+        for call in calls(stack):
+            assert call() is not stack
+        check_unchanged(stack)
+        assert not stack.is_locked
+        # A locked stack keeps raising, and is left as it was
+        stack.lock_()
+        for call in calls(stack, inplace=True):
+            with pytest.raises(RuntimeError, match="Cannot modify locked TensorDict"):
+                call()
+        check_unchanged(stack)
+        assert stack.is_locked
+        # A batch size keeps raising
+        stack = self._inplace_stack("tensordict")
+        with pytest.raises(TypeError, match="Cannot pass batch-size"):
+            stack.to("meta", batch_size=[2], inplace=True)
+        check_unchanged(stack)
+        # A consolidated stack is returned itself, as before
+        consolidated = stack.consolidate()
+        assert consolidated.consolidate(inplace=True) is consolidated
+        assert consolidated.to("meta", inplace=True) is consolidated
+        assert consolidated.is_consolidated()
+        assert consolidated.is_locked
+        # So is a TensorDict that holds a lazy stack
+        td = TensorDict(s=self._inplace_stack("tensordict"), batch_size=[2])
+        assert td.to(torch.float64, inplace=True) is td
+        assert td.consolidate(inplace=True) is td
+        assert td.is_consolidated()
+        # apply(fn, out=target) writes into the members of target and returns
+        # a new stack of them: see test_apply_out_other_stack_dim
+        stack = self._inplace_stack("tensordict")
+        target = self._inplace_stack("tensordict")
+        result = stack.apply(lambda x: x + 1, out=target)
+        assert result is not target
+        assert all(
+            a is b for a, b in zip(result.tensordicts, target.tensordicts, strict=True)
+        )
+        assert (target["a"] == torch.tensor([[1.0], [2.0]])).all()
+
     @pytest.mark.parametrize("heterogeneous", [False, True])
     @pytest.mark.parametrize("stack_dim", [0, 1])
     def test_detach_members(self, heterogeneous, stack_dim):

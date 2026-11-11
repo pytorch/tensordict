@@ -1392,6 +1392,10 @@ class _Serialization:
             out=self if inplace else None,
             device=device,
         )
+        if inplace:
+            # For a lazy stack, _fast_apply returns a new stack of its members:
+            # self is the one to consolidate and lock (#3702)
+            result = self
         result._consolidated = {"storage": storage, "metadata": metadata_dict}
         # Lock the consolidated TensorDict to prevent modifications that could break consolidation
         result.lock_()
