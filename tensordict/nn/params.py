@@ -401,6 +401,88 @@ def _erase_locked_caches(root):
             tds.append(td._param_td)
 
 
+def _clear_lock_flags(root, locked: list) -> None:
+    # ``unlock_()`` refuses while a locked parent still holds the lock, and
+    # ``lock_()`` on a TensorDictParams registers itself as that parent.
+    # Drop the flag so a replacement can be written, and let the caller put
+    # it back. The lock parents and the locked schema stay as they are.
+    seen = set()
+    stack = [root]
+    while stack:
+        td = stack.pop()
+        if id(td) in seen:
+            continue
+        seen.add(id(td))
+        if td._is_locked:
+            locked.append(td)
+            td._is_locked = False
+        if isinstance(td, TensorDictParams):
+            stack.append(td._param_td)
+            continue
+        for value in td.values():
+            if _is_tensor_collection(type(value)):
+                stack.append(value)
+
+
+def _raw_leaves(param_td):
+    # The leaves stored in param_td, read without the get-hooks of a nested
+    # TensorDictParams: each one is entered through its ``_param_td``.
+    # Maps ``(id(parent), key)`` to ``(parent, value)`` and lists the nested
+    # TensorDictParams. ``parent`` is the tensordict that holds the leaf.
+    leaves = {}
+    nested = []
+    stack = [param_td]
+    while stack:
+        td = stack.pop()
+        for key, val in td.items():
+            if isinstance(val, TensorDictParams):
+                nested.append(val)
+                stack.append(val._param_td)
+                continue
+            if _default_is_leaf(type(val)) or not _is_tensor_collection(type(val)):
+                leaves[(id(td), key)] = (td, val)
+            else:
+                stack.append(val)
+    return leaves, nested
+
+
+def _nodes_to_dicts(value):
+    # ``unflatten_keys`` returns a TensorDict, and ``dict()`` of that keeps
+    # nested tensordicts. ``TensorDict.load_state_dict`` only recurses into a
+    # ``dict``: a nested tensordict replaces the entry, which drops a nested
+    # TensorDictParams. Plain dicts load into the containers that are there.
+    if isinstance(value, dict) or type(value) is TensorDict:
+        return {key: _nodes_to_dicts(val) for key, val in value.items()}
+    return value
+
+
+def _reregister_leaves(owner: TensorDictParams) -> None:
+    # ``_reset_params`` registers the leaves of ``_param_td`` only. Keep the
+    # ``None`` entries and the names ``register_parameter`` and
+    # ``register_buffer`` added that are not leaves, as
+    # ``_load_from_state_dict`` does after assign=True.
+    kept = owner._non_persistent_buffers_set
+    added = owner._added_names()
+    if added:
+        kept = kept | added
+    if kept:
+        kept = kept.difference(owner._leaf_keys())
+    if added:
+        params = {
+            key: val
+            for key, val in owner._parameters.items()
+            if val is None or (key in added and key in kept)
+        }
+    else:
+        params = {key: val for key, val in owner._parameters.items() if val is None}
+    buffers = {
+        key: val for key, val in owner._buffers.items() if val is None or key in kept
+    }
+    owner._reset_params()
+    owner._parameters.update(params)
+    owner._buffers.update(buffers)
+
+
 def _apply_on_data_and_non_tensor(func):
     # As _apply_on_data, on a .data that holds the non-tensor leaves of the
     # wrapped tensordict, which .data rebuilds: the writes reach them (#2263).
@@ -1572,10 +1654,69 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         state_dict = collections.OrderedDict(state_dict)
         if _metadata is not None:
             state_dict._metadata = _metadata
-        self.data.load_state_dict(
-            state_dict, strict=strict, assign=assign, from_flatten=from_flatten
+        # assign=False copies into the storages behind ``.data``, which are the
+        # parameters, so the copy reaches them whether or not this is locked.
+        # assign=True replaces the leaves of that temporary tensordict only,
+        # and the temporary is then dropped (#3651). A locked ``.data`` raises
+        # on the replacement. Write the state dict into the wrapped tensordict
+        # and register the new leaves, as a load through a parent module does.
+        if not assign:
+            self.data.load_state_dict(
+                state_dict, strict=strict, assign=False, from_flatten=from_flatten
+            )
+            return self
+        self._load_state_dict_assign(
+            state_dict, strict=strict, from_flatten=from_flatten
         )
         return self
+
+    def _load_state_dict_assign(self, state_dict, strict, from_flatten) -> None:
+        # ``load_state_dict`` replaces leaves with ``set``, which a lock
+        # refuses. The flags are cleared for the call and restored before
+        # the new tensors are wrapped, including when the load raises.
+        param_td = self._param_td
+        old_leaves, _ = _raw_leaves(param_td)
+        metadata = getattr(state_dict, "_metadata", None)
+        state_dict = collections.OrderedDict(
+            (key, _nodes_to_dicts(val)) for key, val in state_dict.items()
+        )
+        if metadata is not None:
+            state_dict._metadata = metadata
+        locked: list = []
+        _clear_lock_flags(param_td, locked)
+        try:
+            param_td.load_state_dict(
+                state_dict, strict=strict, assign=True, from_flatten=from_flatten
+            )
+        finally:
+            for node in locked:
+                node._is_locked = True
+        for (_, key), (parent, old) in old_leaves.items():
+            if not isinstance(old, nn.Parameter):
+                continue
+            new = parent._get_str(key, None)
+            if new is old or not isinstance(new, Tensor):
+                continue
+            # Keep the parameter kind and requires_grad of the leaf that was
+            # replaced, as ``_load_from_state_dict`` does. A plain tensor is
+            # wrapped; ``Parameter`` shares its storage.
+            if isinstance(new, nn.Parameter):
+                if new.requires_grad != old.requires_grad:
+                    new.requires_grad_(old.requires_grad)
+                continue
+            parent._set_str(
+                key,
+                nn.Parameter(new, requires_grad=old.requires_grad),
+                inplace=False,
+                validated=True,
+                ignore_lock=True,
+                non_blocking=False,
+            )
+        _, nested = _raw_leaves(param_td)
+        for owner in (self, *nested):
+            _reregister_leaves(owner)
+        if locked or self._is_locked:
+            _erase_locked_caches(self)
 
     def _load_from_state_dict(
         self,
