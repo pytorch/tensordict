@@ -6416,6 +6416,99 @@ class TestTensorDictParams:
         assert inner._parameters["w"] is inner["w"]
         assert set(dict(module.named_parameters())) == {"params.a", "params.sub.w"}
 
+    @pytest.mark.parametrize("assign", [False, True])
+    @pytest.mark.parametrize("lock", ["no", "call", "init"])
+    def test_load_state_dict_assign_on_params(self, assign, lock):
+        # #3651: load_state_dict(assign=True) on the TensorDictParams itself
+        # writes the new leaves into the wrapped tensordict and the registered
+        # parameters, locked or not, as a load through a parent module does.
+        params = TensorDictParams(TensorDict(w=torch.zeros(2)), lock=lock == "init")
+        if lock == "call":
+            params.lock_()
+        if lock != "no":
+            # cached on a locked tensordict, or on its wrapped tensordict
+            params.detach()
+            params.flatten_keys()
+        leaf = params["w"]
+        ptr = leaf.data_ptr()
+        ckpt = torch.ones(2)
+        params.load_state_dict({"w": ckpt}, assign=assign)
+        assert params["w"].tolist() == [1.0, 1.0]
+        assert params._parameters["w"] is params["w"]
+        assert params._param_td["w"] is params["w"]
+        assert isinstance(params["w"], nn.Parameter) and params["w"].requires_grad
+        if assign:
+            assert params["w"].data_ptr() == ckpt.data_ptr()
+            assert params["w"] is not leaf
+            assert leaf.tolist() == [0.0, 0.0]
+        else:
+            assert params["w"] is leaf
+            assert params["w"].data_ptr() == ptr
+        if lock == "call":
+            assert params.is_locked and params._param_td.is_locked
+        elif lock == "init":
+            assert not params.is_locked and params._param_td.is_locked
+        else:
+            assert not params.is_locked and not params._param_td.is_locked
+        if lock != "no":
+            assert params.detach()["w"].data_ptr() == params["w"].data_ptr()
+            assert (params.flatten_keys()["w"] == 1).all()
+
+    def test_load_state_dict_assign_on_params_nested(self):
+        # #3651: a dotted key, a nested TensorDictParams and a buffer are
+        # written into the wrapped tensordict and registered again.
+        inner = TensorDictParams(TensorDict(w=torch.zeros(2)))
+        params = TensorDictParams(
+            TensorDict(a=torch.zeros(3), sub=inner, b=torch.zeros(2, dtype=torch.int64))
+        )
+        params.lock_()
+        ckpt_a = torch.ones(3)
+        ckpt_w = torch.full((2,), 2.0)
+        ckpt_b = torch.ones(2, dtype=torch.int64)
+        params.load_state_dict({"a": ckpt_a, "sub.w": ckpt_w, "b": ckpt_b}, assign=True)
+        assert params["a"].data_ptr() == ckpt_a.data_ptr()
+        assert isinstance(params["a"], nn.Parameter)
+        assert params._parameters["a"] is params["a"]
+        assert inner["w"].data_ptr() == ckpt_w.data_ptr()
+        assert inner._parameters["w"] is inner["w"]
+        assert params._parameters["sub.w"] is inner["w"]
+        assert inner.is_locked
+        assert params["b"].data_ptr() == ckpt_b.data_ptr()
+        assert not isinstance(params["b"], nn.Parameter)
+        assert params._buffers["b"] is params["b"]
+        assert "b" not in params._parameters
+        assert params.is_locked and params._param_td.is_locked
+        assert (params.detach()["a"] == 1).all()
+
+    def test_load_state_dict_assign_on_params_round_trip(self):
+        # #3651: a state_dict() round trip with assign=True, including a nested
+        # key and the metadata the state dict carries.
+        src = TensorDictParams(
+            TensorDict(a=torch.ones(2), n=TensorDict(b=torch.full((2,), 3.0)))
+        )
+        dst = TensorDictParams(
+            TensorDict(a=torch.zeros(2), n=TensorDict(b=torch.zeros(2)))
+        )
+        dst.lock_()
+        dst.load_state_dict(src.state_dict(), assign=True)
+        assert (dst == src).all()
+        assert dst._parameters["a"] is dst["a"]
+        assert dst._parameters["n.b"] is dst["n", "b"]
+        assert isinstance(dst["a"], nn.Parameter)
+        assert dst["a"].data_ptr() == src["a"].data_ptr()
+        assert dst.is_locked and dst._param_td.is_locked
+
+    def test_load_state_dict_assign_on_params_strict(self):
+        # #3651: a strict mismatch still raises, and a locked tensordict stays
+        # locked with its parameters unchanged.
+        params = TensorDictParams(TensorDict(w=torch.zeros(2)))
+        params.lock_()
+        with pytest.raises(RuntimeError, match="key sets don't match"):
+            params.load_state_dict({"other": torch.ones(2)}, assign=True)
+        assert params.is_locked and params._param_td.is_locked
+        assert (params["w"] == 0).all()
+        assert params._parameters["w"] is params["w"]
+
     @pytest.mark.parametrize(
         "device",
         [
