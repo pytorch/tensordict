@@ -73,13 +73,18 @@ def compare(base_results: dict, pr_results: dict) -> str:
     )
 
     lines = [
-        f"Compared the median time of {len(common)} benchmarks; "
+        f"Compared the median time of {len(changes)} benchmarks; "
         f"{len(pr) - len(common)} new and {len(base) - len(common)} removed ones "
         f"are not compared. Listed: changes of {THRESHOLD:.0%} or more.",
         "",
         "Base and PR ran once each, one after the other, on a shared runner, so "
         "a single listed benchmark can be noise: rerun it before you trust it.",
     ]
+    skipped = sum(base[name] <= 0 for name in common)
+    if skipped:
+        lines.append(
+            f"Shared benchmarks skipped due to a nonpositive base median: {skipped}."
+        )
     for title, rows in (("Slower", slower), ("Faster", faster)):
         lines += ["", f"### {title} ({len(rows)})", ""]
         lines += _table(rows) if rows else ["None."]

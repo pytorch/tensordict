@@ -138,6 +138,7 @@ def test_compare_lists_only_large_changes_of_the_median(tmp_path):
         "test_faster[a|b]": 4.0,
         "test_noise": 1e-3,
         "test_removed": 1e-3,
+        "test_zero_baseline": 0,
     }
     pr = {
         "test_slower": 1.25e-3,
@@ -145,6 +146,7 @@ def test_compare_lists_only_large_changes_of_the_median(tmp_path):
         "test_faster[a|b]": 3.0,
         "test_noise": 1.2e-3,
         "test_new": 1e-3,
+        "test_zero_baseline": 1e-3,
     }
     base_path = tmp_path / "base.json"
     pr_path = tmp_path / "pr.json"
@@ -162,6 +164,7 @@ def test_compare_lists_only_large_changes_of_the_median(tmp_path):
         "Compared the median time of 4 benchmarks; "
         "1 new and 1 removed ones are not compared."
     )
+    assert "Shared benchmarks skipped due to a nonpositive base median: 1." in summary
     _, slower, faster = summary.split("### ")
     assert slower.splitlines()[0] == "Slower (2)"
     assert slower.splitlines()[4:6] == [
