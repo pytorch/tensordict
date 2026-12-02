@@ -1261,6 +1261,33 @@ class TestZarrIndexing:
         assert (ztd.get_at("a", mask) == 0).all()
         assert (ztd.get_at("a", 1) == td["a"][1]).all()
 
+    @pytest.mark.parametrize(
+        "write",
+        [
+            lambda ztd: ztd.set_at_("a", torch.zeros(5), 0),
+            lambda ztd: ztd.update_at_({"a": torch.zeros(5, 4)}, slice(0, 2)),
+            lambda ztd: ztd.__setitem__(
+                0, TensorDict({"a": torch.zeros(4, 5)}, batch_size=[4])
+            ),
+        ],
+        ids=["set_at_", "update_at_", "setitem"],
+    )
+    def test_write_at_too_large_raises(self, ztd_and_td, write):
+        # #3742: zarr cut a value larger than the selection to fit it
+        ztd, td = ztd_and_td
+        with pytest.raises(RuntimeError, match="Cannot write a value of shape"):
+            write(ztd)
+        assert (ztd["a"] == td["a"]).all()
+
+    def test_write_at_broadcasts(self, ztd_and_td):
+        ztd, td = ztd_and_td
+        ztd.set_at_("a", torch.tensor(-1.0), 0)
+        ztd.set_at_("a", torch.full((1, 4), -2.0), 1)
+        ztd.update_at_({"a": torch.full((4,), -3.0)}, slice(2, 3))
+        assert (ztd["a"][0] == -1).all()
+        assert (ztd["a"][1] == -2).all()
+        assert (ztd["a"][2] == -3).all()
+
     def test_setitem_index(self, ztd_and_td):
         ztd, td = ztd_and_td
         value = TensorDict(
