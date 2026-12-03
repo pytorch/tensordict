@@ -1519,6 +1519,37 @@ class TestZarrWriteOps:
         finally:
             td.close()
 
+    @pytest.mark.parametrize("key", ["n", ("n", "m")])
+    @pytest.mark.parametrize("method", ["set_at_", "update_at_"])
+    def test_nested_set_at_ellipsis_uses_batch_dimensions(self, nested_td, key, method):
+        twin = _nested_source()
+        index = (..., 0)
+        value = TensorDict(y=torch.tensor(7.0))
+
+        if method == "set_at_":
+            assert nested_td.set_at_(key, value, index) is nested_td
+        else:
+            assert nested_td.update_at_({key: value}, index) is nested_td
+
+        twin[key][index] = value
+        assert (nested_td.to_tensordict() == twin).all()
+
+    def test_nested_set_at_ellipsis_uses_collection_rank(self, tmp_path):
+        twin = TensorDict(
+            n=TensorDict(y=torch.zeros(2, 3, 4), batch_size=[2, 3]),
+            batch_size=[2],
+        )
+        value = TensorDict(y=torch.full((2, 4), 7.0), batch_size=[2])
+        td = PersistentTensorDict.from_dict(
+            twin, filename=tmp_path / "set_at.zarr", backend="zarr"
+        )
+        try:
+            td.set_at_("n", value, (..., 0))
+            twin["n"][..., 0] = value
+            torch.testing.assert_close(td["n", "y"], twin["n", "y"])
+        finally:
+            td.close()
+
     def test_nested_set_at_tensordict_wrapped_or_locked(self, nested_td):
         # #3732: the same through a tensorclass over the file, with a
         # dictionary of nested keys, and on a locked file

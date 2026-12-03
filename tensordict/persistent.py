@@ -28,6 +28,7 @@ from tensordict._base.unsupported import (
     _NoVmap,
 )
 from tensordict._deprecation import deprecated
+from tensordict._indexing import convert_ellipsis_to_idx
 from tensordict._td import (
     _TensorDictKeysView,
     _unravel_key_to_tuple,
@@ -2620,6 +2621,11 @@ class PersistentTensorDict(
                 if len(subkey):
                     target_td.set_at_(subkey, value, idx)
                 else:
+                    if isinstance(idx, tuple) and any(
+                        item is Ellipsis for item in idx[:-1]
+                    ):
+                        # Resolve batch axes before writing individual leaves.
+                        idx = convert_ellipsis_to_idx(idx, target_td.batch_size)
                     target_td.update_at_(value, idx=idx)
 
             return self
