@@ -3748,6 +3748,48 @@ class TestNN:
         assert params["b", "d"] is other["b", "d"]
         assert dict(params.named_parameters()).keys() == {"a", "b.c", "b.d"}
 
+    @pytest.mark.parametrize("op", ["update_", "set_at_", "zero_", "add_"])
+    @pytest.mark.parametrize("no_convert", [False, True])
+    def test_tdparams_inplace_data(self, mode, op, no_convert):
+        # #3743: the storage-copy check in the in-place wrappers must still
+        # compile for dense parameters, whose .data shares their storage.
+        def write(params):
+            with torch.no_grad():
+                if op == "update_":
+                    return params.update_({"a": torch.full_like(params["a"], 7)})
+                if op == "set_at_":
+                    return params.set_at_(("b", "c"), torch.tensor(7.0), 1)
+                if op == "zero_":
+                    return params.zero_()
+                return params.add_(7)
+
+        params = TensorDictParams(
+            TensorDict(
+                a=torch.arange(12.0).view(4, 3),
+                b={"c": torch.arange(4.0)},
+                batch_size=[4],
+            ),
+            no_convert=no_convert,
+        )
+        expected = params.clone()
+        leaves = dict(params.items(True, True))
+        registered = {
+            name: dict(getattr(params, name)())
+            for name in ("named_parameters", "named_buffers")
+        }
+        write_c = torch.compile(write, fullgraph=True, mode=mode)
+        for _ in range(2):
+            write(expected)
+            assert write_c(params) is params
+            assert_close(params, expected)
+            for key, leaf in leaves.items():
+                assert params[key] is leaf
+            for name, entries in registered.items():
+                actual = dict(getattr(params, name)())
+                assert actual.keys() == entries.keys()
+                for key, leaf in entries.items():
+                    assert actual[key] is leaf
+
 
 @pytest.mark.parametrize("mode", [None, "reduce-overhead"])
 class TestFunctional:
