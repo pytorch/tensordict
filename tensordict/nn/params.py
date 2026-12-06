@@ -301,7 +301,10 @@ def _carry_over(func):
 def _apply_on_data(func):
     @wraps(func)
     def new_func(self, *args, **kwargs):  # type: ignore[misc]
-        getattr(self.data, func.__name__)(*args, **kwargs)
+        # A file or store reads copies: mutating .data would discard the
+        # result. Let the wrapped tensordict write back through its backend.
+        data = self._param_td if self._reads_return_copies else self.data
+        getattr(data, func.__name__)(*args, **kwargs)
         return self
 
     return new_func
@@ -411,6 +414,9 @@ def _apply_on_data_and_non_tensor(func):
     def new_func(self, *args, **kwargs):  # type: ignore[misc]
         if writes_existing:
             _raise_if_entry_missing(self._param_td, args[0] if args else kwargs["key"])
+        if self._reads_return_copies:
+            getattr(self._param_td, func.__name__)(*args, **kwargs)
+            return self
         has_non_tensor = self._param_td._has_non_tensor
         if has_non_tensor:
             data = self._param_td._fast_apply(
@@ -1344,6 +1350,17 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
     @property
     def data(self) -> Self:
         return self._param_td._data()
+
+    @property
+    def _reads_return_copies(self) -> bool:
+        """Whether the wrapped tensordict reads copies that must be written back."""
+        return self._param_td._reads_return_copies
+
+    # Override: write through the wrapped storage, without converting the
+    # results into nn.Parameters that a file or store cannot hold.
+    @_fallback
+    def _inplace_on_copies(self, method: Callable, *args, **kwargs) -> Self:
+        """Runs an in-place method through the wrapped storage's write-back hook."""
 
     @property
     def grad(self):

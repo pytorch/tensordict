@@ -39,6 +39,7 @@ from tensordict import (
     lazy_stack,
     NonTensorData,
     NonTensorStack,
+    PersistentTensorDict,
     set_list_to_stack,
     tensorclass,
     TensorDict,
@@ -5866,6 +5867,69 @@ class TestFunctionalVmap:
 
 
 class TestTensorDictParams:
+    @pytest.mark.parametrize("backend", ["h5", "zarr"])
+    @pytest.mark.parametrize("no_convert", [False, True])
+    @pytest.mark.parametrize("lock", [False, True])
+    @pytest.mark.parametrize(
+        "method",
+        [
+            "set_at_",
+            "set_",
+            "update_",
+            "update_at_",
+            "fill_",
+            "zero_",
+            "apply_",
+            "copy_",
+            "add_",
+        ],
+    )
+    def test_persistent_inplace(self, tmp_path, backend, no_convert, lock, method):
+        # #3743: .data holds copies of a file's tensors. In-place writes
+        # must reach the file, including when the key is nested.
+        pytest.importorskip("h5py" if backend == "h5" else "zarr")
+        source = TensorDict(
+            a=torch.ones(3, 2),
+            n=TensorDict(b=torch.arange(6.0).view(3, 2), batch_size=[3]),
+            batch_size=[3],
+        )
+        filename = tmp_path / f"params.{backend}"
+        td = PersistentTensorDict.from_dict(source, filename=filename, backend=backend)
+        expected = TensorDictParams(source.clone(), no_convert=no_convert, lock=lock)
+        params = TensorDictParams(td, no_convert=no_convert, lock=lock)
+        if lock:
+            expected.lock_()
+            params.lock_()
+        value = torch.full((3, 2), 7.0)
+        args = {
+            "set_at_": (("n", "b"), value[0], 1),
+            "set_": (("n", "b"), value),
+            "update_": ({("n", "b"): value},),
+            "update_at_": ({("n", "b"): value[1:]}, slice(1, None)),
+            "fill_": (("n", "b"), 7.0),
+            "zero_": (),
+            "apply_": (lambda x: x + 7,),
+            "copy_": (source + 7,),
+            "add_": (7,),
+        }[method]
+        try:
+            with torch.no_grad():
+                assert getattr(expected, method)(*args) is expected
+                assert getattr(params, method)(*args) is params
+            for key, value in expected.items(True, True):
+                torch.testing.assert_close(params[key], value)
+                torch.testing.assert_close(td[key], value)
+        finally:
+            td.close()
+        reopened = PersistentTensorDict(
+            filename=filename, backend=backend, batch_size=source.batch_size
+        )
+        try:
+            for key, value in expected.items(True, True):
+                torch.testing.assert_close(reopened[key], value)
+        finally:
+            reopened.close()
+
     def test_masked_select(self):
         params = TensorDictParams(
             TensorDict(a=nn.Parameter(torch.zeros(3, 2)), batch_size=[3])
