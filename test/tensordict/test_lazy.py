@@ -32,8 +32,8 @@ from tensordict import (
     NonTensorStack,
     PersistentTensorDict,
     set_printoptions,
-    tensorclass,
     TensorClass,
+    tensorclass,
     TensorDict,
     TypedTensorDict,
     UnbatchedTensor,
@@ -1459,7 +1459,9 @@ class TestLazyStackedTensorDict:
             dtype=torch.float64 if case == "dtype" else torch.float32,
             requires_grad=case == "grad",
         )
-        value = WithMetadata(a=leaf, label="keep") if case == "metadata" else Value(a=leaf)
+        value = (
+            WithMetadata(a=leaf, label="keep") if case == "metadata" else Value(a=leaf)
+        )
         with pytest.raises(RuntimeError, match="expanded size of the tensor"):
             ls.update_at_(value, slice(None))
         for td in ls.tensordicts:
