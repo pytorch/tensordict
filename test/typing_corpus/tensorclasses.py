@@ -45,3 +45,13 @@ assert back.pixels.shape == pixels.shape == moved.pixels.shape
 step = Step(obs=torch.zeros(4, 3), action=torch.zeros(4, 2))
 step.action = step.action + 1
 assert step.obs.shape == torch.Size([4, 3])
+
+
+# A return inside a with-block on a tensorclass: a type checker reports a
+# missing return if __exit__ is typed as returning a bool (#3646).
+def total_reward(sample: Observation) -> float:
+    with sample.unlock_():
+        return float(sample.reward.sum())
+
+
+assert total_reward(obs) == 4.0

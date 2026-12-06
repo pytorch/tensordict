@@ -3501,11 +3501,12 @@ class TestGeneric:
     )
 
     @staticmethod
-    def _context_manager_writes_back(op, exc_type):
+    def _context_manager_writes_back(op, exc_type, exit_stack=False):
         # Runs ``with <op> as result:`` with a body that writes to ``result``
         # and then raises ``exc_type``, unless it is None. Checks that
         # ``exc_type`` leaves the block and that to_module, lock_ and unlock_
-        # are undone. Returns whether the write shows in the source.
+        # are undone. Returns whether the write shows in the source. With
+        # ``exit_stack``, the block is entered with contextlib.ExitStack.
         class Sample(TensorClass):
             a: torch.Tensor
 
@@ -3532,16 +3533,24 @@ class TestGeneric:
         elif op == "unsqueeze":
             block = td.unsqueeze(0)
         was_locked = op.endswith("unlock_")
+
+        def body(result):
+            if op == "to_module":
+                assert (module.weight == 0).all()
+            elif op.endswith("lock_"):
+                assert td.is_locked is not was_locked
+            else:
+                result.set("a", result.get("a") + 1)
+            if exc_type is not None:
+                raise exc_type
+
         with contextlib.nullcontext() if exc_type is None else pytest.raises(exc_type):
-            with block as result:
-                if op == "to_module":
-                    assert (module.weight == 0).all()
-                elif op.endswith("lock_"):
-                    assert td.is_locked is not was_locked
-                else:
-                    result.set("a", result.get("a") + 1)
-                if exc_type is not None:
-                    raise exc_type
+            if exit_stack:
+                with contextlib.ExitStack() as stack:
+                    body(stack.enter_context(block))
+            else:
+                with block as result:
+                    body(result)
         assert td.is_locked is was_locked
         assert module.weight is weight
         assert module.bias is bias
@@ -3577,6 +3586,68 @@ class TestGeneric:
             "tensorclass_view",
         )
         assert self._context_manager_writes_back(op, None) is writes_back
+
+    @pytest.mark.parametrize("exc_type", [None, ValueError, KeyboardInterrupt])
+    @pytest.mark.parametrize("op", _CONTEXT_MANAGER_OPS)
+    def test_context_manager_exit_stack(self, op, exc_type):
+        # #3646: a block entered with contextlib.ExitStack ends as the same
+        # block in a with statement does, not with a RuntimeError when the
+        # stack closes
+        writes_back = self._context_manager_writes_back(op, exc_type)
+        assert (
+            self._context_manager_writes_back(op, exc_type, exit_stack=True)
+            is writes_back
+        )
+
+    def test_context_manager_exit_stack_order(self):
+        # #3646: a write-back block entered before an unlock_ block in the
+        # same ExitStack still writes back when the stack closes
+        td = TensorDict(a=TensorDict(b=torch.zeros(3), batch_size=[3]), batch_size=[3])
+        td.lock_()
+        with contextlib.ExitStack() as stack:
+            flat = stack.enter_context(td.flatten_keys())
+            stack.enter_context(td.unlock_())
+            flat["a.b"] = flat["a.b"] + 1
+        assert td.is_locked
+        assert (td["a", "b"] == 1).all()
+        assert not td._last_op_queue
+
+    def test_context_manager_exit_stack_push_close(self):
+        # #3646: ExitStack.push and ExitStack.close test the value of
+        # __exit__ as enter_context does
+        td = TensorDict(a=torch.zeros(3), batch_size=[3]).lock_()
+        stack = contextlib.ExitStack()
+        block = td.unlock_()
+        block.__enter__()
+        stack.push(block)
+        td["b"] = torch.ones(3)
+        stack.close()
+        assert td.is_locked
+
+    def test_context_manager_exit_returns_false(self):
+        # #3646: __exit__ returns False for a block that ends normally, as for
+        # a block that an exception leaves
+        td = TensorDict(a=torch.zeros(3), batch_size=[3]).lock_()
+        block = td.unlock_()
+        block.__enter__()
+        assert block.__exit__(None, None, None) is False
+        assert td.is_locked
+        block = td.view(1, 3)
+        block.__enter__()
+        assert block.__exit__(None, None, None) is False
+
+    def test_context_manager_async_exit_stack(self):
+        # #3646: contextlib.AsyncExitStack tests the value of __exit__ too
+        td = TensorDict(a=torch.zeros(3), batch_size=[3]).lock_()
+
+        async def run():
+            async with contextlib.AsyncExitStack() as stack:
+                stack.enter_context(td.unlock_())
+                td["b"] = torch.ones(3)
+
+        asyncio.run(run())
+        assert td.is_locked
+        assert "b" in td.keys()
 
     def test_context_manager_generator_close(self):
         # #3577: a generator that is suspended in a with block can be closed,
