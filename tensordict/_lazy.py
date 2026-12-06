@@ -5601,7 +5601,6 @@ class LazyStackedTensorDict(TensorDictBase):
                 and lead > 0
                 and -1 in indexed_bs[:lead]
                 and not is_dynamo_compiling()
-                and isinstance(input_dict_or_td, TensorDictBase)
             ):
                 # the index keeps a ragged dim that the value lacks, which
                 # expand cannot add: each member broadcasts the value. Under
@@ -5609,8 +5608,17 @@ class LazyStackedTensorDict(TensorDictBase):
                 try:
                     expanded = input_dict_or_td.expand(indexed_bs)
                 except RuntimeError as expand_error:
+                    value = input_dict_or_td
+                    if (
+                        is_tensorclass(value)
+                        and not is_non_tensor(value)
+                        and not value._non_tensordict
+                    ):
+                        # A tensor-only tensorclass has the same writable
+                        # leaves as its backing tensordict (#3561).
+                        value = value._tensordict
                     return self._update_at_ragged_broadcast(
-                        input_dict_or_td,
+                        value,
                         idx,
                         indexed_bs,
                         lead,
