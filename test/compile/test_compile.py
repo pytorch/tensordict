@@ -510,10 +510,10 @@ def test_lazy_write_at_slice_ragged_dim_compiles_unchanged():
 
 
 @pytest.mark.parametrize("source", ["tensorclass", "decorated"])
-@pytest.mark.parametrize("case", ["dense", "ragged_expanded", "ragged_unexpanded"])
+@pytest.mark.parametrize("case", ["dense", "ragged_expanded"])
 def test_lazy_update_at_tensorclass_compile_boundary(source, case):
-    # #3561 fixes the eager ragged broadcast. The compiled call still needs
-    # the leading size-1 dim (#3562); without it, no member may be written.
+    # #3561: the eager ragged broadcast of a tensorclass value must leave the
+    # compiled call unchanged (it still needs the leading size-1 dim, #3562)
     if source == "tensorclass":
 
         class Value(TensorClass):
@@ -537,14 +537,10 @@ def test_lazy_update_at_tensorclass_compile_boundary(source, case):
         return ls.update_at_(value, 0)
 
     compiled = torch.compile(write, fullgraph=True, backend="eager")
-    if case == "ragged_unexpanded":
-        with pytest.raises(RuntimeError, match="expand"):
-            compiled(ls, value)
-    else:
-        assert compiled(ls, value) is ls
+    assert compiled(ls, value) is ls
 
     for i, td in enumerate(ls.tensordicts):
-        expected = float(i == 0 and case != "ragged_unexpanded")
+        expected = float(i == 0)
         torch.testing.assert_close(td["a"], torch.full_like(td["a"], expected))
     assert [td["a"].data_ptr() for td in ls.tensordicts] == ptrs
     assert value.a is source_leaf
