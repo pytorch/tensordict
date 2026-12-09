@@ -8750,11 +8750,36 @@ class TestTensorDictParams:
         ):
             self._parent(params).to(target)
 
-    @pytest.mark.parametrize("op", _CONVERSIONS)
+    @pytest.mark.parametrize("target", [torch.float64, "meta"])
+    @pytest.mark.parametrize(
+        "no_convert,register",
+        [
+            (False, lambda p: p.register_parameter("a", None)),
+            (False, lambda p: p.register_parameter("a", nn.Parameter(torch.ones(3)))),
+            (True, lambda p: p.register_buffer("a", torch.ones(3))),
+        ],
+    )
+    def test_apply_none_buffer_and_registration_over_leaf(
+        self, no_convert, register, target
+    ):
+        # #3772: a None buffer next to a registration over the name of a leaf
+        # that is not that leaf: skipping the None buffer would leave the leaf
+        # unconverted. The conversion raises as before.
+        params = TensorDictParams(
+            TensorDict(a=torch.zeros(3), b=torch.zeros(2)), no_convert=no_convert
+        )
+        register(params)
+        params.register_buffer("unused", None)
+        with pytest.raises(
+            AttributeError, match="'NoneType' object has no attribute 'data'"
+        ):
+            self._parent(params).to(target)
+
+    @pytest.mark.parametrize("op", _CONVERSIONS[8:])
     def test_apply_none_buffer_and_parameter(self, op):
         # #3726: a None buffer next to a None parameter. A conversion that
-        # replaces the leaves would lose the None parameter (#3547): every
-        # conversion raises as before.
+        # replaces the leaves would lose the None parameter (#3547): it
+        # raises as before.
         params = self._apply_params_with_none("parameter", False, op)
         params.register_buffer("unused_buffer", None)
         with pytest.raises(
@@ -8764,13 +8789,14 @@ class TestTensorDictParams:
 
     def test_apply_none_buffer_and_registered_tensor(self):
         # #3726: a None buffer next to a tensor registered with
-        # register_buffer, which is not a leaf: raises as before (#3547).
+        # register_buffer, which is not a leaf: to("meta") raises as before
+        # (#3547).
         params = self._apply_params_with_none("buffer", False, None)
         params.register_buffer("extra", torch.ones(2))
         with pytest.raises(
             AttributeError, match="'NoneType' object has no attribute 'data'"
         ):
-            self._parent(params).to(torch.float64)
+            self._parent(params).to("meta")
 
     @pytest.mark.parametrize("target", [torch.float64, "meta"])
     def test_apply_none_buffer_top_and_nested(self, target):
@@ -8789,8 +8815,8 @@ class TestTensorDictParams:
     def test_apply_none_buffer_nested_get_post_hook(self, other, target):
         # #3726: the check that a None buffer can be skipped reads the leaves
         # without the get_post_hooks of a nested TensorDictParams. Next to a
-        # None parameter the conversion raises as before and never calls the
-        # hook; alone, the hook runs as often as without the None buffer.
+        # None parameter to("meta") raises as before and never calls the
+        # hook; otherwise, the hook runs as often as without the None buffer.
         def make(none_buffer):
             params = self._apply_params()
             if none_buffer:
@@ -8802,7 +8828,7 @@ class TestTensorDictParams:
             return params, calls
 
         params, calls = make(True)
-        if other == "parameter":
+        if other == "parameter" and target == "meta":
             with pytest.raises(
                 AttributeError, match="'NoneType' object has no attribute 'data'"
             ):
@@ -8840,6 +8866,121 @@ class TestTensorDictParams:
         self._check_registered(params["sub"])
         assert list(holder._parameters) == [*ref_holder._parameters, "unused"]
         assert holder.unused is None
+
+    # registrations that are not leaves, on the TensorDictParams or on the
+    # TensorDictParams nested in it
+    _OTHERS = ["buffer", "non_persistent", "parameter", "none_parameter"]
+    _NESTED_OTHERS = ["nested_buffer", "nested_none_buffer", "nested_parameter"]
+
+    @staticmethod
+    def _register_other(params, other):
+        # Registers "other" as other says, and returns its registry.
+        holder = params["sub"] if other.startswith("nested_") else params
+        kind = other.removeprefix("nested_")
+        value = torch.ones(2, device=params["w"].device)
+        if kind == "parameter":
+            holder.register_parameter("other", nn.Parameter(value))
+        elif kind == "none_parameter":
+            holder.register_parameter("other", None)
+        elif kind == "none_buffer":
+            holder.register_buffer("other", None)
+        else:
+            holder.register_buffer("other", value, persistent=kind == "buffer")
+        return holder._parameters if "parameter" in kind else holder._buffers
+
+    @pytest.mark.parametrize("locked", [False, True])
+    @pytest.mark.parametrize("none", ["buffer", "non_persistent"])
+    @pytest.mark.parametrize("other", _OTHERS)
+    @pytest.mark.parametrize("op", _CONVERSIONS[:8])
+    def test_apply_none_buffer_and_other(self, op, other, none, locked):
+        # #3772: a None buffer next to a registration that is not a leaf made
+        # every conversion raise an AttributeError after a part-way write. The
+        # conversions that keep the leaves skip the None buffer: the rest is
+        # what the module without the None buffer gives, and both stay
+        # registered.
+        params = self._apply_params_with_none(none, False, op)
+        ref = self._apply_params_with_none(None, False, op)
+        registry = self._register_other(params, other)
+        ref_registry = self._register_other(ref, other)
+        params.lock_() if locked else params.unlock_()
+        ref.lock_() if locked else ref.unlock_()
+        module, ref_module = self._parent(params), self._parent(ref)
+        leaves = dict(params.items(True, True))
+        registered = registry["other"]
+        self._convert(module, op)
+        self._convert(ref_module, op)
+        assert params._buffers["unused"] is None and params.unused is None
+        assert [name for name in params._buffers if name != "unused"] == list(
+            ref._buffers
+        )
+        assert ("unused" in params._non_persistent_buffers_set) is (
+            none == "non_persistent"
+        )
+        assert registry["other"] is registered
+        assert [name for name in registry if name != "unused"] == list(ref_registry)
+        assert params.is_locked is locked
+        assert self._registered(params) == self._registered(ref)
+        assert self._registered(params["sub"]) == self._registered(ref["sub"])
+        assert set(module.state_dict()) == set(ref_module.state_dict())
+        for key, leaf in params.items(True, True):
+            assert leaf is leaves[key], key
+
+    @pytest.mark.parametrize("other", _OTHERS)
+    @pytest.mark.parametrize("op", ["meta", "to_empty", "overwrite"])
+    def test_apply_none_buffer_and_other_replaced(self, op, other):
+        # #3772: a conversion that replaces the leaves registers them again,
+        # and would lose the registration that is not a leaf (#3547): it
+        # raises as before.
+        params = self._apply_params_with_none("buffer", False, op)
+        self._register_other(params, other)
+        with pytest.raises(
+            AttributeError, match="'NoneType' object has no attribute 'data'"
+        ):
+            self._convert(self._parent(params), op)
+
+    @pytest.mark.parametrize("other", _NESTED_OTHERS)
+    @pytest.mark.parametrize("op", _CONVERSIONS)
+    def test_apply_none_buffer_and_nested_other(self, op, other):
+        # #3772: a registration that is not a leaf on a nested TensorDictParams
+        # is not converted and not in state_dict(): next to a None buffer on
+        # the top one, every conversion raises as before.
+        params = self._apply_params_with_none("buffer", False, op)
+        self._register_other(params, other)
+        with pytest.raises(
+            AttributeError, match="'NoneType' object has no attribute 'data'"
+        ):
+            self._convert(self._parent(params), op)
+
+    @pytest.mark.parametrize("other", ["buffer", "none_parameter", "parameter"])
+    def test_apply_none_buffer_and_other_overwrite_buffers(self, other):
+        # #3772: with no_convert=True the leaves are buffers, which
+        # overwrite_module_params_on_conversion keeps: the None buffer is
+        # skipped next to a buffer or a None parameter. A parameter is
+        # replaced, and would be lost (#3547): it raises as before.
+        def make(none_buffer):
+            params = TensorDictParams(
+                TensorDict(w=torch.zeros(3), n={"b": torch.zeros(2)}),
+                no_convert=True,
+            )
+            if none_buffer:
+                params.register_buffer("unused", None)
+            return params, self._register_other(params, other)
+
+        params, registry = make(True)
+        if other == "parameter":
+            with pytest.raises(
+                AttributeError, match="'NoneType' object has no attribute 'data'"
+            ):
+                self._convert(self._parent(params), "overwrite")
+            return
+        ref, _ = make(False)
+        registered = registry["other"]
+        self._convert(self._parent(params), "overwrite")
+        self._convert(self._parent(ref), "overwrite")
+        assert params._buffers["unused"] is None
+        assert registry["other"] is registered
+        assert self._registered(params) == self._registered(ref)
+        assert params["w"].dtype == torch.float64
 
     def test_inplace_ops(self):
         td = TensorDict(

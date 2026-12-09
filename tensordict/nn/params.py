@@ -1908,6 +1908,26 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
                     stack.append((f"{prefix}{key}.", val))
         return leaves
 
+    def _kept_registrations(self, leaves: dict, params: dict, buffers: dict) -> bool:
+        # True when nn.Module._apply kept each parameter of params and each
+        # buffer of buffers, or gave a buffer whose .data can be set, so that
+        # _apply replaces none of them, and each name of params and buffers
+        # that leaves has registers that leaf.
+        for name, val in params.items():
+            if self._parameters[name] is not val:
+                return False
+        for name, val in buffers.items():
+            new = self._buffers[name]
+            if val is not None and not (
+                new is val or torch._has_compatible_shallow_copy_type(val, new)
+            ):
+                return False
+        return all(
+            leaves[name] is val
+            for name, val in (*params.items(), *buffers.items())
+            if name in leaves
+        )
+
     @staticmethod
     def _registers_leaves_only(
         leaves: dict, params: dict, buffers: dict, none_buffers: bool = False
@@ -2021,13 +2041,16 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
             if val is None:
                 if skip_none is None:
                     # register_buffer(name, None): nn.Module._apply skips it
-                    # too. Only if no other registration can be lost below.
+                    # too. Only if no other registration can be lost below:
+                    # they are all leaves, or the conversion kept them all.
                     nested = []
-                    skip_none = self._registers_leaves_only(
-                        self._leaves_without_hooks(param_td, nested),
-                        params,
-                        bufs,
-                        none_buffers=True,
+                    leaves = self._leaves_without_hooks(param_td, nested)
+                    skip_none = (
+                        self._registers_leaves_only(
+                            leaves, params, bufs, none_buffers=True
+                        )
+                        # #3772: or nothing is replaced and registered again
+                        or self._kept_registrations(leaves, params, bufs)
                     ) and all(
                         sub._registers_leaves_only(
                             sub._leaves_without_hooks(sub._param_td, []),
