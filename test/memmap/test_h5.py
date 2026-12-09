@@ -3405,10 +3405,31 @@ class TestH5Indexing:
         expected[mask] = values
         h5td = PersistentTensorDict.from_dict(td, filename=tmp_path / "file.h5")
         try:
-            if method == "set_at_":
+            with pytest.warns(UserWarning, match="needs broadcasting"):
+                if method == "set_at_":
+                    h5td.set_at_("a", values, mask)
+                else:
+                    h5td.update_at_({"a": values}, mask)
+            torch.testing.assert_close(h5td["a"], expected)
+        finally:
+            h5td.close()
+
+    def test_write_with_broadcast_boolean_mask_value_shape(self, tmp_path):
+        # #3755: h5py wrote any value of the right size into the points of
+        # the expanded mask, and could not broadcast a value into them
+        td = TensorDict(a=torch.zeros(3, 2, 4), batch_size=[3, 2])
+        mask = torch.tensor([[True, False], [False, True], [True, False]])
+        h5td = PersistentTensorDict.from_dict(td, filename=tmp_path / "file.h5")
+        try:
+            with pytest.warns(UserWarning, match="needs broadcasting"):
+                with pytest.raises(RuntimeError):
+                    h5td.set_at_("a", torch.arange(1.0, 13.0).reshape(4, 3), mask)
+            torch.testing.assert_close(h5td["a"], td["a"])
+            values = torch.arange(1.0, 5.0)
+            expected = td["a"].clone()
+            expected[mask] = values
+            with pytest.warns(UserWarning, match="needs broadcasting"):
                 h5td.set_at_("a", values, mask)
-            else:
-                h5td.update_at_({"a": values}, mask)
             torch.testing.assert_close(h5td["a"], expected)
         finally:
             h5td.close()
