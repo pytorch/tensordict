@@ -432,7 +432,11 @@ class _H5Backend(_PersistentBackend):
                 # h5py writes any value of the right size into the points that
                 # the expanded mask selects: give it the selection's shape
                 shape = np.broadcast_to(np.empty((), dtype=bool), node.shape)[idx].shape
-                value = torch.as_tensor(value).broadcast_to(shape)
+                value = torch.as_tensor(value)
+                if value.ndim > len(shape):
+                    # as in torch and numpy, drop leading dims of size 1
+                    value = value.reshape(value.shape[value.ndim - len(shape) :])
+                value = value.broadcast_to(shape)
                 idx = tuple(
                     (
                         expand_right(torch.as_tensor(_idx), node.shape).numpy()
