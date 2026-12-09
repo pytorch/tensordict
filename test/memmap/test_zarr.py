@@ -1103,6 +1103,33 @@ class TestZarrNonTensor:
         assert ztd["a"].tolist() == [0.0, 0.0]
         ztd.close()
 
+    @pytest.mark.parametrize("dtype", [str, "U3"])
+    @pytest.mark.parametrize("method", ["set_", "set", "setitem"])
+    def test_set_foreign_string_array_inplace(self, tmp_path, dtype, method):
+        # #3763: an in-place write into a string column of a foreign store
+        # wrote the repr of the encoded payload instead of the string.
+        path = tmp_path / "foreign.zarr"
+        root = zarr.open_group(str(path), mode="w")
+        root.create_array("x", data=np.arange(2, dtype=np.float32))
+        column = root.create_array("labels", shape=(2,), dtype=dtype)
+        column[:] = ["old", "xyz"]
+        original_dtype = column.dtype
+
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        if method == "set_":
+            td.set_("labels", "new")
+        elif method == "set":
+            td.set("labels", "new", inplace=True)
+        else:
+            td["labels"] = "new"
+        td.close()
+
+        reopened = zarr.open_group(str(path), mode="r")
+        assert reopened["labels"].dtype == original_dtype
+        assert not reopened["labels"].attrs
+        assert reopened["labels"][:].tolist() == ["new", "new"]
+        assert reopened["x"][:].tolist() == [0.0, 1.0]
+
     def test_set_nontensor_inplace_still_raises(self, tmp_path):
         # #3733: an indexed write, and a write over a tensor or into a
         # read-only store, still raise and leave the entries as they are. The
