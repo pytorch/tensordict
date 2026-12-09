@@ -20,8 +20,6 @@ from typing import (
     MutableSequence,
     Optional,
     Sequence,
-    Tuple,
-    Union,
 )
 
 import torch
@@ -589,7 +587,7 @@ class TensorDictModuleBase(nn.Module):
         return self._in_keys
 
     @in_keys.setter
-    def in_keys(self, value: List[Union[str, Tuple[str]]]):
+    def in_keys(self, value: List[NestedKey]):
         self._in_keys = unravel_key_list(value)
 
     @property
@@ -602,7 +600,7 @@ class TensorDictModuleBase(nn.Module):
         return self._out_keys_apparent
 
     @out_keys.setter
-    def out_keys(self, value: List[Union[str, Tuple[str]]]):
+    def out_keys(self, value: List[NestedKey]):
         self._out_keys = self._out_keys_apparent = unravel_key_list(list(value))
 
     # Below the setter: type checkers drop a setter that does not follow its
@@ -1387,7 +1385,7 @@ class TensorDictModuleWrapper(TensorDictModuleBase):
         return self.__dict__.get("_out_keys_apparent", self.td_module.out_keys)
 
     @out_keys.setter
-    def out_keys(self, value: List[Union[str, Tuple[str]]]):
+    def out_keys(self, value: List[NestedKey]):
         self.td_module.out_keys = value
         self._out_keys_apparent = self.td_module.out_keys
 
