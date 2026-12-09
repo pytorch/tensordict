@@ -220,7 +220,7 @@ def _rename_plan(all_keys, old_path, new_path, old_key, new_key):
 class _StoreTDKeysView(_TensorDictKeysView):
     """Keys view for TensorDictStore backed by a Redis key registry."""
 
-    def __iter__(self):
+    def _iter(self):
         td = self.tensordict
         # Get all registered keys from Redis
         all_keys = td._get_all_keys()

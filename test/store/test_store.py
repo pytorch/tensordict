@@ -674,6 +674,23 @@ class TestTensorDictStore:
         assert dest.batch_size == (10,)
         assert (dest["n", "m", "c"] == store_td["n", "m", "c"]).all()
 
+    def test_keys_sort(self, store_td):
+        # #3749: keys(sort=True) returned the nested keys unsorted
+        store_td["a"] = torch.randn(10, 2)
+        store_td["n", "b"] = torch.randn(10, 3)
+        store_td["n", "m", "c"] = torch.randn(10)
+
+        keys = ["a", "n", ("n", "b"), ("n", "m"), ("n", "m", "c")]
+        assert list(store_td.keys(True, sort=True)) == keys
+        assert list(store_td.to_tensordict().keys(True, sort=True)) == keys
+        assert list(store_td["n"].keys(True, sort=True)) == ["b", "m", ("m", "c")]
+        assert list(store_td.keys(True, True, sort=True)) == [
+            "a",
+            ("n", "b"),
+            ("n", "m", "c"),
+        ]
+        assert list(store_td.keys(sort=True)) == ["a", "n"]
+
     def test_keys_leaves_only(self, store_td):
         """Test keys with leaves_only=True."""
         store_td["a"] = torch.randn(10, 2)

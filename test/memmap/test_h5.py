@@ -3799,6 +3799,31 @@ class TestH5Indexing:
             keys = h5td.keys(include_nested, leaves_only)
             assert all(key in keys for key in keys)
 
+    def test_keys_sort(self, tmp_path):
+        # #3749: keys(sort=True) returned the keys in file order
+        source = TensorDict(
+            {"a": {"z": torch.zeros(2)}, "a-b": torch.zeros(2)}, batch_size=[2]
+        )
+        h5td = PersistentTensorDict.from_dict(source, filename=tmp_path / "file.h5")
+        assert list(h5td.keys(True, True)) == [("a", "z"), "a-b"]
+        assert list(h5td.keys(True, True, sort=True)) == ["a-b", ("a", "z")]
+        assert list(h5td.keys(True, sort=True)) == ["a", "a-b", ("a", "z")]
+        assert list(h5td.keys(True, sort=True)) == list(source.keys(True, sort=True))
+        h5td.close()
+        # a file that keeps the creation order
+        with h5py.File(tmp_path / "ordered.h5", "w", track_order=True) as f:
+            for key in "cab":
+                f[key] = np.zeros(2, dtype=np.float32)
+        with h5py.File(tmp_path / "ordered.h5", "r") as f:
+            file_order = list(f.keys())
+        h5td = PersistentTensorDict.from_h5(tmp_path / "ordered.h5")
+        # without sort, the keys keep the order h5py lists them in, which
+        # depends on the h5py version
+        assert list(h5td.keys()) == file_order
+        assert list(h5td.keys(sort=True)) == ["a", "b", "c"]
+        assert list(h5td.keys(True, True, sort=True)) == ["a", "b", "c"]
+        h5td.close()
+
     def test_missing_key_reads_no_data(self, data, monkeypatch):
         # A membership test for a missing key, and the one in set, must not
         # read the datasets of the file
