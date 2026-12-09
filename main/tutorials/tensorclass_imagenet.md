@@ -349,8 +349,8 @@ measure(train_dataloader_tc, "train, tensorclass DataLoader")
 ```
 
 ```
-train, regular DataLoader: 969 images per second, 0.23 s
-train, tensorclass DataLoader: 2768 images per second, 0.08 s
+train, regular DataLoader: 1058 images per second, 0.21 s
+train, tensorclass DataLoader: 2377 images per second, 0.09 s
 ```
 
 The tensorclass data loader reads `uint8` batches from the memory-mapped
@@ -367,8 +367,8 @@ measure(val_dataloader_tc, "val, tensorclass DataLoader")
 ```
 
 ```
-val, regular DataLoader: 586 images per second, 0.22 s
-val, tensorclass DataLoader: 22905 images per second, 0.01 s
+val, regular DataLoader: 615 images per second, 0.21 s
+val, tensorclass DataLoader: 14192 images per second, 0.01 s
 ```
 
 The rates above come from the machine that built this page. They depend on

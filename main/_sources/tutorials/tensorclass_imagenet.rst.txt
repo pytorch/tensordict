@@ -525,8 +525,8 @@ first batches include the start of the worker processes.
 
  .. code-block:: none
 
-    train, regular DataLoader: 969 images per second, 0.23 s
-    train, tensorclass DataLoader: 2768 images per second, 0.08 s
+    train, regular DataLoader: 1058 images per second, 0.21 s
+    train, tensorclass DataLoader: 2377 images per second, 0.09 s
 
 
 
@@ -557,8 +557,8 @@ loader only normalizes each batch.
 
  .. code-block:: none
 
-    val, regular DataLoader: 586 images per second, 0.22 s
-    val, tensorclass DataLoader: 22905 images per second, 0.01 s
+    val, regular DataLoader: 615 images per second, 0.21 s
+    val, tensorclass DataLoader: 14192 images per second, 0.01 s
 
 
 
