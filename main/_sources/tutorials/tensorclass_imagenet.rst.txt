@@ -525,8 +525,8 @@ first batches include the start of the worker processes.
 
  .. code-block:: none
 
-    train, regular DataLoader: 1110 images per second, 0.20 s
-    train, tensorclass DataLoader: 3176 images per second, 0.07 s
+    train, regular DataLoader: 960 images per second, 0.23 s
+    train, tensorclass DataLoader: 2444 images per second, 0.09 s
 
 
 
@@ -557,8 +557,8 @@ loader only normalizes each batch.
 
  .. code-block:: none
 
-    val, regular DataLoader: 678 images per second, 0.19 s
-    val, tensorclass DataLoader: 18978 images per second, 0.01 s
+    val, regular DataLoader: 608 images per second, 0.21 s
+    val, tensorclass DataLoader: 13332 images per second, 0.01 s
 
 
 
@@ -621,7 +621,7 @@ Further reading
 
 .. rst-class:: sphx-glr-timing
 
-   **Total running time of the script:** (0 minutes 1.332 seconds)
+   **Total running time of the script:** (0 minutes 1.514 seconds)
 
 
 .. _sphx_glr_download_tutorials_tensorclass_imagenet.py:
