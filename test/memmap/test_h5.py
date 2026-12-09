@@ -3431,6 +3431,12 @@ class TestH5Indexing:
             with pytest.warns(UserWarning, match="needs broadcasting"):
                 h5td.set_at_("a", values, mask)
             torch.testing.assert_close(h5td["a"], expected)
+            # leading dims of size 1 are dropped, as in torch and numpy
+            values = torch.arange(1.0, 13.0).reshape(3, 4)
+            expected[mask] = values
+            with pytest.warns(UserWarning, match="needs broadcasting"):
+                h5td.set_at_("a", values.reshape(1, 3, 4), (mask,))
+            torch.testing.assert_close(h5td["a"], expected)
         finally:
             h5td.close()
 
