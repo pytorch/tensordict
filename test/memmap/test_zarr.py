@@ -1106,6 +1106,8 @@ class TestZarrNonTensor:
     @pytest.mark.parametrize("dtype", [str, "U3"])
     @pytest.mark.parametrize("method", ["set_", "set", "setitem"])
     def test_set_foreign_string_array_inplace(self, tmp_path, dtype, method):
+        # #3763: an in-place write into a string column of a foreign store
+        # wrote the repr of the encoded payload instead of the string.
         path = tmp_path / "foreign.zarr"
         root = zarr.open_group(str(path), mode="w")
         root.create_array("x", data=np.arange(2, dtype=np.float32))
