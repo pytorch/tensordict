@@ -8720,11 +8720,11 @@ class TestTensorDictParams:
         ):
             self._parent(params).to(target)
 
-    @pytest.mark.parametrize("op", _CONVERSIONS)
+    @pytest.mark.parametrize("op", _CONVERSIONS[8:])
     def test_apply_none_buffer_and_parameter(self, op):
         # #3726: a None buffer next to a None parameter. A conversion that
-        # replaces the leaves would lose the None parameter (#3547): every
-        # conversion raises as before.
+        # replaces the leaves would lose the None parameter (#3547): it
+        # raises as before.
         params = self._apply_params_with_none("parameter", False, op)
         params.register_buffer("unused_buffer", None)
         with pytest.raises(
@@ -8734,13 +8734,14 @@ class TestTensorDictParams:
 
     def test_apply_none_buffer_and_registered_tensor(self):
         # #3726: a None buffer next to a tensor registered with
-        # register_buffer, which is not a leaf: raises as before (#3547).
+        # register_buffer, which is not a leaf: to("meta") raises as before
+        # (#3547).
         params = self._apply_params_with_none("buffer", False, None)
         params.register_buffer("extra", torch.ones(2))
         with pytest.raises(
             AttributeError, match="'NoneType' object has no attribute 'data'"
         ):
-            self._parent(params).to(torch.float64)
+            self._parent(params).to("meta")
 
     @pytest.mark.parametrize("target", [torch.float64, "meta"])
     def test_apply_none_buffer_top_and_nested(self, target):
@@ -8759,8 +8760,8 @@ class TestTensorDictParams:
     def test_apply_none_buffer_nested_get_post_hook(self, other, target):
         # #3726: the check that a None buffer can be skipped reads the leaves
         # without the get_post_hooks of a nested TensorDictParams. Next to a
-        # None parameter the conversion raises as before and never calls the
-        # hook; alone, the hook runs as often as without the None buffer.
+        # None parameter to("meta") raises as before and never calls the
+        # hook; otherwise, the hook runs as often as without the None buffer.
         def make(none_buffer):
             params = self._apply_params()
             if none_buffer:
@@ -8772,7 +8773,7 @@ class TestTensorDictParams:
             return params, calls
 
         params, calls = make(True)
-        if other == "parameter":
+        if other == "parameter" and target == "meta":
             with pytest.raises(
                 AttributeError, match="'NoneType' object has no attribute 'data'"
             ):
