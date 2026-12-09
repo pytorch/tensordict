@@ -1522,6 +1522,8 @@ class TestZarrWriteOps:
     @pytest.mark.parametrize("key", ["n", ("n", "m")])
     @pytest.mark.parametrize("method", ["set_at_", "update_at_"])
     def test_nested_set_at_ellipsis_uses_batch_dimensions(self, nested_td, key, method):
+        # #3741: an Ellipsis in the index was read against each leaf, not
+        # the batch dims, so the write hit the wrong axes or raised
         twin = _nested_source()
         index = (..., 0)
         value = TensorDict(y=torch.tensor(7.0))
@@ -1535,6 +1537,7 @@ class TestZarrWriteOps:
         assert (nested_td.to_tensordict() == twin).all()
 
     def test_nested_set_at_ellipsis_uses_collection_rank(self, tmp_path):
+        # #3741: the same, at a key whose batch rank differs from the root's
         twin = TensorDict(
             n=TensorDict(y=torch.zeros(2, 3, 4), batch_size=[2, 3]),
             batch_size=[2],

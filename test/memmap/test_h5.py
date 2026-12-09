@@ -198,6 +198,8 @@ class TestH5Serialization:
     @pytest.mark.parametrize("key", ["n", ("n", "m")])
     @pytest.mark.parametrize("method", ["set_at_", "update_at_"])
     def test_nested_set_at_ellipsis_uses_batch_dimensions(self, nested_td, key, method):
+        # #3741: an Ellipsis in the index was read against each leaf, not
+        # the batch dims, so the write hit the wrong axes or raised
         twin = _nested_source()
         index = (..., 0)
         value = TensorDict(y=torch.tensor(7.0))
