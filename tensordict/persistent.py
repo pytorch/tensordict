@@ -50,6 +50,7 @@ from tensordict.memmap import MemoryMappedTensor
 from tensordict.utils import (
     _as_context_manager,
     _cache_while_locked,
+    _getitem_batch_size,
     _is_unbatched,
     _LOCK_ERROR,
     _NUMPY_TO_TORCH_DTYPE_DICT,
@@ -847,9 +848,9 @@ class _ZarrBackend(_PersistentBackend):
         # zarr cuts a value that is larger than the selection to fit it,
         # where numpy, h5py and torch raise.
         try:
-            target = np.broadcast_to(np.empty((), dtype=bool), node.shape)[idx].shape
+            target = tuple(_getitem_batch_size(torch.Size(node.shape), idx))
         except Exception:
-            # an index numpy cannot apply: the write below handles it
+            # an index torch cannot apply: the write below handles it
             return
         shape = value_shape = tuple(getattr(value, "shape", ()))
         while len(shape) > len(target) and shape[0] == 1:

@@ -1288,6 +1288,34 @@ class TestZarrIndexing:
         assert (ztd["a"][1] == -2).all()
         assert (ztd["a"][2] == -3).all()
 
+    @pytest.mark.parametrize(
+        "index,value",
+        [
+            (
+                (0, slice(None), torch.tensor([0, 1])),
+                -torch.arange(1.0, 7.0).view(3, 2),
+            ),
+            ((0, slice(None), torch.tensor([0, 1])), torch.tensor(-1.0)),
+            ((0, Ellipsis, torch.tensor([1, 3])), torch.tensor(-1.0)),
+            ((1, slice(None), [0, 2]), -torch.arange(1.0, 7.0).view(3, 2)),
+        ],
+        ids=["int-slice-tensor", "int-slice-tensor-0d", "int-ellipsis-0d", "list"],
+    )
+    def test_write_at_int_before_index_array(self, tmp_path, index, value):
+        # #3742: a shape check with numpy's selection shape (2, 3), where
+        # torch gives (3, 2), rejected these writes
+        td = TensorDict(
+            {"a": torch.arange(24, dtype=torch.float32).view(2, 3, 4)},
+            batch_size=[2, 3, 4],
+        )
+        ztd = td.to_zarr(tmp_path / "s.zarr")
+        td.set_at_("a", value, index)
+        ztd.set_at_("a", value, index)
+        assert (ztd["a"] == td["a"]).all()
+        td[index] = 0.0
+        ztd[index] = 0.0
+        assert (ztd["a"] == td["a"]).all()
+
     def test_setitem_index(self, ztd_and_td):
         ztd, td = ztd_and_td
         value = TensorDict(
