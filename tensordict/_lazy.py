@@ -5609,11 +5609,9 @@ class LazyStackedTensorDict(TensorDictBase):
                     expanded = input_dict_or_td.expand(indexed_bs)
                 except RuntimeError as expand_error:
                     value = input_dict_or_td
-                    if (
-                        is_tensorclass(value)
-                        and not is_non_tensor(value)
-                        and not value._non_tensordict
-                    ):
+                    if is_tensorclass(value):
+                        if is_non_tensor(value) or value._non_tensordict:
+                            raise
                         # A tensor-only tensorclass has the same writable
                         # leaves as its backing tensordict (#3561).
                         value = value._tensordict
