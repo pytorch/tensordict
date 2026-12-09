@@ -39,10 +39,12 @@ from tensordict import (
     lazy_stack,
     NonTensorData,
     NonTensorStack,
+    PersistentTensorDict,
     set_list_to_stack,
     tensorclass,
     TensorDict,
     TensorDictBase,
+    TypedTensorDict,
     unravel_key,
     unravel_key_list,
 )
@@ -9701,6 +9703,162 @@ class TestTensorDictParams:
                 mismatched.append(name)
         assert {"flatten_keys", "set_", "repeat_interleave", "map"} <= set(checked)
         assert mismatched == []
+
+    _FILE_INPLACE_CALLS = [
+        ("set_at_", lambda p: p.set_at_("y", torch.tensor(1.0), 0), [1.0, 5.0, 5.0]),
+        ("set_", lambda p: p.set_("y", torch.ones(3)), [1.0, 1.0, 1.0]),
+        ("update_", lambda p: p.update_({"y": torch.ones(3)}), [1.0, 1.0, 1.0]),
+        (
+            "update_at_",
+            lambda p: p.update_at_({"y": torch.tensor(1.0)}, 0),
+            [1.0, 5.0, 5.0],
+        ),
+        ("fill_", lambda p: p.fill_("y", 1.0), [1.0, 1.0, 1.0]),
+        ("zero_", lambda p: p.zero_(), [0.0, 0.0, 0.0]),
+        ("apply_", lambda p: p.apply_(lambda t: t.add_(1)), [6.0, 6.0, 6.0]),
+        (
+            "copy_",
+            lambda p: p.copy_(TensorDict(y=torch.ones(3), batch_size=[3])),
+            [1.0, 1.0, 1.0],
+        ),
+    ]
+
+    # #3743: the in-place methods of a TensorDictParams over an h5 or zarr
+    # tensordict ran on an in-memory copy of the file and wrote nothing.
+    @pytest.mark.parametrize("backend", ["h5", "zarr"])
+    @pytest.mark.parametrize("no_convert", [True, False])
+    @pytest.mark.parametrize(
+        "call,expected",
+        [
+            pytest.param(call, expected, id=name)
+            for name, call, expected in _FILE_INPLACE_CALLS
+        ],
+    )
+    def test_inplace_writes_file(self, tmp_path, backend, no_convert, call, expected):
+        pytest.importorskip("h5py" if backend == "h5" else "zarr")
+        filename = tmp_path / f"file.{backend}"
+        td = PersistentTensorDict.from_dict(
+            TensorDict(y=torch.full((3,), 5.0), batch_size=[3]),
+            filename=filename,
+            backend=backend,
+        )
+        params = TensorDictParams(td, no_convert=no_convert)
+        assert call(params) is params
+        assert params["y"].tolist() == expected
+        td.close()
+        reopened = PersistentTensorDict(
+            filename=filename, mode="r", backend=backend, batch_size=[3]
+        )
+        assert reopened["y"].tolist() == expected
+        reopened.close()
+
+    # #3743: on a file opened read-only, the in-place methods still write
+    # nothing and warn nothing.
+    @pytest.mark.parametrize(
+        "call", [pytest.param(call, id=name) for name, call, _ in _FILE_INPLACE_CALLS]
+    )
+    def test_inplace_read_only_file(self, tmp_path, call):
+        pytest.importorskip("h5py")
+        filename = tmp_path / "file.h5"
+        PersistentTensorDict.from_dict(
+            TensorDict(y=torch.full((3,), 5.0), batch_size=[3]), filename=filename
+        ).close()
+        td = PersistentTensorDict(filename=filename, mode="r", batch_size=[3])
+        params = TensorDictParams(td, no_convert=True)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert call(params) is params
+        assert params["y"].tolist() == [5.0, 5.0, 5.0]
+        assert td["y"].tolist() == [5.0, 5.0, 5.0]
+        td.close()
+
+    # #3743: set_at_ of a str entry on a zarr file writes the file, as before.
+    @pytest.mark.parametrize("no_convert", [True, False])
+    def test_set_at_str_zarr(self, tmp_path, no_convert):
+        pytest.importorskip("zarr")
+        filename = tmp_path / "file.zarr"
+        td = PersistentTensorDict.from_dict(
+            TensorDict(y=torch.zeros(3), s=["hello"] * 3, batch_size=[3]),
+            filename=filename,
+            backend="zarr",
+        )
+        params = TensorDictParams(td, no_convert=no_convert)
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", "Replacing an array with another one", UserWarning
+            )
+            params.set_at_("s", "world", 0)
+        td.close()
+        reopened = PersistentTensorDict(
+            filename=filename, mode="r", backend="zarr", batch_size=[3]
+        )
+        assert reopened["s"].tolist() == ["world", "hello", "hello"]
+        assert reopened["y"].tolist() == [0.0, 0.0, 0.0]
+        reopened.close()
+
+    # #3743: over a TypedTensorDict over an in-memory lazy stack, the in-place
+    # methods write into the members, as before, and add no entries.
+    @pytest.mark.parametrize("no_convert", [True, False])
+    @pytest.mark.parametrize(
+        "call,expected",
+        [
+            pytest.param(call, expected, id=name)
+            for name, call, expected in _FILE_INPLACE_CALLS
+        ],
+    )
+    def test_inplace_typed_lazy_stack(self, no_convert, call, expected):
+        class Typed(TypedTensorDict):
+            y: torch.Tensor
+
+        source = lazy_stack([TensorDict(y=torch.tensor(5.0)) for _ in range(3)])
+        params = TensorDictParams(Typed.from_tensordict(source), no_convert=no_convert)
+        assert call(params) is params
+        assert list(params.keys(True, True)) == ["y"]
+        assert source["y"].tolist() == expected
+
+    # #3743: over a TypedTensorDict over a file or a lazy stack of files, or
+    # a tensorclass over a file, the in-place methods return and warn
+    # nothing, as before.
+    @pytest.mark.parametrize("wrapper", ["typed", "typed_lazy", "tensorclass"])
+    @pytest.mark.parametrize("no_convert", [True, False])
+    @pytest.mark.parametrize(
+        "call", [pytest.param(call, id=name) for name, call, _ in _FILE_INPLACE_CALLS]
+    )
+    def test_inplace_wrapped_file(self, tmp_path, wrapper, no_convert, call):
+        pytest.importorskip("h5py")
+
+        class Typed(TypedTensorDict):
+            y: torch.Tensor
+
+        @tensorclass
+        class TC:
+            y: torch.Tensor
+
+        if wrapper == "typed_lazy":
+            files = [
+                PersistentTensorDict.from_dict(
+                    TensorDict(y=torch.tensor(5.0)), filename=tmp_path / f"{i}.h5"
+                )
+                for i in range(3)
+            ]
+            source = Typed.from_tensordict(lazy_stack(files))
+        else:
+            files = [
+                PersistentTensorDict.from_dict(
+                    TensorDict(y=torch.full((3,), 5.0), batch_size=[3]),
+                    filename=tmp_path / "file.h5",
+                )
+            ]
+            if wrapper == "typed":
+                source = Typed.from_tensordict(files[0])
+            else:
+                source = TC.from_tensordict(files[0])
+        params = TensorDictParams(source, no_convert=no_convert)
+        assert call(params) is params
+        assert list(params.keys(True, True)) == ["y"]
+        for file in files:
+            assert list(file.keys(True, True)) == ["y"]
+            file.close()
 
 
 class TestCompositeDist:

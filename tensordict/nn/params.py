@@ -47,6 +47,8 @@ from tensordict.base import (
     T,
     TensorDictBase,
 )
+from tensordict.persistent import PersistentTensorDict
+from tensordict.store import TensorDictStore
 from tensordict.utils import (
     _BufferLegacy,
     _erase_cache_first,
@@ -301,10 +303,24 @@ def _carry_over(func):
 def _apply_on_data(func):
     @wraps(func)
     def new_func(self, *args, **kwargs):  # type: ignore[misc]
-        getattr(self.data, func.__name__)(*args, **kwargs)
+        data = self.data
+        getattr(data, func.__name__)(*args, **kwargs)
+        if self._param_td._reads_return_copies:
+            _write_back_data(self._param_td, data, func.__name__)
         return self
 
     return new_func
+
+
+def _write_back_data(param_td, data, name):
+    # data holds copies of a file or a store: write its tensor leaves back
+    # after the method ran on it. Other types that read copies, such as a
+    # lazy stack or a wrapper of a file, are left as they are.
+    if (
+        type(param_td) in (PersistentTensorDict, TensorDictStore)
+        and not param_td._storage_is_read_only()
+    ):
+        param_td._write_back(*data._items_list(True, True), name)
 
 
 def _data_and_non_tensor(value):
@@ -421,6 +437,8 @@ def _apply_on_data_and_non_tensor(func):
         getattr(data, func.__name__)(*args, **kwargs)
         if has_non_tensor and replaces_leaves:
             _set_replaced_non_tensor(self._param_td, data)
+        if self._param_td._reads_return_copies:
+            _write_back_data(self._param_td, data, func.__name__)
         return self
 
     return new_func
