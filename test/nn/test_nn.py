@@ -6870,8 +6870,8 @@ class TestTensorDictParams:
 
     @pytest.mark.parametrize("locked", [False, True])
     def test_load_state_dict_assign_raises_registered_buffer(self, locked):
-        # #3683: a value for a buffer added with register_buffer raises after
-        # the leaves were assigned. They are registered, and the buffer stays.
+        # #3683, #3774: a value for a buffer added with register_buffer loads
+        # with the leaves. They are registered, and the buffer stays a buffer.
         params = TensorDictParams(TensorDict(a=torch.zeros(2), b=torch.zeros(2)))
         params.register_buffer("stats", torch.zeros(2))
         module = self._parent(params)
@@ -6883,15 +6883,14 @@ class TestTensorDictParams:
             "params.b": torch.ones(2),
             "params.stats": torch.ones(2),
         }
-        with pytest.raises((KeyError, RuntimeError)):
-            module.load_state_dict(state_dict, assign=True)
+        module.load_state_dict(state_dict, assign=True)
         named = dict(module.named_parameters())
         assert list(named) == ["params.a", "params.b"]
         for key in ("a", "b"):
             assert params.get(key) is named["params." + key]
             assert (params.detach().get(key) == params.get(key)).all()
         assert [name for name, _ in module.named_buffers()] == ["params.stats"]
-        assert (params.stats == 0).all()
+        assert (params.stats == 1).all()
         good = {"params.a": torch.full((2,), 2.0), "params.b": torch.full((2,), 2.0)}
         module.load_state_dict(good)
         assert (params["a"] == 2).all() and (params["b"] == 2).all()
@@ -6902,7 +6901,8 @@ class TestTensorDictParams:
     def test_load_state_dict_assign_raises_first_entry(self, locked, leaves):
         # #3683: when the first entry raises, nothing was assigned, and the
         # module is as it was: the same tensors under the same names, with the
-        # entries that register_buffer and register_parameter added.
+        # entries that register_buffer and register_parameter added. Without
+        # leaves, the value for the added buffer loads instead (#3774).
         content = {"a": torch.zeros(2), "b": torch.zeros(2)} if leaves else {}
         params = TensorDictParams(TensorDict(content))
         params.register_buffer("stats", torch.zeros(2))
@@ -6923,8 +6923,12 @@ class TestTensorDictParams:
             }
         else:
             state_dict = {"params.stats": torch.ones(2)}
-        with pytest.raises((KeyError, RuntimeError)):
+        if leaves:
+            with pytest.raises((KeyError, RuntimeError)):
+                module.load_state_dict(state_dict, assign=True)
+        else:
             module.load_state_dict(state_dict, assign=True)
+            buffers[0] = ("stats", state_dict["params.stats"])
         for before, after in (
             (parameters, list(params._parameters.items())),
             (buffers, list(params._buffers.items())),
@@ -6933,7 +6937,7 @@ class TestTensorDictParams:
             assert all(old is new for (_, old), (_, new) in zip(before, after))
         assert params._non_persistent_buffers_set == {"scratch"}
         assert all(params.get(key) is params._parameters[key] for key in content)
-        assert (params.stats == 0).all()
+        assert (params.stats == (0 if leaves else 1)).all()
         if locked:
             assert params.detach() is detached
 
