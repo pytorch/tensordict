@@ -1600,8 +1600,8 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         # state dict has no value under the prefix (as in 0.15.4), and when
         # there is no leaf: the state dict then has no key to tell it by.
         # entries: the ones that assign=True keeps. It drops them when there
-        # is no leaf.
-        registered = entries = self._added_names()
+        # is no leaf, unless it assigns one of them.
+        registered = entries = added_names = self._added_names()
         if registered:
             if not any(True for _ in self._param_td.keys(True, True)):
                 registered = entries = None
@@ -1659,6 +1659,20 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
                         continue
                     if name not in keys and name in self._non_persistent_buffers_set:
                         unexpected.add(prefix + name)
+                        continue
+                    if name not in keys and added_names and name in added_names:
+                        # Not a leaf: assign it as nn.Module does, and keep
+                        # the names that it keeps.
+                        if isinstance(dest, nn.Parameter):
+                            if isinstance(val, nn.Parameter):
+                                val.requires_grad_(dest.requires_grad)
+                            else:
+                                val = nn.Parameter(
+                                    val, requires_grad=dest.requires_grad
+                                )
+                        setattr(self, name, val)
+                        state_dict[prefix + name] = val
+                        entries = added_names
                         continue
                     key = _unravel_key_to_tuple(keys[name])
                     path = key[:-1]
