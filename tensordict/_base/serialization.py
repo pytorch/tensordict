@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import collections
 import concurrent.futures
+import itertools
 import json
 import os.path
 import shutil
@@ -1123,7 +1124,7 @@ class _Serialization:
             total_storage[-8 - metadata_dict_json.numel() : -8] = metadata_dict_json
             storage = total_storage[:-suffix]
 
-        offsets = torch.tensor([0] + flat_size).cumsum(0).tolist()
+        offsets = [0, *itertools.accumulate(flat_size)]
 
         def view_old_as_new(v, oldv):
             v = v.view(oldv.dtype)

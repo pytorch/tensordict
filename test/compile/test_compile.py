@@ -2082,6 +2082,40 @@ class TestTD:
             assert out["keep", "b"].dtype == torch.float32
             assert out["ids"].dtype == torch.long
 
+    @pytest.mark.parametrize("fullgraph", [False, True])
+    @pytest.mark.parametrize("dynamic", [None, True])
+    @pytest.mark.parametrize(
+        "dtypes",
+        [
+            (torch.int64,),
+            (torch.float32,),
+            (torch.int64, torch.float32),
+            (torch.float32, torch.int64),
+        ],
+    )
+    def test_consolidate_leaf_size_changes(self, dtypes, dynamic, fullgraph, mode):
+        # #3768: once a leaf size was dynamic, the compiled consolidate()
+        # raised or returned leaves that were truncated or held another
+        # leaf's bytes
+        def consolidate(td):
+            return td.consolidate()
+
+        consolidate_c = torch.compile(
+            consolidate, fullgraph=fullgraph, dynamic=dynamic, mode=mode
+        )
+        for n in (3, 5, 8):
+            td = TensorDict(
+                {
+                    f"k{i}": torch.arange(n, dtype=dtype)
+                    for i, dtype in enumerate(dtypes)
+                }
+            )
+            out = consolidate_c(td)
+            assert out.is_consolidated()
+            assert list(out.keys()) == list(td.keys())
+            for key, value in td.items():
+                torch.testing.assert_close(out[key], value, rtol=0, atol=0)
+
     @pytest.mark.skipif(
         is_npu_available(),
         reason="torch.device in torch.compile is not supported on NPU currently.",
