@@ -847,7 +847,7 @@ class _ZarrBackend(_PersistentBackend):
         if (
             isinstance(value, _ZarrNonTensorPayload)
             and value.encoding == "json"
-            and self.node_dtype(node).kind in ("T", "U")
+            and self.node_dtype(node).kind in ("T", "U", "O")
             and self._non_tensor_marker(node) is None
         ):
             # A native string column stores the text directly.
