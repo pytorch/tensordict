@@ -50,6 +50,7 @@ from tensordict.memmap import MemoryMappedTensor
 from tensordict.utils import (
     _as_context_manager,
     _cache_while_locked,
+    _getitem_batch_size,
     _is_unbatched,
     _LOCK_ERROR,
     _NUMPY_TO_TORCH_DTYPE_DICT,
@@ -842,8 +843,31 @@ class _ZarrBackend(_PersistentBackend):
             except Exception:
                 raise err
 
+    @staticmethod
+    def _check_fits(node, idx, value) -> None:
+        # zarr cuts a value that is larger than the selection to fit it,
+        # where numpy, h5py and torch raise.
+        try:
+            target = tuple(_getitem_batch_size(torch.Size(node.shape), idx))
+        except Exception:
+            # an index torch cannot apply: the write below handles it
+            return
+        shape = value_shape = tuple(getattr(value, "shape", ()))
+        while len(shape) > len(target) and shape[0] == 1:
+            shape = shape[1:]
+        try:
+            fits = np.broadcast_shapes(shape, target) == target
+        except ValueError:
+            fits = False
+        if not fits:
+            raise RuntimeError(
+                f"Cannot write a value of shape {value_shape} into a "
+                f"selection of shape {target}."
+            )
+
     def write_at(self, node, idx, value) -> None:
         idx = self._normalize_index(idx)
+        self._check_fits(node, idx, value)
         try:
             node[idx] = value
         except (TypeError, IndexError, ValueError) as err:
