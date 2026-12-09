@@ -2116,6 +2116,30 @@ class TestTD:
             for key, value in td.items():
                 torch.testing.assert_close(out[key], value, rtol=0, atol=0)
 
+    @pytest.mark.parametrize("dynamic", [False, None])
+    @pytest.mark.parametrize("lazy", [False, True])
+    def test_consolidate_threads_nested(self, lazy, dynamic, mode):
+        # #3768: the compiled consolidate(num_threads=2) of a nested or lazy
+        # stacked tensordict raised an IndexError on torch 2.11
+        def consolidate(td):
+            return td.consolidate(num_threads=2)
+
+        if lazy:
+            td = LazyStackedTensorDict(
+                TensorDict(a=torch.arange(4)),
+                TensorDict(a=torch.arange(4, 8)),
+                stack_dim=0,
+            )
+        else:
+            td = TensorDict(a=torch.arange(4), b={"c": torch.arange(4.0)})
+        consolidate_c = torch.compile(consolidate, dynamic=dynamic, mode=mode)
+        out = consolidate_c(td)
+        expected = consolidate(td)
+        assert out.is_consolidated()
+        assert list(out.keys(True, True)) == list(expected.keys(True, True))
+        for key, value in expected.items(True, True):
+            torch.testing.assert_close(out[key], value, rtol=0, atol=0)
+
     @pytest.mark.skipif(
         is_npu_available(),
         reason="torch.device in torch.compile is not supported on NPU currently.",
