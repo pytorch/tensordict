@@ -133,6 +133,33 @@ class TestZarrRoundTrip:
         assert (td_recon["b", "c"] == td["b", "c"]).all()
         assert (td_recon.to_tensordict() == td).all()
 
+    def test_keys_one_order(self, tmp_path):
+        # #3749: zarr listed the keys in a new order on each call, so
+        # zip(keys(), values()) paired keys with the values of other keys, and
+        # keys(sort=True) did not sort
+        source = TensorDict(
+            {k: torch.full((2,), float(i)) for i, k in enumerate("fbdace")},
+            batch_size=[2],
+        )
+        source["n"] = source.clone()
+        # sorts between "n" and "n/a"
+        source["n-b"] = torch.zeros(2)
+        td = PersistentTensorDict.from_dict(
+            source, filename=tmp_path / "td.zarr", backend="zarr"
+        )
+        try:
+            for sub, ref in ((td, source), (td["n"], source["n"])):
+                for args in ((), (True,), (True, True)):
+                    orders = {tuple(sub.keys(*args)) for _ in range(20)}
+                    assert len(orders) == 1, args
+                    assert list(sub.keys(*args, sort=True)) == list(
+                        ref.keys(*args, sort=True)
+                    )
+                    for key, value in zip(sub.keys(*args), sub.values(*args)):
+                        assert (value == sub[key]).all(), key
+        finally:
+            td.close()
+
     @pytest.mark.parametrize(
         "data",
         [

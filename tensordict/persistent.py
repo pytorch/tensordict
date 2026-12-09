@@ -97,7 +97,7 @@ class _Visitor:
 
 
 class _PersistentTDKeysView(_TensorDictKeysView):
-    def __iter__(self):
+    def _iter(self):
         td = self.tensordict
         if self.include_nested:
             visitor = (
@@ -1024,16 +1024,19 @@ class _ZarrBackend(_PersistentBackend):
             return self.read_non_tensor(node)
         return node[...].tolist()
 
+    # zarr lists the members of a group in the order in which their reads
+    # complete: sort them by name at each level, as h5py lists them, so that
+    # keys() and values() give one order
     def keys(self, file):
-        return file.keys()
+        return sorted(file.keys())
 
     def groups(self, file):
         # one listing, instead of a lookup of each member
-        return file.groups()
+        return sorted(file.groups(), key=lambda item: item[0])
 
     def walk_keys(self, file):
-        for name, _ in file.members(max_depth=None):
-            yield name
+        names = (name for name, _ in file.members(max_depth=None))
+        yield from sorted(names, key=lambda name: name.split("/"))
 
     def contains(self, file, key) -> bool:
         return key in file
