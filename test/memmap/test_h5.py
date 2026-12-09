@@ -195,6 +195,23 @@ class TestH5Serialization:
         finally:
             td.close()
 
+    @pytest.mark.parametrize("key", ["n", ("n", "m")])
+    @pytest.mark.parametrize("method", ["set_at_", "update_at_"])
+    def test_nested_set_at_ellipsis_uses_batch_dimensions(self, nested_td, key, method):
+        # #3741: an Ellipsis in the index was read against each leaf, not
+        # the batch dims, so the write hit the wrong axes or raised
+        twin = _nested_source()
+        index = (..., 0)
+        value = TensorDict(y=torch.tensor(7.0))
+
+        if method == "set_at_":
+            assert nested_td.set_at_(key, value, index) is nested_td
+        else:
+            assert nested_td.update_at_({key: value}, index) is nested_td
+
+        twin[key][index] = value
+        assert (nested_td.to_tensordict() == twin).all()
+
     def test_nested_set_at_tensordict_wrapped_or_locked(self, nested_td):
         # #3732: the same through a tensorclass over the file, with a
         # dictionary of nested keys, and on a locked file
@@ -1062,6 +1079,24 @@ class TestH5Serialization:
         with pytest.raises(KeyError, match="key a already present"):
             h5td.rename_key_("nope", "a")
         assert set(h5td.keys(True, True)) == {"a", ("b", "c")}
+        h5td.close()
+
+    @pytest.mark.parametrize("key", [("n", "y", "z"), ("n", "y", "z", "w")])
+    @pytest.mark.parametrize("method", ["set", "set_", "setitem", "update"])
+    def test_set_key_through_leaf(self, tmp_path, key, method):
+        # a key that goes through a leaf raises the KeyError of TensorDict:
+        # the file raised an AttributeError (#3751)
+        td = TensorDict(n=TensorDict(y=torch.zeros(3), batch_size=[3]), batch_size=[3])
+        h5td = PersistentTensorDict.from_dict(td, filename=tmp_path / "file.h5")
+        with pytest.raises(KeyError, match="The entry y is already present"):
+            if method == "setitem":
+                h5td[key] = torch.ones(3)
+            elif method == "update":
+                h5td.update({key: torch.ones(3)})
+            else:
+                getattr(h5td, method)(key, torch.ones(3))
+        assert set(h5td.keys(True, True)) == {("n", "y")}
+        assert (h5td["n", "y"] == 0).all()
         h5td.close()
 
     def test_rename_key_overwrite_read_group(self, tmp_path):
@@ -3395,6 +3430,50 @@ class TestH5Indexing:
             assert (h5td.get(key) == expected.get(key)).all(), key
         assert h5td["s"] == b"a string!"
         assert h5td["f"] == 1
+
+    @pytest.mark.parametrize("method", ["set_at_", "update_at_"])
+    def test_write_with_broadcast_boolean_mask(self, tmp_path, method):
+        td = TensorDict(a=torch.zeros(3, 2, 4), batch_size=[3, 2])
+        mask = torch.tensor([[True, False], [False, True], [True, False]])
+        values = torch.arange(1.0, 13.0).reshape(3, 4)
+        expected = td["a"].clone()
+        expected[mask] = values
+        h5td = PersistentTensorDict.from_dict(td, filename=tmp_path / "file.h5")
+        try:
+            with pytest.warns(UserWarning, match="needs broadcasting"):
+                if method == "set_at_":
+                    h5td.set_at_("a", values, mask)
+                else:
+                    h5td.update_at_({"a": values}, mask)
+            torch.testing.assert_close(h5td["a"], expected)
+        finally:
+            h5td.close()
+
+    def test_write_with_broadcast_boolean_mask_value_shape(self, tmp_path):
+        # #3755: h5py wrote any value of the right size into the points of
+        # the expanded mask, and could not broadcast a value into them
+        td = TensorDict(a=torch.zeros(3, 2, 4), batch_size=[3, 2])
+        mask = torch.tensor([[True, False], [False, True], [True, False]])
+        h5td = PersistentTensorDict.from_dict(td, filename=tmp_path / "file.h5")
+        try:
+            with pytest.warns(UserWarning, match="needs broadcasting"):
+                with pytest.raises(RuntimeError):
+                    h5td.set_at_("a", torch.arange(1.0, 13.0).reshape(4, 3), mask)
+            torch.testing.assert_close(h5td["a"], td["a"])
+            values = torch.arange(1.0, 5.0)
+            expected = td["a"].clone()
+            expected[mask] = values
+            with pytest.warns(UserWarning, match="needs broadcasting"):
+                h5td.set_at_("a", values, mask)
+            torch.testing.assert_close(h5td["a"], expected)
+            # leading dims of size 1 are dropped, as in torch and numpy
+            values = torch.arange(1.0, 13.0).reshape(3, 4)
+            expected[mask] = values
+            with pytest.warns(UserWarning, match="needs broadcasting"):
+                h5td.set_at_("a", values.reshape(1, 3, 4), (mask,))
+            torch.testing.assert_close(h5td["a"], expected)
+        finally:
+            h5td.close()
 
     def test_h5_setitem_key_in_place(self, data):
         # h5td[key] = value writes into the existing array: the dtype of the

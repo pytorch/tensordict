@@ -1288,6 +1288,61 @@ class TestZarrIndexing:
         assert (ztd.get_at("a", mask) == 0).all()
         assert (ztd.get_at("a", 1) == td["a"][1]).all()
 
+    @pytest.mark.parametrize(
+        "write",
+        [
+            lambda ztd: ztd.set_at_("a", torch.zeros(5), 0),
+            lambda ztd: ztd.update_at_({"a": torch.zeros(5, 4)}, slice(0, 2)),
+            lambda ztd: ztd.__setitem__(
+                0, TensorDict({"a": torch.zeros(4, 5)}, batch_size=[4])
+            ),
+        ],
+        ids=["set_at_", "update_at_", "setitem"],
+    )
+    def test_write_at_too_large_raises(self, ztd_and_td, write):
+        # #3742: zarr cut a value larger than the selection to fit it
+        ztd, td = ztd_and_td
+        with pytest.raises(RuntimeError, match="Cannot write a value of shape"):
+            write(ztd)
+        assert (ztd["a"] == td["a"]).all()
+
+    def test_write_at_broadcasts(self, ztd_and_td):
+        ztd, td = ztd_and_td
+        ztd.set_at_("a", torch.tensor(-1.0), 0)
+        ztd.set_at_("a", torch.full((1, 4), -2.0), 1)
+        ztd.update_at_({"a": torch.full((4,), -3.0)}, slice(2, 3))
+        assert (ztd["a"][0] == -1).all()
+        assert (ztd["a"][1] == -2).all()
+        assert (ztd["a"][2] == -3).all()
+
+    @pytest.mark.parametrize(
+        "index,value",
+        [
+            (
+                (0, slice(None), torch.tensor([0, 1])),
+                -torch.arange(1.0, 7.0).view(3, 2),
+            ),
+            ((0, slice(None), torch.tensor([0, 1])), torch.tensor(-1.0)),
+            ((0, Ellipsis, torch.tensor([1, 3])), torch.tensor(-1.0)),
+            ((1, slice(None), [0, 2]), -torch.arange(1.0, 7.0).view(3, 2)),
+        ],
+        ids=["int-slice-tensor", "int-slice-tensor-0d", "int-ellipsis-0d", "list"],
+    )
+    def test_write_at_int_before_index_array(self, tmp_path, index, value):
+        # #3742: a shape check with numpy's selection shape (2, 3), where
+        # torch gives (3, 2), rejected these writes
+        td = TensorDict(
+            {"a": torch.arange(24, dtype=torch.float32).view(2, 3, 4)},
+            batch_size=[2, 3, 4],
+        )
+        ztd = td.to_zarr(tmp_path / "s.zarr")
+        td.set_at_("a", value, index)
+        ztd.set_at_("a", value, index)
+        assert (ztd["a"] == td["a"]).all()
+        td[index] = 0.0
+        ztd[index] = 0.0
+        assert (ztd["a"] == td["a"]).all()
+
     def test_setitem_index(self, ztd_and_td):
         ztd, td = ztd_and_td
         value = TensorDict(
@@ -1450,6 +1505,22 @@ class TestZarrWriteOps:
         assert "new" in ztd.keys()
         assert ztd["new"].shape == torch.Size([3, 4])
 
+    @pytest.mark.parametrize("key", [("b", "c", "z"), ("b", "c", "z", "w")])
+    @pytest.mark.parametrize("method", ["set", "set_", "setitem", "update"])
+    def test_set_key_through_leaf(self, ztd, key, method):
+        # a key that goes through a leaf raises the KeyError of TensorDict:
+        # the zarr store raised an AttributeError (#3751)
+        c = ztd["b", "c"].clone()
+        with pytest.raises(KeyError, match="The entry c is already present"):
+            if method == "setitem":
+                ztd[key] = torch.ones(3, 4)
+            elif method == "update":
+                ztd.update({key: torch.ones(3, 4)})
+            else:
+                getattr(ztd, method)(key, torch.ones(3, 4))
+        assert set(ztd.keys(True, True)) == {"a", ("b", "c")}
+        torch.testing.assert_close(ztd["b", "c"], c)
+
     def test_set_replace_warns(self, ztd):
         with pytest.warns(UserWarning, match="Replacing an array"):
             ztd.set("a", torch.rand(3, 4), inplace=False)
@@ -1543,6 +1614,40 @@ class TestZarrWriteOps:
             # every entry is as after the same call on a TensorDict
             assert twin.set_at_(key, value, index) is twin
             assert (td.to_tensordict() == twin).all()
+        finally:
+            td.close()
+
+    @pytest.mark.parametrize("key", ["n", ("n", "m")])
+    @pytest.mark.parametrize("method", ["set_at_", "update_at_"])
+    def test_nested_set_at_ellipsis_uses_batch_dimensions(self, nested_td, key, method):
+        # #3741: an Ellipsis in the index was read against each leaf, not
+        # the batch dims, so the write hit the wrong axes or raised
+        twin = _nested_source()
+        index = (..., 0)
+        value = TensorDict(y=torch.tensor(7.0))
+
+        if method == "set_at_":
+            assert nested_td.set_at_(key, value, index) is nested_td
+        else:
+            assert nested_td.update_at_({key: value}, index) is nested_td
+
+        twin[key][index] = value
+        assert (nested_td.to_tensordict() == twin).all()
+
+    def test_nested_set_at_ellipsis_uses_collection_rank(self, tmp_path):
+        # #3741: the same, at a key whose batch rank differs from the root's
+        twin = TensorDict(
+            n=TensorDict(y=torch.zeros(2, 3, 4), batch_size=[2, 3]),
+            batch_size=[2],
+        )
+        value = TensorDict(y=torch.full((2, 4), 7.0), batch_size=[2])
+        td = PersistentTensorDict.from_dict(
+            twin, filename=tmp_path / "set_at.zarr", backend="zarr"
+        )
+        try:
+            td.set_at_("n", value, (..., 0))
+            twin["n"][..., 0] = value
+            torch.testing.assert_close(td["n", "y"], twin["n", "y"])
         finally:
             td.close()
 

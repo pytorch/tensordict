@@ -28,6 +28,7 @@ from tensordict._base.unsupported import (
     _NoVmap,
 )
 from tensordict._deprecation import deprecated
+from tensordict._indexing import convert_ellipsis_to_idx
 from tensordict._td import (
     _TensorDictKeysView,
     _unravel_key_to_tuple,
@@ -50,6 +51,7 @@ from tensordict.memmap import MemoryMappedTensor
 from tensordict.utils import (
     _as_context_manager,
     _cache_while_locked,
+    _getitem_batch_size,
     _is_unbatched,
     _LOCK_ERROR,
     _NUMPY_TO_TORCH_DTYPE_DICT,
@@ -427,6 +429,16 @@ class _H5Backend(_PersistentBackend):
                     "tensordict will cast the entire array in memory and index it using the mask. "
                     "This is suboptimal and may lead to performance issue."
                 )
+                if not isinstance(idx, tuple):
+                    idx = (idx,)
+                # h5py writes any value of the right size into the points that
+                # the expanded mask selects: give it the selection's shape
+                shape = np.broadcast_to(np.empty((), dtype=bool), node.shape)[idx].shape
+                value = torch.as_tensor(value)
+                if value.ndim > len(shape):
+                    # as in torch and numpy, drop leading dims of size 1
+                    value = value.reshape(value.shape[value.ndim - len(shape) :])
+                value = value.broadcast_to(shape)
                 idx = tuple(
                     (
                         expand_right(torch.as_tensor(_idx), node.shape).numpy()
@@ -842,6 +854,28 @@ class _ZarrBackend(_PersistentBackend):
             except Exception:
                 raise err
 
+    @staticmethod
+    def _check_fits(node, idx, value) -> None:
+        # zarr cuts a value that is larger than the selection to fit it,
+        # where numpy, h5py and torch raise.
+        try:
+            target = tuple(_getitem_batch_size(torch.Size(node.shape), idx))
+        except Exception:
+            # an index torch cannot apply: the write below handles it
+            return
+        shape = value_shape = tuple(getattr(value, "shape", ()))
+        while len(shape) > len(target) and shape[0] == 1:
+            shape = shape[1:]
+        try:
+            fits = np.broadcast_shapes(shape, target) == target
+        except ValueError:
+            fits = False
+        if not fits:
+            raise RuntimeError(
+                f"Cannot write a value of shape {value_shape} into a "
+                f"selection of shape {target}."
+            )
+
     def write_at(self, node, idx, value) -> None:
         idx = self._normalize_index(idx)
         if (
@@ -854,6 +888,7 @@ class _ZarrBackend(_PersistentBackend):
             raw_value = json.loads(value.payload)
             if isinstance(raw_value, str):
                 value = raw_value
+        self._check_fits(node, idx, value)
         try:
             node[idx] = value
         except (TypeError, IndexError, ValueError) as err:
@@ -2630,6 +2665,11 @@ class PersistentTensorDict(
                 if len(subkey):
                     target_td.set_at_(subkey, value, idx)
                 else:
+                    if isinstance(idx, tuple) and any(
+                        item is Ellipsis for item in idx[:-1]
+                    ):
+                        # Resolve batch axes before writing individual leaves.
+                        idx = convert_ellipsis_to_idx(idx, target_td.batch_size)
                     target_td.update_at_(value, idx=idx)
 
             return self
@@ -2718,7 +2758,13 @@ class PersistentTensorDict(
                 non_blocking=non_blocking,
             )
         elif key[0] in self.keys():
-            self._get_str(key[0], NO_DEFAULT)._set_tuple(
+            td = self._get_str(key[0], NO_DEFAULT)
+            if not is_tensor_collection(td):
+                # a key that goes through a leaf: same error as TensorDict
+                raise KeyError(
+                    f"The entry {key[0]} is already present in tensordict {self}."
+                )
+            td._set_tuple(
                 key[1:],
                 value,
                 inplace=inplace,
