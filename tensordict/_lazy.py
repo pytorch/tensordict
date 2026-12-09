@@ -63,6 +63,7 @@ from tensordict.base import (
     _empty_misfit,
     _has_lazy_stack,
     _is_leaf_nontensor,
+    _is_leaf_written,
     _is_tensor_collection,
     _keep,
     _KeyThroughLeafError,
@@ -604,7 +605,7 @@ def _raise_if_update_fails(
                 default=None,
                 filter_empty=True,
                 named=True,
-                is_leaf=_is_leaf_nontensor,
+                is_leaf=_is_leaf_written,
             )
     # the copy of a member raises first at a leaf that requires grad
     if grad:

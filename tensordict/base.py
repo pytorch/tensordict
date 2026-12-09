@@ -10129,8 +10129,15 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     if is_leaf is _is_leaf_written and _others[0] is None:
                         # a walk of update_, which has one other tensordict
                         nested_fn = _skip_non_tensor_dest(fn)
+                    # A stand-in with no entries pairs every leaf below with
+                    # the default (#3630). update_ keeps the non-tensor entries
+                    # of the parent, which _skip_non_tensor_dest skips (#3605).
                     _others = [
-                        self.empty(recurse=True) if _other is None else _other
+                        (
+                            self.empty(recurse=is_leaf is _is_leaf_written)
+                            if _other is None
+                            else _other
+                        )
                         for _other in _others
                     ]
                 else:

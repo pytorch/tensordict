@@ -9601,6 +9601,21 @@ class TestLazyStackedTensorDict:
             td.update_(source)
         assert (members[0]["a"] == 1).all()
 
+    def test_update__rejected_non_tensor_missing_node(self):
+        # #3630: a non-tensor entry under a node that a member lacks, which
+        # update_ of that member skips, does not raise before the copy does
+        td = lazy_stack(
+            [TensorDict(text="x"), TensorDict(text="y", obs=torch.zeros(3))]
+        )
+        source = lazy_stack(
+            [
+                TensorDict(text="a", next=TensorDict(text="b")),
+                TensorDict(text="c", obs=torch.zeros(4)),
+            ]
+        )
+        with pytest.raises(RuntimeError, match="must match the size of tensor"):
+            td.update_(source)
+
     @pytest.mark.parametrize("stack_dim", [0, 1])
     @pytest.mark.parametrize("kind", ["dense", "tensorclass", "typed", "h5"])
     def test_update__broadcast_nested_lazy(self, stack_dim, kind, tmp_path):
