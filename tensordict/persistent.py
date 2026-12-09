@@ -1025,18 +1025,30 @@ class _ZarrBackend(_PersistentBackend):
         return node[...].tolist()
 
     # zarr lists the members of a group in the order in which their reads
-    # complete: sort them by name at each level, as h5py lists them, so that
-    # keys() and values() give one order
+    # complete, unless the listing comes from consolidated metadata: sort them
+    # by name at each level, as h5py lists them, so that keys() and values()
+    # give one order
+    @staticmethod
+    def _consolidated(file) -> bool:
+        metadata = getattr(file, "metadata", None)
+        return getattr(metadata, "consolidated_metadata", None) is not None
+
     def keys(self, file):
+        if self._consolidated(file):
+            return file.keys()
         return sorted(file.keys())
 
     def groups(self, file):
         # one listing, instead of a lookup of each member
+        if self._consolidated(file):
+            return file.groups()
         return sorted(file.groups(), key=lambda item: item[0])
 
     def walk_keys(self, file):
         names = (name for name, _ in file.members(max_depth=None))
-        yield from sorted(names, key=lambda name: name.split("/"))
+        if not self._consolidated(file):
+            names = sorted(names, key=lambda name: name.split("/"))
+        yield from names
 
     def contains(self, file, key) -> bool:
         return key in file

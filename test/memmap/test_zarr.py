@@ -160,6 +160,27 @@ class TestZarrRoundTrip:
         finally:
             td.close()
 
+    def test_keys_consolidated_order(self, tmp_path):
+        # #3749: a file opened read-only lists its keys from consolidated
+        # metadata, in one order already: keys() keeps zarr's order there
+        names = ["B", "a", "Z", "a-b", "1", "10", "2"]
+        source = TensorDict(
+            {k: torch.full((2,), float(i)) for i, k in enumerate(names)},
+            batch_size=[2],
+        )
+        source["n"] = source.clone()
+        path = tmp_path / "td.zarr"
+        PersistentTensorDict.from_dict(source, filename=path, backend="zarr").close()
+        root = zarr.open_group(str(path), mode="r")
+        td = PersistentTensorDict(filename=path, backend="zarr", mode="r")
+        try:
+            for sub, group in ((td, root), (td["n"], root["n"])):
+                assert list(sub.keys()) == list(group.keys())
+                for key, value in zip(sub.keys(), sub.values()):
+                    assert (value == sub[key]).all(), key
+        finally:
+            td.close()
+
     @pytest.mark.parametrize(
         "data",
         [
