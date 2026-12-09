@@ -878,6 +878,16 @@ class _ZarrBackend(_PersistentBackend):
 
     def write_at(self, node, idx, value) -> None:
         idx = self._normalize_index(idx)
+        if (
+            isinstance(value, _ZarrNonTensorPayload)
+            and value.encoding == "json"
+            and self.node_dtype(node).kind in ("T", "U", "O")
+            and self._non_tensor_marker(node) is None
+        ):
+            # A native string column stores the text directly.
+            raw_value = json.loads(value.payload)
+            if isinstance(raw_value, str):
+                value = raw_value
         self._check_fits(node, idx, value)
         try:
             node[idx] = value
