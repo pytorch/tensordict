@@ -6870,8 +6870,8 @@ class TestTensorDictParams:
 
     @pytest.mark.parametrize("locked", [False, True])
     def test_load_state_dict_assign_raises_registered_buffer(self, locked):
-        # #3683: a value for a buffer added with register_buffer raises after
-        # the leaves were assigned. They are registered, and the buffer stays.
+        # #3683, #3774: a value for a buffer added with register_buffer loads
+        # with the leaves. They are registered, and the buffer stays a buffer.
         params = TensorDictParams(TensorDict(a=torch.zeros(2), b=torch.zeros(2)))
         params.register_buffer("stats", torch.zeros(2))
         module = self._parent(params)
@@ -6883,15 +6883,14 @@ class TestTensorDictParams:
             "params.b": torch.ones(2),
             "params.stats": torch.ones(2),
         }
-        with pytest.raises((KeyError, RuntimeError)):
-            module.load_state_dict(state_dict, assign=True)
+        module.load_state_dict(state_dict, assign=True)
         named = dict(module.named_parameters())
         assert list(named) == ["params.a", "params.b"]
         for key in ("a", "b"):
             assert params.get(key) is named["params." + key]
             assert (params.detach().get(key) == params.get(key)).all()
         assert [name for name, _ in module.named_buffers()] == ["params.stats"]
-        assert (params.stats == 0).all()
+        assert (params.stats == 1).all()
         good = {"params.a": torch.full((2,), 2.0), "params.b": torch.full((2,), 2.0)}
         module.load_state_dict(good)
         assert (params["a"] == 2).all() and (params["b"] == 2).all()
@@ -6902,7 +6901,8 @@ class TestTensorDictParams:
     def test_load_state_dict_assign_raises_first_entry(self, locked, leaves):
         # #3683: when the first entry raises, nothing was assigned, and the
         # module is as it was: the same tensors under the same names, with the
-        # entries that register_buffer and register_parameter added.
+        # entries that register_buffer and register_parameter added. Without
+        # leaves, the value for the added buffer loads instead (#3774).
         content = {"a": torch.zeros(2), "b": torch.zeros(2)} if leaves else {}
         params = TensorDictParams(TensorDict(content))
         params.register_buffer("stats", torch.zeros(2))
@@ -6923,8 +6923,12 @@ class TestTensorDictParams:
             }
         else:
             state_dict = {"params.stats": torch.ones(2)}
-        with pytest.raises((KeyError, RuntimeError)):
+        if leaves:
+            with pytest.raises((KeyError, RuntimeError)):
+                module.load_state_dict(state_dict, assign=True)
+        else:
             module.load_state_dict(state_dict, assign=True)
+            buffers[0] = ("stats", state_dict["params.stats"])
         for before, after in (
             (parameters, list(params._parameters.items())),
             (buffers, list(params._buffers.items())),
@@ -6933,9 +6937,108 @@ class TestTensorDictParams:
             assert all(old is new for (_, old), (_, new) in zip(before, after))
         assert params._non_persistent_buffers_set == {"scratch"}
         assert all(params.get(key) is params._parameters[key] for key in content)
-        assert (params.stats == 0).all()
+        assert (params.stats == (0 if leaves else 1)).all()
         if locked:
             assert params.detach() is detached
+
+    @staticmethod
+    def _registered_entries(module, leaves, kind, value):
+        # The leaf a, then a buffer, a parameter and an attribute parameter
+        # that are not leaves of the tensordict.
+        if leaves:
+            module.register_parameter("a", nn.Parameter(torch.zeros(3)))
+        if kind == "buffer":
+            module.register_buffer("x", value)
+        elif kind == "parameter":
+            module.register_parameter("x", nn.Parameter(value, requires_grad=False))
+        else:
+            module.x = nn.Parameter(value)
+
+    @staticmethod
+    def _loaded(module, state_dict):
+        # What a load leaves in the module, to compare with a plain nn.Module.
+        return [
+            (name, type(val), val.requires_grad, val.tolist(), val.data_ptr() == ptr)
+            for named in (module.named_parameters(), module.named_buffers())
+            for name, val in named
+            for ptr in [state_dict[name].data_ptr()]
+        ]
+
+    @pytest.mark.parametrize("value", ["tensor", "parameter"])
+    @pytest.mark.parametrize("strict", [True, False])
+    @pytest.mark.parametrize("locked", [False, True])
+    @pytest.mark.parametrize("leaves", [True, False])
+    @pytest.mark.parametrize("kind", ["buffer", "parameter", "attribute"])
+    def test_load_state_dict_assign_registered_entry(
+        self, kind, leaves, locked, strict, value
+    ):
+        # #3774: a value for an entry that register_buffer, register_parameter
+        # or attribute assignment added loads with assign=True, as on a plain
+        # nn.Module, with leaves and without: it used to raise KeyError.
+        params = TensorDictParams(
+            TensorDict(a=torch.zeros(3)) if leaves else TensorDict()
+        )
+        self._registered_entries(params, False, kind, torch.zeros(2))
+        plain = nn.Module()
+        self._registered_entries(plain, leaves, kind, torch.zeros(2))
+        if locked:
+            params.lock_()
+        results = []
+        for owner in (plain, params):
+            state_dict = {"params.x": torch.full((2,), 9.0)}
+            if leaves:
+                state_dict["params.a"] = torch.full((3,), 2.0)
+            if value == "parameter":
+                state_dict = {k: nn.Parameter(v) for k, v in state_dict.items()}
+            module = self._parent(owner)
+            result = module.load_state_dict(state_dict, strict=strict, assign=True)
+            assert result.missing_keys == result.unexpected_keys == []
+            results.append(self._loaded(module, state_dict))
+        assert results[1] == results[0]
+        assert (params.x == 9).all()
+        assert params.is_locked is locked
+        if leaves:
+            assert params.get("a") is params._parameters["a"]
+            assert (params["a"] == 2).all()
+        # The entry is kept: a second load sees it.
+        result = module.load_state_dict(
+            {k: v.detach() + 1 for k, v in state_dict.items()}, assign=True
+        )
+        assert result.missing_keys == result.unexpected_keys == []
+        assert (params.x == 10).all()
+
+    @pytest.mark.parametrize("strict", [True, False])
+    def test_load_state_dict_assign_registered_entry_partial(self, strict):
+        # #3774: without leaves, a value for one registered entry loads it and
+        # keeps the other one, which is a missing key, as on a plain nn.Module.
+        results = []
+        for owner in (TensorDictParams(TensorDict()), nn.Module()):
+            owner.register_buffer("x", torch.zeros(2))
+            owner.register_parameter("w", nn.Parameter(torch.zeros(2)))
+            module = self._parent(owner)
+            state_dict = {"params.w": torch.full((2,), 4.0)}
+            if strict:
+                with pytest.raises(
+                    RuntimeError,
+                    match=r'Missing key\(s\) in state_dict: "params.x"\. $',
+                ):
+                    module.load_state_dict(state_dict, assign=True)
+            else:
+                result = module.load_state_dict(state_dict, strict=False, assign=True)
+                assert result.missing_keys == ["params.x"]
+                assert result.unexpected_keys == []
+            results.append(
+                [
+                    (name, type(val), val.tolist())
+                    for named in (module.named_parameters(), module.named_buffers())
+                    for name, val in named
+                ]
+            )
+        assert results[0] == results[1]
+        assert results[0] == [
+            ("params.w", nn.Parameter, [4.0, 4.0]),
+            ("params.x", torch.Tensor, [0.0, 0.0]),
+        ]
 
     @pytest.mark.parametrize("locked", [False, True])
     def test_load_state_dict_assign_raises_swap(self, locked):
