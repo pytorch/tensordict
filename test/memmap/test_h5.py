@@ -3814,8 +3814,12 @@ class TestH5Indexing:
         with h5py.File(tmp_path / "ordered.h5", "w", track_order=True) as f:
             for key in "cab":
                 f[key] = np.zeros(2, dtype=np.float32)
+        with h5py.File(tmp_path / "ordered.h5", "r") as f:
+            file_order = list(f.keys())
         h5td = PersistentTensorDict.from_h5(tmp_path / "ordered.h5")
-        assert list(h5td.keys()) == ["c", "a", "b"]
+        # without sort, the keys keep the order h5py lists them in, which
+        # depends on the h5py version
+        assert list(h5td.keys()) == file_order
         assert list(h5td.keys(sort=True)) == ["a", "b", "c"]
         assert list(h5td.keys(True, True, sort=True)) == ["a", "b", "c"]
         h5td.close()
