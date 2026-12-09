@@ -506,6 +506,44 @@ def test_lazy_write_at_slice_ragged_dim_compiles_unchanged():
     ]
 
 
+@pytest.mark.parametrize("source", ["tensorclass", "decorated"])
+@pytest.mark.parametrize("case", ["dense", "ragged_expanded"])
+def test_lazy_update_at_tensorclass_compile_boundary(source, case):
+    # #3561: the eager ragged broadcast of a tensorclass value must leave the
+    # compiled call unchanged (it still needs the leading size-1 dim, #3562)
+    if source == "tensorclass":
+
+        class Value(TensorClass):
+            a: torch.Tensor
+
+    else:
+
+        @tensorclass
+        class Value:
+            a: torch.Tensor
+
+    sizes = (2, 2, 2) if case == "dense" else (2, 3, 1)
+    ls = lazy_stack([TensorDict(a=torch.zeros(n, 2), batch_size=[n]) for n in sizes])
+    value = Value(a=torch.ones(2), batch_size=[])
+    if case == "ragged_expanded":
+        value = value.unsqueeze(0)
+    ptrs = [td["a"].data_ptr() for td in ls.tensordicts]
+    source_leaf = value.a
+
+    def write(ls, value):
+        return ls.update_at_(value, 0)
+
+    compiled = torch.compile(write, fullgraph=True, backend="eager")
+    assert compiled(ls, value) is ls
+
+    for i, td in enumerate(ls.tensordicts):
+        expected = float(i == 0)
+        torch.testing.assert_close(td["a"], torch.full_like(td["a"], expected))
+    assert [td["a"].data_ptr() for td in ls.tensordicts] == ptrs
+    assert value.a is source_leaf
+    torch.testing.assert_close(value.a, torch.ones_like(value.a))
+
+
 @pytest.mark.parametrize(
     "write",
     [

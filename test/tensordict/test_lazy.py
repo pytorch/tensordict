@@ -31,6 +31,7 @@ from tensordict import (
     PersistentTensorDict,
     set_printoptions,
     TensorClass,
+    tensorclass,
     TensorDict,
     TypedTensorDict,
     UnbatchedTensor,
@@ -1256,6 +1257,101 @@ class TestLazyStackedTensorDict:
         for i, td in enumerate(ls.tensordicts):
             assert (td["a"] == float(i in written)).all()
             assert (td["n", "b"] == float(nested and i in written)).all()
+
+    @pytest.mark.parametrize(
+        "index,written",
+        [
+            (0, [0]),
+            (-1, [2]),
+            (torch.tensor(0), [0]),
+            (slice(0, 2), [0, 1]),
+            (slice(None), [0, 1, 2]),
+            ([0, 2], [0, 2]),
+            (torch.tensor([True, False, True]), [0, 2]),
+        ],
+    )
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("source", ["tensorclass", "decorated"])
+    def test_ragged_update_at_tensorclass_keeps_ragged_dim(
+        self, index, written, nested, source
+    ):
+        # #3561: a tensorclass value without the ragged dim that the index
+        # keeps raised instead of being broadcast like a TensorDict value
+        ls = lazy_stack(
+            [
+                TensorDict(
+                    a=torch.zeros(n, 2),
+                    n=TensorDict(b=torch.zeros(n), batch_size=[n]),
+                    batch_size=[n],
+                )
+                for n in (2, 3, 1)
+            ]
+        )
+        if nested:
+            value = TensorDict(
+                a=torch.ones(2),
+                n=TensorDict(b=torch.ones(()), batch_size=[]),
+                batch_size=[],
+            )
+        else:
+            value = TensorDict(a=torch.ones(2), batch_size=[])
+        base = TensorClass if source == "tensorclass" else object
+        if nested:
+
+            class Value(base):
+                a: torch.Tensor
+                n: TensorDict
+        else:
+
+            class Value(base):
+                a: torch.Tensor
+
+        cls = tensorclass(Value) if source == "decorated" else Value
+        value = cls.from_tensordict(value)
+        leaves = [dict(td.items(True, True)) for td in ls.tensordicts]
+        ls.update_at_(value, index)
+        for i, td in enumerate(ls.tensordicts):
+            assert (td["a"] == float(i in written)).all()
+            assert (td["n", "b"] == float(nested and i in written)).all()
+            for key, leaf in td.items(True, True):
+                assert leaf is leaves[i][key]
+
+    @pytest.mark.parametrize("case", ["metadata", "dtype", "shape", "grad"])
+    def test_ragged_update_at_tensorclass_rejected_without_writes(self, case):
+        # #3561: a tensorclass value that cannot be broadcast raises before
+        # any member is written
+        class Value(TensorClass):
+            a: torch.Tensor
+
+        class WithMetadata(TensorClass):
+            a: torch.Tensor
+            label: str
+
+        sizes = (2, 3, 1)
+        ls = lazy_stack(
+            [
+                TensorDict(
+                    a=torch.zeros(n, 3 if case == "shape" and i == 2 else 2),
+                    batch_size=[n],
+                )
+                for i, n in enumerate(sizes)
+            ]
+        )
+        leaf = torch.ones(
+            2,
+            dtype=torch.float64 if case == "dtype" else torch.float32,
+            requires_grad=case == "grad",
+        )
+        value = (
+            WithMetadata(a=leaf, label="keep") if case == "metadata" else Value(a=leaf)
+        )
+        with pytest.raises(RuntimeError, match="expanded size of the tensor"):
+            ls.update_at_(value, slice(None))
+        for td in ls.tensordicts:
+            assert (td["a"] == 0).all()
+        assert value.a is leaf
+        if case == "metadata":
+            assert value.label == "keep"
 
     def test_ragged_update_at_keeps_ragged_dim_keys_and_two_dims(self):
         # #3528: keys_to_update writes only the selected leaf, and a stack
