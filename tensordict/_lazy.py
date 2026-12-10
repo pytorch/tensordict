@@ -5349,6 +5349,23 @@ class LazyStackedTensorDict(TensorDictBase):
             input_dict_or_td = TensorDict.from_dict(
                 input_dict_or_td, batch_dims=self.batch_dims
             )
+        if (
+            # tensordicts skip the checks below: Dynamo answers isinstance
+            # from the type it guards, and adds no guard
+            not isinstance(input_dict_or_td, TensorDictBase)
+            and getattr(type(input_dict_or_td), "_is_tensorclass", False)
+        ):
+            # a read of a lazy stack of tensorclasses holds the members in its
+            # tensordict: write it as update_ on the tensorclass does (#3822).
+            # Compiled code is left as is: the check of the members would
+            # guard on their identity.
+            inner = input_dict_or_td._tensordict
+            if (
+                isinstance(inner, LazyStackedTensorDict)
+                and not is_compiling()
+                and _reorders_members(inner.tensordicts, self.tensordicts)
+            ):
+                input_dict_or_td = inner
         reorders = isinstance(
             input_dict_or_td, LazyStackedTensorDict
         ) and _reorders_members(input_dict_or_td.tensordicts, self.tensordicts)
