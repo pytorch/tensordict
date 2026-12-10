@@ -3841,6 +3841,27 @@ def _value_at_new_dim(td: TensorDictBase, value):
     return value.expand(batch_size)[0]
 
 
+def _value_at_batch_size(value: TensorDictBase, batch_size: torch.Size):
+    """Return ``value``, a tensor collection of batch size ``[]``, broadcast to ``batch_size``.
+
+    The tensors are expanded. A ``NonTensorData`` entry stays a
+    ``NonTensorData`` that holds its data for every element, as a value of
+    batch size ``batch_size`` would: ``expand`` makes it a ``NonTensorStack``,
+    which a write at an index pads with ``None`` (#3819).
+    """
+    from tensordict.tensorclass import NonTensorData
+
+    result = value.expand(batch_size)
+    # the expanded tree is new: unlock it for the writes if it is locked
+    # (expand keeps a lock), and the with block locks it again
+    with result.unlock_():
+        for key, item in value.items(True, True, is_leaf=_is_leaf_nontensor):
+            if isinstance(item, NonTensorData):
+                # NonTensorData.empty keeps the data (as in _expand_to_match_shape)
+                result.set(key, item.empty(batch_size=[*batch_size, *item.batch_size]))
+    return result
+
+
 def _flatten_nested_dicts(source: dict) -> dict:
     """Return ``source`` with the entries of its nested dicts under nested keys."""
     result = {}
@@ -4473,16 +4494,21 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     # try to expand on the left (broadcasting)
                     value = value.expand(indexed_bs)
                 else:
+                    source = value
                     try:
                         # copy and change batch_size if can't be expanded
                         value = value.copy()
                         value.batch_size = indexed_bs
                     except RuntimeError as err:
-                        raise RuntimeError(
-                            f"indexed destination TensorDict batch size is {indexed_bs} "
-                            f"(batch_size = {self.batch_size}, index={index}), "
-                            f"which differs from the source batch size {value.batch_size}"
-                        ) from err
+                        if source.batch_dims:
+                            raise RuntimeError(
+                                f"indexed destination TensorDict batch size is {indexed_bs} "
+                                f"(batch_size = {self.batch_size}, index={index}), "
+                                f"which differs from the source batch size {value.batch_size}"
+                            ) from err
+                        # a value of batch size [] is written to every element,
+                        # as a tensor is (#3820)
+                        value = _value_at_batch_size(source, indexed_bs)
 
             keys = set(self.keys())
             subtd = None
