@@ -250,9 +250,35 @@ _SELF_NESTING_ERROR = (
 _UNDO_ON_ERROR_OPS = frozenset({"to_module", "lock_", "unlock_"})
 
 # The dtypes that _clone_recurse clones one leaf at a time: adding a number
-# turns a bool leaf into an integer one. A set, because the test runs once per
-# leaf and looking up torch.bool there costs more than the membership test.
-_CLONE_PER_LEAF_DTYPES = frozenset((torch.bool,))
+# turns a bool leaf into an integer one, and torch has no add for the other
+# dtypes, on CPU or CUDA, so the add raised NotImplementedError (#3818). A set,
+# because the test runs once per leaf and looking up torch.bool there costs more
+# than the membership test.
+_CLONE_PER_LEAF_DTYPES = frozenset(
+    (
+        torch.bool,
+        torch.uint16,
+        torch.uint32,
+        torch.uint64,
+        torch.float8_e4m3fn,
+        torch.float8_e4m3fnuz,
+        torch.float8_e5m2,
+        torch.float8_e5m2fnuz,
+        torch.float8_e8m0fnu,
+        torch.float4_e2m1fn_x2,
+        torch.bits1x8,
+        torch.bits2x4,
+        torch.bits4x2,
+        torch.bits8,
+        torch.bits16,
+    )
+)
+# While torch.compile or torch.export traces a clone, only bool leaves are
+# cloned one at a time, as before #3818: Inductor makes its own add for the uint
+# dtypes and most float8 ones, so such a compiled clone works, and it keeps its
+# graph. is_compiling() runs once per clone, and Dynamo reads it already while
+# it traces a clone, so the test adds no guard.
+_CLONE_PER_LEAF_DTYPES_TRACED = frozenset((torch.bool,))
 
 _GET_DEFAULTS_TO_NONE_REPLACEMENT = "td[key] to raise a KeyError for a missing key"
 
@@ -10986,11 +11012,14 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         foreach_vals = {}
         all_float = True
         iter_vals = {}
+        per_leaf = (
+            _CLONE_PER_LEAF_DTYPES_TRACED if is_compiling() else _CLONE_PER_LEAF_DTYPES
+        )
         for key, val in zip(keys, vals):
             if (
                 type(val) is torch.Tensor
                 and not val.requires_grad
-                and (dtype := val.dtype) not in _CLONE_PER_LEAF_DTYPES
+                and (dtype := val.dtype) not in per_leaf
             ):
                 foreach_vals[key] = val
                 if all_float and not dtype.is_floating_point:

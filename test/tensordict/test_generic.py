@@ -929,6 +929,64 @@ class TestGeneric:
         (grad,) = torch.autograd.grad(clone["leaf"].sum(), leaf)
         assert (grad == 1).all()
 
+    @pytest.mark.parametrize(
+        "dtype",
+        [
+            torch.uint16,
+            torch.uint32,
+            torch.uint64,
+            torch.float8_e4m3fn,
+            torch.float8_e4m3fnuz,
+            torch.float8_e5m2,
+            torch.float8_e5m2fnuz,
+            torch.float8_e8m0fnu,
+            torch.float4_e2m1fn_x2,
+            torch.bits1x8,
+            torch.bits2x4,
+            torch.bits4x2,
+            torch.bits8,
+            torch.bits16,
+        ],
+    )
+    @pytest.mark.parametrize("device", get_available_devices())
+    def test_clone_device_dtypes_without_add(self, dtype, device):
+        # #3818: the clone of a tensordict that has a device raised
+        # NotImplementedError for a leaf of a dtype that torch cannot add to
+        int_dtype = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}[
+            dtype.itemsize
+        ]
+        bits = torch.arange(6, dtype=int_dtype, device=device)
+        x = bits.view(dtype)
+        f32 = torch.tensor([-0.0, 0.0, 1.0, 2.0, 3.0, 4.0], device=device)
+
+        @tensorclass
+        class Data:
+            x: torch.Tensor
+
+        def make():
+            return TensorDict(x=x, f32=f32, batch_size=[6], device=device)
+
+        nested = TensorDict(n=make(), batch_size=[6], device=device)
+        stack = lazy_stack([make(), make()])
+        tc = Data(x=x, batch_size=[6], device=device)
+        for clone in (
+            make().clone(),
+            deepcopy(make()),
+            torch.clone(make()),
+            nested.clone()["n"],
+            stack.clone()[1],
+        ):
+            assert clone.device == torch.device(device)
+            assert clone["x"] is not x
+            assert clone["x"].dtype == dtype
+            assert clone["x"].data_ptr() != x.data_ptr()
+            assert torch.equal(clone["x"].view(int_dtype), bits)
+            # the floating leaf is cloned as without the other leaf (#3581)
+            assert torch.signbit(clone["f32"]).tolist()[:2] == [True, False]
+        tc_clone = tc.clone()
+        assert tc_clone.x.dtype == dtype
+        assert torch.equal(tc_clone.x.view(int_dtype), bits)
+
     @pytest.mark.skipif(
         is_npu_available(), reason="torch.nested_tensor is not adapted on NPU currently"
     )
