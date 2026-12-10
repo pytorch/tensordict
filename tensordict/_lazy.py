@@ -4487,7 +4487,15 @@ class LazyStackedTensorDict(TensorDictBase):
     # so a new key goes only into the members that the index touches.
     def _setitem_index(self, index: IndexType, value: Any) -> None:
         if is_tensor_collection(value) or isinstance(value, dict):
-            indexed_bs = _getitem_batch_size(self.batch_size, index)
+            try:
+                indexed_bs = _getitem_batch_size(self.batch_size, index)
+            except ValueError as err:
+                # a slice of a ragged dim, in eager mode only: under Dynamo,
+                # _slice_length gives it the length 0
+                if -1 not in self.batch_size or is_non_tensor(self):
+                    raise
+                self._setitem_ragged(index, value, err)
+                return
             if isinstance(value, dict):
                 value = TensorDict._new_unsafe(
                     value, batch_size=indexed_bs, device=self.device
@@ -4521,6 +4529,69 @@ class LazyStackedTensorDict(TensorDictBase):
                 td[mask.select(self.stack_dim, member)] = value
         else:
             _set_at_each_key(self, value, index)
+
+    def _setitem_ragged(self, index: IndexType, value: Any, err: ValueError) -> None:
+        """Writes ``value`` at an ``index`` that slices a ragged dim, for :meth:`_setitem_index`.
+
+        Each member takes its piece as ``member[member_index] = piece``
+        (``member[:]`` for a whole member), a dict only if an int indexes the
+        stack dim. Unless every piece of a tensor collection has the rows that
+        its member selects, and every tensor leaf of the member takes the leaf
+        of the piece, ``err`` is raised before any member is written. An error
+        while writing (a dict leaf that does not fit, a leaf that requires
+        grad) also raises ``err``, and keeps what the members wrote before it,
+        as the member route does.
+        """
+        try:
+            if isinstance(value, dict):
+                # one member takes the dict, as ls.tensordicts[i][rest] = value
+                split = self._split_index(index)
+                if split.kind != _MEMBER:
+                    raise err
+                ((member, member_index, _),) = split.parts
+                plan = [(member, member_index, value)]
+            else:
+                indexed_bs = _ragged_getitem_batch_size(self.batch_size, index)
+                lead = len(indexed_bs) - value.batch_dims
+                if lead < 0 or -1 in indexed_bs[:lead]:
+                    raise err
+                # the value gives the size of each ragged dim
+                target = indexed_bs[:lead] + torch.Size(
+                    value_size if size == -1 else size
+                    for size, value_size in zip(indexed_bs[lead:], value.batch_size)
+                )
+                if value.batch_size != target:
+                    # expand would turn a NonTensorData into a NonTensorStack
+                    if value._has_non_tensor:
+                        raise err
+                    value = value.expand(target)
+                plan = []
+                for member, member_index, piece in self._split_value(index, value):
+                    td = self.tensordicts[member]
+                    if member_index is not None:
+                        td = td[member_index]
+                    if piece.batch_size != td.batch_size:
+                        raise err
+                    for key, leaf in piece.items(True, True):
+                        dest = td._get_tuple(_unravel_key_to_tuple(key), None)
+                        if isinstance(dest, Tensor) and isinstance(leaf, Tensor):
+                            # the shape check of the write, on the meta device
+                            torch.empty(dest.shape, device="meta")[...] = torch.empty(
+                                leaf.shape, device="meta"
+                            )
+                    plan.append((member, member_index, piece))
+            # a locked member would write its keys, then raise on a new one
+            if any(self.tensordicts[member].is_locked for member, _, _ in plan):
+                raise err
+        except Exception:
+            raise err from None
+        try:
+            for member, member_index, piece in plan:
+                if member_index is None:
+                    member_index = slice(None)
+                self._setitem_member(member, member_index, piece)
+        except Exception as write_error:
+            raise err from write_error
 
     def _mask_covers_stack_dim(self, index: IndexType, value: Any) -> bool:
         """Whether ``index`` is a boolean mask of the leading batch dims, the stack dim included, ``value`` a number or a 0-dim tensor, and the members share their keys."""
