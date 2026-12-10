@@ -5798,6 +5798,24 @@ class TestLazyStackedTensorDict:
         assert [m["a"].data_ptr() for m in t.tensordicts] == ptrs
 
     @pytest.mark.parametrize("op", ["copy_", "update_"])
+    @pytest.mark.parametrize("dest", ["tensorclass", "lazy stack"])
+    def test_update_from_reordered_read_tensorclass(self, op, dest):
+        # #3822: a reordered read of a lazy stack of tensorclasses is a
+        # tensorclass around a lazy stack: its pieces are copied first too
+        t = lazy_stack(
+            [
+                _NestedGetTC(a=torch.full((2,), float(i)), batch_size=[2])
+                for i in range(4)
+            ]
+        )
+        ptrs = [m["a"].data_ptr() for m in t._tensordict.tensordicts]
+        source = t[torch.tensor([3, 2, 1, 0])]
+        getattr(t if dest == "tensorclass" else t._tensordict, op)(source)
+        assert t.a[:, 0].tolist() == [3.0, 2.0, 1.0, 0.0]
+        # the members keep their storage
+        assert [m["a"].data_ptr() for m in t._tensordict.tensordicts] == ptrs
+
+    @pytest.mark.parametrize("op", ["copy_", "update_"])
     @pytest.mark.parametrize("index", [[1, 2, 3, 3], [1, 1, 2, 3], [3, 2, 1, 0]])
     def test_update_from_reordered_read_non_tensor(self, op, index):
         # #3444: the non-tensor data of a reordered read is written by

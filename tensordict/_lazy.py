@@ -5349,9 +5349,16 @@ class LazyStackedTensorDict(TensorDictBase):
             input_dict_or_td = TensorDict.from_dict(
                 input_dict_or_td, batch_dims=self.batch_dims
             )
-        reorders = isinstance(
-            input_dict_or_td, LazyStackedTensorDict
-        ) and _reorders_members(input_dict_or_td.tensordicts, self.tensordicts)
+        # a reordered read of a lazy stack of tensorclasses is a tensorclass
+        # that wraps a lazy stack, and copy_ of a tensorclass passes it as is
+        source_td = (
+            input_dict_or_td._tensordict
+            if is_tensorclass(input_dict_or_td)
+            else input_dict_or_td
+        )
+        reorders = isinstance(source_td, LazyStackedTensorDict) and _reorders_members(
+            source_td.tensordicts, self.tensordicts
+        )
         pieces = self._update_pieces(input_dict_or_td)
         stacked = None
         if reorders and is_compiling():
