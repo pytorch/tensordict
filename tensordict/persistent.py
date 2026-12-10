@@ -310,6 +310,34 @@ def _all_of_type(values, ndim, cls) -> bool:
     return all(_all_of_type(value, ndim - 1, cls) for value in values)
 
 
+def _is_str_list(values, ndim) -> bool:
+    """Whether ``values`` is an ``ndim``-deep nested list whose elements are all exactly ``str``."""
+    if ndim == 0:
+        return type(values) is str
+    return isinstance(values, list) and all(
+        _is_str_list(value, ndim - 1) for value in values
+    )
+
+
+def _string_array(value, ndim):
+    """``value`` as a numpy array of ``str``, or ``None`` if it holds anything else."""
+    if isinstance(value, list):
+        if not _is_str_list(value, ndim):
+            # numpy may raise on other elements, such as tensors that require grad
+            return None
+        try:
+            value = np.array(value, dtype=object)
+        except ValueError:
+            # arrays of different shapes
+            return None
+    if isinstance(value, np.ndarray) and (
+        value.dtype.kind in ("T", "U")
+        or (value.dtype.kind == "O" and all(type(item) is str for item in value.flat))
+    ):
+        return value
+    return None
+
+
 def _reopen(open_with, mode):
     """Opens for a copy a file that was opened with ``mode``; ``open_with`` opens it in a given mode.
 
@@ -631,11 +659,13 @@ class _H5Backend(_PersistentBackend):
 class _ZarrNonTensorPayload:
     """Serialized non-tensor payload to be written as a 1D uint8 zarr array."""
 
-    __slots__ = ("payload", "encoding")
+    __slots__ = ("payload", "encoding", "raw")
 
-    def __init__(self, payload: bytes, encoding: str):
+    def __init__(self, payload: bytes, encoding: str, raw: Any = None):
         self.payload = payload
         self.encoding = encoding
+        # the value that was pickled, if it was
+        self.raw = raw
 
 
 _ZARR_NON_TENSOR_ATTR = "__tensordict_non_tensor__"
@@ -880,14 +910,20 @@ class _ZarrBackend(_PersistentBackend):
         idx = self._normalize_index(idx)
         if (
             isinstance(value, _ZarrNonTensorPayload)
-            and value.encoding == "json"
             and self.node_dtype(node).kind in ("T", "U", "O")
             and self._non_tensor_marker(node) is None
         ):
             # A native string column stores the text directly.
-            raw_value = json.loads(value.payload)
+            raw_value = (
+                json.loads(value.payload) if value.encoding == "json" else value.raw
+            )
             if isinstance(raw_value, str):
                 value = raw_value
+            elif idx is Ellipsis:
+                # a whole column of strings (#3816)
+                strings = _string_array(raw_value, node.ndim)
+                if strings is not None and strings.ndim == node.ndim:
+                    value = strings
         self._check_fits(node, idx, value)
         try:
             node[idx] = value
@@ -1010,7 +1046,7 @@ class _ZarrBackend(_PersistentBackend):
                 return _ZarrNonTensorPayload(payload.encode("utf-8"), "json")
         except (TypeError, ValueError):
             pass
-        return _ZarrNonTensorPayload(pickle.dumps(value), "pickle")
+        return _ZarrNonTensorPayload(pickle.dumps(value), "pickle", value)
 
     def encode_non_tensor_stack(self, values, shape):
         if _all_of_type(values, len(shape), str):
