@@ -346,6 +346,33 @@ def _string_array(value, ndim):
     return None
 
 
+def _is_bytes_list(values, ndim) -> bool:
+    """Whether ``values`` is an ``ndim``-deep nested list whose elements are all exactly ``bytes``."""
+    if ndim == 0:
+        return type(values) is bytes
+    return isinstance(values, list) and all(
+        _is_bytes_list(value, ndim - 1) for value in values
+    )
+
+
+def _bytes_array(value, ndim):
+    """``value`` as a numpy array of ``bytes``, or ``None`` if it holds anything else."""
+    if isinstance(value, list):
+        if not _is_bytes_list(value, ndim):
+            return None
+        try:
+            value = np.array(value, dtype=object)
+        except ValueError:
+            # arrays of different shapes
+            return None
+    if type(value) is np.ndarray and (
+        value.dtype.kind == "S"
+        or (value.dtype.kind == "O" and all(type(item) is bytes for item in value.flat))
+    ):
+        return value
+    return None
+
+
 def _reopen(open_with, mode):
     """Opens for a copy a file that was opened with ``mode``; ``open_with`` opens it in a given mode.
 
@@ -886,6 +913,22 @@ class _ZarrBackend(_PersistentBackend):
     def node_dtype(self, node):
         return np.dtype(node.dtype)
 
+    def _is_bytes_column(self, node) -> bool:
+        """Whether zarr typed ``node`` as fixed-width or variable-length bytes, with at least one dimension."""
+        if node.ndim == 0:
+            # a value can reach a 0-d write already reduced to the first
+            # element of a stack
+            return False
+        kind = self.node_dtype(node).kind
+        if kind == "S":
+            return True
+        if kind != "O":
+            return False
+        from zarr.core.dtype import VariableLengthBytes
+
+        # a variable-length string column is also of kind "O" with numpy 1
+        return isinstance(getattr(node.metadata, "dtype", None), VariableLengthBytes)
+
     def read_full(self, node):
         return node[...]
 
@@ -996,6 +1039,19 @@ class _ZarrBackend(_PersistentBackend):
                 strings = _string_array(raw_value, node.ndim)
                 if strings is not None and strings.ndim == node.ndim:
                     value = strings
+        if (
+            isinstance(value, _ZarrNonTensorPayload)
+            and idx is Ellipsis
+            and self._is_bytes_column(node)
+            and self._non_tensor_marker(node) is None
+        ):
+            # a whole column of bytes (#3830)
+            raw_value = (
+                json.loads(value.payload) if value.encoding == "json" else value.raw
+            )
+            data = _bytes_array(raw_value, node.ndim)
+            if data is not None and data.ndim == node.ndim:
+                value = data
         self._check_fits(node, idx, value)
         try:
             node[idx] = value
