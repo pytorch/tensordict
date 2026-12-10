@@ -1748,6 +1748,23 @@ class TestLazyStackedTensorDict:
             with pytest.raises(ValueError, match="length should not be negative"):
                 ls[index] = val
             assert self._ragged_setitem_state(ls) == before
+        # an UnbatchedTensor leaf, new to the member or over one it holds
+        for index, rows, member_u in (
+            ((1, slice(None)), 3, False),
+            ((1, slice(0, 2)), 2, False),
+            ((1, slice(None)), 3, True),
+        ):
+            ls = self._ragged_setitem_stack()
+            if member_u:
+                ls.tensordicts[1]["u"] = UnbatchedTensor(torch.zeros(4))
+            before = self._ragged_setitem_state(ls)
+            with pytest.raises(ValueError, match="length should not be negative"):
+                ls[index] = TensorDict(
+                    a=torch.ones(rows, 1),
+                    u=UnbatchedTensor(torch.ones(4)),
+                    batch_size=[rows],
+                )
+            assert self._ragged_setitem_state(ls) == before
 
     def test_ragged_setitem_slice_ragged_dim_member_error(self):
         # a dict with a nested leaf of the wrong shape, and a destination leaf
@@ -1778,32 +1795,32 @@ class TestLazyStackedTensorDict:
             )
 
     def test_ragged_setitem_slice_ragged_dim_whole_member(self):
-        # ls[1, :] = value writes as ls.tensordicts[1][:] = value
+        # where ls.tensordicts[1][:] = value and a stack without a ragged dim
+        # differ, ls[1, :] = value keeps the error, and nothing is written
         def stack():
             ls = self._ragged_setitem_stack(non_tensor=True)
             ls.tensordicts[1]["a"] = TensorDict(q=torch.zeros(3), batch_size=[3])
             return ls
 
-        # a tensor over a sub-tensordict, and a NonTensorData over a
-        # NonTensorData, write the member route's result
         for value in (
-            lambda: TensorDict(n=torch.ones(3), batch_size=[3]),
-            lambda: TensorDict(s=NonTensorData("x", batch_size=[3]), batch_size=[3]),
+            # a tensor over a sub-tensordict
+            {"n": torch.ones(3)},
+            TensorDict(n=torch.ones(3), batch_size=[3]),
+            # a NonTensorData over a NonTensorData, and over a sub-tensordict
+            TensorDict(s=NonTensorData("x", batch_size=[3]), batch_size=[3]),
+            TensorDict(a=NonTensorData("w", batch_size=[3]), batch_size=[3]),
         ):
             ls = stack()
-            ls[1, :] = value()
-            expected = stack()
-            expected.tensordicts[1][:] = value()
-            assert self._ragged_setitem_state(ls) == self._ragged_setitem_state(
-                expected
-            )
-            assert self._ragged_setitem_state(ls) != self._ragged_setitem_state(stack())
-        # a NonTensorData over a sub-tensordict keeps the error, and nothing
-        # is written
+            with pytest.raises(ValueError, match="length should not be negative"):
+                ls[1, :] = value
+            assert self._ragged_setitem_state(ls) == self._ragged_setitem_state(stack())
+        # a slice of the member fills the sub-tensordict, as the member does
         ls = stack()
-        with pytest.raises(ValueError, match="length should not be negative"):
-            ls[1, :] = TensorDict(a=NonTensorData("w", batch_size=[3]), batch_size=[3])
-        assert self._ragged_setitem_state(ls) == self._ragged_setitem_state(stack())
+        ls[1, 0:2] = TensorDict(n=torch.ones(2), batch_size=[2])
+        expected = stack()
+        expected.tensordicts[1][0:2] = TensorDict(n=torch.ones(2), batch_size=[2])
+        assert self._ragged_setitem_state(ls) == self._ragged_setitem_state(expected)
+        assert self._ragged_setitem_state(ls) != self._ragged_setitem_state(stack())
 
     def test_to_dict_state_dict_exclusive_keys_raise(self):
         # to_dict and state_dict would silently drop the keys that are not in
