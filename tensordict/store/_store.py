@@ -1663,6 +1663,37 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
 
         raise KeyError(f"key {key} not found in {type(self).__name__}")
 
+    # Override: a non-tensor entry reads back as its raw value, which the
+    # per-entry functions of the shape ops and reductions (called with
+    # call_on_nested=True) get as a NonTensorData, as on a TensorDict (#3831).
+    # The named walks of consolidate() are left as they are. A list is passed
+    # as it is: a stack with two or more batch dims also reads back as one.
+    # So is every entry paired with a raw value of another tensordict.
+    def _fast_apply(self, fn, *others, call_on_nested=False, named=False, **kwargs):
+        if call_on_nested and not named:
+            from tensordict.tensorclass import NonTensorData
+
+            batch_size, device, leaf_fn = self.batch_size, self.device, fn
+
+            def wrapped(item, *rest):
+                if (
+                    not isinstance(item, (torch.Tensor, list))
+                    and not _is_tensor_collection(type(item))
+                    and all(
+                        isinstance(other, torch.Tensor)
+                        or _is_tensor_collection(type(other))
+                        for other in rest
+                    )
+                ):
+                    item = NonTensorData(item, batch_size=batch_size, device=device)
+                return leaf_fn(item, *rest)
+
+            fn = wrapped
+
+        return super()._fast_apply(
+            fn, *others, call_on_nested=call_on_nested, named=named, **kwargs
+        )
+
     # ---- Locking ----
 
     # Override: walk the cached sub-tensordicts, without a server read.
