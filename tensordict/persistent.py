@@ -228,6 +228,14 @@ class _PersistentBackend:
     def encode_non_tensor(self, value):
         raise NotImplementedError
 
+    def write_strings(self, file, key, value) -> bool:
+        """Writes ``value`` into the string array ``key`` that another tool wrote, if it can.
+
+        Called only after the in-place write of a whole non-tensor entry
+        raised. Returns whether it wrote.
+        """
+        return False
+
     def encode_non_tensor_stack(self, values, shape):
         raise NotImplementedError
 
@@ -535,6 +543,70 @@ class _H5Backend(_PersistentBackend):
         ):
             return None
         return metadata
+
+    def write_strings(self, file, key, value) -> bool:
+        # #3823: h5py cannot write the opaque payload of encode_non_tensor
+        # into a string dataset that h5py wrote, but writes the strings
+        try:
+            data = value.data
+        except AttributeError:
+            # a stack of different values
+            return False
+        if type(data) not in (bytes, np.bytes_) and not (
+            type(data) is np.ndarray and data.dtype.kind in ("S", "O")
+        ):
+            return False
+        import h5py
+
+        node = file.get(key)
+        if not isinstance(node, h5py.Dataset) or node.file.mode != "r+":
+            return False
+        info = h5py.check_string_dtype(node.dtype)
+        if (
+            info is None
+            or h5py.check_opaque_dtype(node.dtype)
+            or np.shape(data) != node.shape
+            or _H5_STR_ATTR in node.attrs
+            or _STACK_ATTR in node.attrs
+        ):
+            # not a string dataset that another tool wrote, or not all of it
+            return False
+        if info.length is None:
+            # variable length: only an object array of str or of bytes that
+            # h5py writes without an error
+            if type(data) is not np.ndarray or data.dtype.kind != "O":
+                return False
+            if all(type(item) is str for item in data.flat):
+                encoding = "ascii" if info.encoding == "ascii" else "utf-8"
+                if not all(
+                    item.encode(encoding, "replace").decode(encoding) == item
+                    for item in data.flat
+                ):
+                    # h5py cannot encode it
+                    return False
+                nul = "\x00"
+            elif all(type(item) is bytes for item in data.flat):
+                nul = b"\x00"
+            else:
+                return False
+            if any(nul in item for item in data.flat):
+                # h5 strings cannot hold it
+                return False
+        else:
+            # fixed width: only bytes that fit, never truncated, and an
+            # array only in the dataset's encoding, as h5py writes them
+            dtype = np.asarray(data).dtype
+            if (
+                dtype.kind != "S"
+                or dtype.itemsize > node.dtype.itemsize
+                or (
+                    type(data) is np.ndarray
+                    and h5py.check_string_dtype(dtype).encoding != info.encoding
+                )
+            ):
+                return False
+        node[()] = data
+        return True
 
     def encode_non_tensor(self, value):
         if isinstance(value, str):
@@ -2646,7 +2718,21 @@ class PersistentTensorDict(
         if not validated:
             value = self._validate_value(value, check_shape=idx is None, key=key)
         non_tensor = is_non_tensor(value)
-        value = self._to_numpy(value, key)
+        original = value
+        try:
+            value = self._to_numpy(value, key)
+        except TypeError:
+            # #3823: a string dataset that h5py wrote takes the strings
+            if not (
+                non_tensor
+                and inplace
+                and idx is None
+                and self._backend.write_strings(
+                    self.file, self._process_key(_unravel_key_to_tuple(key)), original
+                )
+            ):
+                raise
+            return self
         if not inplace:
             if idx is not None:
                 raise RuntimeError("Cannot pass an index to _set when inplace=False.")
@@ -2714,11 +2800,18 @@ class PersistentTensorDict(
                 self._backend.try_create_dataset(
                     self.file, key, value, self._dataset_kwargs
                 )
+            elif idx is None:
+                try:
+                    self._backend.write_at(array, (), value)
+                except OSError:
+                    # #3823: a string dataset that h5py wrote takes the strings
+                    if not (
+                        non_tensor
+                        and self._backend.write_strings(self.file, key, original)
+                    ):
+                        raise
             else:
-                if idx is None:
-                    idx = ()
-                else:
-                    idx = self._process_index(idx, array)
+                idx = self._process_index(idx, array)
                 self._backend.write_at(array, idx, value)
         else:
             key = self._process_key(key)

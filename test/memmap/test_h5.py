@@ -969,6 +969,112 @@ class TestH5Serialization:
         assert h5td.clone(False)[3]["mission"] == b"wait"
         h5td.close()
 
+    # #3823: apply_ raised after a partial write on a string dataset that h5py wrote
+    @pytest.mark.parametrize("kind", ["vlen", "S3", "utf8_3"])
+    @pytest.mark.parametrize("shape", [(), (1,), (3,)])
+    @pytest.mark.parametrize(
+        "call", ["apply_", "apply", "named_apply", "set_read", "set_new"]
+    )
+    def test_h5_foreign_strings_write_back(self, tmp_path, kind, shape, call):
+        dtype = {
+            "vlen": h5py.string_dtype(),
+            "S3": "S3",
+            "utf8_3": h5py.string_dtype("utf-8", 3),
+        }[kind]
+        size = int(np.prod(shape))
+        words = np.array([b"ann", b"bob", b"cy"][:size]).reshape(shape)
+        path = tmp_path / "file.h5"
+        with h5py.File(path, "w") as f:
+            f["a"] = np.zeros(3, dtype=np.float32)
+            f.create_dataset("names", shape, dtype=dtype)[()] = np.array(
+                words.tolist(), dtype=dtype
+            )
+            f["z"] = np.zeros(3, dtype=np.float32)
+        h5td = PersistentTensorDict(filename=path, mode="r+")
+        expected, ones = words, np.ones(3, dtype=np.float32)
+        if call == "apply_":
+            h5td.apply_(lambda x: x + 1)
+        elif call == "apply":
+            assert h5td.apply(lambda x: x + 1, inplace=True) is h5td
+        elif call == "named_apply":
+            h5td.named_apply(lambda key, x: x + 1, inplace=True)
+        elif call == "set_read":
+            h5td.set_("names", h5td["names"])
+            ones = np.zeros(3, dtype=np.float32)
+        else:
+            new = [b"xx", b"yy", b"zz"][:size]
+            if kind == "vlen":
+                # an object array, as h5py reads a variable-length dataset
+                value = np.array(new, dtype=object).reshape(shape)
+            else:
+                value = np.array(new, dtype=dtype).reshape(shape)
+            h5td.set_("names", value)
+            expected, ones = np.array(new).reshape(shape), np.zeros(3, np.float32)
+        h5td.close()
+        with h5py.File(path, "r") as f:
+            assert f["names"].dtype == np.dtype(dtype)
+            assert h5py.check_string_dtype(f["names"].dtype) == (
+                h5py.check_string_dtype(np.dtype(dtype))
+            )
+            assert f["names"].shape == shape
+            assert np.array(f["names"][()]).tolist() == expected.tolist()
+            assert dict(f["names"].attrs) == {}
+            np.testing.assert_array_equal(f["a"][()], ones)
+            np.testing.assert_array_equal(f["z"][()], ones)
+
+    # #3823: values that h5py cannot write raise as before, with nothing written
+    @pytest.mark.parametrize(
+        "kind,value,error",
+        [
+            ["vlen", np.array(["a\udcff"] * 3, dtype=object), TypeError],
+            ["vlen", np.array([b"a\x00"] * 3, dtype=object), TypeError],
+            ["vlen", np.array([b"a", "b", b"c"], dtype=object), TypeError],
+            ["vlen", np.array([b"a"] * 4, dtype=object), TypeError],
+            ["S3", np.array([b"long"] * 3), OSError],
+            ["S3", np.array([b"a"] * 3, dtype=object), TypeError],
+            ["utf8_3", np.array([b"a"] * 3), OSError],
+        ],
+    )
+    def test_h5_foreign_strings_write_back_raises(self, tmp_path, kind, value, error):
+        dtype = {
+            "vlen": h5py.string_dtype(),
+            "S3": "S3",
+            "utf8_3": h5py.string_dtype("utf-8", 3),
+        }[kind]
+        path = tmp_path / "file.h5"
+        words = [b"ann", b"bob", b"cy"]
+        with h5py.File(path, "w") as f:
+            f.create_dataset("names", (3,), dtype=dtype)[()] = np.array(
+                words, dtype=dtype
+            )
+        h5td = PersistentTensorDict(filename=path, mode="r+")
+        with pytest.raises(error) as info:
+            h5td.set_("names", value)
+        assert info.value.__context__ is None
+        h5td.close()
+        with h5py.File(path, "r") as f:
+            assert f["names"][()].tolist() == words
+
+    # #3823: a read-only file and the strings that tensordict wrote are unchanged
+    def test_h5_foreign_strings_write_back_unchanged(self, tmp_path):
+        path = tmp_path / "file.h5"
+        with h5py.File(path, "w") as f:
+            f.create_dataset("names", data=[b"ann", b"bob"], dtype=h5py.string_dtype())
+        h5td = PersistentTensorDict(filename=path, mode="r")
+        with pytest.raises(TypeError, match="opaque"):
+            h5td.set_("names", h5td["names"])
+        h5td.close()
+        h5td = PersistentTensorDict(filename=path, mode="r+")
+        h5td.set("text", NonTensorStack("a", "b"))
+        h5td.set("blob", NonTensorData(np.array([b"ab", b"cd"])))
+        h5td.set_("blob", NonTensorData(np.array([b"ef", b"gh"])))
+        h5td.set_("text", NonTensorStack("c", "d"))
+        assert h5td.get("text").tolist() == ["c", "d"]
+        assert h5td.get("blob").data.tolist() == [b"ef", b"gh"]
+        h5td.close()
+        with h5py.File(path, "r") as f:
+            assert h5py.check_opaque_dtype(f["blob"].dtype)
+
     @pytest.mark.parametrize(
         "idx",
         [
