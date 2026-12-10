@@ -4500,15 +4500,24 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                         value = value.copy()
                         value.batch_size = indexed_bs
                     except RuntimeError as err:
-                        if source.batch_dims:
+                        broadcast = None
+                        if not source.batch_dims:
+                            # a value of batch size [] is written to every
+                            # element, as a tensor is (#3820)
+                            try:
+                                broadcast = _value_at_batch_size(source, indexed_bs)
+                            except Exception:
+                                # the value cannot be expanded (e.g. a
+                                # TensorDictStore with a non-tensor entry):
+                                # raise the error below, as before
+                                pass
+                        if broadcast is None:
                             raise RuntimeError(
                                 f"indexed destination TensorDict batch size is {indexed_bs} "
                                 f"(batch_size = {self.batch_size}, index={index}), "
                                 f"which differs from the source batch size {value.batch_size}"
                             ) from err
-                        # a value of batch size [] is written to every element,
-                        # as a tensor is (#3820)
-                        value = _value_at_batch_size(source, indexed_bs)
+                        value = broadcast
 
             keys = set(self.keys())
             subtd = None
