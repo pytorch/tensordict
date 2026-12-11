@@ -1518,6 +1518,12 @@ class TestOps:
         assert (memmap != ~memmap).all()
 
 
+@tensorclass
+class _JaggedSaveTC:
+    a: TensorDict
+    b: torch.Tensor
+
+
 class TestNestedTensor:
     shape = torch.tensor([[2, 3], [2, 4], [3, 2]])
 
@@ -1713,6 +1719,58 @@ class TestNestedTensor:
         prefix = tmpdir if with_prefix else None
         with pytest.raises(NotImplementedError, match="jagged.*'tokens'"):
             td.memmap(prefix, num_threads=num_threads)
+
+    @pytest.mark.parametrize(
+        "num_threads,return_early", [(0, False), (2, False), (2, True)]
+    )
+    @pytest.mark.parametrize("method", ["memmap", "memmap_", "memmap_like", "tc"])
+    def test_memmap_raise_waits_for_threads(
+        self, method, num_threads, return_early, tmp_path
+    ):
+        # #3863: a threaded memmap that raised on the calling thread left the
+        # writes it had given to the threads running, so the folder still
+        # changed after the error, and a load could read an empty meta.json
+        if method == "memmap_like" and sys.platform == "win32":
+            pytest.skip("needs a symlink")
+        prefix = tmp_path / "td"
+        TensorDict(a=TensorDict(x=torch.ones(10**6)), b=torch.zeros(3)).memmap(prefix)
+        if method == "memmap_like":
+            # memmap_like raises at a symlinked folder, after it queued "a"
+            (tmp_path / "other").mkdir()
+            os.symlink(tmp_path / "other", prefix / "c")
+            error, match = RuntimeError, "symlink"
+        else:
+            error, match = NotImplementedError, "jagged"
+        jagged = torch.nested.nested_tensor(
+            [torch.zeros(2), torch.zeros(3)], layout=torch.jagged
+        )
+
+        def snapshot():
+            out = {}
+            for root, _, files in os.walk(prefix):
+                for file in files:
+                    st = os.stat(os.path.join(root, file))
+                    out[os.path.join(root, file)] = (st.st_size, st.st_mtime_ns)
+            return out
+
+        for _ in range(5):
+            a = TensorDict(x=torch.zeros(10**6))
+            if method == "memmap_like":
+                td = TensorDict(a=a, c=TensorDict(y=torch.zeros(3)))
+            elif method == "tc":
+                td = _JaggedSaveTC(a=a, b=jagged, batch_size=[])
+            else:
+                td = TensorDict(a=a, b=jagged)
+            call = getattr(td, "memmap" if method == "tc" else method)
+            with pytest.raises(error, match=match):
+                call(prefix, num_threads=num_threads, return_early=return_early)
+            before = snapshot()
+            time.sleep(0.3)
+            assert snapshot() == before
+            if method in ("memmap", "memmap_"):
+                # "a" is written, as with num_threads=0
+                loaded = TensorDict.load_memmap(prefix)
+                assert (loaded["a", "x"] == 0).all()
 
     @pytest.mark.parametrize("num_threads", [0, 2])
     @pytest.mark.parametrize("with_prefix", [False, True])

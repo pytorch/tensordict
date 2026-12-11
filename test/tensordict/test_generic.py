@@ -1462,6 +1462,27 @@ class TestGeneric:
         with pytest.raises(NotImplementedError, match="non_blocking"):
             td.consolidate(num_threads=4, return_early=True, non_blocking=True)
 
+    @pytest.mark.parametrize("return_early", [False, True])
+    @pytest.mark.parametrize("lazy", [False, True])
+    def test_consolidate_return_early_raise_waits(self, return_early, lazy):
+        # #3863: an inplace consolidate with return_early=True that raised on
+        # the calling thread left its copies running, so the entries it had
+        # replaced still read wrong values after the error
+        seven = torch.full((10**6,), 7.0)
+        for _ in range(5):
+            if lazy:
+                a = TensorDict(a=seven.clone())
+                td = lazy_stack([a, TensorDict(a=seven.clone()).lock_()])
+            else:
+                a = td = TensorDict(
+                    a=seven.clone(),
+                    nested=TensorDict(b=torch.ones(3)).lock_(),
+                    z=torch.zeros(3),
+                )
+            with pytest.raises(RuntimeError, match="locked"):
+                td.consolidate(inplace=True, num_threads=2, return_early=return_early)
+            assert torch.equal(a["a"], seven)
+
     @pytest.mark.parametrize(
         "call", ["consolidate", "to", "pickle", "from_consolidated"]
     )
