@@ -27,7 +27,7 @@ from warnings import warn
 
 import numpy as np
 import torch
-from tensordict._archive import _memmap_tensor_from_path
+from tensordict._archive import _file_size, _memmap_tensor_from_path
 from tensordict._base.unsupported import _NoShapeOps
 from tensordict._indexing import (
     _entry_index,
@@ -2531,7 +2531,8 @@ class TensorDict(TensorDictBase):
             # Use encoded filename for file system operations
             safe_key = _encode_key_for_filesystem(key, robust=effective_robust_key)
             memmap_file = prefix / f"{safe_key}.memmap"
-            memmap_file_exists = memmap_file.exists()
+            memmap_file_size = _file_size(memmap_file)
+            memmap_file_exists = memmap_file_size is not None
 
             # If robust encoding is requested but file doesn't exist, try legacy filename
             if (
@@ -2542,10 +2543,12 @@ class TensorDict(TensorDictBase):
             ):
                 legacy_key = _encode_key_for_filesystem(key, robust=False)
                 legacy_file = prefix / f"{legacy_key}.memmap"
-                if legacy_file.exists():
+                legacy_file_size = _file_size(legacy_file)
+                if legacy_file_size is not None:
                     # Use legacy filename for backward compatibility
                     safe_key = legacy_key
                     memmap_file = legacy_file
+                    memmap_file_size = legacy_file_size
                     memmap_file_exists = True
 
             if dtype is None or shape is None:
@@ -2590,6 +2593,7 @@ class TensorDict(TensorDictBase):
                     dtype=_STR_DTYPE_TO_DTYPE[dtype],
                     shape=shape,
                     mode=mode,
+                    size=memmap_file_size,
                 )
                 if device is not None:
                     tensor = tensor.to(device, non_blocking=True)
