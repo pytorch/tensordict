@@ -374,6 +374,11 @@ shallow copy of the input. The sequence returns a new tensordict with its
   >>> sorted(td.keys())
   ['x']
 
+When the output lacks the sub-tensordict of a nested out key, such as
+``("next", "y")``, the sequence writes that whole sub-tensordict, entries
+that are not out keys included, and warns if it holds any. Starting with
+TensorDict 0.17, the default will change to writing only the ``out_keys``.
+
 Control the outputs
 -------------------
 
@@ -813,31 +818,60 @@ After the block, ``mlp`` has its own parameters again. Without ``with``,
 ``to_module`` keeps the new parameters in the module, and
 returns a tensordict with the old ones.
 
+``to_module`` registers the parameters that the tensordict holds again, in
+its key order, after the ones that it does not hold. After the call, and
+after a ``with`` block, ``parameters()`` and ``state_dict()`` follow that
+order. A tensordict from ``from_module`` of the same module keeps the order.
+An optimizer maps a saved state to its parameters by position, so build the
+optimizer, and load its state, with the parameters in the same order:
+
+  >>> lin = nn.Linear(2, 3)
+  >>> [name for name, _ in lin.named_parameters()]
+  ['weight', 'bias']
+  >>> _ = TensorDict(bias=torch.zeros(3), weight=torch.zeros(3, 2)).to_module(lin)
+  >>> [name for name, _ in lin.named_parameters()]
+  ['bias', 'weight']
+
 Ensembles with from_modules and vmap
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 :meth:`~tensordict.TensorDict.from_modules` stacks the parameters of several
 modules of the same structure into one tensordict, with a leading batch
-dimension. :func:`torch.vmap` over this tensordict calls one module with each
-set of parameters:
+dimension. :func:`~tensordict.nn.functional_vmap` calls one module with each
+set of parameters, with :func:`torch.vmap`, and stacks the outputs:
 
+  >>> from tensordict.nn import functional_vmap
   >>> nets = [nn.Linear(3, 1) for _ in range(4)]
   >>> stacked = TensorDict.from_modules(*nets)
   >>> stacked.batch_size
   torch.Size([4])
-  >>> base = nn.Linear(3, 1)
-  >>> def call(params, x):
-  ...     with params.to_module(base):
-  ...         return base(x)
   >>> x = torch.randn(10, 3)
-  >>> y = torch.vmap(call, (0, None))(stacked, x)
+  >>> y = functional_vmap(nets[0], params=stacked, args=(x,))
   >>> y.shape
   torch.Size([4, 10, 1])
   >>> torch.testing.assert_close(y[2], nets[2](x))
 
-The :doc:`functional tutorial </tutorials/functional>` explains this pattern
-in more detail. :ref:`compile` shows it under :func:`torch.compile` and with
-:func:`torch.func.grad` for per-sample gradients.
+Every set receives the inputs in ``args``. To give each set its own slice of
+an input, pass the input in ``kwargs`` and name it in ``in_dims``, with the
+dimension that indexes the sets:
+
+  >>> x_per_set = torch.randn(4, 10, 3)
+  >>> y = functional_vmap(
+  ...     nets[0], params=stacked, kwargs={"input": x_per_set}, in_dims={"input": 0}
+  ... )
+  >>> torch.testing.assert_close(y[2], nets[2](x_per_set[2]))
+
+The parameters can have several batch dimensions, for example
+``stacked.reshape(2, 2)``. The outputs then get all of them as leading
+dimensions. For a module that :func:`torch.vmap` cannot handle, such as
+:class:`torch.nn.GRU`, ``loop=True`` calls the sets one at a time and stacks
+the results in the same layout.
+
+The :doc:`functional tutorial </tutorials/functional>` explains the
+:meth:`~tensordict.TensorDict.to_module` and :func:`torch.vmap` pattern that
+this function wraps. :ref:`compile` shows that pattern under
+:func:`torch.compile` and with :func:`torch.func.grad` for per-sample
+gradients.
 
 :class:`~tensordict.nn.EnsembleModule` does the same for a
 :class:`~tensordict.nn.TensorDictModule`. It makes ``num_copies`` copies of
@@ -904,6 +938,13 @@ apply:
   ``bfloat16``, complex, and ``bool``, become buffers. An optimizer does not see
   a buffer. With ``no_convert=True``, all tensors that are not already
   parameters become buffers.
+- ``update()`` with a nested dict or a nested tensordict of plain tensors
+  under an existing key, such as ``params.update({"n": {"b": t}})`` where
+  ``params["n"]`` exists, skips this conversion: these values become buffers,
+  and leave ``parameters()``. Values that are already parameters stay
+  parameters. Pass the nested keys as tuples instead, for example
+  ``params.update(dict(other.items(True, True)))``, or write into the
+  existing entries with ``update_()``.
 - ``named_parameters()`` names each entry by its nested key, joined with
   ``"."``, for example ``"0.weight"``.
 - The constructor does not copy the tensordict that you pass. It turns the
@@ -911,6 +952,13 @@ apply:
   later add or replace an entry of that tensordict, indexing sees the new
   value, but ``parameters()`` and ``buffers()`` do not. Write through the
   :class:`~tensordict.TensorDictParams` instead.
+- A :class:`~tensordict.TensorDictParams` reads its entries from the
+  tensordict that it wraps, not from the ``_parameters`` of the module.
+  :func:`torch.func.functional_call` and FSDP2 swap parameters by writing
+  ``_parameters``, so they silently use the stored values, and
+  :func:`torch.export.export` captures the top-level entries that the
+  forward reads by key as constants. To call a module with other values, use ``from_module`` and
+  ``to_module`` (see :ref:`modules-parameters`).
 
 In this example, only the ``float32`` entry becomes a parameter:
 

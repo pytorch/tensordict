@@ -118,80 +118,9 @@ __all__ = [
 ]
 
 
-# Utility function to wrap C++ functorch functions for torch.compile support
-def _wrap_functorch_function(func):
-    """Wrap a functorch C++ function to make it compatible with torch.compile.
-
-    PyTorch's Dynamo compiler cannot trace C++ functions from torch._C._functorch.
-    This wrapper uses torch.compiler.allow_in_graph to allow compilation through
-    these functions.
-
-    Args:
-        func: The C++ function to wrap
-
-    Returns:
-        The wrapped function
-    """
-    return allow_in_graph(func)
-
-
-def _import_and_wrap_functorch(*names, wrap_names=None):
-    """Import functorch C++ functions and optionally wrap them for torch.compile.
-
-    This utility handles the common pattern of importing functions from
-    torch._C._functorch and wrapping those that need to be compatible with
-    torch.compile.
-
-    Args:
-        *names: Names of functions to import from torch._C._functorch
-        wrap_names: Optional list/set of function names to wrap with allow_in_graph.
-                   If None, wraps all functions that start with '_' (private functions).
-
-    Returns:
-        Tuple of imported (and optionally wrapped) functions in the same order as names
-
-    Example:
-        >>> _add_batch_dim, _remove_batch_dim, is_batchedtensor = _import_and_wrap_functorch(
-        ...     '_add_batch_dim', '_remove_batch_dim', 'is_batchedtensor'
-        ... )
-    """
-    from torch._C._functorch import (  # @manual=fbcode//caffe2:torch
-        _add_batch_dim as _functorch_add_batch_dim,
-        _remove_batch_dim as _functorch_remove_batch_dim,
-        get_unwrapped as _functorch_get_unwrapped,
-        is_batchedtensor as _functorch_is_batchedtensor,
-    )
-
-    # Map of available functions
-    available_funcs = {
-        "_add_batch_dim": _functorch_add_batch_dim,
-        "_remove_batch_dim": _functorch_remove_batch_dim,
-        "get_unwrapped": _functorch_get_unwrapped,
-        "is_batchedtensor": _functorch_is_batchedtensor,
-    }
-
-    # Determine which functions to wrap
-    if wrap_names is None:
-        # By default, wrap all private functions (starting with '_')
-        wrap_names = {name for name in names if name.startswith("_")}
-    else:
-        wrap_names = set(wrap_names)
-
-    # Get and optionally wrap the requested functions
-    result = []
-    for name in names:
-        if name not in available_funcs:
-            raise ValueError(f"Function '{name}' not available in torch._C._functorch")
-        func = available_funcs[name]
-        if name in wrap_names:
-            func = _wrap_functorch_function(func)
-        result.append(func)
-
-    return tuple(result) if len(result) > 1 else result[0]
-
-
-# Import and wrap _add_batch_dim for compilation support
-_add_batch_dim_c = _import_and_wrap_functorch("_add_batch_dim")
+# Dynamo cannot trace these C++ functions: allow_in_graph lets torch.compile call them
+_add_batch_dim = allow_in_graph(torch._C._functorch._add_batch_dim)
+_remove_batch_dim = allow_in_graph(torch._C._functorch._remove_batch_dim)
 
 
 if not _has_funcdim:
@@ -206,7 +135,7 @@ if not _has_funcdim:
         def dims(self, *args, **kwargs):
             raise ImportError("functorch.dim not found")
 
-    ftdim = _ftdim_mock  # noqa: F811
+    ftdim = _ftdim_mock
 
 T = TypeVar("T", bound="TensorDictBase")
 
@@ -234,11 +163,32 @@ _TORCH_DTYPES = (
     torch.uint64,
 )
 _STR_DTYPE_TO_DTYPE = {str(dtype): dtype for dtype in _TORCH_DTYPES}
-_STRDTYPE2DTYPE = _STR_DTYPE_TO_DTYPE
+# Dtypes that memmap and consolidate store by name too. They are not in
+# _TORCH_DTYPES, which also builds the NumPy table, and older torch versions
+# lack some of them.
+_STR_DTYPE_TO_DTYPE.update(
+    {
+        f"torch.{name}": getattr(torch, name)
+        for name in (
+            "float8_e4m3fn",
+            "float8_e4m3fnuz",
+            "float8_e5m2",
+            "float8_e5m2fnuz",
+            "float8_e8m0fnu",
+            "float4_e2m1fn_x2",
+            "bits8",
+            "bits16",
+            "bits1x8",
+            "bits2x4",
+            "bits4x2",
+            "bcomplex32",
+        )
+        if isinstance(getattr(torch, name, None), torch.dtype)
+    }
+)
 _DTYPE_TO_STR_DTYPE = {
     dtype: str_dtype for str_dtype, dtype in _STR_DTYPE_TO_DTYPE.items()
 }
-_DTYPE2STRDTYPE = _STR_DTYPE_TO_DTYPE
 
 #: The type of the indices that a tensordict accepts in ``td[index]``.
 #:
@@ -341,24 +291,65 @@ def expand_as_right(
                 [2, 2]])
 
     """
-    if dest.ndimension() < tensor.ndimension():
+    # Called once per leaf by where, masked_fill and the pointwise ops: each
+    # shape is read once, and equal leading dims skip the scan (#3609). When
+    # compiling, the scan always runs and expand reads dest.shape again after
+    # it: with dynamic shapes the shortcut would be traced as dead nodes, and
+    # a shape read before the check would give expand a runtime size where
+    # the check has made the dim a constant.
+    dest_ndim = dest.ndimension()
+    ndim = tensor.ndimension()
+    if dest_ndim < ndim:
         raise RuntimeError(
             "expand_as_right requires the destination tensor to have at least "
             f"as many dimensions as the input tensor, got"
-            f" tensor.ndimension()={tensor.ndimension()} and "
-            f"dest.ndimension()={dest.ndimension()}"
+            f" tensor.ndimension()={ndim} and "
+            f"dest.ndimension()={dest_ndim}"
         )
-    if any(
-        tensor.shape[i] != dest.shape[i] and tensor.shape[i] != 1
-        for i in range(tensor.ndimension())
-    ):
-        raise RuntimeError(
-            f"tensor shape is incompatible with dest shape, "
-            f"got: tensor.shape={tensor.shape}, dest={dest.shape}"
-        )
-    for _ in range(dest.ndimension() - tensor.ndimension()):
+    expand_shape = None
+    if ndim:
+        dest_shape = dest.shape
+        shape = tensor.shape
+        compiling = is_compiling()
+        if (compiling or shape != dest_shape[:ndim]) and any(
+            shape[i] != dest_shape[i] and shape[i] != 1 for i in range(ndim)
+        ):
+            raise RuntimeError(
+                f"tensor shape is incompatible with dest shape, "
+                f"got: tensor.shape={shape}, dest={dest_shape}"
+            )
+        if not compiling:
+            expand_shape = dest_shape
+    for _ in range(dest_ndim - ndim):
         tensor = tensor.unsqueeze(-1)
-    return tensor.expand(dest.shape)
+    return tensor.expand(dest.shape if expand_shape is None else expand_shape)
+
+
+def _expand_as_right_by_shape(
+    expanded: dict, tensor: torch.Tensor, dest: Any
+) -> torch.Tensor | TensorDictBase:
+    """``expand_as_right(tensor, dest)``, kept in ``expanded`` by the shape of ``dest``.
+
+    ``expanded`` is a dict that lives for one call of where, masked_fill or a
+    pointwise op: the leaves of one shape share one expanded view, since
+    ``expand_as_right`` reads nothing but the shape of ``dest`` (#3609). Each
+    leaf keeps its own view under ``torch.compile``, where a size used as a
+    dict key would be specialized, and for a tensor that requires grad, whose
+    gradient autograd would sum over the leaves in another order. The checks
+    are made per leaf, not once per call: a call before the first leaf would
+    add a frame without tensor operations for ``torch.compile`` to trace.
+    """
+    if is_compiling() or not isinstance(tensor, Tensor) or tensor.requires_grad:
+        return expand_as_right(tensor, dest)
+    shape = dest.shape
+    try:
+        out = expanded.get(shape)
+    except TypeError:
+        # the symbolic sizes of a traced tensor do not hash
+        return expand_as_right(tensor, dest)
+    if out is None:
+        out = expanded[shape] = expand_as_right(tensor, dest)
+    return out
 
 
 def expand_right(tensor: Tensor, shape: Sequence[int]) -> Tensor:
@@ -486,7 +477,7 @@ def _canonicalize_tensor(tensor: Tensor) -> Tensor:
     return out
 
 
-def _is_shared(tensor: Tensor) -> bool:
+def _is_shared(tensor: Tensor) -> bool | None:
     if isinstance(tensor, Tensor):
         if torch._C._functorch.is_batchedtensor(tensor):
             return None
@@ -991,6 +982,10 @@ def _is_tensorclass(cls: type) -> bool:
     return out
 
 
+class _CallableInCacheKey(Exception):
+    """Raised by ``_unfold_sequence`` for a call that must not be cached."""
+
+
 def _unfold_sequence(seq):
     for item in seq:
         if isinstance(item, (list, tuple)):
@@ -998,22 +993,33 @@ def _unfold_sequence(seq):
         else:
             if isinstance(item, (str, int, slice)) or item is Ellipsis:
                 yield item
-            else:
+            elif item is None or not callable(item):
                 yield id(item)
+            else:
+                # A function made on the spot is freed after the call, and the
+                # next one can get its id(): it would find the result of the
+                # first under that key.
+                raise _CallableInCacheKey
 
 
 def _make_cache_key(args, kwargs):
-    """Creates a key for the cache such that memory footprint is minimized."""
+    """Creates a key for the cache such that memory footprint is minimized.
+
+    Returns ``None`` if an argument is callable: such a call is not cached.
+    """
     # Fast path for the common args
     if not args and not kwargs:
         return ((), ())
     elif not kwargs and len(args) == 1 and type(args[0]) is str:
         return (args, ())
     else:
-        return (
-            tuple(_unfold_sequence(args)),
-            tuple(_unfold_sequence(sorted(kwargs.items()))),
-        )
+        try:
+            return (
+                tuple(_unfold_sequence(args)),
+                tuple(_unfold_sequence(sorted(kwargs.items()))),
+            )
+        except _CallableInCacheKey:
+            return None
 
 
 def _cache_while_locked(fun):
@@ -1021,7 +1027,8 @@ def _cache_while_locked(fun):
 
     This decorator will cache the values returned by a method as long as the
     input arguments match.
-    Leaves (tensors and such) are not cached.
+    Leaves (tensors and such) are not cached, and neither is a call with a
+    callable argument.
     The cache is stored within the tensordict such that it can be erased at any
     point in time.
 
@@ -1050,7 +1057,7 @@ def _cache_while_locked(fun):
         key = _make_cache_key(args, kwargs)
         if key not in cache:
             out = fun(_self, *args, **kwargs)
-            if not isinstance(out, Tensor):
+            if key is not None and not isinstance(out, Tensor):
                 # we don't cache tensors to avoid filling the mem and / or
                 # stacking them from their origin
                 cache[key] = out
@@ -1526,34 +1533,6 @@ class _ErrorInteceptor:
             self.exc_msg is None or self.exc_msg in str(exc_value)
         ):
             exc_value.args = (self._add_key_to_error_msg(str(exc_value)),)
-
-
-def _dict_to_nested_keys(
-    nested_keys: dict[NestedKey, NestedKey], prefix: tuple[str, ...] = ()
-) -> tuple[str, ...]:
-    for key, subkeys in nested_keys.items():
-        if subkeys:
-            yield from _dict_to_nested_keys(subkeys, prefix=(*prefix, key))
-        elif prefix:
-            yield (*prefix, key)
-        else:
-            yield key
-
-
-def _get_leaf_tensordict(
-    tensordict: T, key: tuple[str, ...], hook: Callable = None
-) -> tuple[TensorDictBase, str]:
-    # utility function for traversing nested tensordicts
-    # hook should return the default value for tensordict.get(key)
-    while len(key) > 1:
-        if hook is not None:
-            tensordict = hook(tensordict, key)
-        else:
-            tensordict = tensordict.get(key[0])
-            if tensordict is None:
-                raise KeyError(f"No sub-tensordict with key {key[0]}.")
-        key = key[1:]
-    return tensordict, key[0]
 
 
 class _TensorDictPropertyError(RuntimeError):
@@ -2218,8 +2197,12 @@ def _get_repr(tensor: Tensor) -> str:
     return f"{type(tensor).__name__}({s})"
 
 
-def _tensor_repr_fields_custom(shape, device, dtype, is_shared) -> list[str]:
-    """Build the list of ``key=value`` strings for a tensor descriptor with explicit values."""
+def _tensor_repr_fields_custom(shape, device, dtype, is_shared, **flags) -> list[str]:
+    """Build the list of ``key=value`` strings for a tensor descriptor with explicit values.
+
+    The keyword arguments ``requires_grad``, ``is_contiguous``, ``is_view`` and
+    ``storage_size`` are shown when given and their print option is set.
+    """
     opts = _REPR_OPTIONS
     parts: list[str] = []
     if opts["show_shape"]:
@@ -2230,11 +2213,19 @@ def _tensor_repr_fields_custom(shape, device, dtype, is_shared) -> list[str]:
         parts.append(f"dtype={dtype}")
     if opts["show_field_is_shared"]:
         parts.append(f"is_shared={is_shared}")
+    for name, option in (
+        ("requires_grad", "show_grad"),
+        ("is_contiguous", "show_is_contiguous"),
+        ("is_view", "show_is_view"),
+        ("storage_size", "show_storage_size"),
+    ):
+        if name in flags and opts[option]:
+            parts.append(f"{name}={flags[name]}")
     return parts
 
 
-def _get_repr_custom(cls, shape, device, dtype, is_shared) -> str:
-    s = ", ".join(_tensor_repr_fields_custom(shape, device, dtype, is_shared))
+def _get_repr_custom(cls, shape, device, dtype, is_shared, **flags) -> str:
+    s = ", ".join(_tensor_repr_fields_custom(shape, device, dtype, is_shared, **flags))
     return f"{cls.__name__}({s})"
 
 
@@ -2246,22 +2237,27 @@ def _make_repr(key: NestedKey, item, tensordict: T, sep) -> str:
     return sep.join([key, _get_repr(item)])
 
 
+# The dtype, device and requires_grad of a tensor that a file holds, which
+# reading it would give.
+_FileLeaf = collections.namedtuple("_FileLeaf", ["dtype", "device", "requires_grad"])
+
+
 def _stacked_repr(shape, tensors) -> str | None:
     """The repr of ``torch.stack(tensors)``, built without stacking them.
 
-    Returns ``None`` if the stack would fail, or if the print options show a
-    field that needs the stacked data.
+    ``tensors`` may hold :class:`_FileLeaf` descriptions, and a single one
+    gives the repr of the tensor that reading the file returns.
+
+    Returns ``None`` if the stack would fail, under ``plain=True`` (which
+    prints statistics of the values), or under ``show_is_contiguous=True``
+    when a member is not contiguous.
     """
-    opts = _REPR_OPTIONS
-    if -1 in shape or any(
-        opts[name]
-        for name in (
-            "show_grad",
-            "show_is_contiguous",
-            "show_is_view",
-            "show_storage_size",
-            "plain",
-        )
+    if -1 in shape or _REPR_OPTIONS["plain"]:
+        return None
+    # Stacking contiguous tensors gives a contiguous tensor, but stacking
+    # channels_last ones keeps their memory format.
+    if _REPR_OPTIONS["show_is_contiguous"] and not all(
+        isinstance(t, _FileLeaf) or t.is_contiguous() for t in tensors
     ):
         return None
     device = tensors[0].device
@@ -2271,9 +2267,162 @@ def _stacked_repr(shape, tensors) -> str | None:
         dtype = functools.reduce(torch.promote_types, [t.dtype for t in tensors])
     except RuntimeError:
         return None
+    # requires_grad reads every member: only when the print shows it.
+    flags = {}
+    if _REPR_OPTIONS["show_grad"]:
+        flags["requires_grad"] = torch.is_grad_enabled() and any(
+            t.requires_grad for t in tensors
+        )
     # torch.stack returns a new tensor, which is_shared() reports as shared
     # only on CUDA.
-    return _get_repr_custom(Tensor, shape, device, dtype, device.type == "cuda")
+    return _get_repr_custom(
+        Tensor,
+        shape,
+        device,
+        dtype,
+        device.type == "cuda",
+        **flags,
+        is_contiguous=True,
+        is_view=False,
+        storage_size=shape.numel() * dtype.itemsize,
+    )
+
+
+def _file_leaf(td, key):
+    """The shape of tensor entry ``key`` of the h5 or zarr file ``td``, and its :class:`_FileLeaf`, read from the metadata.
+
+    Returns ``None`` if the entry is missing or is not a tensor.
+    """
+    try:
+        meta = td._get_metadata(key)
+    except KeyError:
+        return None
+    if not meta.get("array"):
+        return None
+    # an h5 enum dataset has a tensor dtype in the metadata, but reads as
+    # NonTensorData
+    if td._backend.is_non_tensor(td._get_array(key)):
+        return None
+    device = td.device if td.device is not None else torch.device("cpu")
+    return meta["shape"], [_FileLeaf(meta["dtype"], device, False)]
+
+
+def _viewed_file(td):
+    """The h5 or zarr file that ``td`` is an indexed view of, such as ``h5[0]``, or ``None``."""
+    from tensordict._td import _SubTensorDict
+    from tensordict.persistent import PersistentTensorDict
+
+    while isinstance(td, _SubTensorDict):
+        td = td._source
+        if isinstance(td, PersistentTensorDict):
+            return td
+    return None
+
+
+def _view_leaf(td, file, key):
+    """:func:`_file_leaf` of the view ``td`` of the h5 or zarr file ``file``.
+
+    Returns ``None`` if the entry is missing or is not a tensor. Also returns
+    ``None`` when a print option shows whether the leaf is contiguous or a
+    view, or its storage size, unless ``td`` reads the leaf from ``file`` with
+    a basic index, which gives a new tensor: other views can index a tensor
+    read in full, as ``h5[None]`` does. So does a basic index that gives a
+    single uint64 element of an h5 file: h5py returns a numpy scalar there,
+    which ``torch.as_tensor`` rejects.
+    """
+    from tensordict.persistent import _is_basic_index
+
+    opts = _REPR_OPTIONS
+    flags = (
+        opts["show_is_contiguous"] or opts["show_is_view"] or opts["show_storage_size"]
+    )
+    if flags and (td._source is not file or not _is_basic_index(td.idx)):
+        return None
+    leaf = _file_leaf(file, key)
+    if leaf is None:
+        return None
+    shape, leaves = leaf
+    shape = td.batch_size + shape[file.batch_dims :]
+    if (
+        flags
+        and not shape
+        and leaves[0].dtype == torch.uint64
+        and file._backend.name == "h5"
+    ):
+        return None
+    return shape, leaves
+
+
+def _stacked_leaf(td, key):
+    """``LazyStackedTensorDict._plain_leaf`` for printing, which reads no h5 or zarr member.
+
+    The members that are h5 or zarr files give a :class:`_FileLeaf`.
+    """
+    from tensordict._lazy import _is_plain_tensor, LazyStackedTensorDict
+    from tensordict._td import TensorDict
+    from tensordict.persistent import PersistentTensorDict
+
+    if (
+        not isinstance(key, str)
+        or not td.tensordicts
+        or td._hook_out is not None
+        or td._is_vmapped
+    ):
+        return None
+    shapes, tensors = [], []
+    for member in td.tensordicts:
+        # A TensorDict member skips the two isinstance tests, which go through
+        # the ABC machinery and made the print of a lazy stack slower.
+        is_td = type(member) is TensorDict
+        if not is_td and isinstance(member, LazyStackedTensorDict):
+            leaf = _stacked_leaf(member, key)
+        elif not is_td and isinstance(member, PersistentTensorDict):
+            leaf = _file_leaf(member, key)
+        else:
+            tensor = member._get_str(key, None)
+            leaf = (tensor.shape, [tensor]) if _is_plain_tensor(tensor) else None
+        if leaf is None:
+            return None
+        shapes.append(leaf[0])
+        tensors.extend(leaf[1])
+    shape = list(shapes[0])
+    for other in shapes[1:]:
+        if len(shape) != len(other):
+            return torch.Size([-1]), tensors
+        shape = [s1 if s1 == s2 else -1 for (s1, s2) in zip(shape, other)]
+    shape.insert(td.stack_dim, len(td.tensordicts))
+    return torch.Size(shape), tensors
+
+
+def _unbatched_leaf(td, key):
+    """The ``UnbatchedTensor`` of entry ``key`` of the first member of lazy stack ``td``.
+
+    Stacking keeps only that one. Returns ``None`` unless every member holds
+    an ``UnbatchedTensor`` there.
+    """
+    from tensordict._lazy import LazyStackedTensorDict
+    from tensordict.persistent import PersistentTensorDict
+
+    if (
+        not isinstance(key, str)
+        or not td.tensordicts
+        or td._hook_out is not None
+        or td._is_vmapped
+    ):
+        return None
+    leaves = []
+    for member in td.tensordicts:
+        if isinstance(member, PersistentTensorDict) or _viewed_file(member) is not None:
+            # a file holds no UnbatchedTensor, and _get_str would read it
+            return None
+        if isinstance(member, LazyStackedTensorDict):
+            leaf = _unbatched_leaf(member, key)
+        else:
+            leaf = member._get_str(key, None)
+        if not _is_unbatched(leaf):
+            return None
+        leaves.append(leaf)
+    return leaves[0]
 
 
 def _mixed_repr(td, key) -> str | None:
@@ -2313,18 +2462,36 @@ def _mixed_repr(td, key) -> str | None:
 
 def _td_fields(td: T, keys=None, sep=": ") -> str:
     from tensordict._lazy import LazyStackedTensorDict
+    from tensordict.persistent import PersistentTensorDict
 
     # A TypedTensorDict reads its entries from the tensordict it wraps.
     source = td
     while type(source)._wrapped_attr is not None:
         source = getattr(source, type(source)._wrapped_attr)
     is_lazy = isinstance(source, LazyStackedTensorDict)
+    is_file = isinstance(source, PersistentTensorDict)
+    # an indexed view of a file, such as h5[0] (#3403)
+    file = _viewed_file(source) if type(source)._lazy and not is_lazy else None
     strs = []
     if keys is None:
         keys = td.keys()
     for key in keys:
-        # A lazy stack's tensor entries are printed from the members.
-        leaf = source._plain_leaf(key) if is_lazy else None
+        # The tensor entries of a lazy stack, and of an h5 or zarr file, are
+        # printed from the members and from the metadata (#3257).
+        if is_lazy:
+            leaf = _stacked_leaf(source, key)
+            unbatched = _unbatched_leaf(source, key) if leaf is None else None
+            if unbatched is not None:
+                # stacking returns an alias of the first member's tensor
+                alias = torch.ops.aten.alias.default(unbatched)
+                strs.append(sep.join([key, _get_repr(alias)]))
+                continue
+        elif is_file:
+            leaf = _file_leaf(source, key)
+        elif file is not None:
+            leaf = _view_leaf(source, file, key)
+        else:
+            leaf = None
         if leaf is not None:
             shape = leaf[0]
             substr = _stacked_repr(*leaf)
@@ -2355,6 +2522,18 @@ def _td_fields(td: T, keys=None, sep=": ") -> str:
                 TensorDictBase,
             )
 
+            first = leaf[1][0] if leaf is not None else None
+            if isinstance(first, _FileLeaf):
+                # the first member is a file: print it from the metadata
+                substr = _get_repr_custom(
+                    Tensor,
+                    shape,
+                    first.device,
+                    first.dtype,
+                    first.device.type == "cuda",
+                )
+                strs.append(sep.join([key, substr]))
+                continue
             while isinstance(
                 temp_td, LazyStackedTensorDict
             ):  # we need to grab the heterogeneous tensor from the inner nesting level
@@ -2460,6 +2639,12 @@ def _compact_leaf(td, key):
         meta = td._get_metadata(key)
         device = td.device if td.device is not None else torch.device("cpu")
         return list(meta["shape"][td.batch_dims :]), meta["dtype"], {device}
+    file = _viewed_file(td) if type(td)._lazy else None
+    leaf = None if file is None else _file_leaf(file, key)
+    if leaf is not None:
+        # an indexed view of a file, such as h5[0] (#3403)
+        shape, (file_leaf,) = leaf
+        return list(shape[file.batch_dims :]), file_leaf.dtype, {file_leaf.device}
     tensor = td._get_str(key, None)
     if is_non_tensor(tensor):
         return _compact_entry(td, key)
@@ -2506,6 +2691,13 @@ def _compact_entry(td, key):
         if meta.get("non_tensor"):
             return "NonTensorStack" if "shape" in meta else "NonTensorData"
         item = None if meta.get("array") else first._get_str(key, None)
+    elif (
+        type(first)._lazy
+        and (file := _viewed_file(first)) is not None
+        and _file_leaf(file, key)
+    ):
+        # a tensor entry of an indexed view of a file, such as h5[0] (#3403)
+        item = None
     else:
         item = first._get_str(key, None)
     if item is None or not _is_tensor_collection(type(item)):
@@ -2906,8 +3098,7 @@ class _BufferLegacy(torch.nn.Buffer):
         return t
 
 
-from tensordict._utils_options import (  # noqa: F401
-    _legacy_lazy,
+from tensordict._utils_options import (
     _REPR_OPTIONS,
     _strtobool,
     capture_non_tensor_stack,
@@ -2925,7 +3116,7 @@ def _convert_list_to_stack(
     a_list: list[Any],
     *,
     wrap_ragged: bool = True,
-) -> tuple[torch.Tensor | TensorDictBase | NonTensorStack | list[Any], bool]:  # noqa
+) -> tuple[torch.Tensor | TensorDictBase | NonTensorStack | list[Any], bool]:
     if not a_list:
         return torch.tensor(a_list), False
     # First, check elements and determine if there are lists within
@@ -2993,6 +3184,40 @@ def _prune_selected_keys(keys_to_update, prefix):
         # the key names the sub-tensordict: all its entries, as select gives
         return None
     return sub_keys
+
+
+def _selection_trie(keys_to_update):
+    """The unravelled ``keys_to_update`` as a trie, for :func:`_is_key_selected` (#3216).
+
+    Each node maps a key part to its child node; the ``None`` entry marks a
+    listed key. ``update`` builds it once per call.
+    """
+    trie = {}
+    for key in keys_to_update:
+        node = trie
+        for part in (key,) if isinstance(key, str) else key:
+            node = node.setdefault(part, {})
+        node[None] = True
+    return trie
+
+
+def _is_key_selected(key, trie):
+    """Whether ``update`` writes the entry at ``key`` (a tuple), given ``_selection_trie(keys_to_update)``.
+
+    Follows the rule of :func:`_prune_selected_keys`: a listed key selects every
+    entry under it, unless deeper keys are listed under it, which narrow it. So
+    a flat dict source with tuple keys gets the entries that a tensordict
+    source gets (#3216).
+    """
+    node = trie
+    for part in key[:-1]:
+        node = node.get(part)
+        if node is None:
+            return False
+        if len(node) == 1 and None in node:
+            # a listed key with nothing listed under it: all its entries
+            return True
+    return key[-1] in node
 
 
 class TensorDictFuture:
@@ -3241,7 +3466,12 @@ def isin(
     _, unique_indices = torch.unique(
         cat_data, dim=dim, sorted=True, return_inverse=True
     )
-    out = torch.isin(unique_indices[N:], unique_indices[:N], assume_unique=True)
+    # Mark the ids of the reference, then look up those of the input. The ids
+    # of equal slices repeat, so torch.isin(assume_unique=True) is wrong here.
+    in_reference = torch.zeros_like(unique_indices, dtype=torch.bool)
+    # 1, not True: torch.jit.trace has no index_fill_ with a bool value
+    in_reference.index_fill_(0, unique_indices[:N], 1)
+    out = in_reference.index_select(0, unique_indices[N:])
 
     return out
 
@@ -3394,7 +3624,7 @@ class _add_batch_dim_pre_hook:
     def __call__(self, mod: torch.nn.Module, args, kwargs):
         for name, param in list(mod.named_parameters(recurse=False)):
             if hasattr(param, "in_dim") and hasattr(param, "vmap_level"):
-                param = _add_batch_dim_c(param, param.in_dim, param.vmap_level)
+                param = _add_batch_dim(param, param.in_dim, param.vmap_level)
                 delattr(mod, name)
                 setattr(mod, name, param)
         for key, val in list(mod._forward_pre_hooks.items()):
@@ -4009,7 +4239,6 @@ def unravel_key_list(keys):
 from tensordict._utils_key_json import (  # noqa: F401
     _decode_key_from_filesystem,
     _encode_key_for_filesystem,
-    _get_robust_key_setting,
     _get_robust_key_setting_with_warning,
     _is_safe_legacy_key,
 )
@@ -4030,8 +4259,6 @@ _NESTED_TENSOR_ERR = (
     "nested tensors. Please upgrade to a more recent "
     "version."
 )
-
-_DEVICE2STRDEVICE = _KeyDependentDefaultDict(str)
 
 
 def _lock_warn():

@@ -32,6 +32,16 @@ import numpy as np
 import torch
 from torch.compiler import is_compiling, is_dynamo_compiling
 
+# torch.jit.trace records the per-leaf conversion of a list index; a torch
+# without TorchScript tracing has nothing to record.
+try:
+    from torch.jit import is_tracing as _is_jit_tracing
+except ImportError:
+
+    def _is_jit_tracing() -> bool:
+        return False
+
+
 # The kinds of index elements, see _read_element
 _INT = 0
 _SLICE = 1
@@ -278,8 +288,11 @@ def _read_index(index, ndim, sizes=None):
             # the conditions are checked here, and the message is only built
             # for an element that fails them
             if kind == _INT:
+                # a ragged dim of a lazy stack has the size -1: its members
+                # check the int
                 if isinstance(element, (int, np.integer)) and not (
-                    dim < ndim and -sizes[dim] <= element < sizes[dim]
+                    dim < ndim
+                    and (sizes[dim] == -1 or -sizes[dim] <= element < sizes[dim])
                 ):
                     error = _element_error(kind, element, dim, num_dims, sizes)
             elif kind == _MASK and element.shape != sizes[dim : dim + num_dims]:
@@ -414,6 +427,55 @@ def _getitem_batch_size(batch_size, index):
     return torch.Size(out)
 
 
+def _ragged_getitem_batch_size(batch_size, index):
+    """Like :func:`_getitem_batch_size`, for a batch size with ragged dims, of size ``-1``.
+
+    A slice of a ragged dim gives a dim of size ``-1``: each member of the
+    stack has its own length there.
+    """
+    dims, advanced, position, rest = _read_index(index, len(batch_size), batch_size)
+    out = [
+        1
+        if dim is None
+        else -1
+        if batch_size[dim] == -1
+        else _slice_length(element, batch_size[dim])
+        for dim, element in dims
+    ]
+    out.extend(batch_size[rest:])
+    if advanced:
+        shapes = [_advanced_shape(kind, element) for kind, element, _, _ in advanced]
+        try:
+            shape = torch.broadcast_shapes(*shapes)
+        except RuntimeError:
+            _raise_index_error(
+                batch_size,
+                index,
+                "shape mismatch: indexing tensors could not be broadcast "
+                f"together with shapes {', '.join(str(list(s)) for s in shapes)}",
+            )
+        out[position:position] = shape
+    return torch.Size(out)
+
+
+def _slices_ragged_dim(batch_size, index):
+    """Whether ``index``, made of ints and slices only, slices a ragged dim of ``batch_size``, of size ``-1``.
+
+    For such an index, :func:`_getitem_batch_size` raises ``ValueError`` in
+    eager mode, from ``slice.indices``. Under Dynamo, :func:`_slice_length`
+    gives the slice the length 0 instead.
+    """
+    if not isinstance(index, tuple):
+        if not isinstance(index, slice) or index == slice(None):
+            # _getitem_batch_size returns the batch size of slice(None)
+            return False
+        index = (index,)
+    return all(type(element) in (int, slice) for element in index) and any(
+        type(element) is slice and size == -1
+        for element, size in zip(index, batch_size)
+    )
+
+
 def _mask_to_indices(index, batch_size, device):
     """Turn the index ``(mask,)`` of ``td[mask]`` into the indices of the mask.
 
@@ -437,6 +499,36 @@ def _mask_to_indices(index, batch_size, device):
     if mask.ndim == 1:
         return (mask.nonzero().squeeze(-1),)
     return mask.nonzero(as_tuple=True)
+
+
+# The shortest list of ints that td[list] turns into an index tensor. Building
+# the tensor has a fixed cost (about 3.5 us with a CUDA build of torch, 0.4 us
+# with a CPU build), which a shorter list does not always earn back when two
+# or three leaves read it.
+_LIST_INDEX_MIN_LEN = 64
+
+
+def _list_to_indices(lst):
+    """Turn the list ``lst`` of ``td[lst]`` into the index tensor that torch makes of it, or return ``None``.
+
+    Torch reads a list of ints in an index as an int64 index tensor, and builds
+    that tensor once per leaf it indexes: this builds it once. The caller
+    checks that ``lst`` is a ``list`` of at least ``_LIST_INDEX_MIN_LEN``
+    elements that starts with an ``int`` and that the first two entries are
+    tensors on the CPU, so that the other calls pay next to nothing for this.
+    Returns ``None``, and the leaves then take the list, when ``lst`` holds
+    anything but plain ints (torch reads a bool, a nested list or a tensor in
+    a list otherwise), when an int does not fit int64, so that indexing raises
+    the same error, and under ``torch.jit.trace``, where ``torch.tensor``
+    warns and the traced graph would change.
+    """
+    if _is_jit_tracing() or set(map(type, lst)) != {int}:
+        return None
+    try:
+        # on the CPU, as the index torch makes, whatever the default device
+        return torch.tensor(lst, device="cpu")
+    except (ValueError, RuntimeError, OverflowError):
+        return None
 
 
 def _getitem_names(names, index):

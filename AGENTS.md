@@ -133,8 +133,9 @@ Prefix the PR title with one of the canonical tags:
 [Versioning]
 ```
 
-`.github/workflows/pr-label.yml` maps each prefix to a label and fails on
-any prefix it does not know.
+`.github/workflows/pr-label.yml` fails on any prefix that
+`.github/scripts/pr_title_label.sh` does not know, and
+`.github/workflows/pr-label-apply.yml` adds the label that it maps to.
 
 Pick the most specific. `[Feature]` = new user-facing capability;
 `[BE]` = internal plumbing; `[Quality]` = lint/typing/cleanup;

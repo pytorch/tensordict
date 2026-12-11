@@ -12,7 +12,6 @@ import json
 import math
 import os
 import pickle
-import sys
 import tempfile
 import warnings
 import weakref
@@ -29,19 +28,19 @@ from tensordict._base.unsupported import (
     _NoVmap,
 )
 from tensordict._deprecation import deprecated
+from tensordict._indexing import convert_ellipsis_to_idx
 from tensordict._td import (
     _TensorDictKeysView,
     _unravel_key_to_tuple,
     NO_DEFAULT,
     TensorDict,
 )
-from tensordict._td_memmap import _format_metadata
+from tensordict._td_memmap import _format_metadata, _warn_if_reserved_entry_name
 from tensordict._tensorcollection import TensorCollection
 from tensordict.base import (
     _default_is_leaf,
     _is_leaf_nontensor,
     _normalize_from_dict_args,
-    _PACKAGE_DIR,
     _register_tensor_class,
     BEST_ATTEMPT_INPLACE,
     is_tensor_collection,
@@ -52,10 +51,13 @@ from tensordict.memmap import MemoryMappedTensor
 from tensordict.utils import (
     _as_context_manager,
     _cache_while_locked,
+    _getitem_batch_size,
     _is_unbatched,
     _LOCK_ERROR,
     _NUMPY_TO_TORCH_DTYPE_DICT,
+    _TORCH_TO_NUMPY_DTYPE_DICT,
     _UNBATCHED_SAVE,
+    _user_stacklevel,
     _warn_unbatched_saved_as_plain,
     expand_right,
     IndexType,
@@ -95,7 +97,7 @@ class _Visitor:
 
 
 class _PersistentTDKeysView(_TensorDictKeysView):
-    def __iter__(self):
+    def _iter(self):
         td = self.tensordict
         if self.include_nested:
             visitor = (
@@ -226,6 +228,14 @@ class _PersistentBackend:
     def encode_non_tensor(self, value):
         raise NotImplementedError
 
+    def write_strings(self, file, key, value) -> bool:
+        """Writes ``value`` into the string array ``key`` that another tool wrote, if it can.
+
+        Called only after the in-place write of a whole non-tensor entry
+        raised. Returns whether it wrote.
+        """
+        return False
+
     def encode_non_tensor_stack(self, values, shape):
         raise NotImplementedError
 
@@ -244,6 +254,13 @@ class _PersistentBackend:
     # -- structure
     def keys(self, file):
         raise NotImplementedError
+
+    def groups(self, file):
+        """Yields the ``(name, group)`` pairs of the direct children of ``file`` that are groups."""
+        for name in self.keys(file):
+            node = file[name]
+            if not self.is_array(node):
+                yield name, node
 
     def walk_keys(self, file):
         raise NotImplementedError
@@ -280,6 +297,8 @@ class _PersistentBackend:
 _H5_STR_ATTR = "__tensordict_str__"
 # marks the arrays that hold the elements of a NonTensorStack, with its shape
 _STACK_ATTR = "__tensordict_stack__"
+# the batch size and names of an h5 group, as a JSON string (#3263)
+_H5_METADATA_ATTR = "__tensordict__"
 
 
 class _NonTensorStackArray:
@@ -297,6 +316,91 @@ def _all_of_type(values, ndim, cls) -> bool:
     if ndim == 0:
         return type(values) is cls
     return all(_all_of_type(value, ndim - 1, cls) for value in values)
+
+
+def _is_str_list(values, ndim) -> bool:
+    """Whether ``values`` is an ``ndim``-deep nested list whose elements are all exactly ``str``."""
+    if ndim == 0:
+        return type(values) is str
+    return isinstance(values, list) and all(
+        _is_str_list(value, ndim - 1) for value in values
+    )
+
+
+def _string_array(value, ndim):
+    """``value`` as a numpy array of ``str``, or ``None`` if it holds anything else."""
+    if isinstance(value, list):
+        if not _is_str_list(value, ndim):
+            # numpy may raise on other elements, such as tensors that require grad
+            return None
+        try:
+            value = np.array(value, dtype=object)
+        except ValueError:
+            # arrays of different shapes
+            return None
+    if isinstance(value, np.ndarray) and (
+        value.dtype.kind in ("T", "U")
+        or (value.dtype.kind == "O" and all(type(item) is str for item in value.flat))
+    ):
+        return value
+    return None
+
+
+def _is_bytes_list(values, ndim) -> bool:
+    """Whether ``values`` is an ``ndim``-deep nested list whose elements are all exactly ``bytes``."""
+    if ndim == 0:
+        return type(values) is bytes
+    return isinstance(values, list) and all(
+        _is_bytes_list(value, ndim - 1) for value in values
+    )
+
+
+def _bytes_array(value, ndim):
+    """``value`` as a numpy array of ``bytes``, or ``None`` if it holds anything else."""
+    if isinstance(value, list):
+        if not _is_bytes_list(value, ndim):
+            return None
+        try:
+            value = np.array(value, dtype=object)
+        except ValueError:
+            # arrays of different shapes
+            return None
+    if type(value) is np.ndarray and (
+        value.dtype.kind == "S"
+        or (value.dtype.kind == "O" and all(type(item) is bytes for item in value.flat))
+    ):
+        return value
+    return None
+
+
+def _reopen(open_with, mode):
+    """Opens for a copy a file that was opened with ``mode``; ``open_with`` opens it in a given mode.
+
+    ``"w"`` empties a file that exists, and ``"w-"`` and ``"x"`` refuse it: a
+    copy opens the file with ``"r+"`` instead, which keeps what it holds
+    (#3606). When ``"r+"`` cannot open the file, ``mode`` decides what happens,
+    as it always did, except for ``"w"`` on a file that another process holds.
+    """
+    if mode in ("w", "w-", "x"):
+        try:
+            return open_with("r+")
+        except BlockingIOError:
+            # another process holds the file: "w" would empty it under that
+            # process before it failed on the same lock
+            if mode == "w":
+                raise
+        except Exception:
+            # not in this handler: what ``mode`` raises must not be chained to
+            # this error, and nothing may keep the failed open alive
+            pass
+    return open_with(mode)
+
+
+def _cached_nested(nested):
+    """Yields the tensordicts of the cache ``nested`` and of the caches below it."""
+    for td in nested.values():
+        yield td
+        yield from _cached_nested(td._nested_tensordicts)
 
 
 class _H5Backend(_PersistentBackend):
@@ -345,12 +449,6 @@ class _H5Backend(_PersistentBackend):
     def read_non_tensor(self, node):
         value = node[()]
         if isinstance(value, bytes) and node.attrs.get(_H5_STR_ATTR, False):
-            # point to the first frame outside tensordict: the user's call
-            frame, stacklevel = sys._getframe(1), 2
-            while frame is not None and frame.f_code.co_filename.startswith(
-                _PACKAGE_DIR
-            ):
-                frame, stacklevel = frame.f_back, stacklevel + 1
             warnings.warn(
                 f"The h5 backend of PersistentTensorDict reads the string "
                 f"{node.name!r}, which tensordict wrote, as bytes. Starting with "
@@ -358,7 +456,7 @@ class _H5Backend(_PersistentBackend):
                 "as the other backends do. To support both, decode only bytes: "
                 "`value.decode() if isinstance(value, bytes) else value`.",
                 FutureWarning,
-                stacklevel=stacklevel,
+                stacklevel=_user_stacklevel(),
             )
         return value
 
@@ -394,6 +492,16 @@ class _H5Backend(_PersistentBackend):
                     "tensordict will cast the entire array in memory and index it using the mask. "
                     "This is suboptimal and may lead to performance issue."
                 )
+                if not isinstance(idx, tuple):
+                    idx = (idx,)
+                # h5py writes any value of the right size into the points that
+                # the expanded mask selects: give it the selection's shape
+                shape = np.broadcast_to(np.empty((), dtype=bool), node.shape)[idx].shape
+                value = torch.as_tensor(value)
+                if value.ndim > len(shape):
+                    # as in torch and numpy, drop leading dims of size 1
+                    value = value.reshape(value.shape[value.ndim - len(shape) :])
+                value = value.broadcast_to(shape)
                 idx = tuple(
                     (
                         expand_right(torch.as_tensor(_idx), node.shape).numpy()
@@ -458,6 +566,102 @@ class _H5Backend(_PersistentBackend):
 
     def create_group(self, file, key, metadata=None) -> None:
         file.create_group(key)
+
+    # read_attrs_metadata stays a no-op until 0.17, when from_h5 starts to
+    # restore the stored metadata (#3263); stored_attrs_metadata reads it
+    def write_attrs_metadata(self, group, metadata: dict) -> None:
+        try:
+            group.attrs[_H5_METADATA_ATTR] = json.dumps(metadata)
+        except Exception:
+            # best effort, as with zarr
+            pass
+
+    def stored_attrs_metadata(self, group) -> dict | None:
+        """The metadata that :meth:`write_attrs_metadata` stored on ``group``, or ``None``."""
+        try:
+            metadata = json.loads(group.attrs[_H5_METADATA_ATTR])
+        except Exception:
+            # no attribute (an older or a foreign file), or not ours
+            return None
+        if not isinstance(metadata, dict):
+            return None
+        batch_size = metadata.get("batch_size")
+        names = metadata.get("names")
+        if batch_size is not None and not (
+            isinstance(batch_size, list)
+            and all(isinstance(size, int) and size >= 0 for size in batch_size)
+        ):
+            return None
+        if names is not None and not (
+            isinstance(names, list)
+            and all(name is None or isinstance(name, str) for name in names)
+        ):
+            return None
+        return metadata
+
+    def write_strings(self, file, key, value) -> bool:
+        # #3823: h5py cannot write the opaque payload of encode_non_tensor
+        # into a string dataset that h5py wrote, but writes the strings
+        try:
+            data = value.data
+        except AttributeError:
+            # a stack of different values
+            return False
+        if type(data) not in (bytes, np.bytes_) and not (
+            type(data) is np.ndarray and data.dtype.kind in ("S", "O")
+        ):
+            return False
+        import h5py
+
+        node = file.get(key)
+        if not isinstance(node, h5py.Dataset) or node.file.mode != "r+":
+            return False
+        info = h5py.check_string_dtype(node.dtype)
+        if (
+            info is None
+            or h5py.check_opaque_dtype(node.dtype)
+            or np.shape(data) != node.shape
+            or _H5_STR_ATTR in node.attrs
+            or _STACK_ATTR in node.attrs
+        ):
+            # not a string dataset that another tool wrote, or not all of it
+            return False
+        if info.length is None:
+            # variable length: only an object array of str or of bytes that
+            # h5py writes without an error
+            if type(data) is not np.ndarray or data.dtype.kind != "O":
+                return False
+            if all(type(item) is str for item in data.flat):
+                encoding = "ascii" if info.encoding == "ascii" else "utf-8"
+                if not all(
+                    item.encode(encoding, "replace").decode(encoding) == item
+                    for item in data.flat
+                ):
+                    # h5py cannot encode it
+                    return False
+                nul = "\x00"
+            elif all(type(item) is bytes for item in data.flat):
+                nul = b"\x00"
+            else:
+                return False
+            if any(nul in item for item in data.flat):
+                # h5 strings cannot hold it
+                return False
+        else:
+            # fixed width: only bytes that fit, never truncated, and an
+            # array only in the dataset's encoding, as h5py writes them
+            dtype = np.asarray(data).dtype
+            if (
+                dtype.kind != "S"
+                or dtype.itemsize > node.dtype.itemsize
+                or (
+                    type(data) is np.ndarray
+                    and h5py.check_string_dtype(dtype).encoding != info.encoding
+                )
+            ):
+                return False
+        node[()] = data
+        return True
 
     def encode_non_tensor(self, value):
         if isinstance(value, str):
@@ -542,7 +746,10 @@ class _H5Backend(_PersistentBackend):
     def setstate(self, state):
         import h5py
 
-        file = h5py.File(state["filename"], mode=state["mode"], locking=self.locking)
+        file = _reopen(
+            lambda mode: h5py.File(state["filename"], mode=mode, locking=self.locking),
+            state["mode"],
+        )
         if state["group_name"] != "/":
             file = file[state["group_name"]]
         return file
@@ -551,11 +758,13 @@ class _H5Backend(_PersistentBackend):
 class _ZarrNonTensorPayload:
     """Serialized non-tensor payload to be written as a 1D uint8 zarr array."""
 
-    __slots__ = ("payload", "encoding")
+    __slots__ = ("payload", "encoding", "raw")
 
-    def __init__(self, payload: bytes, encoding: str):
+    def __init__(self, payload: bytes, encoding: str, raw: Any = None):
         self.payload = payload
         self.encoding = encoding
+        # the value that was pickled, if it was
+        self.raw = raw
 
 
 _ZARR_NON_TENSOR_ATTR = "__tensordict_non_tensor__"
@@ -563,7 +772,7 @@ _ZARR_METADATA_ATTR = "__tensordict__"
 
 
 class _ZarrBackend(_PersistentBackend):
-    """zarr (>= 3.0) storage dialect.
+    """zarr (>= 3.1.1) storage dialect.
 
     Tensors are stored as zarr arrays (one chunk per leaf and no compressor
     unless specified otherwise through the ``PersistentTensorDict`` kwargs),
@@ -587,14 +796,20 @@ class _ZarrBackend(_PersistentBackend):
     def check_available(self) -> None:
         if not _has_zarr:
             raise ModuleNotFoundError(
-                "Could not load zarr. Install it with `pip install 'zarr>=3.0'`."
+                "Could not load zarr. Install it with `pip install 'zarr>=3.1.1'`."
             )
         import zarr
 
-        if int(zarr.__version__.split(".")[0]) < 3:
+        # zarr 3 depends on packaging, zarr 2 may not: check the major first
+        too_old = int(zarr.__version__.split(".")[0]) < 3
+        if not too_old:
+            from packaging.version import Version
+
+            too_old = Version(zarr.__version__) < Version("3.1.1")
+        if too_old:
             raise ImportError(
-                f"tensordict's zarr backend requires zarr>=3.0, got zarr=={zarr.__version__}. "
-                "Upgrade with `pip install 'zarr>=3.0'`."
+                f"tensordict's zarr backend requires zarr>=3.1.1, got zarr=={zarr.__version__}. "
+                "Upgrade with `pip install 'zarr>=3.1.1'`."
             )
 
     @staticmethod
@@ -698,6 +913,22 @@ class _ZarrBackend(_PersistentBackend):
     def node_dtype(self, node):
         return np.dtype(node.dtype)
 
+    def _is_bytes_column(self, node) -> bool:
+        """Whether zarr typed ``node`` as fixed-width or variable-length bytes, with at least one dimension."""
+        if node.ndim == 0:
+            # a value can reach a 0-d write already reduced to the first
+            # element of a stack
+            return False
+        kind = self.node_dtype(node).kind
+        if kind == "S":
+            return True
+        if kind != "O":
+            return False
+        from zarr.core.dtype import VariableLengthBytes
+
+        # a variable-length string column is also of kind "O" with numpy 1
+        return isinstance(getattr(node.metadata, "dtype", None), VariableLengthBytes)
+
     def read_full(self, node):
         return node[...]
 
@@ -718,12 +949,6 @@ class _ZarrBackend(_PersistentBackend):
                 "when the saved data is trusted."
             )
         if self.allow_pickle is None:
-            # point to the first frame outside tensordict: the user's call
-            frame, stacklevel = sys._getframe(1), 2
-            while frame is not None and frame.f_code.co_filename.startswith(
-                _PACKAGE_DIR
-            ):
-                frame, stacklevel = frame.f_back, stacklevel + 1
             warnings.warn(
                 "PersistentTensorDict is loading a pickled non-tensor zarr field. "
                 "This is only safe for trusted data. Starting with TensorDict "
@@ -731,7 +956,7 @@ class _ZarrBackend(_PersistentBackend):
                 "allow_pickle=True to acknowledge trusted data or "
                 "allow_pickle=False to reject pickle now.",
                 FutureWarning,
-                stacklevel=stacklevel,
+                stacklevel=_user_stacklevel(),
             )
         return pickle.loads(node[...].tobytes())
 
@@ -774,8 +999,60 @@ class _ZarrBackend(_PersistentBackend):
             except Exception:
                 raise err
 
+    @staticmethod
+    def _check_fits(node, idx, value) -> None:
+        # zarr cuts a value that is larger than the selection to fit it,
+        # where numpy, h5py and torch raise.
+        try:
+            target = tuple(_getitem_batch_size(torch.Size(node.shape), idx))
+        except Exception:
+            # an index torch cannot apply: the write below handles it
+            return
+        shape = value_shape = tuple(getattr(value, "shape", ()))
+        while len(shape) > len(target) and shape[0] == 1:
+            shape = shape[1:]
+        try:
+            fits = np.broadcast_shapes(shape, target) == target
+        except ValueError:
+            fits = False
+        if not fits:
+            raise RuntimeError(
+                f"Cannot write a value of shape {value_shape} into a "
+                f"selection of shape {target}."
+            )
+
     def write_at(self, node, idx, value) -> None:
         idx = self._normalize_index(idx)
+        if (
+            isinstance(value, _ZarrNonTensorPayload)
+            and self.node_dtype(node).kind in ("T", "U", "O")
+            and self._non_tensor_marker(node) is None
+        ):
+            # A native string column stores the text directly.
+            raw_value = (
+                json.loads(value.payload) if value.encoding == "json" else value.raw
+            )
+            if isinstance(raw_value, str):
+                value = raw_value
+            elif idx is Ellipsis:
+                # a whole column of strings (#3816)
+                strings = _string_array(raw_value, node.ndim)
+                if strings is not None and strings.ndim == node.ndim:
+                    value = strings
+        if (
+            isinstance(value, _ZarrNonTensorPayload)
+            and idx is Ellipsis
+            and self._is_bytes_column(node)
+            and self._non_tensor_marker(node) is None
+        ):
+            # a whole column of bytes (#3830)
+            raw_value = (
+                json.loads(value.payload) if value.encoding == "json" else value.raw
+            )
+            data = _bytes_array(raw_value, node.ndim)
+            if data is not None and data.ndim == node.ndim:
+                value = data
+        self._check_fits(node, idx, value)
         try:
             node[idx] = value
         except (TypeError, IndexError, ValueError) as err:
@@ -851,8 +1128,8 @@ class _ZarrBackend(_PersistentBackend):
             value = np.asarray(value)
             dtype = value.dtype
             if attributes:
-                # the strings of a stack, in zarr's variable-length string
-                # type: an element can then be replaced by a longer string
+                # the strings of a stack, in zarr's variable-length
+                # string type: an element can then be replaced by a longer string
                 attributes = {**(kwargs.get("attributes") or {}), **attributes}
                 kwargs = {**kwargs, "attributes": attributes}
                 dtype = str
@@ -897,7 +1174,7 @@ class _ZarrBackend(_PersistentBackend):
                 return _ZarrNonTensorPayload(payload.encode("utf-8"), "json")
         except (TypeError, ValueError):
             pass
-        return _ZarrNonTensorPayload(pickle.dumps(value), "pickle")
+        return _ZarrNonTensorPayload(pickle.dumps(value), "pickle", value)
 
     def encode_non_tensor_stack(self, values, shape):
         if _all_of_type(values, len(shape), str):
@@ -911,12 +1188,31 @@ class _ZarrBackend(_PersistentBackend):
             return self.read_non_tensor(node)
         return node[...].tolist()
 
+    # zarr lists the members of a group in the order in which their reads
+    # complete, unless the listing comes from consolidated metadata: sort them
+    # by name at each level, as h5py lists them, so that keys() and values()
+    # give one order
+    @staticmethod
+    def _consolidated(file) -> bool:
+        metadata = getattr(file, "metadata", None)
+        return getattr(metadata, "consolidated_metadata", None) is not None
+
     def keys(self, file):
-        return file.keys()
+        if self._consolidated(file):
+            return file.keys()
+        return sorted(file.keys())
+
+    def groups(self, file):
+        # one listing, instead of a lookup of each member
+        if self._consolidated(file):
+            return file.groups()
+        return sorted(file.groups(), key=lambda item: item[0])
 
     def walk_keys(self, file):
-        for name, _ in file.members(max_depth=None):
-            yield name
+        names = (name for name, _ in file.members(max_depth=None))
+        if not self._consolidated(file):
+            names = sorted(names, key=lambda name: name.split("/"))
+        yield from names
 
     def contains(self, file, key) -> bool:
         return key in file
@@ -1014,7 +1310,7 @@ class PersistentTensorDict(
     """A tensordict whose entries live in an HDF5 file or a Zarr store.
 
     The HDF5 backend (``backend="h5"``) needs ``h5py``. The Zarr backend
-    (``backend="zarr"``) needs ``zarr>=3.0``. Each read of an entry loads it
+    (``backend="zarr"``) needs ``zarr>=3.1.1``. Each read of an entry loads it
     from the file into a new tensor, so ``ptd["a"] is ptd["a"]`` is
     ``False``, and in-place changes to the tensor that you read do not reach
     the file. Writes (``ptd["a"] = value``) go to the file, and so do the
@@ -1057,7 +1353,7 @@ class PersistentTensorDict(
             or ``"x"`` (create, fail if the file exists), ``"a"`` (read and
             write, create the file if needed). Defaults to ``"r"``.
         backend (str, optional): the storage backend, ``"h5"`` (requires
-            ``h5py``) or ``"zarr"`` (requires ``zarr>=3.0``). Defaults to
+            ``h5py``) or ``"zarr"`` (requires ``zarr>=3.1.1``). Defaults to
             ``"h5"``.
         device (torch.device, str or int, optional): the device that the
             entries are cast to when they are read. Defaults to ``None``: the
@@ -1128,7 +1424,7 @@ class PersistentTensorDict(
 
     if TYPE_CHECKING:
         # save, dumps, memmap and memmap_like return a TensorDict (#3320).
-        def save(  # type: ignore[override]
+        def save(  # type: ignore[override]  # ty: ignore[invalid-method-override]  # returns a TensorDict (#3320)
             self,
             prefix: str | Path | None = None,
             copy_existing: bool = False,
@@ -1142,7 +1438,7 @@ class PersistentTensorDict(
             atomic: bool = False,
         ) -> TensorDict: ...
 
-        def dumps(  # type: ignore[override]
+        def dumps(  # type: ignore[override]  # ty: ignore[invalid-method-override]  # returns a TensorDict (#3320)
             self,
             prefix: str | Path | None = None,
             copy_existing: bool = False,
@@ -1156,7 +1452,7 @@ class PersistentTensorDict(
             atomic: bool = False,
         ) -> TensorDict: ...
 
-        def memmap(  # type: ignore[override]
+        def memmap(  # type: ignore[override]  # ty: ignore[invalid-method-override]  # returns a TensorDict (#3320)
             self,
             prefix: str | Path | None = None,
             copy_existing: bool = False,
@@ -1171,7 +1467,7 @@ class PersistentTensorDict(
             atomic: bool = False,
         ) -> TensorDict: ...
 
-        def memmap_like(  # type: ignore[override]
+        def memmap_like(  # type: ignore[override]  # ty: ignore[invalid-method-override]  # returns a TensorDict (#3320)
             self,
             prefix: str | Path | None = None,
             copy_existing: bool = False,
@@ -1212,7 +1508,6 @@ class PersistentTensorDict(
             raise TypeError("allow_pickle must be a bool or None.")
         if batch_size is None:
             batch_size = torch.Size(())
-        self._locked_tensordicts = []
         self._lock_id = set()
         backend_cls = _BACKENDS.get(backend)
         if backend_cls is None:
@@ -1463,6 +1758,12 @@ class PersistentTensorDict(
             out.names = names
         out._write_attrs_metadata()
         out._backend.finalize(out.file)
+        # checked once the file is written, so that a call that fails in the
+        # storage library keeps its error
+        collision = _path_collision(input_dict, backend)
+        if collision is not None:
+            out.close()
+            raise ValueError(collision)
         return out
 
     def _write_attrs_metadata(self):
@@ -1471,6 +1772,28 @@ class PersistentTensorDict(
         self._backend.write_attrs_metadata(self.file, metadata)
         for td in self._nested_tensordicts.values():
             td._write_attrs_metadata()
+
+    def _write_attrs_metadata_into(self, group):
+        """Writes the batch size and names of each group of ``self`` on the same group of ``group``, a copy of the file.
+
+        Walks the direct children, which have the batch sizes that
+        ``self[key]`` returns. The cache can also hold entries under a nested
+        key with a batch size that is not their own (#3263), and so can the
+        copy of it that a clone makes (#3409). Creates the groups of
+        ``group`` that hold no leaf (#3412).
+        """
+        metadata = _attrs_metadata(self.batch_size, self._td_dim_names)
+        self._backend.write_attrs_metadata(group, metadata)
+        for name, node in self._backend.groups(self.file):
+            nested = self._process_array((name,), node)
+            try:
+                nested_group = group[name]
+            except KeyError:
+                # an empty group has no leaf to copy (#3412)
+                metadata = _attrs_metadata(nested.batch_size, nested._td_dim_names)
+                self._backend.create_group(group, name, metadata)
+                nested_group = group[name]
+            nested._write_attrs_metadata_into(nested_group)
 
     def _nested_batch_size_from_attrs(self, group):
         """Batch size persisted in a nested group's metadata, or ``None``."""
@@ -1547,7 +1870,7 @@ class PersistentTensorDict(
         except KeyError:
             if default is not NO_DEFAULT:
                 return default
-            # name the file, not the tensordict: its repr reads every dataset
+            # name the file, not the tensordict: its repr can read the file
             raise KeyError(f"key {key} not found in PersistentTensorDict {self.file}")
 
     def _process_array(self, key, array):
@@ -1581,15 +1904,31 @@ class PersistentTensorDict(
                     )
                 else:
                     array = self._backend.read_non_tensor(array)
+                    # the batch size of the tensordict that holds the entry
                     out = NonTensorData(
-                        data=array, device=device, batch_size=self.batch_size
+                        data=array,
+                        device=device,
+                        batch_size=self._nested_owner(key).batch_size,
                     )
             return out
+        elif len(key) > 1:
+            # the group is read through the tensordicts that hold it, which
+            # give it its batch size and names, as chained indexing does (#3410)
+            return self._nested_owner(key)._process_array(key[-1:], array)
         else:
             out = self._nested_tensordicts.get(key)
             if out is None:
                 out = self._make_nested(key, array)
             return out
+
+    def _nested_owner(self, key):
+        """The tensordict that holds the existing entry at ``key``, as chained indexing reads it."""
+        owner = self
+        for subkey in key[:-1]:
+            # the cache saves a lookup in the file for each level
+            nested = owner._nested_tensordicts.get((subkey,))
+            owner = nested if nested is not None else owner._get_str(subkey, NO_DEFAULT)
+        return owner
 
     def _non_tensor_rows(self, key, array):
         """The batch size of the rows that the unmarked non-tensor ``array`` reads as, or ``None``."""
@@ -1603,7 +1942,7 @@ class PersistentTensorDict(
             return owner.batch_size
         return None
 
-    @_cache_while_locked  # noqa: B019
+    @_cache_while_locked
     def _get_str(self, key: NestedKey, default, **kwargs):
         key = _unravel_key_to_tuple(key)
         array = self._get_array(key, default)
@@ -1828,8 +2167,8 @@ class PersistentTensorDict(
                 ) from err
         sub_td.update(value, inplace=True)
 
-    # @_cache_while_locked  # noqa: B019
-    def keys(
+    # @_cache_while_locked
+    def keys(  # ty: ignore[invalid-method-override]  # tensordict's own keys view, not a KeysView
         self,
         include_nested: bool = False,
         leaves_only: bool = False,
@@ -1860,7 +2199,8 @@ class PersistentTensorDict(
         raise NotImplementedError
 
     # Override: checks the batch size against the file; if it does not fit,
-    # keeps the old one and raises, like TensorDict.
+    # keeps the old one and raises, like TensorDict. The names are padded with
+    # None or cut to the new batch dims, as TensorDict does (#3413).
     @TensorDictBase.batch_size.setter
     def batch_size(self, value):
         _batch_size = self._batch_size
@@ -1870,6 +2210,11 @@ class PersistentTensorDict(
         except ValueError as err:
             self._batch_size = _batch_size
             raise RuntimeError(str(err)) from err
+        names = self._td_dim_names
+        ndim = len(self._batch_size)
+        if names is not None and len(names) != ndim:
+            self._erase_names()
+            self._set_names(list(names[:ndim]) + [None] * (ndim - len(names)))
 
     # Override: a nested name that clashes with the new names warns and is
     # dropped until 0.17, where it raises as on TensorDict.
@@ -2019,10 +2364,10 @@ class PersistentTensorDict(
             )
         return self
 
-    def _memmap_(
+    def _memmap_(  # ty: ignore[invalid-method-override]  # returns a TensorDict, as memmap does (#3320)
         self,
         *,
-        prefix: str | None,
+        prefix: str | Path | None,
         copy_existing: bool,
         executor,
         futures,
@@ -2031,7 +2376,7 @@ class PersistentTensorDict(
         share_non_tensor,
         existsok,
         robust_key,
-    ) -> T:
+    ) -> TensorDict:
         if inplace:
             raise RuntimeError(
                 "Cannot build a memmap TensorDict in-place from a PersistentTensorDict. "
@@ -2079,6 +2424,8 @@ class PersistentTensorDict(
         )
         dest._is_memmap = True
         for key, value in self._items_metadata():
+            if prefix is not None:
+                _warn_if_reserved_entry_name(key)
             # an h5 enum has a torch dtype in the metadata but reads as a
             # non-tensor
             if not value.get("array") or self._backend.is_non_tensor(
@@ -2388,14 +2735,45 @@ class PersistentTensorDict(
             kwargs,
         )
 
-    def _to_numpy(self, value):
-        if hasattr(value, "requires_grad") and value.requires_grad:
+    def _to_numpy(self, value, key: NestedKey):
+        # The leaves of a file never require gradients, and asking would
+        # read every one of them (#3731). A subclass may read them otherwise,
+        # so it is still asked.
+        if (
+            type(value) is not PersistentTensorDict
+            and hasattr(value, "requires_grad")
+            and value.requires_grad
+        ):
             raise RuntimeError("Cannot set a tensor that has requires_grad=True.")
         if isinstance(value, torch.Tensor):
             if _is_unbatched(value):
                 # the file has no place for the class (#3264)
                 _warn_unbatched_saved_as_plain()
-            out = value.cpu().detach().numpy()
+            try:
+                out = value.cpu().detach().numpy()
+            except (TypeError, RuntimeError) as err:
+                # name the entry instead of torch's bare error (#3265)
+                full_key = tuple(
+                    p for p in self.file.name.split("/") if p
+                ) + _unravel_key_to_tuple(key)
+                text = str(err)
+                if value.is_nested:
+                    text = (
+                        f"{text.rstrip('.')}. h5 and zarr can't store nested "
+                        "tensors: pad the entry first, for example with "
+                        "torch.nested.to_padded_tensor, or save with torch.save."
+                    )
+                elif value.dtype not in _TORCH_TO_NUMPY_DTYPE_DICT:
+                    text = (
+                        f"{text.rstrip('.')}. h5 and zarr hold numpy dtypes "
+                        "only: convert the entry first to a dtype numpy has "
+                        "(for example float32 or complex64), or save with "
+                        "memmap or torch.save."
+                    )
+                where = "h5 file" if self._backend.name == "h5" else "zarr store"
+                raise type(err)(
+                    f"Cannot write the entry {full_key} to the {where}: {text}"
+                ) from err
         elif isinstance(value, dict):
             out = TensorDict(value, [])
         elif is_non_tensor(value):
@@ -2432,7 +2810,21 @@ class PersistentTensorDict(
         if not validated:
             value = self._validate_value(value, check_shape=idx is None, key=key)
         non_tensor = is_non_tensor(value)
-        value = self._to_numpy(value)
+        original = value
+        try:
+            value = self._to_numpy(value, key)
+        except TypeError:
+            # #3823: a string dataset that h5py wrote takes the strings
+            if not (
+                non_tensor
+                and inplace
+                and idx is None
+                and self._backend.write_strings(
+                    self.file, self._process_key(_unravel_key_to_tuple(key)), original
+                )
+            ):
+                raise
+            return self
         if not inplace:
             if idx is not None:
                 raise RuntimeError("Cannot pass an index to _set when inplace=False.")
@@ -2464,8 +2856,13 @@ class PersistentTensorDict(
                     target_td.update(value, inplace=inplace)
             else:
                 if len(subkey):
-                    target_td.set_at_(subkey, value, idx=idx)
+                    target_td.set_at_(subkey, value, idx)
                 else:
+                    if isinstance(idx, tuple) and any(
+                        item is Ellipsis for item in idx[:-1]
+                    ):
+                        # Resolve batch axes before writing individual leaves.
+                        idx = convert_ellipsis_to_idx(idx, target_td.batch_size)
                     target_td.update_at_(value, idx=idx)
 
             return self
@@ -2484,17 +2881,29 @@ class PersistentTensorDict(
                     "writes a stack of different non-tensor values as a whole. "
                     "Set the entry with inplace=False instead."
                 )
-            elif stack:
-                # a stack is written as a whole: replace the array
+            elif stack or (
+                idx is None
+                and isinstance(value, _ZarrNonTensorPayload)
+                and self._backend._non_tensor_marker(array) is not None
+            ):
+                # a stack, or a zarr payload over a payload, is written as a
+                # whole: replace the array
                 self._backend.delete(self.file, key)
                 self._backend.try_create_dataset(
                     self.file, key, value, self._dataset_kwargs
                 )
+            elif idx is None:
+                try:
+                    self._backend.write_at(array, (), value)
+                except OSError:
+                    # #3823: a string dataset that h5py wrote takes the strings
+                    if not (
+                        non_tensor
+                        and self._backend.write_strings(self.file, key, original)
+                    ):
+                        raise
             else:
-                if idx is None:
-                    idx = ()
-                else:
-                    idx = self._process_index(idx, array)
+                idx = self._process_index(idx, array)
                 self._backend.write_at(array, idx, value)
         else:
             key = self._process_key(key)
@@ -2549,13 +2958,20 @@ class PersistentTensorDict(
                 non_blocking=non_blocking,
             )
         elif key[0] in self.keys():
-            return self._get_str(key[0], NO_DEFAULT)._set_tuple(
+            td = self._get_str(key[0], NO_DEFAULT)
+            if not is_tensor_collection(td):
+                # a key that goes through a leaf: same error as TensorDict
+                raise KeyError(
+                    f"The entry {key[0]} is already present in tensordict {self}."
+                )
+            td._set_tuple(
                 key[1:],
                 value,
                 inplace=inplace,
                 validated=validated,
                 non_blocking=non_blocking,
             )
+            return self
         # the path in the file, which a KeyError shows
         inplace = self._convert_inplace(inplace, self._process_key(key))
         return self._set(
@@ -2633,8 +3049,9 @@ class PersistentTensorDict(
                 names = list(names)
             clone.names = names
             clone._nested_tensordicts = {}
+            # before _set_metadata, which needs the empty groups (#3412)
+            self._write_attrs_metadata_into(f_dest)
             clone._set_metadata(self)
-            clone._write_attrs_metadata()
             clone._backend.finalize(clone.file)
             return clone
         else:
@@ -2644,17 +3061,21 @@ class PersistentTensorDict(
             }
             filename = self.filename
             file = self.file if filename is None else None
-            clone = PersistentTensorDict(
-                filename=filename,
-                group=file,
-                mode=self.mode,
-                backend=self.backend,
-                device=self.device,
-                batch_size=self.batch_size,
-                non_tensor_as_stack=self._non_tensor_as_stack,
-                allow_pickle=self._backend.allow_pickle,
-                **self._dataset_kwargs,
+            clone = _reopen(
+                lambda mode: PersistentTensorDict(
+                    filename=filename,
+                    group=file,
+                    mode=mode,
+                    backend=self.backend,
+                    device=self.device,
+                    batch_size=self.batch_size,
+                    non_tensor_as_stack=self._non_tensor_as_stack,
+                    allow_pickle=self._backend.allow_pickle,
+                    **self._dataset_kwargs,
+                ),
+                self.mode,
             )
+            clone.mode = self.mode
             clone._nested_tensordicts = nested_tds
             clone._link_nested()
             clone._pin_mem = False
@@ -2674,12 +3095,50 @@ class PersistentTensorDict(
         # and the cache is rebuilt on demand (gh-2920)
         state["_last_op"] = None
         state["_cache"] = None
+        # the records of the with blocks that self is in hold weakrefs too,
+        # and the copy is in no block
+        state.pop("_last_op_queue", None)
         return state
 
     # Override: reopens the file, and reads the pickles of TensorDict 0.14.
     def __setstate__(self, state):
         backend = state["_backend"]
-        state["file"] = backend.setstate(state)
+        try:
+            state["file"] = backend.setstate(state)
+        except OSError:
+            if not (
+                isinstance(backend, _H5Backend)
+                and state["mode"] in ("a", "r+")
+                and state["_nested_tensordicts"]
+            ):
+                raise
+            # The cached nested tensordicts were loaded first, and each one
+            # opened the file read-only: HDF5 then refuses to open it for
+            # writing (#3678). As before pickling, they share the root's file,
+            # each with the group that it holds: a group can have been renamed
+            # since it was cached.
+            cached = [
+                (td.file.name, td)
+                for td in _cached_nested(state["_nested_tensordicts"])
+            ]
+            if any(td.file.file.filename != state["filename"] for _, td in cached):
+                # one behind an external link holds another file: as before
+                raise
+            for _, td in cached:
+                td.file.file.close()
+            try:
+                file = backend.setstate(state)
+            except Exception:
+                file = None
+            if file is None or backend.is_array(file):
+                # they were not the cause, or the root's group is now a
+                # dataset: the error of the first open, as before
+                if file is not None:
+                    file.file.close()
+                raise
+            state["file"] = file
+            for name, td in cached:
+                td.file = file.file[name]
         state.pop("group_name", None)
         # Pickles made with TensorDict 0.14 and earlier store the dataset
         # options under "kwargs".
@@ -2698,6 +3157,105 @@ class PersistentTensorDict(
 
 
 _register_tensor_class(PersistentTensorDict)
+
+
+def _restored_batch_size(metadata, parent_size):
+    """The batch size that a group gets from its stored ``metadata``, as on zarr: its own, or else its parent's."""
+    if metadata is not None and metadata.get("batch_size") is not None:
+        return metadata["batch_size"]
+    return parent_size
+
+
+def _auto_batch_size_kept(group, size, batch_dims):
+    """The batch size that ``auto_batch_size_`` gives the tensordict of the h5 ``group`` when it starts with ``size``, or ``None`` if it doesn't depend on it.
+
+    An empty tensordict keeps ``size``, and a non-tensor entry other than a
+    stack has it, as ``auto_batch_size_`` does. Reads the types of the
+    datasets only.
+    """
+    import h5py
+
+    gid = group.id
+    names = list(gid)
+    if not names:
+        return size[:batch_dims] if batch_dims else size
+    for name in names:
+        try:
+            dataset = h5py.h5d.open(gid, name)
+        except KeyError:
+            # a nested group
+            continue
+        if dataset.get_type().get_class() in (h5py.h5t.INTEGER, h5py.h5t.FLOAT):
+            continue
+        if dataset.dtype not in _NUMPY_TO_TORCH_DTYPE_DICT and not h5py.h5a.exists(
+            dataset, _STACK_ATTR.encode()
+        ):
+            return size if batch_dims is None else size[:batch_dims]
+    return None
+
+
+def _warn_h5_metadata_differs(
+    td: PersistentTensorDict, batch_size, auto_batch_size: bool, batch_dims
+) -> None:
+    """Warns when ``from_h5`` returns other batch sizes or names than restoring the stored ones would, as ``from_zarr`` does (#3263).
+
+    Reads the group attributes only. Restoring them, the root keeps
+    ``batch_size`` when it is passed, and gets no names then; with
+    ``auto_batch_size``, the inferred batch sizes replace the stored ones,
+    except where :func:`_auto_batch_size_kept`.
+    """
+    stored = td._backend.stored_attrs_metadata
+    metadata = stored(td.file)
+    if metadata is None:
+        # every writer stores the root: a file written before 0.16, or by
+        # another program, loads as it did, without a warning
+        return
+    if batch_size is None:
+        differs = any(name is not None for name in metadata.get("names") or ())
+        # from_h5 has opened every nested group to infer its batch size; the
+        # cache also holds entries under nested keys, which are not walked
+        pending = [(td, None)]
+        while pending and not differs:
+            td, parent_size = pending.pop()
+            size = _restored_batch_size(stored(td.file), parent_size)
+            restored = size
+            if auto_batch_size and size is not None and size != list(td.batch_size):
+                restored = _auto_batch_size_kept(td.file, size, batch_dims)
+            differs = restored is not None and restored != list(td.batch_size)
+            pending.extend(
+                (nested, size)
+                for key, nested in td._nested_tensordicts.items()
+                if isinstance(key, str) or len(key) == 1
+            )
+    else:
+        import h5py
+
+        # every nested tensordict has the batch size of the root, so a group
+        # without a stored one keeps it; list the groups without opening the
+        # datasets
+        batch_size = list(td.batch_size)
+        groups = []
+        h5py.h5o.visit(
+            td.file.id,
+            lambda name, info: (
+                groups.append(name) if info.type == h5py.h5o.TYPE_GROUP else None
+            ),
+            info=True,
+        )
+        differs = any(
+            _restored_batch_size(stored(td.file[name]), batch_size) != batch_size
+            for name in groups
+        )
+    if differs:
+        warnings.warn(
+            "This h5 file stores the batch sizes or the dim names of the "
+            "tensordict it was written from, and from_h5 returns other ones. "
+            "Starting with TensorDict 0.17, the default will change to "
+            "restoring the stored ones, as from_zarr does. With batch_size, "
+            "only the nested tensordicts get their stored batch sizes.",
+            FutureWarning,
+            stacklevel=_user_stacklevel(),
+        )
 
 
 def _set_max_batch_size(source: PersistentTensorDict):
@@ -2721,7 +3279,8 @@ def _set_max_batch_size(source: PersistentTensorDict):
         data for data in tensor_data if not data.get("non_tensor") or "shape" in data
     ]
     while True:
-        if tensor_data[0]["dim"] > curr_dim:
+        # a group of non-tensor entries only has no batch dims (#3411)
+        if tensor_data and tensor_data[0]["dim"] > curr_dim:
             curr_dim_size = tensor_data[0]["shape"][curr_dim]
         else:
             source.batch_size = batch_size
@@ -2732,6 +3291,168 @@ def _set_max_batch_size(source: PersistentTensorDict):
                 return
         batch_size.append(curr_dim_size)
         curr_dim += 1
+
+
+def _leaf_keys(value, prefix=()):
+    """Yields the nested key of each leaf of a dict or a tensordict, as a tuple."""
+    if is_tensor_collection(value):
+        # keys only: items() of a lazy stack would stack every leaf
+        for key in value.keys(True, True, is_leaf=_is_leaf_nontensor):
+            yield prefix + (key if isinstance(key, tuple) else (key,))
+        return
+    for key, item in value.items():
+        key = prefix + (key if isinstance(key, tuple) else (key,))
+        if isinstance(item, dict) or (
+            is_tensor_collection(item) and not is_non_tensor(item)
+        ):
+            yield from _leaf_keys(item, key)
+        else:
+            yield key
+
+
+def _leaf_value(value, key: tuple):
+    """The value of the leaf ``key`` that :func:`_leaf_keys` yields for ``value``."""
+    if is_tensor_collection(value):
+        return value.get(key)
+    for name, item in value.items():
+        name = name if isinstance(name, tuple) else (name,)
+        if key[: len(name)] != name:
+            continue
+        rest = key[len(name) :]
+        if not rest:
+            return item
+        if isinstance(item, dict) or (
+            is_tensor_collection(item) and not is_non_tensor(item)
+        ):
+            return _leaf_value(item, rest)
+    raise KeyError(key)
+
+
+def _exactly_equal(first, second) -> bool:
+    """Whether two values are known to be equal, NaN matching NaN (#3511).
+
+    Only plain values are compared: tensors, NumPy arrays and scalars, Python
+    numbers, strings, bytes and None, and plain lists, tuples and dicts of
+    them, each of the same type at every level. Any other value, such as a
+    set, a masked array or a subclass, whose ``==`` may ignore part of its
+    state, is not known to be equal.
+    """
+    if isinstance(first, torch.Tensor) and isinstance(second, torch.Tensor):
+        if (first.shape, first.dtype, first.device) != (
+            second.shape,
+            second.dtype,
+            second.device,
+        ):
+            return False
+        if torch.equal(first, second):
+            return True
+        if first.is_complex():
+            first, second = torch.view_as_real(first), torch.view_as_real(second)
+        return first.is_floating_point() and bool(
+            torch.allclose(first, second, rtol=0, atol=0, equal_nan=True)
+        )
+    cls = type(first)
+    if cls is not type(second):
+        return False
+    if cls is np.ndarray:
+        if (first.dtype, first.shape) != (second.dtype, second.shape):
+            return False
+        kind = first.dtype.kind
+        if kind == "O":
+            return _exactly_equal(first.tolist(), second.tolist())
+        if kind == "c":
+            return _exactly_equal(first.real, second.real) and _exactly_equal(
+                first.imag, second.imag
+            )
+        if kind == "f":
+            return bool(np.array_equal(first, second, equal_nan=True))
+        return kind in "biuSUMm" and bool(np.array_equal(first, second))
+    if cls is float or isinstance(first, np.floating):
+        return bool(first == second or (first != first and second != second))
+    if cls is complex or isinstance(first, np.complexfloating):
+        return _exactly_equal(first.real, second.real) and _exactly_equal(
+            first.imag, second.imag
+        )
+    if cls is list or cls is tuple:
+        return len(first) == len(second) and all(
+            _exactly_equal(x, y) for x, y in zip(first, second)
+        )
+    if cls is dict:
+        return first.keys() == second.keys() and all(
+            _exactly_equal(first[key], second[key]) for key in first
+        )
+    if cls in (bool, int, str, bytes, type(None)) or isinstance(
+        first, (np.integer, np.bool_, np.str_, np.bytes_, np.datetime64, np.timedelta64)
+    ):
+        same = first == second
+        return isinstance(same, (bool, np.bool_)) and bool(same)
+    return False
+
+
+def _same_leaf_value(input_dict, key0: tuple, key1: tuple) -> bool:
+    """Whether the leaves ``key0`` and ``key1`` hold the same value (#3435)."""
+    try:
+        first = _leaf_value(input_dict, key0)
+        second = _leaf_value(input_dict, key1)
+        if first is second:
+            return True
+        if is_non_tensor(first) and is_non_tensor(second):
+            first, second = first.tolist(), second.tolist()
+            try:
+                # the check of #3478: pairs that it accepts keep returning
+                if bool(first == second):
+                    return True
+            except Exception:
+                pass
+        return _exactly_equal(first, second)
+    except Exception:
+        # values that can't be compared are not known to be equal
+        return False
+
+
+def _path_collision(input_dict, backend) -> str | None:
+    """Describes an entry that replaces another one in the file, if any (#3435).
+
+    "/" separates the groups of h5 and zarr, so the key ``"c/d"`` is written
+    where the nested key ``("c", "d")`` is. A leaf written where an earlier
+    leaf's group is replaces that group; the opposite order raises in the
+    storage library already, and is left to it.
+    """
+    if not (is_tensor_collection(input_dict) or isinstance(input_dict, dict)):
+        return None
+    keys = list(_leaf_keys(input_dict))
+    if not any(
+        isinstance(part, str) and "/" in part for key in keys for part in key
+    ) or not all(isinstance(part, str) for key in keys for part in key):
+        # no "/" in the keys, or keys that the writer rejects itself
+        return None
+    paths = {}
+    for idx, key in enumerate(keys):
+        path = tuple(part for subkey in key for part in subkey.split("/") if part)
+        if path in paths:
+            if _same_leaf_value(input_dict, paths[path][1], key):
+                # Both entries hold the same value, as after
+                # td.update(td.flatten_keys("/")): the file keeps it, under
+                # the nested key that "/" stands for.
+                continue
+            return (
+                f"The entries {paths[path][1]} and {key} were both written "
+                f"at {'/'.join(path)!r} in the {backend} file, and the second "
+                "replaced the first: '/' separates groups there. Rename one "
+                "of them."
+            )
+        paths[path] = (idx, key)
+    for path, (idx, key) in paths.items():
+        for i in range(1, len(path)):
+            prefix = paths.get(path[:i])
+            if prefix is not None and prefix[0] > idx:
+                return (
+                    f"The entry {prefix[1]} was written at "
+                    f"{'/'.join(path[:i])!r} in the {backend} file, and "
+                    f"replaced the group that holds {key}: '/' separates "
+                    "groups there. Rename one of them."
+                )
+    return None
 
 
 def _source_names(value, names=None):

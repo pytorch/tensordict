@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
 import warnings
@@ -19,8 +20,6 @@ from typing import (
     MutableSequence,
     Optional,
     Sequence,
-    Tuple,
-    Union,
 )
 
 import torch
@@ -31,7 +30,12 @@ from functorch import (
 )
 from tensordict._deprecation import deprecated, deprecated_attributes
 from tensordict._td import TensorDict
-from tensordict.base import is_tensor_collection, NO_DEFAULT, TensorDictBase
+from tensordict.base import (
+    _is_leaf_nontensor,
+    is_tensor_collection,
+    NO_DEFAULT,
+    TensorDictBase,
+)
 from tensordict.functional import make_tensordict
 from tensordict.nn.utils import _dispatch_td_nn_modules, _set_skip_existing_None
 from tensordict.utils import (
@@ -319,7 +323,6 @@ class dispatch:
         # Get the original function's signature
         orig_signature = inspect.signature(func)
 
-        # params = [inspect.Parameter(name='', kind=inspect.Parameter.VAR_POSITIONAL)]
         params = []
         i = -1
         for i, param in enumerate(orig_signature.parameters.values()):
@@ -342,7 +345,6 @@ class dispatch:
 
         # Add the **kwargs parameter
 
-        # for key in self.get_source(func, self_func):
         if i >= 0:
             params.extend(list(orig_signature.parameters.values())[i + 1 :])
         elif i == -1:
@@ -384,7 +386,6 @@ class _OutKeysSelect:
     def __init__(self, out_keys):
         self.out_keys = list(out_keys)
         self._initialized = None
-        self._is_dispatched = None
 
     def _init(self, module):
         if self._initialized:
@@ -416,7 +417,7 @@ class _OutKeysSelect:
         self._initialized = True
         self.module = module
 
-    def __call__(  # noqa: F811
+    def __call__(
         self,
         module: TensorDictModuleBase,
         tensordict_in: TensorDictBase,
@@ -482,19 +483,13 @@ class _OutKeysSelect:
                 del tensordict_out[parent]
         return tensordict_out
 
-    def _detect_dispatch(self, tensordict_in, kwargs, in_keys):  # noqa: F811
+    def _detect_dispatch(self, tensordict_in, kwargs, in_keys):
         if isinstance(tensordict_in, TensorDictBase):
             return False
         elif isinstance(tensordict_in, tuple):
             if len(tensordict_in) or len(kwargs):
                 if len(tensordict_in) and isinstance(tensordict_in[0], TensorDictBase):
                     return self._detect_dispatch(tensordict_in[0], kwargs, in_keys)
-                elif (
-                    not len(tensordict_in)
-                    and len(kwargs)
-                    and isinstance(kwargs.get("tensordict"), TensorDictBase)
-                ):
-                    return self._detect_dispatch(kwargs["tensordict"], in_keys)
                 return True
             return not len(in_keys)
         # not a TDBase: must be True
@@ -592,7 +587,7 @@ class TensorDictModuleBase(nn.Module):
         return self._in_keys
 
     @in_keys.setter
-    def in_keys(self, value: List[Union[str, Tuple[str]]]):
+    def in_keys(self, value: List[NestedKey]):
         self._in_keys = unravel_key_list(value)
 
     @property
@@ -605,7 +600,7 @@ class TensorDictModuleBase(nn.Module):
         return self._out_keys_apparent
 
     @out_keys.setter
-    def out_keys(self, value: List[Union[str, Tuple[str]]]):
+    def out_keys(self, value: List[NestedKey]):
         self._out_keys = self._out_keys_apparent = unravel_key_list(list(value))
 
     # Below the setter: type checkers drop a setter that does not follow its
@@ -615,7 +610,7 @@ class TensorDictModuleBase(nn.Module):
         """All the keys that the module writes, before :meth:`select_out_keys`."""
         return self._out_keys
 
-    def select_out_keys(self, *out_keys) -> TensorDictModuleBase:  # noqa: F811
+    def select_out_keys(self, *out_keys) -> TensorDictModuleBase:
         """Keeps only some of the ``out_keys`` in the output of the module, and returns the module.
 
         Use it to drop intermediate outputs, for example those of a
@@ -738,8 +733,10 @@ class TensorDictModuleBase(nn.Module):
 
         Returns:
             ``None`` without ``parameters``. Otherwise a new tensordict of
-            tensors that share their storage with ``parameters`` and require
-            gradients.
+            tensors that share their storage with ``parameters``. The
+            floating-point and complex ones require gradients. A tensor that
+            a custom ``reset_parameters`` assigns, instead of writing it in
+            place, is returned as assigned.
 
         Raises:
             RuntimeError: if ``parameters`` has batch dimensions.
@@ -781,11 +778,53 @@ class TensorDictModuleBase(nn.Module):
                 "reset_parameters_recursive does not support batched TensorDicts, ensure `batch_size` is empty and the parameters shape match their original shape."
             )
 
-        sanitized_parameters = parameters.apply(
-            lambda x: x.detach().requires_grad_(), inplace=False
-        )
+        has_non_float = False
 
-        with sanitized_parameters.to_module(self, preserve_module_state=False):
+        @functools.cache
+        def keys_match():
+            # Nested nodes count too: an empty sub-tensordict that the module
+            # lacks makes the input malformed, as an extra leaf does
+            module_td = TensorDict.from_module(self, filter_empty=False)
+            leaves = set(module_td.keys(True, True))
+            nodes = set(module_td.keys(True)) - leaves
+            p_leaves = set(parameters.keys(True, True, is_leaf=_is_leaf_nontensor))
+            p_nodes = set(parameters.keys(True, is_leaf=_is_leaf_nontensor)) - p_leaves
+            if not (p_leaves <= leaves and p_nodes <= nodes):
+                return False
+            # A non-float leaf must stand for a non-float entry of the module:
+            # a float parameter stored as an integer tensor is malformed too
+            for key, value in parameters.items(True, True, is_leaf=_is_leaf_nontensor):
+                if isinstance(value, torch.Tensor) and not (
+                    value.is_floating_point() or value.is_complex()
+                ):
+                    entry = module_td.get(key)
+                    if not isinstance(entry, torch.Tensor) or (
+                        entry.is_floating_point() or entry.is_complex()
+                    ):
+                        return False
+            return True
+
+        def sanitize(x):
+            nonlocal has_non_float
+            # Only floating-point and complex tensors can require gradients.
+            # Other leaves are only detached when every leaf of parameters is
+            # a parameter or buffer of the module; otherwise requires_grad_
+            # raises its dtype error before the module is touched.
+            if x.is_floating_point() or x.is_complex() or not keys_match():
+                return x.detach().requires_grad_()
+            has_non_float = True
+            return x.detach()
+
+        sanitized_parameters = parameters.apply(sanitize, inplace=False)
+
+        # Modules with non-float buffers, such as BatchNorm, reset their float
+        # buffers in place, which autograd forbids on leaves that require
+        # gradients. Inputs with only floating-point and complex leaves keep
+        # grad mode as it is.
+        with (
+            sanitized_parameters.to_module(self, preserve_module_state=False),
+            torch.no_grad() if has_non_float else contextlib.nullcontext(),
+        ):
             self._reset_parameters(self)
         return sanitized_parameters
 
@@ -1346,7 +1385,7 @@ class TensorDictModuleWrapper(TensorDictModuleBase):
         return self.__dict__.get("_out_keys_apparent", self.td_module.out_keys)
 
     @out_keys.setter
-    def out_keys(self, value: List[Union[str, Tuple[str]]]):
+    def out_keys(self, value: List[NestedKey]):
         self.td_module.out_keys = value
         self._out_keys_apparent = self.td_module.out_keys
 

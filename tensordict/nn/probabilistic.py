@@ -18,7 +18,11 @@ import torch
 from tensordict._deprecation import deprecated, deprecated_attributes, warn_deprecated
 from tensordict._nestedkey import NestedKey
 from tensordict._td import TensorDict
-from tensordict.base import _is_inside, is_tensor_collection
+from tensordict.base import (
+    _is_inside,
+    _update_keeping_whole_entries,
+    is_tensor_collection,
+)
 from tensordict.nn.common import dispatch, TensorDictModuleBase
 from tensordict.nn.distributions.composite import (
     _add_suffix,
@@ -489,8 +493,10 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
             ``CompositeDistribution``, when ``distribution_kwargs`` holds its
             ``distribution_map``).
         cache_dist (bool, optional): has no effect. Deprecated: passing
-            ``True`` warns, and the argument will be removed in TensorDict
-            0.17. Defaults to ``False``.
+            ``True`` warns, and support for ``True`` will be removed in
+            TensorDict 0.17. ``cache_dist=False``, the default, does not warn,
+            and will keep working, doing nothing, after the removal. Defaults
+            to ``False``.
         n_empirical_estimate (int, optional): the number of samples that
             ``MEAN`` averages when the distribution has no mean. Defaults to
             ``1000``.
@@ -679,7 +685,7 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
         if log_prob_keys is None:
             if len(out_keys) == 1 and log_prob_key is not None:
                 log_prob_keys = [log_prob_key]
-            elif composite_lp_aggregate(nowarn=True):
+            elif composite_lp_aggregate():
                 if len(out_keys) == 1:
                     log_prob_keys = ["sample_log_prob"]
                 else:
@@ -688,19 +694,17 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
                 log_prob_keys = [
                     _add_suffix(key, "_log_prob") for key in self._out_keys
                 ]
-        elif composite_lp_aggregate(nowarn=True):
+        elif composite_lp_aggregate():
             raise RuntimeError(
                 "composite_lp_aggregate is set to True but log_prob_keys were passed. "
                 "When composite_lp_aggregate() returns ``True``, log_prob_key must be used instead."
             )
-        self._trigger_warning_lpk = len(self._out_keys) > 1
         if log_prob_key is None:
-            if composite_lp_aggregate(nowarn=True):
+            if composite_lp_aggregate():
                 log_prob_key = "sample_log_prob"
-                self._trigger_warning_lpk = True
             elif len(out_keys) == 1:
                 log_prob_key = _add_suffix(out_keys[0], "_log_prob")
-        elif len(out_keys) > 1 and not composite_lp_aggregate(nowarn=True):
+        elif len(out_keys) > 1 and not composite_lp_aggregate():
             raise RuntimeError(
                 "composite_lp_aggregate is set to `False` but a `log_prob_key` was passed. "
                 "When composite_lp_aggregate() returns ``False``, log_prob_keys must be used instead."
@@ -727,8 +731,9 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
         if return_log_prob:
             self._check_log_prob_keys(log_prob_keys, log_prob_key)
         self.n_empirical_estimate = n_empirical_estimate
-        self._dist = None
         if cache_dist:
+            # Only True is deprecated. Wrapper modules pass the default on
+            # explicitly, so cache_dist=False stays accepted after the removal.
             warn_deprecated(
                 "ProbabilisticTensorDictModule(cache_dist=True)", removal="0.17"
             )
@@ -847,7 +852,7 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
                 changed since the module was built, or if it is ``False`` and
                 the module has several sampled keys (use :attr:`log_prob_keys`).
         """
-        clpa = composite_lp_aggregate(nowarn=True)
+        clpa = composite_lp_aggregate()
         if clpa != self._composite_lp_aggreate_at_init:
             raise RuntimeError(
                 f"composite_lp_aggregate is set to `{clpa}`, but the class was instantiated with `{self._composite_lp_aggreate_at_init}` "
@@ -875,7 +880,7 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
             RuntimeError: if :func:`~tensordict.nn.composite_lp_aggregate`
                 changed since the module was built.
         """
-        clpa = composite_lp_aggregate(nowarn=True)
+        clpa = composite_lp_aggregate()
         if clpa != self._composite_lp_aggreate_at_init:
             raise RuntimeError(
                 f"composite_lp_aggregate is set to `{clpa}`, but the class was instantiated with `{self._composite_lp_aggreate_at_init}` "
@@ -1165,12 +1170,6 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
             else:
                 log_prob = dist.log_prob(*out_tensors)
                 tensordict_out.set(self.log_prob_key, log_prob)
-            # raise RuntimeError(
-            #     "ProbabilisticTensorDictModule.return_log_prob = True is incompatible with settings in which "
-            #     "the submodule is responsible for sampling. To manually gather the log-probability, call first "
-            #     "\n>>> dist, tensordict = tensordict_module.get_dist(tensordict)"
-            #     "\n>>> tensordict.set('sample_log_prob', dist.log_prob(tensordict.get(sample_key))"
-            # )
         return tensordict_out
 
     def _resolve_generator(
@@ -1364,6 +1363,26 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
             raise NotImplementedError(f"unknown interaction_type {interaction_type}")
 
 
+def _stored_like_drawn(tensordict: TensorDictBase, keys, sample) -> bool:
+    """Whether the stored values of ``keys`` have the dtype, shape and device of the draw ``sample``."""
+    if isinstance(sample, torch.Tensor):
+        sample = [sample]
+    if is_tensor_collection(sample):
+        pairs = ((key, sample.get(key, None)) for key in keys)
+    else:
+        pairs = zip(keys, sample)
+    for key, drawn in pairs:
+        stored = tensordict.get(key, None)
+        if isinstance(drawn, torch.Tensor) and isinstance(stored, torch.Tensor):
+            if (
+                stored.dtype != drawn.dtype
+                or stored.shape != drawn.shape
+                or stored.device != drawn.device
+            ):
+                return False
+    return True
+
+
 class ProbabilisticTensorDictSequential(TensorDictSequential):
     """A :class:`~tensordict.nn.TensorDictSequential` with probabilistic modules, which can return their distribution.
 
@@ -1421,6 +1440,12 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
 
             With ``False`` or ``"empty"``, the modules run on a shallow copy
             of the input, so the input does not change.
+
+            Where the output lacks the sub-tensordict of a nested out key, the
+            sequence writes that whole sub-tensordict, entries that are not
+            out keys included, and warns if it holds any. Starting with
+            TensorDict 0.17, the default will change to writing only the
+            ``out_keys``.
 
     Raises:
         ValueError: if ``modules`` is empty.
@@ -1526,9 +1551,10 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
     def __init__(
         self,
         modules: dict[str, TensorDictModuleBase | ProbabilisticTensorDictModule],
+        /,
+        *,
         partial_tolerant: bool = False,
         return_composite: bool | None = None,
-        *,
         selected_out_keys: List[NestedKey] | None = None,
         inplace: bool | None = None,
     ) -> None: ...
@@ -1537,9 +1563,10 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
     def __init__(
         self,
         modules: List[TensorDictModuleBase | ProbabilisticTensorDictModule],
+        /,
+        *,
         partial_tolerant: bool = False,
         return_composite: bool | None = None,
-        *,
         selected_out_keys: List[NestedKey] | None = None,
         inplace: bool | None = None,
     ) -> None: ...
@@ -1813,7 +1840,9 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
                 tensordict_exec = tds._run_module(m, tensordict_exec, **module_kwargs)
             if tensordict_out is None:
                 return tensordict_exec
-            return tensordict_out.update(tensordict_exec, keys_to_update=tds.out_keys)
+            return _update_keeping_whole_entries(
+                tensordict_out, tensordict_exec, keys_to_update=tds.out_keys
+            )
 
     @property
     def log_prob_keys(self):
@@ -1951,15 +1980,36 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
         if not self.return_composite:
             tensordict_out = self.get_dist_params(tensordict, tensordict_out, **kwargs)
             return self.build_dist_from_params(tensordict_out)
+        return self._composite_dist(tensordict, keep_samples=False)
 
+    def _composite_dist(
+        self, tensordict: TensorDictBase, keep_samples: bool
+    ) -> D.Distribution:
+        # The composite distribution of get_dist. With keep_samples, the
+        # modules after a probabilistic module whose samples are all in
+        # tensordict read the stored values, as log_prob needs to score them.
+        # The module still draws, so the random stream is the same as in
+        # get_dist.
         td_copy = tensordict.copy()
         dists = {}
         for i, tdm in enumerate(self._module_iter()):
             if isinstance(
                 tdm, (ProbabilisticTensorDictModule, ProbabilisticTensorDictSequential)
             ):
-                dist = tdm.get_dist(td_copy)
+                if (
+                    keep_samples
+                    and isinstance(tdm, ProbabilisticTensorDictSequential)
+                    and tdm.return_composite
+                    and type(tdm).get_dist is ProbabilisticTensorDictSequential.get_dist
+                ):
+                    dist = tdm._composite_dist(td_copy, keep_samples=True)
+                else:
+                    dist = tdm.get_dist(td_copy)
                 if i < len(self.module) - 1:
+                    keep = keep_samples and tdm.num_samples in ((), None)
+                    if keep:
+                        keys = td_copy.keys(True, True)
+                        keep = all(key in keys for key in tdm.dist_sample_keys)
                     if isinstance(tdm, ProbabilisticTensorDictModule):
                         gen, writeback = tdm._resolve_generator(td_copy)
                     else:
@@ -1971,7 +2021,17 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
                         writeback(gen)
                     if tdm.num_samples not in ((), None):
                         td_copy = td_copy.expand(tdm.num_samples + td_copy.shape)
-                    if isinstance(tdm, ProbabilisticTensorDictModule):
+                    if keep and not _stored_like_drawn(
+                        td_copy, tdm.dist_sample_keys, sample
+                    ):
+                        # A stored value of another dtype, shape or device
+                        # than the draw: the later modules read the draw, as
+                        # in get_dist
+                        keep = False
+                    if keep:
+                        # The later modules read the stored samples
+                        pass
+                    elif isinstance(tdm, ProbabilisticTensorDictModule):
                         if isinstance(sample, torch.Tensor):
                             sample = [sample]
                         td_copy.update(dict(_zip_strict(tdm.dist_sample_keys, sample)))
@@ -1990,8 +2050,6 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
                 td_copy = tdm(td_copy)
         if len(dists) == 0:
             raise RuntimeError(f"No distribution module found in {self}.")
-        # elif len(dists) == 1:
-        #     return dist
         return CompositeDistribution.from_distributions(
             td_copy,
             dists,
@@ -2081,6 +2139,12 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
             if reroute:
                 dist = self.get_dist(tensordict_inp, **kwargs)
                 kwargs = {}
+            elif (
+                return_composite
+                and type(self).get_dist is ProbabilisticTensorDictSequential.get_dist
+            ):
+                # Condition the later modules on the stored samples.
+                dist = self._composite_dist(tensordict_inp, keep_samples=True)
             else:
                 dist = self.get_dist(tensordict_inp)
         if return_composite and isinstance(dist, CompositeDistribution):
@@ -2252,7 +2316,9 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
 
         if tensordict_out is not None:
             result = tensordict_out
-            result.update(tensordict_exec, keys_to_update=self.out_keys)
+            _update_keeping_whole_entries(
+                result, tensordict_exec, keys_to_update=self.out_keys
+            )
         else:
             result = tensordict_exec
             if self._select_before_return:
@@ -2267,7 +2333,9 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
                     ]
                 else:
                     keys = list(set(self.out_keys).union(tensordict.keys(True, True)))
-                return tensordict.update(result, keys_to_update=keys)
+                return _update_keeping_whole_entries(
+                    tensordict, result, keys_to_update=keys
+                )
         return result
 
 

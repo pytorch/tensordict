@@ -12,9 +12,7 @@ import io
 import math
 import os
 import pickle
-import platform
 import re
-import sys
 import warnings
 from pathlib import Path
 from unittest import mock
@@ -24,13 +22,18 @@ import pytest
 import torch
 from tensordict import (
     is_leaf_nontensor,
+    is_non_tensor,
+    is_tensor_collection,
+    is_tensorclass,
     lazy_stack,
     LazyStackedTensorDict,
+    MemoryMappedTensor,
     NonTensorData,
     NonTensorStack,
     PersistentTensorDict,
     set_printoptions,
     TensorClass,
+    tensorclass,
     TensorDict,
     TypedTensorDict,
     UnbatchedTensor,
@@ -42,6 +45,7 @@ from tensordict._td import _SubTensorDict, _TensorDictKeysView
 from tensordict._torch_func import _stack as stack_td
 from tensordict.base import (
     _default_is_leaf,
+    _has_typed_tensordict,
     _NESTED_TENSORS_AS_LISTS,
     TensorDictBase,
 )
@@ -52,21 +56,23 @@ from tensordict.utils import (
     set_lazy_legacy,
     set_list_to_stack,
 )
+from torch.overrides import resolve_name, TorchFunctionMode
+from torch.utils._python_dispatch import TorchDispatchMode
 
 if os.getenv("PYTORCH_TEST_FBCODE"):
-    IS_FB = True
     from pytorch.tensordict.test._utils_internal import (
         decompose,
         get_available_devices,
         is_npu_available,
+        legacy_lazy_mode,
         streaming_dataset,
     )
 else:
-    IS_FB = False
     from _utils_internal import (
         decompose,
         get_available_devices,
         is_npu_available,
+        legacy_lazy_mode,
         streaming_dataset,
     )
 
@@ -79,15 +85,6 @@ try:
     _has_h5py = True
 except ImportError:
     _has_h5py = False
-
-_has_onnx = importlib.util.find_spec("onnxruntime", None) is not None
-
-PYTORCH_TEST_FBCODE = os.getenv("PYTORCH_TEST_FBCODE")
-
-_IS_OSX = platform.system() == "Darwin"
-_IS_WINDOWS = sys.platform == "win32"
-
-TD_BATCH_SIZE = 4
 
 # Capture all warnings
 pytestmark = [
@@ -111,9 +108,6 @@ pytestmark = [
         "ignore:Lazy modules are a new feature under heavy development so changes to the API or functionality"
     ),
     pytest.mark.filterwarnings(
-        "ignore:The content of the stacked NonTensorData objects matched in value but not identity"
-    ),
-    pytest.mark.filterwarnings(
         "ignore:No PYTORCH_KERNEL_CACHE_PATH or HOME environment variable set"
     ),
     # On free-threaded Python, urllib3 imports brotli inside the streaming tests,
@@ -124,14 +118,435 @@ pytestmark = [
     pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning"),
 ]
 
-mp_ctx = "spawn"
 cur_device = "cpu"
-npu_device_count = 0
 if torch.cuda.is_available():
     cur_device = "cuda"
 elif is_npu_available():
     cur_device = "npu"
-    npu_device_count = torch.npu.device_count()
+
+
+class _NestedGetTC(TensorClass):
+    a: torch.Tensor
+
+
+def _nested_get_member(i, batch=4):
+    g = torch.Generator().manual_seed(i)
+    return TensorDict(
+        a=torch.randn(batch, 3, generator=g),
+        n=TensorDict(
+            c=torch.randn(batch, 2, generator=g),
+            d=TensorDict(e=torch.randn(batch, generator=g), batch_size=[batch]),
+            s=NonTensorData("x", batch_size=[batch]),
+            batch_size=[batch],
+        ),
+        batch_size=[batch],
+    )
+
+
+def _nested_get_with(members, *ops):
+    for member, op in zip(members, ops):
+        op(member)
+    return members
+
+
+def _nested_td(batch_size, device=None, names=None, **entries):
+    return TensorDict(entries, batch_size=batch_size, device=device, names=names)
+
+
+# #3452: lazy stacks for the equivalence test of the nested get fast path
+_NESTED_GET_STACKS = {
+    "dim0": lambda: lazy_stack([_nested_get_member(i) for i in range(3)]),
+    "dim1": lambda: lazy_stack([_nested_get_member(i) for i in range(3)], 1),
+    "dim-1": lambda: lazy_stack([_nested_get_member(i) for i in range(3)], -1),
+    # from_dict keeps a negative stack_dim outside the batch dims as it is
+    "from_dict_dim-3": lambda: LazyStackedTensorDict.from_dict(
+        {
+            "0": {"n": TensorDict(c=torch.zeros(2), batch_size=[2])},
+            "1": {"n": TensorDict(c=torch.ones(2), batch_size=[2])},
+        },
+        batch_size=[2],
+        stack_dim=-3,
+    ),
+    "2d members, dim 2": lambda: lazy_stack(
+        [
+            _nested_td([2, 3], n=_nested_td([2, 3], c=torch.arange(24.0).view(2, 3, 4)))
+            for _ in range(2)
+        ],
+        2,
+    ),
+    "named members": lambda: lazy_stack(
+        [_nested_get_member(i).refine_names("b") for i in range(3)],
+        stack_dim_name="s",
+    ),
+    "stack dim name only": lambda: lazy_stack(
+        [_nested_get_member(i) for i in range(3)], stack_dim_name="s"
+    ),
+    "stack dim name taken": lambda: lazy_stack(
+        [_nested_td([2], names=["s"], n=_nested_td([2], c=torch.zeros(2)))] * 2,
+        stack_dim_name="s",
+    ),
+    "exclusive top key": lambda: lazy_stack(
+        _nested_get_with(
+            [_nested_get_member(i) for i in range(3)],
+            lambda td: None,
+            lambda td: td.set("z", torch.ones(4)),
+        )
+    ),
+    "exclusive nested key": lambda: lazy_stack(
+        _nested_get_with(
+            [_nested_get_member(i) for i in range(3)],
+            lambda td: None,
+            lambda td: td.set(("n", "z"), torch.ones(4)),
+        )
+    ),
+    "nested key missing in a member": lambda: lazy_stack(
+        _nested_get_with(
+            [_nested_get_member(i) for i in range(3)],
+            lambda td: None,
+            lambda td: td.del_(("n", "c")),
+        )
+    ),
+    "top key missing in a member": lambda: lazy_stack(
+        _nested_get_with(
+            [_nested_get_member(i) for i in range(3)],
+            lambda td: None,
+            lambda td: td.del_("n"),
+        )
+    ),
+    "leaf in a member, tensordict in another": lambda: lazy_stack(
+        [
+            _nested_td([2], n=_nested_td([2], c=torch.zeros(2))),
+            _nested_td([2], n=torch.zeros(2, 1)),
+        ]
+    ),
+    "heterogeneous shapes": lambda: lazy_stack(
+        [_nested_td([2], n=_nested_td([2], c=torch.zeros(2, i + 1))) for i in range(3)]
+    ),
+    "dtypes": lambda: lazy_stack(
+        [
+            _nested_td([2], n=_nested_td([2], c=torch.zeros(2, dtype=dtype)))
+            for dtype in (torch.float32, torch.float64)
+        ]
+    ),
+    "nested devices differ": lambda: lazy_stack(
+        [
+            _nested_td([2], n=_nested_td([2], device="cpu", c=torch.zeros(2))),
+            _nested_td([2], n=_nested_td([2], c=torch.zeros(2))),
+        ]
+    ),
+    "nested devices differ, deeper": lambda: lazy_stack(
+        [
+            _nested_td(
+                [2],
+                n=_nested_td([2], d=_nested_td([2], device="cpu", e=torch.zeros(2))),
+            ),
+            _nested_td([2], n=_nested_td([2], d=_nested_td([2], e=torch.zeros(2)))),
+        ]
+    ),
+    "nested batch dims differ": lambda: lazy_stack(
+        [
+            _nested_td([2], n=_nested_td([2, 3], c=torch.zeros(2, 3))),
+            _nested_td([2], n=_nested_td([2], c=torch.zeros(2, 3))),
+        ]
+    ),
+    "nested batch dims differ, deeper": lambda: lazy_stack(
+        [
+            _nested_td([2], n=_nested_td([2], d=_nested_td([2], e=torch.zeros(2, 3)))),
+            _nested_td(
+                [2], n=_nested_td([2], d=_nested_td([2, 3], e=torch.zeros(2, 3)))
+            ),
+        ]
+    ),
+    "tensorclass entry": lambda: lazy_stack(
+        [
+            _nested_td([2], n=_NestedGetTC(a=torch.zeros(2) + i, batch_size=[2]))
+            for i in range(2)
+        ]
+    ),
+    "tensorclass members": lambda: lazy_stack(
+        [_NestedGetTC(a=torch.zeros(2) + i, batch_size=[2]) for i in range(2)]
+    ),
+    "lazy stack entry": lambda: lazy_stack(
+        [
+            _nested_td(
+                [],
+                n=lazy_stack(
+                    [_nested_get_member(i, 2), _nested_get_member(i + 1, 2)], 1
+                ),
+            )
+            for i in range(2)
+        ]
+    ),
+    "lazy stack members": lambda: lazy_stack(
+        [
+            lazy_stack([_nested_get_member(i), _nested_get_member(i + 1)])
+            for i in range(2)
+        ]
+    ),
+    "unbatched leaf": lambda: lazy_stack(
+        [
+            _nested_td([2], n=_nested_td([2], u=UnbatchedTensor(torch.ones(5))))
+            for _ in range(2)
+        ]
+    ),
+    "requires grad": lambda: lazy_stack(
+        [
+            _nested_td([2], n=_nested_td([2], c=torch.ones(2, requires_grad=True) * 2))
+            for _ in range(2)
+        ]
+    ),
+    "parameter leaf": lambda: lazy_stack(
+        [
+            _nested_td([2], n=_nested_td([2], c=torch.nn.Parameter(torch.ones(2))))
+            for _ in range(2)
+        ]
+    ),
+    "0-d members": lambda: lazy_stack(
+        [_nested_td([], n=_nested_td([], c=torch.tensor(1.0))) for _ in range(2)]
+    ),
+    "locked": lambda: lazy_stack([_nested_get_member(i) for i in range(3)]).lock_(),
+    "memmap members": lambda: lazy_stack(
+        [_nested_get_member(i).memmap_like() for i in range(2)]
+    ),
+    "single member": lambda: lazy_stack([_nested_get_member(0)]),
+    "same member twice": lambda: lazy_stack([_nested_get_member(0)] * 2),
+    "empty stack": lambda: LazyStackedTensorDict(batch_size=[0]),
+    "indexed stack": lambda: lazy_stack([_nested_get_member(i) for i in range(3)])[
+        :, 1:3
+    ],
+}
+
+
+def _describe_nested_get(value, storages):
+    # what a nested get returned, for the equivalence test of #3452
+    if isinstance(value, list):
+        return [_describe_nested_get(item, storages) for item in value]
+    if isinstance(value, torch.Tensor):
+        return (
+            type(value),
+            value.shape,
+            value.stride(),
+            value.dtype,
+            value.device,
+            value.requires_grad,
+            type(value.grad_fn),
+            value.untyped_storage().data_ptr() in storages,
+            value.detach().tolist(),
+        )
+    if isinstance(value, (TensorDictBase, TensorClass)):
+        try:
+            names = value.names
+        except Exception as err:
+            names = (type(err), str(err))
+        leaves = []
+        for key in value.keys(True, True):
+            try:
+                leaf = _describe_nested_get(value.get(key), storages)
+            except Exception as err:
+                leaf = (type(err), str(err))
+            leaves.append((key, leaf))
+        return (
+            type(value),
+            value.batch_size,
+            names,
+            value.device,
+            value.is_locked,
+            leaves,
+        )
+    return (type(value), repr(value))
+
+
+def _nested_get_outcome(stack, key, call, fast):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        td = _NESTED_GET_STACKS[stack]()
+    # held until the end, so that no storage address is reused
+    alive = [
+        leaf
+        for member in td.tensordicts
+        if type(member) is TensorDict
+        for leaf in member.values(True, True)
+        if isinstance(leaf, torch.Tensor)
+    ]
+    storages = {leaf.untyped_storage().data_ptr() for leaf in alive}
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        try:
+            if fast:
+                result = call(td, key)
+            else:
+                # the general path
+                with mock.patch("tensordict._lazy._nested_leaves", return_value=None):
+                    result = call(td, key)
+            outcome = ("ok", _describe_nested_get(result, storages))
+        except Exception as err:
+            outcome = ("error", type(err), str(err))
+    warned = [(w.category, str(w.message)) for w in caught]
+    del alive
+    return outcome, warned
+
+
+class _Pair(TensorClass):
+    x: torch.Tensor
+    y: torch.Tensor
+
+
+class _SubTensor(torch.Tensor):
+    pass
+
+
+class _FlatGetTD(TensorDict):
+    pass
+
+
+class _FlatGetStack(LazyStackedTensorDict):
+    pass
+
+
+def _flat_get_member(i, batch=4, **entries):
+    g = torch.Generator().manual_seed(i)
+    entries = {
+        "a": torch.randn(batch, 3, generator=g),
+        "b": torch.arange(batch) + i,
+        "n": TensorDict(c=torch.randn(batch, 2, generator=g), batch_size=[batch]),
+        "s": NonTensorData(f"x{i}", batch_size=[batch]),
+        "u": UnbatchedTensor(torch.ones(5) * i),
+        "p": torch.nn.Parameter(torch.randn(batch, generator=g)),
+        "t": torch.randn(batch, generator=g).as_subclass(_SubTensor),
+        **entries,
+    }
+    return TensorDict(entries, batch_size=[batch])
+
+
+def _flat_get_hooked():
+    td = lazy_stack([_flat_get_member(i) for i in range(2)])
+    td._hook_out = lambda value: value + 100
+    return td
+
+
+# #3573: lazy stacks for the equivalence test of the leaf get fast path
+_FLAT_GET_STACKS = {
+    "dim0": lambda: lazy_stack([_flat_get_member(i) for i in range(3)]),
+    "dim1": lambda: lazy_stack([_flat_get_member(i) for i in range(3)], 1),
+    "dim-1": lambda: lazy_stack([_flat_get_member(i) for i in range(3)], -1),
+    "2d members, dim 2": lambda: lazy_stack(
+        [_nested_td([2, 3], a=torch.arange(24.0).view(2, 3, 4)) for _ in range(2)], 2
+    ),
+    "named members": lambda: lazy_stack(
+        [_flat_get_member(i).refine_names("b") for i in range(3)], stack_dim_name="s"
+    ),
+    "device": lambda: lazy_stack([_flat_get_member(i).to("cpu") for i in range(2)]),
+    "locked": lambda: lazy_stack([_flat_get_member(i) for i in range(3)]).lock_(),
+    "single member": lambda: lazy_stack([_flat_get_member(0)]),
+    "same member twice": lambda: lazy_stack([_flat_get_member(0)] * 2),
+    "empty stack": lambda: LazyStackedTensorDict(batch_size=[0]),
+    "zero batch": lambda: lazy_stack([_flat_get_member(i, 0) for i in range(2)]),
+    "0-d members": lambda: lazy_stack(
+        [_nested_td([], a=torch.tensor(float(i))) for i in range(2)]
+    ),
+    "indexed stack": lambda: lazy_stack([_flat_get_member(i) for i in range(3)])[
+        :, 1:3
+    ],
+    "heterogeneous shapes": lambda: lazy_stack(
+        [_nested_td([2], a=torch.zeros(2, i + 1)) for i in range(3)]
+    ),
+    "exclusive key": lambda: lazy_stack(
+        [_flat_get_member(0), _flat_get_member(1, z=torch.ones(4))]
+    ),
+    "key missing in member 0": lambda: lazy_stack(
+        [_flat_get_member(0).exclude("a"), _flat_get_member(1)]
+    ),
+    "key missing in member 1": lambda: lazy_stack(
+        [_flat_get_member(0), _flat_get_member(1).exclude("a", "b")]
+    ),
+    "leaf in member 0, tensordict in member 1": lambda: lazy_stack(
+        [_nested_td([2], a=torch.zeros(2, 1)), _nested_td([2], a=_nested_td([2]))]
+    ),
+    "tensordict in member 0, leaf in member 1": lambda: lazy_stack(
+        [_nested_td([2], a=_nested_td([2])), _nested_td([2], a=torch.zeros(2, 1))]
+    ),
+    "leaf in member 0, non-tensor in member 1": lambda: lazy_stack(
+        [
+            _nested_td([2], a=torch.zeros(2)),
+            _nested_td([2], a=NonTensorData("x", batch_size=[2])),
+        ]
+    ),
+    "leaf in member 0, parameter in member 1": lambda: lazy_stack(
+        [
+            _nested_td([2], a=torch.zeros(2)),
+            _nested_td([2], a=torch.nn.Parameter(torch.ones(2))),
+        ]
+    ),
+    "dtypes": lambda: lazy_stack(
+        [
+            _nested_td([2], a=torch.zeros(2, dtype=dtype))
+            for dtype in (torch.float32, torch.float64)
+        ]
+    ),
+    "requires grad": lambda: lazy_stack(
+        [_nested_td([2], a=torch.ones(2, requires_grad=True) * 2) for _ in range(2)]
+    ),
+    "memmap members": lambda: lazy_stack(
+        [_nested_get_member(i).memmap_like() for i in range(2)]
+    ),
+    "shared members": lambda: lazy_stack(
+        [_nested_get_member(i).share_memory_() for i in range(2)]
+    ),
+    "tensorclass members": lambda: lazy_stack(
+        [_NestedGetTC(a=torch.zeros(2) + i, batch_size=[2]) for i in range(2)]
+    ),
+    "tensordict subclass member": lambda: lazy_stack(
+        [_nested_td([2], a=torch.zeros(2)), _FlatGetTD(a=torch.ones(2), batch_size=[2])]
+    ),
+    "lazy stack members": lambda: lazy_stack(
+        [lazy_stack([_flat_get_member(i), _flat_get_member(i + 1)]) for i in range(2)]
+    ),
+    "lazy stack subclass": lambda: _FlatGetStack(
+        *[_flat_get_member(i) for i in range(2)]
+    ),
+    "hook out": _flat_get_hooked,
+}
+
+
+def _flat_get_outcome(stack, key, call, fast):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        td = _FLAT_GET_STACKS[stack]()
+    # held until the end, so that no storage address is reused
+    alive = [
+        leaf
+        for member in td.tensordicts
+        if isinstance(member, TensorDict)
+        for leaf in member.values(True, True)
+        if isinstance(leaf, torch.Tensor)
+    ]
+    storages = {leaf.untyped_storage().data_ptr() for leaf in alive}
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        try:
+            if fast:
+                result = call(td, key)
+            else:
+                # the general path, which compiled code keeps
+                with mock.patch("tensordict._lazy.is_compiling", return_value=True):
+                    result = call(td, key)
+            outcome = ("ok", _describe_nested_get(result, storages))
+        except Exception as err:
+            outcome = ("error", type(err), str(err))
+    warned = [(w.category, str(w.message)) for w in caught]
+    del alive
+    return outcome, warned
+
+
+class _TensorDictSubclass3574(TensorDict):
+    pass
+
+
+class _CpuTensorDict3574(TensorDict):
+    # the device property reports another device than the _device attribute
+    @property
+    def device(self):
+        return torch.device("cpu")
 
 
 class TestLazyStackedTensorDict:
@@ -404,6 +819,1010 @@ class TestLazyStackedTensorDict:
         batch = tensordict.__getitems__(indices)
         assert isinstance(batch, LazyStackedTensorDict)
         assert [len(td["x"]) for td in batch] == indices
+
+    def test_ragged_write_int_ragged_dim(self):
+        # #3441: writes with an int on the ragged dim raised IndexError since 0.15.0
+        def make():
+            return lazy_stack(
+                [TensorDict(a=torch.zeros(k, 1), batch_size=[k]) for k in (2, 3, 1)]
+            )
+
+        def rows(ls):
+            return [t.flatten().tolist() for t in ls.get("a", as_list=True)]
+
+        ls = make()
+        ls[:, 0] = TensorDict(a=torch.ones(3, 1), batch_size=[3])
+        assert rows(ls) == [[1.0, 0.0], [1.0, 0.0, 0.0], [1.0]]
+        ls = make()
+        ls[1, 0] = TensorDict(a=torch.ones(1))
+        assert rows(ls) == [[0.0, 0.0], [1.0, 0.0, 0.0], [0.0]]
+        ls = make()
+        ls[1, -1] = TensorDict(a=torch.ones(1))
+        assert rows(ls) == [[0.0, 0.0], [0.0, 0.0, 1.0], [0.0]]
+        ls = make()
+        ls.set_at_("a", torch.ones(1), (1, 0))
+        assert rows(ls) == [[0.0, 0.0], [1.0, 0.0, 0.0], [0.0]]
+        ls = make()
+        ls.set_at_("a", torch.ones(1), (1, 2))
+        assert rows(ls) == [[0.0, 0.0], [0.0, 0.0, 1.0], [0.0]]
+        # update_at_ raised another error in 0.14.3
+        ls = make()
+        ls.update_at_({"a": torch.ones(1)}, (1, 0))
+        assert rows(ls) == [[0.0, 0.0], [1.0, 0.0, 0.0], [0.0]]
+        ls = make()
+        ls.update_at_({"a": torch.ones(3, 1)}, (slice(None), 0))
+        assert rows(ls) == [[1.0, 0.0], [1.0, 0.0, 0.0], [1.0]]
+        # an int out of range for a later member only: the earlier members are
+        # written before the IndexError, as in 0.14.3 and as number writes do
+        ls = make()
+        with pytest.raises(IndexError, match="with size 1"):
+            ls[:, 1] = TensorDict(a=torch.ones(3, 1), batch_size=[3])
+        assert rows(ls) == [[0.0, 1.0], [0.0, 1.0, 0.0], [0.0]]
+        ls = make()
+        with pytest.raises(IndexError, match="with size 1"):
+            ls.set_at_("a", torch.ones(3, 1), (slice(None), 1))
+        assert rows(ls) == [[0.0, 1.0], [0.0, 1.0, 0.0], [0.0]]
+
+    def test_ragged_write_int_ragged_dim_unchanged(self):
+        # #3441: out-of-range ints on the ragged dim still raise IndexError,
+        # and reads and number writes are unchanged
+        ls = lazy_stack(
+            [TensorDict(a=torch.zeros(k, 1), batch_size=[k]) for k in (2, 3, 1)]
+        )
+        with pytest.raises(IndexError):
+            ls[0, 2] = TensorDict(a=torch.ones(1))
+        with pytest.raises(IndexError):
+            ls[1, 5] = TensorDict(a=torch.ones(1))
+        with pytest.raises(IndexError):
+            ls[:, 2] = TensorDict(a=torch.ones(3, 1), batch_size=[3])
+        with pytest.raises(IndexError):
+            ls.set_at_("a", torch.ones(1), (0, 2))
+        with pytest.raises(IndexError):
+            ls[1, 5]
+        assert ls.get("a", as_list=True)[0].flatten().tolist() == [0.0, 0.0]
+        assert ls[1, 0]["a"].tolist() == [0.0]
+        assert ls[:, 0]["a"].tolist() == [[0.0], [0.0], [0.0]]
+        ls[1, 0] = 1.0
+        assert ls[1]["a"].flatten().tolist() == [1.0, 0.0, 0.0]
+        # number writes already write the members before the one that fails
+        ls = lazy_stack(
+            [TensorDict(a=torch.zeros(k, 1), batch_size=[k]) for k in (2, 3, 1)]
+        )
+        with pytest.raises(IndexError, match="with size 1"):
+            ls[:, 1] = 1.0
+        assert [t.flatten().tolist() for t in ls.get("a", as_list=True)] == [
+            [0.0, 1.0],
+            [0.0, 1.0, 0.0],
+            [0.0],
+        ]
+
+    def test_ragged_write_slice_ragged_dim(self):
+        # #3500: update_at_ and set_at_ with a slice or an Ellipsis on the
+        # ragged dim raised ValueError since 0.15.0
+        def make():
+            return lazy_stack(
+                [TensorDict(a=torch.zeros(k, 1), batch_size=[k]) for k in (2, 3, 1)]
+            )
+
+        def rows(ls):
+            return [t.flatten().tolist() for t in ls.get("a", as_list=True)]
+
+        ls = make()
+        ls.update_at_(TensorDict(a=torch.ones(2, 1), batch_size=[2]), (1, slice(0, 2)))
+        assert rows(ls) == [[0.0, 0.0], [1.0, 1.0, 0.0], [0.0]]
+        ls = make()
+        ls.update_at_(TensorDict(a=torch.ones(3, 1), batch_size=[3]), (1, ...))
+        assert rows(ls) == [[0.0, 0.0], [1.0, 1.0, 1.0], [0.0]]
+        ls = make()
+        ls.set_at_("a", torch.ones(2, 1), (1, slice(0, 2)))
+        assert rows(ls) == [[0.0, 0.0], [1.0, 1.0, 0.0], [0.0]]
+        ls = make()
+        ls.set_at_("a", torch.ones(3, 1), (1, ...))
+        assert rows(ls) == [[0.0, 0.0], [1.0, 1.0, 1.0], [0.0]]
+        # a value that broadcasts to the rows of every member
+        ls = make()
+        ls.set_at_("a", torch.ones(1), (slice(None), slice(0, 1)))
+        assert rows(ls) == [[1.0, 0.0], [1.0, 0.0, 0.0], [1.0]]
+        ls = make()
+        ls.update_at_(
+            TensorDict(a=torch.ones(1, 1), batch_size=[1]), (slice(0, 2), ...)
+        )
+        assert rows(ls) == [[1.0, 1.0], [1.0, 1.0, 1.0], [0.0]]
+        ls = make()
+        ls.update_at_(TensorDict(a=torch.ones(1), batch_size=[]), (0, slice(None)))
+        assert rows(ls) == [[1.0, 1.0], [0.0, 0.0, 0.0], [0.0]]
+        # a non-tensor value is written to the rows of each member silently
+        ls = lazy_stack(
+            [
+                TensorDict(s=NonTensorData("z", batch_size=[k]), batch_size=[k])
+                for k in (2, 3, 1)
+            ]
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            ls.set_at_("s", "x", (slice(None), slice(0, 1)))
+        assert [t.tolist() for t in ls.get("s", as_list=True)] == [
+            ["x", "z"],
+            ["x", "z", "z"],
+            ["x"],
+        ]
+        # a value that does not fit a member raises the error of that member
+        # after the earlier members are written, as writing them one by one
+        ls = make()
+        with pytest.raises(RuntimeError):
+            ls.set_at_("a", torch.ones(3, 2, 1), (slice(None), slice(0, 2)))
+        assert rows(ls) == [[1.0, 1.0], [1.0, 1.0, 0.0], [0.0]]
+
+    def test_ragged_write_slice_ragged_dim_unchanged(self):
+        # #3500: a value with a non-tensor leaf either raises and writes
+        # nothing, or writes every leaf of the selected rows; never a part of
+        # the leaves (#3501). Dense stacks are unchanged.
+        sizes = (2, 3, 1)
+
+        def state(ls):
+            return (
+                [t.flatten().tolist() for t in ls.get("a", as_list=True)],
+                [t.tolist() for t in ls.get("s", as_list=True)],
+            )
+
+        scalar = TensorDict(a=torch.ones(1), s=NonTensorData("y"), batch_size=[])
+        stacked = TensorDict(
+            a=torch.ones(3, 1),
+            s=NonTensorStack(*(NonTensorData("y") for _ in range(3))),
+            batch_size=[3],
+        )
+        for value, index in (
+            (scalar, (1, ...)),
+            (scalar, (0, slice(None))),
+            (stacked, (1, ...)),
+        ):
+            nt = lazy_stack(
+                [
+                    TensorDict(
+                        a=torch.zeros(k, 1),
+                        s=NonTensorData("z", batch_size=[k]),
+                        batch_size=[k],
+                    )
+                    for k in sizes
+                ]
+            )
+            try:
+                nt.update_at_(value, index)
+            except Exception:
+                written = None
+            else:
+                written = index[0]
+            assert state(nt) == (
+                [[1.0 if i == written else 0.0] * k for i, k in enumerate(sizes)],
+                [["y" if i == written else "z"] * k for i, k in enumerate(sizes)],
+            )
+        dense = lazy_stack(
+            [TensorDict(a=torch.zeros(3, 1), batch_size=[3]) for _ in range(2)]
+        )
+        with pytest.raises(RuntimeError):
+            dense.set_at_("a", torch.ones(4, 1), (slice(None), slice(0, 2)))
+        dense.update_at_(TensorDict(a=torch.ones(1, 1), batch_size=[1]), (0, ...))
+        assert dense[0]["a"].flatten().tolist() == [1.0, 1.0, 1.0]
+
+    def test_ragged_set_at_tensordict_broadcast_slice_ragged_dim(self):
+        # #3500: set_at_ of a tensordict value that broadcasts over a sliced
+        # ragged dim either raises and writes nothing, or writes the rows
+        sizes = (2, 3, 1)
+        ls = lazy_stack(
+            [
+                TensorDict(
+                    a=torch.zeros(k, 1),
+                    n=TensorDict(b=torch.zeros(k), batch_size=[k]),
+                    batch_size=[k],
+                )
+                for k in sizes
+            ]
+        )
+
+        def state():
+            return (
+                [t.flatten().tolist() for t in ls.get("a", as_list=True)],
+                [t.tolist() for t in ls.get(("n", "b"), as_list=True)],
+            )
+
+        try:
+            ls.set_at_(
+                "n", TensorDict(b=torch.ones(()), batch_size=[]), (1, slice(0, 2))
+            )
+        except Exception:
+            b = [[0.0] * k for k in sizes]
+        else:
+            b = [[0.0, 0.0], [1.0, 1.0, 0.0], [0.0]]
+        assert state() == ([[0.0] * k for k in sizes], b)
+
+    def test_ragged_set_at_non_tensor_empty_slice_ragged_dim(self):
+        # #3551: set_at_ of a non-tensor value at an empty slice of a ragged
+        # dim raised ValueError; it writes nothing, as for a tensor value
+        sizes = (2, 3, 1)
+        ls = lazy_stack(
+            [
+                TensorDict(
+                    a=torch.zeros(k, 1),
+                    s=NonTensorData("z", batch_size=[k]),
+                    batch_size=[k],
+                )
+                for k in sizes
+            ]
+        )
+        ls.set_at_("a", torch.ones(0, 1), (1, slice(0, 0)))
+        ls.set_at_("s", "x", (1, slice(0, 0)))
+        assert [t.flatten().tolist() for t in ls.get("a", as_list=True)] == [
+            [0.0] * k for k in sizes
+        ]
+        assert [t.tolist() for t in ls.get("s", as_list=True)] == [
+            ["z"] * k for k in sizes
+        ]
+
+    def test_ragged_update_at_nested_broadcast_slice_ragged_dim(self):
+        # #3500: a value with a nested tensordict that the members would
+        # broadcast over a sliced ragged dim either raises and leaves every
+        # leaf of every member unchanged, or writes every leaf of the selected
+        # rows; never a part of a member
+        sizes = (2, 3, 1)
+
+        def make():
+            return lazy_stack(
+                [
+                    TensorDict(
+                        a=torch.zeros(k, 2),
+                        n=TensorDict(b=torch.zeros(k), batch_size=[k]),
+                        batch_size=[k],
+                    )
+                    for k in sizes
+                ]
+            )
+
+        def value(*batch_size):
+            return TensorDict(
+                a=torch.ones(*batch_size, 2),
+                n=TensorDict(b=torch.ones(batch_size), batch_size=batch_size),
+                batch_size=batch_size,
+            )
+
+        first_two = {i: range(min(2, k)) for i, k in enumerate(sizes)}
+        for batch_size, index, rows in (
+            ((1,), (0, slice(0, 2)), {0: range(2)}),
+            ((1,), (slice(None), slice(0, 2)), first_two),
+            ((1, 1), (slice(None), slice(0, 2)), first_two),
+            ((3, 1), (slice(None), slice(0, 2)), first_two),
+            (
+                (1, 1),
+                (slice(None), slice(1, None)),
+                {i: range(1, k) for i, k in enumerate(sizes)},
+            ),
+        ):
+            ls = make()
+            try:
+                ls.update_at_(value(*batch_size), index)
+            except Exception:
+                rows = {}
+            expected = [
+                [1.0 if row in rows.get(i, ()) else 0.0 for row in range(k)]
+                for i, k in enumerate(sizes)
+            ]
+            assert [t.tolist() for t in ls.get("a", as_list=True)] == [
+                [[x, x] for x in member] for member in expected
+            ]
+            assert [t.tolist() for t in ls.get(("n", "b"), as_list=True)] == expected
+
+    def test_ragged_update_at_nested_broadcast_writes(self):
+        # #3503: a value with a nested tensordict that the members broadcast
+        # over a sliced ragged dim writes every leaf of the selected rows of
+        # each member, as a stack without a ragged dim does
+        def make(sizes):
+            return lazy_stack(
+                [
+                    TensorDict(
+                        a=torch.zeros(*bs, 1),
+                        n=TensorDict(b=torch.zeros(bs), batch_size=bs),
+                        batch_size=bs,
+                    )
+                    for bs in sizes
+                ]
+            )
+
+        def value(*bs):
+            return TensorDict(
+                a=torch.ones(*bs, 1),
+                n=TensorDict(b=torch.ones(bs), batch_size=bs),
+                batch_size=bs,
+            )
+
+        ls = make(([2, 3], [3, 2], [1, 1]))
+        ls.update_at_(value(2), (1, slice(None)))
+        for key in ("a", ("n", "b")):
+            got = [t.flatten().tolist() for t in ls.get(key, as_list=True)]
+            assert got == [[0.0] * 6, [1.0] * 6, [0.0]]
+        ls = make(([2], [3], [1]))
+        ls.update_at_(value(1), (slice(None), slice(0, 2)))
+        for key in ("a", ("n", "b")):
+            got = [t.flatten().tolist() for t in ls.get(key, as_list=True)]
+            assert got == [[1.0, 1.0], [1.0, 1.0, 0.0], [1.0]]
+        ls = make(([2], [3], [1]))
+        ls.update_at_(value(3, 1), (slice(None), slice(0, 1)))
+        for key in ("a", ("n", "b")):
+            got = [t.flatten().tolist() for t in ls.get(key, as_list=True)]
+            assert got == [[1.0, 0.0], [1.0, 0.0, 0.0], [1.0]]
+        # without grad mode, a leaf that requires grad is written
+        ls = make(([2], [3], [1]))
+        ls.tensordicts[2].set("a", torch.zeros(1, 1, requires_grad=True), inplace=False)
+        with torch.no_grad():
+            ls.update_at_(value(1), (slice(None), slice(0, 2)))
+        got = [t.flatten().tolist() for t in ls.get("a", as_list=True)]
+        assert got == [[1.0, 1.0], [1.0, 1.0, 0.0], [1.0]]
+        # a value leaf that reads a member's memory at an offset, through a
+        # storage of its own, writes what a copy of the value writes
+        results = []
+        for copy in (False, True):
+            ls = lazy_stack(
+                [
+                    TensorDict(
+                        a=torch.arange(3.0 * bs[0]).reshape(*bs, 3, 1) + 10 * i,
+                        n=TensorDict(b=torch.zeros(bs), batch_size=bs),
+                        batch_size=bs,
+                    )
+                    for i, bs in enumerate(([2], [3], [1]))
+                ]
+            )
+            a = ls.tensordicts[0]["a"].numpy().reshape(-1)[1:4]
+            val = TensorDict(
+                a=torch.from_numpy(a).reshape(1, 3, 1),
+                n=TensorDict(b=torch.ones(1), batch_size=[1]),
+                batch_size=[1],
+            )
+            if copy:
+                val = val.clone()
+            ls.update_at_(val, (slice(None), slice(0, 1)))
+            results.append([t.tolist() for t in ls.get("a", as_list=True)])
+        assert results[0] == results[1]
+        assert results[0][1][0] == [[1.0], [2.0], [3.0]]
+
+    def test_ragged_update_at_nested_broadcast_unchanged(self):
+        # #3503: a value that does not fit every member keeps the old error and
+        # writes nothing; a list index out of range of a member, a missing key,
+        # a lazy member and a dict value too
+        def make(sizes=([2], [3], [1])):
+            return lazy_stack(
+                [
+                    TensorDict(
+                        a=torch.zeros(*bs, 1),
+                        n=TensorDict(b=torch.zeros(bs), batch_size=bs),
+                        batch_size=bs,
+                    )
+                    for bs in sizes
+                ]
+            )
+
+        def value(*bs, extra=False):
+            td = TensorDict(
+                a=torch.ones(*bs, 1),
+                n=TensorDict(b=torch.ones(bs), batch_size=bs),
+                batch_size=bs,
+            )
+            if extra:
+                td["n", "c"] = torch.ones(*bs)
+            return td
+
+        nested = lazy_stack([make(([2], [3])), make(([1], [2]))])
+        for ls, val, index in (
+            (make(), value(2, 1), (slice(None), slice(0, 2))),
+            (make(), value(1, extra=True), (slice(None), slice(0, 2))),
+            (
+                make(([2, 3], [3, 2], [1, 1])),
+                value(),
+                (slice(None), slice(None), [0, 1]),
+            ),
+            (nested, value(1), (1, 1, slice(0, 1))),
+            (
+                make(),
+                {"a": torch.ones(2, 1), "n": {"b": torch.ones(2)}},
+                (1, slice(0, 2)),
+            ),
+        ):
+            before = ls.clone()
+            with pytest.raises(ValueError, match="length should not be negative"):
+                ls.update_at_(val, index)
+            assert (ls == before).all()
+
+        # a sub-tensordict of the value that has no sub-tensordict of the same
+        # batch size in a member, or a value that is not a plain TensorDict
+        def with_entry(key, entry, *bs):
+            td = value(*bs)
+            td.set(key, entry)
+            return td
+
+        locked = make()
+        for td in locked.tensordicts:
+            td.lock_()
+        tensor_m = make()
+        tensor_m.tensordicts[-1].set(("n", "m"), torch.zeros(1), inplace=False)
+        wide = lazy_stack(
+            [
+                TensorDict(
+                    a=torch.zeros(*bs, 1),
+                    n=TensorDict(b=torch.zeros(*bs, 2), batch_size=[*bs, 2]),
+                    batch_size=bs,
+                )
+                for bs in ([2, 3], [3, 2], [1, 1])
+            ]
+        )
+        wide_value = TensorDict(
+            a=torch.ones(1, 1),
+            n=TensorDict(b=torch.ones(1, 1), batch_size=[1, 1]),
+            batch_size=[1],
+        )
+        empty = TensorDict({}, batch_size=[1])
+        index = (slice(None), slice(0, 1))
+        for ls, val in (
+            (locked, with_entry(("n", "m"), empty, 1)),
+            (make(), with_entry(("z",), empty, 1)),
+            (tensor_m, with_entry(("n", "m"), empty, 1)),
+            (wide, wide_value),
+            (make(), lazy_stack([value()])),
+        ):
+            before = ls.clone()
+            keys = [set(td.keys(True)) for td in ls.tensordicts]
+            with pytest.raises(ValueError, match="length should not be negative"):
+                ls.update_at_(val, index)
+            assert [set(td.keys(True)) for td in ls.tensordicts] == keys
+            assert (ls == before).all()
+
+        # members whose leaves overlap in memory, through storages of their own
+        memory = np.zeros(8, dtype=np.float32)
+        ls = make()
+        ls.tensordicts[0].set(
+            "a", torch.from_numpy(memory[:2]).reshape(2, 1), inplace=False
+        )
+        ls.tensordicts[1].set(
+            "a", torch.from_numpy(memory[1:4]).reshape(3, 1), inplace=False
+        )
+        with pytest.raises(ValueError, match="length should not be negative"):
+            ls.update_at_(value(1), index)
+        assert not memory.any()
+        assert not ls.get(("n", "b"), as_list=True)[0].any()
+
+    def test_ragged_update_at_nested_broadcast_failing_write_unchanged(self):
+        # #3503: a leaf of the last member that the write would fail on keeps
+        # the old error, and the members before it are not written
+        def make(key, leaf, sizes=([2], [3], [1])):
+            tds = [
+                TensorDict(
+                    a=torch.zeros(*bs, 1),
+                    n=TensorDict(b=torch.zeros(bs), batch_size=bs),
+                    batch_size=bs,
+                )
+                for bs in sizes
+            ]
+            tds[-1].set(key, leaf, inplace=False)
+            return lazy_stack(tds)
+
+        def value(*bs, requires_grad=False):
+            return TensorDict(
+                a=torch.ones(*bs, 1, requires_grad=requires_grad),
+                n=TensorDict(
+                    b=torch.ones(bs, requires_grad=requires_grad), batch_size=bs
+                ),
+                batch_size=bs,
+            )
+
+        def make_inner_lazy(leaf):
+            # members whose sub-tensordict is a lazy stack, which reads a
+            # stacked copy of its leaves
+            tds = [
+                TensorDict(
+                    a=torch.zeros(*bs, 1),
+                    n=lazy_stack(
+                        [
+                            TensorDict(b=torch.zeros(bs[1:]), batch_size=bs[1:])
+                            for _ in range(bs[0])
+                        ]
+                    ),
+                    batch_size=bs,
+                )
+                for bs in ([2, 2], [3, 2], [1, 2])
+            ]
+            tds[-1]["n"].tensordicts[0].set("b", leaf, inplace=False)
+            return lazy_stack(tds)
+
+        with torch.inference_mode():
+            inference = torch.zeros(1)
+            inference2 = torch.zeros(2)
+        with torch.no_grad():
+            no_grad_view = torch.zeros(2)[:1]
+        index = (slice(None), slice(0, 2))
+        for ls, val, idx in (
+            (make_inner_lazy(torch.zeros(1).expand(2)), value(1), index),
+            (make_inner_lazy(inference2), value(1), index),
+            (make("a", torch.zeros(1, 1, requires_grad=True)), value(1), index),
+            (
+                make(("n", "b"), torch.zeros(1).expand(2), [[2], [3], [2]]),
+                value(1),
+                index,
+            ),
+            (make(("n", "b"), inference), value(1), index),
+            (make(("n", "b"), no_grad_view), value(1, requires_grad=True), index),
+            (
+                make(
+                    ("n", "b"), torch.zeros(1, 2, dtype=torch.float64), [[2, 2], [1, 2]]
+                ),
+                value(2),
+                (slice(None), slice(0, 1), [0, 1]),
+            ),
+        ):
+            before = ls.clone()
+            with pytest.raises(ValueError, match="length should not be negative"):
+                ls.update_at_(val, idx)
+            assert (ls.detach() == before.detach()).all()
+
+        # with keys_to_update, a sub-tensordict of the value that is not
+        # selected, and that a member holds as a tensor, keeps the old error
+        ls = lazy_stack(
+            [
+                TensorDict(a=torch.zeros(*bs, 1), n=torch.zeros(*bs, 2), batch_size=bs)
+                for bs in ([2, 3], [3, 2], [1, 1])
+            ]
+        )
+        val = TensorDict(
+            a=torch.ones(1, 1),
+            n=TensorDict(b=torch.ones(1), batch_size=[1]),
+            batch_size=[1],
+        )
+        for keys in (["a"], ["zz"]):
+            before = ls.clone()
+            with pytest.raises(ValueError, match="length should not be negative"):
+                ls.update_at_(val, (1, slice(None)), keys_to_update=keys)
+            assert (ls == before).all()
+
+    @pytest.mark.parametrize(
+        "index,written",
+        [
+            (0, [0]),
+            (-1, [2]),
+            (torch.tensor(0), [0]),
+            (slice(0, 2), [0, 1]),
+            (slice(None), [0, 1, 2]),
+            ([0, 2], [0, 2]),
+            (torch.tensor([True, False, True]), [0, 2]),
+        ],
+    )
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_ragged_update_at_keeps_ragged_dim(self, index, written, nested):
+        # #3528: a value without the ragged dim that the index keeps is
+        # broadcast over the rows of each member it selects
+        ls = lazy_stack(
+            [
+                TensorDict(
+                    a=torch.zeros(n, 2),
+                    n=TensorDict(b=torch.zeros(n), batch_size=[n]),
+                    batch_size=[n],
+                )
+                for n in (2, 3, 1)
+            ]
+        )
+        if nested:
+            value = TensorDict(
+                a=torch.ones(2),
+                n=TensorDict(b=torch.ones(()), batch_size=[]),
+                batch_size=[],
+            )
+        else:
+            value = TensorDict(a=torch.ones(2), batch_size=[])
+        ls.update_at_(value, index)
+        for i, td in enumerate(ls.tensordicts):
+            assert (td["a"] == float(i in written)).all()
+            assert (td["n", "b"] == float(nested and i in written)).all()
+
+    @pytest.mark.parametrize(
+        "index,written",
+        [
+            (0, [0]),
+            (-1, [2]),
+            (torch.tensor(0), [0]),
+            (slice(0, 2), [0, 1]),
+            (slice(None), [0, 1, 2]),
+            ([0, 2], [0, 2]),
+            (torch.tensor([True, False, True]), [0, 2]),
+        ],
+    )
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("source", ["tensorclass", "decorated"])
+    def test_ragged_update_at_tensorclass_keeps_ragged_dim(
+        self, index, written, nested, source
+    ):
+        # #3561: a tensorclass value without the ragged dim that the index
+        # keeps raised instead of being broadcast like a TensorDict value
+        ls = lazy_stack(
+            [
+                TensorDict(
+                    a=torch.zeros(n, 2),
+                    n=TensorDict(b=torch.zeros(n), batch_size=[n]),
+                    batch_size=[n],
+                )
+                for n in (2, 3, 1)
+            ]
+        )
+        if nested:
+            value = TensorDict(
+                a=torch.ones(2),
+                n=TensorDict(b=torch.ones(()), batch_size=[]),
+                batch_size=[],
+            )
+        else:
+            value = TensorDict(a=torch.ones(2), batch_size=[])
+        base = TensorClass if source == "tensorclass" else object
+        if nested:
+
+            class Value(base):
+                a: torch.Tensor
+                n: TensorDict
+        else:
+
+            class Value(base):
+                a: torch.Tensor
+
+        cls = tensorclass(Value) if source == "decorated" else Value
+        value = cls.from_tensordict(value)
+        leaves = [dict(td.items(True, True)) for td in ls.tensordicts]
+        ls.update_at_(value, index)
+        for i, td in enumerate(ls.tensordicts):
+            assert (td["a"] == float(i in written)).all()
+            assert (td["n", "b"] == float(nested and i in written)).all()
+            for key, leaf in td.items(True, True):
+                assert leaf is leaves[i][key]
+
+    @pytest.mark.parametrize("case", ["metadata", "dtype", "shape", "grad"])
+    def test_ragged_update_at_tensorclass_rejected_without_writes(self, case):
+        # #3561: a tensorclass value that cannot be broadcast raises before
+        # any member is written
+        class Value(TensorClass):
+            a: torch.Tensor
+
+        class WithMetadata(TensorClass):
+            a: torch.Tensor
+            label: str
+
+        sizes = (2, 3, 1)
+        ls = lazy_stack(
+            [
+                TensorDict(
+                    a=torch.zeros(n, 3 if case == "shape" and i == 2 else 2),
+                    batch_size=[n],
+                )
+                for i, n in enumerate(sizes)
+            ]
+        )
+        leaf = torch.ones(
+            2,
+            dtype=torch.float64 if case == "dtype" else torch.float32,
+            requires_grad=case == "grad",
+        )
+        value = (
+            WithMetadata(a=leaf, label="keep") if case == "metadata" else Value(a=leaf)
+        )
+        with pytest.raises(RuntimeError, match="expanded size of the tensor"):
+            ls.update_at_(value, slice(None))
+        for td in ls.tensordicts:
+            assert (td["a"] == 0).all()
+        assert value.a is leaf
+        if case == "metadata":
+            assert value.label == "keep"
+
+    def test_ragged_update_at_keeps_ragged_dim_keys_and_two_dims(self):
+        # #3528: keys_to_update writes only the selected leaf, and a stack
+        # with two ragged dims broadcasts a value that has neither
+        ls = lazy_stack(
+            [
+                TensorDict(
+                    a=torch.zeros(n, 2),
+                    n=TensorDict(b=torch.zeros(n), batch_size=[n]),
+                    batch_size=[n],
+                )
+                for n in (2, 3, 1)
+            ]
+        )
+        value = TensorDict(
+            a=torch.ones(2),
+            n=TensorDict(b=torch.ones(()), batch_size=[]),
+            batch_size=[],
+        )
+        ls.update_at_(value, 0, keys_to_update=["a"])
+        for i, td in enumerate(ls.tensordicts):
+            assert (td["a"] == float(i == 0)).all()
+            assert (td["n", "b"] == 0).all()
+        ls = lazy_stack(
+            [
+                TensorDict(a=torch.zeros(1, 2), batch_size=[1, 2]),
+                TensorDict(a=torch.zeros(2, 3), batch_size=[2, 3]),
+            ]
+        )
+        assert ls.batch_size == torch.Size([2, -1, -1])
+        ls.update_at_(TensorDict(a=torch.tensor(5.0)), slice(None))
+        for td in ls.tensordicts:
+            assert (td["a"] == 5).all()
+
+    @pytest.mark.parametrize(
+        "index,keys_to_update",
+        [
+            (slice(0, 0), None),
+            ([], None),
+            (torch.tensor([False, False, False]), None),
+            (0, ["b"]),
+        ],
+    )
+    def test_ragged_update_at_keeps_ragged_dim_writes_nothing(
+        self, index, keys_to_update
+    ):
+        # #3528: an empty selection, or a keys_to_update that selects no leaf
+        # of the value, returns and writes nothing, as on a stack without a
+        # ragged dim
+        ls = lazy_stack(
+            [TensorDict(a=torch.zeros(n, 2), batch_size=[n]) for n in (2, 3, 1)]
+        )
+        value = TensorDict(a=torch.ones(2), batch_size=[])
+        if keys_to_update is None:
+            assert ls.update_at_(value, index) is ls
+        else:
+            assert ls.update_at_(value, index, keys_to_update=keys_to_update) is ls
+        for td in ls.tensordicts:
+            assert (td["a"] == 0).all()
+
+    def test_ragged_update_at_keeps_ragged_dim_unchanged(self):
+        # #3528: a value that does not fit every selected member keeps the old
+        # error and writes nothing
+        def make(sizes=((2, 2), (3, 2), (1, 2))):
+            return lazy_stack(
+                [
+                    TensorDict(
+                        a=torch.zeros(n, f),
+                        n=TensorDict(b=torch.zeros(n), batch_size=[n]),
+                        batch_size=[n],
+                    )
+                    for n, f in sizes
+                ]
+            )
+
+        def value(a, b=()):
+            return TensorDict(
+                a=torch.ones(a),
+                n=TensorDict(b=torch.ones(b), batch_size=[]),
+                batch_size=[],
+            )
+
+        for ls, val, index in (
+            (make(), value(5), 0),
+            (make(), value(2, 5), 0),
+            (make(((2, 2), (3, 2), (1, 3))), value(2), slice(None)),
+            (make(((2, 2), (3, 2), (1, 3))), value(2), [0, 2]),
+            (make(), value(2).to(torch.float64), 0),
+        ):
+            before = ls.clone()
+            with pytest.raises(RuntimeError, match="expanded size of the tensor"):
+                ls.update_at_(val, index)
+            assert (ls == before).all()
+
+    # #3821: ls[i, a:b] = value raised ValueError on a ragged lazy stack
+    @staticmethod
+    def _ragged_setitem_stack(non_tensor=False):
+        return lazy_stack(
+            [
+                TensorDict(
+                    a=torch.zeros(k, 1),
+                    n=TensorDict(b=torch.zeros(k), batch_size=[k]),
+                    **({"s": NonTensorData("z", batch_size=[k])} if non_tensor else {}),
+                    batch_size=[k],
+                )
+                for k in (2, 3, 1)
+            ]
+        )
+
+    @staticmethod
+    def _ragged_setitem_state(ls):
+        return [
+            {
+                key: (type(leaf).__name__, leaf.tolist())
+                for key, leaf in td.items(True, True, is_leaf=is_leaf_nontensor)
+            }
+            for td in ls.tensordicts
+        ]
+
+    @pytest.mark.parametrize(
+        "index,value,members,non_tensor",
+        [
+            (
+                (1, slice(0, 1)),
+                lambda: TensorDict(a=torch.ones(1, 1), batch_size=[1]),
+                {1: (slice(0, 1),)},
+                False,
+            ),
+            (
+                (1, slice(0, 3)),
+                lambda: TensorDict(
+                    a=torch.ones(3, 1),
+                    n=TensorDict(b=torch.ones(3), batch_size=[3]),
+                    batch_size=[3],
+                ),
+                {1: (slice(0, 3),)},
+                False,
+            ),
+            (
+                (slice(None), slice(0, 1)),
+                lambda: TensorDict(a=torch.ones(1, 1), batch_size=[1]),
+                {0: (slice(0, 1),), 1: (slice(0, 1),), 2: (slice(0, 1),)},
+                False,
+            ),
+            (
+                (1, slice(0, 1)),
+                lambda: TensorDict(
+                    a=torch.ones(1, 1), x=torch.ones(1, 4), batch_size=[1]
+                ),
+                {1: (slice(0, 1),)},
+                False,
+            ),
+            (
+                (slice(0, 2), slice(1, 2)),
+                lambda: TensorDict(
+                    a=torch.ones(1, 1),
+                    n=TensorDict(c=torch.ones(1), batch_size=[1]),
+                    batch_size=[1],
+                ),
+                {0: (slice(1, 2),), 1: (slice(1, 2),)},
+                False,
+            ),
+            (
+                (1, slice(0, 1)),
+                lambda: TensorDict(
+                    a=torch.ones(1, 1),
+                    s=NonTensorData("x", batch_size=[1]),
+                    batch_size=[1],
+                ),
+                {1: (slice(0, 1),)},
+                True,
+            ),
+        ],
+    )
+    def test_ragged_setitem_slice_ragged_dim(self, index, value, members, non_tensor):
+        # writes what ls.tensordicts[i][rest] = value writes, in place
+        ls = self._ragged_setitem_stack(non_tensor)
+        ptrs = [td["a"].data_ptr() for td in ls.tensordicts]
+        ls[index] = value()
+        expected = self._ragged_setitem_stack(non_tensor)
+        for member, rest in members.items():
+            expected.tensordicts[member][rest] = value()
+        assert self._ragged_setitem_state(ls) == self._ragged_setitem_state(expected)
+        assert self._ragged_setitem_state(ls) != self._ragged_setitem_state(
+            self._ragged_setitem_stack(non_tensor)
+        )
+        assert [td["a"].data_ptr() for td in ls.tensordicts] == ptrs
+
+    def test_ragged_setitem_slice_ragged_dim_tensorclass(self):
+        ls = lazy_stack(
+            [_NestedGetTC(a=torch.zeros(k, 1), batch_size=[k]) for k in (2, 3, 1)]
+        )
+        ls[1, 0:1] = _NestedGetTC(a=torch.ones(1, 1), batch_size=[1])
+        ls[0:2, 1:2] = _NestedGetTC(a=torch.full((1, 1), 2.0), batch_size=[1])
+        assert [ls[i].a.flatten().tolist() for i in range(3)] == [
+            [0.0, 2.0],
+            [1.0, 2.0, 0.0],
+            [0.0],
+        ]
+
+    def test_ragged_setitem_slice_ragged_dim_unchanged(self):
+        # a value that does not fit keeps the error, and nothing is written
+        def value(*bs, b=(), **kwargs):
+            return TensorDict(
+                a=torch.ones(*bs, 1),
+                n=TensorDict(b=torch.ones(*bs, *b), batch_size=bs),
+                **kwargs,
+                batch_size=bs,
+            )
+
+        nt = {"s": NonTensorData("x", batch_size=[1])}
+        for index, val, non_tensor, lock in (
+            # a nested leaf of the wrong shape, after a leaf that fits
+            ((1, slice(0, 1)), value(1, b=(7,)), False, False),
+            ((slice(None), slice(0, 1)), value(1, b=(7,)), False, False),
+            # the last member has one row only
+            ((slice(None), slice(0, 2)), value(2), False, False),
+            # a dict, which a stack without a ragged dim converts first
+            ((slice(None), slice(0, 1)), {"a": torch.ones(1, 1)}, False, False),
+            ((1, slice(0, 2)), {"a": torch.ones(2, 1)}, False, False),
+            (
+                (1, slice(0, 1)),
+                {"a": torch.ones(1, 1), "n": {"b": torch.ones(1, 7)}},
+                False,
+                False,
+            ),
+            (
+                (1, slice(0, 2)),
+                {"n": {"b": np.ones(2, dtype=np.float32)}},
+                False,
+                False,
+            ),
+            # a non-tensor leaf in a value that would be expanded
+            ((slice(None), slice(0, 1)), value(1, **nt), True, False),
+            # a locked stack
+            ((1, slice(0, 1)), value(1, x=torch.ones(1)), False, True),
+        ):
+            ls = self._ragged_setitem_stack(non_tensor)
+            if lock:
+                ls.lock_()
+            before = self._ragged_setitem_state(ls)
+            with pytest.raises(ValueError, match="length should not be negative"):
+                ls[index] = val
+            assert self._ragged_setitem_state(ls) == before
+        # an UnbatchedTensor leaf, new to the member or over one it holds
+        for index, rows, member_u in (
+            ((1, slice(None)), 3, False),
+            ((1, slice(0, 2)), 2, False),
+            ((1, slice(None)), 3, True),
+        ):
+            ls = self._ragged_setitem_stack()
+            if member_u:
+                ls.tensordicts[1]["u"] = UnbatchedTensor(torch.zeros(4))
+            before = self._ragged_setitem_state(ls)
+            with pytest.raises(ValueError, match="length should not be negative"):
+                ls[index] = TensorDict(
+                    a=torch.ones(rows, 1),
+                    u=UnbatchedTensor(torch.ones(4)),
+                    batch_size=[rows],
+                )
+            assert self._ragged_setitem_state(ls) == before
+
+    def test_ragged_setitem_slice_ragged_dim_member_error(self):
+        # a destination leaf that requires grad keeps the error after writing
+        # what ls.tensordicts[1][0:1] = value writes before it raises
+        def value():
+            return TensorDict(
+                a=torch.ones(1, 1),
+                n=TensorDict(b=torch.ones(1), batch_size=[1]),
+                batch_size=[1],
+            )
+
+        ls = self._ragged_setitem_stack()
+        expected = self._ragged_setitem_stack()
+        ls.tensordicts[1]["n", "b"].requires_grad_()
+        expected.tensordicts[1]["n", "b"].requires_grad_()
+        with pytest.raises(ValueError, match="length should not be negative"):
+            ls[1, 0:1] = value()
+        with pytest.raises(RuntimeError):
+            expected.tensordicts[1][0:1] = value()
+        assert self._ragged_setitem_state(ls) == self._ragged_setitem_state(expected)
+        assert self._ragged_setitem_state(ls) != self._ragged_setitem_state(
+            self._ragged_setitem_stack()
+        )
+
+    def test_ragged_setitem_slice_ragged_dim_whole_member(self):
+        # a whole member keeps the error, and nothing is written
+        def stack():
+            ls = self._ragged_setitem_stack(non_tensor=True)
+            ls.tensordicts[1]["a"] = TensorDict(q=torch.zeros(3), batch_size=[3])
+            return ls
+
+        for value in (
+            TensorDict(n=TensorDict(b=torch.ones(3), batch_size=[3]), batch_size=[3]),
+            # a tensor over a sub-tensordict
+            {"n": torch.ones(3)},
+            TensorDict(n=torch.ones(3), batch_size=[3]),
+            # a NonTensorData over a NonTensorData, and over a sub-tensordict
+            TensorDict(s=NonTensorData("x", batch_size=[3]), batch_size=[3]),
+            TensorDict(a=NonTensorData("w", batch_size=[3]), batch_size=[3]),
+        ):
+            ls = stack()
+            with pytest.raises(ValueError, match="length should not be negative"):
+                ls[1, :] = value
+            assert self._ragged_setitem_state(ls) == self._ragged_setitem_state(stack())
+        # a slice of the member fills the sub-tensordict, as the member does
+        ls = stack()
+        ls[1, 0:2] = TensorDict(n=torch.ones(2), batch_size=[2])
+        expected = stack()
+        expected.tensordicts[1][0:2] = TensorDict(n=torch.ones(2), batch_size=[2])
+        assert self._ragged_setitem_state(ls) == self._ragged_setitem_state(expected)
+        assert self._ragged_setitem_state(ls) != self._ragged_setitem_state(stack())
 
     def test_to_dict_state_dict_exclusive_keys_raise(self):
         # to_dict and state_dict would silently drop the keys that are not in
@@ -2474,6 +3893,420 @@ class TestLazyStackedTensorDict:
         td.names = None
         assert td.names == [None, None]
 
+    # #3451: to_tensordict of a lazy stack of plain TensorDicts stacks each
+    # leaf of the members once, without lazy sub-stacks or a clone.
+    @pytest.mark.parametrize("stack_dim", [0, 1, -1])
+    def test_to_tensordict_stacks_members_leaves(self, stack_dim):
+        tds = [
+            TensorDict(
+                a=torch.full((3, 2), float(i)),
+                n=TensorDict(b=torch.full((3, 2, 4), i), batch_size=[3, 2]),
+                batch_size=[3],
+            )
+            for i in range(2)
+        ]
+        stack = lazy_stack(tds, stack_dim)
+        with mock.patch.object(
+            LazyStackedTensorDict, "_get_str", side_effect=AssertionError
+        ):
+            dense = stack.to_tensordict()
+        assert type(dense) is TensorDict
+        assert dense.batch_size == stack.batch_size
+        assert list(dense.keys(True, True)) == ["a", ("n", "b")]
+        assert dense["n"].batch_size == stack["n"].batch_size
+        for key in ("a", ("n", "b")):
+            assert (
+                dense.get(key)
+                == torch.stack([td.get(key) for td in tds], stack.stack_dim)
+            ).all()
+
+    @staticmethod
+    def _describe_to_tensordict(make, call):
+        # What to_tensordict returns, warns and raises, for the equivalence test
+        with torch.random.fork_rng():
+            torch.manual_seed(0)
+            stack = make()
+        # Keep the leaves alive until the call is described: the leaves of a
+        # nested lazy stack are temporaries, whose freed storage the result
+        # could reuse
+        leaves = [
+            leaf
+            for td in stack.tensordicts
+            for leaf in td.values(True, True)
+            if isinstance(leaf, torch.Tensor) and not leaf.is_nested
+        ]
+        ptrs = {leaf.untyped_storage().data_ptr() for leaf in leaves}
+
+        def describe(value):
+            if isinstance(value, torch.Tensor):
+                return (
+                    type(value),
+                    value.shape,
+                    None if value.is_nested else value.stride(),
+                    value.dtype,
+                    value.device,
+                    value.requires_grad,
+                    type(value.grad_fn),
+                    None
+                    if value.is_nested
+                    else value.untyped_storage().data_ptr() in ptrs,
+                    None
+                    if value.is_nested
+                    else (value._is_view(), value._base is None),
+                    None if value.is_nested else value.detach().tolist(),
+                )
+            if is_non_tensor(value):
+                return (type(value), value.batch_size, value.tolist())
+            return (
+                type(value),
+                value.batch_size,
+                value.device,
+                value.is_locked,
+                value.names if value._has_names() else None,
+                [
+                    (key, describe(item))
+                    for key, item in value.items(is_leaf=is_leaf_nontensor)
+                ],
+            )
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            try:
+                out = ("ok", describe(call(stack)))
+            except Exception as err:
+                # the symbolic sizes of jagged tensors are numbered per tensor
+                out = ("err", type(err), re.sub(r"j\d+", "j", str(err)))
+        del leaves
+        return out, [(w.category, str(w.message)) for w in caught]
+
+    _TO_TENSORDICT_STACKS = {
+        "flat": lambda: lazy_stack(
+            [TensorDict(a=torch.randn(3, 2), b=torch.arange(3), batch_size=[3])] * 2
+        ),
+        "nested": lambda: lazy_stack(
+            [
+                TensorDict(
+                    a=torch.randn(3),
+                    n=TensorDict(
+                        b=torch.randn(3, 2, 4),
+                        m=TensorDict(c=torch.randn(3, 2), batch_size=[3, 2]),
+                        batch_size=[3, 2],
+                    ),
+                    batch_size=[3],
+                )
+                for _ in range(3)
+            ],
+            1,
+        ),
+        "stack dim -1": lambda: lazy_stack(
+            [TensorDict(a=torch.randn(3, 2, 4), batch_size=[3, 2]) for _ in range(2)],
+            -1,
+        ),
+        "keys in another order": lambda: lazy_stack(
+            [
+                TensorDict(a=torch.zeros(3), b=torch.ones(3), batch_size=[3]),
+                TensorDict(b=torch.ones(3), a=torch.zeros(3), batch_size=[3]),
+            ]
+        ),
+        "exclusive key": lambda: lazy_stack(
+            [
+                TensorDict(a=torch.zeros(3), batch_size=[3]),
+                TensorDict(a=torch.zeros(3), b=torch.ones(3), batch_size=[3]),
+            ]
+        ),
+        "other keys": lambda: lazy_stack(
+            [
+                TensorDict(a=torch.zeros(3), b=torch.ones(3), batch_size=[3]),
+                TensorDict(a=torch.zeros(3), c=torch.ones(3), batch_size=[3]),
+            ]
+        ),
+        "exclusive nested key": lambda: lazy_stack(
+            [
+                TensorDict(n=TensorDict(a=torch.zeros(3)), batch_size=[3]),
+                TensorDict(
+                    n=TensorDict(a=torch.zeros(3), b=torch.ones(3)), batch_size=[3]
+                ),
+            ]
+        ),
+        "member names": lambda: lazy_stack(
+            [TensorDict(a=torch.zeros(3, 2), batch_size=[3], names=["x"])] * 2
+        ),
+        "stack dim name": lambda: lazy_stack(
+            [TensorDict(a=torch.zeros(3, 2), batch_size=[3])] * 2,
+            stack_dim_name="s",
+        ),
+        "non-tensor": lambda: lazy_stack(
+            [TensorDict(a=torch.zeros(3), s="x", batch_size=[3]) for _ in range(2)]
+        ),
+        "nested non-tensor": lambda: lazy_stack(
+            [
+                TensorDict(
+                    a=torch.zeros(3),
+                    n=TensorDict(s="x", b=torch.ones(3)),
+                    batch_size=[3],
+                )
+                for _ in range(2)
+            ]
+        ),
+        "tensorclass entry": lambda: lazy_stack(
+            [
+                TensorDict(
+                    a=torch.zeros(3),
+                    c=_Pair(x=torch.zeros(3, 2), y=torch.ones(3), batch_size=[3]),
+                    batch_size=[3],
+                )
+                for _ in range(2)
+            ]
+        ),
+        "lazy members": lambda: lazy_stack(
+            [
+                lazy_stack([TensorDict(a=torch.randn(3), batch_size=[3])] * 2)
+                for _ in range(2)
+            ]
+        ),
+        "lazy entry": lambda: lazy_stack(
+            [
+                TensorDict(
+                    n=lazy_stack([TensorDict(a=torch.randn(3)) for _ in range(3)]),
+                    batch_size=[3],
+                )
+                for _ in range(2)
+            ]
+        ),
+        "leaf shapes differ": lambda: lazy_stack(
+            [
+                TensorDict(a=torch.zeros(3, 2), batch_size=[3]),
+                TensorDict(a=torch.zeros(3, 4), batch_size=[3]),
+            ]
+        ),
+        "nested batch sizes differ": lambda: lazy_stack(
+            [
+                TensorDict(n=TensorDict(a=torch.zeros(3, 2), batch_size=[3, 2])),
+                TensorDict(n=TensorDict(a=torch.zeros(3, 2), batch_size=[3])),
+            ]
+        ),
+        "requires grad": lambda: lazy_stack(
+            [
+                TensorDict(
+                    a=torch.zeros(3),
+                    b=torch.ones(3, requires_grad=True),
+                    batch_size=[3],
+                ),
+                TensorDict(a=torch.zeros(3), b=torch.ones(3), batch_size=[3]),
+            ]
+        ),
+        "devices": lambda: lazy_stack(
+            [TensorDict(a=torch.zeros(3), batch_size=[3], device="cpu")] * 2
+        ),
+        "nested devices differ": lambda: lazy_stack(
+            [
+                TensorDict(
+                    n=TensorDict(a=torch.zeros(3), batch_size=[3], device="cpu"),
+                    batch_size=[3],
+                ),
+                TensorDict(
+                    n=TensorDict(a=torch.zeros(3), batch_size=[3]), batch_size=[3]
+                ),
+            ]
+        ),
+        "nested device": lambda: lazy_stack(
+            [
+                TensorDict(
+                    n=TensorDict(a=torch.zeros(3), batch_size=[3], device="cpu"),
+                    batch_size=[3],
+                )
+            ]
+            * 2
+        ),
+        "leaf types": lambda: lazy_stack(
+            [
+                TensorDict(
+                    p=torch.nn.Parameter(torch.zeros(3)),
+                    m=MemoryMappedTensor.from_tensor(torch.zeros(3)),
+                    batch_size=[3],
+                )
+            ]
+            * 2
+        ),
+        "leaf layouts": lambda: lazy_stack(
+            [
+                TensorDict(
+                    t=torch.randn(4, 3).T,
+                    c=torch.randn(3, 2, 4, 5).to(memory_format=torch.channels_last),
+                    e=torch.randn(1, 4).expand(3, 4),
+                    batch_size=[3],
+                )
+                for _ in range(2)
+            ]
+        ),
+        "dtypes differ": lambda: lazy_stack(
+            [
+                TensorDict(a=torch.zeros(3), b=torch.ones(3, dtype=torch.bool)),
+                TensorDict(a=torch.zeros(3, dtype=torch.double), b=torch.ones(3)),
+            ]
+        ),
+        "locked": lambda: lazy_stack(
+            [TensorDict(a=torch.zeros(3), n=TensorDict(b=torch.ones(3)))] * 2
+        ).lock_(),
+        "locked members": lambda: lazy_stack(
+            [TensorDict(a=torch.zeros(3), n=TensorDict(b=torch.ones(3))).lock_()] * 2
+        ),
+        "0-d members": lambda: lazy_stack(
+            [TensorDict(a=torch.zeros(()), b=torch.zeros(2))] * 2
+        ),
+        "empty members": lambda: lazy_stack(
+            [TensorDict(batch_size=[3]), TensorDict(batch_size=[3])]
+        ),
+        "no members": lambda: LazyStackedTensorDict(stack_dim=0, batch_size=[3]),
+        "one member": lambda: lazy_stack([TensorDict(a=torch.zeros(3, 2))]),
+        "unbatched": lambda: lazy_stack(
+            [TensorDict(u=UnbatchedTensor(torch.zeros(4)), batch_size=[3])] * 2
+        ),
+        "nested tensor": lambda: lazy_stack(
+            [
+                TensorDict(
+                    a=torch.nested.nested_tensor(
+                        [torch.zeros(2), torch.zeros(3)], layout=torch.jagged
+                    ),
+                    batch_size=[2],
+                )
+            ]
+            * 2
+        ),
+        "tensor subclass": lambda: lazy_stack(
+            [TensorDict(a=torch.zeros(3).as_subclass(_SubTensor), batch_size=[3])] * 2
+        ),
+        "permuted members": lambda: lazy_stack(
+            [TensorDict(a=torch.zeros(2, 3), batch_size=[2, 3]).permute(1, 0)] * 2
+        ),
+        # one member built in inference mode, first or last
+        "inference member first": lambda: lazy_stack(
+            [
+                torch.inference_mode()(
+                    lambda: TensorDict(a=torch.randn(3, 2), batch_size=[3])
+                )(),
+                TensorDict(a=torch.randn(3, 2), batch_size=[3]),
+            ]
+        ),
+        "inference member last": lambda: lazy_stack(
+            [
+                TensorDict(a=torch.randn(3, 2), batch_size=[3]),
+                torch.inference_mode()(
+                    lambda: TensorDict(a=torch.randn(3, 2), batch_size=[3])
+                )(),
+            ]
+        ),
+        # members built in inference mode, stacked outside it
+        "inference members": torch.inference_mode()(
+            lambda: lazy_stack(
+                [
+                    TensorDict(
+                        a=torch.randn(3, 2),
+                        n=TensorDict(b=torch.ones(3)),
+                        batch_size=[3],
+                    )
+                    for _ in range(2)
+                ]
+            )
+        ),
+    }
+
+    # #3451: the dense path of to_tensordict gives what the general path of
+    # TensorDictBase gives, and the inputs it does not take keep that path.
+    @pytest.mark.parametrize("retain_none", [None, True])
+    @pytest.mark.parametrize("case", sorted(_TO_TENSORDICT_STACKS))
+    def test_to_tensordict_same_as_general_path(self, case, retain_none):
+        make = self._TO_TENSORDICT_STACKS[case]
+        out = self._describe_to_tensordict(
+            make, lambda stack: stack.to_tensordict(retain_none=retain_none)
+        )
+        expected = self._describe_to_tensordict(
+            make,
+            lambda stack: TensorDictBase._to_tensordict(stack, retain_none=retain_none),
+        )
+        assert out == expected
+
+    # #3509: from_dict keeps a negative stack_dim outside the batch dims as
+    # it is; to_tensordict of such a stack raises, or warns, as before #3489
+    def test_to_tensordict_negative_stack_dim_raises(self):
+        stack = LazyStackedTensorDict.from_dict(
+            [{"a": torch.zeros(3, 4, 5)}, {"a": torch.ones(3, 4, 5)}],
+            batch_size=[3],
+            stack_dim=-3,
+        )
+        assert stack.stack_dim == -3
+        with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+            stack.to_tensordict()
+
+    def test_to_tensordict_negative_stack_dim_warns(self):
+        # #3509
+        stack = LazyStackedTensorDict.from_dict(
+            [{"sub": {"b": torch.full((3, 4, 5), float(i))}} for i in range(2)],
+            batch_size=[3],
+            stack_dim=-4,
+        )
+        assert stack.stack_dim == -4
+        with pytest.warns(FutureWarning, match="TensorDict 0.17"):
+            dense = stack.to_tensordict()
+        assert type(dense) is TensorDict
+        assert dense.batch_size == torch.Size([2, 3])
+        assert dense["sub"].batch_size == torch.Size([2, 3])
+        assert dense["sub", "b"].shape == torch.Size([2, 3, 4, 5])
+        assert (dense["sub", "b"][1] == 1).all()
+        assert (dense["sub", "b"][0] == 0).all()
+
+    def test_to_tensordict_negative_stack_dim_sub_stack_raises(self):
+        # #3509: the sub-stack of such a stack keeps the stack's batch size,
+        # which its members and stack dim do not give
+        stack = LazyStackedTensorDict.from_dict(
+            [
+                {"a": torch.zeros(3, 4), "sub": {"b": torch.zeros(3, 4)}}
+                for _ in range(2)
+            ],
+            batch_size=[3],
+            stack_dim=-3,
+        )
+        with pytest.warns(FutureWarning, match="TensorDict 0.17"):
+            sub = stack.get("sub")
+        assert sub.batch_size == torch.Size([2, 3])
+        with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+            sub.to_tensordict()
+        with pytest.warns(FutureWarning, match="TensorDict 0.17"):
+            with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+                stack.to_tensordict()
+
+    def test_to_tensordict_stack_dim_past_batch_dims_raises(self):
+        # #3509: from_dict keeps a positive stack_dim past the batch dims too
+        stack = LazyStackedTensorDict.from_dict(
+            [{"a": torch.zeros(3, 4)}] * 2, batch_size=[3], stack_dim=2
+        )
+        assert stack.stack_dim == 2
+        with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+            stack.to_tensordict()
+        nested = LazyStackedTensorDict.from_dict(
+            [{"sub": {"b": torch.zeros(3)}}] * 2, batch_size=[3], stack_dim=2
+        )
+        with pytest.raises(RuntimeError, match="Stack dim 2 is too big"):
+            nested.to_tensordict()
+
+    def test_to_tensordict_grad_leaf_is_cloned(self):
+        # #3451: a leaf that requires grad is still cloned, as before
+        tds = [TensorDict(a=torch.ones(3, requires_grad=True)) for _ in range(2)]
+        dense = lazy_stack(tds).to_tensordict()
+        assert type(dense["a"].grad_fn).__name__ == "CloneBackward0"
+        dense["a"].sum().backward()
+        assert all((td["a"].grad == 1).all() for td in tds)
+
+    def test_get_str_cache_while_locked(self):
+        # A locked lazy stack caches its sub-stacks, not its leaves
+        stack = lazy_stack(
+            [TensorDict(a=torch.zeros(3), n=TensorDict(b=torch.ones(3)))] * 2
+        ).lock_()
+        assert stack.get("n") is stack.get("n")
+        assert stack.get("a") is not stack.get("a")
+        assert (stack.to_tensordict()["n", "b"] == 1).all()
+        assert stack.get("n") is stack.get("n")
+
     @pytest.mark.parametrize("recurse", [False, True])
     def test_lazy_empty_keeps_member_types(self, recurse):
         # empty() gives a lazy stack of the empty members, each of its own type
@@ -2736,6 +4569,25 @@ class TestLazyStackedTensorDict:
         for td, ptr in zip(tds, ptrs):
             assert td["a"].data_ptr() == ptr
             assert (td["a"] == torch.arange(3.0)).all()
+
+    @pytest.mark.parametrize("batch_size", [[3, 4], [3, 4, 5]])
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_stack_onto_legacy_permuted_view(self, batch_size, nested):
+        # torch.stack(..., out=view) into a legacy permuted view writes the
+        # stacked values back into the source. With two batch dims the inverse
+        # permutation has a single numpy int, which permute took for a list
+        # of dims (#3536).
+        source = {"a": torch.zeros(*batch_size, 2)}
+        if nested:
+            source["b"] = {"c": torch.zeros(*batch_size)}
+        td = TensorDict(source, batch_size=batch_size)
+        dims = list(range(len(batch_size)))[::-1]
+        expected = td.clone().apply(lambda x: torch.rand_like(x))
+        with legacy_lazy_mode():
+            view = td.permute(*dims)
+            pieces = list(expected.permute(*dims).unbind(0))
+            assert torch.stack(pieces, 0, out=view) is view
+        assert (td == expected).all()
 
     def test_create_names_with_members_warns(self):
         # With members, the constructor ignores names until 0.17 (#2559).
@@ -3095,6 +4947,170 @@ class TestLazyStackedTensorDict:
         with pytest.raises(TypeError, match="as_lst"):
             lazy.get("x", as_lst=True)
 
+    @pytest.mark.parametrize("source", ["dense", "stack_dim0", "stack_dim1"])
+    @pytest.mark.parametrize("depth", [1, 2, 3])
+    def test_sub_of_sub_set_new_nested(self, source, depth):
+        # #3443: new nested entries written through a view of a view were
+        # lost; they reach the root as through one view
+        def make():
+            td = TensorDict(
+                a=torch.zeros(2, 4),
+                n=TensorDict(b=torch.zeros(2, 4), batch_size=[2, 4]),
+                batch_size=[2, 4],
+            )
+            if source == "stack_dim0":
+                return lazy_stack(list(td.unbind(0)))
+            if source == "stack_dim1":
+                return lazy_stack(list(td.unbind(1)), 1)
+            return td
+
+        def view(root):
+            if depth == 1:
+                return root._get_sub_tensordict((1, slice(1, 3)))
+            if depth == 2:
+                return root._get_sub_tensordict(1)._get_sub_tensordict(slice(1, 3))
+            return (
+                root._get_sub_tensordict(slice(None))
+                ._get_sub_tensordict(1)
+                ._get_sub_tensordict(slice(1, 3))
+            )
+
+        expected = [[0.0] * 4, [0.0, 7.0, 7.0, 0.0]]
+        root = make()
+        view(root).set(("p", "q"), torch.full((2,), 7.0))
+        assert root.get(("p", "q")).tolist() == expected
+        root = make()
+        view(root).set(("p", "q", "r"), torch.full((2,), 7.0))
+        assert root.get(("p", "q", "r")).tolist() == expected
+        if source == "dense" or depth == 1:
+            # deeper views of a nested lazy stack: see
+            # test_sub_of_sub_update_nested_lazy_new_key
+            root = make()
+            view(root).update({"n": {"z": torch.full((2,), 7.0)}})
+            assert root.get(("n", "z")).tolist() == expected
+        root = make()
+        view(root).update({("p", "q"): torch.full((2,), 7.0)})
+        assert root.get(("p", "q")).tolist() == expected
+        # set_ with a missing parent still raises and creates nothing (#3391)
+        root = make()
+        keys = set(root.keys(True))
+        with pytest.raises(KeyError, match='key "p" not found'):
+            view(root).set_(("p", "q"), torch.full((2,), 7.0))
+        assert set(root.keys(True)) == keys
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="#3481: update through a view of a view of a nested lazy stack "
+        "still writes a copy and loses the new key",
+    )
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    def test_sub_of_sub_update_nested_lazy_new_key(self, stack_dim):
+        td = TensorDict(
+            a=torch.zeros(2, 4),
+            n=TensorDict(b=torch.zeros(2, 4), batch_size=[2, 4]),
+            batch_size=[2, 4],
+        )
+        root = lazy_stack(list(td.unbind(stack_dim)), stack_dim)
+        sub = root._get_sub_tensordict(1)._get_sub_tensordict(slice(1, 3))
+        sub.update({"n": {"z": torch.full((2,), 7.0)}})
+        assert root.get(("n", "z")).tolist() == [[0.0] * 4, [0.0, 7.0, 7.0, 0.0]]
+
+    @pytest.mark.parametrize("idx", [torch.tensor([1]), torch.tensor([False, True])])
+    def test_sub_of_sub_update_nested_tensor_index(self, idx):
+        # #3443: through a view of a view indexed by a tensor, update wrote an
+        # existing nested leaf into a copy; set_ and update_ write it
+        expected = [[0.0] * 4, [0.0, 7.0, 7.0, 0.0]]
+        for method in ("update", "update_", "set_"):
+            root = TensorDict(
+                n=TensorDict(b=torch.zeros(2, 4), batch_size=[2, 4]),
+                batch_size=[2, 4],
+            )
+            sub = root._get_sub_tensordict(idx)._get_sub_tensordict((0, slice(1, 3)))
+            if method == "set_":
+                sub.set_(("n", "b"), torch.full((2,), 7.0))
+            else:
+                getattr(sub, method)({"n": {"b": torch.full((2,), 7.0)}})
+            assert root.get(("n", "b")).tolist() == expected, method
+
+    @pytest.mark.parametrize("depth", [1, 2])
+    def test_sub_of_sub_update_tensorclass_field_check(self, depth):
+        # #3443: update through a view of a view still checks the fields of a
+        # tensorclass entry, as through one view
+        class MC(TensorClass):
+            x: torch.Tensor
+
+        root = TensorDict(
+            c=MC(x=torch.zeros(2, 4), batch_size=[2, 4]), batch_size=[2, 4]
+        )
+        if depth == 1:
+            sub = root._get_sub_tensordict((1, slice(1, 3)))
+        else:
+            sub = root._get_sub_tensordict(1)._get_sub_tensordict(slice(1, 3))
+        with pytest.raises(ValueError, match="must correspond to the class"):
+            sub.update({"c": {"y": torch.full((2,), 7.0)}})
+        assert set(root["c"].keys()) == {"x"}
+
+    def test_sub_of_sub_update_nested_lazy_stack(self):
+        # #3443: update through a view of a view keeps the exclusive-keys
+        # guard of a nested lazy stack, and leaves its other elements alone
+        def make():
+            tds = [TensorDict(b=torch.zeros(4), batch_size=[4]) for _ in range(2)]
+            tds[0]["x"] = torch.ones(4)
+            root = TensorDict(
+                a=torch.zeros(2, 4), n=lazy_stack(tds, 0), batch_size=[2, 4]
+            )
+            return root, tds
+
+        root, tds = make()
+        sub = root._get_sub_tensordict(slice(None))._get_sub_tensordict(
+            (1, slice(1, 3))
+        )
+        with pytest.raises(RuntimeError, match="exclusive keys"):
+            sub.update({"n": {"x": torch.full((2,), 7.0)}})
+        assert tds[0]["x"].tolist() == [1.0] * 4
+        assert "x" not in tds[1].keys()
+        root, tds = make()
+        sub = root._get_sub_tensordict(1)._get_sub_tensordict(slice(1, 3))
+        sub.update({"n": {"x": torch.full((2,), 7.0)}})
+        assert tds[0]["x"].tolist() == [1.0] * 4
+        assert tds[1]["x"].tolist() == [0.0, 7.0, 7.0, 0.0]
+
+    @pytest.mark.parametrize("idx", [1, torch.tensor([1])])
+    def test_sub_of_sub_tensordict_params_root(self, idx):
+        # #3443: new nested entries set through a view of a view of a
+        # TensorDictParams are not written, as before
+        root = TensorDictParams(
+            TensorDict(
+                a=torch.zeros(2, 4),
+                n=TensorDict(b=torch.zeros(2, 4), batch_size=[2, 4]),
+                batch_size=[2, 4],
+            )
+        )
+        inner = slice(1, 3) if isinstance(idx, int) else (0, slice(1, 3))
+        sub = root._get_sub_tensordict(idx)._get_sub_tensordict(inner)
+        sub.set(("p", "q"), torch.full((2,), 7.0))
+        sub.update({"n": {"z": torch.full((2,), 7.0)}})
+        sub.update({("r", "s"): torch.full((2,), 7.0)})
+        # no leaf of the root becomes a plain tensor
+        assert all(isinstance(p, torch.nn.Parameter) for p in root.values(True, True))
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="#3481: new nested keys set through a view of a view of a "
+        "TensorDictParams are still lost",
+    )
+    def test_sub_of_sub_tensordict_params_root_new_key(self):
+        root = TensorDictParams(
+            TensorDict(
+                a=torch.zeros(2, 4),
+                n=TensorDict(b=torch.zeros(2, 4), batch_size=[2, 4]),
+                batch_size=[2, 4],
+            )
+        )
+        sub = root._get_sub_tensordict(1)._get_sub_tensordict(slice(1, 3))
+        sub.set(("p", "q"), torch.full((2,), 7.0))
+        assert ("p", "q") in root.keys(True, True)
+
     def test_lazy_stack_nested_get(self):
         td0 = TensorDict(a=torch.randn(3))
         td1 = TensorDict(a=torch.randn(4))
@@ -3106,6 +5122,459 @@ class TestLazyStackedTensorDict:
         assert isinstance(td.get("a", as_list=True), list)
 
         assert isinstance(td.get("a", as_padded_tensor=True), torch.Tensor)
+
+    def test_nested_get_stacks_members_leaves(self):
+        # #3452: a nested leaf of members that are TensorDict instances is
+        # stacked from the members, without a lazy stack per key level
+        members = [_nested_get_member(i) for i in range(3)]
+        for stack_dim in (0, 1):
+            td = lazy_stack(members, stack_dim)
+            expected = {
+                key: torch.stack([member[key] for member in members], stack_dim)
+                for key in [("n", "c"), ("n", "d", "e")]
+            }
+            with mock.patch.object(
+                LazyStackedTensorDict,
+                "_get_str",
+                side_effect=AssertionError("built a lazy sub-stack"),
+            ):
+                for key, value in expected.items():
+                    assert torch.equal(td.get(key), value)
+                    assert torch.equal(td[key], value)
+                    assert torch.equal(td.get(key, None), value)
+
+    @pytest.mark.parametrize("stack", list(_NESTED_GET_STACKS))
+    def test_nested_get_same_as_general_path(self, stack):
+        # #3452: the nested get that stacks the members' leaves returns,
+        # raises and warns as the general path does
+        keys = [
+            ("n", "c"),
+            ("n", "d", "e"),
+            ("n", "d", "e", "f"),
+            ("n", "d"),
+            ("n", "s"),
+            ("n", "u"),
+            ("n", "a"),
+            ("n", "z"),
+            ("n", "zz"),
+            ("zz", "c"),
+            ("a", "b"),
+            ("n", "c", "x"),
+            ("n",),
+            "a",
+        ]
+        calls = {
+            "get": lambda td, key: td.get(key),
+            "getitem": lambda td, key: td[key],
+            "default": lambda td, key: td.get(key, "default"),
+            "as_list": lambda td, key: td.get(key, as_list=True),
+        }
+        for key in keys:
+            for name, call in calls.items():
+                fast = _nested_get_outcome(stack, key, call, fast=True)
+                general = _nested_get_outcome(stack, key, call, fast=False)
+                assert fast == general, (key, name)
+
+    def test_nested_get_keeps_lazy_stack_checks(self):
+        # #3452: sub-tensordicts that a lazy stack of them rejects, or warns
+        # about, still raise or warn on a nested get
+        td = lazy_stack(
+            [
+                TensorDict(
+                    n=TensorDict(c=torch.zeros(2), batch_size=[2], device="cpu")
+                ),
+                TensorDict(n=TensorDict(c=torch.zeros(2), batch_size=[2])),
+            ]
+        )
+        with pytest.raises(RuntimeError, match="devices differ"):
+            td.get(("n", "c"))
+        td = lazy_stack(
+            [
+                TensorDict(n=TensorDict(c=torch.zeros(2, 3), batch_size=[2, 3])),
+                TensorDict(n=TensorDict(c=torch.zeros(2, 3), batch_size=[2])),
+            ]
+        )
+        with pytest.raises(RuntimeError, match="batch sizes in tensordicts differs"):
+            td.get(("n", "c"))
+        member = TensorDict(
+            n=TensorDict(c=torch.zeros(2), batch_size=[2]), batch_size=[2], names=["s"]
+        )
+        with pytest.warns(FutureWarning, match="The stack dim name 's' is also"):
+            td = lazy_stack([member, member.clone()], stack_dim_name="s")
+        with pytest.warns(FutureWarning, match="The stack dim name 's' is also"):
+            assert td.get(("n", "c")).shape == (2, 2)
+        td = lazy_stack(
+            [
+                TensorDict(n=TensorDict(c=torch.zeros(2, i + 1), batch_size=[2]))
+                for i in range(2)
+            ]
+        )
+        with pytest.raises(RuntimeError, match="under the key 'c': their shapes are"):
+            td.get(("n", "c"))
+
+    def test_nested_get_subclass_reads_with_its_get_str(self):
+        # #3452: a subclass that overrides _get_str still reads the first part
+        # of a nested key with it
+        read = []
+
+        class MyStack(LazyStackedTensorDict):
+            def _get_str(self, key, *args, **kwargs):
+                read.append(key)
+                return super()._get_str(key, *args, **kwargs)
+
+        members = [
+            TensorDict(n=TensorDict(c=torch.zeros(2), batch_size=[2]), batch_size=[2])
+            for _ in range(2)
+        ]
+        assert MyStack(*members).get(("n", "c")).shape == (2, 2)
+        assert read == ["n"]
+
+    @pytest.mark.parametrize("lock", [False, True])
+    @pytest.mark.parametrize("stack_dim", [0, 1, -1])
+    def test_flat_get_stacks_members_leaves(self, stack_dim, lock):
+        # #3573: a leaf that every member, a TensorDict instance, holds as a
+        # plain tensor is stacked from the members' entries, without a
+        # _get_str call per member
+        members = [_flat_get_member(i) for i in range(3)]
+        td = lazy_stack(members, stack_dim)
+        if lock:
+            td.lock_()
+        expected = {
+            key: torch.stack([member[key] for member in members], td.stack_dim)
+            for key in ["a", "b"]
+        }
+        with mock.patch.object(
+            TensorDict,
+            "_get_str",
+            side_effect=AssertionError("read a member with _get_str"),
+        ):
+            for key, value in expected.items():
+                for result in (
+                    td.get(key),
+                    td[key],
+                    td.get(key, None),
+                    td.get(key, torch.zeros(())),
+                    td._get_str(key, None),
+                ):
+                    assert type(result) is torch.Tensor
+                    assert result.dtype == value.dtype
+                    assert torch.equal(result, value)
+        # a locked stack does not cache the stacked tensors
+        assert not (td._cache or {}).get("_get_str")
+
+    @pytest.mark.parametrize("stack", list(_FLAT_GET_STACKS))
+    def test_flat_get_same_as_general_path(self, stack):
+        # #3573: the leaf get that stacks the members' entries returns,
+        # raises and warns as the general path does
+        keys = ["a", "b", "n", "s", "u", "p", "t", "c", "z", "zz", ("a",)]
+        calls = {
+            "get": lambda td, key: td.get(key),
+            "getitem": lambda td, key: td[key],
+            "default None": lambda td, key: td.get(key, None),
+            "default": lambda td, key: td.get(key, "default"),
+            "default tensor": lambda td, key: td.get(key, torch.zeros(1)),
+            "as_list": lambda td, key: td.get(key, as_list=True),
+            "as_padded_tensor": lambda td, key: td.get(key, as_padded_tensor=True),
+            "as_nested_tensor": lambda td, key: td.get(key, as_nested_tensor=True),
+        }
+        for key in keys:
+            for name, call in calls.items():
+                fast = _flat_get_outcome(stack, key, call, fast=True)
+                general = _flat_get_outcome(stack, key, call, fast=False)
+                assert fast == general, (key, name)
+
+    def test_flat_get_keeps_general_path(self):
+        # #3573: the reads that do not qualify for the fast path are read
+        # from the members with _get_str, and return and raise as before
+        members = [_flat_get_member(i) for i in range(2)]
+        td = lazy_stack(members)
+        default = torch.zeros(1)
+        with mock.patch.object(
+            TensorDict, "_get_str", autospec=True, side_effect=TensorDict._get_str
+        ) as get_str:
+
+            def read(call):
+                get_str.reset_mock()
+                result = call()
+                assert get_str.called
+                return result
+
+            node = read(lambda: td.get("n"))
+            assert type(node) is LazyStackedTensorDict
+            assert node.batch_size == (2, 4)
+            assert is_non_tensor(read(lambda: td.get("s")))
+            # entries that are tensor subclasses
+            param = read(lambda: td.get("p"))
+            assert torch.equal(param, torch.stack([m["p"] for m in members]))
+            assert param.requires_grad
+            sub = read(lambda: td.get("t"))
+            assert torch.equal(sub, torch.stack([m["t"] for m in members]))
+            # a missing key
+            assert read(lambda: td.get("zz", None)) is None
+            assert read(lambda: td.get("zz", default)) is default
+            get_str.reset_mock()
+            with pytest.raises(
+                KeyError, match='key "zz" not found in LazyStackedTensorDict'
+            ):
+                td["zz"]
+            assert get_str.called
+            # the other forms of the result
+            as_list = read(lambda: td.get("a", as_list=True))
+            assert isinstance(as_list, list)
+            assert all(a is m["a"] for a, m in zip(as_list, members))
+            assert read(lambda: td.get("a", as_padded_tensor=True)).shape == (2, 4, 3)
+            assert read(lambda: td.get("a", as_nested_tensor=True)).is_nested
+            # a subclass of the lazy stack, a stack with a hook, compiled code
+            a = torch.stack([m["a"] for m in members])
+            assert torch.equal(read(lambda: _FlatGetStack(*members).get("a")), a)
+            hooked = lazy_stack(members)
+            hooked._hook_out = lambda value: value + 100
+            assert torch.equal(read(lambda: hooked.get("a")), a + 100)
+            with mock.patch("tensordict._lazy.is_compiling", return_value=True):
+                assert torch.equal(read(lambda: td.get("a")), a)
+            # a member that is not a TensorDict instance
+            mixed = lazy_stack(
+                [members[0], _FlatGetTD(a=torch.ones(4, 3), batch_size=[4])]
+            )
+            assert read(lambda: mixed.get("a")).shape == (2, 4, 3)
+            # leaves of different shapes
+            ragged = lazy_stack(
+                [TensorDict(a=torch.zeros(2, i + 1), batch_size=[2]) for i in range(2)]
+            )
+            with pytest.raises(
+                RuntimeError, match="under the key 'a': their shapes are"
+            ):
+                read(lambda: ragged.get("a"))
+            assert read(lambda: ragged.get("a", as_padded_tensor=True)).shape == (
+                2,
+                2,
+                2,
+            )
+
+    @pytest.mark.parametrize(
+        "late",
+        ["missing", "parameter", "non-tensor", "subclass member", "shape", "sparse"],
+    )
+    @pytest.mark.parametrize("position", [1, 3])
+    def test_flat_get_late_rejection_reads_each_member_once(self, late, position):
+        # #3573: when member 0 holds a plain tensor and a later member does
+        # not qualify, the general path reads only the members from that one
+        # on, and returns and raises as it does on its own. Leaves that cannot
+        # be stacked (different shapes, a sparse one) raise its error after
+        # one attempt to stack them.
+        def make():
+            members = [_flat_get_member(i) for i in range(4)]
+            if late == "missing":
+                del members[position]["a"]
+            elif late == "parameter":
+                members[position]["a"] = torch.nn.Parameter(torch.ones(4, 3))
+            elif late == "non-tensor":
+                members[position]["a"] = NonTensorData("x", batch_size=[4])
+            elif late == "subclass member":
+                members[position] = _FlatGetTD(a=torch.ones(4, 3), batch_size=[4])
+            elif late == "shape":
+                members[position]["a"] = torch.ones(4, 5)
+            else:
+                members[position]["a"] = torch.ones(4, 3).to_sparse()
+            return lazy_stack(members)
+
+        def outcome(call, td):
+            try:
+                result = call(td)
+            except Exception as err:
+                return type(err), str(err), str(err.__cause__)
+            if isinstance(result, torch.Tensor):
+                return type(result), result.requires_grad, result.tolist()
+            return type(result), result
+
+        calls = {
+            "get": lambda td: td.get("a"),
+            "default None": lambda td: td.get("a", None),
+            "default tensor": lambda td: td.get("a", torch.zeros(4, 3)),
+        }
+        for name, call in calls.items():
+            td = make()
+            with (
+                mock.patch.object(
+                    TensorDict,
+                    "_get_str",
+                    autospec=True,
+                    side_effect=TensorDict._get_str,
+                ) as get_str,
+                mock.patch.object(torch, "stack", wraps=torch.stack) as stack,
+            ):
+                result = outcome(call, td)
+            read = [args.args[0] for args in get_str.call_args_list]
+            if late in ("shape", "sparse"):
+                # every member holds a plain tensor: none is read again
+                expected = []
+            elif late == "missing":
+                # get reads the stack with _get_str(key, None), which returns
+                # None at a member that lacks the key, and reads no member
+                expected = []
+            else:
+                expected = td.tensordicts[position:]
+            assert len(read) == len(expected), name
+            assert all(a is b for a, b in zip(read, expected)), name
+            # a read that raises attempts one stack
+            assert stack.call_count <= 1, name
+            with mock.patch("tensordict._lazy.is_compiling", return_value=True):
+                assert result == outcome(call, make()), name
+
+    @pytest.mark.parametrize("entry", ["missing", "None"])
+    @pytest.mark.parametrize("count, position", [(4, 1), (4, 2), (4, 3), (1, 0)])
+    def test_flat_get_missing_key_in_member(self, entry, count, position):
+        # #3573: when member 0 holds a plain tensor and a later member lacks
+        # the key or holds None, _get_str(key, None), which get and td[key]
+        # call, returns None without a _get_str call on the members; any other
+        # default, and none, take the general path from that member on. With
+        # one member, a key that it holds is stacked from its dict, and one
+        # that it lacks takes the general path. Each read returns and raises
+        # as the general path does
+        def make():
+            members = [_flat_get_member(i) for i in range(count)]
+            if entry == "missing":
+                del members[position]["a"]
+            else:
+                members[position]._tensordict["a"] = None
+            return lazy_stack(members)
+
+        def outcome(call, td):
+            try:
+                result = call(td)
+            except Exception as err:
+                return type(err), str(err)
+            if isinstance(result, torch.Tensor):
+                return type(result), result.shape, result.tolist()
+            return type(result), result
+
+        default = torch.zeros(4, 3)
+        calls = {
+            "get": lambda td: td.get("a"),
+            "default None": lambda td: td.get("a", None),
+            "_get_str None": lambda td: td._get_str("a", None),
+            "default tensor": lambda td: td.get("a", default),
+            "getitem": lambda td: td["a"],
+            "_get_str": lambda td: td._get_str("a"),
+            "_get_str tensor": lambda td: td._get_str("a", default),
+        }
+        for name, call in calls.items():
+            td = make()
+            with mock.patch.object(
+                TensorDict, "_get_str", autospec=True, side_effect=TensorDict._get_str
+            ) as get_str:
+                result = outcome(call, td)
+            with mock.patch("tensordict._lazy.is_compiling", return_value=True):
+                assert result == outcome(call, make()), name
+            if name in ("_get_str", "_get_str tensor"):
+                assert get_str.called, name
+            else:
+                assert get_str.called is (position == 0), name
+            if name in ("get", "default None", "_get_str None"):
+                assert result == (type(None), None), name
+            elif name == "default tensor":
+                assert result == outcome(lambda td: default, None), name
+            elif entry == "missing" and name in ("getitem", "_get_str"):
+                assert result[0] is KeyError, name
+        # one member that holds the key: read from its dict
+        td = lazy_stack([_flat_get_member(0)])
+        with mock.patch.object(
+            TensorDict, "_get_str", side_effect=AssertionError("read with _get_str")
+        ):
+            result = td.get("a")
+        assert torch.equal(result, td.tensordicts[0]["a"].unsqueeze(0))
+
+    @pytest.mark.parametrize("value", [0, 0.0, None, "", ()])
+    @pytest.mark.parametrize(
+        "flag", ["as_list", "as_padded_tensor", "as_nested_tensor"]
+    )
+    def test_flat_get_falsy_flag_keeps_general_path(self, flag, value):
+        # #3573: only a flag that is False takes the fast path; any other
+        # value, the falsy ones included, is read as the general path reads it
+        def call(td, key):
+            return td.get(key, **{flag: value})
+
+        fast = _flat_get_outcome("dim0", "a", call, fast=True)
+        assert fast == _flat_get_outcome("dim0", "a", call, fast=False)
+        td = lazy_stack([_flat_get_member(i) for i in range(2)])
+        with mock.patch.object(
+            TensorDict, "_get_str", autospec=True, side_effect=TensorDict._get_str
+        ) as get_str:
+            try:
+                call(td, "a")
+            except TypeError:
+                pass
+            assert get_str.called
+
+    @pytest.mark.parametrize("where", ["every member", "last member"])
+    def test_flat_get_nested_tensor_leaf(self, where):
+        # #3573: a nested tensor is a torch.Tensor instance whose shape cannot
+        # be read, and that cannot be stacked. The general path stacks the
+        # leaves: get_item_shape returns, and a read that raises does so with
+        # the general path's error
+        def make():
+            return lazy_stack(
+                [
+                    TensorDict(
+                        a=torch.nested.nested_tensor([torch.zeros(4)] * 3)
+                        if where == "every member" or i == 2
+                        else torch.zeros(3, 4),
+                        b=torch.zeros(3),
+                        batch_size=[3],
+                    )
+                    for i in range(3)
+                ]
+            )
+
+        def outcome(call):
+            try:
+                return call(make())
+            except Exception as err:
+                return type(err), str(err), type(err.__cause__), str(err.__cause__)
+
+        td = make()
+        assert td.get_item_shape("a") == torch.Size([3, 3, 4])
+        as_list = td.get("a", as_list=True)
+        assert all(a is member["a"] for a, member in zip(as_list, td.tensordicts))
+        assert td.get("b").shape == (3, 3)
+        for call in (
+            lambda td: td.get_item_shape("a"),
+            lambda td: td.get("a"),
+            lambda td: td["a"],
+            lambda td: td.get("a", None),
+        ):
+            result = outcome(call)
+            with mock.patch("tensordict._lazy.is_compiling", return_value=True):
+                assert result == outcome(call)
+
+    def test_flat_get_under_function_mode(self):
+        # #3573: under a torch function mode (torch.set_default_device, `with
+        # torch.device(...)`) every attribute read of a tensor goes through
+        # the mode. The read of the members' leaves reads none: the mode sees
+        # the torch.stack call of the general path, and nothing else
+        members = [_flat_get_member(i) for i in range(3)]
+        td = lazy_stack(members)
+        expected = torch.stack([member["a"] for member in members])
+        called = []
+
+        class Record(TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                called.append(resolve_name(func))
+                return func(*args, **(kwargs or {}))
+
+        with Record():
+            result = td.get("a")
+        assert called == ["torch.stack"]
+        assert torch.equal(result, expected)
+        with (
+            mock.patch.object(
+                TensorDict, "_get_str", autospec=True, side_effect=TensorDict._get_str
+            ) as get_str,
+            torch.device("cpu"),
+        ):
+            result = td.get("a")
+        assert not get_str.called
+        assert torch.equal(result, expected)
 
     @pytest.mark.parametrize("padding_side", ["right", "left"])
     def test_lazy_stack_nested_get_padded_ragged(self, padding_side):
@@ -3143,6 +5612,81 @@ class TestLazyStackedTensorDict:
         # the jagged layout has a single ragged level
         with pytest.raises(ValueError, match=r"view\(-1\)"):
             grouped.get("tokens", as_nested_tensor=True)
+
+    def test_get_padded_no_broadcast(self):
+        # #3445: as_padded_tensor broadcast size-1 dims instead of padding them
+        ls = lazy_stack(
+            [
+                lazy_stack(
+                    [
+                        TensorDict(t=torch.tensor([1, 2, 3])),
+                        TensorDict(t=torch.tensor([4, 5])),
+                    ]
+                ),
+                lazy_stack(
+                    [TensorDict(t=torch.tensor([7])), TensorDict(t=torch.tensor([8]))]
+                ),
+            ]
+        )
+        assert ls.get("t", as_padded_tensor=True, padding_value=-1).tolist() == [
+            [[1, 2, 3], [4, 5, -1]],
+            [[7, -1, -1], [8, -1, -1]],
+        ]
+        # the result does not depend on the order of the members
+        a = TensorDict(x=torch.ones(2, 3), batch_size=[2])
+        b = TensorDict(x=torch.full((2, 1), 2.0), batch_size=[2])
+        expected = [[2.0, 0.0, 0.0], [2.0, 0.0, 0.0]]
+        assert lazy_stack([a, b]).get("x", as_padded_tensor=True)[1].tolist() == (
+            expected
+        )
+        assert lazy_stack([b, a]).get("x", as_padded_tensor=True)[0].tolist() == (
+            expected
+        )
+
+    def test_get_padded_unchanged(self):
+        # #3445: inputs that were padded correctly keep their result
+        ls = lazy_stack(
+            [TensorDict(t=torch.tensor([1, 2, 3])), TensorDict(t=torch.tensor([4, 5]))]
+        )
+        out = ls.get("t", as_padded_tensor=True, padding_value=-1)
+        assert out.dtype == torch.int64
+        assert out.tolist() == [[1, 2, 3], [4, 5, -1]]
+        out = ls.get("t", as_padded_tensor=True, padding_side="left")
+        assert out.tolist() == [[1, 2, 3], [0, 4, 5]]
+        # equal trailing dims, ragged dim 0
+        ls = lazy_stack(
+            [
+                TensorDict(x=torch.ones(1, 2), batch_size=[]),
+                TensorDict(x=torch.full((3, 2), 2.0), batch_size=[]),
+            ]
+        )
+        out = ls.get("x", as_padded_tensor=True, padding_value=-1)
+        assert out.dtype == torch.float32
+        assert out.tolist() == [
+            [[1.0, 1.0], [-1.0, -1.0], [-1.0, -1.0]],
+            [[2.0, 2.0], [2.0, 2.0], [2.0, 2.0]],
+        ]
+        # mixed dtypes keep the cast to the first member's dtype
+        for first, second, expected in (
+            (torch.int64, torch.float32, [[1, 2, 3], [0, 0, -1]]),
+            (torch.float32, torch.int64, [[1.0, 2.0, 3.0], [0.0, 0.0, -1.0]]),
+            (torch.bool, torch.uint8, [[True, True, True], [False, False, True]]),
+            (torch.int64, torch.uint16, [[1, 2, 3], [0, 0, -1]]),
+            (torch.float32, torch.float8_e4m3fn, [[1, 2, 3], [0.25, 0.75, -1]]),
+        ):
+            ls = lazy_stack(
+                [
+                    TensorDict(r=torch.tensor([1, 2, 3], dtype=first)),
+                    TensorDict(r=torch.tensor([0.25, 0.75]).to(second)),
+                ]
+            )
+            out = ls.get("r", as_padded_tensor=True, padding_value=-1)
+            assert out.dtype == first
+            assert out.tolist() == expected
+        # tensors of different ndims still raise
+        ls = lazy_stack([TensorDict(x=torch.ones(2, 3)), TensorDict(x=torch.ones(2))])
+        with pytest.raises(RuntimeError):
+            ls.get("x", as_padded_tensor=True)
 
     def test_lazy_stack_nested_tensordict_as_list(self):
         """Regression test: as_list should return list for leaf tensors,
@@ -3448,6 +5992,83 @@ class TestLazyStackedTensorDict:
         stack = NonTensorStack("a", "b", "c", "d")
         stack[1:] = stack[:3]
         assert stack.tolist() == ["a", "a", "b", "c"]
+
+    @pytest.mark.parametrize("op", ["copy_", "update_"])
+    @pytest.mark.parametrize(
+        "index", [[3, 2, 1, 0], [0, 0, 1, 1], "list", "explicit_reversed"]
+    )
+    def test_update_from_reordered_read(self, op, index):
+        # #3444: copy_/update_ from a read of the same stack that holds its
+        # members in another order write the values of the read
+        t = lazy_stack([TensorDict(a=torch.full((2,), float(i))) for i in range(4)])
+        ptrs = [m["a"].data_ptr() for m in t.tensordicts]
+        if index == "list":
+            source = t[[3, 2, 1, 0]]
+            expected = [3.0, 2.0, 1.0, 0.0]
+        elif index == "explicit_reversed":
+            source = lazy_stack(t.tensordicts[::-1])
+            expected = [3.0, 2.0, 1.0, 0.0]
+        else:
+            source = t[torch.tensor(index)]
+            expected = [float(i) for i in index]
+        getattr(t, op)(source)
+        assert t["a"][:, 0].tolist() == expected
+        # the members keep their storage
+        assert [m["a"].data_ptr() for m in t.tensordicts] == ptrs
+
+    @pytest.mark.parametrize("op", ["copy_", "update_"])
+    @pytest.mark.parametrize("index", [[1, 2, 3, 3], [1, 1, 2, 3], [3, 2, 1, 0]])
+    def test_update_from_reordered_read_non_tensor(self, op, index):
+        # #3444: the non-tensor data of a reordered read is written by
+        # reference, and data that cannot be deep-copied does not raise
+        objs = [(i for i in range(j)) for j in range(4)]
+        t = lazy_stack(
+            [
+                TensorDict(a=torch.full((2,), float(i)), o=NonTensorData(objs[i]))
+                for i in range(4)
+            ]
+        )
+        getattr(t, op)(t[torch.tensor(index)])
+        assert t["a"][:, 0].tolist() == [float(i) for i in index]
+        assert all(m["o"] is objs[i] for m, i in zip(t.tensordicts, index))
+
+    @pytest.mark.parametrize("op", ["copy_", "update_"])
+    @pytest.mark.parametrize("source", ["self", "slice", "flip", "fresh"])
+    def test_update_from_same_order_read(self, op, source):
+        # #3444: sources that are not reordered reads of the stack are
+        # written as before
+        t = lazy_stack([TensorDict(a=torch.full((2,), float(i))) for i in range(4)])
+        ptrs = [m["a"].data_ptr() for m in t.tensordicts]
+        if source == "self":
+            value, expected = t, [0.0, 1.0, 2.0, 3.0]
+        elif source == "slice":
+            value, expected = t[:], [0.0, 1.0, 2.0, 3.0]
+        elif source == "flip":
+            value, expected = t.flip(0), [3.0, 2.0, 1.0, 0.0]
+        else:
+            value = lazy_stack(
+                [TensorDict(a=torch.full((2,), float(10 + i))) for i in range(4)]
+            )
+            expected = [10.0, 11.0, 12.0, 13.0]
+        getattr(t, op)(value)
+        assert t["a"][:, 0].tolist() == expected
+        assert [m["a"].data_ptr() for m in t.tensordicts] == ptrs
+
+    @pytest.mark.parametrize("keys_to_update", [None, ["a"]])
+    def test_update_from_reordered_read_member_into_itself(self, keys_to_update):
+        # #3444: a member that is its own piece of a reordered read is written
+        # as before: with keys_to_update, its leaf is not copied into itself,
+        # so a graph that saved the leaf still runs backward
+        w = torch.ones(2, requires_grad=True)
+        t = lazy_stack([TensorDict(a=torch.full((2,), float(i)) * w) for i in range(4)])
+        leaf = t.tensordicts[3]["a"]
+        version = leaf._version
+        y = (leaf * w).sum()
+        t.update_(t[torch.tensor([1, 2, 3, 3])], keys_to_update=keys_to_update)
+        assert t["a"][:, 0].tolist() == [1.0, 2.0, 3.0, 3.0]
+        if keys_to_update is not None:
+            assert leaf._version == version
+            y.backward()
 
     @pytest.mark.parametrize("stack_dim", [0, 1, 2])
     @pytest.mark.parametrize(
@@ -3854,6 +6475,286 @@ class TestLazyStackedTensorDict:
         assert obs_stack["lazy"].stack_dim == 0  # succeeds
         assert obs_stack["lazy"][0] is obs["lazy"]
 
+    @staticmethod
+    def _stack_calls():
+        return (
+            torch.stack,
+            TensorDict.stack,
+            LazyStackedTensorDict.maybe_dense_stack,
+        )
+
+    @pytest.mark.parametrize(
+        "shape,stack_dims",
+        [((2, 2), (0, 1)), ((2, 2), (1, 0)), ((2, 3, 2), (0, 2)), ((2, 3, 2), (2, 0))],
+    )
+    def test_stack_lazy_stacks_other_stack_dims(self, shape, stack_dims):
+        # #3587: lazy stacks with the same number of members that are stacked
+        # along different dims were stacked member by member, which gave one
+        # of them transposed, or a batch-size error for equal batch sizes
+        td = TensorDict(
+            x=torch.arange(math.prod(shape)).reshape(shape),
+            sub=TensorDict(
+                y=torch.arange(3.0 * math.prod(shape)).reshape(*shape, 3),
+                batch_size=shape,
+            ),
+            batch_size=shape,
+        )
+        tds = [lazy_stack(list(td.unbind(d)), d) for d in stack_dims]
+        for dim in range(-len(shape) - 1, len(shape) + 1):
+            expected = torch.stack([td, td], dim)
+            for stack in self._stack_calls():
+                result = stack(tds, dim)
+                assert isinstance(result, LazyStackedTensorDict)
+                assert result.batch_size == expected.batch_size
+                assert (result.to_tensordict() == expected).all()
+                assert (result["x"] == expected["x"]).all()
+                # the result holds copies, as any dense stack does
+                result.fill_("x", -1)
+                assert all((lazy_td["x"] == td["x"]).all() for lazy_td in tds)
+
+    @pytest.mark.parametrize("lock", [False, True])
+    @pytest.mark.parametrize("fill", ["zeros", "arange"])
+    def test_stack_lazy_stacks_other_stack_dims_copies(self, fill, lock):
+        # #3587: the stack of lazy stacks with different stack dims copies
+        # its inputs and is not locked, as before, also where the result had
+        # the right values before (zeros)
+        x = torch.zeros(2, 2) if fill == "zeros" else torch.arange(4.0).reshape(2, 2)
+        td = TensorDict(x=x, batch_size=[2, 2])
+        tds = [lazy_stack(list(td.unbind(d)), d) for d in (0, 1)]
+        if lock:
+            tds = [lazy_td.lock_() for lazy_td in tds]
+        expected = torch.stack([td, td], 0)
+        for stack in self._stack_calls():
+            result = stack(tds, 0)
+            assert type(result) is LazyStackedTensorDict
+            assert not result.is_locked
+            assert (result.to_tensordict() == expected).all()
+            result.set("new", torch.ones(2, 2, 2))
+            result.fill_("x", -1)
+            for lazy_td in tds:
+                assert "new" not in lazy_td.keys()
+                assert (lazy_td["x"] == x).all()
+
+    @pytest.mark.parametrize("stack_dims", [(0, 0), (0, 1)])
+    def test_stack_lazy_stacks_two_tensorclasses(self, stack_dims):
+        # #3587: lazy stacks in two tensorclass types give the first type,
+        # whatever their stack dims are
+        class A(TensorClass):
+            x: torch.Tensor
+
+        class B(TensorClass):
+            x: torch.Tensor
+
+        tds = [
+            lazy_stack(list(cls(x=torch.zeros(2, 2), batch_size=[2, 2]).unbind(d)), d)
+            for cls, d in zip((A, B), stack_dims)
+        ]
+        result = LazyStackedTensorDict.maybe_dense_stack(tds, 0)
+        assert type(result) is A
+        assert result.batch_size == (2, 2, 2)
+        assert (result.x == 0).all()
+
+    @pytest.mark.parametrize("fill", ["zeros", "arange"])
+    @pytest.mark.parametrize("kind", ["plain", "names", "stack_dim_name", "device"])
+    def test_stack_lazy_stacks_other_stack_dims_layout(self, kind, fill):
+        # #3587: the stack of lazy stacks with different stack dims is a lazy
+        # stack of dense tensordicts along the first input's stack dim, without
+        # dim names, as before, also for inputs with dim names or with
+        # different devices; its values are now right (arange)
+        x = torch.zeros(2, 2) if fill == "zeros" else torch.arange(4.0).reshape(2, 2)
+        td = TensorDict(
+            x=x, batch_size=[2, 2], names=["t", "e"] if kind == "names" else None
+        )
+        tds = [
+            lazy_stack(
+                list(td.unbind(d)),
+                d,
+                stack_dim_name="s" if kind == "stack_dim_name" and d else None,
+            )
+            for d in (0, 1)
+        ]
+        if kind == "device":
+            tds[1] = tds[1].to("cpu")
+        for stack in self._stack_calls():
+            result = stack(tds, 0)
+            assert type(result) is LazyStackedTensorDict
+            assert result.stack_dim == 1
+            assert all(type(m) is TensorDict for m in result.tensordicts)
+            assert result.batch_size == (2, 2, 2)
+            assert result.names == [None, None, None]
+            assert result.to_tensordict().names == [None, None, None]
+            assert (result["x"] == torch.stack([x, x])).all()
+
+    @pytest.mark.parametrize(
+        "kind", ["ragged_lazy_entry", "ragged_lazy_member", "non_tensor_entry"]
+    )
+    def test_stack_lazy_stacks_other_stack_dims_lazy_members(self, kind):
+        # #3587: members that are lazy stacks, or that hold a lazy stack or
+        # non-tensor data, are stacked member by member as before, whatever
+        # the stack dims are. The entries of a ragged lazy stack cannot be
+        # read, and the call must not try to.
+        def member():
+            if kind == "ragged_lazy_member":
+                return lazy_stack(
+                    [
+                        TensorDict(x=torch.zeros(()), r=torch.zeros(i + 1))
+                        for i in range(2)
+                    ]
+                )
+            td = TensorDict(x=torch.zeros(2), batch_size=[2])
+            if kind == "ragged_lazy_entry":
+                td["agents"] = lazy_stack(
+                    [
+                        TensorDict(obs=torch.zeros(2, i + 1), batch_size=[2])
+                        for i in range(3)
+                    ],
+                    1,
+                )
+            else:
+                td["s"] = NonTensorData("a")
+            return td
+
+        tds = [lazy_stack([member(), member()], d) for d in (0, 1)]
+        for stack in self._stack_calls():
+            result = stack(tds, 0)
+            assert type(result) is LazyStackedTensorDict
+            assert result.stack_dim == 1
+            assert result.batch_size == (2, 2, 2)
+            assert (result["x"] == 0).all()
+            for stacked in result.tensordicts:
+                assert stacked.batch_size == (2, 2)
+                if kind == "ragged_lazy_member":
+                    assert type(stacked) is LazyStackedTensorDict
+                    assert stacked.stack_dim == 1
+                    continue
+                assert type(stacked) is TensorDict
+                if kind == "ragged_lazy_entry":
+                    agents = stacked.get("agents")
+                    assert type(agents) is LazyStackedTensorDict
+                    assert agents.stack_dim == 2
+                    assert agents.batch_size == (2, 2, 3)
+                else:
+                    assert isinstance(stacked.get("s"), NonTensorStack)
+
+    @pytest.mark.parametrize("kind", ["dtypes", "member_names"])
+    def test_stack_lazy_stacks_other_stack_dims_member_metadata(self, kind):
+        # #3587: where the members of a lazy stack differ in dtype, or carry
+        # dim names of their own, the slice of the other input that a member
+        # is stacked with merges several of its members: the result's members
+        # take the promoted dtype and no dim names, and the values are right
+        td = TensorDict(x=torch.arange(4.0).reshape(2, 2), batch_size=[2, 2])
+
+        def member(i, m):
+            m = m.clone()
+            if kind == "dtypes":
+                return m.set("x", m["x"].to(torch.int64 if i == 0 else torch.float32))
+            return m.refine_names("q")
+
+        tds = [
+            lazy_stack([member(i, m) for i, m in enumerate(td.unbind(d))], d)
+            for d in (0, 1)
+        ]
+        for dim in range(-3, 3):
+            expected = torch.stack([td, td], dim)
+            for stack in self._stack_calls():
+                result = stack(tds, dim)
+                assert type(result) is LazyStackedTensorDict
+                assert all(type(m) is TensorDict for m in result.tensordicts)
+                assert result.batch_size == expected.batch_size
+                assert (result["x"] == expected["x"]).all()
+                assert result.names == [None, None, None]
+                assert all(m["x"].dtype is torch.float32 for m in result.tensordicts)
+                if kind == "dtypes" and dim == 0:
+                    # int64 before, as in tds[0][0]
+                    assert result[0, 0]["x"].dtype is torch.float32
+
+    def test_stack_lazy_stacks_other_stack_dims_grad(self):
+        # #3587: the stack of lazy stacks with different stack dims keeps the
+        # autograd link to the leaves of its inputs
+        params = [torch.nn.Parameter(torch.zeros(2)) for _ in range(4)]
+        tds = [
+            lazy_stack([TensorDict(x=p, batch_size=[2]) for p in params[:2]], 0),
+            lazy_stack([TensorDict(x=p, batch_size=[2]) for p in params[2:]], 1),
+        ]
+        torch.stack(tds, 0)["x"].sum().backward()
+        assert all((p.grad == 1).all() for p in params)
+
+    @pytest.mark.parametrize("shape", [(2, 2), (2, 3, 2)])
+    def test_stack_lazy_stacks_same_stack_dim(self, shape):
+        # #3587: lazy stacks that share a stack dim are stacked member by
+        # member, into a lazy stack of dense tensordicts along that dim
+        td = TensorDict(
+            x=torch.arange(math.prod(shape)).reshape(shape), batch_size=shape
+        )
+        for stack_dim in range(len(shape)):
+            tds = [lazy_stack(list(td.unbind(stack_dim)), stack_dim) for _ in range(2)]
+            for dim in range(-len(shape) - 1, len(shape) + 1):
+                expected = torch.stack([td, td], dim)
+                pos_dim = dim % (len(shape) + 1)
+                for stack in self._stack_calls():
+                    result = stack(tds, dim)
+                    assert type(result) is LazyStackedTensorDict
+                    assert result.stack_dim == stack_dim + (pos_dim <= stack_dim)
+                    assert all(type(m) is TensorDict for m in result.tensordicts)
+                    assert result.batch_size == expected.batch_size
+                    assert (result.to_tensordict() == expected).all()
+
+    @pytest.mark.parametrize("lock", [False, True])
+    @pytest.mark.parametrize(
+        "shape,stack_dims", [((1, 1), (0, 1)), ((1, 1, 3), (0, 1)), ((1, 1, 1), (0, 2))]
+    )
+    def test_stack_lazy_stacks_one_member(self, shape, stack_dims, lock):
+        # #3587: stacks of one member along dims of size 1 have nothing to
+        # transpose, and keep their result: dense members, never locked
+        td = TensorDict(
+            x=torch.arange(math.prod(shape)).reshape(shape), batch_size=shape
+        )
+        tds = [lazy_stack(list(td.unbind(d)), d) for d in stack_dims]
+        if lock:
+            tds = [lazy_td.lock_() for lazy_td in tds]
+        expected = torch.stack([td, td], 0)
+        for stack in self._stack_calls():
+            result = stack(tds, 0)
+            assert type(result) is LazyStackedTensorDict
+            assert result.stack_dim == stack_dims[0] + 1
+            assert all(type(m) is TensorDict for m in result.tensordicts)
+            assert not result.is_locked
+            assert result.batch_size == expected.batch_size
+            assert (result.to_tensordict() == expected).all()
+
+    @pytest.mark.parametrize(
+        "stack_dims,stack_dim,batch_size",
+        [((0, -3), 1, (2, 2, 3)), ((-3, -4), 0, (2, 3, 2)), ((1, 2), 2, (2, 3, 2))],
+    )
+    def test_stack_lazy_stacks_stack_dim_past_batch_dims(
+        self, stack_dims, stack_dim, batch_size
+    ):
+        # #3587: from_dict keeps a stack dim outside the batch dims as it is
+        # (#3509), so two stacks can name one dim differently; they are
+        # stacked member by member, as before
+        tds = [
+            LazyStackedTensorDict.from_dict(
+                [{"x": torch.full((3,), i + 10.0 * j)} for i in range(2)],
+                batch_size=[3],
+                stack_dim=d,
+            )
+            for j, d in enumerate(stack_dims)
+        ]
+        assert tuple(lazy_td.stack_dim for lazy_td in tds) == stack_dims
+        for stack in self._stack_calls():
+            result = stack(tds, 0)
+            assert type(result) is LazyStackedTensorDict
+            assert result.stack_dim == stack_dim
+            assert all(type(m) is TensorDict for m in result.tensordicts)
+            assert result.batch_size == batch_size
+            x = result["x"]
+            assert x.shape == (*batch_size,)
+            assert sorted(x.unique().tolist()) == [0.0, 1.0, 10.0, 11.0]
+        if stack_dims == (0, -3):
+            # member i of input j
+            assert (result["x"][1, 0] == 10).all()
+            assert (result["x"][0, 1] == 1).all()
+
     @pytest.mark.parametrize("dim", range(2))
     @pytest.mark.parametrize("device", get_available_devices())
     def test_lazy_stacked_append(self, dim, device):
@@ -3962,6 +6863,108 @@ class TestLazyStackedTensorDict:
         ]:
             assert (key in keys) == (key in listed), key
             assert (key in keys) == (key in td.keys(True, is_leaf=is_leaf)), key
+
+    @pytest.mark.parametrize("layout", ["lazy_of_lazy", "lazy_in_td", "lazy_in_tc"])
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    @pytest.mark.parametrize("ragged", [True, False])
+    def test_lazy_stacked_keys_ragged_nested(self, layout, stack_dim, ragged):
+        # #3580: the keys view reads the class of an entry by stacking it,
+        # which raised for a ragged entry of a lazy stack inside a lazy stack,
+        # in a membership test and when keys(leaves_only=True) is listed.
+        # ragged=False pins the answers of the same stacks with entries of one
+        # shape.
+        class MC(TensorClass):
+            obs: torch.Tensor
+            nest: TensorDict
+
+        def inner():
+            cls = MC if layout == "lazy_in_tc" else TensorDict
+            return lazy_stack(
+                [
+                    cls(
+                        obs=torch.zeros(2, n),
+                        nest=TensorDict(x=torch.zeros(2, n), batch_size=[2]),
+                        batch_size=[2],
+                    )
+                    for n in ((3, 5) if ragged else (3, 3))
+                ],
+                stack_dim,
+            )
+
+        if layout == "lazy_of_lazy":
+            td = lazy_stack([inner(), inner()], stack_dim)
+            prefix = ()
+            top_leaves = ["obs"]
+        else:
+            td = lazy_stack(
+                [
+                    TensorDict(agents=inner(), done=torch.zeros(2, 1), batch_size=[2])
+                    for _ in range(2)
+                ],
+                stack_dim,
+            )
+            prefix = ("agents",)
+            top_leaves = ["done"]
+        obs = "obs" if not prefix else (*prefix, "obs")
+        x = (*prefix, "nest", "x")
+        keys = td.keys(True, True)
+        assert set(keys) == {obs, x, *(["done"] if prefix else [])}
+        assert obs in keys
+        assert x in keys
+        leaves = td.keys(leaves_only=True)
+        assert list(leaves) == top_leaves
+        assert len(leaves) == 1
+        assert list(td.keys(leaves_only=True, sort=True)) == top_leaves
+        assert repr(top_leaves[0]) in repr(leaves)
+        assert ("obs" in leaves) == (not prefix)
+        # keys that are absent, and the keys of the nested tensordicts
+        for key in ["absent", (*prefix, "absent"), (*prefix, "nest"), *prefix]:
+            assert key not in keys, key
+            assert key not in leaves, key
+        if ragged:
+            # get() still cannot stack the entry
+            with pytest.raises(RuntimeError, match="Failed to stack tensors"):
+                td.get(obs)
+        else:
+            assert td.get(obs).shape == (2, 2, 2, 3)
+
+    @pytest.mark.parametrize("leaf", ["tensor", "parameter", "memmap"])
+    def test_lazy_stacked_keys_ragged_nested_is_leaf(self, leaf):
+        # #3580: for a ragged entry of a lazy stack inside a lazy stack, the
+        # keys view tests is_leaf on the class of the first leaf, as it does
+        # when the nested keys are listed and in a one-level lazy stack, so
+        # membership agrees with the listed keys for every is_leaf
+        make, leaf_class = {
+            "tensor": (torch.zeros, torch.Tensor),
+            "parameter": (
+                lambda n: torch.nn.Parameter(torch.zeros(n)),
+                torch.nn.Parameter,
+            ),
+            "memmap": (
+                lambda n: MemoryMappedTensor.from_tensor(torch.zeros(n)),
+                MemoryMappedTensor,
+            ),
+        }[leaf]
+        one_level = lazy_stack([TensorDict(a=make(n)) for n in (3, 2)])
+        td = lazy_stack(
+            [
+                lazy_stack([TensorDict(a=make(n)) for n in (3, 2)]),
+                lazy_stack([TensorDict(a=make(n)) for n in (4, 4)]),
+            ]
+        )
+        for is_leaf in (
+            None,
+            is_leaf_nontensor,
+            lambda cls: cls is torch.nn.Parameter,
+            lambda cls: cls is torch.Tensor,
+        ):
+            expected = ["a"] if is_leaf is None or is_leaf(leaf_class) else []
+            for include_nested in (False, True):
+                for stack in (one_level, td):
+                    keys = stack.keys(include_nested, True, is_leaf=is_leaf)
+                    assert list(keys) == expected
+                    assert len(keys) == len(expected)
+                    assert ("a" in keys) == bool(expected)
 
     def test_lazy_stack_keys_tc(self):
         class MC(TensorClass):
@@ -4254,6 +7257,93 @@ class TestLazyStackedTensorDict:
         assert LazyStackedTensorDict(stack_dim=2, batch_size=[3]).batch_size == (3, 0)
         with pytest.raises(RuntimeError, match="too big for batch size"):
             LazyStackedTensorDict(stack_dim=3, batch_size=[3])
+
+    def test_numel_ragged(self):
+        # #3442: numel() of a lazy stack with a ragged batch dim returned 1
+        ls = lazy_stack(
+            [TensorDict(a=torch.zeros(k), batch_size=[k]) for k in (2, 3, 1)]
+        )
+        assert ls.batch_size == torch.Size([3, -1])
+        assert ls.numel() == 6 == ls.reshape(-1).numel()
+        assert lazy_stack([ls, ls]).numel() == 12
+        tds = [TensorDict(batch_size=[2]), TensorDict(batch_size=[3])]
+        assert lazy_stack(tds, 1).numel() == 5
+        assert ls[0:2].numel() == 5
+        # a member with an empty batch counts 0 rows
+        assert lazy_stack([TensorDict(batch_size=[0]), tds[0]]).numel() == 2
+        # with two ragged dims, main returned the product of the batch size, 2
+        double = lazy_stack(
+            [TensorDict(batch_size=[2, 3]), TensorDict(batch_size=[4, 5])]
+        )
+        assert double.batch_size == torch.Size([2, -1, -1])
+        assert double.numel() == 26
+        # vmapped over a dim that is not the stack dim, a slice holds 2 + 3 rows
+        numels = []
+
+        def record(td):
+            numels.append((td.batch_size, td.numel()))
+            return torch.zeros(())
+
+        torch.vmap(record, (0,))(
+            lazy_stack(
+                [TensorDict(batch_size=[2, 2]), TensorDict(batch_size=[2, 3])], 1
+            )
+        )
+        assert numels == [(torch.Size([2, -1]), 5)]
+
+    def test_numel_homogeneous_unchanged(self):
+        # #3442: stacks without a ragged batch dim keep the product of batch_size
+        assert lazy_stack([TensorDict(batch_size=[2])] * 3).numel() == 6
+        assert lazy_stack([TensorDict(batch_size=[2])] * 3, 1).numel() == 6
+        assert lazy_stack([TensorDict(batch_size=[0])] * 2).numel() == 1
+        assert lazy_stack([TensorDict(), TensorDict()]).numel() == 2
+        assert LazyStackedTensorDict(stack_dim=0).numel() == 1
+
+    def test_numel_ragged_uncounted_unchanged(self):
+        # #3442: ragged stacks whose members cannot give the count keep returning 1
+        def ragged(ks):
+            return lazy_stack([TensorDict(batch_size=[2, k]) for k in ks], 1)
+
+        sub = lazy_stack([TensorDict(batch_size=[k]) for k in (2, 3, 1)])
+        sub = sub._get_sub_tensordict(slice(0, 2))
+        assert sub.batch_size == torch.Size([2, -1])
+        assert lazy_stack([sub, TensorDict(batch_size=[2, 3])]).numel() == 1
+
+        numels = []
+
+        def record(td):
+            numels.append((td.batch_size, td.numel()))
+            return torch.zeros(())
+
+        # vmapped over the stack dim, the stack still holds every slice's members
+        torch.vmap(record, (1,))(ragged([2, 3]))
+        assert numels == [(torch.Size([2, -1]), 1)]
+
+    @pytest.mark.parametrize(
+        "sizes,stack_dim,shape,expected",
+        [
+            ([[2], [3], [1]], 0, (-1,), None),
+            ([[2, 3], [4, 5]], 0, (-1,), (26,)),
+            ([[1, 2], [2, 1]], 0, (-1,), (4,)),
+            ([[1, 0], [0, 1]], 0, (-1,), (0,)),
+            ([[2, 3], [4, 5]], 0, (-1, 2), None),
+            ([[2, 2], [2, 3]], 1, (-1,), None),
+            ([[0], [2]], 0, (2, -1), (2, -1)),
+        ],
+    )
+    def test_view_ragged_unchanged(self, sizes, stack_dim, shape, expected):
+        # #3442: view() of a ragged stack infers its -1 from the product of the
+        # batch size, not from numel(), so its results and errors do not change
+        ls = lazy_stack(
+            [TensorDict(a=torch.zeros(*s, 1), batch_size=s) for s in sizes], stack_dim
+        )
+        if expected is None:
+            with pytest.raises(
+                RuntimeError, match="Cannot call `view` on a lazy stacked"
+            ):
+                ls.view(*shape)
+        else:
+            assert ls.view(*shape).batch_size == torch.Size(expected)
 
     def test_new_methods(self):
         td = TensorDict(
@@ -5634,11 +8724,6 @@ class TestLazyStackedTensorDict:
             assert padded.shape == (len(sizes), *batch_size, max(rows), 3)
             assert (padded[missing] == -1).all()
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="#3219: the empty entry takes the batch size of another member",
-    )
     def test_densify_exclusive_key_member_batch_size(self):
         # members with different batch sizes: the empty entry of the member
         # that lacks the key should have that member's batch size
@@ -5648,6 +8733,62 @@ class TestLazyStackedTensorDict:
         b = TensorDict(pos=torch.zeros(3, 4, 3), batch_size=[3])
         out = LazyStackedTensorDict(a, b).densify(layout=torch.strided)
         assert [t.shape for t in out["forces"].unbind(0)] == [(2, 5, 3), (3, 0, 3)]
+
+    def test_densify_exclusive_key_member_batch_size_jagged(self):
+        # members with different batch sizes and a key that one lacks: the
+        # empty entry has that member's batch size and no rows, so it differs
+        # from the other entry in two dims, which the jagged layout cannot
+        # hold. The empty entry took the batch size of the other member, and
+        # gave the member the wrong number of rows (#3219)
+        a = TensorDict(x=torch.zeros(2, 4), y=torch.ones(2, 4), batch_size=[2])
+        b = TensorDict(x=torch.zeros(3, 4), batch_size=[3])
+        td = LazyStackedTensorDict(a, b)
+        with pytest.raises(RuntimeError, match="jagged layout"):
+            td.densify(layout=torch.jagged)
+        out = td.densify(layout=torch.strided)
+        assert [t.shape for t in out["y"].unbind(0)] == [(2, 4), (3, 0)]
+        assert [t.shape for t in out["x"].unbind(0)] == [(2, 4), (3, 4)]
+        # a key with only batch dims: one ragged dim, the jagged layout works
+        a = TensorDict(x=torch.zeros(2), y=torch.ones(2), batch_size=[2])
+        b = TensorDict(x=torch.zeros(3), batch_size=[3])
+        out = LazyStackedTensorDict(a, b).densify(layout=torch.jagged)
+        assert out["y"].layout == torch.jagged
+        assert [t.shape for t in out["y"].unbind(0)] == [(2,), (0,)]
+
+    def test_densify_exclusive_key_member_batch_size_nested(self):
+        # the empty entry has the batch size of its member in a lazy stack
+        # held by a tensordict, under a sub-tensordict, in a stack of lazy
+        # stacks and with two batch dims per member (#3219)
+        a = TensorDict(
+            x=torch.zeros(2, 4),
+            y=torch.ones(2, 5, 3),
+            sub=TensorDict(z=torch.ones(2, 5, 3), batch_size=[2]),
+            batch_size=[2],
+        )
+        b = TensorDict(
+            x=torch.zeros(3, 4), sub=TensorDict(batch_size=[3]), batch_size=[3]
+        )
+        out = TensorDict(s=LazyStackedTensorDict(a, b)).densify()
+        for key in (("s", "y"), ("s", "sub", "z")):
+            assert [t.shape for t in out[key].unbind(0)] == [(2, 5, 3), (3, 0, 3)]
+        out = LazyStackedTensorDict(
+            LazyStackedTensorDict(a.clone(), a.clone()),
+            LazyStackedTensorDict(b.clone(), b.clone()),
+        ).densify()
+        assert [t.shape for t in out["y"].unbind(0)] == [(2, 2, 5, 3), (2, 3, 0, 3)]
+        a = TensorDict(
+            x=torch.zeros(2, 3, 4), y=torch.ones(2, 3, 4, 3), batch_size=[2, 3]
+        )
+        b = TensorDict(x=torch.zeros(2, 1, 4), batch_size=[2, 1])
+        out = LazyStackedTensorDict(a, b).densify()
+        assert [t.shape for t in out["y"].unbind(0)] == [(2, 3, 4, 3), (2, 1, 0, 3)]
+        # a member with a ragged batch dim keeps the shape of the other member
+        a = TensorDict(y=torch.ones(2, 2, 5, 3), batch_size=[2, 2])
+        b = LazyStackedTensorDict(
+            TensorDict(batch_size=[2]), TensorDict(batch_size=[3])
+        )
+        out = LazyStackedTensorDict(a, b).densify()
+        assert [t.shape for t in out["y"].unbind(0)] == [(2, 2, 5, 3), (2, 2, 0, 3)]
 
     def test_get_item_shape_heterogeneous(self):
         td = LazyStackedTensorDict(
@@ -6170,6 +9311,108 @@ class TestLazyStackedTensorDict:
         td["a", "c"] = td["a", "c"] + 1
         assert (td["a", "c"] == torch.tensor([[3], [4]], device=td.device)).all()
 
+    @pytest.mark.parametrize("strict_shape", [False, True])
+    def test_stack_member_checks_match_properties(self, strict_shape, tmp_path):
+        # #3574: a stack reads the batch size and the device of a member that
+        # is a TensorDict from its attributes. The batch size, the device and
+        # the errors are those that the batch_size and device properties of
+        # the members give, wherever the members of another type are.
+        def member(batch_size=(3,), cls=TensorDict, **kwargs):
+            return cls(a=torch.zeros(*batch_size, 2), batch_size=batch_size, **kwargs)
+
+        tensordicts = [
+            member(),
+            member(device="cpu"),
+            member((4,)),
+            member((3, 4)),
+            member(()),
+            member(names=["x"]),
+            member().lock_(),
+            member().share_memory_(),
+            member().memmap_(tmp_path / "memmap"),
+            member((2, 3))[0],
+        ]
+        assert all(type(td) is TensorDict for td in tensordicts)
+        others = [
+            member(cls=_TensorDictSubclass3574),
+            member(cls=_CpuTensorDict3574),
+            member((2, 3))._get_sub_tensordict(0),
+            lazy_stack([member(()) for _ in range(3)]),
+            _Pair(x=torch.zeros(3), y=torch.zeros(3), batch_size=[3]),
+            TensorDictParams(member()),
+        ]
+        if _has_h5py:
+            others.append(
+                PersistentTensorDict.from_dict(member(), filename=tmp_path / "td.h5")
+            )
+        assert not any(type(td) is TensorDict for td in others)
+        not_tensordicts = [torch.zeros(3), {"a": torch.zeros(3, 2)}, None]
+
+        def reference(members):
+            batch_size, device = members[0].batch_size, members[0].device
+            for td in members[1:]:
+                if not is_tensor_collection(td):
+                    return TypeError, (
+                        "Expected all inputs to be TensorDictBase instances but got "
+                        f"{type(td)} instead."
+                    )
+                if td.device != device:
+                    return RuntimeError, f"devices differ, got {device} and {td.device}"
+                bs = td.batch_size
+                if bs != batch_size:
+                    if strict_shape or len(bs) != len(batch_size):
+                        return RuntimeError, (
+                            "batch sizes in tensordicts differs, LazyStackedTensorDict "
+                            f"cannot be created. Got td[0].batch_size={batch_size} "
+                            f"and td[i].batch_size={bs}. If the length match and you "
+                            "wish to stack these tensordicts, set strict_shape to False."
+                        )
+                    batch_size = torch.Size(
+                        [s if s == o else -1 for s, o in zip(batch_size, bs)]
+                    )
+            return torch.Size([len(members), *batch_size]), device
+
+        def outcome(members):
+            try:
+                stack = LazyStackedTensorDict(*members, strict_shape=strict_shape)
+            except (TypeError, RuntimeError) as err:
+                return type(err), str(err)
+            return stack.batch_size, stack.device
+
+        try:
+            collections = tensordicts + others
+            everything = collections + not_tensordicts
+            for first in collections:
+                for second in everything:
+                    for third in everything:
+                        members = [first, second, third]
+                        assert outcome(members) == reference(members), [
+                            type(td).__name__ for td in members
+                        ]
+        finally:
+            if _has_h5py:
+                others[-1].close()
+
+    def test_stack_member_checks_without_calls(self):
+        # #3574: building a stack of TensorDicts does not call
+        # is_tensor_collection for each member
+        tds = [TensorDict(a=torch.zeros(3), batch_size=[3]) for _ in range(8)]
+        with mock.patch(
+            "tensordict._lazy.is_tensor_collection", side_effect=is_tensor_collection
+        ) as check:
+            assert LazyStackedTensorDict(*tds).batch_size == (8, 3)
+            assert lazy_stack(tds, 1).batch_size == (3, 8)
+            assert check.call_count == 0
+            # a member of another type is checked as before
+            tds[3] = _TensorDictSubclass3574(a=torch.zeros(3), batch_size=[3])
+            assert LazyStackedTensorDict(*tds).batch_size == (8, 3)
+            assert check.call_count == 1
+            # and so is every member while torch.compile traces the call
+            check.reset_mock()
+            with mock.patch("tensordict._lazy.is_compiling", return_value=True):
+                assert LazyStackedTensorDict(*tds).batch_size == (8, 3)
+            assert check.call_count == 7
+
     def test_strict_shape(self):
         td0 = TensorDict(batch_size=[3, 4])
         td1 = TensorDict(batch_size=[3, 5])
@@ -6258,6 +9501,286 @@ class TestLazyStackedTensorDict:
             assert (member.get("obs") == 1).all()
             if non_tensor:
                 assert member.get_non_tensor("s") == "new"
+
+    @staticmethod
+    def _update_source_members(nested, leaf=lambda tensor: tensor):
+        def member(i):
+            td = TensorDict(
+                a=leaf(torch.full((3, 2), float(i))),
+                b=leaf(torch.full((3,), float(i))),
+                batch_size=[3],
+            )
+            if nested:
+                td["n"] = TensorDict(
+                    c=leaf(torch.full((3, 4), float(i))), batch_size=[3]
+                )
+            return td
+
+        return [member(i) for i in range(1, 5)]
+
+    @pytest.mark.parametrize(
+        "leaf",
+        [
+            lambda tensor: tensor,
+            functools.partial(torch.nn.Parameter, requires_grad=False),
+            MemoryMappedTensor.from_tensor,
+        ],
+        ids=["tensor", "parameter", "memmap"],
+    )
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("op", ["update_", "copy_"])
+    def test_update__dense_from_lazy_no_stack(self, op, nested, leaf):
+        # #3593: update_ and copy_ from a lazy stack first stacked every leaf
+        # of the stack into a temporary tensor that they did not use
+        members = self._update_source_members(nested, leaf)
+        source = lazy_stack(members)
+        expected = torch.stack(members)
+        dest = expected.clone().zero_()
+        stack = torch.stack
+        calls = []
+
+        def counting_stack(tensors, *args, **kwargs):
+            calls.append(len(tensors))
+            return stack(tensors, *args, **kwargs)
+
+        with mock.patch.object(torch, "stack", counting_stack):
+            assert getattr(dest, op)(source) is dest
+        assert calls == []
+        assert sorted(dest.keys(True, True), key=str) == sorted(
+            expected.keys(True, True), key=str
+        )
+        assert (dest == expected).all()
+
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("op", ["update_", "copy_"])
+    def test_update__dense_from_typed_over_lazy(self, op, nested):
+        # #3593: a TypedTensorDict over a lazy stack, also one that a
+        # tensordict holds, still writes every leaf (#2774)
+        class TypedAB(TypedTensorDict):
+            a: torch.Tensor
+            b: torch.Tensor
+
+        members = self._update_source_members(False)
+        expected = torch.stack(members)
+        source = TypedAB.from_tensordict(lazy_stack(members))
+        if nested:
+            expected = TensorDict(n=expected, batch_size=[4])
+            source = TensorDict(n=source, batch_size=[4])
+        dest = expected.clone().zero_()
+        assert getattr(dest, op)(source) is dest
+        assert (dest == expected).all()
+
+    def test_update__dense_from_lazy_exclusive_key(self):
+        # #3593: a key that only some members of the source hold is written
+        # at those members, and the keys that every member holds at all
+        members = self._update_source_members(False)
+        expected = torch.stack(members)
+        members[1]["only"] = torch.ones(3)
+        dest = expected.clone().zero_()
+        dest["only"] = torch.zeros(4, 3)
+        assert dest.update_(lazy_stack(members)) is dest
+        assert (dest.exclude("only") == expected).all()
+        assert (dest["only"][1] == 1).all()
+        assert (dest["only"][[0, 2, 3]] == 0).all()
+
+    def test_has_typed_tensordict_lazy_stack(self):
+        # #3593: _has_typed_tensordict reads only the entries of a lazy stack
+        # that are not tensors of one shape and dtype. It gives the answer of
+        # the walk of values() that it replaced.
+        def reference(td):
+            while is_tensorclass(td):
+                td = td._tensordict
+            if isinstance(td, TypedTensorDict):
+                return True
+            if td._reads_return_copies:
+                return False
+            return any(
+                reference(value)
+                for value in td.values()
+                if is_tensor_collection(value) and not is_non_tensor(value)
+            )
+
+        def outcome(fn, td):
+            try:
+                return fn(td)
+            except Exception as err:
+                return type(err), str(err)
+
+        class TypedA(TypedTensorDict):
+            a: torch.Tensor
+
+        def plain(i=0, shape=(3,)):
+            return TensorDict(a=torch.full(shape, float(i)), batch_size=shape[:1])
+
+        def typed(i=0):
+            return TypedA.from_tensordict(plain(i))
+
+        def stack(make, **kwargs):
+            return lazy_stack([make(i, **kwargs) for i in range(2)])
+
+        def holding(make):
+            return lambda i: TensorDict(a=torch.zeros(3), n=make(i), batch_size=[3])
+
+        sources = {
+            "plain members": stack(plain),
+            "nested members": stack(holding(plain)),
+            "typed members": stack(typed),
+            "members holding typed": stack(holding(typed)),
+            "members holding typed, twice": stack(holding(holding(typed))),
+            "members holding typed over lazy": stack(
+                lambda i: TensorDict(
+                    n=TypedA.from_tensordict(stack(plain)), batch_size=[2]
+                )
+            ),
+            "typed over lazy": TypedA.from_tensordict(stack(plain)),
+            "holding typed over lazy": TensorDict(
+                n=TypedA.from_tensordict(stack(plain)), batch_size=[2]
+            ),
+            "tensorclass members": stack(
+                lambda i: _NestedGetTC(a=torch.zeros(3), batch_size=[3])
+            ),
+            "tensorclass holding typed": stack(
+                lambda i: _NestedGetTC(a=typed(i), batch_size=[3])
+            ),
+            "lazy stack of lazy stacks": lazy_stack([stack(plain), stack(plain)]),
+            "lazy stack of lazy stacks of typed": lazy_stack(
+                [stack(holding(typed)), stack(holding(typed))]
+            ),
+            "exclusive typed": lazy_stack(
+                [plain(), TensorDict(a=torch.zeros(3), n=typed(), batch_size=[3])]
+            ),
+            "non-tensor": stack(
+                lambda i: plain(i).set_non_tensor("s", f"s{i}"),
+            ),
+            "parameters": stack(
+                lambda i: TensorDict(a=torch.nn.Parameter(torch.zeros(3)))
+            ),
+            "memory-mapped": stack(
+                lambda i: TensorDict(a=MemoryMappedTensor.from_tensor(torch.zeros(3)))
+            ),
+            "tensor subclass": stack(
+                lambda i: TensorDict(a=torch.zeros(3).as_subclass(_SubTensor))
+            ),
+            "dtypes": lazy_stack([plain(), plain().int()]),
+            "sparse": stack(lambda i: TensorDict(a=torch.zeros(3, 3).to_sparse())),
+            "no leaf": lazy_stack([TensorDict(batch_size=[3]) for _ in range(2)]),
+        }
+        answers = {}
+        for name, source in sources.items():
+            answers[name] = outcome(_has_typed_tensordict, source)
+            assert answers[name] == outcome(reference, source), name
+        # the members of a lazy stack are not searched, only their stack
+        assert not answers["typed members"] and not answers["members holding typed"]
+        assert answers["typed over lazy"] and answers["holding typed over lazy"]
+
+    def test_has_typed_tensordict_lazy_stack_stacks(self):
+        # #3593: _has_typed_tensordict skips a key of a lazy stack only where
+        # torch.stack of its leaves is sure to return a tensor, without an
+        # error or a warning. It stacks the leaves of any other key, as before.
+        def stack_calls(tensors, stack_dim=0):
+            source = lazy_stack([TensorDict(a=tensor) for tensor in tensors])
+            source.stack_dim = stack_dim
+            stack = torch.stack
+            calls = []
+
+            def counting_stack(*args, **kwargs):
+                calls.append(args)
+                return stack(*args, **kwargs)
+
+            with (
+                mock.patch.object(torch, "stack", counting_stack),
+                warnings.catch_warnings(),
+            ):
+                warnings.simplefilter("ignore")
+                try:
+                    assert not _has_typed_tensordict(source)
+                except (RuntimeError, IndexError):
+                    # torch.stack rejects some of the leaves that are stacked
+                    assert calls
+            return len(calls)
+
+        a = torch.zeros(3, 2)
+        skipped = {
+            "tensors": [a, a + 1],
+            "one tensor": [a],
+            "no dim": [torch.zeros(()), torch.ones(())],
+            "no element": [torch.zeros(3, 0), torch.zeros(3, 0)],
+            "integers": [a.int(), a.int() + 1],
+            "booleans": [a.bool(), a.bool()],
+            "complex": [a.cfloat(), a.cfloat().conj()],
+            "parameters": [torch.nn.Parameter(a), torch.nn.Parameter(a + 1)],
+            "memory-mapped": [MemoryMappedTensor.from_tensor(a) for _ in range(2)],
+            "classes": [a, torch.nn.Parameter(a), MemoryMappedTensor.from_tensor(a)],
+            "requires grad": [a.clone().requires_grad_(), a],
+            "expanded": [torch.zeros(1, 2).expand(3, 2), a],
+            "meta": [torch.zeros(3, 2, device="meta") for _ in range(2)],
+        }
+        for name, tensors in skipped.items():
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                assert type(torch.stack(tensors)) is torch.Tensor, name
+            assert stack_calls(tensors) == 0, name
+        read = {
+            "shapes": [a, torch.zeros(3, 1)],
+            "dtypes": [a, a.int()],
+            "dtypes that torch does not promote": [a.to(torch.uint16), a.long()],
+            "another dtype": [torch.ones(3, 2, dtype=torch.float8_e5m2)] * 2,
+            "devices": [a, torch.zeros(3, 2, device="meta")],
+            "sparse": [a.to_sparse(), a.to_sparse()],
+            "sparse and dense": [a, a.to_sparse()],
+            "nested": [torch.nested.nested_tensor([torch.zeros(2), torch.zeros(3)])]
+            * 2,
+            "nested and dense": [a, torch.nested.nested_tensor([a[0], a[1], a[2]])],
+            "tensor subclass": [a, a.as_subclass(_SubTensor)],
+        }
+        for name, tensors in read.items():
+            assert stack_calls(tensors) == 1, name
+        # a stack dim that torch.stack rejects
+        assert stack_calls([a, a], stack_dim=3) == 1
+        assert stack_calls([a, a], stack_dim=-4) == 1
+        # leaves that outlived a torch.func transform, which torch.stack rejects
+        leaked = []
+        torch.vmap(lambda x: leaked.append(x) or x)(a)
+        torch.vmap(torch.func.grad(lambda x: leaked.append(x) or x.sum()))(a)
+        for tensor in leaked:
+            assert stack_calls([a[0], tensor]) == 1
+
+        # a torch.compile region keeps the walk, also in a frame that Dynamo
+        # runs eagerly: there, the callback of Dynamo is set
+        with mock.patch.dict(
+            _has_typed_tensordict.__globals__, _get_eval_frame_callback=lambda: True
+        ):
+            assert stack_calls([a, a + 1]) == 1
+
+        # torch.jit.trace keeps the walk: it records the stack, as before
+        with mock.patch.dict(
+            _has_typed_tensordict.__globals__, _is_jit_tracing=lambda: True
+        ):
+            assert stack_calls([a, a + 1]) == 1
+
+        # autocast keeps the walk: there, torch.stack rejects float16 leaves
+        # of one shape and device
+        with torch.autocast("cpu"):
+            assert stack_calls([a.half(), a.half() + 1]) == 1
+
+        # the torch function and dispatch modes keep the walk: they see the
+        # stack, or change what it does
+        class FunctionMode(TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                return func(*args, **(kwargs or {}))
+
+        class DispatchMode(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                return func(*args, **(kwargs or {}))
+
+        with FunctionMode():
+            assert stack_calls([a, a + 1]) == 1
+        with DispatchMode():
+            assert stack_calls([a, a + 1]) == 1
+        # a default device is a torch function mode
+        with torch.device("cpu"):
+            assert stack_calls([a, a + 1]) == 1
+        assert stack_calls([a, a + 1]) == 0
 
     @pytest.mark.parametrize("stack_dim", [0, 1])
     def test_update__keys_to_update_nested_lazy(self, stack_dim):
@@ -6392,6 +9915,21 @@ class TestLazyStackedTensorDict:
         with pytest.raises(KeyError, match="The key a was not found"):
             td.update_(source)
         assert (members[0]["a"] == 1).all()
+
+    def test_update__rejected_non_tensor_missing_node(self):
+        # #3630: a non-tensor entry under a node that a member lacks, which
+        # update_ of that member skips, does not raise before the copy does
+        td = lazy_stack(
+            [TensorDict(text="x"), TensorDict(text="y", obs=torch.zeros(3))]
+        )
+        source = lazy_stack(
+            [
+                TensorDict(text="a", next=TensorDict(text="b")),
+                TensorDict(text="c", obs=torch.zeros(4)),
+            ]
+        )
+        with pytest.raises(RuntimeError, match="must match the size of tensor"):
+            td.update_(source)
 
     @pytest.mark.parametrize("stack_dim", [0, 1])
     @pytest.mark.parametrize("kind", ["dense", "tensorclass", "typed", "h5"])
@@ -6697,6 +10235,82 @@ class TestLazyStackedTensorDict:
         assert (lazy[0]["a"] == 8).all() and "b" not in lazy.keys()
         assert lazy.update_at_({"a": torch.full((3,), 6.0)}, (1, Ellipsis)) is lazy
         assert (lazy[1]["a"] == 6).all()
+
+    @pytest.mark.parametrize(
+        "layout", ["dim0", "dim1", "ragged", "nested", "nested_dim1"]
+    )
+    @pytest.mark.parametrize("lead", [[1], [1, 1]])
+    @pytest.mark.parametrize(
+        "kwargs", [{}, {"keys_to_update": [("n", "b")]}, {"clone": True}]
+    )
+    def test_lazy_update_at_element_leading_ones(self, layout, lead, kwargs):
+        # #3498: a value for one element with leading dims of size 1 raised
+        # RuntimeError, while TensorDict.update_at_ and 0.14.3 write it
+        def member(n):
+            return TensorDict(
+                a=torch.zeros(n, 1),
+                n=TensorDict(b=torch.zeros(n, 2), batch_size=[n]),
+                batch_size=[n],
+            )
+
+        if layout == "dim0":
+            lazy, index = lazy_stack([member(3), member(3)]), (1, 2)
+        elif layout == "dim1":
+            lazy, index = lazy_stack([member(3), member(3)], 1), (2, 1)
+        elif layout == "ragged":
+            lazy, index = lazy_stack([member(n) for n in (2, 3, 1)]), (1, 2)
+        elif layout == "nested":
+            lazy = lazy_stack([lazy_stack([member(3), member(3)]) for _ in range(2)])
+            index = (1, 0, 2)
+        else:
+            lazy = lazy_stack([lazy_stack([member(3), member(3)], 1) for _ in range(2)])
+            index = (1, 2, 0)
+        value = TensorDict(
+            a=torch.full((*lead, 1), 5.0),
+            n=TensorDict(b=torch.full((*lead, 2), 7.0), batch_size=lead),
+            batch_size=lead,
+        )
+        if layout == "ragged":
+            dense = member(3)
+            dense.update_at_(value, index[1], **kwargs)
+            assert lazy.update_at_(value, index, **kwargs) is lazy
+            assert (lazy.tensordicts[1] == dense).all()
+            assert (lazy.tensordicts[0] == 0).all()
+            assert (lazy.tensordicts[2] == 0).all()
+        else:
+            dense = lazy.to_tensordict()
+            dense.update_at_(value, index, **kwargs)
+            assert lazy.update_at_(value, index, **kwargs) is lazy
+            assert (lazy.to_tensordict() == dense).all()
+
+    def test_lazy_update_at_element_leading_ones_unchanged(self):
+        # #3498: only leading dims of size 1 are dropped, and only for a value
+        # for one element
+        lazy = lazy_stack(
+            [TensorDict(a=torch.zeros(3, 1), batch_size=[3]) for _ in range(2)]
+        )
+        # a value with the batch size of the element writes as before
+        lazy.update_at_(TensorDict(a=torch.ones(1)), (1, 0))
+        assert lazy["a"][:, :, 0].tolist() == [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]
+        # and a value that does not broadcast to it still raises
+        with pytest.raises(RuntimeError):
+            lazy.update_at_(TensorDict(a=torch.ones(2, 1), batch_size=[2]), (1, 0))
+        with pytest.raises(RuntimeError):
+            lazy.update_at_(
+                TensorDict(a=torch.ones(1, 2, 1), batch_size=[1, 2]), (1, 0)
+            )
+
+    def test_lazy_update_at_element_leading_ones_non_tensor(self):
+        # #3498: an element of a NonTensorStack takes a NonTensorData with a
+        # leading dim of size 1 without the FutureWarning of an internal expand
+        stack = NonTensorStack(
+            NonTensorStack(*[NonTensorData("x") for _ in range(3)]),
+            NonTensorStack(*[NonTensorData("y") for _ in range(3)]),
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            stack.update_at_(NonTensorData("z", batch_size=[1]), (1, 0))
+        assert stack.tolist() == [["x", "x", "x"], ["z", "y", "y"]]
 
     def test_lazy_update_longer_source(self):
         # A source with more members along the stack dim: with

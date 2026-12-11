@@ -20,6 +20,7 @@ import warnings
 from collections.abc import Iterable
 from typing import Callable, List, overload, Sequence, TYPE_CHECKING
 
+import numpy as np
 import torch
 from tensordict._nestedkey import NestedKey
 from tensordict._tensorcollection import TensorCollection
@@ -68,6 +69,20 @@ def _unsqueeze_dim(dim: int) -> int:
     return dim
 
 
+def _is_numpy_integer(x) -> bool:
+    # torch reads a NumPy integer as an int, but it is not one for isinstance.
+    # roll, flip, movedim and tile ask this only after their own code has
+    # raised, and through this function: a method that names NumPy or torch
+    # is compiled by torch.compile as a frame of its own. NumPy makes
+    # timedelta64 an integer too: it keeps the error it raised.
+    return isinstance(x, np.integer) and not isinstance(x, np.timedelta64)
+
+
+def _is_zero_dim_non_bool_tensor(x) -> bool:
+    # for split, as _is_numpy_integer
+    return isinstance(x, Tensor) and x.ndim == 0 and x.dtype != torch.bool
+
+
 def _repeat_interleave_batch_size(
     batch_size: torch.Size, repeats: torch.Tensor | int, dim: int
 ) -> torch.Size:
@@ -85,6 +100,13 @@ def _repeat_interleave_batch_size(
             ):
                 # torch broadcasts a 0-d or one-element repeats to the size of dim
                 new_batch_size.append(s * int(repeats))
+            elif (
+                not isinstance(repeats, torch.Tensor)
+                and isinstance(repeats, np.integer)
+                and not isinstance(repeats, np.timedelta64)
+            ):
+                # the sum() of a NumPy integer is the count itself
+                new_batch_size.append(s * operator.index(repeats))
             else:
                 new_batch_size.append(repeats.sum().item())
         else:
@@ -235,6 +257,22 @@ def _has_exclusive_keys(data) -> bool:
     if _is_tensorclass(type(data)):
         data = data._tensordict
     return isinstance(data, LazyStackedTensorDict) and data._has_exclusive_keys
+
+
+def _leaves_in_order(
+    td: TensorCollection, sorted: bool | list[NestedKey] | None
+) -> list:
+    """The leaves of ``td`` in the order that the ``sorted`` argument of ``cat_from_tensordict`` and ``stack_from_tensordict`` gives."""
+    if sorted in (None, False):
+        return list(td.values(True, True))
+    if sorted in (True,):
+        return list(td.values(True, True, sort=True))
+    keys = unravel_key_list(sorted)
+    if set(keys) != set(td.keys(True, True)):
+        raise RuntimeError(
+            "The provided set of keys differs from the tensordict list of keys."
+        )
+    return [td.get(key) for key in keys]
 
 
 class _ShapeOps:
@@ -460,9 +498,13 @@ class _ShapeOps:
 
         """
         if not isinstance(indices_or_sections, (int, list, tuple, torch.Tensor)):
-            raise ValueError(
-                "indices_or_sections must be an integer, a list of integers, or a 1D tensor of integers"
-            )
+            if not isinstance(indices_or_sections, np.integer) or isinstance(
+                indices_or_sections, np.timedelta64
+            ):
+                raise ValueError(
+                    "indices_or_sections must be an integer, a list of integers, or a 1D tensor of integers"
+                )
+            indices_or_sections = operator.index(indices_or_sections)
         if isinstance(indices_or_sections, torch.Tensor):
             if (
                 indices_or_sections.dtype != torch.long
@@ -739,10 +781,13 @@ class _ShapeOps:
             inplace (bool, optional): if ``True``, the tensordict keeps its
                 identity and keys, its leaves are replaced one by one, and the
                 call returns ``self``. A leaf keeps its storage when the
-                reshape can return a view of it. A lazy stack, or a tensordict
-                that holds one, raises a ``NotImplementedError``: call
-                :meth:`to_tensordict` first. See :ref:`inplace-conventions`.
-                Defaults to ``False``.
+                reshape can return a view of it. A lazy stack, an indexed
+                view (such as a slice of a
+                :class:`~tensordict.PersistentTensorDict`) or a legacy lazy
+                view (``set_lazy_legacy(True)``), or a tensordict that holds
+                one, raises a ``NotImplementedError`` unless the batch size
+                stays: call :meth:`to_tensordict` first. See
+                :ref:`inplace-conventions`. Defaults to ``False``.
 
         Returns:
             A tensordict with the new batch size, or ``self`` when
@@ -760,12 +805,19 @@ class _ShapeOps:
 
         """
         inplace = kwargs.pop("inplace", False)
-        if inplace:
-            self._raise_if_inplace_shape_ops_unsupported("reshape")
-        shape = _get_shape_from_args(*args, **kwargs)
-        shape = torch.Size(_infer_size_impl(shape, self.batch_size.numel()))
+        try:
+            shape = _get_shape_from_args(*args, **kwargs)
+            shape = torch.Size(_infer_size_impl(shape, self.batch_size.numel()))
+        except Exception:
+            if inplace:
+                # a class without in-place support raises its in-place
+                # error for any invalid shape too, rather than the shape error
+                self._raise_if_inplace_shape_ops_unsupported("reshape")
+            raise
         if shape == self.shape:
             return self
+        if inplace:
+            self._raise_if_inplace_shape_ops_unsupported("reshape")
         batch_dims = self.batch_dims
 
         def _reshape(tensor):
@@ -863,9 +915,12 @@ class _ShapeOps:
             inplace (bool, optional): if ``True``, the tensordict keeps its
                 identity and keys, its leaves are replaced one by one, and the
                 call returns ``self``. It needs a ``dim`` and at least one
-                batch dimension. A lazy stack, or a tensordict that holds one,
-                raises a ``NotImplementedError``: call :meth:`to_tensordict`
-                first. See :ref:`inplace-conventions`. Defaults to ``False``.
+                batch dimension. A lazy stack, an indexed view (such as a
+                slice of a :class:`~tensordict.PersistentTensorDict`) or a
+                legacy lazy view (``set_lazy_legacy(True)``), or a tensordict
+                that holds one, raises a ``NotImplementedError``: call
+                :meth:`to_tensordict` first. See :ref:`inplace-conventions`.
+                Defaults to ``False``.
 
         Returns:
             A tensordict with the same batch size, except along ``dim``, or
@@ -990,10 +1045,11 @@ class _ShapeOps:
         Keyword Args:
             inplace (bool, optional): if ``True``, the tensordict keeps its
                 identity and keys, its leaves are replaced one by one, and the
-                call returns ``self``. A lazy stack, or a tensordict that
-                holds one, raises a ``NotImplementedError``: call
-                :meth:`to_tensordict` first. See :ref:`inplace-conventions`.
-                Defaults to ``False``.
+                call returns ``self``. A lazy stack or a lazy view (such as a
+                slice of a :class:`~tensordict.PersistentTensorDict`), or a
+                tensordict that holds one, raises a ``NotImplementedError``:
+                call :meth:`to_tensordict` first. See
+                :ref:`inplace-conventions`. Defaults to ``False``.
 
         Raises:
             ValueError: if the number of repeats differs from the number of
@@ -1033,7 +1089,7 @@ class _ShapeOps:
         if inplace:
             if self._lazy:
                 raise NotImplementedError(
-                    "repeat(inplace=True) is not supported on LazyStackedTensorDict; "
+                    f"repeat(inplace=True) is not supported on {type(self).__name__}; "
                     "call .to_tensordict() first or use inplace=False."
                 )
             new_batch_size = torch.Size(
@@ -1237,7 +1293,7 @@ class _ShapeOps:
         *,
         sorted: bool | List[NestedKey] | None = None,
         out: torch.Tensor | None = None,
-    ) -> torch.Tensor:  # noqa: D417
+    ) -> torch.Tensor:
         """Concatenates all the leaves of the tensordict into one tensor, with :func:`torch.cat`.
 
         Args:
@@ -1271,17 +1327,7 @@ class _ShapeOps:
                     [1., 1., 0.]])
 
         """
-        if sorted in (None, False):
-            tensors = list(self.values(True, True))
-        elif sorted in (True,):
-            tensors = list(self.values(True, True, sort=True))
-        else:
-            keys = unravel_key_list(sorted)
-            if set(keys) != set(self.keys(True, True)):
-                raise RuntimeError(
-                    "The provided set of keys differs from the tensordict list of keys."
-                )
-            tensors = [self.get(key) for key in keys]
+        tensors = _leaves_in_order(self, sorted)
         return torch.cat(tensors, dim, out=out)
 
     def pack(
@@ -1454,7 +1500,7 @@ class _ShapeOps:
         *,
         sorted: bool | List[NestedKey] | None = None,
         out: torch.Tensor | None = None,
-    ) -> torch.Tensor:  # noqa: D417
+    ) -> torch.Tensor:
         """Stacks all the leaves of the tensordict into one tensor, with :func:`torch.stack`.
 
         The leaves must have the same shape.
@@ -1484,17 +1530,7 @@ class _ShapeOps:
                     [0., 1.]])
 
         """
-        if sorted in (None, False):
-            tensors = list(self.values(True, True))
-        elif sorted in (True,):
-            tensors = list(self.values(True, True, sort=True))
-        else:
-            keys = unravel_key_list(sorted)
-            if set(keys) != set(self.keys(True, True)):
-                raise RuntimeError(
-                    "The provided set of keys differs from the tensordict list of keys."
-                )
-            tensors = [self.get(key) for key in keys]
+        tensors = _leaves_in_order(self, sorted)
         return torch.stack(tensors, dim, out=out)
 
     @classmethod
@@ -1744,6 +1780,16 @@ class _ShapeOps:
             try:
                 split_sizes = [operator.index(x) for x in split_size]
             except TypeError:
+                if _is_zero_dim_non_bool_tensor(split_size):
+                    # a positive integer one is the size of each piece, as for
+                    # torch.split
+                    try:
+                        split_size = operator.index(split_size)
+                    except (TypeError, RuntimeError):
+                        # a value that cannot be read, in vmap or on meta
+                        raise TypeError(WRONG_TYPE) from None
+                    if split_size > 0:
+                        return self.split(split_size, dim)
                 raise TypeError(WRONG_TYPE) from None
         else:
             raise TypeError(WRONG_TYPE)
@@ -1854,10 +1900,11 @@ class _ShapeOps:
             inplace (bool, optional): if ``True``, the tensordict keeps its
                 identity and keys, its leaves are replaced one by one, and the
                 call returns ``self``. It needs ``index.ndim == batch_dims``.
-                Exclusive with ``out``. A lazy stack, or a tensordict that
-                holds one, raises a ``NotImplementedError``: call
-                :meth:`to_tensordict` first. See :ref:`inplace-conventions`.
-                Defaults to ``False``.
+                Exclusive with ``out``. A lazy stack or a lazy view (such as
+                a slice of a :class:`~tensordict.PersistentTensorDict`), or a
+                tensordict that holds one, raises a ``NotImplementedError``:
+                call :meth:`to_tensordict` first. See
+                :ref:`inplace-conventions`. Defaults to ``False``.
 
         Examples:
             >>> import torch
@@ -1889,7 +1936,7 @@ class _ShapeOps:
                 )
             if self._lazy:
                 raise NotImplementedError(
-                    "gather(inplace=True) is not supported on LazyStackedTensorDict; "
+                    f"gather(inplace=True) is not supported on {type(self).__name__}; "
                     "call .to_tensordict() first or use inplace=False."
                 )
             if index.ndim != self.batch_dims:
@@ -2271,11 +2318,19 @@ class _ShapeOps:
         if isinstance(destination, int):
             destination = (destination,)
 
-        if len(source) != len(destination):
-            raise ValueError(
-                f"movedim: source and destination must have the same number of elements, "
-                f"got {len(source)} and {len(destination)}"
-            )
+        try:
+            if len(source) != len(destination):
+                raise ValueError(
+                    f"movedim: source and destination must have the same number of elements, "
+                    f"got {len(source)} and {len(destination)}"
+                )
+        except TypeError:
+            # a NumPy integer has no len(): read it as an int, as torch does
+            if _is_numpy_integer(source):
+                return self.movedim(operator.index(source), destination)
+            if _is_numpy_integer(destination):
+                return self.movedim(source, operator.index(destination))
+            raise
 
         # Normalize negative indices
         source = tuple(s if s >= 0 else ndim + s for s in source)
@@ -2354,7 +2409,14 @@ class _ShapeOps:
             dims = (dims,)
 
         ndim = self.ndim
-        dims = tuple(d if d >= 0 else ndim + d for d in dims)
+        try:
+            dims = tuple(d if d >= 0 else ndim + d for d in dims)
+        except TypeError:
+            # a NumPy integer is not iterable: read it as an int, as torch does
+            if not _is_numpy_integer(dims):
+                raise
+            dims = operator.index(dims)
+            dims = (dims if dims >= 0 else ndim + dims,)
 
         # Validate dimensions
         for d in dims:
@@ -2472,9 +2534,15 @@ class _ShapeOps:
         # size, and roll the flattened batch (not the whole leaf) by default,
         # so that the feature dims of the leaves are left in place.
         batch_dims = self.batch_dims
-        if dims is not None and not isinstance(dims, int) and not len(dims):
-            # torch rolls the flattened tensor for empty dims too
-            dims = None
+        try:
+            if dims is not None and not isinstance(dims, int) and not len(dims):
+                # torch rolls the flattened tensor for empty dims too
+                dims = None
+        except TypeError:
+            # a NumPy integer has no len(): read it as an int, as torch does
+            if not _is_numpy_integer(dims):
+                raise
+            dims = operator.index(dims)
         if dims is None:
             # -1 would be ambiguous for a leaf with an empty feature dim
             numel = self.batch_size.numel()
@@ -2662,7 +2730,15 @@ class _ShapeOps:
 
         # Calculate new batch size
         ndim = self.ndim
-        if len(dims) > ndim:
+        try:
+            num_dims = len(dims)
+        except TypeError:
+            # a NumPy integer has no len(): read it as an int, as torch does
+            if not _is_numpy_integer(dims):
+                raise
+            dims = (operator.index(dims),)
+            num_dims = 1
+        if num_dims > ndim:
             # If more dims than batch dims, prepend 1s to batch_size
             new_batch_size = [1] * (len(dims) - ndim) + list(self.batch_size)
             for i, d in enumerate(dims):
@@ -2843,8 +2919,9 @@ class _ShapeOps:
         The entries of a lazy stack are stacked into one tensor when their
         shapes match, and into a nested tensor (:mod:`torch.nested`) along the
         stack dimension otherwise. A key that only some members of a lazy
-        stack have is filled with an empty entry for the members that lack it
-        (zero rows when the members that have it agree on its feature dims),
+        stack have is filled with an empty entry for the members that lack it,
+        with the batch size of the member it stands in for (zero rows when
+        the members that have it agree on its feature dims),
         so it appears in the result although ``keys()`` of the lazy stack
         leaves it out. A tensordict that holds no lazy stack is
         returned as it is.
@@ -2926,10 +3003,11 @@ class _ShapeOps:
             inplace (bool, optional): if ``True``, the tensordict keeps its
                 identity and keys, its leaves are replaced one by one, and the
                 call returns ``self``. A leaf keeps its storage when the
-                flatten can return a view of it. A lazy stack, or a tensordict
-                that holds one, raises a ``NotImplementedError``: call
-                :meth:`to_tensordict` first. See :ref:`inplace-conventions`.
-                Defaults to ``False``.
+                flatten can return a view of it. A lazy stack or a lazy view
+                (such as a slice of a :class:`~tensordict.PersistentTensorDict`),
+                or a tensordict that holds one, raises a
+                ``NotImplementedError``: call :meth:`to_tensordict` first. See
+                :ref:`inplace-conventions`. Defaults to ``False``.
 
         Examples:
             >>> import torch
@@ -2951,7 +3029,7 @@ class _ShapeOps:
         if inplace and self._lazy:
             raise NotImplementedError(
                 "flatten(inplace=True) is not supported on "
-                "LazyStackedTensorDict; call .to_tensordict() first or use "
+                f"{type(self).__name__}; call .to_tensordict() first or use "
                 "inplace=False."
             )
         if start_dim is None:
@@ -3061,9 +3139,10 @@ class _ShapeOps:
             inplace (bool, optional): if ``True``, the tensordict keeps its
                 identity and keys, its leaves are replaced one by one, and the
                 call returns ``self``. A leaf keeps its storage when the
-                unflatten can return a view of it. A lazy stack, or a
-                tensordict that holds one, raises a ``NotImplementedError``:
-                call :meth:`to_tensordict` first. See
+                unflatten can return a view of it. A lazy stack or a lazy view
+                (such as a slice of a :class:`~tensordict.PersistentTensorDict`),
+                or a tensordict that holds one, raises a
+                ``NotImplementedError``: call :meth:`to_tensordict` first. See
                 :ref:`inplace-conventions`. Defaults to ``False``.
 
         Examples:
@@ -3080,7 +3159,7 @@ class _ShapeOps:
         if inplace and self._lazy:
             raise NotImplementedError(
                 "unflatten(inplace=True) is not supported on "
-                "LazyStackedTensorDict; call .to_tensordict() first or use "
+                f"{type(self).__name__}; call .to_tensordict() first or use "
                 "inplace=False."
             )
         dim = _maybe_correct_neg_dim(dim, self.batch_size)
@@ -3148,7 +3227,8 @@ class _ShapeOps:
         the method is called on is not used. See :ref:`distributed`.
 
         Args:
-            src (int): the rank of the source process.
+            src (int): the global rank of the source process, as in
+                :func:`torch.distributed.scatter`.
             tensordicts (list of TensorDictBase, optional): on the source rank,
                 the tensordicts to scatter, one per rank. Ignored on the other
                 ranks. Defaults to ``None``.
@@ -3166,7 +3246,8 @@ class _ShapeOps:
         from tensordict._reductions import _rebuild_tensordict_files_consolidated
         from torch import distributed as dist
 
-        rank = dist.get_rank(group=group)
+        # src is a global rank, as in torch.distributed
+        rank = dist.get_rank()
         world_size = dist.get_world_size(group=group)
 
         if rank == src:

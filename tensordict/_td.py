@@ -9,7 +9,7 @@ import os
 import weakref
 from collections import defaultdict, UserDict
 from collections.abc import Mapping
-from numbers import Number
+from numbers import Number, Real
 from pathlib import Path
 from textwrap import indent
 from typing import (
@@ -17,6 +17,7 @@ from typing import (
     Callable,
     Iterable,
     Iterator,
+    KeysView,
     Sequence,
     Tuple,
     Type,
@@ -24,6 +25,7 @@ from typing import (
 )
 from warnings import warn
 
+import numpy as np
 import torch
 from tensordict._archive import _memmap_tensor_from_path
 from tensordict._base.unsupported import _NoShapeOps
@@ -63,11 +65,14 @@ from tensordict.base import (
     _set_at_each_key,
     _set_subtensordict_type,
     _set_tensordict_type,
+    _SetMissingEntryError,
     _UNSET,
     _warn_empty_names,
     _warn_lazy_is_empty,
     _warn_scalar_over_non_tensor,
     _warn_set_at_cast,
+    _warn_set_creates_entry,
+    _warn_update_inserts_whole_entry,
     _warn_update_keys_narrowed,
     _wrap_extra_state,
     _write_back_members,
@@ -80,6 +85,7 @@ from tensordict.base import (
 )
 from tensordict.memmap import _raise_if_jagged, MemoryMappedTensor
 from tensordict.utils import (
+    _add_batch_dim,
     _as_context_manager,
     _BatchedUninitializedBuffer,
     _BatchedUninitializedParameter,
@@ -92,7 +98,6 @@ from tensordict.utils import (
     _encode_key_for_filesystem,
     _GENERIC_NESTED_ERR,
     _get_robust_key_setting_with_warning,
-    _import_and_wrap_functorch,
     _infer_size_impl,
     _is_non_tensor,
     _is_safe_legacy_key,
@@ -106,6 +111,8 @@ from tensordict.utils import (
     _pass_through,
     _pass_through_cls,
     _prune_selected_keys,
+    _remove_batch_dim,
+    _selection_trie,
     _set_item,
     _set_max_batch_size,
     _shape,
@@ -118,6 +125,7 @@ from tensordict.utils import (
     _zip_strict,
     DeviceType,
     expand_as_right,
+    ftdim,
     IndexType,
     is_non_tensor,
     is_tensorclass,
@@ -126,30 +134,19 @@ from tensordict.utils import (
 )
 from torch import Tensor
 from torch._functorch.vmap import _maybe_remove_batch_dim
-from torch.compiler import is_compiling
+from torch.compiler import is_compiling, is_dynamo_compiling
 from torch.nn.modules.module import _EXTRA_STATE_KEY_SUFFIX
 from torch.utils._pytree import tree_map
 
-try:
-    from functorch import dim as ftdim
-
-    _has_funcdim = True
-except ImportError:
-    from tensordict.utils import _ftdim_mock as ftdim
-
-    _has_funcdim = False
-
 if TYPE_CHECKING:
+    from types import EllipsisType
+
     from typing_extensions import Self
 else:
     Self = Any
 
 _register_tensor_class(ftdim.Tensor)
 
-
-_add_batch_dim, _remove_batch_dim = _import_and_wrap_functorch(
-    "_add_batch_dim", "_remove_batch_dim"
-)
 
 # Device inputs of TensorDict(device=...) -> (indexed device, is_cuda). Only
 # inputs whose meaning does not depend on the current CUDA device are kept, and
@@ -518,7 +515,7 @@ class TensorDict(TensorDictBase):
         is_shared: bool = False,
         is_memmap: bool = False,
         **kwargs: Any,
-    ) -> TensorDict:
+    ) -> Self:
         is_eager = not is_compiling()
         if not is_eager and cls is TensorDict:
             # If the cls is not TensorDict, we must escape this to keep the same class.
@@ -546,7 +543,6 @@ class TensorDict(TensorDictBase):
         if device is not None:
             if non_blocking is None:
                 sub_non_blocking = True
-                non_blocking = False
             else:
                 sub_non_blocking = non_blocking
             if type(device) is not torch.device:
@@ -594,17 +590,25 @@ class TensorDict(TensorDictBase):
         is_leaf,
         device=NO_DEFAULT,
         call_on_unbatched=False,
+        checked=True,
     ):
         # What _apply_nest returns for a node that passes _is_dense_node, with
-        # checked=True and no others, out, inplace, batch size or names: each
-        # node gets the batch size of its source node, and the given device
-        # or, without one, the device of its source node. Entries other than
-        # tensors and such nodes take the steps of _apply_nest for one entry.
+        # no others, out, inplace, batch size or names: each node gets the
+        # batch size of its source node, and the given device or, without one,
+        # the device of its source node. Entries other than tensors and such
+        # nodes take the steps of _apply_nest for one entry. With
+        # checked=False, a result that is not an exact Tensor with the batch
+        # size and device of the node, or a node built here without dim names,
+        # is written with the validation that _apply_nest gives it.
         result = self._new_unsafe(
             batch_size=self._batch_size,
             device=self._device if device is NO_DEFAULT else device,
         )
         _tensordict = result._tensordict
+        if not checked:
+            batch_size = result._batch_size
+            batch_dims = len(batch_size)
+            result_device = result._device
         for key, item in self._tensordict.items():
             cls = type(item)
             if cls is TensorDict and item._td_dim_names is None:
@@ -617,7 +621,29 @@ class TensorDict(TensorDictBase):
                     is_leaf,
                     device,
                     call_on_unbatched,
+                    checked,
                 )
+                if (
+                    not checked
+                    and item_trsf is not None
+                    and (
+                        item_trsf._td_dim_names is not None
+                        or result._td_dim_names is not None
+                        or item_trsf._batch_size[:batch_dims] != batch_size
+                        or (
+                            result_device is not None
+                            and item_trsf._device != result_device
+                        )
+                    )
+                ):
+                    result._set_str(
+                        key,
+                        item_trsf,
+                        inplace=False,
+                        validated=False,
+                        non_blocking=False,
+                    )
+                    continue
             elif cls is not Tensor and not is_leaf(cls):
                 # the call _apply_nest makes for a nested collection
                 item_trsf = item._apply_nest(
@@ -625,7 +651,7 @@ class TensorDict(TensorDictBase):
                     inplace=False,
                     batch_size=None,
                     device=device,
-                    checked=True,
+                    checked=checked,
                     named=named,
                     nested_keys=nested_keys,
                     default=NO_DEFAULT,
@@ -635,13 +661,46 @@ class TensorDict(TensorDictBase):
                     out=None,
                     call_on_unbatched=call_on_unbatched,
                 )
-            elif named:
-                if nested_keys:
-                    item_trsf = fn(prefix + (key,) if prefix != () else key, item)
-                else:
-                    item_trsf = fn(key, item)
+                if not checked and item_trsf is not None:
+                    result._set_str(
+                        key,
+                        item_trsf,
+                        inplace=False,
+                        validated=False,
+                        non_blocking=False,
+                    )
+                    continue
             else:
-                item_trsf = fn(item)
+                if named:
+                    if nested_keys:
+                        item_trsf = fn(prefix + (key,) if prefix != () else key, item)
+                    else:
+                        item_trsf = fn(key, item)
+                else:
+                    item_trsf = fn(item)
+                if (
+                    not checked
+                    and item_trsf is not None
+                    and not (
+                        type(item_trsf) is Tensor
+                        and (
+                            not batch_dims
+                            or (
+                                not item_trsf.is_nested
+                                and item_trsf.shape[:batch_dims] == batch_size
+                            )
+                        )
+                        and (result_device is None or item_trsf.device == result_device)
+                    )
+                ):
+                    result._set_str(
+                        key,
+                        item_trsf,
+                        inplace=False,
+                        validated=False,
+                        non_blocking=False,
+                    )
+                    continue
             if item_trsf is not None:
                 _tensordict[key] = item_trsf
         if not _tensordict and (
@@ -886,7 +945,7 @@ class TensorDict(TensorDictBase):
         return True
 
     # Functorch compatibility
-    @_cache_while_locked  # noqa: B019
+    @_cache_while_locked
     def _add_batch_dim(self, *, in_dim: int, vmap_level: int) -> Self:
         td = self
 
@@ -920,8 +979,10 @@ class TensorDict(TensorDictBase):
         )
         return out
 
-    @_cache_while_locked  # noqa: B019
-    def _remove_batch_dim(self, vmap_level: int, batch_size: int, out_dim: int) -> Self:
+    @_cache_while_locked
+    def _remove_batch_dim(
+        self, vmap_level: int, batch_size: int, out_dim: int
+    ) -> TensorDict:
         new_batch_size = list(self.batch_size)
         new_batch_size.insert(out_dim, batch_size)
         names = self._maybe_names()
@@ -952,10 +1013,10 @@ class TensorDict(TensorDictBase):
         )
         return out
 
-    @_cache_while_locked  # noqa: B019
+    @_cache_while_locked
     def _maybe_remove_batch_dim(
         self, funcname: str, vmap_level: int, batch_size: int, out_dim: int
-    ) -> Self:
+    ) -> TensorDict:
         new_batch_size = list(self.batch_size)
         new_batch_size.insert(out_dim, batch_size)
         names = self._maybe_names()
@@ -1147,7 +1208,7 @@ class TensorDict(TensorDictBase):
 
             # we only want to squeeze dimensions lower than the batch dim, and view
             # is the perfect op for this
-            def _squeeze(tensor):
+            def _squeeze(tensor, batch_dims=self.batch_dims, checked=[]):  # noqa: B006
                 from tensordict import LazyStackedTensorDict
 
                 if (
@@ -1155,7 +1216,27 @@ class TensorDict(TensorDictBase):
                     and tensor.shape[tensor.stack_dim] == 1
                 ):
                     return tensor.tensordicts[0]
-                return tensor.view(*batch_size, *tensor.shape[self.batch_dims :])
+                shape = (*batch_size, *tensor.shape[batch_dims:])
+                if shape or not isinstance(tensor, Tensor):
+                    return tensor.view(*shape)
+                # tensor.view() raises for an empty shape (#3647). Unless every
+                # entry is a strided, non-nested tensor or a TensorDict, the
+                # call keeps raising: the lazy stack shortcut above can leave
+                # an entry with a wrong batch size. `checked` is a new list on
+                # each call: once the check passes, the other leaves skip it.
+                if not checked:
+                    if not all(
+                        type(value) is TensorDict
+                        or (
+                            isinstance(value, Tensor)
+                            and value.layout is torch.strided
+                            and not value.is_nested
+                        )
+                        for value in self.values(True)
+                    ):
+                        return tensor.view(*shape)
+                    checked.append(True)
+                return tensor.view(())
 
             return self._fast_apply(
                 _squeeze,
@@ -1185,6 +1266,15 @@ class TensorDict(TensorDictBase):
         )
         self._maybe_set_shared_attributes(result)
         return result
+
+    def _unbind_writes_dicts(self, source: TensorDictBase) -> bool:
+        """The results of ``TensorDict._unbind`` are new, unlocked TensorDicts.
+
+        There, ``_set_str`` with ``validated=True`` and ``inplace=False``
+        only writes to the dict. Under ``torch.compile``, ``_unbind`` keeps
+        the generic loop.
+        """
+        return not is_compiling() and type(source) is TensorDict
 
     def _unsqueeze(self, dim: int):
         batch_size = list(self.batch_size)
@@ -1261,20 +1351,6 @@ class TensorDict(TensorDictBase):
                     value, auto_batch_size=False, device=device, batch_size=batch_size
                 )
                 continue
-            if (
-                non_tensor_scalars
-                and batch_size
-                and isinstance(value, (float, int, bool))
-            ):
-                # A 0-dim tensor cannot have the batch size: read the scalar
-                # as non-tensor data, which is what to_dict writes it from
-                # (#3266).
-                from tensordict.tensorclass import NonTensorData
-
-                input_dict[key] = NonTensorData(
-                    value, batch_size=batch_size, device=device
-                )
-                continue
             # we don't know if another tensor of smaller size is coming
             # so we can't be sure that the batch-size will still be valid later
             input_dict[key] = TensorDict.from_any(
@@ -1290,12 +1366,45 @@ class TensorDict(TensorDictBase):
                 # them here, without the warning for a list of the wrong length
                 names = None
         # regular __init__ breaks because a tensor may have the same batch-size as the tensordict
-        out = cls(
-            input_dict,
-            batch_size=batch_size_set,
-            device=device,
-            names=names,
-        )
+        try:
+            out = cls(
+                input_dict,
+                batch_size=batch_size_set,
+                device=device,
+                names=names,
+            )
+        except (RuntimeError, TypeError, ValueError):
+            # A Python or NumPy scalar becomes a 0-dim tensor, which cannot
+            # have a non-empty batch size: read it as non-tensor data, which
+            # is what to_dict writes it from (#3266, #3335). Doing this only
+            # once the batch size check fails keeps the leaves' loop as fast
+            # as before. Some scalars fail earlier, when they become a tensor:
+            # an int beyond int64 raises ValueError, np.uint64 TypeError.
+            scalars = (
+                [
+                    key
+                    for key, value in input_dict.items()
+                    if isinstance(value, (Real, np.bool_))
+                ]
+                if non_tensor_scalars and batch_size
+                else None
+            )
+            if not scalars:
+                raise
+            out = None
+        if out is None:
+            from tensordict.tensorclass import NonTensorData
+
+            for key in scalars:
+                input_dict[key] = NonTensorData(
+                    input_dict[key], batch_size=batch_size, device=device
+                )
+            out = cls(
+                input_dict,
+                batch_size=batch_size_set,
+                device=device,
+                names=names,
+            )
         if batch_size is None:
             if auto_batch_size is None and batch_dims is None:
                 auto_batch_size = False
@@ -1719,6 +1828,15 @@ class TensorDict(TensorDictBase):
             )
         td = self._get_str(key[0], None)
         if td is None:
+            if inplace is True:
+                # set_ writes into an existing entry
+                if self._is_locked:
+                    raise _SetMissingEntryError(
+                        _KEY_ERROR.format(
+                            key[0], type(self).__name__, sorted(self.keys())
+                        )
+                    )
+                _warn_set_creates_entry()
             td = self._create_nested_str(key[0])
             inplace = False
         elif not _is_tensor_collection(type(td)):
@@ -2052,7 +2170,33 @@ class TensorDict(TensorDictBase):
                 out=dest,
             )
             if new_dest is not dest:
-                self._set_str(key, new_dest, inplace=False, validated=True)
+                # torch.stack ignores out= for a non-tensor or tensorclass
+                # entry and returns a new stack: replace the entry, also in a
+                # locked tensordict, but not in a shared or memory-mapped one,
+                # which could not hold the new entry. A tensor or a
+                # tensordict entry stays locked: it is not replaced by
+                # non-tensor values
+                replace_locked = (
+                    self._is_locked
+                    and not (self._is_shared or self._is_memmap)
+                    and (
+                        is_non_tensor(dest)
+                        or (is_tensorclass(dest) and type(new_dest) is type(dest))
+                    )
+                )
+                self._set_str(
+                    key,
+                    new_dest,
+                    inplace=False,
+                    validated=True,
+                    ignore_lock=replace_locked,
+                )
+                if replace_locked:
+                    # lock the new entry, as lock_() locks the entries of self
+                    new_dest._propagate_lock(
+                        [*self._lock_parents_weakrefs, weakref.ref(self)],
+                        is_compiling=is_compiling(),
+                    )
         return self
 
     def entry_class(self, key: NestedKey) -> type:
@@ -2128,10 +2272,10 @@ class TensorDict(TensorDictBase):
         # Subclasses keep the generic walk, which calls their _get_str and
         # _default_get, without going through the _get_tuple below.
         if cls._get_tuple is TensorDict._get_tuple:
-            cls._get_tuple = TensorDictBase._get_tuple
+            cls._get_tuple = TensorDictBase._get_tuple  # ty: ignore[invalid-assignment]  # same method, read from the base
         # and ask their keys view in `key in td`
         if cls._contains_key is TensorDict._contains_key:
-            cls._contains_key = TensorDictBase._contains_key
+            cls._contains_key = TensorDictBase._contains_key  # ty: ignore[invalid-assignment]  # same method, read from the base
 
     # Override: reads the levels that are exact TensorDicts from their dicts,
     # without a _get_str and a _get_tuple call per level.
@@ -2189,7 +2333,7 @@ class TensorDict(TensorDictBase):
     def _memmap_(
         self,
         *,
-        prefix: str | None,
+        prefix: str | Path | None,
         copy_existing: bool,
         executor,
         futures,
@@ -2322,7 +2466,7 @@ class TensorDict(TensorDictBase):
     @classmethod
     def _load_memmap(
         cls,
-        prefix: str,
+        prefix: Path,
         metadata: dict,
         device: torch.device | None = None,
         out=None,
@@ -2557,23 +2701,7 @@ class TensorDict(TensorDictBase):
         dtype: torch.dtype | None = None,
         robust_key: bool | None = True,
     ) -> MemoryMappedTensor:
-        if not self.is_memmap():
-            raise RuntimeError(
-                "Can only make a memmap tensor within a memory-mapped tensordict."
-            )
-
-        key = unravel_key(key)
-        if isinstance(key, tuple):
-            last_node = self._make_memmap_subtd(key[:-1], robust_key=robust_key)
-            last_key = key[-1]
-        else:
-            last_node = self
-            last_key = key
-        if last_key in last_node.keys():
-            raise RuntimeError(
-                f"The key {last_key} already exists within the target tensordict. Delete that entry before "
-                f"overwriting it."
-            )
+        last_node, last_key = _memmap_entry_parent(self, key, robust_key)
         if dtype is None:
             dtype = torch.get_default_dtype()
         if last_node._memmap_prefix is not None:
@@ -2586,23 +2714,10 @@ class TensorDict(TensorDictBase):
                 dtype=dtype,
                 robust_key=robust_key,
             )
-            _update_metadata(
-                metadata=metadata,
-                key=last_key,
-                value=memmap_tensor,
-                is_collection=False,
-            )
-            _save_metadata(
-                last_node, prefix=last_node._memmap_prefix, metadata=metadata
-            )
         else:
+            metadata = None
             memmap_tensor = MemoryMappedTensor.empty(shape=shape, dtype=dtype)
-
-        last_node._set_str(
-            last_key, memmap_tensor, validated=False, inplace=False, ignore_lock=True
-        )
-
-        return memmap_tensor
+        return _set_memmap_entry(last_node, last_key, memmap_tensor, metadata)
 
     # Override: only dense storage can hold the new memory-mapped tensor.
     def make_memmap_from_storage(
@@ -2614,23 +2729,7 @@ class TensorDict(TensorDictBase):
         dtype: torch.dtype | None = None,
         robust_key: bool | None = True,
     ) -> MemoryMappedTensor:
-        if not self.is_memmap():
-            raise RuntimeError(
-                "Can only make a memmap tensor within a memory-mapped tensordict."
-            )
-
-        key = unravel_key(key)
-        if isinstance(key, tuple):
-            last_node = self._make_memmap_subtd(key[:-1], robust_key=robust_key)
-            last_key = key[-1]
-        else:
-            last_node = self
-            last_key = key
-        if last_key in last_node.keys():
-            raise RuntimeError(
-                f"The key {last_key} already exists within the target tensordict. Delete that entry before "
-                f"overwriting it."
-            )
+        last_node, last_key = _memmap_entry_parent(self, key, robust_key)
         if dtype is None:
             dtype = torch.get_default_dtype()
 
@@ -2640,6 +2739,7 @@ class TensorDict(TensorDictBase):
             ):
                 # load_memmap and memmap_refresh_ drop such an entry, or load a
                 # stale file left at its path (#2952).
+                key = unravel_key(key)
                 warn(
                     "make_memmap_from_storage got a storage without a file, so "
                     f"the entry {key!r} is not written to the directory of the "
@@ -2661,25 +2761,12 @@ class TensorDict(TensorDictBase):
                 dtype=dtype,
                 robust_key=robust_key,
             )
-            _update_metadata(
-                metadata=metadata,
-                key=last_key,
-                value=memmap_tensor,
-                is_collection=False,
-            )
-            _save_metadata(
-                last_node, prefix=last_node._memmap_prefix, metadata=metadata
-            )
         else:
+            metadata = None
             memmap_tensor = MemoryMappedTensor.from_storage(
                 storage=storage, shape=shape, dtype=dtype
             )
-
-        last_node._set_str(
-            last_key, memmap_tensor, validated=False, inplace=False, ignore_lock=True
-        )
-
-        return memmap_tensor
+        return _set_memmap_entry(last_node, last_key, memmap_tensor, metadata)
 
     # Override: only dense storage can hold the new memory-mapped tensor.
     def make_memmap_from_tensor(
@@ -2691,23 +2778,7 @@ class TensorDict(TensorDictBase):
         existsok: bool = True,
         robust_key: bool | None = True,
     ) -> MemoryMappedTensor:
-        if not self.is_memmap():
-            raise RuntimeError(
-                "Can only make a memmap tensor within a memory-mapped tensordict."
-            )
-
-        key = unravel_key(key)
-        if isinstance(key, tuple):
-            last_node = self._make_memmap_subtd(key[:-1], robust_key=robust_key)
-            last_key = key[-1]
-        else:
-            last_node = self
-            last_key = key
-        if last_key in last_node.keys():
-            raise RuntimeError(
-                f"The key {last_key} already exists within the target tensordict. Delete that entry before "
-                f"overwriting it."
-            )
+        last_node, last_key = _memmap_entry_parent(self, key, robust_key)
 
         if last_node._memmap_prefix is not None:
             metadata = _load_metadata(last_node._memmap_prefix)
@@ -2722,23 +2793,10 @@ class TensorDict(TensorDictBase):
                 robust_key=robust_key,
                 warn_existing_size=False,
             )
-            _update_metadata(
-                metadata=metadata,
-                key=last_key,
-                value=memmap_tensor,
-                is_collection=False,
-            )
-            _save_metadata(
-                last_node, prefix=last_node._memmap_prefix, metadata=metadata
-            )
         else:
+            metadata = None
             memmap_tensor = MemoryMappedTensor.from_tensor(tensor)
-
-        last_node._set_str(
-            last_key, memmap_tensor, validated=False, inplace=False, ignore_lock=True
-        )
-
-        return memmap_tensor
+        return _set_memmap_entry(last_node, last_key, memmap_tensor, metadata)
 
     def _build_lock_schema(self) -> None:
         # Snapshot the current top-level key set as a Python tuple so
@@ -2798,12 +2856,36 @@ class TensorDict(TensorDictBase):
                 _dst[key] = _clone_value(_src[key], recurse=False)
             return result
 
-        result = self._new_unsafe(
-            source={key: _clone_value(value, recurse) for key, value in self.items()},
-            batch_size=self.batch_size,
-            device=self.device,
-            names=self._maybe_names(),
-        )
+        source: dict[NestedKey, CompatibleType]
+        if recurse:
+            source = {key: _clone_value(value, True) for key, value in self.items()}
+        else:
+            # perf: a shallow copy keeps an exact Tensor as it is, as
+            # _clone_value does, without a call per leaf (#3575).
+            source = {
+                key: value if type(value) is Tensor else _clone_value(value, False)
+                for key, value in self.items()
+            }
+        # perf: the values come out of a tensordict, so none is a dict for
+        # _new_unsafe to convert (#3575). Only for an exact TensorDict: a
+        # subclass gets the call it always got, as its _new_unsafe may not
+        # take `nested`. So does a result without entries, which has nothing
+        # to gain.
+        if source and type(self) is TensorDict:
+            result = self._new_unsafe(
+                source=source,
+                batch_size=self.batch_size,
+                device=self.device,
+                names=self._maybe_names(),
+                nested=False,
+            )
+        else:
+            result = self._new_unsafe(
+                source=source,
+                batch_size=self.batch_size,
+                device=self.device,
+                names=self._maybe_names(),
+            )
         # If this is uncommented, a shallow copy of a shared/memmap will be shared and locked too
         # This may be undesirable, not sure if this should be the default behaviour
         # (one usually does a copy to modify it).
@@ -2974,13 +3056,23 @@ class TensorDict(TensorDictBase):
         if names is not None:
             names = list(names)
 
-        result = self._new_unsafe(
-            device=self.device,
-            batch_size=self.batch_size,
-            source=source,
-            # names=self.names if self._has_names() else None,
-            names=names,
-        )
+        # perf: one pass for an exact TensorDict, as in _clone (#3575).
+        if source and type(self) is TensorDict:
+            result = self._new_unsafe(
+                device=self.device,
+                batch_size=self.batch_size,
+                source=source,
+                names=names,
+                nested=False,
+            )
+        else:
+            result = self._new_unsafe(
+                device=self.device,
+                batch_size=self.batch_size,
+                source=source,
+                # names=self.names if self._has_names() else None,
+                names=names,
+            )
         if inplace:
             self._tensordict = result._tensordict
             if hasattr(self, "_consolidated"):
@@ -3037,12 +3129,22 @@ class TensorDict(TensorDictBase):
             if hasattr(self, "_consolidated"):
                 self._mark_consolidated_stale()
             return self
-        result = self._new_unsafe(
-            _tensordict,
-            batch_size=self.batch_size,
-            device=self.device,
-            names=self.names if self._has_names() else None,
-        )
+        # perf: one pass for an exact TensorDict, as in _clone (#3575).
+        if _tensordict and type(self) is TensorDict:
+            result = self._new_unsafe(
+                _tensordict,  # ty: ignore[invalid-argument-type]  # as the call below
+                batch_size=self.batch_size,
+                device=self.device,
+                names=self.names if self._has_names() else None,
+                nested=False,
+            )
+        else:
+            result = self._new_unsafe(
+                _tensordict,
+                batch_size=self.batch_size,
+                device=self.device,
+                names=self.names if self._has_names() else None,
+            )
         # If this is uncommented, a shallow copy of a shared/memmap will be shared and locked too
         # This may be undesirable, not sure if this should be the default behaviour
         # (one usually does a copy to modify it).
@@ -3051,7 +3153,7 @@ class TensorDict(TensorDictBase):
         return result
 
     # @_cache_while_locked
-    def keys(
+    def keys(  # ty: ignore[invalid-method-override]  # Mapping.keys takes extra filters
         self,
         include_nested: bool = False,
         leaves_only: bool = False,
@@ -3079,7 +3181,8 @@ class TensorDict(TensorDictBase):
                 sort=sort,
             )
 
-    @_cache_while_locked  # noqa: B019
+    # Not cached while locked: the view holds the tensordict, so a view kept in
+    # the cache of that tensordict would be a reference cycle (#3564).
     def _nested_keys(
         self,
         include_nested: bool = False,
@@ -3304,15 +3407,75 @@ class _StateFromSource:
         return self._source._has_non_tensor
 
 
+def _memmap_entry_parent(
+    td: TensorDict, key: NestedKey, robust_key: bool | None
+) -> tuple[TensorDict, str]:
+    """The tensordict and key at which ``make_memmap*`` writes the new entry ``key`` of the memory-mapped ``td``.
+
+    It makes the missing nested tensordicts, and raises if ``td`` is not
+    memory-mapped or if the entry exists.
+    """
+    if not td.is_memmap():
+        raise RuntimeError(
+            "Can only make a memmap tensor within a memory-mapped tensordict."
+        )
+
+    key = unravel_key(key)
+    if isinstance(key, tuple):
+        last_node = td._make_memmap_subtd(key[:-1], robust_key=robust_key)
+        last_key = key[-1]
+    else:
+        last_node = td
+        last_key = key
+    if last_key in last_node.keys():
+        raise RuntimeError(
+            f"The key {last_key} already exists within the target tensordict. Delete that entry before "
+            f"overwriting it."
+        )
+    return last_node, last_key
+
+
+def _set_memmap_entry(
+    td: TensorDict,
+    key: str,
+    memmap_tensor: MemoryMappedTensor,
+    metadata: dict | None,
+) -> MemoryMappedTensor:
+    """Sets the new entry ``key`` of ``make_memmap*`` in ``td`` and returns it.
+
+    ``metadata`` is the metadata of the directory of ``td``, loaded before the
+    entry was written, which gets the entry, or ``None`` if ``td`` has no
+    directory.
+    """
+    if metadata is not None:
+        _update_metadata(
+            metadata=metadata,
+            key=key,
+            value=memmap_tensor,
+            is_collection=False,
+        )
+        _save_metadata(td, prefix=td._memmap_prefix, metadata=metadata)
+
+    td._set_str(key, memmap_tensor, validated=False, inplace=False, ignore_lock=True)
+
+    return memmap_tensor
+
+
+def _view_root(td):
+    # the tensordict under a chain of _SubTensorDict views
+    while isinstance(td, _SubTensorDict):
+        td = td._source
+    return td
+
+
 class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
     """A TensorDict that only sees an index of the stored tensors."""
 
     _lazy = True
-    _inplace_set = True
-    _safe = False
     _masking_on_dense_copy = True
     _memmap_inplace_unsupported = True
     _pin_memory_unsupported = True
+    _inplace_shape_ops_unsupported = True
     # td[key] = value writes into an existing entry of the source
     _setitem_key_inplace = BEST_ATTEMPT_INPLACE
 
@@ -3384,7 +3547,7 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
         return names
 
     # Override: a view cannot rename the dims of its source.
-    def _set_names(self, names: Sequence[str] | None):
+    def _set_names(self, names: Sequence[str | None] | None):
         if names is None:
             names = [None] * self.batch_dims
         if names[: self.batch_dims] == self.names:
@@ -3403,9 +3566,6 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
         for key in self.keys():
             if _is_tensor_collection(self.entry_class(key)):
                 raise RuntimeError("Cannot rename nested sub-tensordict dimensions.")
-
-    def _preallocate(self, key: NestedKey, value: CompatibleType) -> Self:
-        return self._source.set(key, value)
 
     def _convert_inplace(self, inplace, key):
         has_key = key in self.keys()
@@ -3519,10 +3679,21 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
         parent = self._source
         td = parent._get_str(key[0], None)
         if td is None:
+            if inplace is True:
+                raise _SetMissingEntryError(
+                    _KEY_ERROR.format(key[0], type(self).__name__, sorted(self.keys()))
+                )
             td = parent.select()
             parent._set_str(
                 key[0], td, inplace=False, validated=True, non_blocking=non_blocking
             )
+            if isinstance(parent, _SubTensorDict):
+                from tensordict.nn.params import TensorDictParams
+
+                if not isinstance(_view_root(parent), TensorDictParams):
+                    # a parent that is a view writes a copy of td into its
+                    # source: write into the entry that the parent holds now
+                    td = parent._get_str(key[0], NO_DEFAULT)
         _SubTensorDict(td, self.idx)._set_tuple(
             key[1:],
             value,
@@ -3575,8 +3746,8 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
         )
         return self
 
-    # @_cache_while_locked  # noqa: B019
-    def keys(
+    # @_cache_while_locked
+    def keys(  # ty: ignore[invalid-method-override]  # Mapping.keys takes extra filters
         self,
         include_nested: bool = False,
         leaves_only: bool = False,
@@ -3673,6 +3844,9 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
                 "Cannot use _SubTensorDict.update with a LazyStackedTensorDict that has exclusive keys."
             )
         keys = set(self.keys(False))
+        # whether keys_to_update has a deeper key, under which an entry that
+        # self lacks is written whole (#3360): set at the first such entry
+        nested_keys = selection = None
         for input_key, value in input_dict_or_td.items():
             key = _unravel_key_to_tuple(input_key)
             firstkey, subkey = key[0], key[1:]
@@ -3693,7 +3867,24 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
             if firstkey in keys:
                 target_class = self.entry_class(firstkey)
                 if _is_tensor_collection(target_class):
-                    target = self._source.get(firstkey)._get_sub_tensordict(self.idx)
+                    source = self._source
+                    target = None
+                    if isinstance(source, _SubTensorDict):
+                        from tensordict.nn.params import TensorDictParams
+
+                        if not isinstance(_view_root(source), TensorDictParams):
+                            # get() of a view returns a copy of a nested
+                            # TensorDict, which would not keep new keys: take
+                            # the view of a TensorDict entry (a lazy stack
+                            # keeps its exclusive-keys guard, a tensorclass
+                            # its field check, and get() already returns a
+                            # view of a PersistentTensorDict entry)
+                            view = source._get_str(firstkey, NO_DEFAULT)
+                            if type(_view_root(view)) is TensorDict:
+                                target = view
+                    if target is None:
+                        target = source.get(firstkey)
+                    target = target._get_sub_tensordict(self.idx)
                     if len(subkey):
                         sub_keys_to_update = _prune_selected_keys(
                             keys_to_update, firstkey
@@ -3733,6 +3924,16 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
                         non_blocking=non_blocking,
                     )
             else:
+                if keys_to_update is not None and type(value) is not Tensor:
+                    # a tensor is written whole either way: skip the check
+                    if nested_keys is None:
+                        nested_keys = tuple in map(type, keys_to_update) and (
+                            not is_dynamo_compiling()
+                        )
+                    if nested_keys:
+                        if selection is None:
+                            selection = _selection_trie(keys_to_update)
+                        _warn_update_inserts_whole_entry(key, value, selection, is_leaf)
                 self._set_tuple(
                     key,
                     value,
@@ -3930,7 +4131,7 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
         share_non_tensor,
         existsok,
         robust_key,
-    ) -> Self:
+    ) -> _SubTensorDict:
         if prefix is not None:
 
             def save_metadata(prefix=prefix, self=self):
@@ -4033,11 +4234,6 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
     def _propagate_unlock(self):
         return []
 
-    def _remove_lock(self, lock_id):
-        raise RuntimeError(
-            "Cannot unlock a _SubTensorDict. Unlock the parent tensordict instead."
-        )
-
     # Override: only the parent tensordict can be locked.
     def _propagate_lock(self, lock_ids=None, *, is_compiling):
         raise RuntimeError(
@@ -4095,6 +4291,7 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
         index: IndexType,
         new_batch_size: torch.Size | None = None,
         names: Sequence[str] | None = None,
+        list_index: Tensor | None = None,
     ) -> _SubTensorDict:
         # we ignore the names and new_batch_size which are only provided for
         # efficiency purposes
@@ -4283,7 +4480,7 @@ class _TensorDictKeysView:
         )
 
         if isinstance(tensordict, LazyStackedTensorDict):
-            return _iter_items_lazystack(tensordict, return_none_for_het_values=True)
+            return _iter_items_lazystack(tensordict)
         if isinstance(tensordict, _CustomOpTensorDict):
             # it's possible that a TensorDict contains a nested LazyStackedTensorDict,
             # or _CustomOpTensorDict, so as we iterate through the contents we need to
@@ -4300,7 +4497,7 @@ class _TensorDictKeysView:
             )
         raise NotImplementedError(type(tensordict))
 
-    def _keys(self) -> _TensorDictKeysView:
+    def _keys(self) -> KeysView[str]:
         return self.tensordict._tensordict.keys()
 
     def __contains__(self, key: NestedKey) -> bool:
@@ -4387,7 +4584,7 @@ def _index_to_str(index: IndexType) -> Any:
     return index
 
 
-def _str_to_index(index: Any) -> IndexType:
+def _str_to_index(index: Any) -> IndexType | range | EllipsisType:
     if isinstance(index, (tuple, list)):
         if not len(index):
             return ()

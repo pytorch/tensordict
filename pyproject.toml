@@ -16,7 +16,8 @@ exclude = ["*.md"]
 # usort checked before ruff replaced them.
 # TC004: a name imported under TYPE_CHECKING and used at run time, which only
 # fails when that code runs.
-select = ["E", "W", "F", "B", "C4", "T20", "D", "I", "TC004"]
+# RUF100: a noqa directive that suppresses nothing.
+select = ["E", "W", "F", "B", "C4", "T20", "D", "I", "TC004", "RUF100"]
 ignore = [
     "E402",  # imports below module code: several modules re-export at their end
     "E501",  # line length is the formatter's job
@@ -49,8 +50,6 @@ ignore = [
 "tutorials/**" = ["B018", "E741", "I", "T201"]
 "benchmarks/**" = ["T201"]
 ".github/scripts/*.py" = ["T201"]
-".github/unittest/**" = ["B018"]
-"packaging/**" = ["T201"]
 "tensordict/functional.py" = ["E741"]
 "tensordict/nn/functional_modules.py" = ["D103"]
 # pydocstyle checked the .py files of tensordict/ only
@@ -121,13 +120,13 @@ tests = [
     "pytest-benchmark",
     "mypy>=1.0.0"
 ]
-h5 = ["h5py>=3.9"]
+h5 = ["h5py>=3.11"]
 # zarr>=3 requires Python>=3.11: the marker keeps universal resolvers (uv)
 # and Python 3.10 installs working, at the price of the extra being a no-op there
 zarr = ["zarr>=3.1.1; python_version >= '3.11'"]
 pandas = ["pandas>=1.5"]
-parquet = ["pyarrow>=10.0"]
-tabular = ["pandas>=1.5", "pyarrow>=10.0"]
+parquet = ["pyarrow>=14.0.1"]
+tabular = ["pandas>=1.5", "pyarrow>=14.0.1"]
 safetensors = ["safetensors>=0.7.0"]
 typecheck = ["mypy>=1.0.0"]
 onnx = ["onnx", "onnxscript", "onnxruntime"]
@@ -146,41 +145,28 @@ version_scheme = "post-release"
 # Local scheme is handled by setup.py (appends +g<sha> unless on release/v<version> branch)
 local_scheme = "no-local-version"
 version_file = "tensordict/_version.py"
-fallback_version = "0.11.0"
 
-[tool.mypy]
-files = "tensordict"
-show_error_codes = true
-pretty = true
-allow_redefinition = true
-warn_redundant_casts = true
-# Be more lenient with type checking
-disallow_untyped_defs = false
-disallow_incomplete_defs = false
-check_untyped_defs = false
-disallow_untyped_decorators = false
-no_implicit_optional = false
-warn_unused_ignores = true
-warn_return_any = false
-warn_unreachable = true
-strict_equality = false
-# Ignore missing imports for external libraries
-ignore_missing_imports = true
+[tool.ty.analysis]
+# Optional dependencies, imported lazily or behind a find_spec guard, and the
+# version file that setuptools_scm writes at build time. The type-checking
+# environment (.github/ty-requirements.txt) installs none of them.
+allowed-unresolved-imports = [
+    "h5py.**",
+    "packaging.**",
+    "pandas.**",
+    "pyarrow.**",
+    "redis.**",
+    "safetensors.**",
+    "streaming.**",
+    "tensordict._version",
+    "tqdm.**",
+    "ucxx.**",
+    "zarr.**",
+]
 
-[[tool.mypy.overrides]]
-module = "torch.*"
-ignore_errors = true
-ignore_missing_imports = true
-
-[[tool.mypy.overrides]]
-module = "torchvision.*"
-ignore_errors = true
-ignore_missing_imports = true
-
-[[tool.mypy.overrides]]
-module = "numpy.*"
-ignore_missing_imports = true
-
-[[tool.mypy.overrides]]
-module = "scipy.*"
-ignore_missing_imports = true
+[[tool.ty.overrides]]
+# The decorators of these methods (_make_dtype_promotion, _unlock_and_set,
+# _fallback, ...) build the method without calling its body, so the bodies
+# are left empty.
+include = ["tensordict/_base/device.py", "tensordict/nn/params.py"]
+rules = { empty-body = "ignore" }

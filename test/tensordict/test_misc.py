@@ -7,11 +7,8 @@ from __future__ import annotations
 import argparse
 import contextlib
 import gc
-import importlib.util
 import json
 import os
-import platform
-import sys
 import sysconfig
 import warnings
 
@@ -46,22 +43,16 @@ from tensordict.utils import (
 from torch.func import hessian, jacfwd, jacrev
 
 if os.getenv("PYTORCH_TEST_FBCODE"):
-    IS_FB = True
     from pytorch.tensordict.test._utils_internal import (
         get_available_devices,
-        is_npu_available,
         legacy_lazy_mode,
     )
 else:
-    IS_FB = False
     from _utils_internal import (
         get_available_devices,
-        is_npu_available,
         legacy_lazy_mode,
     )
 
-
-_has_streaming = importlib.util.find_spec("streaming", None) is not None
 
 try:
     import h5py  # noqa
@@ -69,15 +60,6 @@ try:
     _has_h5py = True
 except ImportError:
     _has_h5py = False
-
-_has_onnx = importlib.util.find_spec("onnxruntime", None) is not None
-
-PYTORCH_TEST_FBCODE = os.getenv("PYTORCH_TEST_FBCODE")
-
-_IS_OSX = platform.system() == "Darwin"
-_IS_WINDOWS = sys.platform == "win32"
-
-TD_BATCH_SIZE = 4
 
 # Capture all warnings
 pytestmark = [
@@ -101,22 +83,10 @@ pytestmark = [
         "ignore:Lazy modules are a new feature under heavy development so changes to the API or functionality"
     ),
     pytest.mark.filterwarnings(
-        "ignore:The content of the stacked NonTensorData objects matched in value but not identity"
-    ),
-    pytest.mark.filterwarnings(
         "ignore:No PYTORCH_KERNEL_CACHE_PATH or HOME environment variable set"
     ),
     pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning"),
 ]
-
-mp_ctx = "spawn"
-cur_device = "cpu"
-npu_device_count = 0
-if torch.cuda.is_available():
-    cur_device = "cuda"
-elif is_npu_available():
-    cur_device = "npu"
-    npu_device_count = torch.npu.device_count()
 
 
 class TestPointwiseOps:
@@ -1288,6 +1258,135 @@ class TestPointwiseOps:
             assert all((member["x"] == 1).all() for member in members)
         assert (nested["a"] == 1).all()
 
+    @staticmethod
+    def _typed_lazy_stack(kind, sizes, wrappers, tmp_path):
+        # #3392: a lazy stack of the given kind of members, whose leaves x
+        # (and y) have the last dimension in sizes and hold 2.0, under
+        # wrappers TypedTensorDicts. Returns the wrapper, the members that
+        # hold the leaves with their keys and shapes, and the keys that only
+        # one member holds.
+        class TypedX(TypedTensorDict):
+            x: torch.Tensor
+
+        class TypedXY(TypedTensorDict):
+            x: torch.Tensor
+            y: torch.Tensor
+
+        cls, fields = (TypedXY, ["x", "y"]) if kind == "two_fields" else (TypedX, ["x"])
+        leaves = []
+        exclusive = set()
+
+        def member(i):
+            td = TensorDict(
+                {field: torch.full((2, 3, i), 2.0) for field in fields},
+                batch_size=[2],
+            )
+            if kind == "extra_keys":
+                key = f"e{len(leaves)}"
+                td[key] = torch.full((2, 3), 2.0)
+                exclusive.add(key)
+            elif kind == "nested":
+                td["n"] = TensorDict(z=torch.full((2, 3, i), 2.0), batch_size=[2, 3])
+            elif kind == "memmap":
+                td = td.memmap(tmp_path / str(len(leaves)))
+            elif kind == "h5":
+                td = PersistentTensorDict.from_dict(
+                    td, filename=str(tmp_path / f"{len(leaves)}.h5")
+                )
+            leaves.append((td, {key: td[key].shape for key in td.keys(True, True)}))
+            return td
+
+        if kind == "stack_of_stacks":
+            members = [
+                LazyStackedTensorDict(member(i), member(i), stack_dim=1) for i in sizes
+            ]
+        else:
+            members = [member(i) for i in sizes]
+        stack = LazyStackedTensorDict(*members, stack_dim=1)
+        if kind == "locked":
+            stack.lock_()
+        td = stack
+        for _ in range(wrappers):
+            td = cls.from_tensordict(td)
+        return td, leaves, exclusive
+
+    _typed_lazy_kinds = [
+        "dense",
+        "locked",
+        "memmap",
+        pytest.param(
+            "h5",
+            marks=pytest.mark.skipif(not _has_h5py, reason="h5py not available"),
+        ),
+        "two_fields",
+        "extra_keys",
+        "nested",
+        "stack_of_stacks",
+    ]
+
+    @pytest.mark.parametrize(
+        "op,args,expected",
+        [
+            ("add_", ("other",), 5.0),
+            ("sub_", ("other",), -1.0),
+            ("mul_", ("other",), 6.0),
+            ("pow_", (2,), 4.0),
+            ("lerp_", ("other", 0.5), 2.5),
+            ("zero_", (), 0.0),
+        ],
+    )
+    @pytest.mark.parametrize("wrappers", [1, 2, 3])
+    @pytest.mark.parametrize("sizes", [(1, 2, 3), (2, 2, 2)], ids=["hetero", "same"])
+    @pytest.mark.parametrize("kind", _typed_lazy_kinds)
+    def test_inplace_typed_lazy_keys(
+        self, op, args, expected, wrappers, sizes, kind, tmp_path
+    ):
+        # #3392: a TypedTensorDict that wraps another one over a lazy stack
+        # wrote entries such as ("0", "x") into every member, or raised
+        # partway through the write, whether or not the members differ in
+        # shape. Each member keeps only its own keys, with any number of
+        # wrappers, for every kind of member and for the in-place methods
+        # that read copies of the leaves: unary, binary with a tensor
+        # operand, and ternary. The keys that only one member holds are left
+        # unchanged, as with one wrapper (#2739).
+        td, leaves, exclusive = self._typed_lazy_stack(kind, sizes, wrappers, tmp_path)
+        other = torch.full(td.batch_size, 3.0)
+        args = [other if arg == "other" else arg for arg in args]
+        assert getattr(td, op)(*args) is td
+        for leaf, shapes in leaves:
+            assert sorted(leaf.keys(True, True), key=str) == sorted(shapes, key=str)
+            for key, shape in shapes.items():
+                assert leaf[key].shape == shape
+                assert (leaf[key] == (2.0 if key in exclusive else expected)).all()
+
+    @pytest.mark.parametrize("op", ["update_", "update_keys", "copy_"])
+    @pytest.mark.parametrize("wrappers", [0, 1, 2, 3])
+    @pytest.mark.parametrize("sizes", [(1, 2, 3), (2, 2, 2)], ids=["hetero", "same"])
+    @pytest.mark.parametrize("kind", _typed_lazy_kinds)
+    def test_update_typed_lazy_keys(self, op, wrappers, sizes, kind, tmp_path):
+        # #3392: update_ and copy_ on a TypedTensorDict that wraps another
+        # one over a lazy stack wrote entries such as ("0", "x") into every
+        # member, raised partway through the write, or, with keys_to_update,
+        # left the values unchanged. Each member keeps only its own keys and
+        # takes the new values, with no wrapper, one, or more. Through a
+        # wrapper, the keys that only one member holds are left unchanged
+        # (#2739).
+        td, leaves, exclusive = self._typed_lazy_stack(kind, sizes, wrappers, tmp_path)
+        other = td.clone().apply(lambda x: torch.full_like(x, 3.0))
+        if op == "update_keys":
+            updated = {"x"}
+            assert td.update_(other, keys_to_update=["x"]) is td
+        else:
+            updated = {key for _, shapes in leaves for key in shapes}
+            if wrappers:
+                updated -= exclusive
+            assert getattr(td, op)(other) is td
+        for leaf, shapes in leaves:
+            assert sorted(leaf.keys(True, True), key=str) == sorted(shapes, key=str)
+            for key, shape in shapes.items():
+                assert leaf[key].shape == shape
+                assert (leaf[key] == (3.0 if key in updated else 2.0)).all()
+
 
 @pytest.mark.parametrize(
     "batch_size,feature_size",
@@ -1717,7 +1816,8 @@ class TestSubclassing:
 
 class TestLikeConstructors:
     @pytest.fixture(scope="module")
-    def td(self):
+    @classmethod
+    def td(cls):
         yield TensorDict(
             a=torch.randn(3, 4),
             b=TensorDict(c=torch.randint(10, (3, 4, 5)), batch_size=(3, 4)),
@@ -2188,7 +2288,12 @@ class TestMemmap:
         assert len(caught) == 1
         assert caught[0].category is UserWarning
         assert caught[0].filename == __file__
-        loaded = load(tmp_path / f"unbatched.{fmt}")
+        with warnings.catch_warnings():
+            # #3263: from_h5 warns that 0.17 restores the stored batch sizes
+            warnings.filterwarnings(
+                "ignore", "This h5 file stores the batch sizes", FutureWarning
+            )
+            loaded = load(tmp_path / f"unbatched.{fmt}")
         for key in ("u", ("nested", "v")):
             assert not isinstance(loaded.get(key), UnbatchedTensor)
             torch.testing.assert_close(loaded.get(key), data)

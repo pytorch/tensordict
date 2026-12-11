@@ -10,9 +10,7 @@ import html
 import importlib.util
 import io
 import os
-import platform
 import re
-import sys
 import warnings
 
 import pytest
@@ -23,6 +21,7 @@ from tensordict import (
     LazyStackedTensorDict,
     NonTensorData,
     NonTensorStack,
+    PersistentTensorDict,
     set_printoptions,
     TensorClass,
     tensorclass,
@@ -52,24 +51,14 @@ else:
     from test_conformance import _CONTAINERS
 
 
-_has_streaming = importlib.util.find_spec("streaming", None) is not None
 _has_ipython = importlib.util.find_spec("IPython", None) is not None
 
 try:
-    import h5py  # noqa
+    import h5py
 
     _has_h5py = True
 except ImportError:
     _has_h5py = False
-
-_has_onnx = importlib.util.find_spec("onnxruntime", None) is not None
-
-PYTORCH_TEST_FBCODE = os.getenv("PYTORCH_TEST_FBCODE")
-
-_IS_OSX = platform.system() == "Darwin"
-_IS_WINDOWS = sys.platform == "win32"
-
-TD_BATCH_SIZE = 4
 
 # Capture all warnings
 pytestmark = [
@@ -93,21 +82,13 @@ pytestmark = [
         "ignore:Lazy modules are a new feature under heavy development so changes to the API or functionality"
     ),
     pytest.mark.filterwarnings(
-        "ignore:The content of the stacked NonTensorData objects matched in value but not identity"
-    ),
-    pytest.mark.filterwarnings(
         "ignore:No PYTORCH_KERNEL_CACHE_PATH or HOME environment variable set"
     ),
     pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning"),
 ]
 
-mp_ctx = "spawn"
-cur_device = "cpu"
 npu_device_count = 0
-if torch.cuda.is_available():
-    cur_device = "cuda"
-elif is_npu_available():
-    cur_device = "npu"
+if not torch.cuda.is_available() and is_npu_available():
     npu_device_count = torch.npu.device_count()
 
 
@@ -385,7 +366,7 @@ class TestTensorDictRepr:
 
     def test_repr_memmap(self, device, dtype):
         tensordict = self.memmap_td(device, dtype)
-        # tensor_device = device if device else tensordict["a"].device  # noqa: F841
+        # tensor_device = device if device else tensordict["a"].device
         expected = f"""TensorDict(
     fields={{
         a: MemoryMappedTensor(shape=torch.Size([4, 3, 2, 1, 5]), device=cpu, dtype={dtype}, is_shared=False)}},
@@ -873,7 +854,7 @@ class TestSetPrintoptions:
         with set_printoptions(verbose=True):
             td = TensorDict({"a": torch.randn(3, 4)})
             after = get_printoptions()
-            repr(td)  # noqa
+            repr(td)
         assert before == after
 
     def test_verbose_false_restores(self):
@@ -1930,11 +1911,7 @@ _PRINT_XFAILS = {
     **{
         (case, mode): "#3257: detailed printing reads every leaf of an h5 or zarr file"
         for case in (
-            "td_h5",
-            "h5",
-            "h5_in_td",
             "h5_non_tensor",
-            "zarr",
             "zarr_non_tensor",
         )
         for mode in _DETAILED_MODES
@@ -1942,16 +1919,6 @@ _PRINT_XFAILS = {
     ("h5_non_tensor", "plain"): (
         "#3257: printing an h5 string leaf emits the h5 string FutureWarning"
     ),
-    ("memmap_lazy", "detailed_all_flags"): (
-        "#3257: detailed printing of a lazy stack stacks its leaves"
-    ),
-    **{
-        ("unbatched_lazy", mode): (
-            "#3257: detailed printing of a lazy stack stacks its UnbatchedTensor "
-            "leaves, which warns"
-        )
-        for mode in (*_DETAILED_MODES, "plain")
-    },
 }
 
 
@@ -2145,6 +2112,126 @@ class TestPrintEveryContainer:
             )
         assert not failures, f"printing {case} with {_PRINT_MODES[mode]}: {failures}"
 
+    @pytest.mark.parametrize("grad", [True, False], ids=["grad", "no_grad"])
+    @pytest.mark.parametrize("mode", list(_PRINT_MODES))
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "h5",
+            "zarr",
+            "td_h5",
+            "h5_in_td",
+            "h5_lazy",
+            "zarr_lazy",
+            "memmap_lazy",
+            "unbatched_lazy",
+            "grad_lazy",
+            "channels_last_lazy",
+            "h5_het_lazy",
+        ],
+    )
+    def test_print_from_metadata(self, case, mode, grad, tmp_path, _backend_reads):
+        # #3257: the tensor leaves of h5 and zarr files and of lazy stacks
+        # print as the same data in memory does, without reading the files,
+        # stacking the leaves or warning; plain=True reads the values.
+        def lazy_of_files(backend):
+            members = []
+            for name in ("a", "b"):
+                (tmp_path / name).mkdir()
+                members.append(_make_print_case(backend, tmp_path / name))
+            return LazyStackedTensorDict(*members)
+
+        if case in ("td_h5", "h5_het_lazy") and not _has_h5py:
+            pytest.skip("h5py is not installed")
+        # the same data in memory, for a lazy stack that cannot be stacked
+        expected_obj = None
+        if case == "h5_het_lazy":
+            # the members' leaves differ in shape, and the first is a file
+            members = [
+                TensorDict(a=torch.zeros(3, 2), b=torch.arange(3), batch_size=[3]),
+                TensorDict(a=torch.zeros(3, 5), b=torch.arange(3), batch_size=[3]),
+            ]
+            expected_obj = LazyStackedTensorDict(*members)
+            obj = LazyStackedTensorDict(
+                members[0].to_h5(tmp_path / "a.h5"), members[1].clone()
+            )
+        elif case.endswith("_lazy") and case.split("_")[0] in ("h5", "zarr"):
+            obj = lazy_of_files(case.split("_")[0])
+        elif case == "channels_last_lazy":
+            # stacking channels_last tensors keeps their memory format
+            t = torch.zeros(2, 3, 4, 5).to(memory_format=torch.channels_last)
+            obj = LazyStackedTensorDict(TensorDict(a=t), TensorDict(a=t.clone()))
+            # contiguous() would make the stacked leaf contiguous
+            expected_obj = TensorDict(a=obj.get("a"), batch_size=[2])
+        elif case == "grad_lazy":
+            obj = LazyStackedTensorDict(
+                TensorDict(a=torch.zeros(3, requires_grad=True), b=torch.zeros(3)),
+                TensorDict(a=torch.zeros(3), b=torch.zeros(3, dtype=torch.float64)),
+            )
+        else:
+            obj = _make_print_case(case, tmp_path)
+        leaf_reads = _LeafReads()
+        _backend_reads.clear()
+        with (
+            torch.set_grad_enabled(grad),
+            set_printoptions(**_PRINT_MODES[mode]),
+            warnings.catch_warnings(record=True) as caught,
+        ):
+            warnings.simplefilter("always")
+            with leaf_reads:
+                out = repr(obj)
+            reads = list(_backend_reads)
+            # the same data in memory, with the leaves of lazy stacks stacked
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                if expected_obj is None:
+                    expected_obj = obj.contiguous()
+                expected = repr(expected_obj)
+        assert not caught, [str(w.message) for w in caught]
+        if mode != "plain":
+            assert not reads, reads
+        # the contiguity of a stack of non-contiguous members needs the stack
+        stacks = mode == "plain" or (
+            case == "channels_last_lazy"
+            and _PRINT_MODES[mode].get("show_is_contiguous", False)
+        )
+        if not stacks:
+            assert "stack" not in leaf_reads.calls, leaf_reads.calls
+
+        def leaves(text):
+            # "a: Tensor(...)" in the detailed display, "a: f32[2]" in the
+            # compact one
+            detailed = re.findall(
+                r"(\w+): ((?:Unbatched)?Tensor\((?:[^()]|\([^()]*\))*\))", text
+            )
+            compact = re.findall(r"(\w+): (\w*\[[-\d,]*\])", text)
+            return sorted(detailed + compact)
+
+        assert leaves(out), out
+        assert leaves(out) == leaves(expected), f"{out}\n!=\n{expected}"
+
+    @pytest.mark.parametrize("mode", _DETAILED_MODES)
+    @pytest.mark.parametrize("case", ["h5_non_tensor", "zarr_non_tensor"])
+    def test_print_reads_non_tensor_values(self, case, mode, tmp_path, _backend_reads):
+        # #3257: the detailed display reads the non-tensor leaves of an h5 or
+        # zarr file to print their values, as it prints them on every
+        # container, and reads none of its tensor leaves
+        obj = _make_print_case(case, tmp_path)
+        _backend_reads.clear()
+        with set_printoptions(**_PRINT_MODES[mode]), warnings.catch_warnings():
+            # reading a string of an h5 file warns about its future type
+            warnings.filterwarnings(
+                "ignore", "The h5 backend of PersistentTensorDict reads the string"
+            )
+            out = repr(obj)
+        backend = "_H5Backend" if case.startswith("h5") else "_ZarrBackend"
+        assert sorted(set(_backend_reads)) == [
+            f"{backend}.read_non_tensor(/s)",
+            f"{backend}.read_non_tensor_stack(/nested/t)",
+        ]
+        assert re.search(r"s: NonTensorData\(data=(b'text'|text),", out), out
+        assert "t: NonTensorStack(\n" in out and "['x', 'y', 'z']" in out, out
+
     @pytest.mark.parametrize(
         "case",
         [
@@ -2189,6 +2276,164 @@ class TestPrintEveryContainer:
         assert "<script" not in out, (
             f"the HTML of {case} does not escape {script!r}: {out}"
         )
+
+    @pytest.mark.parametrize("mode", [mode for mode in _PRINT_MODES if mode != "plain"])
+    @pytest.mark.parametrize(
+        "index",
+        [
+            "int",
+            "neg_int",
+            "slice_step",
+            "tuple",
+            "ellipsis",
+            "mask",
+            "long",
+            "none",
+            "view_of_view",
+            "nested",
+            "in_td",
+        ],
+    )
+    @pytest.mark.parametrize("non_tensor", [False, True], ids=["tensors", "non_tensor"])
+    @pytest.mark.parametrize("backend", ["h5", "zarr"])
+    def test_print_view_from_metadata(
+        self, backend, non_tensor, index, mode, tmp_path, _backend_reads, monkeypatch
+    ):
+        # #3403: an indexed view of an h5 or zarr file, such as h5[0], prints
+        # its tensor leaves from the metadata, with the text that reading
+        # them gives. The non-tensor entries are read, as on the file itself.
+        if backend == "zarr" and mode == "insertion_order":
+            pytest.skip("a zarr file lists its keys in a different order each time")
+        name = f"{backend}_non_tensor" if non_tensor else backend
+        obj = _make_print_case(name, tmp_path)
+        views = {
+            "int": lambda: obj[0],
+            "neg_int": lambda: obj[-1],
+            "slice_step": lambda: obj[::2],
+            "tuple": lambda: obj[(slice(1, None),)],
+            "ellipsis": lambda: obj[..., 1],
+            "mask": lambda: obj[torch.tensor([True, False, True])],
+            "long": lambda: obj[torch.tensor([2, 0])],
+            "none": lambda: obj[None],
+            "view_of_view": lambda: obj[1:][0],
+            "nested": lambda: obj[0]["nested"],
+            "in_td": lambda: TensorDict(f=obj, batch_size=[3])[1],
+        }
+        view = views[index]()
+
+        def print_view():
+            _backend_reads.clear()
+            with (
+                set_printoptions(**_PRINT_MODES[mode]),
+                warnings.catch_warnings(),
+            ):
+                # reading a string of an h5 file warns about its future type
+                warnings.simplefilter("ignore", FutureWarning)
+                text = repr(view), str(view)
+            return text, list(_backend_reads)
+
+        out, reads = print_view()
+        # the text that reading the leaves gives
+        monkeypatch.setattr(
+            "tensordict.utils._viewed_file", lambda td: None, raising=False
+        )
+        expected, expected_reads = print_view()
+        assert out == expected
+        assert "Tensor" in out[0] or "[" in out[0], out[0]
+
+        def non_tensor_reads(reads):
+            # sorted: a zarr file lists its keys in a different order each time
+            return sorted(
+                read for read in reads if read.endswith(("(/s)", "(/nested/t)"))
+            )
+
+        # the indices that read the leaves when the print shows whether they
+        # are contiguous or views, or their storage size
+        reads_tensors = mode == "detailed_all_flags" and index in (
+            "mask",
+            "long",
+            "none",
+            "view_of_view",
+        )
+        if not reads_tensors:
+            assert sorted(reads) == non_tensor_reads(reads), reads
+        assert non_tensor_reads(reads) == non_tensor_reads(expected_reads)
+        assert any(read not in non_tensor_reads(reads) for read in expected_reads)
+
+    @pytest.mark.skipif(not _has_h5py, reason="h5py is not installed")
+    def test_print_h5_enum_as_non_tensor(self, tmp_path):
+        # an h5 enum dataset, written by another tool, has an integer dtype
+        # but reads as NonTensorData: it prints as the data in memory does
+        path = tmp_path / "enum.h5"
+        with h5py.File(path, "w") as file:
+            file.create_dataset(
+                "x",
+                data=[0, 1, 0],
+                dtype=h5py.enum_dtype({"A": 0, "B": 1}, basetype="i1"),
+            )
+        td = PersistentTensorDict.from_h5(path, batch_size=[3])
+
+        def entry(obj):
+            return [line.strip() for line in repr(obj).splitlines() if "x:" in line]
+
+        with set_printoptions(compact=False):
+            assert entry(td) == entry(td.to_tensordict())
+            assert entry(td[0]) == entry(td[0].to_tensordict())
+            lazy = LazyStackedTensorDict(td, td)
+            in_memory = LazyStackedTensorDict(td.to_tensordict(), td.to_tensordict())
+            assert entry(lazy) == entry(in_memory)
+        assert "x: NonTensorData(" in entry(td)[0]
+        assert "x: NonTensorStack(" in entry(lazy)[0]
+        # the compact display
+        fields = repr(td[0].to_tensordict()).split("fields=")[1]
+        assert repr(td[0]).split("fields=")[1] == fields
+
+    @pytest.mark.skipif(not _has_h5py, reason="h5py is not installed")
+    def test_print_h5_uint64_element_view(self, tmp_path):
+        # h5[0] of a uint64 dataset reads the dataset in full and indexes it:
+        # the print says so
+        td = TensorDict(
+            x=torch.tensor([0, 1, 2], dtype=torch.uint64), batch_size=[3]
+        ).to_h5(tmp_path / "u64.h5")
+        view = td[0]
+        x = view.get("x")
+        with set_printoptions(
+            compact=False,
+            show_is_contiguous=True,
+            show_is_view=True,
+            show_storage_size=True,
+        ):
+            out = repr(view)
+        assert (
+            f"is_contiguous={x.is_contiguous()}, is_view={x._is_view()}, "
+            f"storage_size={x.untyped_storage().nbytes()})"
+        ) in out, out
+
+    @pytest.mark.skipif(not _has_h5py, reason="h5py is not installed")
+    def test_print_lazy_stack_of_h5_views_reads_strings_once(
+        self, tmp_path, _backend_reads, monkeypatch
+    ):
+        # a view of a file holds no UnbatchedTensor, so printing a lazy stack
+        # of views does not read its string entries to look for one
+        td = TensorDict(a=torch.zeros(3), s="text", batch_size=[3]).to_h5(
+            tmp_path / "s.h5"
+        )
+        lazy = LazyStackedTensorDict(td[0], td[1])
+
+        def print_lazy():
+            _backend_reads.clear()
+            with set_printoptions(compact=False), warnings.catch_warnings():
+                # reading a string of an h5 file warns about its future type
+                warnings.simplefilter("ignore", FutureWarning)
+                text = repr(lazy)
+            return text, [read for read in _backend_reads if read.endswith("(/s)")]
+
+        out, reads = print_lazy()
+        monkeypatch.setattr("tensordict.utils._unbatched_leaf", lambda td, key: None)
+        expected, expected_reads = print_lazy()
+        assert out == expected
+        assert reads, out
+        assert len(reads) == len(expected_reads), (reads, expected_reads)
 
 
 if __name__ == "__main__":

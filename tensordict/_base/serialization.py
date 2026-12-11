@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import collections
 import concurrent.futures
+import itertools
 import json
 import os.path
 import shutil
@@ -31,6 +32,7 @@ from tensordict._archive import (
     _ArchivePath,
     _make_archive_like,
     _save_as_archive,
+    _td_method,
     is_memmap_archive,
     TENSORDICT_ARCHIVE_SUFFIX,
 )
@@ -39,6 +41,7 @@ from tensordict._nestedkey import NestedKey
 from tensordict._td_memmap import _class_id
 from tensordict.base import (
     _default_is_leaf,
+    _is_leaf_nontensor,
     _is_tensor_collection,
     _load_metadata,
     _NESTED_TENSORS_AS_LISTS_NONTENSOR,
@@ -222,6 +225,16 @@ def _writes_state_dict_metadata(td, key: tuple[str, ...]) -> bool:
     )
 
 
+def _valueless_level_metadata(td, key: tuple[str, ...]) -> dict | None:
+    """Returns the ``_metadata`` entry that ``state_dict`` writes for the level ``key`` of ``td`` (``()`` for ``td``), or ``None`` if the level holds a tensor or non-tensor data."""
+    level = td.get(key) if key else td
+    if _is_non_tensor(type(level)):
+        return None
+    for _ in level.keys(True, True, is_leaf=_is_leaf_nontensor):
+        return None
+    return level.state_dict(flatten=False)._metadata[""]
+
+
 def _flat_state_dict_entries(td, key: str):
     """Yields the nested key of ``key`` and of each entry below it, with ``True`` for a leaf.
 
@@ -319,6 +332,11 @@ def _check_flat_state_dict_keys(td, prefix: str) -> None:
                 continue
             if other and not _writes_state_dict_metadata(td, other):
                 seen[flat_key] = key
+                continue
+            # Two levels without values and with the same metadata write the
+            # same flat state dict (#3331)
+            metadata = _valueless_level_metadata(td, other)
+            if metadata is not None and metadata == _valueless_level_metadata(td, key):
                 continue
         conflicts = [k[0] if len(k) == 1 else k for k in (other, key)]
         raise KeyError(
@@ -562,7 +580,27 @@ class _Serialization:
                     inplace=not assign,
                 )
             else:
-                self.set(key, item, inplace=not assign)
+                retry = False
+                try:
+                    self.set(key, item, inplace=not assign)
+                except RuntimeError:
+                    # A leaf that requires grad (a parameter of from_module)
+                    # refuses the in-place copy under autograd, before
+                    # anything is written: copy into it without autograd, as
+                    # nn.Module does. Only the dict of a TensorDict is read,
+                    # as other tensordicts would read from disk or stack.
+                    leaves = getattr(self, "_tensordict", None)
+                    if (
+                        assign
+                        or not torch.is_grad_enabled()
+                        or not isinstance(leaves, dict)
+                        or not _is_leaf_requiring_grad(leaves.get(key))
+                    ):
+                        raise
+                    retry = True
+                if retry:
+                    with torch.no_grad():
+                        self.set(key, item, inplace=True)
         return self
 
     def is_memmap(self) -> bool:
@@ -595,9 +633,8 @@ class _Serialization:
             "is_locked": self._is_locked,
         }
 
-    # @cache  # noqa: B019
     def _reduce_vals_and_metadata(self, *, dtype=NO_DEFAULT, requires_metadata):
-        """Returns a nested dictionary of metadata, a flat Dict[NestedKey, Tensor] containing tensor data and a list of tensor sizes."""
+        """Returns a nested dictionary of metadata, a flat Dict[NestedKey, Tensor] containing tensor data, a list of tensor sizes, whether the leaves need padding, and the keys of the quantized leaves."""
         from tensordict.base import TensorDictBase
 
         if dtype is NO_DEFAULT:
@@ -630,6 +667,8 @@ class _Serialization:
 
         flat_size = []
         start = 0
+        # keys of the quantized leaves, which consolidate() rejects
+        quantized = []
 
         def add_single_value(
             value, key, metadata_dict, dtype, shape, flat_size, ragged_idx=None
@@ -649,7 +688,6 @@ class _Serialization:
                 leaf_metadata = [
                     _DTYPE_TO_STR_DTYPE[dtype],
                     list(shape),
-                    # _DEVICE2STRDEVICE[device],
                     start,
                     stop,
                     pad,
@@ -730,6 +768,8 @@ class _Serialization:
                 if value.layout is torch.jagged:
                     # Get the values
                     values = value._values
+                    if values.is_quantized:
+                        quantized.append(total_key)
                     shape = [v if isinstance(v, int) else -1 for v in values.shape]
                     # Get the offsets
                     offsets = value._offsets
@@ -785,6 +825,8 @@ class _Serialization:
                         "NST is not supported, please use layout=torch.jagged when building the nested tensor."
                     )
                 return
+            if value.is_quantized:
+                quantized.append(total_key)
             flat_key_values[total_key] = value
             add_single_value(
                 value,
@@ -792,7 +834,6 @@ class _Serialization:
                 metadata_dict,
                 value.dtype,
                 value.shape,
-                # value.device,
                 flat_size,
             )
 
@@ -804,7 +845,13 @@ class _Serialization:
             is_leaf=_NESTED_TENSORS_AS_LISTS_NONTENSOR,
             filter_empty=True,
         )
-        return metadata_dict, flat_key_values, flat_size, need_padding
+        if not is_compiling():
+            # assign calls itself, so it is in a reference cycle with its
+            # closure, which holds flat_key_values: break the cycle, or the
+            # leaves would stay alive until the garbage collector runs. Not
+            # under torch.compile, which cannot always trace this del.
+            del assign
+        return metadata_dict, flat_key_values, flat_size, need_padding, quantized
 
     def consolidate(
         self,
@@ -827,6 +874,11 @@ class _Serialization:
         :mod:`pickle`, :meth:`~.send` and :meth:`~.broadcast` move that block
         in one copy. The result is locked (see :ref:`keys-locking`): you can
         write into its leaves in place, but you cannot add or remove entries.
+        :func:`torch.save` saves the result, but not a tensordict made from
+        its views that is not consolidated and has leaves of more than one
+        dtype (an index, a ``select``, an unlocked copy): call ``clone()`` or
+        ``consolidate()`` on it first
+        (see :ref:`Consolidated files <saving-torch-save-views>`).
 
         If the tensordict is already consolidated, ``self`` is returned and
         the other arguments are ignored, except ``pin_memory=True``: a
@@ -849,11 +901,14 @@ class _Serialization:
             filename (str or Path, optional): a file to use as the storage. The
                 leaves are views into a memory map of the file, and the
                 metadata is written after them, so that
-                :meth:`~.from_consolidated` can read the file back. An
-                existing file is written in place, unless it is larger than
-                the new one and ``use_buffer=False``: it is then replaced by a
-                new file, and the tensordicts that map the old file keep their
-                data. Defaults to ``None``, which keeps the storage in memory.
+                :meth:`~.from_consolidated` can read the file back. With
+                ``use_buffer=False``, an existing file that is not empty is
+                replaced by a new file, and the tensordicts that map the old
+                file keep their data; its disk space is freed once none of
+                them maps it. With ``use_buffer=True``, or on Windows while the
+                file is open (for example mapped by a tensordict), the file
+                is written in place. Defaults to ``None``, which keeps the
+                storage in memory.
 
         Keyword Args:
             num_threads (int, optional): the number of threads that copy the
@@ -1011,6 +1066,7 @@ class _Serialization:
             flat_dict,
             flat_size,
             need_padding,
+            quantized,
         ) = self._reduce_vals_and_metadata(
             requires_metadata=filename is not None or metadata, dtype=None
         )
@@ -1042,7 +1098,14 @@ class _Serialization:
                 )
             suffix = len_metadata.numel() + metadata_dict_json.numel()
             if not use_buffer:
-                _replace_larger_file(filename, filesize + suffix)
+                if quantized:
+                    # raised here too, before the file is replaced
+                    raise NotImplementedError(
+                        f"Quantized tensors cannot be consolidated yet, but "
+                        f"{unravel_key(quantized[0])!r} is one. Store its "
+                        f"int_repr() or dequantize() instead."
+                    )
+                _replace_existing_file(filename)
                 total_storage = torch.from_file(
                     str(filename),
                     size=filesize + suffix,
@@ -1060,9 +1123,13 @@ class _Serialization:
             total_storage[-8:] = len_metadata
             total_storage[-8 - metadata_dict_json.numel() : -8] = metadata_dict_json
             storage = total_storage[:-suffix]
-            # assert len(storage.untyped_storage()) == filesize
 
-        offsets = torch.tensor([0] + flat_size).cumsum(0).tolist()
+        use_threads = (num_threads or 0) > 1 and (return_early or len(flat_dict) > 1)
+        if use_threads:
+            # torch 2.11 loses offsets if the graph breaks in the loop below
+            offsets = torch.tensor([0] + flat_size).cumsum(0).tolist()
+        else:
+            offsets = [0, *itertools.accumulate(flat_size)]
 
         def view_old_as_new(v, oldv):
             v = v.view(oldv.dtype)
@@ -1084,7 +1151,14 @@ class _Serialization:
                     "return_early=True is not supported with non_blocking=True in `consolidate`: "
                     "the storage cannot be synchronized once the copies are done."
                 )
-        use_threads = num_threads > 1 and (return_early or len(flat_dict) > 1)
+        if quantized and storage.device.type != "meta":
+            # torch ends the process when the bytes of a quantized tensor are
+            # copied (no bytes are copied into a meta storage)
+            raise NotImplementedError(
+                f"Quantized tensors cannot be consolidated yet, but "
+                f"{unravel_key(quantized[0])!r} is one. Store its int_repr() "
+                f"or dequantize() instead."
+            )
         if use_threads and filename is not None and not return_early:
             # Concurrent writes into a freshly created memory-mapped file are
             # dominated by page-fault and writeback contention and measure
@@ -1102,32 +1176,60 @@ class _Serialization:
                 # is cheap but GIL-bound, so running it inside the workers
                 # only adds contention. The workers then execute one fused,
                 # GIL-releasing copy per chunk.
+                # flat_views[idx] holds the pieces that make up leaf idx in
+                # the storage: its bytes and, if it needs any, its padding
                 flat_views = []
                 for idx, v in enumerate(values):
                     if v.is_nested:
-                        flat_views.append(None)
+                        flat_views.append(())
                         continue
                     stride = v.stride()
                     # reshape(-1) may return a view that is not stride-1,
-                    # e.g. for x[:, :1], which cannot be viewed as bytes
+                    # e.g. for x[:, :1], which cannot be viewed as bytes.
+                    # With a filename or return_early, a leaf with a storage
+                    # offset is copied first, as a leaf that needs padding
+                    # is below.
                     if (
                         (stride and stride[-1] != 1)
-                        or v.storage_offset()
+                        or (
+                            v.storage_offset()
+                            and (filename is not None or return_early or is_compiling())
+                        )
                         or not v.is_contiguous()
                     ):
                         v = v.clone(memory_format=torch.contiguous_format)
-                    flat_view = v.reshape(-1).view(torch.uint8)
+                    try:
+                        flat_view = v.reshape(-1).view(torch.uint8)
+                    except RuntimeError:
+                        # a conjugate or negative view cannot be viewed as bytes
+                        if not (v.is_conj() or v.is_neg()):
+                            raise
+                        v = v.resolve_conj().resolve_neg()
+                        flat_view = v.reshape(-1).view(torch.uint8)
                     pad = offsets[idx + 1] - offsets[idx] - flat_view.numel()
-                    if pad:
-                        flat_view = torch.cat([flat_view, flat_view.new_zeros(pad)])
-                    flat_views.append(flat_view)
+                    if not pad:
+                        flat_views.append((flat_view,))
+                    elif filename is not None or return_early or is_compiling():
+                        # A leaf can be a view of the file that is being
+                        # written. If that file could not be replaced, it
+                        # changes during the copies: this copy of the leaf
+                        # is made before. With return_early, it is made
+                        # before the caller gets the leaf back and can write
+                        # to it. Compiled calls keep their graph.
+                        flat_views.append(
+                            (torch.cat([flat_view, flat_view.new_zeros(pad)]),)
+                        )
+                    else:
+                        # the padding is its own piece: concatenating it to
+                        # the leaf would copy the leaf a second time
+                        flat_views.append((flat_view, flat_view.new_zeros(pad)))
 
                 def _copy_chunk(start_idx, stop_idx):
                     """Copies values[start_idx:stop_idx] into their storage slices."""
                     items = [
-                        flat_view
-                        for flat_view in flat_views[start_idx:stop_idx]
-                        if flat_view is not None
+                        piece
+                        for pieces in flat_views[start_idx:stop_idx]
+                        for piece in pieces
                     ]
                     if items:
                         torch.cat(
@@ -1153,7 +1255,15 @@ class _Serialization:
                             flat_view = flat_view.clone(
                                 memory_format=torch.contiguous_format
                             )
-                        flat_view = flat_view.view(torch.uint8)
+                        try:
+                            flat_view = flat_view.view(torch.uint8)
+                        except RuntimeError:
+                            # a conjugate or negative view cannot be viewed as bytes
+                            if not (flat_view.is_conj() or flat_view.is_neg()):
+                                raise
+                            flat_view = (
+                                flat_view.resolve_conj().resolve_neg().view(torch.uint8)
+                            )
                         start, stop = offsets[idx], offsets[idx + 1]
                         pad = stop - start - flat_view.numel()
                         storage[start : stop - pad].copy_(
@@ -1198,12 +1308,20 @@ class _Serialization:
 
             def _view_and_pad(tensor):
                 result = tensor.reshape(-1).view(torch.uint8)
-                # result must always have a multiple of 8 elements
+                # each leaf must take a multiple of 8 bytes of the storage
                 pad = 0
                 if need_padding:
                     pad = result.numel() % 8
                     if pad != 0:
-                        result = torch.cat([result, result.new_zeros(8 - pad)])
+                        pad = 8 - pad
+                        if filename is not None or is_compiling():
+                            # A leaf can be a view of the file that is being
+                            # written. If that file could not be replaced, it
+                            # changes during the final copy: this copy of the
+                            # leaf is made before. Compiled calls keep their
+                            # graph.
+                            result = torch.cat([result, result.new_zeros(pad)])
+                            pad = 0
                 return result, pad
 
             items = []
@@ -1218,12 +1336,24 @@ class _Serialization:
                         v = v.clone(memory_format=torch.contiguous_format)
                 elif (
                     (stride and stride[-1] != 1)
-                    or v.storage_offset()
+                    # with a filename, a leaf with a storage offset is copied
+                    # first, as a leaf that needs padding is below
+                    or (filename is not None and v.storage_offset())
                     or not v.is_contiguous()
                 ):
                     v = v.clone(memory_format=torch.contiguous_format)
-                v, pad = _view_and_pad(v)
+                try:
+                    v, pad = _view_and_pad(v)
+                except RuntimeError:
+                    # a conjugate or negative view cannot be viewed as bytes
+                    if not (v.is_conj() or v.is_neg()):
+                        raise
+                    v, pad = _view_and_pad(v.resolve_conj().resolve_neg())
                 items.append(v)
+                if pad:
+                    # the padding is its own item: concatenating it to the
+                    # leaf first would copy the leaf a second time
+                    items.append(v.new_zeros(pad))
             if non_blocking and (device is None or device.type != "cuda"):
                 # sync if needed
                 self._sync_all()
@@ -1280,7 +1410,7 @@ class _Serialization:
             self.clear_device_()
             device = None
         else:
-            device = None
+            device = self.device
         result = self._fast_apply(
             assign_val,
             named=True,
@@ -1298,9 +1428,6 @@ class _Serialization:
                     f.write(total_storage._handler.buffer)
             result._consolidated["filename"] = Path(filename).resolve()
             result._consolidated["file_id"] = _file_id(filename)
-            # with open(Path(filename).with_suffix(".json"), "wb") as f:
-            #     metadata_dict["size"] = filesize
-            #     f.write(json.dumps(metadata_dict))
         if consolidate_futures is not None:
             return TensorDictFuture(consolidate_futures, result)
         return result
@@ -1329,8 +1456,6 @@ class _Serialization:
             ...     print(loaded["b", "c"], loaded.is_consolidated())
             tensor([1., 1., 1.]) True
         """
-        # with open(Path(filename).with_suffix(".json"), "rb") as f:
-        #     metadata = json.loads(f.read())
         file = torch.from_file(
             str(filename),
             dtype=torch.uint8,
@@ -1410,6 +1535,16 @@ class _Serialization:
         The tensordict is then locked (see :ref:`keys-locking`): you can write
         into its leaves in place, but you cannot add, remove or replace an
         entry. Once it is unlocked, :meth:`~.is_memmap` returns ``False``.
+
+        An entry named ``"shape"``, ``"device"`` or ``"_type"``, at any depth,
+        is not restored by :meth:`~.load_memmap`, and writing it to a
+        directory warns (see :meth:`~.memmap`).
+
+        A view of a memory-mapped tensordict, such as a slice or a transpose,
+        written back to the directory that it maps can leave wrong data in
+        that directory, without an error. Pass ``atomic=True`` and
+        ``copy_existing=True``, which write a new directory first (not on
+        Windows), or write to another directory (see :meth:`~.memmap`).
 
         Args:
             prefix (str or Path, optional): the directory to write to.
@@ -1544,7 +1679,7 @@ class _Serialization:
                     future.result()
                 return result
             return TensorDictFuture(futures, result)
-        return self._memmap_(
+        result = self._memmap_(
             prefix=prefix,
             copy_existing=copy_existing,
             inplace=True,
@@ -1554,7 +1689,8 @@ class _Serialization:
             share_non_tensor=share_non_tensor,
             existsok=existsok,
             robust_key=robust_key,
-        ).lock_()
+        )
+        return _td_method(result, "lock_")()
 
     def save(
         self,
@@ -1575,6 +1711,10 @@ class _Serialization:
         ``existsok=True``. :meth:`~.memmap` documents the arguments in full.
         The tensordict is not changed. Read the files back with :meth:`~.load`.
         See :ref:`saving`.
+
+        An entry named ``"shape"``, ``"device"`` or ``"_type"``, at any depth,
+        is not restored by :meth:`~.load`, and saving it warns (see
+        :meth:`~.memmap`).
 
         Args:
             prefix (str or Path, optional): the directory where the tensordict
@@ -1629,7 +1769,7 @@ class _Serialization:
             ...     print((loaded == td).all())
             True
         """
-        return self.memmap(
+        return _td_method(self, "memmap")(
             prefix=prefix,
             copy_existing=copy_existing,
             num_threads=num_threads,
@@ -1771,6 +1911,22 @@ class _Serialization:
             :func:`~tensordict.unpack_memmap` convert between archives and
             directories.
 
+        .. note::
+            ``meta.json`` uses the names ``"shape"``, ``"device"`` and
+            ``"_type"`` for the batch size, the device and the type of each
+            level, so :meth:`~.load_memmap` does not restore an entry with
+            one of these names, at any depth. Saving such an entry warns.
+            For a directory, the tensordict returned here still holds the
+            entry, but an archive, which is read back, does not. Rename the
+            entry before saving to keep it.
+
+        .. note::
+            A view of a memory-mapped tensordict, such as ``td[1:]`` or a
+            transpose, written back to the directory that it maps can leave
+            wrong data in that directory, without an error. Pass
+            ``atomic=True`` and ``copy_existing=True``, which write a new
+            directory first (not on Windows), or write to another directory.
+
         Examples:
             >>> import os
             >>> import tempfile
@@ -1832,7 +1988,7 @@ class _Serialization:
                 )
             return _memmap_atomically(
                 prefix,
-                lambda path: self.memmap(
+                lambda path: _td_method(self, "memmap")(
                     path,
                     copy_existing=copy_existing,
                     num_threads=num_threads,
@@ -1865,7 +2021,7 @@ class _Serialization:
                 return result
             return TensorDictFuture(futures, result)
 
-        return self._memmap_(
+        result = self._memmap_(
             prefix=prefix,
             copy_existing=copy_existing,
             inplace=False,
@@ -1875,7 +2031,8 @@ class _Serialization:
             share_non_tensor=share_non_tensor,
             existsok=existsok,
             robust_key=robust_key,
-        ).lock_()
+        )
+        return _td_method(result, "lock_")()
 
     def memmap_like(
         self,
@@ -2015,7 +2172,9 @@ class _Serialization:
             # we create an empty copy of self
             # This is because calling MMapTensor.from_tensor(mmap_tensor) does nothing
             # if both are in filesystem
-            input = self.apply(_memmap_like_stand_in, named=True, nested_keys=True)
+            input = _td_method(self, "apply")(
+                _memmap_like_stand_in, named=True, nested_keys=True
+            )
             result = input._memmap_(
                 prefix=prefix,
                 copy_existing=copy_existing,
@@ -2035,8 +2194,10 @@ class _Serialization:
                 return result
             return TensorDictFuture(futures, result)
 
-        input = self.apply(_memmap_like_stand_in, named=True, nested_keys=True)
-        return input._memmap_(
+        input = _td_method(self, "apply")(
+            _memmap_like_stand_in, named=True, nested_keys=True
+        )
+        result = input._memmap_(
             prefix=prefix,
             copy_existing=copy_existing,
             inplace=False,
@@ -2046,7 +2207,8 @@ class _Serialization:
             share_non_tensor=share_non_tensor,
             existsok=existsok,
             robust_key=robust_key,
-        ).lock_()
+        )
+        return _td_method(result, "lock_")()
 
     def _wrap_archive_result(self, result: TensorDictBase) -> TensorDictBase:
         """Gives the result of an archive write the classes that a directory write returns (#3324).
@@ -2165,8 +2327,12 @@ class _Serialization:
                 Defaults to ``None``, which loads the whole tensordict.
             mode (str, optional): how the files are mapped. With ``"r"``, the
                 mapping is copy-on-write: in-place writes into the leaves stay
-                in memory, and the files do not change. With ``"r+"``, in-place
-                writes reach the files, and a file that the process cannot
+                in the memory of this process, and the files do not change.
+                For a directory, a pickled copy (a :mod:`multiprocessing`
+                queue, a spawned worker) or a :func:`torch.save` of the result
+                reads the files, without these writes: send or save
+                ``clone()`` to keep them. With ``"r+"``, in-place writes
+                reach the files, and a file that the process cannot
                 write raises a ``PermissionError``. Defaults to ``None``, which
                 maps an archive as with ``"r"``, and each file of a directory
                 as with ``"r+"`` if the process can write it, and as with
@@ -2588,6 +2754,12 @@ class _Serialization:
             out=out,
             checked=True,
         )
+        if not is_compiling():
+            # set_ calls itself, so it is in a reference cycle with its
+            # closure, which holds the new storage: break the cycle, or the
+            # storage would outlive the result until the garbage collector
+            # runs. Not under torch.compile, which cannot always trace this del.
+            del set_
         if inplace:
             # A lazy stack returns a new stack of its rebound tensordicts
             result = self
@@ -2601,6 +2773,9 @@ class _Serialization:
                 }
 
             result._consolidated["metadata"] = copy_dict(consolidated["metadata"])
+            if not is_compiling():
+                # copy_dict calls itself too
+                del copy_dict
         # Ensure the result remains locked to maintain consolidated state integrity
         result.lock_()
         if non_blocking in (False, None):
@@ -2673,19 +2848,21 @@ def _file_id(filename) -> tuple[int, int, int] | None:
     return stat.st_dev, stat.st_ino, stat.st_size
 
 
-def _replace_larger_file(filename, size: int) -> None:
-    """Puts an empty file at ``filename`` if the file there is larger than ``size`` bytes.
+def _replace_existing_file(filename) -> None:
+    """Puts an empty file at ``filename`` if the file there is not empty.
 
     ``torch.from_file`` does not shrink a file, so the footer written at the
-    end of the map would not be at the end of the file. A new file also
-    leaves the old one intact for the tensordicts that map it. A symlink
+    end of the map would not be at the end of a larger file. A new file also
+    leaves the old one intact for the tensordicts that map it: a source that
+    views it is read intact, and an older result cannot write its metadata
+    over the new file, whose id differs (#3197). A symlink
     keeps pointing at the new file. If the file cannot be replaced, for
     example on Windows while it is open, it is written in place as before.
     A file the caller cannot write is left as it is, so that writing to it
     fails as before instead of replacing it.
     """
     try:
-        if os.path.getsize(filename) <= size or not os.access(filename, os.W_OK):
+        if not os.path.getsize(filename) or not os.access(filename, os.W_OK):
             return
         target = os.path.realpath(filename)
         # A sibling is on the same file system, so a rename moves it into place.
@@ -2739,3 +2916,7 @@ def _update_consolidated_metadata(td, metadata: dict) -> None:
         ):
             continue
         _update_consolidated_metadata(get(key), value)
+
+
+def _is_leaf_requiring_grad(value) -> bool:
+    return isinstance(value, torch.Tensor) and value.requires_grad and value.is_leaf

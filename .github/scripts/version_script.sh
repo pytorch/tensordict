@@ -1,8 +1,8 @@
 #!/bin/bash
 
-# Read base version from version.txt (explicit absolute path)
-# This script is located at: .github/scripts/version_script.sh
-# The version.txt file is at: .github/scripts/version.txt
+# The base version must match version.txt; the Release workflow checks that it
+# does. The script cannot read version.txt: pytorch/test-infra appends it to a
+# temporary env file and sources that file from several directories.
 BASE_VERSION=0.15.0
 echo "Base version: $BASE_VERSION"
 
@@ -42,7 +42,7 @@ fi
 # Set CONDA_RUN if not set
 if [[ -z "${CONDA_RUN:-}" ]]; then
 
-    pip install --upgrade pip
+    pip install --upgrade "pip>=26.2.2" "certifi>=2026.10.23"
 
     # for orjson
     export UNSAFE_PYO3_BUILD_FREE_THREADED=1
@@ -53,7 +53,7 @@ if [[ -z "${CONDA_RUN:-}" ]]; then
 
 else
 
-    ${CONDA_RUN} pip install --upgrade pip
+    ${CONDA_RUN} pip install --upgrade "pip>=26.2.2" "certifi>=2026.10.23"
 
     # for orjson
     export UNSAFE_PYO3_BUILD_FREE_THREADED=1

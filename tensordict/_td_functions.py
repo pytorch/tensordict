@@ -11,9 +11,9 @@ from pathlib import Path
 from typing import Any, Sequence, TYPE_CHECKING
 
 import torch
-from tensordict._archive import _tensor_chunks
+from tensordict._archive import _td_method, _tensor_chunks
 from tensordict._nestedkey import NestedKey
-from tensordict._td_memmap import _memmap_filename
+from tensordict._td_memmap import _class_id, _memmap_filename
 from tensordict._tensorcollection import TensorCollection
 from tensordict._utils_key_json import json_dumps
 from tensordict.utils import is_non_tensor, is_tensorclass
@@ -654,11 +654,16 @@ def append_memmap(
     files behind as ``.meta.json.append.tmp`` files. They are all written
     before the first ``meta.json`` is replaced, and the top ``meta.json``,
     in the ``_tensordict`` subdirectory for a tensorclass, is replaced
-    first. If ``.meta.json.append.tmp`` is still in the top directory, no
-    ``meta.json`` was replaced: delete every temporary file, which may be
-    incomplete, and the directory holds the old rows. Otherwise, rename each
-    temporary file over the ``meta.json`` next to it, which completes the
-    append. Decide by this file, not by whether
+    first. The next ``append_memmap`` to the directory finds these files
+    first. If ``.meta.json.append.tmp`` is gone from the top directory and
+    every temporary file is the ``meta.json`` next to it with the number of
+    rows of the top ``meta.json``, it renames each one over the
+    ``meta.json`` next to it, which completes the killed append. Otherwise
+    no ``meta.json`` was replaced, the rollback of a failed append put the
+    old ones back, or the directory was saved again since the append was
+    killed: it deletes every temporary file, which may be incomplete or
+    stale, and the ``meta.json`` files stay as they are. To read the directory without appending, apply the same rule
+    yourself (see :ref:`saving`), and decide by these files, not by whether
     :func:`~tensordict.load_memmap` raises, which it doesn't for every tree.
     Each append maps the whole saved tree, as :func:`~tensordict.load_memmap`
     does, to read its structure, so many small appends to a save with many
@@ -714,6 +719,7 @@ def append_memmap(
         raise TypeError(
             f"rows must be a tensordict or a tensorclass, got {type(rows)}."
         )
+    _finish_killed_append(prefix)
     saved = load_memmap(prefix, allow_pickle=allow_pickle)
     if not saved.batch_dims or not rows.batch_dims:
         raise ValueError(
@@ -777,6 +783,74 @@ def append_memmap(
             else:
                 os.truncate(filename, size)
         raise
+
+
+def _finish_killed_append(prefix: Path) -> None:
+    """Finishes, or rolls back, an append_memmap that was killed midway.
+
+    A killed append leaves ``.meta.json.append.tmp`` files. They were all
+    complete before the top ``meta.json`` was replaced, which was replaced
+    first. If the top temporary file is gone and every temporary file is the
+    ``meta.json`` next to it with the number of rows of the top ``meta.json``,
+    rename each one over that ``meta.json``; otherwise delete every one.
+    """
+    import tensordict.base
+
+    tmp_name = ".meta.json.append.tmp"
+    leftovers = [
+        Path(root, tmp_name) for root, _, files in os.walk(prefix) if tmp_name in files
+    ]
+    if not leftovers or not (prefix / "meta.json").is_file():
+        return
+    # The top level is in _tensordict for a tensorclass, as in _check_append.
+    # Find the class as load_memmap does: a TensorDict can hold an entry
+    # named _tensordict.
+    with open(prefix / "meta.json", "rb") as f:
+        metadata = json.loads(f.read())
+    accepted_classes = tensordict.base._ACCEPTED_CLASSES
+    class_id = metadata.get("_class")
+    saved_cls = next(
+        (c for c in accepted_classes if class_id and _class_id(c) == class_id), None
+    ) or next((c for c in accepted_classes if str(c) == metadata.get("_type")), None)
+    if saved_cls is None:
+        # load_memmap cannot load it either, and raises.
+        return
+    top = prefix / "_tensordict" if is_tensorclass(saved_cls) else prefix
+    replaced = False
+    if not (top / tmp_name).exists():
+        # A rollback cut short can also delete the top temporary file and
+        # leave others over old meta.json files. Rename them only if the top
+        # meta.json already has their number of rows. A save over the
+        # directory keeps them too, next to new meta.json files: rename them
+        # only if each one is the meta.json next to it with new row counts.
+        try:
+            num_rows = json.loads((top / "meta.json").read_bytes())["shape"][0]
+            replaced = all(
+                json.loads(tmp_file.read_bytes())
+                == _with_num_rows(tmp_file.with_name("meta.json"), num_rows)
+                for tmp_file in leftovers
+            )
+        except (FileNotFoundError, LookupError, ValueError):
+            # An incomplete temporary file, a missing meta.json, or one with
+            # no batch dimension: nothing was replaced.
+            pass
+    if replaced:
+        for tmp_file in leftovers:
+            os.replace(tmp_file, tmp_file.with_name("meta.json"))
+    else:
+        # The top one last, so that a kill here leaves it for the next call.
+        for tmp_file in reversed(leftovers):
+            os.remove(tmp_file)
+
+
+def _with_num_rows(metadata_file: Path, num_rows: int) -> dict:
+    """Reads a ``meta.json`` with the numbers of rows that append_memmap sets."""
+    metadata = json.loads(metadata_file.read_bytes())
+    metadata["shape"][0] = num_rows
+    for entry in metadata.values():
+        if isinstance(entry, dict) and "dtype" in entry and "shape" in entry:
+            entry["shape"][0] = num_rows
+    return metadata
 
 
 def _check_append(saved, rows, key, leaves, metadata_files) -> None:
@@ -962,7 +1036,7 @@ def save(
         True MemoryMappedTensor
 
     """
-    return data.memmap(
+    return _td_method(data, "memmap")(
         prefix=prefix,
         copy_existing=copy_existing,
         num_threads=num_threads,
@@ -1053,7 +1127,7 @@ def memmap(
         True
 
     """
-    return data.memmap(
+    return _td_method(data, "memmap")(
         prefix=prefix,
         copy_existing=copy_existing,
         num_threads=num_threads,

@@ -191,6 +191,18 @@ a large file by accident. To copy the file, pass ``copy_existing=True``:
   >>> TensorDict.load_memmap(root / "second")["a"]
   MemoryMappedTensor(1)
 
+A view of a loaded tensordict, such as ``td[1:]`` or a transpose, written
+back to the directory that it maps with ``memmap``, ``memmap_`` or ``save``
+can leave wrong data in that directory, without an error. Pass
+``atomic=True`` and ``copy_existing=True``, which write a new directory
+first (not on Windows), or write to another directory:
+
+  >>> _ = TensorDict({"a": torch.arange(4.0)}, batch_size=[4]).save(root / "trim")
+  >>> td = TensorDict.load_memmap(root / "trim")
+  >>> _ = td[1:].save(root / "trim", copy_existing=True, atomic=True)
+  >>> TensorDict.load_memmap(root / "trim")["a"]
+  MemoryMappedTensor([1., 2., 3.])
+
 Write to the files after you load them
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -216,6 +228,22 @@ the default mode changes the file:
   >>> _ = writer["a"].add_(1)
   >>> TensorDict.load_memmap(root / "data")["a"]
   MemoryMappedTensor([1., 1., 1.])
+
+In-place writes into a directory loaded with ``mode="r"`` stay in the memory
+of the process that made them. Pickling it, as :mod:`multiprocessing` queues
+and spawned ``DataLoader`` workers do, and :func:`torch.save` record the file
+names, so the copy reads the files and does not have these writes. To send or
+save the changed values, send ``td.clone()`` or ``td.consolidate()``, or save
+to a new directory with ``td.memmap(path, copy_existing=True)``:
+
+  >>> import pickle
+  >>> _ = TensorDict({"a": torch.zeros(3)}, batch_size=[3]).save(root / "cow")
+  >>> reader = TensorDict.load_memmap(root / "cow", mode="r")
+  >>> _ = reader["a"].add_(1)
+  >>> pickle.loads(pickle.dumps(reader))["a"]  # reads the file
+  MemoryMappedTensor([0., 0., 0.])
+  >>> pickle.loads(pickle.dumps(reader.clone()))["a"]
+  tensor([1., 1., 1.])
 
 If many nodes read the same files on a network file system, load with
 ``mode="r"``. On some of these file systems (for example Lustre), a page
@@ -263,20 +291,52 @@ A killed append can leave its new ``meta.json`` files behind, as
 writes every temporary file before it replaces any ``meta.json``, and it
 replaces the top one first: the one in the directory itself, or in its
 ``_tensordict`` subdirectory for a saved tensorclass. If
-``.meta.json.append.tmp`` is still there, no ``meta.json`` was replaced and
-the temporary files may be incomplete: delete every one of them, and the
-directory holds the old rows. Otherwise every temporary file is complete:
-rename each one over the ``meta.json`` next to it, which completes the
-append. Decide by this file, not by whether ``load_memmap`` raises, which
-it doesn't for every tree:
+``.meta.json.append.tmp`` is gone from the top directory and every
+temporary file is the ``meta.json`` next to it with the number of rows of
+the top ``meta.json`` (in its shape and in the shape of each of its
+leaves), the append got past its first replacement and every temporary
+file is complete: renaming each one over the ``meta.json`` next to it
+completes the append. Otherwise no ``meta.json`` was replaced, the rollback
+of a failed append put the old ones back, or the directory was saved again
+since the append was killed, and the temporary files may be incomplete or
+stale: they must all be deleted, and the ``meta.json`` files stay as they
+are.
+The next ``append_memmap`` to the directory applies this rule before it
+appends, so you can append again with no manual step.
+
+To read the directory without appending, apply the same rule yourself.
+Decide by these files, not by whether ``load_memmap`` raises, which it
+doesn't for every tree:
 
 .. code-block:: python
 
+    import json
     import os
 
     saved = root / "particles"  # or its "_tensordict" for a tensorclass
-    replaced = not (saved / ".meta.json.append.tmp").exists()
-    for tmp in saved.rglob(".meta.json.append.tmp"):
+    leftovers = list(saved.rglob(".meta.json.append.tmp"))
+
+    def with_num_rows(path, num_rows):
+        # The meta.json at path, with the numbers of rows an append sets.
+        metadata = json.loads(path.read_bytes())
+        metadata["shape"][0] = num_rows
+        for entry in metadata.values():
+            if isinstance(entry, dict) and {"dtype", "shape"} <= entry.keys():
+                entry["shape"][0] = num_rows
+        return metadata
+
+    try:
+        num_rows = json.loads((saved / "meta.json").read_bytes())["shape"][0]
+        replaced = not (saved / ".meta.json.append.tmp").exists() and all(
+            json.loads(tmp.read_bytes())
+            == with_num_rows(tmp.with_name("meta.json"), num_rows)
+            for tmp in leftovers
+        )
+    except (FileNotFoundError, LookupError, ValueError):
+        # An incomplete temporary file, a missing meta.json, or no batch
+        # dimension.
+        replaced = False
+    for tmp in leftovers:
         if replaced:
             os.replace(tmp, tmp.with_name("meta.json"))
         else:
@@ -423,6 +483,34 @@ The file keeps the batch sizes and names that the tensordict had when
   >>> graph_c.unlock_().is_consolidated()
   False
 
+.. _saving-torch-save-views:
+
+The leaves of a consolidated tensordict are views of one storage of bytes, and
+so are the leaves of a tensordict that ``load_memmap`` reads from a ``.tdz``
+archive. :func:`torch.save` saves a consolidated tensordict, but not a
+tensordict that holds these views, is not consolidated, and has leaves of more
+than one dtype: an index, a ``select``, a sub-tensordict, ``clone(False)``, an
+unlocked copy, or the archive load itself. It raises
+``RuntimeError: Cannot save multiple tensors or storages that view the same
+data as different types``. When the leaves that are saved have one dtype,
+``torch.save`` of a ``.tdz`` load, or of a tensordict made from its views (a
+``select`` of one entry of a mixed archive, for example), writes a file that
+:func:`torch.load` rejects with ``record size ... does not match expected
+size``. Both are limits of ``torch.save``. Call ``.clone()``
+or ``.consolidate()`` first. Pickle and
+:meth:`~tensordict.TensorDictBase.memmap` save these tensordicts as they are:
+
+  >>> batch_c = TensorDict(
+  ...     {"obs": torch.zeros(3, 4), "action": torch.zeros(3, dtype=torch.long)}, batch_size=[3]
+  ... ).consolidate()
+  >>> torch.save(batch_c[:2], root / "rows.pt")  # doctest: +ELLIPSIS
+  Traceback (most recent call last):
+  ...
+  RuntimeError: Cannot save multiple tensors or storages that view the same data as different types...
+  >>> torch.save(batch_c[:2].clone(), root / "rows.pt")
+  >>> torch.load(root / "rows.pt", weights_only=True).batch_size
+  torch.Size([2])
+
 A consolidated tensordict also pickles faster, because pickle gets one
 storage instead of one tensor for each leaf. In one measurement, pickling a
 tensordict with 1000 small leaves took 34 ms, and 0.3 ms once consolidated
@@ -524,10 +612,32 @@ tensorclass, allowlist the tensorclass:
   >>> td["date"]
   datetime.date(2024, 1, 1)
 
+To save a tensordict derived from a consolidated one, or loaded from a
+``.tdz`` archive, call ``.clone()`` or ``.consolidate()`` on it first (see
+:ref:`Consolidated files <saving-torch-save-views>`).
+
 ``weights_only=True`` cannot load a tensordict with
 :class:`~tensordict.MemoryMappedTensor` leaves. Save it with
 :meth:`~tensordict.TensorDictBase.save` and load it with
 :meth:`~tensordict.TensorDictBase.load_memmap` instead.
+
+From PyTorch 2.15, ``weights_only=True`` does not load nested tensors by
+default either. A tensordict with jagged leaves (``layout=torch.jagged``)
+that :func:`torch.save` wrote, and a file of its ``state_dict()``, stop with
+``Unsupported global: GLOBAL torch.nested._internal.nested_tensor._rebuild_njt``.
+A consolidated tensordict (see :meth:`~tensordict.TensorDictBase.consolidate`)
+with jagged leaves still loads. If the file comes from a source that you
+trust, allowlist the two names that the error messages give:
+
+.. code-block:: python
+
+    from torch.nested._internal.nested_tensor import NestedTensor, _rebuild_njt
+
+    with torch.serialization.safe_globals([_rebuild_njt, NestedTensor]):
+        td = torch.load(path, weights_only=True)
+
+For a nested tensor with the default ``torch.strided`` layout, allowlist
+``torch._utils._rebuild_nested_tensor`` instead.
 
 state_dict and load_state_dict
 ------------------------------
@@ -581,12 +691,19 @@ fields. The non-tensor fields are in ``_metadata``:
   >>> sd._metadata[""]["_non_tensor"]
   {'label': 'hello'}
 
+.. _safe-loading:
+
 Load data that you did not write
 --------------------------------
 
-Pickle can run any code when it loads a file. tensordict uses pickle in two
-places on disk: the ``other.pickle`` files of a saved directory or archive,
-and :func:`torch.save` files.
+Report suspected vulnerabilities through the private channel described in
+`SECURITY.md <https://github.com/pytorch/tensordict/blob/main/SECURITY.md>`_,
+not in a public issue.
+
+Pickle can run any code when it loads a file. For memory-mapped saves,
+tensordict uses ``other.pickle`` files in a directory or archive.
+:func:`torch.save` files and some Zarr non-tensor values also use pickle.
+Set the read policy explicitly rather than relying on a default.
 
 Non-tensor values, such as strings, are in
 :class:`~tensordict.NonTensorData` entries or in tensorclass fields (see
@@ -694,7 +811,52 @@ tensordict also protects the paths that it writes:
 Two other features unpickle what they receive: the Redis backend of
 :class:`~tensordict.store.TensorDictStore` (see :ref:`storage-redis`) and the
 metadata of the ``torch.distributed`` methods (see
-:ref:`distributed-collectives`).
+:ref:`distributed-collectives`). Treat Redis writers and distributed peers
+as trusted to execute code in the reading process. Restrict writer and peer
+access with authentication, authorization, network isolation and protected
+transport. File-loading options such as ``allow_pickle=False`` do not
+protect these channels.
+
+Disabling pickle, using ``weights_only=True``, or choosing safetensors does
+not isolate a parser or bound its memory, CPU or disk use. TensorDict archive
+size and CRC checks are not a global decompression-memory budget or proof
+of who wrote the data. For hostile inputs, use a separate, restricted
+process with resource limits and no secrets. Keep the libraries that parse
+the input patched.
+
+Optional compression and Parquet dependencies
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The following guidance was checked on October 27, 2026. Consult the linked
+advisories for updates; dependency version ranges alone do not establish
+which versions or native libraries are installed.
+
+- MosaicML streaming uses the Python ``Brotli`` package to decode
+  Brotli-compressed datasets. TensorDict's ``to_mds`` writes datasets;
+  reading them is delegated to streaming. Brotli is not a TensorDict core
+  dependency. For this integration, use ``Brotli>=1.2.1``; if you use
+  ``brotlicffi``, use ``brotlicffi>=1.2.1.0``. See the
+  `Brotli decoder advisory <https://github.com/advisories/GHSA-9v8h-qqgm-4m35>`_
+  and `Brotli 1.2.1 release <https://github.com/google/brotli/releases/tag/v1.2.1>`_.
+- Arrow uses a separate native Brotli decoder for Brotli-compressed Parquet.
+  Updating Python ``Brotli`` or ``brotlicffi`` does not update that decoder.
+  The `Arrow 26.0.0 source <https://github.com/apache/arrow/blob/apache-arrow-26.0.0/cpp/thirdparty/versions.txt#L61-L62>`_
+  pins bundled Brotli to 1.0.9; the
+  `upstream update issue <https://github.com/apache/arrow/issues/55165>`_
+  was still open on the date above. No patched PyPI Arrow release was
+  verified for this guidance. Verify the native decoder in your Arrow
+  distribution, or do not accept untrusted Brotli-compressed Parquet.
+  Source evidence is not an exploit test of each wheel; builds that link
+  system libraries can differ.
+- Separately, ``PyArrow>=14.0.1`` fixes the older Parquet/IPC deserialization
+  vulnerability `CVE-2023-47248 <https://github.com/advisories/GHSA-5wvp-7f3h-6wmm>`_.
+  Upgrade older PyArrow installations before reading untrusted data.
+  This version floor does not fix the October 2026 Brotli decoder issue
+  or make arbitrary Parquet input safe.
+
+TensorDict's own archives use stored, deflate, bzip2 or lzma entries, not
+Brotli. Their pickle controls and checks do not protect a separate streaming
+or Parquet reader.
 
 The directory layout
 --------------------
@@ -739,6 +901,14 @@ JSON cannot represent a ``set``, so ``save`` writes a ``set`` value to an
 ``other.pickle`` file. To load it, pass ``allow_pickle=True`` (see
 `Load data that you did not write`_). To keep the value in ``meta.json``,
 convert it to a list first.
+
+``meta.json`` uses the names ``"shape"``, ``"device"`` and ``"_type"`` for
+the batch size, the device and the type of its level, so ``load_memmap`` does
+not restore an entry with one of these names, at any depth. ``memmap``,
+``memmap_`` and ``save`` warn when they write such an entry. For a
+directory, the tensordict that they return still holds it; for a ``.tdz``
+archive, which they read back, it does not. Rename the entry before saving to
+keep it.
 
 Memory-mapped tensors
 ---------------------

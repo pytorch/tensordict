@@ -17,37 +17,26 @@ from tensordict._pytree import _register_td_node
 from tensordict._td import _StateFromSource, TensorDict
 from tensordict.base import (
     _is_tensor_collection,
-    _PACKAGE_DIR,
     _register_tensor_class,
     NO_DEFAULT,
     TensorDictBase,
 )
+from tensordict.tensorclass import dataclass_transform
 from tensordict.utils import (
     _as_context_manager,
     _cache_while_locked,
     _is_non_tensor,
     _is_tensorclass,
     _unravel_key_to_tuple,
+    _user_stacklevel,
 )
 from torch.compiler import is_compiling
-
-try:
-    # Python 3.11+ (PEP 681)
-    from typing import dataclass_transform
-except ImportError:
-
-    def dataclass_transform(*args, **kwargs):  # noqa: D103
-        def _identity(cls):
-            return cls
-
-        return _identity
-
 
 try:
     # Python 3.11+ (PEP 655)
     from typing import NotRequired
 except ImportError:
-    from typing_extensions import NotRequired  # noqa: F401
+    from typing_extensions import NotRequired
 
 __all__ = ["TypedTensorDict"]
 
@@ -136,7 +125,7 @@ def _resolve_own_hints(cls: type) -> dict[str, Any]:
     for name, ann in own_raw.items():
         if isinstance(ann, str):
             try:
-                resolved[name] = eval(ann, globalns, localns)  # noqa: S307
+                resolved[name] = eval(ann, globalns, localns)
             except Exception:
                 resolved[name] = ann
         else:
@@ -205,10 +194,6 @@ def _warn_missing_required(
     # Dynamo cannot trace warnings.warn: a compiled call stays silent.
     if not missing or is_compiling():
         return
-    # point to the first frame outside tensordict: the user's call
-    frame, stacklevel = sys._getframe(1), 2
-    while frame is not None and frame.f_code.co_filename.startswith(_PACKAGE_DIR):
-        frame, stacklevel = frame.f_back, stacklevel + 1
     warnings.warn(
         f"{call.format(cls.__name__)} returns an instance of {cls.__name__} that "
         f"misses the required field(s) {', '.join(sorted(missing))}. Starting "
@@ -216,7 +201,7 @@ def _warn_missing_required(
         f"that the constructor raises. Pass these fields, or {opt_out} to keep "
         "the instance without them.",
         FutureWarning,
-        stacklevel=stacklevel,
+        stacklevel=_user_stacklevel(),
     )
 
 
@@ -644,9 +629,16 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
     ``class State(TypedTensorDict, frozen=True)``. Subclasses inherit them.
 
     - ``shadow``: allows a field to have the name of a
-      :class:`~tensordict.TensorDictBase` attribute (``batch_size``,
+      :class:`~tensordict.TensorDictBase` attribute (``data``,
       ``sum``, ...), which it then hides. Without it, such a field raises an
-      ``AttributeError`` when the class is defined.
+      ``AttributeError`` when the class is defined. The field hides the
+      attribute from the methods of the object too, so a name that other
+      methods use does not work: a field ``keys`` breaks printing and
+      arithmetic. The constructor reads the keywords ``batch_size``,
+      ``device`` and ``names`` as its own arguments, so it cannot take a
+      field with one of these names by keyword. A field ``batch_size`` or
+      ``device`` also hides the batch size or the device, and breaks
+      :func:`torch.stack`.
     - ``frozen``: the constructor locks the instance.
 
     The ``autocast``, ``nocast`` and ``tensor_only`` options of
@@ -929,6 +921,10 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
     # in shape change their shared leaves through a selection of them.
     def _inplace_on_copies(self, method, *args, **kwargs):
         source = self._source
+        # a typed source over a lazy stack: work on that stack, as with one
+        # wrapper, which writes back the keys that the stack lists (#3392)
+        while isinstance(source, TypedTensorDict):
+            source = source._source
         if not isinstance(source, LazyStackedTensorDict):
             return super()._inplace_on_copies(method, *args, **kwargs)
         # the public name of a hook such as _zero_. inspect.unwrap: under
@@ -1003,7 +999,9 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
     # them, as indexing the stack does; the base method would stack copies of
     # the flat leaves (#2759). Other sources, and members whose reads return
     # copies (files, stores), index as before.
-    def _index_tensordict(self, index, new_batch_size=None, names=None):
+    def _index_tensordict(
+        self, index, new_batch_size=None, names=None, list_index=None
+    ):
         source = self._source
         if (
             isinstance(source, LazyStackedTensorDict)
@@ -1026,6 +1024,10 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
     # unchanged, as in the other in-place methods (#2739).
     def _update_(self, input_dict_or_td, *, clone, non_blocking, keys_to_update):
         source = self._source
+        # a typed source over a lazy stack: update that stack, as with one
+        # wrapper (#3392)
+        while isinstance(source, TypedTensorDict):
+            source = source._source
         if not isinstance(source, LazyStackedTensorDict):
             return super()._update_(
                 input_dict_or_td,
@@ -1418,17 +1420,17 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
     # ------------------------------------------------------------------
     # Vmap cached methods
     # ------------------------------------------------------------------
-    @_cache_while_locked  # noqa: B019
+    @_cache_while_locked
     def _add_batch_dim(self, *, in_dim: int, vmap_level: int):
         result = self._source._add_batch_dim(in_dim=in_dim, vmap_level=vmap_level)
         return type(self)._wrap_td(result)
 
-    @_cache_while_locked  # noqa: B019
+    @_cache_while_locked
     def _remove_batch_dim(self, vmap_level: int, batch_size: int, out_dim: int):
         result = self._source._remove_batch_dim(vmap_level, batch_size, out_dim)
         return type(self)._wrap_td(result)
 
-    @_cache_while_locked  # noqa: B019
+    @_cache_while_locked
     def _maybe_remove_batch_dim(
         self, funcname: str, vmap_level: int, batch_size: int, out_dim: int
     ):
@@ -1531,7 +1533,6 @@ _DIRECT_DELEGATES = [
     "_stack_onto_",
     "keys",
     "entry_class",
-    "_check_is_shared",
     "_check_device",
     "is_contiguous",
     "popitem",

@@ -15,7 +15,6 @@ from torch.utils._contextlib import _DecoratorContextManager
 
 __all__ = [
     "_REPR_OPTIONS",
-    "_legacy_lazy",
     "capture_non_tensor_stack",
     "get_printoptions",
     "lazy_legacy",
@@ -156,6 +155,12 @@ class set_printoptions(_DecoratorContextManager):
             ``show_is_view``, ``show_storage_size`` and ``plain``) also set
             ``compact=False`` when ``compact`` is not passed; with an
             explicit ``compact=True``, the compact form ignores them.
+            Neither form reads tensor data to print it (:ref:`printing` lists
+            the exceptions, such as ``plain=True``, which prints statistics
+            of the values). The detailed form prints the value of each
+            non-tensor entry (``NonTensorData``, ``NonTensorStack``), so it
+            reads the non-tensor entries of an h5 or zarr file
+            (:class:`~tensordict.PersistentTensorDict`).
             ``html=False`` turns off the HTML display of notebooks; with
             ``compact=False``, a notebook shows the detailed text instead of
             the HTML tree.
@@ -333,15 +338,6 @@ def lazy_legacy(allow_none=False):
     if _LAZY_OP is None:
         return _DEFAULT_LAZY_OP
     return _strtobool(_LAZY_OP) if isinstance(_LAZY_OP, str) else _LAZY_OP
-
-
-def _legacy_lazy(func):
-    if not func.__name__.startswith("_legacy_"):
-        raise NameError(
-            f"The function name {func.__name__} must start with _legacy_ if it's decorated with _legacy_lazy."
-        )
-    func.LEGACY = True
-    return func
 
 
 _CAPTURE_NONTENSOR_STACK_REPLACEMENT = (

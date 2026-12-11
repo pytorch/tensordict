@@ -20,6 +20,7 @@ loadable archive (unaligned entries silently fall back to a copying read).
 
 from __future__ import annotations
 
+import functools
 import io
 import os
 import posixpath
@@ -169,7 +170,12 @@ def _tensor_chunks(tensor: torch.Tensor):
         tensor = tensor.cpu()
     if not tensor.is_contiguous():
         tensor = tensor.contiguous()
-    array = tensor.view(-1).view(torch.uint8).numpy()
+    tensor = tensor.view(-1)
+    if tensor.stride(-1) != 1:
+        # A tensor with one element counts as contiguous whatever its stride,
+        # and view(torch.uint8) needs a stride of 1 (#2541)
+        tensor = tensor.clone(memory_format=torch.contiguous_format)
+    array = tensor.view(torch.uint8).numpy()
     view = memoryview(array)
     for i in range(0, len(view), _COPY_CHUNK_SIZE):
         yield view[i : i + _COPY_CHUNK_SIZE]
@@ -725,15 +731,6 @@ class _ArchiveReader:
                     f"memory when loading from an archive, so in-place "
                     f"writes cannot propagate to the file."
                 )
-            func_offset_stride = getattr(
-                torch, "_nested_compute_contiguous_strides_offsets", None
-            )
-            if func_offset_stride is None:
-                raise RuntimeError(
-                    "The PyTorch version isn't compatible with memmap "
-                    "nested tensors. Please upgrade to a more recent "
-                    "version."
-                )
             numel = shape.prod(-1).sum().int()
             # _nested_view_from_buffer addresses the *storage* of the buffer
             # from its base, ignoring the view offset, so the buffer must own
@@ -741,7 +738,7 @@ class _ArchiveReader:
             return torch._nested_view_from_buffer(
                 flat[:numel].clone(),
                 shape,
-                *func_offset_stride(shape),
+                *torch._nested_compute_contiguous_strides_offsets(shape),
             )
         return flat.view(torch.Size(shape))
 
@@ -859,6 +856,29 @@ def _check_archive_target(archive_path: Path, existsok: bool) -> None:
     archive_path.parent.mkdir(parents=True, exist_ok=True)
 
 
+def _td_method(td, name: str):
+    """Returns ``getattr(td, name)``, or the method that a field of that name hides.
+
+    The fields of a shadow tensorclass hide the methods that they are named
+    after (#3676, #3695).
+    """
+    cls = type(td)
+    if (
+        # a tensorclass of its own, not a plain subclass of one, which can
+        # define a method over a field of its parent
+        "_is_tensorclass" in vars(cls)
+        and name in cls.__expected_keys__
+        and not callable(getattr(cls, name, None))
+    ):
+        # circular import: tensorclass imports base, which imports this module
+        from tensordict.tensorclass import TensorClass
+
+        # TensorClass holds the method that every tensorclass gets under
+        # that name, and it works on a class that is only decorated too
+        return functools.partial(getattr(TensorClass, name), td)
+    return getattr(td, name)
+
+
 def _write_archive_from_td(
     td,
     archive_path: Path,
@@ -886,7 +906,8 @@ def _write_archive_from_td(
     # circular import: base imports this module
     from tensordict.base import _NESTED_TENSORS_AS_LISTS
 
-    leaves = list(td.values(True, True, is_leaf=_NESTED_TENSORS_AS_LISTS))
+    values = _td_method(td, "values")
+    leaves = list(values(True, True, is_leaf=_NESTED_TENSORS_AS_LISTS))
     if any(_is_unbatched(value) for value in leaves):
         # meta.json has no place for the class (#3264)
         _warn_unbatched_saved_as_plain()
@@ -896,7 +917,9 @@ def _write_archive_from_td(
         # cannot map a nested tensor: fail before anything is written
         key, value = next(
             (key, value)
-            for key, value in td.items(True, True, is_leaf=_NESTED_TENSORS_AS_LISTS)
+            for key, value in _td_method(td, "items")(
+                True, True, is_leaf=_NESTED_TENSORS_AS_LISTS
+            )
             if getattr(value, "is_nested", False)
         )
         _raise_if_jagged(value, key)
@@ -919,7 +942,7 @@ def _write_archive_from_td(
             # archive is loaded.
             token = None if like else _SKIP_TENSORCLASS_POST_INIT.set(True)
             try:
-                td_stage = td.memmap_like(
+                td_stage = _td_method(td, "memmap_like")(
                     prefix=staging,
                     copy_existing=copy_existing,
                     share_non_tensor=share_non_tensor,
@@ -930,7 +953,7 @@ def _write_archive_from_td(
                 if token is not None:
                     _SKIP_TENSORCLASS_POST_INIT.reset(token)
             if not like:
-                staged_leaves = td_stage.values(
+                staged_leaves = _td_method(td_stage, "values")(
                     True, True, is_leaf=_NESTED_TENSORS_AS_LISTS
                 )
                 file_to_source = {}
@@ -941,7 +964,7 @@ def _write_archive_from_td(
         else:
             # nested tensors cannot be streamed by _tensor_chunks: fall back
             # to writing the data to the staging directory
-            td.memmap(
+            _td_method(td, "memmap")(
                 prefix=staging,
                 copy_existing=copy_existing,
                 num_threads=num_threads,
@@ -981,12 +1004,23 @@ def _save_as_archive(
     archive_path = Path(archive_path)
     _check_archive_target(archive_path, existsok)
     saved_prefix = getattr(td, "_memmap_prefix", None)
+    is_memmap = td.is_memmap
+    # A field named ``is_memmap`` of a shadow tensorclass hides the method
+    # (#3693): ask its tensordict. As in _td_method, only for a tensorclass of
+    # its own.
+    hidden = not callable(is_memmap) and "_is_tensorclass" in vars(type(td))
+    if hidden:
+        is_memmap = td._tensordict.is_memmap
     if (
-        td.is_memmap()
+        is_memmap()
         and isinstance(saved_prefix, Path)
         and (saved_prefix / "meta.json").exists()
     ):
-        return pack_memmap(saved_prefix, archive_path, compression=compression)
+        if not hidden:
+            return pack_memmap(saved_prefix, archive_path, compression=compression)
+        # Written, which keeps the class: the pack leaves it out (#3585). Like
+        # the pack, copy the files of the leaves whatever ``copy_existing`` says.
+        copy_existing = True
     return _write_archive_from_td(
         td,
         archive_path,

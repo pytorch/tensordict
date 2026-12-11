@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import functools
 import io
+import operator
 import pickle
 from typing import List, TYPE_CHECKING
 
@@ -102,7 +103,8 @@ class _Distributed:
         Use it only with ranks you trust. See :ref:`distributed-collectives`.
 
         Args:
-            dst (int): the rank that receives the stack.
+            dst (int): the global rank that receives the stack, as in
+                :func:`torch.distributed.gather`.
             group (torch.distributed.ProcessGroup, optional): the process group.
                 Defaults to ``None``, the default process group.
 
@@ -129,13 +131,15 @@ class _Distributed:
         from torch import distributed as dist
 
         world_size = dist.get_world_size(group=group)
-        rank = dist.get_rank(group=group)
+        # dst is a global rank, as in torch.distributed
+        rank = dist.get_rank()
         if dist.get_backend(group) != dist.Backend.GLOO:
             output = [None for _ in range(world_size)] if dst == rank else None
             dist.gather_object(self, output, dst=dst, group=group)
             if dst == rank:
                 # remove self from output
-                output = [item for i, item in enumerate(output) if i != dst]
+                group_dst = dist.get_group_rank(group or dist.group.WORLD, dst)
+                output = [item for i, item in enumerate(output) if i != group_dst]
         else:
             # Gloo gathers CPU tensors. As gather_object does, gather the size of
             # a byte buffer from every rank, then the buffers padded to the
@@ -190,9 +194,10 @@ class _Distributed:
             )
             dist.gather(buffer, gathered, dst=dst, group=group)
             if rank == dst:
+                group_dst = dist.get_group_rank(group or dist.group.WORLD, dst)
                 output = []
                 for i, (h, received) in enumerate(zip(headers, gathered)):
-                    if i == dst:
+                    if i == group_dst:
                         continue
                     kind, storage_size, size = h.tolist()
                     if kind == _GATHER_STORAGE:
@@ -218,13 +223,19 @@ class _Distributed:
         init_tag: int = 0,
         pseudo_rand: bool = False,
         consolidated: bool = False,
-    ) -> None:  # noqa: D417
+    ) -> None:
         """Sends the leaves of the tensordict to another rank, with :mod:`torch.distributed`.
 
         The receiver calls :meth:`~.recv` on a tensordict with the same keys,
         shapes and dtypes, which writes the values into its tensors. By default,
         each leaf is one message, marked with a tag. To send to a rank that does
         not know the structure, use :meth:`~.init_remote`. See :ref:`distributed`.
+
+        Only the tensors move. A non-tensor entry, such as a string, keeps the
+        value that the receiver holds. With ``consolidated=True``, the
+        non-tensor values travel only in the metadata that
+        :meth:`~.init_remote` sends, so the later sends refresh the tensors
+        only.
 
         Args:
             dst (int or TensorDictPipe, optional): the global rank of the
@@ -352,11 +363,12 @@ class _Distributed:
         init_tag: int = 0,
         pseudo_rand: bool = False,
         consolidated: bool = False,
-    ) -> int:  # noqa: D417
+    ) -> int:
         """Receives the leaves that :meth:`~.send` sends, and writes them into the tensordict in place.
 
         The tensordict must have the keys, shapes and dtypes of the tensordict
-        that the sender sends. See :meth:`~.send` for an example, and
+        that the sender sends. Only the tensors are written: the non-tensor
+        entries keep their values. See :meth:`~.send` for an example, and
         :ref:`distributed`.
 
         Args:
@@ -493,7 +505,6 @@ class _Distributed:
         _tag: int = -1,
         pseudo_rand: bool = False,
         group: "torch.distributed.ProcessGroup" | None = None,
-        non_blocking: bool = False,
         group_src: int | None = None,
     ) -> int:
         from torch import distributed as dist
@@ -523,9 +534,7 @@ class _Distributed:
                 group.recv([value], group_src, _tag).wait()
             else:
                 dist.recv(value, src=src, tag=_tag, group=group)
-            self._set_str(
-                key, value, inplace=True, validated=True, non_blocking=non_blocking
-            )
+            self._set_str(key, value, inplace=True, validated=True, non_blocking=False)
 
         return _tag
 
@@ -552,7 +561,7 @@ class _Distributed:
         ``from_remote_init(src=..., use_broadcast=True)``.
 
         Args:
-            dst (int, optional): the rank of the receiver. Required unless
+            dst (int, optional): the global rank of the receiver. Required unless
                 ``use_broadcast=True``, which ignores it. Defaults to ``None``.
             group (torch.distributed.ProcessGroup, optional): the process group.
                 Defaults to ``None``, the default process group.
@@ -585,7 +594,7 @@ class _Distributed:
                         print(td["obs"][0, 0])  # tensor(2.)
         """
         if use_broadcast:
-            rank = torch.distributed.get_rank(group=group)
+            rank = torch.distributed.get_rank()
             self.broadcast(
                 src=rank,
                 group=group,
@@ -625,7 +634,7 @@ class _Distributed:
         trust. See :meth:`~.init_remote` for an example, and :ref:`distributed`.
 
         Args:
-            src (int): the rank of the sender.
+            src (int): the global rank of the sender.
             group (torch.distributed.ProcessGroup, optional): the process group.
                 Defaults to ``None``, the default process group.
             device (torch.device, str or int, optional): the device of the result.
@@ -668,20 +677,22 @@ class _Distributed:
         self,
         dst: int | None = None,
         *,
-        group: "torch.distributed.ProcessGroup" | None = None,  # noqa: F821
+        group: "torch.distributed.ProcessGroup" | None = None,
         group_dst: int | None = None,
         init_tag: int = 0,
         pseudo_rand: bool = False,
         return_early: bool = False,
         consolidated: bool = False,
-    ) -> int | List["Work"] | None:  # noqa: D417, F821
+    ) -> int | List["Work"] | None:  # noqa: F821
         """Sends the leaves of the tensordict to another rank, one asynchronous transfer per leaf.
 
         As :meth:`~.send`, but the transfers of all the leaves run at the same
         time. By default, the call waits until they are done. With
         ``return_early=True``, it returns at once: call ``wait()`` on each
         returned ``Work`` object before you change the tensordict. The receiver
-        calls :meth:`~.irecv` or :meth:`~.recv`. See :ref:`distributed`.
+        calls :meth:`~.irecv` or :meth:`~.recv`. As with :meth:`~.send`, only
+        the tensors move: the non-tensor entries keep the receiver's values.
+        See :ref:`distributed`.
 
         Args:
             dst (int, optional): the global rank of the receiver. Exclusive with
@@ -829,8 +840,9 @@ class _Distributed:
         """Receives the leaves that :meth:`~.isend` or :meth:`~.send` sends, one asynchronous transfer per leaf.
 
         The tensordict must have the keys, shapes and dtypes of the tensordict
-        that the sender sends; the values are written into its tensors in place.
-        By default, the call waits until all the transfers are done. With
+        that the sender sends; the values are written into its tensors in place,
+        and the non-tensor entries keep their values. By default, the call
+        waits until all the transfers are done. With
         ``return_premature=True``, it returns at once: call ``wait()`` on each
         returned ``Work`` object before you read the tensordict. See
         :meth:`~.isend` for an example, and :ref:`distributed`.
@@ -964,7 +976,13 @@ class _Distributed:
         reduction, or with ``async_op=True``, after each reduction completes.
         That write raises if a member leaf cannot be written in place, such as
         an expanded tensor, and the call waits for every reduction before it
-        raises. See :ref:`distributed-collectives`.
+        raises. A lazy stack reduces only the keys that every member holds:
+        rank ``dst`` keeps its own values for the keys that only some
+        members hold. :meth:`~.all_reduce` reduces every key. To reduce them
+        on rank ``dst`` only, call ``reduce`` on each member
+        (``for member in td.tensordicts: member.reduce(dst)``); a member
+        that is itself a lazy stack has the same limit. See
+        :ref:`distributed-collectives`.
 
         Args:
             dst (int): the rank that receives the result.
@@ -1144,7 +1162,8 @@ class _Distributed:
         :ref:`distributed-collectives`.
 
         Args:
-            src (int): the rank that sends its tensordict.
+            src (int): the global rank that sends its tensordict, as in
+                :func:`torch.distributed.broadcast`.
 
         Keyword Args:
             group (torch.distributed.ProcessGroup, optional): the process group.
@@ -1177,7 +1196,8 @@ class _Distributed:
         from tensordict._reductions import _rebuild_tensordict_files_consolidated
         from torch import distributed as dist
 
-        rank = dist.get_rank(group=group)
+        # src is a global rank, as in torch.distributed
+        rank = dist.get_rank()
         if rank == src:
             kwargs = {"metadata": True}
             if device is not None:
@@ -1280,21 +1300,28 @@ class _Distributed:
                 dist.all_reduce(value, op=op, group=group, async_op=async_op)
             )
 
+        # Pair the leaves of the ranks by key, not by insertion order, which can
+        # differ between ranks (for example after a broadcast). The keys are
+        # tuples of str (a lazy stack names its members "0", "1", ...), so
+        # sorting them never compares the leaves.
+        leaves = []
+        self._fast_apply(
+            lambda key, value: leaves.append(
+                (key if type(key) is tuple else (key,), value)
+            ),
+            named=True,
+            nested_keys=True,
+            is_leaf=_NESTED_TENSORS_AS_LISTS,
+        )
+        leaves.sort(key=operator.itemgetter(0))
         if bucket_bytes is None:
-            self._fast_apply(
-                _all_reduce,
-                is_leaf=_NESTED_TENSORS_AS_LISTS,
-            )
+            for _, value in leaves:
+                _all_reduce(value)
             if async_op:
                 return futures
             return
-        leaves = []
-        self._fast_apply(
-            lambda value: leaves.append((value, None)),
-            is_leaf=_NESTED_TENSORS_AS_LISTS,
-        )
         futures = _bucketed_collective(
-            leaves,
+            [(value, None) for _, value in leaves],
             bucket_bytes,
             lambda flat: dist.all_reduce(flat, op=op, group=group, async_op=async_op),
             async_op,

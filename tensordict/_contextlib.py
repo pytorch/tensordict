@@ -3,19 +3,10 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 import contextlib
-
-# This is a copy from https://github.com/pytorch/pytorch/blob/main/torch/utils/_contextlib.py#L120
-# We use it for compatibility with torch >= 1.10 where the implementation fails
-# for some tests in torchrl.
-# Extra utilities for working with context managers that should have been
-# in the standard library but are not
-import functools
-import inspect
-import sys
 import warnings
-from typing import Any, Callable, cast, TypeVar
 
 import numpy as np
+import torch
 from tensordict.utils import (
     _parse_to,
     _user_stacklevel,
@@ -23,146 +14,6 @@ from tensordict.utils import (
     KEY_SEPARATOR,
 )
 from torch.compiler import is_compiling
-
-# Used for annotating the decorator usage of _DecoratorContextManager (e.g.,
-# 'no_grad' and 'enable_grad').
-# See https://mypy.readthedocs.io/en/latest/generics.html#declaring-decorators
-FuncType = Callable[..., Any]
-F = TypeVar("F", bound=FuncType)
-
-
-def _wrap_generator(ctx_factory, func):
-    """Wrap each generator invocation with the context manager factory.
-
-    The input should be a function that returns a context manager,
-    not a context manager itself, to handle one-shot context managers.
-    """
-
-    @functools.wraps(func)
-    def generator_context(*args, **kwargs):
-        gen = func(*args, **kwargs)
-
-        # Generators are suspended and unsuspended at `yield`, hence we
-        # make sure the grad mode is properly set every time the execution
-        # flow returns into the wrapped generator and restored when it
-        # returns through our `yield` to our caller (see PR #49017).
-        try:
-            # Issuing `None` to a generator fires it up
-            with ctx_factory():
-                response = gen.send(None)
-
-            while True:
-                try:
-                    # Forward the response to our caller and get its next request
-                    request = yield response
-
-                except GeneratorExit:
-                    # Inform the still active generator about its imminent closure
-                    with ctx_factory():
-                        gen.close()
-                    raise
-
-                except BaseException:
-                    # Propagate the exception thrown at us by the caller
-                    with ctx_factory():
-                        response = gen.throw(*sys.exc_info())
-
-                else:
-                    # Pass the last request to the generator and get its response
-                    with ctx_factory():
-                        response = gen.send(request)
-
-        # We let the exceptions raised above by the generator's `.throw` or
-        # `.send` methods bubble up to our caller, except for StopIteration
-        except StopIteration as e:
-            # The generator informed us that it is done: take whatever its
-            # returned value (if any) was and indicate that we're done too
-            # by returning it (see docs for python's return-statement).
-            return e.value
-
-    return generator_context
-
-
-def context_decorator(ctx, func):
-    """Wraps ``func`` so that each call runs inside ``ctx``, like :class:`contextlib.ContextDecorator`.
-
-    Unlike :class:`contextlib.ContextDecorator`, it:
-
-    1. works by wrapping, rather than inheritance, so it works with context
-       managers that are implemented in C and cannot inherit from Python
-       classes;
-    2. runs each step of a generator inside the context (see
-       https://bugs.python.org/issue37743);
-    3. raises a ``RuntimeError`` for a class, because it is ambiguous whether
-       only the constructor is meant to be wrapped.
-
-    The input argument can either be a context manager (in which case it must
-    be a multi-shot context manager that can be directly invoked multiple times)
-    or a callable that produces a context manager.
-    """
-    if callable(ctx) and hasattr(ctx, "__enter__"):
-        raise RuntimeError(
-            f"Passed in {ctx} is both callable and also a valid context manager "
-            "(has __enter__), making it ambiguous which interface to use.  If you "
-            "intended to pass a context manager factory, rewrite your call as "
-            "context_decorator(lambda: ctx()); if you intended to pass a context "
-            "manager directly, rewrite your call as context_decorator(lambda: ctx)"
-        )
-
-    if not callable(ctx):
-
-        def ctx_factory():
-            return ctx
-
-    else:
-        ctx_factory = ctx
-
-    if inspect.isclass(func):
-        raise RuntimeError(
-            "Cannot decorate classes; it is ambiguous whether or not only the "
-            "constructor or all methods should have the context manager applied; "
-            "additionally, decorating a class at definition-site will prevent "
-            "use of the identifier as a conventional type.  "
-            "To specify which methods to decorate, decorate each of them "
-            "individually."
-        )
-
-    if inspect.isgeneratorfunction(func):
-        return _wrap_generator(ctx_factory, func)
-
-    @functools.wraps(func)
-    def decorate_context(*args, **kwargs):
-        with ctx_factory():
-            return func(*args, **kwargs)
-
-    return decorate_context
-
-
-class _DecoratorContextManager:
-    """Allows a context manager to be used as a decorator."""
-
-    def __call__(self, orig_func: F) -> F:
-        if inspect.isclass(orig_func):
-            raise RuntimeError(
-                "Decorating classes is no longer supported. "
-                "You should only decorate functions or methods. "
-                "To preserve the current behavior of class decoration, you can "
-                "directly decorate the `__init__` method and nothing else."
-            )
-        func = orig_func
-
-        return cast(F, context_decorator(self.clone, func))
-
-    def __enter__(self) -> None:
-        raise NotImplementedError
-
-    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
-        raise NotImplementedError
-
-    def clone(self):
-        # override this method if your children class takes __init__ parameters
-        return type(self)()
-
 
 # TD cm functions
 LAST_OP_MAPS = {}
@@ -232,6 +83,24 @@ def _reverse_flatten_keys(self, args, kwargs, out):
             return out.unflatten_keys(sep, inplace=True)
         # A key held the separator before the block, so unflatten_keys
         # cannot tell it from a flattened nested key: keep main's result.
+    separator = kwargs.get("separator", sep)
+    if (
+        isinstance(separator, str)
+        and separator
+        and separator != sep
+        # unflatten_keys(sep) restores a flat tensordict whose keys hold no
+        # sep exactly: keep it there
+        and any(not isinstance(key, str) or sep in key for key in out.keys(True))
+        and all(
+            separator.join(parts).split(separator) == list(parts)
+            for parts in (
+                (key,) if isinstance(key, str) else key for key in out.keys(True)
+            )
+        )
+    ):
+        # unflatten_keys undoes the op exactly: every key splits back into
+        # its own parts
+        sep = separator
     if not out.is_locked:
         return out.update(self.unflatten_keys(sep), inplace=False)
     else:
@@ -241,12 +110,146 @@ def _reverse_flatten_keys(self, args, kwargs, out):
 LAST_OP_MAPS["flatten_keys"] = _reverse_flatten_keys
 
 
+def _is_plain_td(td):
+    # A genuine circular import: tensordict.base imports this module before
+    # tensordict._td defines TensorDict.
+    from tensordict._td import TensorDict
+
+    # exact TensorDicts at every depth, so that _get_tuple returns the stored
+    # leaf, and no non-tensor leaf
+    return type(td) is TensorDict and all(
+        isinstance(value, torch.Tensor) or _is_plain_td(value) for value in td.values()
+    )
+
+
+def _is_plain_leaf(tensor, wrapped=False):
+    if not (
+        type(tensor) is torch.Tensor
+        and tensor.layout is torch.strided
+        and not tensor.is_nested
+        and not tensor.is_quantized
+        and not tensor.is_inference()
+        and not tensor.is_meta
+        and not (tensor.requires_grad and torch.is_grad_enabled())
+        # a tensor that a torch.func transform wraps has no storage to compare;
+        # an empty one needs none (#3724). ``wrapped``: a transform is active
+        # and the call is not compiled (Dynamo has no rule for the check)
+        and not (
+            wrapped
+            and tensor.numel()
+            and torch._C._functorch.is_functorch_wrapped_tensor(tensor)
+        )
+    ):
+        return False
+    # no expanded or internally overlapping dims
+    extent = 1
+    for stride, size in sorted(
+        (stride, size)
+        for stride, size in zip(tensor.stride(), tensor.shape)
+        if size > 1
+    ):
+        if stride < extent:
+            return False
+        extent += stride * (size - 1)
+    return True
+
+
+def _storage_range(tensor):
+    storage = tensor.untyped_storage()
+    return storage.data_ptr(), storage.data_ptr() + storage.nbytes()
+
+
+def _unsplit_keys(self, out, separator):
+    """Returns the leaves of ``self`` under the keys of ``out`` they were split from.
+
+    Returns ``None`` unless splitting the keys of ``out`` at ``separator`` gives
+    the keys of ``self`` exactly, one for one, and ``out.update_`` takes every
+    leaf without raising, skipping or warning.
+    """
+    if not (_is_plain_td(self) and _is_plain_td(out)):
+        return None
+    keys = {}
+    for key in out.keys(True, True):
+        key = (key,) if isinstance(key, str) else key
+        # unflatten_keys splits the keys of the root only
+        keys[(*key[0].split(separator), *key[1:])] = key
+    self_keys = {
+        (key,) if isinstance(key, str) else key for key in self.keys(True, True)
+    }
+    if len(keys) != len(self_keys) or set(keys) != self_keys:
+        # the op made two keys of out one, or the block changed the keys
+        return None
+    pairs = []
+    # leaves can be wrapped tensors only under a torch.func transform
+    wrapped = not is_compiling() and torch._C._are_functorch_transforms_active()
+    for split_key, key in keys.items():
+        value = self._get_tuple(split_key, None)
+        dest = out._get_tuple(key, None)
+        # write nothing unless every pair is known to be safe for copy_
+        if not (
+            _is_plain_leaf(value, wrapped)
+            and _is_plain_leaf(dest, wrapped)
+            and value.shape == dest.shape
+            and value.device == dest.device
+            and not (value.is_complex() and not dest.is_complex())
+        ):
+            return None
+        pairs.append((key, value, dest))
+    # update_ copies one leaf at a time, so a value that shares memory with
+    # any entry, or an entry that shares memory with another, could be
+    # overwritten before it is read. Compare the byte ranges of the storages:
+    # from_numpy, from_dlpack or frombuffer can make a storage that starts
+    # inside another. Empty tensors can all have data_ptr 0.
+    ranges = sorted(_storage_range(dest) for _, _, dest in pairs if dest.numel())
+    if any(start < end for (_, end), (start, _) in zip(ranges, ranges[1:])):
+        return None
+    source = self.empty()
+    for key, value, dest in pairs:
+        if value is not dest and value.numel():
+            start, end = _storage_range(value)
+            if any(start < e and s < end for s, e in ranges):
+                return None
+        # a copy read before any write also covers memory that the address
+        # check cannot see shared, such as two mappings of one file
+        source.set(key, value if value is dest else value.clone())
+    return source
+
+
 def _reverse_unflatten_keys(self, args, kwargs, out):
     sep = args[0] if args else KEY_SEPARATOR
+    separator = kwargs.get("separator", sep)
+    if (
+        isinstance(separator, str)
+        and separator
+        and separator != sep
+        and not _changed_in_place(self, out)
+        and all(isinstance(key, str) for key in out.keys(True))
+        # with no key that holds the separator, the op changed nothing and
+        # flatten_keys(sep) restores the keys exactly: keep it there
+        and any(separator in key for key in out.keys(True))
+    ):
+        # flatten_keys undoes the op exactly: no key was nested before it
+        sep = separator
     if not out.is_locked:
         return out.update(self.flatten_keys(sep), inplace=False)
-    else:
-        return out.update_(self.flatten_keys(sep))
+    flat = self.flatten_keys(sep)
+    try:
+        return out.update_(flat)
+    except KeyError:
+        if not (
+            isinstance(separator, str)
+            and separator
+            and separator != sep
+            and not _changed_in_place(self, out)
+        ):
+            raise
+        # #3517: out holds nested keys, which flatten_keys cannot tell from
+        # the keys that the op split. Where the block kept the keys that the
+        # op made, write each leaf back under its key in out.
+        source = _unsplit_keys(self, out, separator)
+        if source is None:
+            raise
+    return out.update_(source)
 
 
 LAST_OP_MAPS["unflatten_keys"] = _reverse_unflatten_keys
@@ -499,9 +502,9 @@ LAST_OP_MAPS["squeeze"] = _reverse_squeeze
 
 
 def _reverse_to_module(self, args, kwargs, out):
-    if out is not None and not is_compiling():
-        from tensordict._base.convert import _restore_module
+    from tensordict._base.convert import _restore_memo, _restore_module
 
+    if out is not None and not is_compiling():
         return _restore_module(self, args, kwargs, out)
     try:
         with (
@@ -509,7 +512,8 @@ def _reverse_to_module(self, args, kwargs, out):
             if not is_compiling() and out is not None
             else contextlib.nullcontext()
         ):
-            return self.to_module(*args, **kwargs, swap_dest=out)
+            memo = _restore_memo(kwargs)
+            return self._to_module(*args, **{**kwargs, "memo": memo}, swap_dest=out)
     except AttributeError:
         # This is a bit unsafe but we assume that out won't have an unlock_() if it's not a TD
         raise RuntimeError(

@@ -16,7 +16,6 @@ from __future__ import annotations
 import collections
 import importlib.util
 import numbers
-import sys
 import uuid
 import warnings
 import weakref
@@ -47,7 +46,6 @@ from tensordict.base import (
     _is_leaf_nontensor,
     _is_tensor_collection,
     _maybe_preserve_module_state,
-    _PACKAGE_DIR,
     _raise_on_exclusive_keys,
     _set_tensor_dict,
     _wrap_extra_state,
@@ -69,6 +67,7 @@ from tensordict.utils import (
     _set_max_batch_size,
     _user_stacklevel,
     _warn_batch_dims_ignored,
+    ftdim,
     is_non_tensor,
     LinkedList,
     set_lazy_legacy,
@@ -82,11 +81,6 @@ from torch.utils._pytree import is_structseq_instance, tree_map
 if TYPE_CHECKING:
     from tensordict.base import TensorDictBase
 
-try:
-    from functorch import dim as ftdim
-except ImportError:
-    from tensordict.utils import _ftdim_mock as ftdim
-
 
 def _int_batch_dims(batch_dims):
     # for backward compatibility, from_any ignores a batch_dims that is not an
@@ -98,7 +92,8 @@ def _int_batch_dims(batch_dims):
 
 def _dict_holds_sequence(value: dict) -> bool:
     # from_pytree turns a list or tuple inside a dict into a nested TensorDict,
-    # where from_any (used for namedtuple fields on main) keeps a tensor
+    # where from_any (which earlier releases used for namedtuple fields) keeps
+    # a tensor
     return any(
         _dict_holds_sequence(val)
         if isinstance(val, dict)
@@ -109,7 +104,8 @@ def _dict_holds_sequence(value: dict) -> bool:
 
 def _holds_empty(value) -> bool:
     # from_pytree gives an empty dict or namedtuple a _pytree_type entry, so
-    # auto_batch_size finds no batch dims; from_any leaves it empty, as on main
+    # auto_batch_size finds no batch dims; from_any leaves it empty, as earlier
+    # releases did
     if _is_namedtuple(value):
         value = value._asdict()
     elif not isinstance(value, dict):
@@ -157,10 +153,6 @@ def _pytree_dict_key(key):
 
 def _warn_structseq_keys(obj) -> None:
     """Warns that ``from_any`` will key a structseq by its field names."""
-    # point to the first frame outside tensordict: the user's call
-    frame, stacklevel = sys._getframe(1), 2
-    while frame is not None and frame.f_code.co_filename.startswith(_PACKAGE_DIR):
-        frame, stacklevel = frame.f_back, stacklevel + 1
     obj_type = type(obj)
     positional = [str(i) for i in range(len(obj))]
     named = list(obj_type.__match_args__)
@@ -171,7 +163,7 @@ def _warn_structseq_keys(obj) -> None:
         "from_namedtuple gives. Pass it to from_namedtuple to get the field "
         "names now, or convert it with tuple() to keep the keys of a tuple.",
         FutureWarning,
-        stacklevel=stacklevel,
+        stacklevel=_user_stacklevel(),
     )
 
 
@@ -211,6 +203,7 @@ def _swap_into_module(td, module, memo, non_blocking, preserve_module_state):
     _parameters = __dict__["_parameters"]
     _buffers = __dict__["_buffers"]
     _modules = __dict__["_modules"]
+    restore = "restore" in memo
     swap = memo[weakref.ref(module)] = {}
     for key, value in td.items():
         if key == _EXTRA_STATE_KEY_SUFFIX:
@@ -226,7 +219,9 @@ def _swap_into_module(td, module, memo, non_blocking, preserve_module_state):
                 value,
                 False,
                 return_swap=True,
-                preserve_module_state=preserve_module_state,
+                preserve_module_state=False
+                if restore and isinstance(value, nn.Parameter) and key not in _buffers
+                else preserve_module_state,
             )
         else:
             child = _modules[key]
@@ -321,6 +316,24 @@ def _replaced_entries(
     return entries
 
 
+def _restore_memo(kwargs):
+    """The ``memo`` with which a ``with ... to_module(...)`` block writes back what the module held.
+
+    ``memo["restore"]`` makes ``_to_module`` write the original parameters
+    back as they are (#3461): preserving the state of their slots would wrap
+    them in new parameters when a slot holds a vmap slice or a tensor that
+    requires gradients, whose ``requires_grad`` is not the module's. The
+    other originals are written back as on entry. With ``use_state_dict``,
+    the originals are rebuilt as new parameters anyway, and the exit keeps
+    preserving the state of the slots.
+    """
+    hooks = torch.nn.modules.module._global_parameter_registration_hooks
+    memo = {"hooks": tuple(hooks.values())}
+    if not kwargs.get("use_state_dict", False):
+        memo["restore"] = True
+    return memo
+
+
 def _restore_module(swap, args, kwargs, out):
     """Writes ``swap`` back into the module when ``with out.to_module(...)`` exits.
 
@@ -331,8 +344,7 @@ def _restore_module(swap, args, kwargs, out):
     ``out`` is unlocked only if there are any, as unlocking and relocking it
     costs more than the swap.
     """
-    hooks = torch.nn.modules.module._global_parameter_registration_hooks
-    memo = {"hooks": tuple(hooks.values())}
+    memo = _restore_memo(kwargs)
     current = swap._to_module(*args, **{**kwargs, "memo": memo}, swap_dest={})
     if not isinstance(current, dict):
         return current
@@ -728,7 +740,7 @@ class _Conversion:
             # a list or tuple, the tuples that hold a list, tuple or str, the
             # fields that hold an empty dict, namedtuple or tuple, and the
             # fields that from_pytree does not take (such as a dict holding a
-            # str) go through from_any, as on main.
+            # str) go through from_any, as in earlier releases.
             nested = {}
             for key, value in pytree._asdict().items():
                 if _pytree_field(value) or (
@@ -815,7 +827,8 @@ class _Conversion:
                     val = val.to_dict()
                 elif is_tensor_collection(val):
                     # from_any built it (e.g. for a dict holding a str), not
-                    # from_pytree: convert it as to_namedtuple did on main
+                    # from_pytree: convert it as to_namedtuple did in earlier
+                    # releases
                     val = _dict_to_namedtuple(
                         val.to_dict(retain_none=False), _pytree_type
                     )
@@ -882,7 +895,16 @@ class _Conversion:
                 the result: the leading dimensions that all its entries share.
                 Exclusive with ``auto_batch_size``. Defaults to ``None``, which
                 gives each nested tensordict the largest batch size that its
-                entries share.
+                entries share, and every nested tensordict ``batch_size`` when
+                it is passed. A file written by :meth:`~.to_h5` stores the
+                batch sizes and the dim names. Starting with TensorDict 0.17,
+                the default will change to restoring the stored ones, as
+                ``from_zarr`` does: with ``batch_size``, the nested
+                tensordicts get their stored batch sizes, and with
+                ``auto_batch_size=True``, the stored names are kept and the
+                batch sizes are inferred from the stored ones, which an empty
+                tensordict or a non-tensor entry keeps. ``from_h5`` warns when
+                this changes its result.
             non_tensor_as_stack (bool, optional): if ``True``, a non-tensor
                 dataset that tensordict did not write, such as a string column
                 with one string per row, reads as a
@@ -911,7 +933,10 @@ class _Conversion:
             ...     print(td)
             PersistentTensorDict(batch_size=[3], fields={key1: f32[], key2: f32[]})
         """
-        from tensordict.persistent import PersistentTensorDict
+        from tensordict.persistent import (
+            _warn_h5_metadata_differs,
+            PersistentTensorDict,
+        )
 
         if not issubclass(cls, PersistentTensorDict):
             cls = PersistentTensorDict
@@ -927,6 +952,7 @@ class _Conversion:
             result.auto_batch_size_(batch_dims=batch_dims)
         elif batch_dims is not None:
             _warn_batch_dims_ignored("from_h5", result, batch_dims, batch_size)
+        _warn_h5_metadata_differs(result, batch_size, auto_batch_size, batch_dims)
         return result
 
     @classmethod
@@ -944,7 +970,7 @@ class _Conversion:
         """Opens a zarr store as a :class:`~tensordict.PersistentTensorDict`.
 
         The data stays in the store: entries are read when they are accessed.
-        Requires ``zarr>=3.0``. See :ref:`saving` and
+        Requires ``zarr>=3.1.1``. See :ref:`saving` and
         :class:`~tensordict.PersistentTensorDict`.
 
         Args:
@@ -1064,7 +1090,7 @@ class _Conversion:
                   HDF5 file given by ``filename=<path>``.
                 - ``"zarr"``: a :class:`~tensordict.PersistentTensorDict` in
                   the zarr store given by ``filename=<path or store>``
-                  (requires ``zarr>=3.0``).
+                  (requires ``zarr>=3.1.1``).
                 - ``"shared"``: tensors in shared memory (see
                   :meth:`~.share_memory_`).
                 - ``"redis"`` or ``"dragonfly"``: a
@@ -1441,6 +1467,15 @@ class _Conversion:
         the second example). When the block exits, the original parameters are
         written back, also if the block raises an exception.
 
+        ``to_module`` registers the parameters and buffers that the
+        tensordict holds again, after the ones that it does not hold, in the
+        key order of the tensordict. After ``td.to_module(module)``, and after
+        a ``with`` block, ``module.parameters()`` follows that order. A
+        tensordict that :meth:`~.from_module` returns for a module of the same
+        structure keeps the order. An optimizer maps a saved state to its
+        parameters by position, so build the optimizer, and load its state,
+        with the parameters in the order they had when the state was saved.
+
         Args:
             module (nn.Module): a module to write the parameters into.
 
@@ -1631,17 +1666,25 @@ class _Conversion:
 
         # we use __dict__ directly to avoid the getattr/setattr overhead whenever we can
         if not is_dynamo and type(module).__setattr__ is __base__setattr__:
-            # if type(module).__setattr__ is __base__setattr__:
             __dict__ = module.__dict__
             _parameters = __dict__["_parameters"]
             _buffers = __dict__["_buffers"]
         else:
             __dict__ = None
 
+        restore = "restore" in memo
         for key, value in input.items():
             if key == _EXTRA_STATE_KEY_SUFFIX:
                 local_out = _swap_extra_state(module, value, return_swap)
             elif isinstance(value, (Tensor, ftdim.Tensor)):
+                # See _restore_memo.
+                preserve = (
+                    False
+                    if restore
+                    and isinstance(value, nn.Parameter)
+                    and key not in module._buffers
+                    else preserve_module_state
+                )
                 # For Dynamo, we use regular set/delattr as we're not
                 #  much afraid by overhead (and dynamo doesn't like those
                 #  hacks we're doing).
@@ -1657,7 +1700,7 @@ class _Conversion:
                         value,
                         inplace,
                         return_swap=return_swap,
-                        preserve_module_state=preserve_module_state,
+                        preserve_module_state=preserve,
                     )
                 else:
                     if not inplace:
@@ -1665,13 +1708,12 @@ class _Conversion:
                             module,
                             key,
                             value,
-                            preserve_module_state=preserve_module_state,
+                            preserve_module_state=preserve,
                         )
                         local_out = swap_tensor(module, key, value)
                     else:
-                        new_val = local_out
-                        if return_swap:
-                            local_out = local_out.clone()
+                        new_val = getattr(module, key)
+                        local_out = new_val.clone() if return_swap else new_val
                         new_val.data.copy_(value.data, non_blocking=non_blocking)
             else:
                 if __dict__ is not None:
@@ -1807,8 +1849,10 @@ class _Conversion:
         ``retain_none`` is the argument of :meth:`to_tensordict`. The base
         implementation clones each tensor and converts each nested tensordict
         and tensorclass with its own :meth:`to_tensordict`. A store overrides
-        it to read all the leaves in one round trip; a ``NonTensorStack``,
-        which is already the dense form of its data, returns itself.
+        it to read all the leaves in one round trip; a lazy stack of plain
+        TensorDicts with the same entries stacks their leaves directly; a
+        ``NonTensorStack``, which is already the dense form of its data,
+        returns itself.
         """
         from tensordict import TensorDict
 
@@ -2233,12 +2277,6 @@ class _Conversion:
 
         """
         if type(obj) is Tensor or is_tensor_collection(obj):
-            # Conversions from non-tensor data must be done manually
-            # if is_non_tensor(obj):
-            #     from tensordict.tensorclass import LazyStackedTensorDict
-            #     if isinstance(obj, LazyStackedTensorDict):
-            #         return obj
-            #     return cls.from_any(obj.data, auto_batch_size=auto_batch_size)
             return obj
         if isinstance(obj, (dict, UserDict)):
             result = cls.from_dict(
@@ -3478,9 +3516,16 @@ class _Conversion:
         """Writes the tensordict to a new HDF5 file and returns a tensordict backed by it.
 
         Each leaf becomes a dataset of the file, and each nested tensordict a
-        group. An existing file at ``filename`` is overwritten. The batch size
-        and the names of the batch dimensions are kept. Requires ``h5py``.
-        :meth:`~.from_h5` opens the file again. See :ref:`saving`.
+        group. An existing file at ``filename`` is overwritten. The returned
+        tensordict keeps the batch size and the names of the batch dimensions,
+        and the file stores them in the attributes of each group. Requires
+        ``h5py``. :meth:`~.from_h5` opens the file again, but infers the batch
+        sizes until TensorDict 0.17. See :ref:`saving`.
+
+        For a lazy stack, only the keys that :meth:`~.keys` lists, the keys
+        that every stacked tensordict has, are written: the other keys are
+        dropped without a warning, as by :meth:`~.to_tensordict`.
+        :meth:`~.memmap` keeps them.
 
         Args:
             filename (str or path): the path of the HDF5 file.
@@ -3512,6 +3557,7 @@ class _Conversion:
         )
         if self._has_names():
             out.names = self.names
+            out._write_attrs_metadata()
         return out
 
     def to_zarr(
@@ -3527,7 +3573,12 @@ class _Conversion:
         group. An existing store at ``filename`` is overwritten. The batch
         size and the names of the batch dimensions are saved in the store
         attributes, so that :meth:`~.from_zarr` restores them. Requires
-        ``zarr>=3.0``. See :ref:`saving`.
+        ``zarr>=3.1.1``. See :ref:`saving`.
+
+        For a lazy stack, only the keys that :meth:`~.keys` lists, the keys
+        that every stacked tensordict has, are written: the other keys are
+        dropped without a warning, as by :meth:`~.to_tensordict`.
+        :meth:`~.memmap` keeps them.
 
         Args:
             filename (str, path or zarr store): the path of the zarr store (a

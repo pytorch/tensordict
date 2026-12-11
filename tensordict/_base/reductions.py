@@ -13,7 +13,6 @@ mixin imports in ``tensordict/base.py`` gives the other rules.
 
 from __future__ import annotations
 
-import sys
 import warnings
 from typing import Callable, Iterable, Literal, overload, Tuple
 
@@ -25,23 +24,28 @@ from tensordict._tensorcollection import TensorCollection
 from tensordict.base import (
     _is_tensor_collection,
     _NESTED_TENSORS_AS_LISTS,
-    _PACKAGE_DIR,
     NO_DEFAULT,
     Self,
 )
-from tensordict.utils import _maybe_correct_neg_dim
+from tensordict.utils import _maybe_correct_neg_dim, _user_stacklevel
 
 # dim=() reduces over every element, as in torch.sum(x, dim=()), except in
 # these reductions, which keep raising for it
 _NO_EMPTY_DIM_REDUCTIONS = frozenset({"max", "min", "cummax", "cummin", "quantile"})
 
 
-def _user_stacklevel() -> int:
-    """Returns the ``stacklevel`` that points the caller's warning to the first frame outside tensordict."""
-    frame, stacklevel = sys._getframe(1), 1
-    while frame is not None and frame.f_code.co_filename.startswith(_PACKAGE_DIR):
-        frame, stacklevel = frame.f_back, stacklevel + 1
-    return stacklevel
+def _split_values_indices(result: TensorCollection, return_type: type) -> tuple:
+    """Splits ``result``, whose leaves are ``values`` and ``indices`` entries, into a ``return_type`` of two tensordicts."""
+    values_dict = {}
+    indices_dict = {}
+    for key in result.keys(True, True, is_leaf=_NESTED_TENSORS_AS_LISTS):
+        if key[-1] == "values":
+            values_dict[key] = key[:-1]
+        else:
+            indices_dict[key] = key[:-1]
+    return return_type(
+        result.split_keys(values_dict, indices_dict)[:2],
+    )
 
 
 def _warn_negative_dim_with_reduce(reduction_name: str, dim) -> None:
@@ -219,7 +223,7 @@ class _Reductions:
         keepdim: bool = False,
         *,
         reduce: bool | None = None,
-    ) -> Self | torch.Tensor:  # noqa: D417
+    ) -> Self | torch.Tensor:
         """Returns the minimum of every leaf, over all its elements or along a batch dimension.
 
         Like :meth:`~.min` with ``return_indices=False``: the result holds the
@@ -294,7 +298,7 @@ class _Reductions:
         *,
         reduce: bool | None = None,
         return_indices: bool = True,
-    ) -> Self | torch.Tensor:  # noqa: D417
+    ) -> Self | torch.Tensor:
         """Returns the minimum of every leaf, over all its elements or along a batch dimension.
 
         Without ``dim``, the result is a tensordict of scalar leaves. With ``dim``,
@@ -360,19 +364,7 @@ class _Reductions:
             # cummax and cummin
             return result
         if dim is not NO_DEFAULT and dim is not None and return_indices:
-            # Split the tensordict
-            from torch.return_types import min
-
-            values_dict = {}
-            indices_dict = {}
-            for key in result.keys(True, True, is_leaf=_NESTED_TENSORS_AS_LISTS):
-                if key[-1] == "values":
-                    values_dict[key] = key[:-1]
-                else:
-                    indices_dict[key] = key[:-1]
-            return min(
-                result.split_keys(values_dict, indices_dict)[:2],
-            )
+            return _split_values_indices(result, torch.return_types.min)
         return result
 
     @overload
@@ -397,7 +389,7 @@ class _Reductions:
         keepdim: bool = False,
         *,
         reduce: bool | None = None,
-    ) -> Self | torch.Tensor:  # noqa: D417
+    ) -> Self | torch.Tensor:
         """Returns the maximum of every leaf, over all its elements or along a batch dimension.
 
         Like :meth:`~.max` with ``return_indices=False``: the result holds the
@@ -472,7 +464,7 @@ class _Reductions:
         *,
         reduce: bool | None = None,
         return_indices: bool = True,
-    ) -> Self | torch.Tensor:  # noqa: D417
+    ) -> Self | torch.Tensor:
         """Returns the maximum of every leaf, over all its elements or along a batch dimension.
 
         Without ``dim``, the result is a tensordict of scalar leaves. With ``dim``,
@@ -538,19 +530,7 @@ class _Reductions:
             # cummax and cummin
             return result
         if dim is not NO_DEFAULT and dim is not None and return_indices:
-            # Split the tensordict
-            from torch.return_types import max
-
-            values_dict = {}
-            indices_dict = {}
-            for key in result.keys(True, True, is_leaf=_NESTED_TENSORS_AS_LISTS):
-                if key[-1] == "values":
-                    values_dict[key] = key[:-1]
-                else:
-                    indices_dict[key] = key[:-1]
-            return max(
-                result.split_keys(values_dict, indices_dict)[:2],
-            )
+            return _split_values_indices(result, torch.return_types.max)
         return result
 
     @overload
@@ -576,7 +556,7 @@ class _Reductions:
         *,
         reduce: bool | None = None,
         return_indices: bool = True,
-    ) -> Self | torch.Tensor:  # noqa: D417
+    ) -> Self | torch.Tensor:
         """Returns the cumulative minimum of every leaf along a batch dimension.
 
         As with :func:`torch.cummin`, the result is a named tuple of two
@@ -621,19 +601,7 @@ class _Reductions:
         if isinstance(result, (torch.Tensor, torch.return_types.cummin)):
             return result
         if dim is not NO_DEFAULT and return_indices:
-            # Split the tensordict
-            from torch.return_types import cummin
-
-            values_dict = {}
-            indices_dict = {}
-            for key in result.keys(True, True, is_leaf=_NESTED_TENSORS_AS_LISTS):
-                if key[-1] == "values":
-                    values_dict[key] = key[:-1]
-                else:
-                    indices_dict[key] = key[:-1]
-            return cummin(
-                result.split_keys(values_dict, indices_dict)[:2],
-            )
+            return _split_values_indices(result, torch.return_types.cummin)
         return result
 
     @overload
@@ -659,7 +627,7 @@ class _Reductions:
         *,
         reduce: bool | None = None,
         return_indices: bool = True,
-    ) -> Self | torch.Tensor:  # noqa: D417
+    ) -> Self | torch.Tensor:
         """Returns the cumulative maximum of every leaf along a batch dimension.
 
         As with :func:`torch.cummax`, the result is a named tuple of two
@@ -704,19 +672,7 @@ class _Reductions:
         if isinstance(result, (torch.Tensor, torch.return_types.cummax)):
             return result
         if dim is not NO_DEFAULT and return_indices:
-            # Split the tensordict
-            from torch.return_types import cummax
-
-            values_dict = {}
-            indices_dict = {}
-            for key in result.keys(True, True, is_leaf=_NESTED_TENSORS_AS_LISTS):
-                if key[-1] == "values":
-                    values_dict[key] = key[:-1]
-                else:
-                    indices_dict[key] = key[:-1]
-            return cummax(
-                result.split_keys(values_dict, indices_dict)[:2],
-            )
+            return _split_values_indices(result, torch.return_types.cummax)
         return result
 
     @overload
@@ -757,7 +713,7 @@ class _Reductions:
         dtype: torch.dtype | None = None,
         reduce: bool | None = None,
         key_transform: Callable[[NestedKey], NestedKey] | None = None,
-    ) -> Self | torch.Tensor:  # noqa: D417
+    ) -> Self | torch.Tensor:
         """Returns the mean of every leaf, over all its elements or along batch dimensions.
 
         Args:
@@ -865,7 +821,7 @@ class _Reductions:
         *,
         dtype: torch.dtype | None = None,
         reduce: bool | None = None,
-    ) -> Self | torch.Tensor:  # noqa: D417
+    ) -> Self | torch.Tensor:
         """Returns the mean of the non-NaN elements of every leaf.
 
         Works as :meth:`~.mean`, but ignores NaN values.
@@ -943,7 +899,7 @@ class _Reductions:
         *,
         dtype: torch.dtype | None = None,
         reduce: bool | None = None,
-    ) -> Self | torch.Tensor:  # noqa: D417
+    ) -> Self | torch.Tensor:
         """Returns the product of every leaf, over all its elements or along a batch dimension.
 
         Args:
@@ -1046,7 +1002,7 @@ class _Reductions:
         dtype: torch.dtype | None = None,
         reduce: bool | None = None,
         key_transform: Callable[[NestedKey], NestedKey] | None = None,
-    ) -> Self | torch.Tensor:  # noqa: D417
+    ) -> Self | torch.Tensor:
         """Returns the sum of every leaf, over all its elements or along batch dimensions.
 
         Args:
@@ -1151,7 +1107,7 @@ class _Reductions:
         *,
         dtype: torch.dtype | None = None,
         reduce: bool | None = None,
-    ) -> Self | torch.Tensor:  # noqa: D417
+    ) -> Self | torch.Tensor:
         """Returns the sum of the non-NaN elements of every leaf.
 
         Works as :meth:`~.sum`, but counts NaN values as zero.
@@ -1241,7 +1197,7 @@ class _Reductions:
         correction: int = 1,
         reduce: bool | None = None,
         key_transform: Callable[[NestedKey], NestedKey] | None = None,
-    ) -> Self | torch.Tensor:  # noqa: D417
+    ) -> Self | torch.Tensor:
         """Returns the standard deviation of every leaf, over all its elements or along batch dimensions.
 
         Args:
@@ -1361,7 +1317,7 @@ class _Reductions:
         correction: int = 1,
         reduce: bool | None = None,
         key_transform: Callable[[NestedKey], NestedKey] | None = None,
-    ) -> Self | torch.Tensor:  # noqa: D417
+    ) -> Self | torch.Tensor:
         """Returns the variance of every leaf, over all its elements or along batch dimensions.
 
         Args:
@@ -1485,7 +1441,7 @@ class _Reductions:
         interpolation: str = "linear",
         reduce: bool | None = None,
         key_transform: Callable[[NestedKey], NestedKey] | None = None,
-    ) -> Self | torch.Tensor:  # noqa: D417
+    ) -> Self | torch.Tensor:
         """Returns the ``q``-th quantile of every leaf, over all its elements or along a batch dimension.
 
         Args:
@@ -1577,10 +1533,7 @@ class _Reductions:
             # It is not very memory-efficient to do this, but it's the easiest to cover all use cases
             if dim is NO_DEFAULT:
                 agglomerate = [
-                    val.contiguous().flatten()
-                    for val in self._values_list(
-                        True, True, is_leaf=_NESTED_TENSORS_AS_LISTS
-                    )
+                    val.contiguous().flatten() for val in self._values_list(True, True)
                 ]
                 _check_has_tensor_leaves(reduction_name, agglomerate)
                 agglomerate = torch.cat(agglomerate, dim=0)
@@ -1589,9 +1542,7 @@ class _Reductions:
                     return getattr(torch, reduction_name)(agglomerate, q, **kwargs)
                 return getattr(torch, reduction_name)(agglomerate, **kwargs)
             else:
-                agglomerate = list(
-                    self._values_list(True, True, is_leaf=_NESTED_TENSORS_AS_LISTS)
-                )
+                agglomerate = list(self._values_list(True, True))
                 # With feature dims, a negative dim counts from the end of the
                 # leaves, not of the batch dims
                 warn_negative_dim = (
@@ -1829,7 +1780,7 @@ class _Reductions:
             names=None,
         )
 
-    def logsumexp(self, dim=None, keepdim=False, *, out=None):  # noqa: D417
+    def logsumexp(self, dim=None, keepdim=False, *, out=None):
         """Returns the log of the summed exponentials of every leaf along batch dimensions.
 
         The computation is numerically stable, as with :func:`torch.logsumexp`.

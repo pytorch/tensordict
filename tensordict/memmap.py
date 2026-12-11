@@ -21,7 +21,6 @@ from tensordict._deprecation import deprecated
 from tensordict._indexing import _expand_ellipsis, _INT, _NONE, _read_element, _SLICE
 from tensordict.utils import (
     _maybe_correct_neg_dim,
-    _NESTED_TENSOR_ERR,
     _shape,
     _zip_strict,
     IndexType,
@@ -271,7 +270,6 @@ class MemoryMappedTensor(torch.Tensor):
     _filename: str | Path = None
     _handler: _FileHandler = None
     _mode: str | None = None
-    _clear: bool
     _index: Any
     # the indices that made this tensor from the one that its file or handler
     # holds, as nested pairs: (the chain of the parent, the last index)
@@ -303,9 +301,7 @@ class MemoryMappedTensor(torch.Tensor):
             result = cls.from_tensor(
                 torch.as_tensor(source),
                 filename=filename,
-                # dtype=dtype,
                 shape=shape,
-                # index=index,
             )
             if index is not None:
                 return result[index]
@@ -356,7 +352,7 @@ class MemoryMappedTensor(torch.Tensor):
         copy_existing: bool = False,
         copy_data: bool = True,
         shape: torch.Size | None = None,
-    ):  # noqa: D417
+    ):
         """Returns a MemoryMappedTensor with a copy of the content of ``input``.
 
         If ``input`` is a MemoryMappedTensor, it is returned unchanged in two
@@ -452,16 +448,22 @@ class MemoryMappedTensor(torch.Tensor):
             shape_numel = shape.numel()
         else:
             shape_numel = torch.Size(shape).numel()
+        if input.is_quantized and shape_numel:
+            # torch cannot map a quantized dtype: torch.frombuffer ends the
+            # process on a view of the result, and torch.from_file raises for
+            # the QuantizedCPU backend (#3759). A quantized tensor with no
+            # elements keeps the error of the empty mapping.
+            raise NotImplementedError(
+                "MemoryMappedTensor.from_tensor does not support a quantized "
+                f"tensor (got {input.dtype}). Map its integer data instead, "
+                "with input.int_repr(), and re-quantize from the mapped data."
+            )
         if filename is None:
-            handler = _FileHandler(input.dtype.itemsize * shape_numel)
             if isinstance(shape, torch.Tensor):
-                func_offset_stride = getattr(
-                    torch, "_nested_compute_contiguous_strides_offsets", None
+                handler = _FileHandler(input.dtype.itemsize * shape_numel)
+                offsets_strides = torch._nested_compute_contiguous_strides_offsets(
+                    shape
                 )
-                if func_offset_stride is not None:
-                    offsets_strides = func_offset_stride(shape)
-                else:
-                    raise RuntimeError(_NESTED_TENSOR_ERR)
                 result = torch.frombuffer(memoryview(handler.buffer), dtype=input.dtype)
                 if copy_data:
                     result.untyped_storage().copy_(input.untyped_storage())
@@ -471,7 +473,28 @@ class MemoryMappedTensor(torch.Tensor):
                     *offsets_strides,
                 )
             else:
-                result = torch.frombuffer(memoryview(handler.buffer), dtype=input.dtype)
+                # torch.frombuffer crashes on a quantized dtype of 1 element
+                if shape_numel or input.is_quantized:
+                    handler = _FileHandler(input.dtype.itemsize * shape_numel)
+                    result = torch.frombuffer(
+                        memoryview(handler.buffer), dtype=input.dtype
+                    )
+                else:
+                    # mmap cannot map 0 bytes: a tensor with no elements maps one
+                    # element and views none of it
+                    handler = _FileHandler(input.dtype.itemsize)
+                    try:
+                        result = torch.frombuffer(
+                            memoryview(handler.buffer), dtype=input.dtype
+                        )[:0]
+                        if copy_data:
+                            result.view(shape).copy_(input)
+                        else:
+                            result.view(shape)
+                    except Exception:
+                        # an invalid call raises what mapping 0 bytes raises
+                        _FileHandler(0)
+                        raise
                 result = result.view(shape)
             result = cls(result)
         else:
@@ -486,13 +509,9 @@ class MemoryMappedTensor(torch.Tensor):
                 device=torch.device("cpu"),
             )
             if isinstance(shape, torch.Tensor):
-                func_offset_stride = getattr(
-                    torch, "_nested_compute_contiguous_strides_offsets", None
+                offsets_strides = torch._nested_compute_contiguous_strides_offsets(
+                    shape
                 )
-                if func_offset_stride is not None:
-                    offsets_strides = func_offset_stride(shape)
-                else:
-                    raise RuntimeError(_NESTED_TENSOR_ERR)
                 if copy_data:
                     result.untyped_storage().copy_(input.untyped_storage())
                 result = torch._nested_view_from_buffer(
@@ -585,17 +604,9 @@ class MemoryMappedTensor(torch.Tensor):
         tensor = torch.tensor(storage, dtype=dtype, device=device)
         if shape is not None:
             if isinstance(shape, torch.Tensor):
-                func_offset_stride = getattr(
-                    torch, "_nested_compute_contiguous_strides_offsets", None
+                offsets_strides = torch._nested_compute_contiguous_strides_offsets(
+                    shape
                 )
-                if func_offset_stride is not None:
-                    offsets_strides = func_offset_stride(shape)
-                else:
-                    raise RuntimeError(
-                        "The PyTorch version isn't compatible with memmap "
-                        "nested tensors. Please upgrade to a more recent "
-                        "version."
-                    )
                 tensor = torch._nested_view_from_buffer(
                     tensor,
                     shape,
@@ -645,7 +656,6 @@ class MemoryMappedTensor(torch.Tensor):
 
     @classmethod
     def empty_like(cls, input, *, filename=None):
-        # noqa: D417
         """Returns an uninitialized MemoryMappedTensor with the shape and dtype of ``input``.
 
         Args:
@@ -672,7 +682,6 @@ class MemoryMappedTensor(torch.Tensor):
 
     @classmethod
     def full_like(cls, input, fill_value, *, filename=None):
-        # noqa: D417
         """Returns a MemoryMappedTensor filled with ``fill_value``, with the shape and dtype of ``input``.
 
         Args:
@@ -699,7 +708,6 @@ class MemoryMappedTensor(torch.Tensor):
 
     @classmethod
     def zeros_like(cls, input, *, filename=None):
-        # noqa: D417
         """Returns a MemoryMappedTensor filled with zeros, with the shape and dtype of ``input``.
 
         Args:
@@ -725,7 +733,6 @@ class MemoryMappedTensor(torch.Tensor):
 
     @classmethod
     def ones_like(cls, input, *, filename=None):
-        # noqa: D417
         """Returns a MemoryMappedTensor filled with ones, with the shape and dtype of ``input``.
 
         Args:
@@ -763,7 +770,6 @@ class MemoryMappedTensor(torch.Tensor):
 
     @classmethod
     def ones(cls, *args, **kwargs):
-        # noqa: D417
         """Returns a MemoryMappedTensor of the given shape filled with ones.
 
         Args:
@@ -833,7 +839,6 @@ class MemoryMappedTensor(torch.Tensor):
 
     @classmethod
     def zeros(cls, *args, **kwargs):
-        # noqa: D417
         """Returns a MemoryMappedTensor of the given shape filled with zeros.
 
         Args:
@@ -904,7 +909,6 @@ class MemoryMappedTensor(torch.Tensor):
 
     @classmethod
     def empty(cls, *args, **kwargs):
-        # noqa: D417
         """Returns an uninitialized MemoryMappedTensor of the given shape.
 
         Args:
@@ -954,13 +958,9 @@ class MemoryMappedTensor(torch.Tensor):
                 handler = _FileHandler(dtype.itemsize * shape_numel)
 
                 # buffer
-                func_offset_stride = getattr(
-                    torch, "_nested_compute_contiguous_strides_offsets", None
+                offsets_strides = torch._nested_compute_contiguous_strides_offsets(
+                    shape
                 )
-                if func_offset_stride is not None:
-                    offsets_strides = func_offset_stride(shape)
-                else:
-                    raise RuntimeError(_NESTED_TENSOR_ERR)
                 result = torch.frombuffer(memoryview(handler.buffer), dtype=dtype)
                 result = torch._nested_view_from_buffer(
                     result,
@@ -982,13 +982,9 @@ class MemoryMappedTensor(torch.Tensor):
                     # needed when device ctx differs
                     device=torch.device("cpu"),
                 )
-                func_offset_stride = getattr(
-                    torch, "_nested_compute_contiguous_strides_offsets", None
+                offsets_strides = torch._nested_compute_contiguous_strides_offsets(
+                    shape
                 )
-                if func_offset_stride is not None:
-                    offsets_strides = func_offset_stride(shape)
-                else:
-                    raise RuntimeError(_NESTED_TENSOR_ERR)
                 result = torch._nested_view_from_buffer(
                     result,
                     shape,
@@ -997,7 +993,6 @@ class MemoryMappedTensor(torch.Tensor):
                 result = cls(result)
                 result.filename = filename
                 return result
-            return result
 
         if shape:
             if isinstance(shape[0], (list, tuple)) and len(shape) == 1:
@@ -1040,7 +1035,6 @@ class MemoryMappedTensor(torch.Tensor):
 
     @classmethod
     def full(cls, *args, **kwargs):
-        # noqa: D417
         """Returns a MemoryMappedTensor of the given shape filled with ``fill_value``.
 
         Args:
@@ -1087,7 +1081,6 @@ class MemoryMappedTensor(torch.Tensor):
 
     @classmethod
     def from_filename(cls, filename, dtype, shape, index=None, mode: str | None = None):
-        # noqa: D417
         """Returns a MemoryMappedTensor that maps an existing file.
 
         The file holds raw data with no header, so the dtype and the shape
@@ -1103,11 +1096,12 @@ class MemoryMappedTensor(torch.Tensor):
             index (index, optional): an index applied to the result, as in
                 ``tensor[index]``. Defaults to ``None``.
             mode (str, optional): ``"r"`` maps the file copy-on-write:
-                in-place writes stay in memory. ``"r+"`` maps it shared:
-                in-place writes reach the file, and a :class:`PermissionError`
-                is raised if the file is not writable. Defaults to ``None``,
-                which maps the file shared if it is writable and copy-on-write
-                otherwise.
+                in-place writes stay in the memory of this process, and a
+                pickled copy reads the file, without them. ``"r+"`` maps it
+                shared: in-place writes reach the file, and a
+                :class:`PermissionError` is raised if the file is not
+                writable. Defaults to ``None``, which maps the file shared if
+                it is writable and copy-on-write otherwise.
 
         Raises:
             ValueError: if ``mode`` is not ``None``, ``"r"`` or ``"r+"``.
@@ -1136,17 +1130,7 @@ class MemoryMappedTensor(torch.Tensor):
             )
 
         if isinstance(shape, torch.Tensor):
-            func_offset_stride = getattr(
-                torch, "_nested_compute_contiguous_strides_offsets", None
-            )
-            if func_offset_stride is not None:
-                offsets_strides = func_offset_stride(shape)
-            else:
-                raise RuntimeError(
-                    "The PyTorch version isn't compatible with memmap "
-                    "nested tensors. Please upgrade to a more recent "
-                    "version."
-                )
+            offsets_strides = torch._nested_compute_contiguous_strides_offsets(shape)
             tensor = torch.from_file(
                 str(filename),
                 shared=writable,
@@ -1187,7 +1171,6 @@ class MemoryMappedTensor(torch.Tensor):
     @classmethod
     @deprecated("MemoryMappedTensor.from_handler()", removal="0.17")
     def from_handler(cls, handler, dtype, shape, index=None):
-        # noqa: D417
         """Rebuilds a MemoryMappedTensor from a shared-memory handler.
 
         .. deprecated:: 0.15
@@ -1210,17 +1193,7 @@ class MemoryMappedTensor(torch.Tensor):
     def _from_handler(cls, handler, dtype, shape, index=None):
         out = torch.frombuffer(memoryview(handler.buffer), dtype=dtype)
         if isinstance(shape, torch.Tensor):
-            func_offset_stride = getattr(
-                torch, "_nested_compute_contiguous_strides_offsets", None
-            )
-            if func_offset_stride is not None:
-                offsets_strides = func_offset_stride(shape)
-            else:
-                raise RuntimeError(
-                    "The PyTorch version isn't compatible with memmap "
-                    "nested tensors. Please upgrade to a more recent "
-                    "version."
-                )
+            offsets_strides = torch._nested_compute_contiguous_strides_offsets(shape)
             out = torch._nested_view_from_buffer(
                 out,
                 shape,
@@ -1228,6 +1201,16 @@ class MemoryMappedTensor(torch.Tensor):
             )
         else:
             shape = torch.Size(shape)
+            if 0 in shape and out.numel() == 1:
+                # the handler of a tensor with no elements maps one element
+                try:
+                    empty = torch.reshape(out[:0], shape)
+                    if index is not None:
+                        empty[index]
+                    out = out[:0]
+                except Exception:
+                    # an invalid shape or index raises as one element does
+                    pass
             out = torch.reshape(out, shape)
 
         if index is not None:
@@ -1371,7 +1354,10 @@ class MemoryMappedTensor(torch.Tensor):
             return tensor
         tensor = MemoryMappedTensor(tensor)
         tensor._handler = getattr(self, "_handler", None)
-        tensor.filename = getattr(self, "_filename", None)
+        filename = getattr(self, "_filename", None)
+        if filename is not None:
+            # Already what the filename setter stores: skip its pathlib call
+            tensor._filename = filename
         tensor._mode = self._mode
         tensor._index = item
         tensor._index_chain = (self._index_chain, item)
@@ -1483,9 +1469,6 @@ if sys.platform == "win32":
             self.size, self.name = self._state = state
             # Reopen existing mmap
             self.buffer = mmap.mmap(-1, self.size, tagname=self.name)
-            # XXX Temporarily preventing buildbot failures while determining
-            # XXX the correct long-term fix. See issue 23060
-            # assert _winapi.GetLastError() == _winapi.ERROR_ALREADY_EXISTS
 
 else:
 
@@ -1505,6 +1488,11 @@ else:
                 os.unlink(name)
                 util.Finalize(self, os.close, (self.fd,))
                 os.ftruncate(self.fd, size)
+            else:
+                # A descriptor received from another process (_rebuild_handler)
+                # belongs to this handler too. The buffer keeps its own
+                # duplicate, so the mapping does not need this one.
+                util.Finalize(self, os.close, (self.fd,))
             self.buffer = mmap.mmap(self.fd, self.size)
 
         def _choose_dir(self, size):

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import itertools
 from functools import partial
 from typing import Any, Callable, Sequence, Tuple, TypeVar
 
@@ -15,6 +16,7 @@ from tensordict._lazy import LazyStackedTensorDict
 from tensordict._td import TensorDict
 from tensordict._unbatched import _unbatched_with_batch_size
 from tensordict.base import (
+    _get_eval_frame_callback,
     _is_leaf_nontensor,
     _is_tensor_collection,
     _TD_HANDLED_FUNCTIONS,
@@ -75,7 +77,7 @@ def implements_for_lazy_td(torch_function: Callable) -> Callable[[Callable], Cal
 
 
 @implements_for_td(torch.unbind)
-def _unbind(td: T, *args: Any, **kwargs: Any) -> tuple[T, ...]:
+def _unbind(td: T, *args: Any, **kwargs: Any) -> tuple[TensorDictBase, ...]:
     return td.unbind(*args, **kwargs)
 
 
@@ -189,7 +191,7 @@ def _gather(
     *,
     sparse_grad: bool = False,
     out: T | None = None,
-) -> T:
+) -> TensorDictBase:
     if sparse_grad:
         raise NotImplementedError(
             "sparse_grad=True not implemented for torch.gather(tensordict, ...)"
@@ -317,104 +319,37 @@ def _full_like(td: T, fill_value: float, *args, **kwargs: Any) -> T:
     return td_clone
 
 
-@implements_for_td(torch.zeros_like)
-def _zeros_like(td: T, *args, **kwargs: Any) -> T:
-    dtype = kwargs.pop("dtype", None)
-    device_nd = kwargs.pop("device", NO_DEFAULT)
-    if device_nd is NO_DEFAULT:
-        device = None
-    else:
-        device = device_nd
+def _like(torch_function: Callable) -> Callable:
+    def _like_td(td: T, *args: Any, **kwargs: Any) -> T:
+        dtype = kwargs.pop("dtype", None)
+        device_nd = kwargs.pop("device", NO_DEFAULT)
+        if device_nd is NO_DEFAULT:
+            device = None
+        else:
+            device = device_nd
 
-    def zeros_like(x):
-        return torch.zeros_like(x, device=device, dtype=dtype, *args, **kwargs)
+        def like(x):
+            return torch_function(x, device=device, dtype=dtype, *args, **kwargs)
 
-    td_clone = td._fast_apply(
-        zeros_like,
-        propagate_lock=True,
-        device=device_nd,
-    )
-    return td_clone
+        td_clone = td._fast_apply(
+            like,
+            propagate_lock=True,
+            device=device_nd,
+        )
+        return td_clone
 
-
-@implements_for_td(torch.ones_like)
-def _ones_like(td: T, *args, **kwargs: Any) -> T:
-    dtype = kwargs.pop("dtype", None)
-    device_nd = kwargs.pop("device", NO_DEFAULT)
-    if device_nd is NO_DEFAULT:
-        device = None
-    else:
-        device = device_nd
-
-    def ones_like(x):
-        return torch.ones_like(x, device=device, dtype=dtype, *args, **kwargs)
-
-    td_clone = td._fast_apply(
-        ones_like,
-        propagate_lock=True,
-        device=device_nd,
-    )
-    return td_clone
+    _like_td.__name__ = f"_{torch_function.__name__}"
+    return _like_td
 
 
-@implements_for_td(torch.rand_like)
-def _rand_like(td: T, *args, **kwargs: Any) -> T:
-    dtype = kwargs.pop("dtype", None)
-    device_nd = kwargs.pop("device", NO_DEFAULT)
-    if device_nd is NO_DEFAULT:
-        device = None
-    else:
-        device = device_nd
-
-    def rand_like(x):
-        return torch.rand_like(x, device=device, dtype=dtype, *args, **kwargs)
-
-    td_clone = td._fast_apply(
-        rand_like,
-        propagate_lock=True,
-        device=device_nd,
-    )
-    return td_clone
-
-
-@implements_for_td(torch.randn_like)
-def _randn_like(td: T, *args, **kwargs: Any) -> T:
-    dtype = kwargs.pop("dtype", None)
-    device_nd = kwargs.pop("device", NO_DEFAULT)
-    if device_nd is NO_DEFAULT:
-        device = None
-    else:
-        device = device_nd
-
-    def randn_like(x):
-        return torch.randn_like(x, device=device, dtype=dtype, *args, **kwargs)
-
-    td_clone = td._fast_apply(
-        randn_like,
-        propagate_lock=True,
-        device=device_nd,
-    )
-    return td_clone
-
-
-@implements_for_td(torch.empty_like)
-def _empty_like(td: T, *args, **kwargs) -> T:
-    dtype = kwargs.pop("dtype", None)
-    device_nd = kwargs.pop("device", NO_DEFAULT)
-    if device_nd is NO_DEFAULT:
-        device = None
-    else:
-        device = device_nd
-
-    def empty_like(x):
-        return torch.empty_like(x, device=device, dtype=dtype, *args, **kwargs)
-
-    td_clone = td._fast_apply(
-        empty_like,
-        propagate_lock=True,
-        device=device_nd,
-    )
-    return td_clone
+for _like_function in (
+    torch.zeros_like,
+    torch.ones_like,
+    torch.rand_like,
+    torch.randn_like,
+    torch.empty_like,
+):
+    implements_for_td(_like_function)(_like(_like_function))
 
 
 @implements_for_td(torch.clone)
@@ -460,7 +395,7 @@ def _cat(
     dim: int = 0,
     device: DeviceType | None = None,
     out: T | None = None,
-) -> T:
+) -> TensorDictBase:
     if not len(list_of_tensordicts):
         raise RuntimeError("list_of_tensordicts cannot be empty")
     if any(isinstance(td, LazyStackedTensorDict) for td in list_of_tensordicts) and (
@@ -573,7 +508,7 @@ def _lazy_cat(
     list_of_tensordicts: Sequence[TensorDictBase],
     dim: int = 0,
     out: LazyStackedTensorDict | None = None,
-) -> LazyStackedTensorDict:
+) -> TensorDictBase:
     # why aren't they feeding you?
     if not len(list_of_tensordicts):
         raise RuntimeError("list_of_tensordicts cannot be empty")
@@ -728,12 +663,11 @@ def _lazy_stack_result(list_of_tensordicts, dim, clz, is_tc):
 def _stack(
     list_of_tensordicts: Sequence[TensorDictBase],
     dim: int = 0,
-    device: DeviceType | None = None,
     out: T | None = None,
     strict: bool = False,
     contiguous: bool = False,
     maybe_dense_stack: bool | None = None,
-) -> T:
+) -> TensorDictBase:
     if not len(list_of_tensordicts):
         raise RuntimeError("list_of_tensordicts cannot be empty")
     if maybe_dense_stack is None:
@@ -830,6 +764,73 @@ def _stack(
                     # If the number of sub-tensordicts is the same, we can stack them internally
                     # and lazy stack them on the outside.
                     lazy_stack_dim = list_of_tensordicts[0].stack_dim
+                    same_stack_dim = True
+                    # Not under torch.compile, also not in a frame that
+                    # Dynamo runs eagerly: a traced frame reads no other
+                    # input's stack_dim.
+                    if (
+                        not is_compiling()
+                        and _get_eval_frame_callback is not None
+                        and _get_eval_frame_callback() is None
+                    ):
+                        for td in list_of_tensordicts:
+                            if td.stack_dim != lazy_stack_dim:
+                                same_stack_dim = False
+                                break
+                    result = None
+                    if (
+                        not same_stack_dim
+                        and 0 <= dim <= len(batch_size)
+                        and all(
+                            0 <= td.stack_dim < len(batch_size)
+                            for td in list_of_tensordicts
+                        )
+                        and not any(
+                            # A lazy stack comes before its entries and ends
+                            # the scan: reading them would stack them, which
+                            # raises for ragged ones.
+                            isinstance(
+                                getattr(value, "_tensordict", value),
+                                LazyStackedTensorDict,
+                            )
+                            or _pass_through(value)
+                            for td in list_of_tensordicts
+                            for member in td.tensordicts
+                            for value in itertools.chain((member,), member.values(True))
+                        )
+                    ):
+                        # Member i of the first stack pairs with member i of
+                        # another stack only if both are stacked along one
+                        # dim. Otherwise it pairs with slice i of the other
+                        # stack along the first one's stack dim. Members that
+                        # hold lazy stacks or non-tensor data, inputs that
+                        # cannot be stacked densely that way, and compiled
+                        # calls are paired member by member as before.
+                        try:
+                            result = LazyStackedTensorDict(
+                                *[
+                                    _stack(
+                                        list(subtds),
+                                        dim=dim - (dim > lazy_stack_dim),
+                                        maybe_dense_stack=False,
+                                    )
+                                    for subtds in _zip_strict(
+                                        *[
+                                            td.tensordicts
+                                            if td.stack_dim == lazy_stack_dim
+                                            else td.unbind(lazy_stack_dim)
+                                            for td in list_of_tensordicts
+                                        ]
+                                    )
+                                ],
+                                stack_dim=lazy_stack_dim + (dim <= lazy_stack_dim),
+                            )
+                        except Exception:
+                            result = None
+                    if result is not None:
+                        if is_tc:
+                            return clz._from_tensordict(result)
+                        return result
                     if dim <= lazy_stack_dim:
                         lazy_stack_dim += 1
                     else:
@@ -1010,7 +1011,7 @@ def _stack(
 @implements_for_td(torch.split)
 def _split(
     td: TensorDict, split_size_or_sections: int | list[int], dim: int = 0
-) -> list[TensorDictBase]:
+) -> tuple[TensorDictBase, ...]:
     return td.split(split_size_or_sections, dim)
 
 
@@ -1024,7 +1025,7 @@ def _tensor_split(
     sections: int | None = None,
     indices: Sequence[int] | None = None,
     tensor_indices_or_sections: Tensor | None = None,
-) -> tuple[T, ...]:
+) -> tuple[TensorDictBase, ...]:
     # torch.tensor_split names this argument after its type: sections (int),
     # indices (sequence of ints) or tensor_indices_or_sections (tensor)
     if indices_or_sections is None:
@@ -1038,7 +1039,7 @@ def _tensor_split(
 
 
 @implements_for_td(torch.chunk)
-def _chunk(td: T, chunks: int, dim: int = 0) -> tuple[T, ...]:
+def _chunk(td: T, chunks: int, dim: int = 0) -> tuple[TensorDictBase, ...]:
     return td.chunk(chunks, dim)
 
 
@@ -1225,73 +1226,38 @@ for _name in _POINTWISE_FUNCTIONS:
     implements_for_td(getattr(torch, _name))(_call_method(_name))
 
 
-@implements_for_td(torch.nn.functional.l1_loss)
-def _l1_loss(input: T, target: T, *args: Any, **kwargs: Any) -> T:
-    reduction = kwargs.pop("reduction", "mean")
-    if reduction == "none":
-        batch_size = None
-    elif reduction == "mean":
-        batch_size = ()
-    elif reduction == "sum":
-        batch_size = ()
-    else:
-        raise ValueError(
-            f"Invalid reduction mode: {reduction}. Expected one of 'none', 'mean', 'sum'."
+def _loss(loss_function: Callable) -> Callable:
+    def _loss_td(input: T, target: T, *args: Any, **kwargs: Any) -> T:
+        reduction = kwargs.pop("reduction", "mean")
+        if reduction == "none":
+            batch_size = None
+        elif reduction == "mean":
+            batch_size = ()
+        elif reduction == "sum":
+            batch_size = ()
+        else:
+            raise ValueError(
+                f"Invalid reduction mode: {reduction}. Expected one of 'none', 'mean', 'sum'."
+            )
+        # torch also passes size_average, reduce (and beta), which apply ignored:
+        # keep ignoring them, without apply's warning about unknown keywords
+        return input.apply(
+            partial(loss_function, reduction=reduction),
+            target,
+            *args,
+            batch_size=batch_size,
         )
-    # torch also passes size_average, reduce (and beta), which apply ignored:
-    # keep ignoring them, without apply's warning about unknown keywords
-    return input.apply(
-        partial(torch.nn.functional.l1_loss, reduction=reduction),
-        target,
-        *args,
-        batch_size=batch_size,
-    )
+
+    _loss_td.__name__ = f"_{loss_function.__name__}"
+    return _loss_td
 
 
-@implements_for_td(torch.nn.functional.mse_loss)
-def _mse_loss(input: T, target: T, *args: Any, **kwargs: Any) -> T:
-    reduction = kwargs.pop("reduction", "mean")
-    if reduction == "none":
-        batch_size = None
-    elif reduction == "mean":
-        batch_size = ()
-    elif reduction == "sum":
-        batch_size = ()
-    else:
-        raise ValueError(
-            f"Invalid reduction mode: {reduction}. Expected one of 'none', 'mean', 'sum'."
-        )
-    # torch also passes size_average, reduce (and beta), which apply ignored:
-    # keep ignoring them, without apply's warning about unknown keywords
-    return input.apply(
-        partial(torch.nn.functional.mse_loss, reduction=reduction),
-        target,
-        *args,
-        batch_size=batch_size,
-    )
-
-
-@implements_for_td(torch.nn.functional.smooth_l1_loss)
-def _smooth_l1_loss(input: T, target: T, *args: Any, **kwargs: Any) -> T:
-    reduction = kwargs.pop("reduction", "mean")
-    if reduction == "none":
-        batch_size = None
-    elif reduction == "mean":
-        batch_size = ()
-    elif reduction == "sum":
-        batch_size = ()
-    else:
-        raise ValueError(
-            f"Invalid reduction mode: {reduction}. Expected one of 'none', 'mean', 'sum'."
-        )
-    # torch also passes size_average, reduce (and beta), which apply ignored:
-    # keep ignoring them, without apply's warning about unknown keywords
-    return input.apply(
-        partial(torch.nn.functional.smooth_l1_loss, reduction=reduction),
-        target,
-        *args,
-        batch_size=batch_size,
-    )
+for _loss_function in (
+    torch.nn.functional.l1_loss,
+    torch.nn.functional.mse_loss,
+    torch.nn.functional.smooth_l1_loss,
+):
+    implements_for_td(_loss_function)(_loss(_loss_function))
 
 
 @implements_for_td(torch.autograd.grad)
@@ -1301,7 +1267,6 @@ def _grad(
     grad_outputs: TensorDictBase | Tuple[TensorDictBase, ...] | None = None,
     **kwargs: Any,
 ) -> TensorDict:
-    from tensordict.base import _NESTED_TENSORS_AS_LISTS
 
     if isinstance(outputs, tuple) and len(outputs) > 1:
         raise ValueError(
@@ -1341,19 +1306,22 @@ def _grad(
         )
 
     if grad_outputs is not None:
-        tup_grad_outputs = tuple(
-            grad_outputs._values_list(True, True, is_leaf=_NESTED_TENSORS_AS_LISTS)
-        )
+        grad_keys, tup_grad_outputs = grad_outputs._items_list(True, True)
     else:
         tup_grad_outputs = None
 
-    tup_outputs = tuple(
-        outputs._values_list(True, True, is_leaf=_NESTED_TENSORS_AS_LISTS)
-    )
+    out_keys, tup_outputs = outputs._items_list(True, True)
+    tup_outputs = tuple(tup_outputs)
 
-    keys, all_inputs_raw = inputs._items_list(
-        True, True, is_leaf=_NESTED_TENSORS_AS_LISTS
-    )
+    if tup_grad_outputs is not None:
+        # torch pairs grad_outputs with outputs by position: put a grad_outputs
+        # with the keys of outputs in another order into their order (#3619)
+        if grad_keys != out_keys and set(grad_keys) == set(out_keys):
+            source = dict(zip(grad_keys, tup_grad_outputs))
+            tup_grad_outputs = [source[key] for key in out_keys]
+        tup_grad_outputs = tuple(tup_grad_outputs)
+
+    keys, all_inputs_raw = inputs._items_list(True, True)
 
     all_grads = torch.autograd.grad(
         tup_outputs, all_inputs_raw, tup_grad_outputs, **kwargs
