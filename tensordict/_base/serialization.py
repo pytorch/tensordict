@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import collections
 import concurrent.futures
+import itertools
 import json
 import os.path
 import shutil
@@ -633,7 +634,7 @@ class _Serialization:
         }
 
     def _reduce_vals_and_metadata(self, *, dtype=NO_DEFAULT, requires_metadata):
-        """Returns a nested dictionary of metadata, a flat Dict[NestedKey, Tensor] containing tensor data and a list of tensor sizes."""
+        """Returns a nested dictionary of metadata, a flat Dict[NestedKey, Tensor] containing tensor data, a list of tensor sizes, whether the leaves need padding, and the keys of the quantized leaves."""
         from tensordict.base import TensorDictBase
 
         if dtype is NO_DEFAULT:
@@ -666,6 +667,8 @@ class _Serialization:
 
         flat_size = []
         start = 0
+        # keys of the quantized leaves, which consolidate() rejects
+        quantized = []
 
         def add_single_value(
             value, key, metadata_dict, dtype, shape, flat_size, ragged_idx=None
@@ -765,6 +768,8 @@ class _Serialization:
                 if value.layout is torch.jagged:
                     # Get the values
                     values = value._values
+                    if values.is_quantized:
+                        quantized.append(total_key)
                     shape = [v if isinstance(v, int) else -1 for v in values.shape]
                     # Get the offsets
                     offsets = value._offsets
@@ -820,6 +825,8 @@ class _Serialization:
                         "NST is not supported, please use layout=torch.jagged when building the nested tensor."
                     )
                 return
+            if value.is_quantized:
+                quantized.append(total_key)
             flat_key_values[total_key] = value
             add_single_value(
                 value,
@@ -844,7 +851,7 @@ class _Serialization:
             # leaves would stay alive until the garbage collector runs. Not
             # under torch.compile, which cannot always trace this del.
             del assign
-        return metadata_dict, flat_key_values, flat_size, need_padding
+        return metadata_dict, flat_key_values, flat_size, need_padding, quantized
 
     def consolidate(
         self,
@@ -974,6 +981,22 @@ class _Serialization:
             True
 
         """
+        if filename is not None and torch.compiler.is_dynamo_compiling():
+            # Compiled, writing a file goes wrong in several ways (#3717,
+            # #3768): run the whole call eagerly.
+            return _consolidate_eager(
+                self,
+                filename,
+                num_threads=num_threads,
+                device=device,
+                non_blocking=non_blocking,
+                inplace=inplace,
+                return_early=return_early,
+                use_buffer=use_buffer,
+                share_memory=share_memory,
+                pin_memory=pin_memory,
+                metadata=metadata,
+            )
         if self.is_consolidated() and not (
             # A storage that is not pinned is copied into a pinned one, as for
             # a tensordict that is not consolidated. Without an accelerator
@@ -1059,6 +1082,7 @@ class _Serialization:
             flat_dict,
             flat_size,
             need_padding,
+            quantized,
         ) = self._reduce_vals_and_metadata(
             requires_metadata=filename is not None or metadata, dtype=None
         )
@@ -1090,6 +1114,13 @@ class _Serialization:
                 )
             suffix = len_metadata.numel() + metadata_dict_json.numel()
             if not use_buffer:
+                if quantized:
+                    # raised here too, before the file is replaced
+                    raise NotImplementedError(
+                        f"Quantized tensors cannot be consolidated yet, but "
+                        f"{unravel_key(quantized[0])!r} is one. Store its "
+                        f"int_repr() or dequantize() instead."
+                    )
                 _replace_existing_file(filename)
                 total_storage = torch.from_file(
                     str(filename),
@@ -1109,7 +1140,12 @@ class _Serialization:
             total_storage[-8 - metadata_dict_json.numel() : -8] = metadata_dict_json
             storage = total_storage[:-suffix]
 
-        offsets = torch.tensor([0] + flat_size).cumsum(0).tolist()
+        use_threads = (num_threads or 0) > 1 and (return_early or len(flat_dict) > 1)
+        if use_threads:
+            # torch 2.11 loses offsets if the graph breaks in the loop below
+            offsets = torch.tensor([0] + flat_size).cumsum(0).tolist()
+        else:
+            offsets = [0, *itertools.accumulate(flat_size)]
 
         def view_old_as_new(v, oldv):
             v = v.view(oldv.dtype)
@@ -1131,7 +1167,14 @@ class _Serialization:
                     "return_early=True is not supported with non_blocking=True in `consolidate`: "
                     "the storage cannot be synchronized once the copies are done."
                 )
-        use_threads = num_threads > 1 and (return_early or len(flat_dict) > 1)
+        if quantized and storage.device.type != "meta":
+            # torch ends the process when the bytes of a quantized tensor are
+            # copied (no bytes are copied into a meta storage)
+            raise NotImplementedError(
+                f"Quantized tensors cannot be consolidated yet, but "
+                f"{unravel_key(quantized[0])!r} is one. Store its int_repr() "
+                f"or dequantize() instead."
+            )
         if use_threads and filename is not None and not return_early:
             # Concurrent writes into a freshly created memory-mapped file are
             # dominated by page-fault and writeback contention and measure
@@ -1453,7 +1496,9 @@ class _Serialization:
     def is_consolidated(self):
         """Whether the leaves of the tensordict are views into one storage made by :meth:`~.consolidate`.
 
-        Becomes ``False`` when the storage no longer matches the content: after
+        Becomes ``False`` after :meth:`~.unlock_`, for a lazy stack as for a
+        :class:`~tensordict.TensorDict`, since its entries can then be
+        replaced, and when the storage no longer matches the content: after
         :meth:`~.memmap_` moves the leaves out of it, after an in-place write
         into a non-tensor entry, or after an entry is replaced, added or
         deleted in an unpickled copy (which is not locked). In-place writes
@@ -1875,9 +1920,12 @@ class _Serialization:
                 Windows.
 
         .. note::
-            For an archive, the result is ``load_memmap(prefix)``: its leaves
-            are views into one copy-on-write mapping of the file, so in-place
-            writes do not reach the file, and it is not locked. Archives are
+            For an archive, the result is ``load_memmap(prefix)``, wrapped
+            in the class of a :class:`~tensordict.TypedTensorDict` (and of its
+            nested ``TypedTensorDict`` and ``TensorDict`` fields, as for a
+            directory): its leaves are views into one
+            copy-on-write mapping of the file, so in-place writes do not
+            reach the file, and it is not locked. Archives are
             written in one pass, so ``num_threads`` does not speed them up. An
             existing archive is replaced by a new file: a symlink is followed,
             but other hard links keep the old content.
@@ -1946,7 +1994,9 @@ class _Serialization:
             # a different class than the one they are created from.
             # This archive was created by this process from the in-memory
             # object, so reloading its arbitrary non-tensor fields is trusted.
-            return TensorDictBase.load_memmap(prefix, allow_pickle=True)
+            return self._wrap_archive_result(
+                TensorDictBase.load_memmap(prefix, allow_pickle=True)
+            )
         if compression is not None:
             raise ValueError(
                 "compression is only supported when writing a memmap archive "
@@ -2074,8 +2124,10 @@ class _Serialization:
                 ``None`` is the same as ``True``. Defaults to ``True``.
             archive (bool, optional): if ``True``, ``prefix`` is a file, and a
                 zero-filled archive is created there and loaded back with
-                ``load_memmap(prefix, mode="r+")``, so that in-place writes into
-                the result reach the archive. Nested tensors are not supported.
+                ``load_memmap(prefix, mode="r+")`` (wrapped in the class of a
+                :class:`~tensordict.TypedTensorDict`, as for a directory), so
+                that in-place writes into the result reach the archive. Nested
+                tensors are not supported.
                 Defaults to ``None``, which creates an archive if ``prefix``
                 ends with ``".tdz"``.
 
@@ -2128,7 +2180,9 @@ class _Serialization:
             )
             # This archive was created by this process from the in-memory
             # object, so reloading its arbitrary non-tensor fields is trusted.
-            return TensorDictBase.load_memmap(prefix, mode="r+", allow_pickle=True)
+            return self._wrap_archive_result(
+                TensorDictBase.load_memmap(prefix, mode="r+", allow_pickle=True)
+            )
         # Without a prefix, the result lives in new anonymous memory: falling
         # back to self._memmap_prefix would reopen the source's files.
         if prefix is not None:
@@ -2177,6 +2231,18 @@ class _Serialization:
             robust_key=robust_key,
         )
         return _td_method(result, "lock_")()
+
+    def _wrap_archive_result(self, result: TensorDictBase) -> TensorDictBase:
+        """Gives the result of an archive write the classes that a directory write returns (#3324).
+
+        :meth:`memmap` and :meth:`memmap_like` call it after they wrote a
+        ``.tdz`` archive and reloaded it with ``load_memmap``, which returns
+        the class recorded in the archive. ``result`` is that reloaded
+        tensordict, backed by the archive. A class whose directory write keeps
+        its own class wraps ``result`` in it, without copying data, and
+        returns it; the default returns ``result`` unchanged.
+        """
+        return result
 
     @classmethod
     def load(cls, prefix: str | Path, *args, **kwargs) -> Self:
@@ -2775,6 +2841,16 @@ def _consolidated_metadata_json(metadata: dict) -> bytes:
     if isinstance(metadata_json, str):
         metadata_json = metadata_json.encode("utf-8")
     return metadata_json
+
+
+@torch.compiler.disable
+def _consolidate_eager(td, filename, **kwargs):
+    """Runs ``consolidate(filename, **kwargs)`` on ``td`` outside of ``torch.compile``.
+
+    It calls ``_Serialization.consolidate`` rather than ``td.consolidate``, so a
+    subclass whose ``consolidate`` calls ``super()`` does not run twice.
+    """
+    return _Serialization.consolidate(td, filename, **kwargs)
 
 
 def _tensorclass_names_in_metadata(metadata: dict) -> dict:

@@ -509,6 +509,44 @@ def test_lazy_write_at_slice_ragged_dim_compiles_unchanged():
     ]
 
 
+@pytest.mark.parametrize("source", ["tensorclass", "decorated"])
+@pytest.mark.parametrize("case", ["dense", "ragged_expanded"])
+def test_lazy_update_at_tensorclass_compile_boundary(source, case):
+    # #3561: the eager ragged broadcast of a tensorclass value must leave the
+    # compiled call unchanged (it still needs the leading size-1 dim, #3562)
+    if source == "tensorclass":
+
+        class Value(TensorClass):
+            a: torch.Tensor
+
+    else:
+
+        @tensorclass
+        class Value:
+            a: torch.Tensor
+
+    sizes = (2, 2, 2) if case == "dense" else (2, 3, 1)
+    ls = lazy_stack([TensorDict(a=torch.zeros(n, 2), batch_size=[n]) for n in sizes])
+    value = Value(a=torch.ones(2), batch_size=[])
+    if case == "ragged_expanded":
+        value = value.unsqueeze(0)
+    ptrs = [td["a"].data_ptr() for td in ls.tensordicts]
+    source_leaf = value.a
+
+    def write(ls, value):
+        return ls.update_at_(value, 0)
+
+    compiled = torch.compile(write, fullgraph=True, backend="eager")
+    assert compiled(ls, value) is ls
+
+    for i, td in enumerate(ls.tensordicts):
+        expected = float(i == 0)
+        torch.testing.assert_close(td["a"], torch.full_like(td["a"], expected))
+    assert [td["a"].data_ptr() for td in ls.tensordicts] == ptrs
+    assert value.a is source_leaf
+    torch.testing.assert_close(value.a, torch.ones_like(value.a))
+
+
 @pytest.mark.parametrize(
     "write",
     [
@@ -2044,6 +2082,64 @@ class TestTD:
             assert out["keep", "b"].dtype == torch.float32
             assert out["ids"].dtype == torch.long
 
+    @pytest.mark.parametrize("fullgraph", [False, True])
+    @pytest.mark.parametrize("dynamic", [None, True])
+    @pytest.mark.parametrize(
+        "dtypes",
+        [
+            (torch.int64,),
+            (torch.float32,),
+            (torch.int64, torch.float32),
+            (torch.float32, torch.int64),
+        ],
+    )
+    def test_consolidate_leaf_size_changes(self, dtypes, dynamic, fullgraph, mode):
+        # #3768: once a leaf size was dynamic, the compiled consolidate()
+        # raised or returned leaves that were truncated or held another
+        # leaf's bytes
+        def consolidate(td):
+            return td.consolidate()
+
+        consolidate_c = torch.compile(
+            consolidate, fullgraph=fullgraph, dynamic=dynamic, mode=mode
+        )
+        for n in (3, 5, 8):
+            td = TensorDict(
+                {
+                    f"k{i}": torch.arange(n, dtype=dtype)
+                    for i, dtype in enumerate(dtypes)
+                }
+            )
+            out = consolidate_c(td)
+            assert out.is_consolidated()
+            assert list(out.keys()) == list(td.keys())
+            for key, value in td.items():
+                torch.testing.assert_close(out[key], value, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("dynamic", [False, None])
+    @pytest.mark.parametrize("lazy", [False, True])
+    def test_consolidate_threads_nested(self, lazy, dynamic, mode):
+        # #3768: the compiled consolidate(num_threads=2) of a nested or lazy
+        # stacked tensordict raised an IndexError on torch 2.11
+        def consolidate(td):
+            return td.consolidate(num_threads=2)
+
+        if lazy:
+            td = LazyStackedTensorDict(
+                TensorDict(a=torch.arange(4)),
+                TensorDict(a=torch.arange(4, 8)),
+                stack_dim=0,
+            )
+        else:
+            td = TensorDict(a=torch.arange(4), b={"c": torch.arange(4.0)})
+        consolidate_c = torch.compile(consolidate, dynamic=dynamic, mode=mode)
+        out = consolidate_c(td)
+        expected = consolidate(td)
+        assert out.is_consolidated()
+        assert list(out.keys(True, True)) == list(expected.keys(True, True))
+        for key, value in expected.items(True, True):
+            torch.testing.assert_close(out[key], value, rtol=0, atol=0)
+
     @pytest.mark.skipif(
         is_npu_available(),
         reason="torch.device in torch.compile is not supported on NPU currently.",
@@ -2252,6 +2348,50 @@ class TestTD:
         assert out.get("s").batch_size == torch.Size([4])
         assert out.get_non_tensor("s") == "a string"
         assert (out["a"] == 1).all()
+
+    def test_consolidate_filename(self, mode, tmp_path):
+        # #3717: compiled consolidate(filename=f) raised InternalTorchDynamoError
+        # on torch 2.15, while the eager call returns.
+        def consolidate(td, filename):
+            return td.consolidate(filename=filename)
+
+        def make():
+            return TensorDict(
+                a=torch.arange(3.0),
+                nested=TensorDict(
+                    b=torch.ones(3, 2, dtype=torch.int64), batch_size=[3]
+                ),
+                batch_size=[3],
+            )
+
+        consolidate_c = torch.compile(consolidate, mode=mode)
+        expected = consolidate(make(), tmp_path / "eager.bin")
+        eager_bytes = (tmp_path / "eager.bin").read_bytes()
+        for i in range(2):
+            filename = tmp_path / f"compiled{i}.bin"
+            out = consolidate_c(make(), filename)
+            assert out.is_consolidated()
+            assert_close(out, expected)
+            assert filename.read_bytes() == eager_bytes
+            assert_close(TensorDict.from_consolidated(filename), expected)
+
+    def test_consolidate_filename_new_sizes(self, mode, tmp_path):
+        # #3768: a compiled consolidate(filename=f) that saw a new leaf size
+        # returned wrong leaves or raised a RuntimeError.
+        def consolidate(td, filename):
+            return td.consolidate(filename=filename)
+
+        consolidate_c = torch.compile(consolidate, mode=mode)
+        for n in (3, 5, 8, 16, 24):
+            td = TensorDict(
+                a=torch.arange(n), b=torch.arange(100, 100 + n), batch_size=[n]
+            )
+            expected = consolidate(td, tmp_path / f"eager{n}.bin")
+            filename = tmp_path / f"compiled{n}.bin"
+            out = consolidate_c(td, filename)
+            assert out.is_consolidated()
+            assert_close(out, expected)
+            assert filename.read_bytes() == (tmp_path / f"eager{n}.bin").read_bytes()
 
     # Memmap is currently not supported
     # def test_memmap(self, mode, tmpdir):
@@ -2745,6 +2885,52 @@ class TestTC:
             assert out.points.dtype == torch.bfloat16
             assert out.cells.dtype == torch.long
             assert_close(out, to_bf16(data))
+
+    def test_tc_consolidate_filename(self, mode, tmp_path):
+        # #3717: compiled consolidate(filename=f) raised InternalTorchDynamoError
+        # on torch 2.15, while the eager call returns.
+        def consolidate(tc, filename):
+            return tc.consolidate(filename=filename)
+
+        def make():
+            return _CastFilterTC(
+                points=torch.arange(6.0).view(2, 3),
+                cells=torch.zeros(2, 3, dtype=torch.long),
+                batch_size=[2],
+            )
+
+        consolidate_c = torch.compile(consolidate, mode=mode)
+        expected = consolidate(make(), tmp_path / "eager.bin")
+        eager_bytes = (tmp_path / "eager.bin").read_bytes()
+        for i in range(2):
+            filename = tmp_path / f"compiled{i}.bin"
+            out = consolidate_c(make(), filename)
+            assert isinstance(out, _CastFilterTC)
+            assert out.is_consolidated()
+            assert_close(out, expected)
+            assert filename.read_bytes() == eager_bytes
+            assert_close(TensorDict.from_consolidated(filename), expected._tensordict)
+
+    def test_tc_consolidate_filename_new_sizes(self, mode, tmp_path):
+        # #3768: a compiled consolidate(filename=f) that saw a new leaf size
+        # returned wrong leaves or raised a RuntimeError.
+        def consolidate(tc, filename):
+            return tc.consolidate(filename=filename)
+
+        consolidate_c = torch.compile(consolidate, mode=mode)
+        for n in (3, 5, 8, 16, 24):
+            tc = _CastFilterTC(
+                points=torch.arange(3 * n).view(n, 3),
+                cells=torch.arange(100, 100 + 3 * n).view(n, 3),
+                batch_size=[n],
+            )
+            expected = consolidate(tc, tmp_path / f"eager{n}.bin")
+            filename = tmp_path / f"compiled{n}.bin"
+            out = consolidate_c(tc, filename)
+            assert isinstance(out, _CastFilterTC)
+            assert out.is_consolidated()
+            assert_close(out, expected)
+            assert filename.read_bytes() == (tmp_path / f"eager{n}.bin").read_bytes()
 
     def test_tc_tensor_output(self, mode):
         def add_one(td):

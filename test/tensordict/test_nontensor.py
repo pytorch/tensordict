@@ -1702,6 +1702,61 @@ class TestNonTensorData:
         assert data.data == "a"
         assert data.tolist() == ["a", "a", "a"]
 
+    @tensorclass
+    class _TensorHolder:
+        a: torch.Tensor
+        s: torch.Tensor
+        z: torch.Tensor
+
+    @pytest.mark.parametrize("holder", ["tensordict", "tensorclass", "nested"])
+    @pytest.mark.parametrize(
+        "call", ["setitem_slice", "setitem_int", "update_at_", "set_at_"]
+    )
+    def test_write_string_at_index_over_tensor_names_key(self, call, holder):
+        # #3843: writing a string at an index over a tensor entry raised
+        # AttributeError about maybe_to_stack, which named no key. It now
+        # raises the error that set_ raises.
+        td = TensorDict(
+            a=torch.zeros(3), s=torch.zeros(3), z=torch.zeros(3), batch_size=[3]
+        )
+        value = TensorDict(
+            a=torch.ones(3),
+            s=NonTensorData("w", batch_size=[3]),
+            z=torch.ones(3),
+            batch_size=[3],
+        )
+        key = "s"
+        if holder == "tensorclass":
+            obj = self._TensorHolder(a=td["a"], s=td["s"], z=td["z"], batch_size=[3])
+        elif holder == "nested":
+            obj = TensorDict(n=td, batch_size=[3])
+            value = TensorDict(n=value, batch_size=[3])
+            key = ("n", "s")
+        else:
+            obj = td
+        with pytest.raises(ValueError, match="Failed to update 's'"):
+            if call == "setitem_slice":
+                obj[:] = value
+            elif call == "setitem_int":
+                obj[0] = value[0]
+            elif call == "update_at_":
+                obj.update_at_(value[0], 0)
+            else:
+                obj.set_at_(key, "w", 0)
+        # The entries before s are written and the ones after it are not.
+        if call == "setitem_slice":
+            expected_a = torch.ones(3)
+        elif call == "set_at_":
+            expected_a = torch.zeros(3)
+        else:
+            expected_a = torch.tensor([1.0, 0.0, 0.0])
+        if holder == "nested":
+            obj = obj["n"]
+        assert (obj.get("a") == expected_a).all()
+        assert isinstance(obj.get("s"), torch.Tensor)
+        assert (obj.get("s") == 0).all()
+        assert (obj.get("z") == 0).all()
+
     @pytest.mark.parametrize(
         "index",
         [torch.tensor([1, 3]), slice(1, 3), [0, 2], torch.tensor([1, 0, 1, 0]) == 1],
@@ -2565,6 +2620,26 @@ class TestNonTensorData:
         )
         assert seen == ["reward", ("next", "text"), ("next", "obs"), "text"]
         assert td["text"] == "obs text" and td["next", "text"] == "next text"
+
+    @pytest.mark.parametrize("default", [None, 0])
+    def test_apply_is_leaf_nontensor_missing_node_gets_default(self, default):
+        # #3630: under a sub-tensordict that the other tensordict lacks, a
+        # non-tensor leaf is paired with the default, not with the entry of
+        # the same name one level up
+        td = TensorDict(
+            text="root",
+            next=TensorDict(text="nested", obs=torch.ones(2), batch_size=[2]),
+            batch_size=[2],
+        )
+        other = TensorDict(text="other root", batch_size=[2])
+        pairs = {}
+
+        def record(x, y):
+            if not isinstance(x, torch.Tensor):
+                pairs[x.data] = y if y is default else y.data
+
+        td.apply(record, other, default=default, is_leaf=is_leaf_nontensor)
+        assert pairs == {"root": "other root", "nested": default}
 
     @pytest.mark.parametrize("compiled", [False, True])
     @pytest.mark.parametrize("kind", ["tensor", "str", "tensorclass"])

@@ -20,8 +20,6 @@ from typing import (
     MutableSequence,
     Optional,
     Sequence,
-    Tuple,
-    Union,
 )
 
 import torch
@@ -569,6 +567,18 @@ class TensorDictModuleBase(nn.Module):
             cls._out_keys_apparent = out_keys
             cls.out_keys = TensorDictModuleBase.out_keys
         out = super().__new__(cls)
+        # Give each instance its own copy of the class-level keys, so that an
+        # in-place change on one instance does not show on the others (#3804).
+        in_keys = getattr(cls, "_in_keys", None)
+        if isinstance(in_keys, list):
+            out.__dict__["_in_keys"] = list(in_keys)
+        out_keys = getattr(cls, "_out_keys", None)
+        if isinstance(out_keys, list) and out_keys is getattr(
+            cls, "_out_keys_apparent", None
+        ):
+            out.__dict__["_out_keys"] = out.__dict__["_out_keys_apparent"] = list(
+                out_keys
+            )
         return out
 
     @staticmethod
@@ -589,7 +599,7 @@ class TensorDictModuleBase(nn.Module):
         return self._in_keys
 
     @in_keys.setter
-    def in_keys(self, value: List[Union[str, Tuple[str]]]):
+    def in_keys(self, value: List[NestedKey]):
         self._in_keys = unravel_key_list(value)
 
     @property
@@ -602,7 +612,7 @@ class TensorDictModuleBase(nn.Module):
         return self._out_keys_apparent
 
     @out_keys.setter
-    def out_keys(self, value: List[Union[str, Tuple[str]]]):
+    def out_keys(self, value: List[NestedKey]):
         self._out_keys = self._out_keys_apparent = unravel_key_list(list(value))
 
     # Below the setter: type checkers drop a setter that does not follow its
@@ -1387,7 +1397,7 @@ class TensorDictModuleWrapper(TensorDictModuleBase):
         return self.__dict__.get("_out_keys_apparent", self.td_module.out_keys)
 
     @out_keys.setter
-    def out_keys(self, value: List[Union[str, Tuple[str]]]):
+    def out_keys(self, value: List[NestedKey]):
         self.td_module.out_keys = value
         self._out_keys_apparent = self.td_module.out_keys
 

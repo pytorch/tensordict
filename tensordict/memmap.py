@@ -448,6 +448,16 @@ class MemoryMappedTensor(torch.Tensor):
             shape_numel = shape.numel()
         else:
             shape_numel = torch.Size(shape).numel()
+        if input.is_quantized and shape_numel:
+            # torch cannot map a quantized dtype: torch.frombuffer ends the
+            # process on a view of the result, and torch.from_file raises for
+            # the QuantizedCPU backend (#3759). A quantized tensor with no
+            # elements keeps the error of the empty mapping.
+            raise NotImplementedError(
+                "MemoryMappedTensor.from_tensor does not support a quantized "
+                f"tensor (got {input.dtype}). Map its integer data instead, "
+                "with input.int_repr(), and re-quantize from the mapped data."
+            )
         if filename is None:
             if isinstance(shape, torch.Tensor):
                 handler = _FileHandler(input.dtype.itemsize * shape_numel)
@@ -1164,7 +1174,8 @@ class MemoryMappedTensor(torch.Tensor):
         """Rebuilds a MemoryMappedTensor from a shared-memory handler.
 
         .. deprecated:: 0.15
-            The handler is private, and this method has no replacement.
+            This method will be removed in TensorDict 0.17. The handler is
+            private, and the method has no replacement.
 
         Args:
             handler: the shared-memory handler of the data.
@@ -1300,7 +1311,8 @@ class MemoryMappedTensor(torch.Tensor):
         """The index of this tensor in the tensor that it was built from.
 
         .. deprecated:: 0.15
-            This is internal to pickling and has no replacement.
+            This is internal to pickling and has no replacement. This
+            property will be removed in TensorDict 0.17.
         """
         return self._index
 
@@ -1310,7 +1322,8 @@ class MemoryMappedTensor(torch.Tensor):
         """The shape of the tensor that this tensor was built from.
 
         .. deprecated:: 0.15
-            This is internal to pickling and has no replacement.
+            This is internal to pickling and has no replacement. This
+            property will be removed in TensorDict 0.17.
         """
         return self._parent_shape
 

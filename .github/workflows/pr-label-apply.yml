@@ -1,0 +1,159 @@
+# Label each PR once the PR Label check (pr-label.yml) has run on it
+#
+# The check runs on `pull_request` with a read-only token, so it cannot label
+# PRs from forks. This workflow runs on `workflow_run`, from the default branch
+# with this repository's token:
+#   - it adds the label of the title's [Label] prefix (labels are only added,
+#     never removed, so manual labels stay);
+#   - when the prefix is missing or unknown, it posts a help comment, or edits
+#     the one from an earlier run;
+#   - it adds the file-based labels of .github/labeler.yml.
+#
+# It never checks out or runs code from the PR: it checks out the default
+# branch and reads the PR's title and changed files through the API.
+#------------------------------------------------------------
+
+name: PR Label (apply)
+
+on:
+  workflow_run:
+    workflows: ["PR Label"]
+    types: [completed]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  apply:
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - name: Find the pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          # workflow_run.pull_requests is empty for PRs from forks: find the
+          # open PR whose head is the commit that the check ran on.
+          prs=$(gh api -X GET "repos/$REPO/pulls" -f state=open -f head="$HEAD_OWNER:$HEAD_BRANCH" \
+            --jq '.[] | "\(.number) \(.head.sha)"')
+          number=""
+          while read -r n sha; do
+            if [[ "$sha" == "$HEAD_SHA" ]]; then
+              number="$n"
+            fi
+          done <<< "$prs"
+          if [[ ! "$number" =~ ^[0-9]+$ ]]; then
+            echo "No open PR has its head at $HEAD_SHA on $HEAD_OWNER:$HEAD_BRANCH: nothing to label."
+            exit 0
+          fi
+          echo "PR #$number"
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+
+      - name: Apply the label of the [Label] prefix of the PR title
+        if: steps.pr.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          set -euo pipefail
+
+          post_help_comment() {
+            local reason="$1"
+            local current_title="$2"
+            cat > /tmp/pr_comment.md << 'COMMENT_EOF'
+          ## PR Title Label Error
+
+          REASON_PLACEHOLDER
+
+          **Current title:** `TITLE_PLACEHOLDER`
+
+          ### Supported Prefixes
+
+          Your PR title must start with **exactly** one of these prefixes (case-insensitive):
+
+          | Prefix | Label Applied | Example |
+          |--------|---------------|---------|
+          | `[BE]` | BE | `[BE] Improve internal plumbing` |
+          | `[BugFix]` or `[Fix]` | bug | `[BugFix] Fix memory leak in TensorDict` |
+          | `[Feature]` | Feature | `[Feature] Add new storage backend` |
+          | `[Doc]` or `[Docs]` | documentation | `[Doc] Update installation guide` |
+          | `[Refactor]` | Refactor | `[Refactor] Clean up module imports` |
+          | `[CI]` | CI | `[CI] Fix workflow permissions` |
+          | `[Test]` or `[Tests]` | Test | `[Test] Add unit tests for nn module` |
+          | `[Compile]` | Compile | `[Compile] Fix torch.compile issue` |
+          | `[Performance]` or `[Perf]` | Performance | `[Perf] Optimize tensor operations` |
+          | `[Deprecation]` | Deprecation | `[Deprecation] Mark old function` |
+          | `[Setup]` | setup | `[Setup] Update build configuration` |
+          | `[Distributed]`, `[Dist]`, or `[DTensor]` | Distributed | `[DTensor] Add cross-mesh transfer` |
+          | `[Benchmark]` or `[Bench]` | Benchmarks | `[Benchmark] Add compile benchmark` |
+          | `[Typing]` or `[Type]` | Typing | `[Typing] Add type stubs` |
+          | `[BC-breaking]` or `[BC]` | BC-breaking | `[BC-breaking] Remove deprecated API` |
+          | `[Formatting]` or `[Format]` | Formatting | `[Format] Fix code style` |
+          | `[Quality]` | Quality | `[Quality] Improve error messages` |
+          | `[Release]` | release | `[Release] Publish release artifacts` |
+          | `[Versioning]` | versioning | `[Versioning] Bump release version` |
+
+          **Note:** Matching is case-insensitive. Common variations (singular/plural) are supported.
+          COMMENT_EOF
+            sed -i 's/^ *//' /tmp/pr_comment.md
+            COMMENT_REASON="$reason" COMMENT_TITLE="$current_title" python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          path = Path("/tmp/pr_comment.md")
+          comment = path.read_text()
+          comment = comment.replace("REASON_PLACEHOLDER", os.environ["COMMENT_REASON"])
+          comment = comment.replace("TITLE_PLACEHOLDER", os.environ["COMMENT_TITLE"])
+          path.write_text(comment)
+          PY
+            # Edit the comment from an earlier run, if any, so that each push does not add another one
+            local comment_ids
+            comment_ids=$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" \
+              --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("## PR Title Label Error"))) | .id')
+            if [[ -n "$comment_ids" ]]; then
+              gh api --method PATCH "repos/$REPO/issues/comments/${comment_ids%%$'\n'*}" -F body=@/tmp/pr_comment.md > /dev/null
+            else
+              gh pr comment "$PR_NUMBER" --repo "$REPO" --body-file /tmp/pr_comment.md
+            fi
+          }
+
+          # The title now, which an edit may have changed since the check ran
+          PR_TITLE=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq .title)
+          echo "PR Title: $PR_TITLE"
+
+          if ! LABEL=$(bash .github/scripts/pr_title_label.sh "$PR_TITLE" 2> /tmp/reason.txt); then
+            reason=$(cat /tmp/reason.txt)
+            echo "::warning::$reason"
+            post_help_comment "$reason" "$PR_TITLE"
+            exit 0
+          fi
+
+          echo "Mapped to label: $LABEL"
+
+          # Add the label to the PR (never remove existing labels)
+          gh pr edit "$PR_NUMBER" --repo "$REPO" --add-label "$LABEL"
+
+          echo "Successfully added label '$LABEL' to PR #$PR_NUMBER"
+
+      - name: Apply labels based on changed files
+        if: steps.pr.outputs.number != ''
+        uses: actions/labeler@v5
+        with:
+          repo-token: "${{ secrets.GITHUB_TOKEN }}"
+          pr-number: ${{ steps.pr.outputs.number }}
+          # Don't remove labels that aren't in the config
+          # This preserves manually-added labels and title-based labels
+          sync-labels: false
