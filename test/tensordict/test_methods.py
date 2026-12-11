@@ -43,6 +43,7 @@ from tensordict import (
     tensorclass,
     TensorDict,
     TypedTensorDict,
+    UnbatchedTensor,
     unpack_memmap,
 )
 from tensordict._archive import _ArchiveReader
@@ -2198,6 +2199,43 @@ class TestTensorDicts(TestTensorDictsBase):
     def test_std(self, td_name, device, dim):
         td = getattr(self, td_name)(device)
         assert is_tensor_collection(torch.std(td.float(), dim=dim))
+
+    @pytest.mark.parametrize("name", ["var", "std"])
+    @pytest.mark.parametrize("flag", [False, True])
+    def test_var_std_positional_bool_warns(self, td_name, device, name, flag):
+        # #3720: torch reads a bool after dim as unbiased, and tensordict as
+        # keepdim. The call warns once, at the caller's line, and keeps today's
+        # result until 0.17.
+        td = getattr(self, td_name)(device).float()
+        func = getattr(torch, name)
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            out = func(td, 0, flag)
+        assert len(record) == 1
+        assert record[0].category is FutureWarning
+        assert "Starting with TensorDict 0.17" in str(record[0].message)
+        assert record[0].filename == __file__
+        assert (out == getattr(td, name)(0, keepdim=flag)).all()
+        with pytest.warns(FutureWarning, match="read a bool passed by position"):
+            func(td, 0, flag)
+
+    @pytest.mark.parametrize("name", ["var", "std"])
+    def test_var_std_without_positional_bool_silent(self, td_name, device, name):
+        # #3720: calls without a positional bool don't warn, and correction=0
+        # by name gives the result of torch's unbiased=False on every leaf.
+        td = getattr(self, td_name)(device).float()
+        func = getattr(torch, name)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            func(td)
+            func(td, 0)
+            func(td, (0,))
+            func(td, dim=0)
+            func(td, 0, keepdim=True)
+            out = func(td, 0, correction=0)
+        for key, value in td.items(True, True):
+            if not isinstance(value, UnbatchedTensor):
+                torch.testing.assert_close(out[key], func(value, 0, False))
 
     def test_maximum(self, td_name, device):
         td = getattr(self, td_name)(device)
