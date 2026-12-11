@@ -3428,6 +3428,10 @@ def _memmap_(
         td._is_memmap = True
         td._is_locked = True
         td._memmap_prefix = prefix
+        # The entry follows the tensordict that holds it to cpu, as a set or
+        # a load puts it there: a member read from a stack would otherwise
+        # raise "devices differ" against a member built on cpu (#3875).
+        td._device = torch.device("cpu")
         if inplace:
             self.__dict__["_tensordict"] = td
     if not inplace:

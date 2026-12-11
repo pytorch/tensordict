@@ -2748,6 +2748,62 @@ class TestNonTensorData:
             s.update(NonTensorStack("p", "q", "r"))
         assert s.tolist() == ["a", "b"]
 
+    def test_memmap_string_entry_reads_from_stack(self, tmp_path):
+        # #3875: memmap_() put the tensordict on cpu but left its string
+        # entries on None, so a member built on cpu (append, the pad filler)
+        # or a stack holding one raised "devices differ" on read.
+        def stack_of_two(memmap):
+            stack = lazy_stack(
+                [
+                    TensorDict(x=torch.zeros(2), s="a"),
+                    TensorDict(x=torch.ones(2), s="b"),
+                ]
+            )
+            if memmap:
+                stack.memmap_()
+                stack.unlock_()
+            return stack
+
+        # the entry follows the tensordict to cpu
+        stack = stack_of_two(memmap=True)
+        assert stack.tensordicts[0].device == torch.device("cpu")
+        assert stack.tensordicts[0].get("s").device == torch.device("cpu")
+
+        # a member built on cpu reads with the memmapped ones
+        stack = stack_of_two(memmap=True)
+        stack.append(TensorDict(x=torch.ones(2), s="c", device=stack.device))
+        assert stack["s"].tolist() == ["a", "b", "c"]
+        stack = stack_of_two(memmap=True)
+        stack.pad([0, 1], inplace=True)
+        assert stack["s"].tolist() == ["a", "b", None]
+        stack = stack_of_two(memmap=True)
+        stack.insert(0, TensorDict(x=torch.ones(2), s="z", device=stack.device))
+        assert stack["s"].tolist() == ["z", "a", "b"]
+        assert stack.to_dict()["s"] == ["z", "a", "b"]
+
+        # a memmapped member stacked with one built on cpu
+        member = TensorDict(s="a").memmap_()
+        cpu_member = TensorDict(s="b", device="cpu")
+        assert lazy_stack([member, cpu_member])["s"].tolist() == ["a", "b"]
+        assert torch.stack([member, cpu_member])["s"].tolist() == ["a", "b"]
+
+        # the other save forms leave the entry on cpu too
+        out = TensorDict(x=torch.zeros(2), s="a").memmap()
+        assert out.get("s").device == torch.device("cpu")
+        consolidated = stack_of_two(memmap=True).consolidate(
+            filename=tmp_path / "consolidated"
+        )
+        assert consolidated["s"].tolist() == ["a", "b"]
+
+        # nested and stacked entries follow their tensordict as well
+        nested = TensorDict(n={"s": "a"}, x=torch.zeros(2)).memmap_()
+        assert nested.get("n").get("s").device == torch.device("cpu")
+        listed = TensorDict(s=["a", "b"], x=torch.zeros(2)).memmap_()
+        assert listed.get("s").device == torch.device("cpu")
+
+        # without memmap_() the reads were already right
+        assert stack_of_two(memmap=False)["s"].tolist() == ["a", "b"]
+
     @pytest.mark.parametrize("mode", ["shared", "memmap", "memmap_shared"])
     @pytest.mark.parametrize("stack", [False, True])
     @pytest.mark.parametrize("write", ["update_", "copy_"])
