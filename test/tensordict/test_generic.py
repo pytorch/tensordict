@@ -10250,6 +10250,109 @@ print("done")
         assert sd_kept["a"].requires_grad
         assert sd_kept["a"].data_ptr() == t.data_ptr()
 
+    @pytest.mark.parametrize("flatten", [True, False])
+    @pytest.mark.parametrize("keep_vars", [True, False])
+    def test_state_dict_non_tensor_stack_warns(self, flatten, keep_vars):
+        # #3721: state_dict() leaves out the values of a NonTensorStack, and
+        # warns at the caller's line, once for each level that holds one,
+        # that 0.17 stores them
+        def make(texts):
+            return TensorDict(
+                obs=torch.arange(3.0),
+                text=NonTensorStack(*texts),
+                n=TensorDict(m={"u": NonTensorStack(*texts)}, batch_size=[3]),
+                batch_size=[3],
+            )
+
+        src = make("abc")
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter("always")
+            sd = src.state_dict(flatten=flatten, keep_vars=keep_vars)
+        # one warning for the top level, one for the level of ("n", "m")
+        assert [type(w.message) for w in record] == [FutureWarning, FutureWarning]
+        for w in record:
+            assert w.filename == __file__
+            assert "Starting with TensorDict 0.17, the default will change to" in str(
+                w.message
+            )
+        with pytest.warns(FutureWarning, match="leaves out the values"):
+            src.state_dict(flatten=flatten, keep_vars=keep_vars)
+        # The result is unchanged: the strings are not in the state dict
+        if flatten:
+            assert list(sd.keys()) == ["obs"]
+            assert set(sd._metadata) == {"", "text", "n", "n.m", "n.m.u"}
+            assert "_non_tensor" not in sd._metadata["text"]
+        else:
+            assert list(sd.keys()) == ["obs", "text", "n"]
+            assert list(sd["text"].keys()) == []
+        dst = make("xyz")
+        dst.load_state_dict(sd)
+        assert dst["obs"].tolist() == [0.0, 1.0, 2.0]
+        assert dst.get("text").tolist() == ["x", "y", "z"]
+        assert dst.get(("n", "m", "u")).tolist() == ["x", "y", "z"]
+
+    @pytest.mark.parametrize(
+        "make",
+        [
+            lambda: TensorDict(
+                a=torch.zeros(3), b={"c": torch.ones(3)}, batch_size=[3]
+            ),
+            lambda: TensorDict(a=torch.zeros(3), text="one", batch_size=[3]),
+            lambda: TensorDict(n={"text": NonTensorData("one")}, batch_size=[]),
+            lambda: TensorDict(m=MetaData("x", batch_size=[3]), batch_size=[3]),
+            lambda: TensorDict(text=NonTensorStack("a", "b"), batch_size=[2]).exclude(
+                "text"
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("flatten", [True, False])
+    def test_state_dict_non_tensor_stack_no_warning(self, make, flatten):
+        # #3721: a state dict without a NonTensorStack entry keeps its result
+        # in 0.17, and does not warn
+        td = make()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            td.state_dict(flatten=flatten)
+
+    def test_state_dict_non_tensor_stack_raise_does_not_warn(self):
+        # #3721: a state_dict() call that raises does not warn, and the
+        # next call warns again
+        td = TensorDict(
+            {
+                "a.b": torch.zeros(3),
+                "a": {"b": torch.zeros(3)},
+                "text": NonTensorStack("a", "b", "c"),
+            },
+            batch_size=[3],
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            with pytest.raises(KeyError, match="collide"):
+                td.state_dict()
+        with pytest.warns(FutureWarning, match="leaves out the values"):
+            td.state_dict(flatten=False)
+
+    def test_state_dict_non_tensor_stack_017_spellings(self, tmp_path):
+        # #3721: the ways that the warning names to keep the values run
+        # without a warning and give the strings back
+        src = TensorDict(
+            obs=torch.arange(3.0), text=NonTensorStack("a", "b", "c"), batch_size=[3]
+        )
+        dst = TensorDict(
+            obs=torch.zeros(3), text=NonTensorStack("x", "y", "z"), batch_size=[3]
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            src.memmap(tmp_path / "saved")
+            back = TensorDict.load_memmap(tmp_path / "saved")
+            state = src.exclude("text").state_dict()
+            texts = src.get("text").tolist()
+            dst.load_state_dict(state, strict=False)
+            dst.set("text", texts)
+        assert back.get("text").tolist() == ["a", "b", "c"]
+        assert dst["obs"].tolist() == [0.0, 1.0, 2.0]
+        assert dst.get("text").tolist() == ["a", "b", "c"]
+
     @pytest.mark.parametrize("reverse", [False, True])
     @pytest.mark.parametrize("kind", ["leaf", "metadata", "non_tensor", "empty"])
     def test_state_dict_flat_collision(self, reverse, kind):
