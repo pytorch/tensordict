@@ -674,6 +674,23 @@ class TestTensorDictStore:
         assert dest.batch_size == (10,)
         assert (dest["n", "m", "c"] == store_td["n", "m", "c"]).all()
 
+    def test_keys_sort(self, store_td):
+        # #3749: keys(sort=True) returned the nested keys unsorted
+        store_td["a"] = torch.randn(10, 2)
+        store_td["n", "b"] = torch.randn(10, 3)
+        store_td["n", "m", "c"] = torch.randn(10)
+
+        keys = ["a", "n", ("n", "b"), ("n", "m"), ("n", "m", "c")]
+        assert list(store_td.keys(True, sort=True)) == keys
+        assert list(store_td.to_tensordict().keys(True, sort=True)) == keys
+        assert list(store_td["n"].keys(True, sort=True)) == ["b", "m", ("m", "c")]
+        assert list(store_td.keys(True, True, sort=True)) == [
+            "a",
+            ("n", "b"),
+            ("n", "m", "c"),
+        ]
+        assert list(store_td.keys(sort=True)) == ["a", "n"]
+
     def test_keys_leaves_only(self, store_td):
         """Test keys with leaves_only=True."""
         store_td["a"] = torch.randn(10, 2)
@@ -5932,6 +5949,46 @@ class TestNonTensorIndexing:
         finally:
             store.clear_redis()
             store.close()
+
+    @pytest.mark.parametrize("value", ["x", 3])
+    @pytest.mark.parametrize(
+        "batch_size,op",
+        [([], op) for op in ("expand", "reshape", "new_zeros", "sum")]
+        + [
+            ([2], op)
+            for op in ("expand", "reshape", "repeat", "flip", "new_zeros", "sum")
+        ],
+    )
+    def test_non_tensor_shape_ops(self, store_kwargs, value, batch_size, op):
+        # #3831: expand and reshape raised AttributeError on a store with a non-tensor entry
+        ops = {
+            "expand": lambda t: t.expand(3, *batch_size),
+            "reshape": lambda t: t.reshape(1, *batch_size),
+            "repeat": lambda t: t.repeat(2),
+            "flip": lambda t: t.flip(0),
+            "new_zeros": lambda t: t.new_zeros(3),
+            "sum": lambda t: t.sum(),
+        }
+        td = TensorDict(
+            a=torch.ones(*batch_size, 5),
+            s=NonTensorData(value, batch_size=batch_size),
+            batch_size=batch_size,
+        )
+        expected = ops[op](td)
+        prefix = f"td-test-{uuid.uuid4().hex}"
+        try:
+            store = TensorDictStore.from_tensordict(td, prefix=prefix, **store_kwargs)
+            out = ops[op](store)
+            # reads still return the stored value itself
+            assert store.get("s") == value
+            store.close()
+            assert type(out) is type(expected)
+            assert out.batch_size == expected.batch_size
+            assert torch.equal(out["a"], expected["a"])
+            assert type(out.get("s")) is type(expected.get("s"))
+            assert out.get("s").tolist() == expected.get("s").tolist()
+        finally:
+            _delete_namespace(prefix, store_kwargs)
 
 
 def test_lazy_store_pickle_path():

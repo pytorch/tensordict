@@ -929,6 +929,64 @@ class TestGeneric:
         (grad,) = torch.autograd.grad(clone["leaf"].sum(), leaf)
         assert (grad == 1).all()
 
+    @pytest.mark.parametrize(
+        "dtype",
+        [
+            torch.uint16,
+            torch.uint32,
+            torch.uint64,
+            torch.float8_e4m3fn,
+            torch.float8_e4m3fnuz,
+            torch.float8_e5m2,
+            torch.float8_e5m2fnuz,
+            torch.float8_e8m0fnu,
+            torch.float4_e2m1fn_x2,
+            torch.bits1x8,
+            torch.bits2x4,
+            torch.bits4x2,
+            torch.bits8,
+            torch.bits16,
+        ],
+    )
+    @pytest.mark.parametrize("device", get_available_devices())
+    def test_clone_device_dtypes_without_add(self, dtype, device):
+        # #3818: the clone of a tensordict that has a device raised
+        # NotImplementedError for a leaf of a dtype that torch cannot add to
+        int_dtype = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}[
+            dtype.itemsize
+        ]
+        bits = torch.arange(6, dtype=int_dtype, device=device)
+        x = bits.view(dtype)
+        f32 = torch.tensor([-0.0, 0.0, 1.0, 2.0, 3.0, 4.0], device=device)
+
+        @tensorclass
+        class Data:
+            x: torch.Tensor
+
+        def make():
+            return TensorDict(x=x, f32=f32, batch_size=[6], device=device)
+
+        nested = TensorDict(n=make(), batch_size=[6], device=device)
+        stack = lazy_stack([make(), make()])
+        tc = Data(x=x, batch_size=[6], device=device)
+        for clone in (
+            make().clone(),
+            deepcopy(make()),
+            torch.clone(make()),
+            nested.clone()["n"],
+            stack.clone()[1],
+        ):
+            assert clone.device == torch.device(device)
+            assert clone["x"] is not x
+            assert clone["x"].dtype == dtype
+            assert clone["x"].data_ptr() != x.data_ptr()
+            assert torch.equal(clone["x"].view(int_dtype), bits)
+            # the floating leaf is cloned as without the other leaf (#3581)
+            assert torch.signbit(clone["f32"]).tolist()[:2] == [True, False]
+        tc_clone = tc.clone()
+        assert tc_clone.x.dtype == dtype
+        assert torch.equal(tc_clone.x.view(int_dtype), bits)
+
     @pytest.mark.skipif(
         is_npu_available(), reason="torch.nested_tensor is not adapted on NPU currently"
     )
@@ -7512,6 +7570,56 @@ class TestGeneric:
         assert set(td.keys()) == {"a", "x"}
         assert (td["a"].x == 0).all()
         assert (td["x"] == torch.tensor([0.0, 1.0, 1.0, 0.0])[:, None]).all()
+
+    @pytest.mark.parametrize(
+        "index,expected",
+        [
+            (slice(None), [5.0, 5.0]),
+            (slice(0, 1), [5.0, 0.0]),
+            (slice(0, 0), [0.0, 0.0]),
+        ],
+    )
+    def test_setitem_value_no_batch_dims(self, index, expected):
+        # #3820: td[index] = <TensorDict of batch []> raised RuntimeError
+        td = TensorDict(a=torch.zeros(2, 5), batch_size=[2])
+        td[index] = TensorDict(a=torch.ones(5), batch_size=[])
+        assert td["a"].sum(-1).tolist() == expected
+
+        # new keys: the rows that the index leaves out get zeros, and a
+        # NonTensorData stays a NonTensorData that fills every row
+        td = TensorDict(a=torch.zeros(2, 5), batch_size=[2])
+        td[index] = TensorDict(
+            a=torch.ones(5),
+            s=NonTensorData("x"),
+            n=TensorDict(b=torch.ones(3), t=NonTensorData("y")),
+            batch_size=[],
+        )
+        assert td["a"].sum(-1).tolist() == expected
+        assert (td["n", "b"] == td["a"][:, :3]).all()
+        assert type(td.get("s")) is NonTensorData
+        assert td.get("s").tolist() == ["x", "x"]
+        assert type(td.get(("n", "t"))) is NonTensorData
+        assert td.get(("n", "t")).tolist() == ["y", "y"]
+
+    def test_setitem_value_no_batch_dims_copy_step(self):
+        # a value of batch [] whose leaves start with the size of the index
+        # result takes that batch size and is written row by row, as before
+        # #3820's fix
+        td = TensorDict(a=torch.zeros(2), batch_size=[2])
+        td[:] = TensorDict(a=torch.arange(2.0), batch_size=[])
+        assert td["a"].tolist() == [0.0, 1.0]
+        td = TensorDict(a=torch.zeros(2, 5), batch_size=[2])
+        with pytest.raises(RuntimeError, match="The expanded size of the tensor"):
+            td[:] = TensorDict(a=torch.arange(2.0), batch_size=[])
+        td = TensorDict(a=torch.zeros(2), batch_size=[2])
+        td[0:1] = TensorDict(a=torch.ones(1), s=NonTensorData("x"), batch_size=[])
+        assert td["a"].tolist() == [1.0, 0.0]
+        assert type(td.get("s")) is NonTensorData
+        assert td.get("s").tolist() == ["x", "x"]
+        # a value with batch dims still raises
+        td = TensorDict(a=torch.zeros(2, 5), batch_size=[2])
+        with pytest.raises(RuntimeError, match="indexed destination TensorDict"):
+            td[:] = TensorDict(a=torch.ones(3, 5), batch_size=[3])
 
     @pytest.mark.parametrize(
         "case",

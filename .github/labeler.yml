@@ -1,6 +1,6 @@
 # File-based auto-labeling configuration
-# Works with actions/labeler@v5
-# This complements pr-label.yml (title-based labeling) by detecting which files changed
+# Works with actions/labeler@v5, which .github/workflows/pr-label-apply.yml runs
+# This complements the title-based label of pr-label.yml by detecting which files changed
 
 # =============================================================================
 # Core Module Labels

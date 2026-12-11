@@ -39,10 +39,12 @@ from tensordict import (
     lazy_stack,
     NonTensorData,
     NonTensorStack,
+    PersistentTensorDict,
     set_list_to_stack,
     tensorclass,
     TensorDict,
     TensorDictBase,
+    TypedTensorDict,
     unravel_key,
     unravel_key_list,
 )
@@ -6919,8 +6921,8 @@ class TestTensorDictParams:
 
     @pytest.mark.parametrize("locked", [False, True])
     def test_load_state_dict_assign_raises_registered_buffer(self, locked):
-        # #3683: a value for a buffer added with register_buffer raises after
-        # the leaves were assigned. They are registered, and the buffer stays.
+        # #3683, #3774: a value for a buffer added with register_buffer loads
+        # with the leaves. They are registered, and the buffer stays a buffer.
         params = TensorDictParams(TensorDict(a=torch.zeros(2), b=torch.zeros(2)))
         params.register_buffer("stats", torch.zeros(2))
         module = self._parent(params)
@@ -6932,15 +6934,14 @@ class TestTensorDictParams:
             "params.b": torch.ones(2),
             "params.stats": torch.ones(2),
         }
-        with pytest.raises((KeyError, RuntimeError)):
-            module.load_state_dict(state_dict, assign=True)
+        module.load_state_dict(state_dict, assign=True)
         named = dict(module.named_parameters())
         assert list(named) == ["params.a", "params.b"]
         for key in ("a", "b"):
             assert params.get(key) is named["params." + key]
             assert (params.detach().get(key) == params.get(key)).all()
         assert [name for name, _ in module.named_buffers()] == ["params.stats"]
-        assert (params.stats == 0).all()
+        assert (params.stats == 1).all()
         good = {"params.a": torch.full((2,), 2.0), "params.b": torch.full((2,), 2.0)}
         module.load_state_dict(good)
         assert (params["a"] == 2).all() and (params["b"] == 2).all()
@@ -6951,7 +6952,8 @@ class TestTensorDictParams:
     def test_load_state_dict_assign_raises_first_entry(self, locked, leaves):
         # #3683: when the first entry raises, nothing was assigned, and the
         # module is as it was: the same tensors under the same names, with the
-        # entries that register_buffer and register_parameter added.
+        # entries that register_buffer and register_parameter added. Without
+        # leaves, the value for the added buffer loads instead (#3774).
         content = {"a": torch.zeros(2), "b": torch.zeros(2)} if leaves else {}
         params = TensorDictParams(TensorDict(content))
         params.register_buffer("stats", torch.zeros(2))
@@ -6972,8 +6974,12 @@ class TestTensorDictParams:
             }
         else:
             state_dict = {"params.stats": torch.ones(2)}
-        with pytest.raises((KeyError, RuntimeError)):
+        if leaves:
+            with pytest.raises((KeyError, RuntimeError)):
+                module.load_state_dict(state_dict, assign=True)
+        else:
             module.load_state_dict(state_dict, assign=True)
+            buffers[0] = ("stats", state_dict["params.stats"])
         for before, after in (
             (parameters, list(params._parameters.items())),
             (buffers, list(params._buffers.items())),
@@ -6982,9 +6988,108 @@ class TestTensorDictParams:
             assert all(old is new for (_, old), (_, new) in zip(before, after))
         assert params._non_persistent_buffers_set == {"scratch"}
         assert all(params.get(key) is params._parameters[key] for key in content)
-        assert (params.stats == 0).all()
+        assert (params.stats == (0 if leaves else 1)).all()
         if locked:
             assert params.detach() is detached
+
+    @staticmethod
+    def _registered_entries(module, leaves, kind, value):
+        # The leaf a, then a buffer, a parameter and an attribute parameter
+        # that are not leaves of the tensordict.
+        if leaves:
+            module.register_parameter("a", nn.Parameter(torch.zeros(3)))
+        if kind == "buffer":
+            module.register_buffer("x", value)
+        elif kind == "parameter":
+            module.register_parameter("x", nn.Parameter(value, requires_grad=False))
+        else:
+            module.x = nn.Parameter(value)
+
+    @staticmethod
+    def _loaded(module, state_dict):
+        # What a load leaves in the module, to compare with a plain nn.Module.
+        return [
+            (name, type(val), val.requires_grad, val.tolist(), val.data_ptr() == ptr)
+            for named in (module.named_parameters(), module.named_buffers())
+            for name, val in named
+            for ptr in [state_dict[name].data_ptr()]
+        ]
+
+    @pytest.mark.parametrize("value", ["tensor", "parameter"])
+    @pytest.mark.parametrize("strict", [True, False])
+    @pytest.mark.parametrize("locked", [False, True])
+    @pytest.mark.parametrize("leaves", [True, False])
+    @pytest.mark.parametrize("kind", ["buffer", "parameter", "attribute"])
+    def test_load_state_dict_assign_registered_entry(
+        self, kind, leaves, locked, strict, value
+    ):
+        # #3774: a value for an entry that register_buffer, register_parameter
+        # or attribute assignment added loads with assign=True, as on a plain
+        # nn.Module, with leaves and without: it used to raise KeyError.
+        params = TensorDictParams(
+            TensorDict(a=torch.zeros(3)) if leaves else TensorDict()
+        )
+        self._registered_entries(params, False, kind, torch.zeros(2))
+        plain = nn.Module()
+        self._registered_entries(plain, leaves, kind, torch.zeros(2))
+        if locked:
+            params.lock_()
+        results = []
+        for owner in (plain, params):
+            state_dict = {"params.x": torch.full((2,), 9.0)}
+            if leaves:
+                state_dict["params.a"] = torch.full((3,), 2.0)
+            if value == "parameter":
+                state_dict = {k: nn.Parameter(v) for k, v in state_dict.items()}
+            module = self._parent(owner)
+            result = module.load_state_dict(state_dict, strict=strict, assign=True)
+            assert result.missing_keys == result.unexpected_keys == []
+            results.append(self._loaded(module, state_dict))
+        assert results[1] == results[0]
+        assert (params.x == 9).all()
+        assert params.is_locked is locked
+        if leaves:
+            assert params.get("a") is params._parameters["a"]
+            assert (params["a"] == 2).all()
+        # The entry is kept: a second load sees it.
+        result = module.load_state_dict(
+            {k: v.detach() + 1 for k, v in state_dict.items()}, assign=True
+        )
+        assert result.missing_keys == result.unexpected_keys == []
+        assert (params.x == 10).all()
+
+    @pytest.mark.parametrize("strict", [True, False])
+    def test_load_state_dict_assign_registered_entry_partial(self, strict):
+        # #3774: without leaves, a value for one registered entry loads it and
+        # keeps the other one, which is a missing key, as on a plain nn.Module.
+        results = []
+        for owner in (TensorDictParams(TensorDict()), nn.Module()):
+            owner.register_buffer("x", torch.zeros(2))
+            owner.register_parameter("w", nn.Parameter(torch.zeros(2)))
+            module = self._parent(owner)
+            state_dict = {"params.w": torch.full((2,), 4.0)}
+            if strict:
+                with pytest.raises(
+                    RuntimeError,
+                    match=r'Missing key\(s\) in state_dict: "params.x"\. $',
+                ):
+                    module.load_state_dict(state_dict, assign=True)
+            else:
+                result = module.load_state_dict(state_dict, strict=False, assign=True)
+                assert result.missing_keys == ["params.x"]
+                assert result.unexpected_keys == []
+            results.append(
+                [
+                    (name, type(val), val.tolist())
+                    for named in (module.named_parameters(), module.named_buffers())
+                    for name, val in named
+                ]
+            )
+        assert results[0] == results[1]
+        assert results[0] == [
+            ("params.w", nn.Parameter, [4.0, 4.0]),
+            ("params.x", torch.Tensor, [0.0, 0.0]),
+        ]
 
     @pytest.mark.parametrize("locked", [False, True])
     def test_load_state_dict_assign_raises_swap(self, locked):
@@ -8744,11 +8849,36 @@ class TestTensorDictParams:
         ):
             self._parent(params).to(target)
 
-    @pytest.mark.parametrize("op", _CONVERSIONS)
+    @pytest.mark.parametrize("target", [torch.float64, "meta"])
+    @pytest.mark.parametrize(
+        "no_convert,register",
+        [
+            (False, lambda p: p.register_parameter("a", None)),
+            (False, lambda p: p.register_parameter("a", nn.Parameter(torch.ones(3)))),
+            (True, lambda p: p.register_buffer("a", torch.ones(3))),
+        ],
+    )
+    def test_apply_none_buffer_and_registration_over_leaf(
+        self, no_convert, register, target
+    ):
+        # #3772: a None buffer next to a registration over the name of a leaf
+        # that is not that leaf: skipping the None buffer would leave the leaf
+        # unconverted. The conversion raises as before.
+        params = TensorDictParams(
+            TensorDict(a=torch.zeros(3), b=torch.zeros(2)), no_convert=no_convert
+        )
+        register(params)
+        params.register_buffer("unused", None)
+        with pytest.raises(
+            AttributeError, match="'NoneType' object has no attribute 'data'"
+        ):
+            self._parent(params).to(target)
+
+    @pytest.mark.parametrize("op", _CONVERSIONS[8:])
     def test_apply_none_buffer_and_parameter(self, op):
         # #3726: a None buffer next to a None parameter. A conversion that
-        # replaces the leaves would lose the None parameter (#3547): every
-        # conversion raises as before.
+        # replaces the leaves would lose the None parameter (#3547): it
+        # raises as before.
         params = self._apply_params_with_none("parameter", False, op)
         params.register_buffer("unused_buffer", None)
         with pytest.raises(
@@ -8758,13 +8888,14 @@ class TestTensorDictParams:
 
     def test_apply_none_buffer_and_registered_tensor(self):
         # #3726: a None buffer next to a tensor registered with
-        # register_buffer, which is not a leaf: raises as before (#3547).
+        # register_buffer, which is not a leaf: to("meta") raises as before
+        # (#3547).
         params = self._apply_params_with_none("buffer", False, None)
         params.register_buffer("extra", torch.ones(2))
         with pytest.raises(
             AttributeError, match="'NoneType' object has no attribute 'data'"
         ):
-            self._parent(params).to(torch.float64)
+            self._parent(params).to("meta")
 
     @pytest.mark.parametrize("target", [torch.float64, "meta"])
     def test_apply_none_buffer_top_and_nested(self, target):
@@ -8783,8 +8914,8 @@ class TestTensorDictParams:
     def test_apply_none_buffer_nested_get_post_hook(self, other, target):
         # #3726: the check that a None buffer can be skipped reads the leaves
         # without the get_post_hooks of a nested TensorDictParams. Next to a
-        # None parameter the conversion raises as before and never calls the
-        # hook; alone, the hook runs as often as without the None buffer.
+        # None parameter to("meta") raises as before and never calls the
+        # hook; otherwise, the hook runs as often as without the None buffer.
         def make(none_buffer):
             params = self._apply_params()
             if none_buffer:
@@ -8796,7 +8927,7 @@ class TestTensorDictParams:
             return params, calls
 
         params, calls = make(True)
-        if other == "parameter":
+        if other == "parameter" and target == "meta":
             with pytest.raises(
                 AttributeError, match="'NoneType' object has no attribute 'data'"
             ):
@@ -8834,6 +8965,121 @@ class TestTensorDictParams:
         self._check_registered(params["sub"])
         assert list(holder._parameters) == [*ref_holder._parameters, "unused"]
         assert holder.unused is None
+
+    # registrations that are not leaves, on the TensorDictParams or on the
+    # TensorDictParams nested in it
+    _OTHERS = ["buffer", "non_persistent", "parameter", "none_parameter"]
+    _NESTED_OTHERS = ["nested_buffer", "nested_none_buffer", "nested_parameter"]
+
+    @staticmethod
+    def _register_other(params, other):
+        # Registers "other" as other says, and returns its registry.
+        holder = params["sub"] if other.startswith("nested_") else params
+        kind = other.removeprefix("nested_")
+        value = torch.ones(2, device=params["w"].device)
+        if kind == "parameter":
+            holder.register_parameter("other", nn.Parameter(value))
+        elif kind == "none_parameter":
+            holder.register_parameter("other", None)
+        elif kind == "none_buffer":
+            holder.register_buffer("other", None)
+        else:
+            holder.register_buffer("other", value, persistent=kind == "buffer")
+        return holder._parameters if "parameter" in kind else holder._buffers
+
+    @pytest.mark.parametrize("locked", [False, True])
+    @pytest.mark.parametrize("none", ["buffer", "non_persistent"])
+    @pytest.mark.parametrize("other", _OTHERS)
+    @pytest.mark.parametrize("op", _CONVERSIONS[:8])
+    def test_apply_none_buffer_and_other(self, op, other, none, locked):
+        # #3772: a None buffer next to a registration that is not a leaf made
+        # every conversion raise an AttributeError after a part-way write. The
+        # conversions that keep the leaves skip the None buffer: the rest is
+        # what the module without the None buffer gives, and both stay
+        # registered.
+        params = self._apply_params_with_none(none, False, op)
+        ref = self._apply_params_with_none(None, False, op)
+        registry = self._register_other(params, other)
+        ref_registry = self._register_other(ref, other)
+        params.lock_() if locked else params.unlock_()
+        ref.lock_() if locked else ref.unlock_()
+        module, ref_module = self._parent(params), self._parent(ref)
+        leaves = dict(params.items(True, True))
+        registered = registry["other"]
+        self._convert(module, op)
+        self._convert(ref_module, op)
+        assert params._buffers["unused"] is None and params.unused is None
+        assert [name for name in params._buffers if name != "unused"] == list(
+            ref._buffers
+        )
+        assert ("unused" in params._non_persistent_buffers_set) is (
+            none == "non_persistent"
+        )
+        assert registry["other"] is registered
+        assert [name for name in registry if name != "unused"] == list(ref_registry)
+        assert params.is_locked is locked
+        assert self._registered(params) == self._registered(ref)
+        assert self._registered(params["sub"]) == self._registered(ref["sub"])
+        assert set(module.state_dict()) == set(ref_module.state_dict())
+        for key, leaf in params.items(True, True):
+            assert leaf is leaves[key], key
+
+    @pytest.mark.parametrize("other", _OTHERS)
+    @pytest.mark.parametrize("op", ["meta", "to_empty", "overwrite"])
+    def test_apply_none_buffer_and_other_replaced(self, op, other):
+        # #3772: a conversion that replaces the leaves registers them again,
+        # and would lose the registration that is not a leaf (#3547): it
+        # raises as before.
+        params = self._apply_params_with_none("buffer", False, op)
+        self._register_other(params, other)
+        with pytest.raises(
+            AttributeError, match="'NoneType' object has no attribute 'data'"
+        ):
+            self._convert(self._parent(params), op)
+
+    @pytest.mark.parametrize("other", _NESTED_OTHERS)
+    @pytest.mark.parametrize("op", _CONVERSIONS)
+    def test_apply_none_buffer_and_nested_other(self, op, other):
+        # #3772: a registration that is not a leaf on a nested TensorDictParams
+        # is not converted and not in state_dict(): next to a None buffer on
+        # the top one, every conversion raises as before.
+        params = self._apply_params_with_none("buffer", False, op)
+        self._register_other(params, other)
+        with pytest.raises(
+            AttributeError, match="'NoneType' object has no attribute 'data'"
+        ):
+            self._convert(self._parent(params), op)
+
+    @pytest.mark.parametrize("other", ["buffer", "none_parameter", "parameter"])
+    def test_apply_none_buffer_and_other_overwrite_buffers(self, other):
+        # #3772: with no_convert=True the leaves are buffers, which
+        # overwrite_module_params_on_conversion keeps: the None buffer is
+        # skipped next to a buffer or a None parameter. A parameter is
+        # replaced, and would be lost (#3547): it raises as before.
+        def make(none_buffer):
+            params = TensorDictParams(
+                TensorDict(w=torch.zeros(3), n={"b": torch.zeros(2)}),
+                no_convert=True,
+            )
+            if none_buffer:
+                params.register_buffer("unused", None)
+            return params, self._register_other(params, other)
+
+        params, registry = make(True)
+        if other == "parameter":
+            with pytest.raises(
+                AttributeError, match="'NoneType' object has no attribute 'data'"
+            ):
+                self._convert(self._parent(params), "overwrite")
+            return
+        ref, _ = make(False)
+        registered = registry["other"]
+        self._convert(self._parent(params), "overwrite")
+        self._convert(self._parent(ref), "overwrite")
+        assert params._buffers["unused"] is None
+        assert registry["other"] is registered
+        assert self._registered(params) == self._registered(ref)
+        assert params["w"].dtype == torch.float64
 
     def test_inplace_ops(self):
         td = TensorDict(
@@ -9506,6 +9752,162 @@ class TestTensorDictParams:
                 mismatched.append(name)
         assert {"flatten_keys", "set_", "repeat_interleave", "map"} <= set(checked)
         assert mismatched == []
+
+    _FILE_INPLACE_CALLS = [
+        ("set_at_", lambda p: p.set_at_("y", torch.tensor(1.0), 0), [1.0, 5.0, 5.0]),
+        ("set_", lambda p: p.set_("y", torch.ones(3)), [1.0, 1.0, 1.0]),
+        ("update_", lambda p: p.update_({"y": torch.ones(3)}), [1.0, 1.0, 1.0]),
+        (
+            "update_at_",
+            lambda p: p.update_at_({"y": torch.tensor(1.0)}, 0),
+            [1.0, 5.0, 5.0],
+        ),
+        ("fill_", lambda p: p.fill_("y", 1.0), [1.0, 1.0, 1.0]),
+        ("zero_", lambda p: p.zero_(), [0.0, 0.0, 0.0]),
+        ("apply_", lambda p: p.apply_(lambda t: t.add_(1)), [6.0, 6.0, 6.0]),
+        (
+            "copy_",
+            lambda p: p.copy_(TensorDict(y=torch.ones(3), batch_size=[3])),
+            [1.0, 1.0, 1.0],
+        ),
+    ]
+
+    # #3743: the in-place methods of a TensorDictParams over an h5 or zarr
+    # tensordict ran on an in-memory copy of the file and wrote nothing.
+    @pytest.mark.parametrize("backend", ["h5", "zarr"])
+    @pytest.mark.parametrize("no_convert", [True, False])
+    @pytest.mark.parametrize(
+        "call,expected",
+        [
+            pytest.param(call, expected, id=name)
+            for name, call, expected in _FILE_INPLACE_CALLS
+        ],
+    )
+    def test_inplace_writes_file(self, tmp_path, backend, no_convert, call, expected):
+        pytest.importorskip("h5py" if backend == "h5" else "zarr")
+        filename = tmp_path / f"file.{backend}"
+        td = PersistentTensorDict.from_dict(
+            TensorDict(y=torch.full((3,), 5.0), batch_size=[3]),
+            filename=filename,
+            backend=backend,
+        )
+        params = TensorDictParams(td, no_convert=no_convert)
+        assert call(params) is params
+        assert params["y"].tolist() == expected
+        td.close()
+        reopened = PersistentTensorDict(
+            filename=filename, mode="r", backend=backend, batch_size=[3]
+        )
+        assert reopened["y"].tolist() == expected
+        reopened.close()
+
+    # #3743: on a file opened read-only, the in-place methods still write
+    # nothing and warn nothing.
+    @pytest.mark.parametrize(
+        "call", [pytest.param(call, id=name) for name, call, _ in _FILE_INPLACE_CALLS]
+    )
+    def test_inplace_read_only_file(self, tmp_path, call):
+        pytest.importorskip("h5py")
+        filename = tmp_path / "file.h5"
+        PersistentTensorDict.from_dict(
+            TensorDict(y=torch.full((3,), 5.0), batch_size=[3]), filename=filename
+        ).close()
+        td = PersistentTensorDict(filename=filename, mode="r", batch_size=[3])
+        params = TensorDictParams(td, no_convert=True)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert call(params) is params
+        assert params["y"].tolist() == [5.0, 5.0, 5.0]
+        assert td["y"].tolist() == [5.0, 5.0, 5.0]
+        td.close()
+
+    # #3743: set_at_ of a str entry on a zarr file writes the file, as before.
+    @pytest.mark.parametrize("no_convert", [True, False])
+    def test_set_at_str_zarr(self, tmp_path, no_convert):
+        pytest.importorskip("zarr")
+        filename = tmp_path / "file.zarr"
+        td = PersistentTensorDict.from_dict(
+            TensorDict(y=torch.zeros(3), s=["hello"] * 3, batch_size=[3]),
+            filename=filename,
+            backend="zarr",
+        )
+        params = TensorDictParams(td, no_convert=no_convert)
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", "Replacing an array with another one", UserWarning
+            )
+            params.set_at_("s", "world", 0)
+        td.close()
+        reopened = PersistentTensorDict(
+            filename=filename, mode="r", backend="zarr", batch_size=[3]
+        )
+        assert reopened["s"].tolist() == ["world", "hello", "hello"]
+        assert reopened["y"].tolist() == [0.0, 0.0, 0.0]
+        reopened.close()
+
+    # #3743: over a TypedTensorDict over an in-memory lazy stack, the in-place
+    # methods write into the members, as before, and add no entries.
+    @pytest.mark.parametrize("no_convert", [True, False])
+    @pytest.mark.parametrize(
+        "call,expected",
+        [
+            pytest.param(call, expected, id=name)
+            for name, call, expected in _FILE_INPLACE_CALLS
+        ],
+    )
+    def test_inplace_typed_lazy_stack(self, no_convert, call, expected):
+        class Typed(TypedTensorDict):
+            y: torch.Tensor
+
+        source = lazy_stack([TensorDict(y=torch.tensor(5.0)) for _ in range(3)])
+        params = TensorDictParams(Typed.from_tensordict(source), no_convert=no_convert)
+        assert call(params) is params
+        assert list(params.keys(True, True)) == ["y"]
+        assert source["y"].tolist() == expected
+
+    # #3743: over a TypedTensorDict over a file or a lazy stack of files, or
+    # a tensorclass over a file, the in-place methods return and warn
+    # nothing, as before.
+    @pytest.mark.parametrize("wrapper", ["typed", "typed_lazy", "tensorclass"])
+    @pytest.mark.parametrize("no_convert", [True, False])
+    @pytest.mark.parametrize(
+        "call", [pytest.param(call, id=name) for name, call, _ in _FILE_INPLACE_CALLS]
+    )
+    def test_inplace_wrapped_file(self, tmp_path, wrapper, no_convert, call):
+        pytest.importorskip("h5py")
+
+        class Typed(TypedTensorDict):
+            y: torch.Tensor
+
+        @tensorclass
+        class TC:
+            y: torch.Tensor
+
+        if wrapper == "typed_lazy":
+            files = [
+                PersistentTensorDict.from_dict(
+                    TensorDict(y=torch.tensor(5.0)), filename=tmp_path / f"{i}.h5"
+                )
+                for i in range(3)
+            ]
+            source = Typed.from_tensordict(lazy_stack(files))
+        else:
+            files = [
+                PersistentTensorDict.from_dict(
+                    TensorDict(y=torch.full((3,), 5.0), batch_size=[3]),
+                    filename=tmp_path / "file.h5",
+                )
+            ]
+            if wrapper == "typed":
+                source = Typed.from_tensordict(files[0])
+            else:
+                source = TC.from_tensordict(files[0])
+        params = TensorDictParams(source, no_convert=no_convert)
+        assert call(params) is params
+        assert list(params.keys(True, True)) == ["y"]
+        for file in files:
+            assert list(file.keys(True, True)) == ["y"]
+            file.close()
 
 
 class TestCompositeDist:

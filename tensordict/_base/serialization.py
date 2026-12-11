@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import collections
 import concurrent.futures
+import itertools
 import json
 import os.path
 import shutil
@@ -1123,7 +1124,12 @@ class _Serialization:
             total_storage[-8 - metadata_dict_json.numel() : -8] = metadata_dict_json
             storage = total_storage[:-suffix]
 
-        offsets = torch.tensor([0] + flat_size).cumsum(0).tolist()
+        use_threads = (num_threads or 0) > 1 and (return_early or len(flat_dict) > 1)
+        if use_threads:
+            # torch 2.11 loses offsets if the graph breaks in the loop below
+            offsets = torch.tensor([0] + flat_size).cumsum(0).tolist()
+        else:
+            offsets = [0, *itertools.accumulate(flat_size)]
 
         def view_old_as_new(v, oldv):
             v = v.view(oldv.dtype)
@@ -1145,7 +1151,6 @@ class _Serialization:
                     "return_early=True is not supported with non_blocking=True in `consolidate`: "
                     "the storage cannot be synchronized once the copies are done."
                 )
-        use_threads = num_threads > 1 and (return_early or len(flat_dict) > 1)
         if quantized and storage.device.type != "meta":
             # torch ends the process when the bytes of a quantized tensor are
             # copied (no bytes are copied into a meta storage)
