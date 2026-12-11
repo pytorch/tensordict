@@ -1501,7 +1501,9 @@ class _Serialization:
             from tensordict._lazy import LazyStackedTensorDict
             from tensordict._td import TensorDict
 
-            nodes = [self]
+            # root is self, read back from a list[Any]: result keeps its type
+            nodes: list[Any] = [self]
+            root = nodes[0]
             while nodes:
                 node = nodes.pop()
                 cls = type(node)
@@ -1519,7 +1521,7 @@ class _Serialization:
                     elif cls is not NonTensorData:
                         break
             else:
-                result = self
+                result = root
         result._consolidated = {"storage": storage, "metadata": metadata_dict}
         # Lock the consolidated TensorDict to prevent modifications that could break consolidation
         result.lock_()
