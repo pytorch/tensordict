@@ -29,7 +29,7 @@ from tensordict.utils import (
     is_tensorclass,
     unravel_key,
 )
-from torch.compiler import is_compiling
+from torch.compiler import is_compiling, is_dynamo_compiling
 from torch.utils.data import default_collate
 
 __all__ = [
@@ -571,6 +571,18 @@ def _pad_lazy_stack_inplace(
     for i, (l, r) in enumerate(pairs):
         new_batch_size[i] += l + r
     tensordict._change_batch_size(torch.Size(new_batch_size))
+    if (
+        (left > 0 or right > 0)
+        and left >= 0
+        and right >= 0
+        and not is_dynamo_compiling()
+        and hasattr(tensordict, "_consolidated")
+    ):
+        # The new members are not in the consolidated storage: mark it stale,
+        # as memmap_() does, so that a pickle or a move to another device
+        # holds them. Pads with a negative side are left out: they keep the
+        # members they should drop, a separate bug.
+        tensordict._mark_consolidated_stale()
     return tensordict
 
 

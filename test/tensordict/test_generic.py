@@ -11415,6 +11415,43 @@ print("done")
         for key in ref.keys(include_nested=True, leaves_only=True):
             assert torch.equal(out[key], ref[key]), key
 
+    @pytest.mark.parametrize(
+        "stack_dim,pad_size", [(0, [1, 1]), (0, [0, 2]), (0, [1, 0]), (1, [0, 0, 1, 1])]
+    )
+    @pytest.mark.parametrize("unpickled", [False, True])
+    def test_pad_inplace_lazy_stack_stack_dim_consolidated(
+        self, stack_dim, pad_size, unpickled
+    ):
+        # #3859: growing a consolidated lazy stack along its stack dim kept the
+        # old consolidated storage, so a pickle or torch.save gave the stack
+        # from before the pad and to("cpu") repeated an old row in the new ones
+        stack = lazy_stack(
+            [TensorDict(x=torch.arange(3.0) + i, batch_size=[3]) for i in range(2)],
+            dim=stack_dim,
+        ).consolidate()
+        if unpickled:
+            stack = pickle.loads(pickle.dumps(stack))
+        out = pad(stack, pad_size, value=-1.0, inplace=True)
+        assert out is stack
+        dims = [*pad_size, 0, 0][:4]
+        expected = torch.nn.functional.pad(
+            torch.stack([torch.arange(3.0) + i for i in range(2)], stack_dim),
+            [*dims[2:], *dims[:2]],
+            value=-1.0,
+        )
+        assert torch.equal(stack["x"], expected)
+        buffer = io.BytesIO()
+        torch.save(stack, buffer)
+        buffer.seek(0)
+        for copy in (
+            pickle.loads(pickle.dumps(stack)),
+            torch.load(buffer, weights_only=False),
+            stack.to("cpu"),
+            pickle.loads(pickle.dumps(stack.consolidate())),
+        ):
+            assert copy.batch_size == stack.batch_size
+            assert torch.equal(copy["x"], expected)
+
     def test_pad_safe_catches_bad_pad_before_mutation(self):
         td = TensorDict(
             {"a": torch.ones(3, 4), "b": torch.zeros(3, 4, 2)},
