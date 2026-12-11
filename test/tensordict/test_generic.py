@@ -2678,8 +2678,6 @@ for i, count in enumerate((2, 100000, 200000, None)):
     expected = source.clone()
     inode = os.stat(f).st_ino
     saved = source.consolidate(filename=f, use_buffer=True)
-    # a smaller save replaces the file, any other writes it again
-    assert (os.stat(f).st_ino == inode) == (count in (100000, 200000))
     for td in (saved, TensorDict.from_consolidated(f), source):
         assert (td == expected).all()
     for td in (result, loaded):
@@ -2688,6 +2686,8 @@ for i, count in enumerate((2, 100000, 200000, None)):
         else:
             assert (td["a"] == torch.arange(100000.0)).all()
             assert (td["c"] == torch.arange(4.0)).all()
+    # a smaller save replaces the file, any other writes it again
+    assert (os.stat(f).st_ino == inode) == (count in (100000, 200000))
 print("done")
 """
         result = subprocess.run(
