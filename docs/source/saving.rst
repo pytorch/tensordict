@@ -691,6 +691,18 @@ fields. The non-tensor fields are in ``_metadata``:
   >>> sd._metadata[""]["_non_tensor"]
   {'label': 'hello'}
 
+A :class:`~tensordict.NonTensorStack` entry, which holds one non-tensor value
+per batch element (``td["text"] = ["a", "b"]`` makes one), is left out of the
+state dict except for its metadata, so ``load_state_dict`` keeps the values
+that the tensordict already holds. ``state_dict()`` emits a ``FutureWarning``
+for such entries: starting with TensorDict 0.17, the state dict will store
+these values, and ``load_state_dict`` will write them. Exclude such entries
+before calling ``state_dict()``, and load with ``strict=False`` into a
+tensordict that already holds them, to get the same result on both releases.
+Note that ``strict=False`` turns off the key check for every key. Save their
+values with ``memmap()``, or with ``tolist()`` beside the state dict and
+``set()`` after loading.
+
 .. _safe-loading:
 
 Load data that you did not write

@@ -21,6 +21,7 @@ import os.path
 import shutil
 import sys
 import tempfile
+import threading
 import warnings
 from concurrent.futures import wait
 from copy import copy
@@ -93,6 +94,11 @@ def _is_saved_tensorclass(prefix: Path) -> bool:
 
 # Windows cannot rename a directory that holds open (memory-mapped) files.
 _IS_WINDOWS = sys.platform == "win32"
+
+# Set while state_dict runs: True once it has left out the values of a
+# NonTensorStack, so that the outermost call warns once, however deep the
+# entries sit (#3721).
+_STATE_DICT_DROPS = threading.local()
 
 
 def _memmap_atomically(prefix: Path | None, write, *, existsok: bool):
@@ -372,6 +378,16 @@ class _Serialization:
         ``"n"`` for the nested tensordict ``"n"``). In a nested state dict,
         each nested ``OrderedDict`` has its own ``_metadata``.
 
+        A :class:`~tensordict.NonTensorStack` entry, which holds one
+        non-tensor value per batch element, is left out except for its
+        metadata, and the call emits a ``FutureWarning``: starting with
+        TensorDict 0.17, the state dict will store these values, and
+        :meth:`~.load_state_dict` will write them. Excluding such entries
+        before calling ``state_dict()``, and loading with ``strict=False``
+        into a tensordict that already holds them, gives the same result on
+        both releases. :meth:`~.memmap` and
+        :meth:`~.load_memmap` save and read their values.
+
         Args:
             destination (OrderedDict, optional): an ``OrderedDict`` to write the
                 entries into, and to return. A plain ``dict`` raises an
@@ -419,29 +435,58 @@ class _Serialization:
             "device": self.device,
         }
 
-        dotted = False
-        for key, item in self.items():
-            if "." in key:
-                dotted = True
-            if not _is_tensor_collection(type(item)):
-                if not keep_vars:
-                    destination[prefix + key] = item.detach()
+        outer = getattr(_STATE_DICT_DROPS, "dropped", None) is None
+        if outer:
+            _STATE_DICT_DROPS.dropped = False
+        try:
+            dotted = False
+            for key, item in self.items():
+                if "." in key:
+                    dotted = True
+                if not _is_tensor_collection(type(item)):
+                    if not keep_vars:
+                        destination[prefix + key] = item.detach()
+                    else:
+                        destination[prefix + key] = item
+                    continue
+                # A NonTensorStack writes its metadata but not its values
+                if _is_non_tensor(type(item)) and not _is_tensorclass(type(item)):
+                    _STATE_DICT_DROPS.dropped = True
+                if flatten:
+                    item.state_dict(
+                        destination=destination,
+                        prefix=prefix + key + ".",
+                        keep_vars=keep_vars,
+                        flatten=True,
+                    )
                 else:
-                    destination[prefix + key] = item
-            elif flatten:
-                item.state_dict(
-                    destination=destination,
-                    prefix=prefix + key + ".",
-                    keep_vars=keep_vars,
-                    flatten=True,
-                )
-            else:
-                destination[prefix + key] = item.state_dict(
-                    keep_vars=keep_vars, flatten=False
-                )
-        if flatten and (dotted or (not prefix.endswith(".") and "" in self.keys())):
-            _check_flat_state_dict_keys(self, prefix)
-
+                    destination[prefix + key] = item.state_dict(
+                        keep_vars=keep_vars, flatten=False
+                    )
+            if flatten and (dotted or (not prefix.endswith(".") and "" in self.keys())):
+                _check_flat_state_dict_keys(self, prefix)
+        finally:
+            if outer:
+                dropped = _STATE_DICT_DROPS.dropped
+                _STATE_DICT_DROPS.dropped = None
+        if outer and dropped:
+            warnings.warn(
+                "state_dict() leaves out the values of NonTensorStack entries, "
+                "which hold one non-tensor value per batch element (as "
+                "td['text'] = ['a', 'b'] does), so load_state_dict() keeps the "
+                "values that the tensordict already holds. Starting with "
+                "TensorDict 0.17, the default will change to storing these "
+                "values in the state dict, and load_state_dict() will write "
+                "them. To get today's result when loading into a tensordict "
+                "that already holds these entries, without this warning, "
+                "exclude them before calling state_dict(), and pass "
+                "strict=False to load_state_dict(). To keep their "
+                "values, save with memmap() and read with load_memmap(), or "
+                "save their tolist() beside the state dict and set them after "
+                "load_state_dict().",
+                FutureWarning,
+                stacklevel=_user_stacklevel(),
+            )
         return destination
 
     def load_state_dict(
