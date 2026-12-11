@@ -1250,6 +1250,103 @@ class TestZarrNonTensor:
         assert td.set_("names", value) is td
         td.close()
 
+    # #3840: a nested list of different strings was written as its first string
+    @pytest.mark.parametrize(
+        "value", [[["a"], ["b"], ["c"]], [["a", "a"], ["b", "c"], ["d", "e"]]]
+    )
+    @pytest.mark.parametrize("target", ["new", "str", "stack", "names"])
+    def test_set_nested_strings(self, tmp_path, value, target):
+        path = tmp_path / "foreign.zarr"
+        root = zarr.open_group(str(path), mode="w")
+        root.create_array("names", shape=(2,), dtype=str)[:] = ["ann", "bob"]
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        td.set("str", "x")
+        td.set("stack", ["x", "y"])
+        if target == "new":
+            td.set(target, value)
+        elif target == "names":
+            # set replaces an array that zarr wrote
+            with pytest.warns(UserWarning, match="Replacing an array"):
+                td.set(target, value)
+        else:
+            td.set_(target, value)
+        assert td.get(target).tolist() == value
+        td.close()
+        td = PersistentTensorDict.from_zarr(path)
+        assert isinstance(td.get(target), NonTensorStack)
+        assert td.get(target).tolist() == value
+        td.close()
+
+    # #3840: set_ wrote the first string into every element of a string
+    # column that zarr wrote; it raises as TensorDict.set_ does
+    @pytest.mark.parametrize("dtype", [str, "U3"])
+    @pytest.mark.parametrize("shape", [(), (3,)])
+    def test_set_nested_strings_foreign_raises(self, tmp_path, dtype, shape):
+        path = tmp_path / "foreign.zarr"
+        words = np.array(["ann", "bob", "cy"][: int(np.prod(shape))]).reshape(shape)
+        root = zarr.open_group(str(path), mode="w")
+        root.create_array("names", shape=shape, dtype=dtype)[...] = words
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        with pytest.raises(
+            ValueError,
+            match="Failed to update 'names' in tensordict PersistentTensorDict",
+        ) as info:
+            td.set_("names", [["a"], ["b"], ["c"]])
+        # the error of TensorDict.set_
+        assert type(info.value).__name__ == "_InplaceWriteError"
+        td.close()
+        reopened = zarr.open_group(str(path), mode="r", use_consolidated=False)
+        assert np.asarray(reopened["names"][...]).tolist() == words.tolist()
+        assert not reopened["names"].attrs
+
+    # #3840: a uniform nested list, a float column and a read-only store keep
+    # their behavior
+    def test_set_nested_strings_unchanged(self, tmp_path):
+        path = tmp_path / "foreign.zarr"
+        root = zarr.open_group(str(path), mode="w")
+        root.create_array("names", shape=(2,), dtype="U3")[:] = ["ann", "bob"]
+        root.create_array("x", shape=(2,), dtype="f8")[:] = np.zeros(2)
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        with pytest.warns(UserWarning, match="Indexing a zarr.Array"):
+            with pytest.raises(TypeError, match="float"):
+                td.set_("x", [["a"], ["b"]])
+        td.set_("names", [["a"], ["a"]])
+        td.close()
+        zarr.consolidate_metadata(str(path))
+        td = PersistentTensorDict.from_zarr(path, mode="r")
+        with pytest.raises(ValueError, match="read-only"):
+            td.set_("names", [["b"], ["c"]])
+        td.close()
+        reopened = zarr.open_group(str(path), mode="r", use_consolidated=False)
+        assert reopened["names"][:].tolist() == ["a", "a"]
+        assert reopened["x"][:].tolist() == [0.0, 0.0]
+
+    # #3840: a variable-length bytes column is not a string column: set_
+    # raises as before and the column keeps its bytes
+    def test_set_nested_strings_vlen_bytes_unchanged(self, tmp_path):
+        from zarr.core.dtype import VariableLengthBytes
+
+        path = tmp_path / "foreign.zarr"
+        root = zarr.open_group(str(path), mode="w")
+        column = root.create_array("b", shape=(3,), dtype=VariableLengthBytes())
+        column[...] = np.array([b"ann", b"bob", b"cy"], dtype=object)
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        with pytest.warns(UserWarning, match="Indexing a zarr.Array"):
+            with pytest.raises(TypeError, match="bytes"):
+                td.set_("b", [["a"], ["b"], ["c"]])
+        td.close()
+        reopened = zarr.open_group(str(path), mode="r", use_consolidated=False)
+        assert reopened["b"][...].tolist() == [b"ann", b"bob", b"cy"]
+
+    # #3840: set_ over a key that holds a sub-tensordict raises as before
+    def test_set_nested_strings_group_unchanged(self, tmp_path):
+        td = PersistentTensorDict.from_zarr(tmp_path / "s.zarr", mode="w")
+        td["sub"] = TensorDict(x=torch.zeros(3), batch_size=[3])
+        with pytest.raises(AttributeError, match="dtype"):
+            td.set_("sub", [["a"], ["b"], ["c"]])
+        assert td["sub", "x"].tolist() == [0.0, 0.0, 0.0]
+        td.close()
+
     # #3830: apply_ wrote an object repr into a bytes column that zarr wrote
     @pytest.mark.parametrize("dtype", ["S3", "vlen"])
     @pytest.mark.parametrize(
