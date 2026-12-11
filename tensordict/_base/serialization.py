@@ -1538,14 +1538,30 @@ class _Serialization:
             device = None
         else:
             device = self.device
-        result = self._fast_apply(
-            assign_val,
-            named=True,
-            nested_keys=True,
-            is_leaf=_NESTED_TENSORS_AS_LISTS_NONTENSOR,
-            out=self if inplace else None,
-            device=device,
-        )
+        if consolidate_futures is None or is_compiling():
+            result = self._fast_apply(
+                assign_val,
+                named=True,
+                nested_keys=True,
+                is_leaf=_NESTED_TENSORS_AS_LISTS_NONTENSOR,
+                out=self if inplace else None,
+                device=device,
+            )
+        else:
+            try:
+                result = self._fast_apply(
+                    assign_val,
+                    named=True,
+                    nested_keys=True,
+                    is_leaf=_NESTED_TENSORS_AS_LISTS_NONTENSOR,
+                    out=self if inplace else None,
+                    device=device,
+                )
+            except Exception:
+                # #3863: let the copies already given to the threads finish
+                # before the error leaves, as with return_early=False
+                wait(consolidate_futures)
+                raise
         result._consolidated = {"storage": storage, "metadata": metadata_dict}
         # Lock the consolidated TensorDict to prevent modifications that could break consolidation
         result.lock_()
@@ -1808,18 +1824,25 @@ class _Serialization:
         if num_threads > 1:
             executor = _get_shared_executor(num_threads)
             futures = []
-            result, save = _memmap_top_level(
-                self,
-                prefix,
-                copy_existing=copy_existing,
-                executor=executor,
-                futures=futures,
-                inplace=True,
-                like=False,
-                share_non_tensor=share_non_tensor,
-                existsok=existsok,
-                robust_key=robust_key,
-            )
+            try:
+                result, save = _memmap_top_level(
+                    self,
+                    prefix,
+                    copy_existing=copy_existing,
+                    executor=executor,
+                    futures=futures,
+                    inplace=True,
+                    like=False,
+                    share_non_tensor=share_non_tensor,
+                    existsok=existsok,
+                    robust_key=robust_key,
+                )
+            except Exception:
+                # #3863: let the writes already given to the threads
+                # finish before the error leaves, as num_threads=0 has
+                # made them
+                concurrent.futures.wait(futures)
+                raise
             if not return_early:
                 concurrent.futures.wait(futures)
                 # re-raise the first error of the workers
@@ -2155,18 +2178,25 @@ class _Serialization:
         if num_threads > 1:
             executor = _get_shared_executor(num_threads)
             futures = []
-            result, save = _memmap_top_level(
-                self,
-                prefix,
-                copy_existing=copy_existing,
-                executor=executor,
-                futures=futures,
-                inplace=False,
-                like=False,
-                share_non_tensor=share_non_tensor,
-                existsok=existsok,
-                robust_key=robust_key,
-            )
+            try:
+                result, save = _memmap_top_level(
+                    self,
+                    prefix,
+                    copy_existing=copy_existing,
+                    executor=executor,
+                    futures=futures,
+                    inplace=False,
+                    like=False,
+                    share_non_tensor=share_non_tensor,
+                    existsok=existsok,
+                    robust_key=robust_key,
+                )
+            except Exception:
+                # #3863: let the writes already given to the threads
+                # finish before the error leaves, as num_threads=0 has
+                # made them
+                concurrent.futures.wait(futures)
+                raise
             if not return_early:
                 concurrent.futures.wait(futures)
                 # re-raise the first error of the workers
@@ -2334,18 +2364,25 @@ class _Serialization:
             input = _td_method(self, "apply")(
                 _memmap_like_stand_in, named=True, nested_keys=True
             )
-            result, save = _memmap_top_level(
-                input,
-                prefix,
-                copy_existing=copy_existing,
-                executor=executor,
-                futures=futures,
-                inplace=False,
-                like=True,
-                share_non_tensor=share_non_tensor,
-                existsok=existsok,
-                robust_key=robust_key,
-            )
+            try:
+                result, save = _memmap_top_level(
+                    input,
+                    prefix,
+                    copy_existing=copy_existing,
+                    executor=executor,
+                    futures=futures,
+                    inplace=False,
+                    like=True,
+                    share_non_tensor=share_non_tensor,
+                    existsok=existsok,
+                    robust_key=robust_key,
+                )
+            except Exception:
+                # #3863: let the writes already given to the threads
+                # finish before the error leaves, as num_threads=0 has
+                # made them
+                concurrent.futures.wait(futures)
+                raise
             if not return_early:
                 concurrent.futures.wait(futures)
                 # re-raise the first error of the workers
