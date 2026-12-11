@@ -26,6 +26,7 @@ from tensordict import (
 )
 from tensordict._td import _SubTensorDict
 from tensordict.base import _is_leaf_nontensor, is_tensor_collection
+from tensordict.nn import TensorDictParams
 from tensordict.utils import is_non_tensor
 from torch import multiprocessing as mp
 from torch.utils._pytree import tree_map
@@ -57,8 +58,193 @@ class _MetaList(list):
     __hash__ = None
 
 
+def _nested_source():
+    # n.y and n.m.y differ, so a write that reaches the wrong one shows
+    return TensorDict(
+        a=torch.zeros(3, 2),
+        n=TensorDict(
+            y=torch.arange(6.0).view(3, 2),
+            m=TensorDict(y=torch.zeros(3, 2), batch_size=[3]),
+            batch_size=[3],
+        ),
+        batch_size=[3],
+    )
+
+
+class _NestedData(TensorClass):
+    a: torch.Tensor
+    n: TensorDict
+
+
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 class TestH5Serialization:
+    @pytest.mark.parametrize("key", [("n", "y"), ("n", "m", "y")])
+    @pytest.mark.parametrize("method", ["set", "set_"])
+    def test_nested_set_returns_root(self, tmp_path, key, method):
+        source = TensorDict(
+            n=TensorDict(
+                y=torch.zeros(3),
+                m=TensorDict(y=torch.zeros(3), batch_size=[3]),
+                batch_size=[3],
+            ),
+            batch_size=[3],
+        )
+        td = PersistentTensorDict.from_dict(
+            source, filename=tmp_path / "nested.h5", backend="h5"
+        )
+        try:
+            result = getattr(td, method)(key, torch.ones(3))
+            assert result is td
+            result.set("z", torch.full((3,), 2.0))
+            torch.testing.assert_close(td[key], torch.ones(3))
+            torch.testing.assert_close(td["z"], torch.full((3,), 2.0))
+            assert "z" not in td["n"].keys()
+        finally:
+            td.close()
+
+    @pytest.fixture
+    def nested_td(self, tmp_path):
+        td = PersistentTensorDict.from_dict(
+            _nested_source(), filename=tmp_path / "nested.h5", backend="h5"
+        )
+        try:
+            yield td
+        finally:
+            td.close()
+
+    @pytest.mark.parametrize("method", ["set", "set_"])
+    def test_nested_set_tensorclass(self, nested_td, method):
+        # before #3642, set wrote the value over n.y and set_ raised
+        tc = _NestedData.from_tensordict(nested_td)
+        result = getattr(tc, method)(("n", "m", "y"), torch.ones(3, 2))
+        assert result is tc
+        torch.testing.assert_close(nested_td["n", "m", "y"], torch.ones(3, 2))
+        torch.testing.assert_close(nested_td["n", "y"], _nested_source()["n", "y"])
+
+    def test_nested_set_params(self, nested_td):
+        params = TensorDictParams(nested_td, no_convert=True)
+        result = params.set(("n", "m", "y"), torch.ones(3, 2))
+        assert result is params
+        torch.testing.assert_close(nested_td["n", "m", "y"], torch.ones(3, 2))
+        torch.testing.assert_close(nested_td["n", "y"], _nested_source()["n", "y"])
+
+    @pytest.mark.parametrize(
+        "method,op", [("stack_tensors", torch.stack), ("cat_tensors", torch.cat)]
+    )
+    def test_nested_out_key_returns_root(self, nested_td, method, op):
+        source = _nested_source()
+        result = getattr(nested_td, method)("a", ("n", "y"), out_key=("n", "c"), dim=-1)
+        assert result is nested_td
+        torch.testing.assert_close(
+            nested_td["n", "c"], op([source["a"], source["n", "y"]], dim=-1)
+        )
+        torch.testing.assert_close(nested_td["n", "m", "y"], torch.zeros(3, 2))
+
+    def test_nested_set_locked_chain(self, nested_td):
+        # before #3642, the second set_ ran on td["n"] and raised a KeyError
+        nested_td.lock_()
+        result = nested_td.set_(("n", "y"), torch.ones(3, 2)).set_(
+            "a", torch.full((3, 2), 2.0)
+        )
+        assert result is nested_td
+        torch.testing.assert_close(nested_td["n", "y"], torch.ones(3, 2))
+        torch.testing.assert_close(nested_td["a"], torch.full((3, 2), 2.0))
+        torch.testing.assert_close(nested_td["n", "m", "y"], torch.zeros(3, 2))
+
+    def test_nested_set_inplace_returns_root(self, nested_td):
+        result = nested_td.set(("n", "y"), torch.ones(3, 2), inplace=True)
+        assert result is nested_td
+        torch.testing.assert_close(nested_td["n", "y"], torch.ones(3, 2))
+        torch.testing.assert_close(nested_td["n", "m", "y"], torch.zeros(3, 2))
+
+    @pytest.mark.parametrize(
+        "key,value_type",
+        [
+            (("o", "p"), TensorDict),
+            (("o", "p"), _NestedData),
+            (("o", "p", "n"), TensorDict),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "index",
+        [0, slice(0, 2), [0, 2]],
+        ids=["int", "slice", "list"],
+    )
+    def test_nested_set_at_tensordict(self, tmp_path, key, value_type, index):
+        # #3732: set_at_ with a nested key and a tensordict or a tensorclass
+        # as the value raised a TypeError. No mask index: with h5py 3.11 a
+        # mask write into a 2-D leaf raises, through a one-part key too
+        twin = TensorDict(
+            o=TensorDict(p=_nested_source(), batch_size=[3]), batch_size=[3]
+        )
+        value = twin[key][index] + 1
+        if value_type is not TensorDict:
+            value = value_type.from_tensordict(value)
+        td = PersistentTensorDict.from_dict(
+            twin, filename=tmp_path / "set_at.h5", backend="h5"
+        )
+        try:
+            result = td.set_at_(key, value, index)
+            assert result is td
+            expected = _nested_source()["n", "y"]
+            expected[index] += 1
+            torch.testing.assert_close(td["o", "p", "n", "y"], expected)
+            # every entry is as after the same call on a TensorDict
+            assert twin.set_at_(key, value, index) is twin
+            assert (td.to_tensordict() == twin).all()
+        finally:
+            td.close()
+
+    @pytest.mark.parametrize("key", ["n", ("n", "m")])
+    @pytest.mark.parametrize("method", ["set_at_", "update_at_"])
+    def test_nested_set_at_ellipsis_uses_batch_dimensions(self, nested_td, key, method):
+        # #3741: an Ellipsis in the index was read against each leaf, not
+        # the batch dims, so the write hit the wrong axes or raised
+        twin = _nested_source()
+        index = (..., 0)
+        value = TensorDict(y=torch.tensor(7.0))
+
+        if method == "set_at_":
+            assert nested_td.set_at_(key, value, index) is nested_td
+        else:
+            assert nested_td.update_at_({key: value}, index) is nested_td
+
+        twin[key][index] = value
+        assert (nested_td.to_tensordict() == twin).all()
+
+    def test_nested_set_at_tensordict_wrapped_or_locked(self, nested_td):
+        # #3732: the same through a tensorclass over the file, with a
+        # dictionary of nested keys, and on a locked file
+        value = TensorDict(y=torch.ones(2))
+        tc = _NestedData.from_tensordict(nested_td)
+        assert tc.set_at_(("n", "m"), value, 0) is tc
+        assert nested_td.update_at_({("n", "m"): value}, 1) is nested_td
+        nested_td.lock_()
+        assert nested_td.set_at_(("n", "m"), value, 2) is nested_td
+        torch.testing.assert_close(nested_td["n", "m", "y"], torch.ones(3, 2))
+        torch.testing.assert_close(nested_td["n", "y"], _nested_source()["n", "y"])
+        torch.testing.assert_close(nested_td["a"], torch.zeros(3, 2))
+
+    def test_nested_set_at_other_values_unchanged(self, nested_td):
+        # #3732 left these alone: a tensor at a nested key and a tensordict at
+        # a one-part key write, and a dict raises as it does on a TensorDict
+        twin = _nested_source()
+        for td in (nested_td, twin):
+            assert td.set_at_(("n", "m", "y"), torch.ones(2), 0) is td
+            assert td.set_at_("n", TensorDict(y=torch.full((2,), 7.0)), 1) is td
+            with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+                td.set_at_(("n", "m"), {"y": torch.full((2,), 9.0)}, 2)
+        assert (nested_td.to_tensordict() == twin).all()
+        assert not (twin == 9).any()
+
+    @pytest.mark.xfail(strict=True, reason="#3741")
+    def test_nested_set_at_missing_key_creates_no_group(self, nested_td):
+        # as td["n"].set_at_("zz", value, 0) does, the call creates the group
+        # n/zz before its KeyError; a TensorDict raises and writes nothing
+        with pytest.raises(KeyError):
+            nested_td.set_at_(("n", "zz"), TensorDict(y=torch.ones(2)), 0)
+        assert "zz" not in nested_td["n"].keys()
+
     @pytest.mark.parametrize("allow_pickle", [None, True, False])
     def test_zarr_pickle_policy_does_not_change_h5(self, tmp_path, allow_pickle):
         path = tmp_path / "policy.h5"
@@ -783,6 +969,112 @@ class TestH5Serialization:
         assert h5td.clone(False)[3]["mission"] == b"wait"
         h5td.close()
 
+    # #3823: apply_ raised after a partial write on a string dataset that h5py wrote
+    @pytest.mark.parametrize("kind", ["vlen", "S3", "utf8_3"])
+    @pytest.mark.parametrize("shape", [(), (1,), (3,)])
+    @pytest.mark.parametrize(
+        "call", ["apply_", "apply", "named_apply", "set_read", "set_new"]
+    )
+    def test_h5_foreign_strings_write_back(self, tmp_path, kind, shape, call):
+        dtype = {
+            "vlen": h5py.string_dtype(),
+            "S3": "S3",
+            "utf8_3": h5py.string_dtype("utf-8", 3),
+        }[kind]
+        size = int(np.prod(shape))
+        words = np.array([b"ann", b"bob", b"cy"][:size]).reshape(shape)
+        path = tmp_path / "file.h5"
+        with h5py.File(path, "w") as f:
+            f["a"] = np.zeros(3, dtype=np.float32)
+            f.create_dataset("names", shape, dtype=dtype)[()] = np.array(
+                words.tolist(), dtype=dtype
+            )
+            f["z"] = np.zeros(3, dtype=np.float32)
+        h5td = PersistentTensorDict(filename=path, mode="r+")
+        expected, ones = words, np.ones(3, dtype=np.float32)
+        if call == "apply_":
+            h5td.apply_(lambda x: x + 1)
+        elif call == "apply":
+            assert h5td.apply(lambda x: x + 1, inplace=True) is h5td
+        elif call == "named_apply":
+            h5td.named_apply(lambda key, x: x + 1, inplace=True)
+        elif call == "set_read":
+            h5td.set_("names", h5td["names"])
+            ones = np.zeros(3, dtype=np.float32)
+        else:
+            new = [b"xx", b"yy", b"zz"][:size]
+            if kind == "vlen":
+                # an object array, as h5py reads a variable-length dataset
+                value = np.array(new, dtype=object).reshape(shape)
+            else:
+                value = np.array(new, dtype=dtype).reshape(shape)
+            h5td.set_("names", value)
+            expected, ones = np.array(new).reshape(shape), np.zeros(3, np.float32)
+        h5td.close()
+        with h5py.File(path, "r") as f:
+            assert f["names"].dtype == np.dtype(dtype)
+            assert h5py.check_string_dtype(f["names"].dtype) == (
+                h5py.check_string_dtype(np.dtype(dtype))
+            )
+            assert f["names"].shape == shape
+            assert np.array(f["names"][()]).tolist() == expected.tolist()
+            assert dict(f["names"].attrs) == {}
+            np.testing.assert_array_equal(f["a"][()], ones)
+            np.testing.assert_array_equal(f["z"][()], ones)
+
+    # #3823: values that h5py cannot write raise as before, with nothing written
+    @pytest.mark.parametrize(
+        "kind,value,error",
+        [
+            ["vlen", np.array(["a\udcff"] * 3, dtype=object), TypeError],
+            ["vlen", np.array([b"a\x00"] * 3, dtype=object), TypeError],
+            ["vlen", np.array([b"a", "b", b"c"], dtype=object), TypeError],
+            ["vlen", np.array([b"a"] * 4, dtype=object), TypeError],
+            ["S3", np.array([b"long"] * 3), OSError],
+            ["S3", np.array([b"a"] * 3, dtype=object), TypeError],
+            ["utf8_3", np.array([b"a"] * 3), OSError],
+        ],
+    )
+    def test_h5_foreign_strings_write_back_raises(self, tmp_path, kind, value, error):
+        dtype = {
+            "vlen": h5py.string_dtype(),
+            "S3": "S3",
+            "utf8_3": h5py.string_dtype("utf-8", 3),
+        }[kind]
+        path = tmp_path / "file.h5"
+        words = [b"ann", b"bob", b"cy"]
+        with h5py.File(path, "w") as f:
+            f.create_dataset("names", (3,), dtype=dtype)[()] = np.array(
+                words, dtype=dtype
+            )
+        h5td = PersistentTensorDict(filename=path, mode="r+")
+        with pytest.raises(error) as info:
+            h5td.set_("names", value)
+        assert info.value.__context__ is None
+        h5td.close()
+        with h5py.File(path, "r") as f:
+            assert f["names"][()].tolist() == words
+
+    # #3823: a read-only file and the strings that tensordict wrote are unchanged
+    def test_h5_foreign_strings_write_back_unchanged(self, tmp_path):
+        path = tmp_path / "file.h5"
+        with h5py.File(path, "w") as f:
+            f.create_dataset("names", data=[b"ann", b"bob"], dtype=h5py.string_dtype())
+        h5td = PersistentTensorDict(filename=path, mode="r")
+        with pytest.raises(TypeError, match="opaque"):
+            h5td.set_("names", h5td["names"])
+        h5td.close()
+        h5td = PersistentTensorDict(filename=path, mode="r+")
+        h5td.set("text", NonTensorStack("a", "b"))
+        h5td.set("blob", NonTensorData(np.array([b"ab", b"cd"])))
+        h5td.set_("blob", NonTensorData(np.array([b"ef", b"gh"])))
+        h5td.set_("text", NonTensorStack("c", "d"))
+        assert h5td.get("text").tolist() == ["c", "d"]
+        assert h5td.get("blob").data.tolist() == [b"ef", b"gh"]
+        h5td.close()
+        with h5py.File(path, "r") as f:
+            assert h5py.check_opaque_dtype(f["blob"].dtype)
+
     @pytest.mark.parametrize(
         "idx",
         [
@@ -893,6 +1185,24 @@ class TestH5Serialization:
         with pytest.raises(KeyError, match="key a already present"):
             h5td.rename_key_("nope", "a")
         assert set(h5td.keys(True, True)) == {"a", ("b", "c")}
+        h5td.close()
+
+    @pytest.mark.parametrize("key", [("n", "y", "z"), ("n", "y", "z", "w")])
+    @pytest.mark.parametrize("method", ["set", "set_", "setitem", "update"])
+    def test_set_key_through_leaf(self, tmp_path, key, method):
+        # a key that goes through a leaf raises the KeyError of TensorDict:
+        # the file raised an AttributeError (#3751)
+        td = TensorDict(n=TensorDict(y=torch.zeros(3), batch_size=[3]), batch_size=[3])
+        h5td = PersistentTensorDict.from_dict(td, filename=tmp_path / "file.h5")
+        with pytest.raises(KeyError, match="The entry y is already present"):
+            if method == "setitem":
+                h5td[key] = torch.ones(3)
+            elif method == "update":
+                h5td.update({key: torch.ones(3)})
+            else:
+                getattr(h5td, method)(key, torch.ones(3))
+        assert set(h5td.keys(True, True)) == {("n", "y")}
+        assert (h5td["n", "y"] == 0).all()
         h5td.close()
 
     def test_rename_key_overwrite_read_group(self, tmp_path):
@@ -1767,6 +2077,195 @@ class TestH5Serialization:
         # a key still gives the entry
         assert (h5td.__getitems__("x") == h5td["x"]).all()
         assert (h5td.__getitems__(("n", "y")) == h5td["n", "y"]).all()
+        h5td.close()
+
+    @pytest.mark.parametrize("mode", ["w", "w-", "x", "a", "r+"])
+    @pytest.mark.parametrize("op", ["copy", "to", "replace", "pickle", "clone"])
+    def test_copy_keeps_file_data(self, tmp_path, mode, op):
+        # #3606: a copy opened the file again with the mode of the original,
+        # and "w", "w-" and "x" raised (the unpickling of a closed "w" file
+        # emptied it). "a" and "r+" pin the modes that worked.
+        path = tmp_path / "s.h5"
+        if mode == "r+":
+            PersistentTensorDict(filename=path, mode="w").close()
+        h5td = PersistentTensorDict(filename=path, mode=mode, batch_size=[3])
+        h5td["a"] = torch.arange(3.0)
+        h5td["n", "b"] = torch.ones(3, 2)
+        if op == "copy":
+            out = h5td.copy()
+        elif op == "to":
+            out = h5td.to("cpu")
+        elif op == "replace":
+            out = h5td.replace(c=torch.zeros(3))
+        elif op == "pickle":
+            out = pickle.loads(pickle.dumps(h5td))
+        else:
+            out = h5td.clone(newfile=tmp_path / "clone.h5")
+        assert out.mode == mode
+        for td in (out, h5td):
+            assert (td["a"] == torch.arange(3.0)).all()
+            assert (td["n", "b"] == 1).all()
+        # the copy is as writable as the original, and shares its file
+        out["d"] = torch.full((3,), 2.0)
+        assert ("d" in h5td.keys()) is (op != "clone")
+        out.close()
+        h5td.close()
+        stored = PersistentTensorDict(filename=path, mode="r", batch_size=[3])
+        assert (stored["a"] == torch.arange(3.0)).all()
+        assert (stored["n", "b"] == 1).all()
+        stored.close()
+
+    @pytest.mark.parametrize("mode", ["w", "x", "a"])
+    def test_unpickle_after_close_keeps_file_data(self, tmp_path, mode):
+        # #3606: unpickling a tensordict made with mode="w" emptied the file
+        # once the writer had closed it, and one made with "x" raised
+        path = tmp_path / "s.h5"
+        h5td = PersistentTensorDict(filename=path, mode=mode, batch_size=[3])
+        h5td["a"] = torch.arange(3.0)
+        payload = pickle.dumps(h5td)
+        h5td.close()
+        out = pickle.loads(payload)
+        assert (out["a"] == torch.arange(3.0)).all()
+        out.close()
+        stored = PersistentTensorDict(filename=path, mode="r", batch_size=[3])
+        assert (stored["a"] == torch.arange(3.0)).all()
+        stored.close()
+
+    @classmethod
+    def unpickle_and_hold(cls, payload, q1, q2):
+        out = pickle.loads(payload)
+
+        def read():
+            try:
+                return out["a"].tolist()
+            except Exception as err:
+                return repr(err)
+
+        q1.put(read())
+        assert q2.get(timeout=TIMEOUT) == "loaded"
+        q1.put(read())
+        out.close()
+
+    def test_unpickle_while_another_process_holds_file(self, tmp_path):
+        # #3606: a second load of the pickle of a mode="w" tensordict, while
+        # another process holds the file that it loaded, fails on the lock of
+        # that process; it must not empty the file, which that process reads
+        path = tmp_path / "s.h5"
+        h5td = PersistentTensorDict(filename=path, mode="w", batch_size=[3])
+        h5td["a"] = torch.arange(3.0)
+        payload = pickle.dumps(h5td)
+        h5td.close()
+        q1 = mp.Queue(1)
+        q2 = mp.Queue(1)
+        p = mp.Process(target=self.unpickle_and_hold, args=(payload, q1, q2))
+        p.start()
+        try:
+            first = q1.get(timeout=TIMEOUT)
+            try:
+                out = pickle.loads(payload)
+            except BlockingIOError:
+                locked = True
+            else:
+                locked = False
+                out.close()
+            q2.put("loaded")
+            second = q1.get(timeout=TIMEOUT)
+        finally:
+            p.join()
+        if not locked:
+            pytest.skip("h5py does not lock files here")
+        assert first == [0.0, 1.0, 2.0]
+        assert second == [0.0, 1.0, 2.0]
+        stored = PersistentTensorDict(filename=path, mode="r", batch_size=[3])
+        assert (stored["a"] == torch.arange(3.0)).all()
+        stored.close()
+
+    @pytest.mark.parametrize("mode", ["w", "x", "a"])
+    def test_unpickle_after_file_removed(self, tmp_path, mode):
+        # #3606: pins that unpickling creates a file that was removed: the
+        # copy of a "w" or "x" tensordict tries "r+", which cannot open a
+        # missing file, and then opens it with its own mode, as it did before
+        path = tmp_path / "s.h5"
+        h5td = PersistentTensorDict(filename=path, mode=mode, batch_size=[3])
+        h5td["a"] = torch.arange(3.0)
+        payload = pickle.dumps(h5td)
+        h5td.close()
+        path.unlink()
+        out = pickle.loads(payload)
+        assert out.mode == mode
+        assert not list(out.keys())
+        out["d"] = torch.zeros(3)
+        out.close()
+        assert path.exists()
+
+    @pytest.mark.parametrize("mode", ["w", "w-", "x"])
+    @pytest.mark.parametrize(
+        "content,op",
+        [
+            ("truncated", "copy"),
+            ("truncated", "pickle"),
+            ("not_h5", "copy"),
+            ("not_h5", "pickle"),
+            ("other_batch_size", "copy"),
+        ],
+    )
+    def test_copy_of_unreadable_file_follows_mode(self, tmp_path, mode, content, op):
+        # #3606: pins what a copy does with a file that "r+" cannot open. The
+        # mode of the original decides, as it did before the copy tried "r+":
+        # "w" replaces the file, and "w-" and "x" refuse it. With
+        # "other_batch_size", "r+" opens the file and the copy then refuses
+        # its arrays: the file must be closed again before "w" replaces it.
+        path = tmp_path / "s.h5"
+        h5td = PersistentTensorDict(filename=path, mode=mode, batch_size=[3])
+        h5td["a"] = torch.arange(3.0)
+        payload = pickle.dumps(h5td)
+        h5td.close()
+        if content == "truncated":
+            with open(path, "r+b") as f:
+                f.truncate(path.stat().st_size // 2)
+        elif content == "not_h5":
+            path.write_bytes(b"not an h5 file\n")
+        else:
+            with h5py.File(path, "w") as f:
+                f["a"] = np.arange(5.0)
+
+        def reopen():
+            return h5td.copy() if op == "copy" else pickle.loads(payload)
+
+        if mode == "w":
+            out = reopen()
+            assert out.mode == mode
+            assert not list(out.keys())
+            out["d"] = torch.zeros(3)
+            out.close()
+            stored = PersistentTensorDict(filename=path, mode="r", batch_size=[3])
+            assert list(stored.keys()) == ["d"]
+            stored.close()
+        else:
+            with pytest.raises(FileExistsError) as excinfo:
+                reopen()
+            assert type(excinfo.value) is FileExistsError
+            assert excinfo.value.__context__ is None
+
+    @pytest.mark.parametrize("op", ["copy", "to", "pickle"])
+    def test_copy_of_read_only_file_refuses_writes(self, tmp_path, op):
+        # #3606: a copy of a read-only tensordict stays read-only
+        path = tmp_path / "s.h5"
+        h5td = PersistentTensorDict(filename=path, mode="w", batch_size=[3])
+        h5td["a"] = torch.arange(3.0)
+        h5td.close()
+        h5td = PersistentTensorDict(filename=path, mode="r", batch_size=[3])
+        if op == "copy":
+            out = h5td.copy()
+        elif op == "to":
+            out = h5td.to("cpu")
+        else:
+            out = pickle.loads(pickle.dumps(h5td))
+        assert out.mode == "r"
+        assert (out["a"] == torch.arange(3.0)).all()
+        with pytest.raises(ValueError):
+            out["d"] = torch.zeros(3)
+        out.close()
         h5td.close()
 
     @pytest.mark.parametrize(
@@ -2746,6 +3245,161 @@ def test_pickle_locked_after_nested_access(tmp_path):
     loaded.close()
 
 
+def _h5_nested_pickled_and_closed(path, mode):
+    """The pickle of a tensordict over a file with nested entries, read with ``mode`` and closed."""
+    td = PersistentTensorDict(filename=path, mode="w", batch_size=[3])
+    td["a"] = torch.arange(3.0)
+    td["n", "b"] = torch.ones(3, 2)
+    td["n", "m", "c"] = torch.zeros(3)
+    if mode != "w":
+        td.close()
+        td = PersistentTensorDict(filename=path, mode=mode, batch_size=[3])
+    # the root caches the nested tensordicts that were read
+    td["n"]["m"]
+    payload = pickle.dumps(td)
+    td.close()
+    return payload
+
+
+def _h5_sums(path):
+    with h5py.File(path, "r") as file:
+        return {key: float(file[key][()].sum()) for key in ("a", "n/b", "n/m/c")}
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("mode", ["a", "r+"])
+def test_pickle_nested_loads_after_close(tmp_path, mode):
+    # #3678: the cached nested tensordicts reopened the file read-only before
+    # the root did, and HDF5 then refused to open it for writing. Nothing
+    # holds this file when the load runs: an open copy would hide the error.
+    path = tmp_path / "x.h5"
+    payload = _h5_nested_pickled_and_closed(path, mode)
+    loaded = pickle.loads(payload)
+    assert loaded.mode == mode
+    assert set(loaded.keys(True, True)) == {"a", ("n", "b"), ("n", "m", "c")}
+    assert (loaded["n", "b"] == 1).all()
+    # as before pickling, the nested tensordicts are groups of the root's file
+    assert loaded["n"].file.file.mode == loaded["n"]["m"].file.file.mode == "r+"
+    assert loaded["n"].batch_size == loaded["n"]["m"].batch_size == (3,)
+    # writes through the root and through the nested tensordicts reach the file
+    loaded.set_("a", torch.full((3,), 2.0))
+    loaded.set_(("n", "b"), torch.full((3, 2), 3.0))
+    loaded["n"]["m"].set_("c", torch.full((3,), 4.0))
+    loaded["n"]["d"] = torch.full((3,), 5.0)
+    assert (loaded["n", "d"] == 5).all()
+    loaded.close()
+    assert _h5_sums(path) == {"a": 6.0, "n/b": 18.0, "n/m/c": 12.0}
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_pickle_nested_loads_moved_group(tmp_path):
+    # #3678: a cached nested tensordict follows its group when the group is
+    # moved in the file. The copy holds that group, as before pickling, and
+    # not the group that is now at the key it was cached under.
+    path = tmp_path / "x.h5"
+    td = PersistentTensorDict(filename=path, mode="a", batch_size=[3])
+    td["n", "b"] = torch.ones(3, 2)
+    td["k", "e"] = torch.zeros(3)
+    td["n"]
+    td.file.move("n", "tmp")
+    td.file.move("k", "n")
+    td.file.move("tmp", "k")
+    assert td._nested_tensordicts[("n",)].file.name == "/k"
+    payload = pickle.dumps(td)
+    td.close()
+    loaded = pickle.loads(payload)
+    nested = loaded._nested_tensordicts[("n",)]
+    assert nested.file.name == "/k"
+    assert list(nested.keys()) == ["b"]
+    nested.set_("b", torch.full((3, 2), 3.0))
+    loaded.close()
+    with h5py.File(path, "r") as file:
+        assert file["k/b"][()].sum() == 18
+        assert file["n/e"][()].sum() == 0
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_pickle_nested_load_fails_as_before(tmp_path):
+    # #3678: when the nested tensordicts are not what keeps the file from
+    # opening, the load raises what it raised before, and holds no file after
+    path = tmp_path / "x.h5"
+    payload = _h5_nested_pickled_and_closed(path, "a")
+    with h5py.File(path, "r"):
+        with pytest.raises(OSError, match="already open") as info:
+            pickle.loads(payload)
+        assert type(info.value) is OSError
+        del info
+    # with a handle left, the file could not be opened for writing
+    loaded = pickle.loads(payload)
+    loaded.set_(("n", "b"), torch.full((3, 2), 3.0))
+    loaded.close()
+    assert _h5_sums(path) == {"a": 3.0, "n/b": 18.0, "n/m/c": 0.0}
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_pickle_nested_unchanged_modes(tmp_path):
+    # #3678: pins the loads that the fix leaves alone
+    # mode="r": the copy and its nested tensordicts are read-only
+    loaded = pickle.loads(_h5_nested_pickled_and_closed(tmp_path / "r.h5", "r"))
+    nested = [loaded["n"], loaded["n"]["m"]]
+    assert loaded.mode == loaded.file.mode == "r"
+    assert [td.file.file.mode for td in nested] == ["r", "r"]
+    assert (loaded["n", "m", "c"] == 0).all()
+    loaded.close()
+    for td in nested:
+        td.file.file.close()
+    # mode="w": the load raises, and the file keeps its entries
+    path = tmp_path / "w.h5"
+    payload = _h5_nested_pickled_and_closed(path, "w")
+    with pytest.raises(OSError, match="already open"):
+        pickle.loads(payload)
+    assert _h5_sums(path) == {"a": 3.0, "n/b": 6.0, "n/m/c": 0.0}
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_pickle_nested_external_link_fails_as_before(tmp_path):
+    # #3678: a cached nested tensordict behind an external link holds another
+    # file, and the load raises as before
+    path, ext = tmp_path / "x.h5", tmp_path / "ext.h5"
+    with h5py.File(ext, "w") as file:
+        file.create_dataset("g/v", data=np.ones((3, 4)))
+    td = PersistentTensorDict(filename=path, mode="w", batch_size=[3])
+    td["n", "b"] = torch.ones(3, 2)
+    td.close()
+    with h5py.File(path, "a") as file:
+        file["e"] = h5py.ExternalLink(str(ext), "/g")
+    td = PersistentTensorDict(filename=path, mode="a", batch_size=[3])
+    td["e"]
+    td["n"]
+    payload = pickle.dumps(td)
+    linked = td._nested_tensordicts[("e",)].file.file
+    assert Path(linked.filename) == ext
+    td.close()
+    linked.close()
+    with pytest.raises(OSError, match="already open") as info:
+        pickle.loads(payload)
+    assert type(info.value) is OSError
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_pickle_nested_missing_group_fails_as_before(tmp_path):
+    # #3678: the root's group was deleted after the pickle: the load raises
+    # the error of the first open, and not the KeyError of the second one
+    path = tmp_path / "x.h5"
+    file = h5py.File(path, "a")
+    td = PersistentTensorDict(group=file.create_group("g"), batch_size=[3], mode="a")
+    td["n", "b"] = torch.ones(3, 2)
+    td["n"]
+    file.move("/g/n", "/out")
+    payload = pickle.dumps(td)
+    del file["g"]
+    file.close()
+    with pytest.raises(OSError, match="already open") as info:
+        pickle.loads(payload)
+    assert type(info.value) is OSError
+    assert info.value.__context__ is None
+
+
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_vmap_raises(tmp_path):
     td = PersistentTensorDict.from_dict(
@@ -2882,6 +3536,50 @@ class TestH5Indexing:
             assert (h5td.get(key) == expected.get(key)).all(), key
         assert h5td["s"] == b"a string!"
         assert h5td["f"] == 1
+
+    @pytest.mark.parametrize("method", ["set_at_", "update_at_"])
+    def test_write_with_broadcast_boolean_mask(self, tmp_path, method):
+        td = TensorDict(a=torch.zeros(3, 2, 4), batch_size=[3, 2])
+        mask = torch.tensor([[True, False], [False, True], [True, False]])
+        values = torch.arange(1.0, 13.0).reshape(3, 4)
+        expected = td["a"].clone()
+        expected[mask] = values
+        h5td = PersistentTensorDict.from_dict(td, filename=tmp_path / "file.h5")
+        try:
+            with pytest.warns(UserWarning, match="needs broadcasting"):
+                if method == "set_at_":
+                    h5td.set_at_("a", values, mask)
+                else:
+                    h5td.update_at_({"a": values}, mask)
+            torch.testing.assert_close(h5td["a"], expected)
+        finally:
+            h5td.close()
+
+    def test_write_with_broadcast_boolean_mask_value_shape(self, tmp_path):
+        # #3755: h5py wrote any value of the right size into the points of
+        # the expanded mask, and could not broadcast a value into them
+        td = TensorDict(a=torch.zeros(3, 2, 4), batch_size=[3, 2])
+        mask = torch.tensor([[True, False], [False, True], [True, False]])
+        h5td = PersistentTensorDict.from_dict(td, filename=tmp_path / "file.h5")
+        try:
+            with pytest.warns(UserWarning, match="needs broadcasting"):
+                with pytest.raises(RuntimeError):
+                    h5td.set_at_("a", torch.arange(1.0, 13.0).reshape(4, 3), mask)
+            torch.testing.assert_close(h5td["a"], td["a"])
+            values = torch.arange(1.0, 5.0)
+            expected = td["a"].clone()
+            expected[mask] = values
+            with pytest.warns(UserWarning, match="needs broadcasting"):
+                h5td.set_at_("a", values, mask)
+            torch.testing.assert_close(h5td["a"], expected)
+            # leading dims of size 1 are dropped, as in torch and numpy
+            values = torch.arange(1.0, 13.0).reshape(3, 4)
+            expected[mask] = values
+            with pytest.warns(UserWarning, match="needs broadcasting"):
+                h5td.set_at_("a", values.reshape(1, 3, 4), (mask,))
+            torch.testing.assert_close(h5td["a"], expected)
+        finally:
+            h5td.close()
 
     def test_h5_setitem_key_in_place(self, data):
         # h5td[key] = value writes into the existing array: the dtype of the
@@ -3207,6 +3905,31 @@ class TestH5Indexing:
             keys = h5td.keys(include_nested, leaves_only)
             assert all(key in keys for key in keys)
 
+    def test_keys_sort(self, tmp_path):
+        # #3749: keys(sort=True) returned the keys in file order
+        source = TensorDict(
+            {"a": {"z": torch.zeros(2)}, "a-b": torch.zeros(2)}, batch_size=[2]
+        )
+        h5td = PersistentTensorDict.from_dict(source, filename=tmp_path / "file.h5")
+        assert list(h5td.keys(True, True)) == [("a", "z"), "a-b"]
+        assert list(h5td.keys(True, True, sort=True)) == ["a-b", ("a", "z")]
+        assert list(h5td.keys(True, sort=True)) == ["a", "a-b", ("a", "z")]
+        assert list(h5td.keys(True, sort=True)) == list(source.keys(True, sort=True))
+        h5td.close()
+        # a file that keeps the creation order
+        with h5py.File(tmp_path / "ordered.h5", "w", track_order=True) as f:
+            for key in "cab":
+                f[key] = np.zeros(2, dtype=np.float32)
+        with h5py.File(tmp_path / "ordered.h5", "r") as f:
+            file_order = list(f.keys())
+        h5td = PersistentTensorDict.from_h5(tmp_path / "ordered.h5")
+        # without sort, the keys keep the order h5py lists them in, which
+        # depends on the h5py version
+        assert list(h5td.keys()) == file_order
+        assert list(h5td.keys(sort=True)) == ["a", "b", "c"]
+        assert list(h5td.keys(True, True, sort=True)) == ["a", "b", "c"]
+        h5td.close()
+
     def test_missing_key_reads_no_data(self, data, monkeypatch):
         # A membership test for a missing key, and the one in set, must not
         # read the datasets of the file
@@ -3227,6 +3950,49 @@ class TestH5Indexing:
         with pytest.raises(KeyError, match="key missing not found"):
             h5td._get_array("missing")
         assert reads == []
+
+    def test_set_nested_reads_no_data(self, tmp_path, monkeypatch):
+        # #3731: tc.set(("n", "y"), value) on a tensorclass over the file
+        # read every dataset of n twice, and warned about its strings
+        source = _nested_source()
+        source.set(("n", "s"), NonTensorData("text", batch_size=[3]))
+        h5td = PersistentTensorDict.from_dict(source, filename=tmp_path / "f.h5")
+        tc = _NestedData.from_tensordict(h5td)
+        reads = []
+        getitem = h5py.Dataset.__getitem__
+
+        def counting_getitem(self, *args, **kwargs):
+            reads.append(self.name)
+            return getitem(self, *args, **kwargs)
+
+        monkeypatch.setattr(h5py.Dataset, "__getitem__", counting_getitem)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            assert tc.set(("n", "new"), torch.ones(3, 2)) is tc
+            assert h5td.set("n", h5td["n"]) is h5td
+        assert reads == []
+        assert not [w for w in caught if issubclass(w.category, FutureWarning)]
+        monkeypatch.undo()
+        torch.testing.assert_close(h5td["n", "new"], torch.ones(3, 2))
+        torch.testing.assert_close(h5td["n", "y"], source["n", "y"])
+        torch.testing.assert_close(h5td["n", "m", "y"], source["n", "m", "y"])
+        assert h5td["n", "s"] == b"text"
+        h5td.close()
+
+    def test_set_requires_grad_raises(self, data):
+        # #3731: a value whose leaves require gradients is still refused
+        _, h5td = data
+        for value in (
+            torch.ones(10, requires_grad=True),
+            TensorDict(x=torch.ones(10, requires_grad=True), batch_size=[10]),
+        ):
+            with pytest.raises(RuntimeError, match="requires_grad=True"):
+                h5td.set("new", value)
+            with pytest.raises(RuntimeError, match="requires_grad=True"):
+                h5td.set(("nested", "new"), value)
+        assert "new" not in h5td.keys()
+        assert h5td["nested"].requires_grad_().requires_grad is False
+        assert not h5td["nested", "c"].requires_grad
 
     def test_entry_class(self, data):
         _, h5td = data

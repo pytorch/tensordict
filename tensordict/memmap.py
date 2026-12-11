@@ -448,9 +448,19 @@ class MemoryMappedTensor(torch.Tensor):
             shape_numel = shape.numel()
         else:
             shape_numel = torch.Size(shape).numel()
+        if input.is_quantized and shape_numel:
+            # torch cannot map a quantized dtype: torch.frombuffer ends the
+            # process on a view of the result, and torch.from_file raises for
+            # the QuantizedCPU backend (#3759). A quantized tensor with no
+            # elements keeps the error of the empty mapping.
+            raise NotImplementedError(
+                "MemoryMappedTensor.from_tensor does not support a quantized "
+                f"tensor (got {input.dtype}). Map its integer data instead, "
+                "with input.int_repr(), and re-quantize from the mapped data."
+            )
         if filename is None:
-            handler = _FileHandler(input.dtype.itemsize * shape_numel)
             if isinstance(shape, torch.Tensor):
+                handler = _FileHandler(input.dtype.itemsize * shape_numel)
                 offsets_strides = torch._nested_compute_contiguous_strides_offsets(
                     shape
                 )
@@ -463,7 +473,28 @@ class MemoryMappedTensor(torch.Tensor):
                     *offsets_strides,
                 )
             else:
-                result = torch.frombuffer(memoryview(handler.buffer), dtype=input.dtype)
+                # torch.frombuffer crashes on a quantized dtype of 1 element
+                if shape_numel or input.is_quantized:
+                    handler = _FileHandler(input.dtype.itemsize * shape_numel)
+                    result = torch.frombuffer(
+                        memoryview(handler.buffer), dtype=input.dtype
+                    )
+                else:
+                    # mmap cannot map 0 bytes: a tensor with no elements maps one
+                    # element and views none of it
+                    handler = _FileHandler(input.dtype.itemsize)
+                    try:
+                        result = torch.frombuffer(
+                            memoryview(handler.buffer), dtype=input.dtype
+                        )[:0]
+                        if copy_data:
+                            result.view(shape).copy_(input)
+                        else:
+                            result.view(shape)
+                    except Exception:
+                        # an invalid call raises what mapping 0 bytes raises
+                        _FileHandler(0)
+                        raise
                 result = result.view(shape)
             result = cls(result)
         else:
@@ -1170,6 +1201,16 @@ class MemoryMappedTensor(torch.Tensor):
             )
         else:
             shape = torch.Size(shape)
+            if 0 in shape and out.numel() == 1:
+                # the handler of a tensor with no elements maps one element
+                try:
+                    empty = torch.reshape(out[:0], shape)
+                    if index is not None:
+                        empty[index]
+                    out = out[:0]
+                except Exception:
+                    # an invalid shape or index raises as one element does
+                    pass
             out = torch.reshape(out, shape)
 
         if index is not None:
@@ -1313,7 +1354,10 @@ class MemoryMappedTensor(torch.Tensor):
             return tensor
         tensor = MemoryMappedTensor(tensor)
         tensor._handler = getattr(self, "_handler", None)
-        tensor.filename = getattr(self, "_filename", None)
+        filename = getattr(self, "_filename", None)
+        if filename is not None:
+            # Already what the filename setter stores: skip its pathlib call
+            tensor._filename = filename
         tensor._mode = self._mode
         tensor._index = item
         tensor._index_chain = (self._index_chain, item)
@@ -1444,6 +1488,11 @@ else:
                 os.unlink(name)
                 util.Finalize(self, os.close, (self.fd,))
                 os.ftruncate(self.fd, size)
+            else:
+                # A descriptor received from another process (_rebuild_handler)
+                # belongs to this handler too. The buffer keeps its own
+                # duplicate, so the mapping does not need this one.
+                util.Finalize(self, os.close, (self.fd,))
             self.buffer = mmap.mmap(self.fd, self.size)
 
         def _choose_dir(self, size):
