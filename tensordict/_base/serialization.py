@@ -905,12 +905,14 @@ class _Serialization:
                 ``use_buffer=False``, an existing file that is not empty is
                 replaced by a new file, and the tensordicts that map the old
                 file keep their data; its disk space is freed once none of
-                them maps it. With ``use_buffer=True``, or on Windows while the
-                file is open (for example mapped by a tensordict), the file
-                is written in place. Without a buffer, the tensordicts that
-                map it then see the new bytes, and a larger file keeps its
-                size, with the metadata at its end. Defaults to ``None``,
-                which keeps the storage in memory.
+                them maps it. If it cannot be replaced, as in a directory
+                that is not writable, or on Windows while the file is open
+                (for example mapped by a tensordict), the file is written in
+                place. Without a buffer, the tensordicts that map it then see
+                the new bytes, and a larger file keeps its size, with the
+                metadata at its end. For ``use_buffer=True``, see
+                ``use_buffer``. Defaults to ``None``, which keeps the storage
+                in memory.
 
         Keyword Args:
             num_threads (int, optional): the number of threads that copy the
@@ -939,7 +941,16 @@ class _Serialization:
                 the leaves are copied into a buffer in shared memory, which is
                 written to the file at the end. This can be faster on a remote
                 file system (for example NFS). In-place writes into the leaves
-                then do not reach the file. Defaults to ``False``.
+                then do not reach the file. A save smaller than the existing
+                file replaces it by a new one, as with ``use_buffer=False``
+                (see ``filename``), unless the file's owner bits lack read or
+                write. Any other save, or one that cannot replace the file,
+                truncates the file before it writes it, so a tensordict or
+                process that maps the file may fault while the save runs,
+                and after it if the save shrank the file; after a save that
+                does not shrink the file, whether the tensordicts that map it
+                read the new data depends on the platform. Defaults to
+                ``False``.
             share_memory (bool, optional): if ``True``, the storage is placed
                 in shared memory. Defaults to ``False``.
             pin_memory (bool, optional): if ``True``, the storage is placed in
@@ -1497,8 +1508,24 @@ class _Serialization:
         result.lock_()
         if filename is not None:
             if use_buffer:
+                # #3699: open(..., "w+b") truncates the file under the
+                # tensordicts and processes that map it, and after a save
+                # that shrinks it their next read past the new end is a bus
+                # error: replace the file first, unless the caller could not
+                # write or read the replacement, which has the old mode
+                buffer = total_storage._handler.buffer
+                try:
+                    old = os.stat(filename)
+                except OSError:
+                    old = None
+                if (
+                    old is not None
+                    and len(buffer) < old.st_size
+                    and old.st_mode & 0o600 == 0o600
+                ):
+                    _replace_existing_file(filename)
                 with open(filename, "w+b") as f:
-                    f.write(total_storage._handler.buffer)
+                    f.write(buffer)
             result._consolidated["filename"] = Path(filename).resolve()
             result._consolidated["file_id"] = (
                 file_id if inplace_filesize else _file_id(filename)
