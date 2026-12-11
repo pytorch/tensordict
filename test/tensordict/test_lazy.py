@@ -129,6 +129,10 @@ class _NestedGetTC(TensorClass):
     a: torch.Tensor
 
 
+class _InplaceTyped(TypedTensorDict):
+    a: torch.Tensor
+
+
 def _nested_get_member(i, batch=4):
     g = torch.Generator().manual_seed(i)
     return TensorDict(
@@ -2632,6 +2636,29 @@ class TestLazyStackedTensorDict:
             assert leaf.shape == value.shape
             if target != "meta":
                 assert (leaf == value).all()
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_consolidate_inplace_lazy_stack_typed_members(self, nested):
+        # #3702: lock_() does not reach a TypedTensorDict, so after the call the
+        # stack could be written and its record would no longer match. The
+        # call keeps returning a new stack that holds the record.
+        def member(i):
+            typed = _InplaceTyped(a=torch.full((3,), float(i)))
+            return TensorDict(m=typed) if nested else typed
+
+        stack = lazy_stack([member(0), member(1)])
+        key = ("m", "a") if nested else "a"
+        result = stack.consolidate(inplace=True)
+        assert result is not stack
+        assert result.is_consolidated()
+        assert not stack.is_consolidated()
+        assert all(
+            a is b for a, b in zip(result.tensordicts, stack.tensordicts, strict=True)
+        )
+        stack.tensordicts[0].set(key, torch.full((3,), 9.0))
+        restored = pickle.loads(pickle.dumps(stack))
+        assert (restored.tensordicts[0].get(key) == 9).all()
+        assert (restored.tensordicts[1].get(key) == 1).all()
 
     def test_inplace_lazy_stack_unchanged_calls(self):
         # #3702: the calls that the fix leaves as they were
