@@ -57,6 +57,7 @@ from tensordict.nn import (
     TensorDictModuleBase,
     TensorDictParams,
     TensorDictSequential,
+    WrapModule,
 )
 from tensordict.nn.common import TensorDictModule, TensorDictModuleWrapper
 from tensordict.nn.distributions import (
@@ -723,6 +724,26 @@ class TestTDModule:
         assert c.out_keys == ["e", "f", ("g", "h")]
         c.out_keys = [("e1",), ("f1",), ("g1", "h1")]
         assert c.out_keys == ["e1", "f1", ("g1", "h1")]
+
+    def test_class_level_keys_not_shared(self):
+        # #3804: the instances of a class with class-level in_keys and
+        # out_keys each get their own lists.
+        class MyModule(TensorDictModuleBase):
+            in_keys = ["a", ("b", ("c",))]
+            out_keys = ["d"]
+
+            def forward(self, tensordict):
+                return tensordict
+
+        a, b = MyModule(), MyModule()
+        a.in_keys.append("x")
+        a.out_keys += ["y"]
+        assert a.in_keys == ["a", ("b", "c"), "x"]
+        assert a.out_keys == a.out_keys_source == ["d", "y"]
+        for module in (b, MyModule()):
+            assert module.in_keys == ["a", ("b", "c")]
+            assert module.out_keys == module.out_keys_source == ["d"]
+            assert module.out_keys is module.out_keys_source
 
     @pytest.mark.parametrize("args", [True, False])
     def test_input_keys(self, args):
@@ -2140,6 +2161,34 @@ class TestTDSequence:
         stack = make_stack().lock_()
         out = TensorDictSequential(no_outputs, partial_tolerant=True)(stack)
         assert set(out.tensordicts[0].keys()) == {"a"}
+
+    def test_wrapmodule_keys_not_shared(self):
+        # #3804: the WrapModule objects built without in_keys or out_keys,
+        # such as the ones that a sequence builds around a callable, each get
+        # their own lists.
+        a = WrapModule(lambda td: td)
+        a.in_keys.append("x")
+        a.out_keys += ["y"]
+        assert a.in_keys == ["x"]
+        assert a.out_keys == ["y"]
+        b = WrapModule(lambda td: td)
+        assert b.in_keys == [] and b.out_keys == []
+        seq = TensorDictSequential(lambda td: td)
+        assert seq.in_keys == [] and seq.out_keys == []
+        assert seq[0].in_keys == [] and seq[0].out_keys == []
+
+        # A subclass keeps its class-level keys as the default.
+        class MyWrap(WrapModule):
+            in_keys = ["obs"]
+            out_keys = [("next", ("obs",))]
+
+        c = MyWrap(lambda td: td)
+        c.in_keys.append("x")
+        c.out_keys.append("y")
+        d = MyWrap(lambda td: td)
+        assert d.in_keys == ["obs"]
+        assert d.out_keys == [("next", "obs")]
+        assert MyWrap(lambda td: td, in_keys=["z"]).in_keys == ["z"]
 
     def test_ordered_dict(self):
         linear = nn.Linear(3, 4)
