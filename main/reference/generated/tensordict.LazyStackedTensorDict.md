@@ -79,13 +79,15 @@ tensordicts are stacked. It must be between `-td.ndim - 1` and
 a callable to execute after [`get()`](tensordict.TensorDictBase.get.html#tensordict.TensorDictBase.get).
 
 Deprecated since version 0.15: `hook_out` belongs to the [`vmap()`](https://docs.pytorch.org/docs/stable/generated/torch.vmap.html#torch.vmap) support of lazy
-stacks and has no replacement.
+stacks and has no replacement. This argument will be removed
+in TensorDict 0.17.
 - **hook_in** (*Callable**,**optional*) - 
 
 a callable to execute before [`set()`](tensordict.TensorDictBase.set.html#tensordict.TensorDictBase.set).
 
 Deprecated since version 0.15: `hook_in` belongs to the [`vmap()`](https://docs.pytorch.org/docs/stable/generated/torch.vmap.html#torch.vmap) support of lazy
-stacks and has no replacement.
+stacks and has no replacement. This argument will be removed
+in TensorDict 0.17.
 - **batch_size** ([*Size*](https://docs.pytorch.org/docs/stable/size.html#torch.Size)*or*[*list*](https://docs.python.org/3/builtins/stdtypes.html#list)*of*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - if no tensordict is
 given, the batch size of the stacked tensordicts: the empty stack
 has a `batch_size` with `0` at `stack_dim`. If tensordicts
@@ -322,7 +324,8 @@ get_nestedtensor(*key: [NestedKey](tensordict.NestedKey.html#tensordict.NestedKe
 
 Returns an entry of the lazy stack as a nested tensor.
 
-Deprecated since version 0.15: Use `get(key, as_nested_tensor=True)` instead. It differs in three
+Deprecated since version 0.15: This method will be removed in TensorDict 0.17. Use
+`get(key, as_nested_tensor=True)` instead. It differs in three
 ways: it builds a `torch.jagged` nested tensor unless you pass
 `layout=torch.strided`, whereas this method builds a
 `torch.strided` one by default; when a tensor `default` is
@@ -367,14 +370,16 @@ Examples
 The callable that the lazy stack applies to the values it writes.
 
 Deprecated since version 0.15: `hook_in` belongs to the [`vmap()`](https://docs.pytorch.org/docs/stable/generated/torch.vmap.html#torch.vmap) support of lazy
-stacks and has no replacement.
+stacks and has no replacement. This property will be removed in
+TensorDict 0.17.
 
 *property*hook_out*: [Callable](https://docs.python.org/3/library/typing.html#typing.Callable) | [None](https://docs.python.org/3/builtins/constants.html#None)*
 
 The callable that the lazy stack applies to the values it returns.
 
 Deprecated since version 0.15: `hook_out` belongs to the [`vmap()`](https://docs.pytorch.org/docs/stable/generated/torch.vmap.html#torch.vmap) support of lazy
-stacks and has no replacement.
+stacks and has no replacement. This property will be removed in
+TensorDict 0.17.
 
 insert(*index: [int](https://docs.python.org/3/builtins/functions.html#int)*, *tensordict: T*) → [None](https://docs.python.org/3/builtins/constants.html#None)
 

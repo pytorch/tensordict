@@ -213,11 +213,11 @@ different from `TensorClass["frozen"]`, where attribute assignment raises
 
 `"autocast"`, `"nocast"`, `"tensor_only"`
 
-Deprecated in 0.15, to be removed in 0.17. The class accepts them with the
-syntax of `TensorClass`, and subclasses inherit them. They have no effect:
-a `TypedTensorDict` stores values as a `TensorDict` does. For example,
-`x=1` is stored as a tensor even with `"nocast"`. Each of them emits a
-`DeprecationWarning`. If you need them, use `TensorClass`.
+Deprecated in 0.15, to be removed in TensorDict 0.17. The class accepts them
+with the syntax of `TensorClass`, and subclasses inherit them. They have no
+effect: a `TypedTensorDict` stores values as a `TensorDict` does. For
+example, `x=1` is stored as a tensor even with `"nocast"`. Each of them
+emits a `DeprecationWarning`. If you need them, use `TensorClass`.
 
 A subclass of a `"frozen"` class is also frozen.
 

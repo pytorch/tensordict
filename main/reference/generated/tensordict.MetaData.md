@@ -68,7 +68,8 @@ TypeError: Expected data of type str, got int
 
 Returns the fields of the tensorclass.
 
-Deprecated since version 0.15: Use `dataclasses.fields(cls)` instead. It returns the same tuple of
+Deprecated since version 0.15: This method will be removed in TensorDict 0.17. Use
+`dataclasses.fields(cls)` instead. It returns the same tuple of
 [`dataclasses.Field`](https://docs.python.org/3/library/dataclasses.html#dataclasses.Field) objects.
 
 from_module(*as_module: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*, *lock: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*, *use_state_dict: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*, *filter_empty: [bool](https://docs.python.org/3/builtins/functions.html#bool) = True*)

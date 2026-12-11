@@ -233,7 +233,8 @@ MemoryMappedTensor([[0, 1, 2],
 
 Rebuilds a MemoryMappedTensor from a shared-memory handler.
 
-Deprecated since version 0.15: The handler is private, and this method has no replacement.
+Deprecated since version 0.15: This method will be removed in TensorDict 0.17. The handler is
+private, and the method has no replacement.
 
 Parameters:
 
@@ -432,7 +433,8 @@ MemoryMappedTensor([7, 7, 7])
 
 The index of this tensor in the tensor that it was built from.
 
-Deprecated since version 0.15: This is internal to pickling and has no replacement.
+Deprecated since version 0.15: This is internal to pickling and has no replacement. This
+property will be removed in TensorDict 0.17.
 
 *classmethod*ones(**size*, *dtype=None*, *device=None*, *filename=None*, *existsok: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*)
 
@@ -499,7 +501,8 @@ MemoryMappedTensor([1., 1., 1.])
 
 The shape of the tensor that this tensor was built from.
 
-Deprecated since version 0.15: This is internal to pickling and has no replacement.
+Deprecated since version 0.15: This is internal to pickling and has no replacement. This
+property will be removed in TensorDict 0.17.
 
 split(*split_size*, *dim=0*)
 

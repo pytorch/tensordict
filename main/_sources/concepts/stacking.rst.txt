@@ -159,7 +159,7 @@ If the stacked tensordicts have names, all of these methods keep every name.
    ``permute``, and ``view`` return a regular TensorDict. The legacy lazy
    versions of these operations exist only with
    :func:`~tensordict.set_lazy_legacy` set to ``True``. This mode is deprecated
-   and will be removed in tensordict 0.17.
+   and will be removed in TensorDict 0.17.
 
 Different keys and batch sizes
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

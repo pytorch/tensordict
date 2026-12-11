@@ -195,7 +195,8 @@ torch.Size([3]) tensor([1., 1., 1.])
 
 The keyword arguments that the tensordict passes to the backend when it creates a dataset.
 
-Deprecated since version 0.15: This is internal and has no replacement.
+Deprecated since version 0.15: This is internal and has no replacement. This property will be
+removed in TensorDict 0.17.
 
 ## Tutorials that use `PersistentTensorDict`
 

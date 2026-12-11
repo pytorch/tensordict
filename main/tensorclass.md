@@ -159,8 +159,8 @@ raises `AttributeError`. `set_non_tensor()`, `setdefault()`,
 `create_nested()`, `rename_key_()`, `update()` with a `TensorDict`
 or another tensorclass, and an indexed assignment of a `TensorDict`
 (`data[idx] = td`) still store such a key, and warn with a
-`DeprecationWarning`. Starting with TensorDict 0.17, they raise
-`AttributeError` too.
+`DeprecationWarning`. Storing such a key with them is deprecated and will be
+removed in TensorDict 0.17: they will then raise `AttributeError` too.
 
 To test whether an object is a tensordict or a tensorclass, use
 [`is_tensor_collection()`](reference/generated/tensordict.is_tensor_collection.html#tensordict.is_tensor_collection). `to_tensordict()` returns a copy
