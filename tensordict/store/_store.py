@@ -220,7 +220,7 @@ def _rename_plan(all_keys, old_path, new_path, old_key, new_key):
 class _StoreTDKeysView(_TensorDictKeysView):
     """Keys view for TensorDictStore backed by a Redis key registry."""
 
-    def __iter__(self):
+    def _iter(self):
         td = self.tensordict
         # Get all registered keys from Redis
         all_keys = td._get_all_keys()
@@ -1153,7 +1153,9 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
 
     # ---- Key access / mutation ----
 
-    def _index_tensordict(self, index, new_batch_size=None, names=None):
+    def _index_tensordict(
+        self, index, new_batch_size=None, names=None, list_index=None
+    ):
         """Eagerly fetch all leaf tensors for the given index in a single pipeline.
 
         Overrides the default ``TensorDict._index_tensordict`` (which iterates
@@ -1460,13 +1462,20 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
                 non_blocking=non_blocking,
             )
         elif key[0] in self.keys():
-            return self._get_str(key[0], NO_DEFAULT)._set_tuple(
+            td = self._get_str(key[0], NO_DEFAULT)
+            if not is_tensor_collection(td):
+                # a key that goes through a leaf: same error as TensorDict
+                raise KeyError(
+                    f"The entry {key[0]} is already present in tensordict {self}."
+                )
+            td._set_tuple(
                 key[1:],
                 value,
                 inplace=inplace,
                 validated=validated,
                 non_blocking=non_blocking,
             )
+            return self
         # Direct set with full key path
         key_path = self._full_key_path(_KEY_SEP.join(key))
         if not validated:
@@ -1527,13 +1536,14 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
                 key[0], value, idx, validated=validated, non_blocking=non_blocking
             )
         td = self._get_str(key[0], NO_DEFAULT)
-        return td._set_at_tuple(
+        td._set_at_tuple(
             key[1:], value, idx, validated=validated, non_blocking=non_blocking
         )
+        return self
 
     # ---- Keys / structure ----
 
-    def keys(
+    def keys(  # ty: ignore[invalid-method-override]  # tensordict's own keys view, not a KeysView
         self,
         include_nested: bool = False,
         leaves_only: bool = False,
@@ -1652,6 +1662,37 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
             return TensorDictStore
 
         raise KeyError(f"key {key} not found in {type(self).__name__}")
+
+    # Override: a non-tensor entry reads back as its raw value, which the
+    # per-entry functions of the shape ops and reductions (called with
+    # call_on_nested=True) get as a NonTensorData, as on a TensorDict (#3831).
+    # The named walks of consolidate() are left as they are. A list is passed
+    # as it is: a stack with two or more batch dims also reads back as one.
+    # So is every entry paired with a raw value of another tensordict.
+    def _fast_apply(self, fn, *others, call_on_nested=False, named=False, **kwargs):
+        if call_on_nested and not named:
+            from tensordict.tensorclass import NonTensorData
+
+            batch_size, device, leaf_fn = self.batch_size, self.device, fn
+
+            def wrapped(item, *rest):
+                if (
+                    not isinstance(item, (torch.Tensor, list))
+                    and not _is_tensor_collection(type(item))
+                    and all(
+                        isinstance(other, torch.Tensor)
+                        or _is_tensor_collection(type(other))
+                        for other in rest
+                    )
+                ):
+                    item = NonTensorData(item, batch_size=batch_size, device=device)
+                return leaf_fn(item, *rest)
+
+            fn = wrapped
+
+        return super()._fast_apply(
+            fn, *others, call_on_nested=call_on_nested, named=named, **kwargs
+        )
 
     # ---- Locking ----
 
@@ -1793,7 +1834,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
                 ).auto_batch_size_(batch_dims=batch_dims)
                 batch_size = input_dict.batch_size
 
-        connect_kwargs = {}
+        connect_kwargs: dict[str, Any] = {}
         if unix_socket_path is not None:
             connect_kwargs["unix_socket_path"] = unix_socket_path
         else:
@@ -1883,7 +1924,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         if device is None:
             device = td.device
 
-        connect_kwargs = {}
+        connect_kwargs: dict[str, Any] = {}
         if unix_socket_path is not None:
             connect_kwargs["unix_socket_path"] = unix_socket_path
         else:

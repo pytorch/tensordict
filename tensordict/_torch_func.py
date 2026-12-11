@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import itertools
 from functools import partial
 from typing import Any, Callable, Sequence, Tuple, TypeVar
 
@@ -15,6 +16,7 @@ from tensordict._lazy import LazyStackedTensorDict
 from tensordict._td import TensorDict
 from tensordict._unbatched import _unbatched_with_batch_size
 from tensordict.base import (
+    _get_eval_frame_callback,
     _is_leaf_nontensor,
     _is_tensor_collection,
     _TD_HANDLED_FUNCTIONS,
@@ -75,7 +77,7 @@ def implements_for_lazy_td(torch_function: Callable) -> Callable[[Callable], Cal
 
 
 @implements_for_td(torch.unbind)
-def _unbind(td: T, *args: Any, **kwargs: Any) -> tuple[T, ...]:
+def _unbind(td: T, *args: Any, **kwargs: Any) -> tuple[TensorDictBase, ...]:
     return td.unbind(*args, **kwargs)
 
 
@@ -189,7 +191,7 @@ def _gather(
     *,
     sparse_grad: bool = False,
     out: T | None = None,
-) -> T:
+) -> TensorDictBase:
     if sparse_grad:
         raise NotImplementedError(
             "sparse_grad=True not implemented for torch.gather(tensordict, ...)"
@@ -393,7 +395,7 @@ def _cat(
     dim: int = 0,
     device: DeviceType | None = None,
     out: T | None = None,
-) -> T:
+) -> TensorDictBase:
     if not len(list_of_tensordicts):
         raise RuntimeError("list_of_tensordicts cannot be empty")
     if any(isinstance(td, LazyStackedTensorDict) for td in list_of_tensordicts) and (
@@ -506,7 +508,7 @@ def _lazy_cat(
     list_of_tensordicts: Sequence[TensorDictBase],
     dim: int = 0,
     out: LazyStackedTensorDict | None = None,
-) -> LazyStackedTensorDict:
+) -> TensorDictBase:
     # why aren't they feeding you?
     if not len(list_of_tensordicts):
         raise RuntimeError("list_of_tensordicts cannot be empty")
@@ -665,7 +667,7 @@ def _stack(
     strict: bool = False,
     contiguous: bool = False,
     maybe_dense_stack: bool | None = None,
-) -> T:
+) -> TensorDictBase:
     if not len(list_of_tensordicts):
         raise RuntimeError("list_of_tensordicts cannot be empty")
     if maybe_dense_stack is None:
@@ -762,6 +764,73 @@ def _stack(
                     # If the number of sub-tensordicts is the same, we can stack them internally
                     # and lazy stack them on the outside.
                     lazy_stack_dim = list_of_tensordicts[0].stack_dim
+                    same_stack_dim = True
+                    # Not under torch.compile, also not in a frame that
+                    # Dynamo runs eagerly: a traced frame reads no other
+                    # input's stack_dim.
+                    if (
+                        not is_compiling()
+                        and _get_eval_frame_callback is not None
+                        and _get_eval_frame_callback() is None
+                    ):
+                        for td in list_of_tensordicts:
+                            if td.stack_dim != lazy_stack_dim:
+                                same_stack_dim = False
+                                break
+                    result = None
+                    if (
+                        not same_stack_dim
+                        and 0 <= dim <= len(batch_size)
+                        and all(
+                            0 <= td.stack_dim < len(batch_size)
+                            for td in list_of_tensordicts
+                        )
+                        and not any(
+                            # A lazy stack comes before its entries and ends
+                            # the scan: reading them would stack them, which
+                            # raises for ragged ones.
+                            isinstance(
+                                getattr(value, "_tensordict", value),
+                                LazyStackedTensorDict,
+                            )
+                            or _pass_through(value)
+                            for td in list_of_tensordicts
+                            for member in td.tensordicts
+                            for value in itertools.chain((member,), member.values(True))
+                        )
+                    ):
+                        # Member i of the first stack pairs with member i of
+                        # another stack only if both are stacked along one
+                        # dim. Otherwise it pairs with slice i of the other
+                        # stack along the first one's stack dim. Members that
+                        # hold lazy stacks or non-tensor data, inputs that
+                        # cannot be stacked densely that way, and compiled
+                        # calls are paired member by member as before.
+                        try:
+                            result = LazyStackedTensorDict(
+                                *[
+                                    _stack(
+                                        list(subtds),
+                                        dim=dim - (dim > lazy_stack_dim),
+                                        maybe_dense_stack=False,
+                                    )
+                                    for subtds in _zip_strict(
+                                        *[
+                                            td.tensordicts
+                                            if td.stack_dim == lazy_stack_dim
+                                            else td.unbind(lazy_stack_dim)
+                                            for td in list_of_tensordicts
+                                        ]
+                                    )
+                                ],
+                                stack_dim=lazy_stack_dim + (dim <= lazy_stack_dim),
+                            )
+                        except Exception:
+                            result = None
+                    if result is not None:
+                        if is_tc:
+                            return clz._from_tensordict(result)
+                        return result
                     if dim <= lazy_stack_dim:
                         lazy_stack_dim += 1
                     else:
@@ -942,7 +1011,7 @@ def _stack(
 @implements_for_td(torch.split)
 def _split(
     td: TensorDict, split_size_or_sections: int | list[int], dim: int = 0
-) -> list[TensorDictBase]:
+) -> tuple[TensorDictBase, ...]:
     return td.split(split_size_or_sections, dim)
 
 
@@ -956,7 +1025,7 @@ def _tensor_split(
     sections: int | None = None,
     indices: Sequence[int] | None = None,
     tensor_indices_or_sections: Tensor | None = None,
-) -> tuple[T, ...]:
+) -> tuple[TensorDictBase, ...]:
     # torch.tensor_split names this argument after its type: sections (int),
     # indices (sequence of ints) or tensor_indices_or_sections (tensor)
     if indices_or_sections is None:
@@ -970,7 +1039,7 @@ def _tensor_split(
 
 
 @implements_for_td(torch.chunk)
-def _chunk(td: T, chunks: int, dim: int = 0) -> tuple[T, ...]:
+def _chunk(td: T, chunks: int, dim: int = 0) -> tuple[TensorDictBase, ...]:
     return td.chunk(chunks, dim)
 
 
@@ -1237,11 +1306,20 @@ def _grad(
         )
 
     if grad_outputs is not None:
-        tup_grad_outputs = tuple(grad_outputs._values_list(True, True))
+        grad_keys, tup_grad_outputs = grad_outputs._items_list(True, True)
     else:
         tup_grad_outputs = None
 
-    tup_outputs = tuple(outputs._values_list(True, True))
+    out_keys, tup_outputs = outputs._items_list(True, True)
+    tup_outputs = tuple(tup_outputs)
+
+    if tup_grad_outputs is not None:
+        # torch pairs grad_outputs with outputs by position: put a grad_outputs
+        # with the keys of outputs in another order into their order (#3619)
+        if grad_keys != out_keys and set(grad_keys) == set(out_keys):
+            source = dict(zip(grad_keys, tup_grad_outputs))
+            tup_grad_outputs = [source[key] for key in out_keys]
+        tup_grad_outputs = tuple(tup_grad_outputs)
 
     keys, all_inputs_raw = inputs._items_list(True, True)
 

@@ -7,8 +7,11 @@ import contextlib
 import dataclasses
 import importlib.util
 import inspect
+import io
 import platform
+import re
 import sys
+import textwrap
 import warnings
 import weakref
 from pathlib import Path
@@ -16,6 +19,7 @@ from typing import Any, Callable
 
 import numpy as np
 import pytest
+import tensordict.base
 import torch
 from _utils_internal import is_npu_available, legacy_lazy_mode
 from packaging import version
@@ -61,6 +65,8 @@ from tensordict.tensorclass import TensorClass
 from tensordict.utils import (
     _unravel_key_to_tuple,
     _unravel_keys,
+    expand_as_right,
+    isin,
     unravel_key,
     unravel_key_list,
 )
@@ -390,6 +396,229 @@ def test_lazy_softmax_ragged_compiles():
         torch.testing.assert_close(member["a"], expected["a"].softmax(0))
 
 
+@pytest.mark.parametrize("op", ["copy_", "update_"])
+@pytest.mark.parametrize("stack_dim", [0, 1])
+@pytest.mark.parametrize("n", [4, 5])
+def test_lazy_update_reordered_compiles(op, stack_dim, n):
+    # #3518: compiled with inductor, copy_/update_ from the members of the
+    # stack in another order write the right rows into the stack itself; with
+    # 5 members, the middle one is its own source
+    def update(ls):
+        getattr(ls, op)(lazy_stack(ls.tensordicts[::-1], ls.stack_dim))
+        return torch.stack([m["n", "b"][0, 0] for m in ls.tensordicts])
+
+    ls = lazy_stack(
+        [
+            TensorDict(
+                a=torch.full((3,), float(i)),
+                n=TensorDict(b=torch.full((3, 2), float(i)), batch_size=[3]),
+                batch_size=[3],
+            )
+            for i in range(n)
+        ],
+        stack_dim,
+    )
+    ptrs = [m["a"].data_ptr() for m in ls.tensordicts]
+    out = torch.compile(update, fullgraph=True)(ls)
+    expected = [float(i) for i in reversed(range(n))]
+    assert out.tolist() == expected
+    assert [m["a"][0].item() for m in ls.tensordicts] == expected
+    assert [m["n", "b"][0, 0].item() for m in ls.tensordicts] == expected
+    assert [m["a"].data_ptr() for m in ls.tensordicts] == ptrs
+
+
+def test_lazy_update_reordered_ragged_compiles():
+    # #3518: a ragged stack, which cannot be stacked, keeps its route
+    def update(ls):
+        ls.update_(lazy_stack(ls.tensordicts[::-1]))
+        return ls
+
+    ls = lazy_stack(
+        [
+            TensorDict(a=torch.full((2,), float(i)), r=torch.zeros(n))
+            for i, n in enumerate((1, 2, 2, 1))
+        ]
+    )
+    torch.compile(update, fullgraph=True, backend="aot_eager")(ls)
+    assert [m["a"][0].item() for m in ls.tensordicts] == [3.0, 2.0, 1.0, 0.0]
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda ls: ls.update_at_(
+            TensorDict(a=torch.ones(2, 1), batch_size=[2]), (1, slice(0, 2))
+        ),
+        lambda ls: ls.update_at_(
+            TensorDict(a=torch.ones(1), batch_size=[]), (1, slice(None))
+        ),
+        lambda ls: ls.update_at_(
+            TensorDict(a=torch.ones(1, 1), batch_size=[1]),
+            (slice(0, 2), slice(0, 1)),
+        ),
+        lambda ls: ls.set_at_("a", torch.ones(2, 1), (1, slice(0, 2))),
+        lambda ls: ls.set_at_("a", torch.ones(3, 1), (1, slice(None))),
+        lambda ls: ls.set_at_("a", torch.ones(2, 1, 1), (slice(0, 2), slice(0, 1))),
+        lambda ls: ls.__setitem__((1, slice(0, 2)), torch.ones(2, 1)),
+    ],
+    ids=[
+        "update_at_-1,0:2",
+        "update_at_-1,:",
+        "update_at_-0:2,0:1",
+        "set_at_-1,0:2",
+        "set_at_-1,:",
+        "set_at_-0:2,0:1",
+        "setitem_tensor-1,0:2",
+    ],
+)
+def test_lazy_write_at_slice_ragged_dim_compiles(write):
+    # #3527: compiled, update_at_, set_at_ and the setitem of a tensor by a
+    # slice of the ragged dim raised and wrote nothing, where eager mode
+    # writes the rows
+    def make():
+        return lazy_stack(
+            [TensorDict(a=torch.zeros(k, 1), batch_size=[k]) for k in (2, 3, 1)]
+        )
+
+    def rows(ls):
+        return [t.flatten().tolist() for t in ls.get("a", as_list=True)]
+
+    expected = make()
+    write(expected)
+    ls = make()
+    torch.compile(write, fullgraph=True, backend="eager")(ls)
+    assert rows(ls) == rows(expected)
+
+
+def test_lazy_write_at_slice_ragged_dim_compiles_unchanged():
+    # #3527: the other compiled calls on a ragged dim keep their result
+    ls = lazy_stack(
+        [TensorDict(a=torch.zeros(k, 1), batch_size=[k]) for k in (2, 3, 1)]
+    )
+    out = torch.compile(lambda ls: ls[1, 0:2], fullgraph=True, backend="eager")(ls)
+    assert out.batch_size == (2,)
+    value = TensorDict(a=torch.ones(2, 1), batch_size=[2])
+    with pytest.raises(RuntimeError, match="indexed destination"):
+        torch.compile(
+            lambda ls: ls.__setitem__((1, slice(0, 2)), value), backend="eager"
+        )(ls)
+    assert [t.flatten().tolist() for t in ls.get("a", as_list=True)] == [
+        [0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [0.0],
+    ]
+
+
+@pytest.mark.parametrize("source", ["tensorclass", "decorated"])
+@pytest.mark.parametrize("case", ["dense", "ragged_expanded"])
+def test_lazy_update_at_tensorclass_compile_boundary(source, case):
+    # #3561: the eager ragged broadcast of a tensorclass value must leave the
+    # compiled call unchanged (it still needs the leading size-1 dim, #3562)
+    if source == "tensorclass":
+
+        class Value(TensorClass):
+            a: torch.Tensor
+
+    else:
+
+        @tensorclass
+        class Value:
+            a: torch.Tensor
+
+    sizes = (2, 2, 2) if case == "dense" else (2, 3, 1)
+    ls = lazy_stack([TensorDict(a=torch.zeros(n, 2), batch_size=[n]) for n in sizes])
+    value = Value(a=torch.ones(2), batch_size=[])
+    if case == "ragged_expanded":
+        value = value.unsqueeze(0)
+    ptrs = [td["a"].data_ptr() for td in ls.tensordicts]
+    source_leaf = value.a
+
+    def write(ls, value):
+        return ls.update_at_(value, 0)
+
+    compiled = torch.compile(write, fullgraph=True, backend="eager")
+    assert compiled(ls, value) is ls
+
+    for i, td in enumerate(ls.tensordicts):
+        expected = float(i == 0)
+        torch.testing.assert_close(td["a"], torch.full_like(td["a"], expected))
+    assert [td["a"].data_ptr() for td in ls.tensordicts] == ptrs
+    assert value.a is source_leaf
+    torch.testing.assert_close(value.a, torch.ones_like(value.a))
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda ls: ls.update_at_(
+            TensorDict(
+                a=torch.ones(1),
+                n=TensorDict(b=torch.ones(()), batch_size=[]),
+                batch_size=[],
+            ),
+            (1, slice(0, 0)),
+        ),
+        lambda ls: ls.set_at_(
+            "n", TensorDict(b=torch.ones(()), batch_size=[]), (1, slice(0, 0))
+        ),
+        lambda ls: ls.set_at_(
+            "n", TensorDict(b=torch.ones(1), batch_size=[1]), (1, slice(0, 0))
+        ),
+    ],
+    ids=["update_at_", "set_at_", "set_at_-batch1"],
+)
+def test_lazy_write_at_empty_slice_ragged_dim_nested_compiles(write):
+    # #3527: compiled, a nested value at an empty slice of the ragged dim
+    # still writes no rows and returns
+    ls = lazy_stack(
+        [
+            TensorDict(
+                a=torch.zeros(k, 1),
+                n=TensorDict(b=torch.zeros(k), batch_size=[k]),
+                batch_size=[k],
+            )
+            for k in (2, 3, 1)
+        ]
+    )
+    torch.compile(write, fullgraph=True, backend="eager")(ls)
+    assert [m["a"].flatten().tolist() for m in ls.tensordicts] == [
+        [0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [0.0],
+    ]
+    assert [m["n", "b"].tolist() for m in ls.tensordicts] == [
+        [0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [0.0],
+    ]
+
+
+@pytest.mark.parametrize("fullgraph", [True, False])
+def test_lazy_set_at_non_tensor_empty_slice_ragged_dim_compiles(fullgraph):
+    # #3527: compiled, set_at_ of a non-tensor value at an empty slice of the
+    # ragged dim still writes no rows and returns
+    ls = lazy_stack(
+        [
+            TensorDict(
+                a=torch.zeros(k, 1),
+                s=NonTensorData("z", batch_size=[k]),
+                batch_size=[k],
+            )
+            for k in (2, 3, 1)
+        ]
+    )
+    torch.compile(
+        lambda ls: ls.set_at_("s", "x", (1, slice(0, 0))),
+        fullgraph=fullgraph,
+        backend="eager",
+    )(ls)
+    assert [t.tolist() for t in ls.get("s", as_list=True)] == [
+        ["z", "z"],
+        ["z", "z", "z"],
+        ["z"],
+    ]
+
+
 @pytest.mark.parametrize(
     "name", ["td == 0", "td != td", "td ^ True", "td.all(0)", "td.where(mask, 0)"]
 )
@@ -424,6 +653,62 @@ def test_comparison_tensor_fullgraph():
     other = torch.ones(4)
     result = torch.compile(fn, fullgraph=True, backend="eager")(td, other)
     assert (result == fn(td, other)).all()
+
+
+def _expand_as_right_before_3609(tensor, dest):
+    # the body of expand_as_right before #3609, without the error texts
+    if dest.ndimension() < tensor.ndimension():
+        raise RuntimeError
+    if any(
+        tensor.shape[i] != dest.shape[i] and tensor.shape[i] != 1
+        for i in range(tensor.ndimension())
+    ):
+        raise RuntimeError
+    for _ in range(dest.ndimension() - tensor.ndimension()):
+        tensor = tensor.unsqueeze(-1)
+    return tensor.expand(dest.shape)
+
+
+@pytest.mark.parametrize("dynamic", [None, True])
+def test_expand_as_right_compiled_graphs(dynamic):
+    # #3609: compiled, expand_as_right traces the graphs of its earlier body, also
+    # once the batch dim is dynamic and a new key puts a leaf with a static shape
+    # in front (a shape read before the check gave that leaf a runtime size)
+    def graphs(expand):
+        torch._dynamo.reset()
+        backend = EagerAndRecordGraphs()
+        fn = torch.compile(
+            lambda td, mask: [expand(mask, v) for v in td.values()],
+            backend=backend,
+            dynamic=dynamic,
+        )
+        g = torch.Generator().manual_seed(0)
+        for b, keys in [(4, "p"), (6, "p"), (4, "xp"), (5, "xp"), (4, "pq")]:
+            td = TensorDict(
+                {k: torch.randn(b, 3, *(2,) * (k == "q"), generator=g) for k in keys},
+                batch_size=[b],
+            )
+            mask = torch.rand(b, generator=g) < 0.5
+            assert all(
+                (out == old).all()
+                for out, old in zip(
+                    fn(td, mask), [expand_as_right(mask, v) for v in td.values()]
+                )
+            )
+        torch._dynamo.reset()
+        out = []
+        for gm in backend.graphs:
+            # nodes by position: Dynamo may name a value after a local variable
+            index = {n: i for i, n in enumerate(gm.graph.nodes)}
+            out.append(
+                [
+                    (n.op, str(n.target), str(torch.fx.map_arg(n.args, index.get)))
+                    for n in gm.graph.nodes
+                ]
+            )
+        return out
+
+    assert graphs(expand_as_right) == graphs(_expand_as_right_before_3609)
 
 
 _NESTED_DEVICE_CASES = {
@@ -488,6 +773,124 @@ def test_construction_empty_then_full_source(device):
     result = compiled(x, {"a": x, "b": {"c": x}})
     assert set(result.keys(True, True)) == {"a", ("b", "c")}
     assert (result["b", "c"] == x).all()
+
+
+@pytest.mark.parametrize(
+    "call", ["from_tensor", "zeros", "memmap", "memmap_", "memmap_like"]
+)
+def test_empty_anonymous_memmap_compile(call):
+    # #3566: compiled code builds an anonymous memory map of a tensor with no
+    # elements as eager code does, also after a call on a tensor with elements
+    def fn(td):
+        if call == "from_tensor":
+            return MemoryMappedTensor.from_tensor(td["a"])
+        if call == "zeros":
+            return MemoryMappedTensor.zeros(td["a"].shape)
+        return getattr(td, call)()
+
+    compiled = torch.compile(fn, backend="eager")
+    for width in (3, 0, 3):
+        td = TensorDict(a=torch.ones(4, width), batch_size=[4])
+        result = compiled(td.clone())
+        expected = fn(td.clone())
+        if call.startswith("memmap"):
+            assert result.is_memmap()
+            result, expected = result["a"], expected["a"]
+        assert type(result) is type(expected) is MemoryMappedTensor
+        assert result.shape == expected.shape == (4, width)
+        assert result.dtype == expected.dtype
+        assert (result == expected).all()
+
+
+def _index_tensordict_without_shortcut():
+    # TensorDictBase._index_tensordict with its eager shortcut cut out, which
+    # is the loop of the base branch
+    source = textwrap.dedent(inspect.getsource(TensorDictBase._index_tensordict))
+    gate = re.search(r"\n( *)eager = \(\n.*?\n *\)\n", source, re.S)
+    assert gate is not None
+    source = source.replace(gate.group(0), f"\n{gate.group(1)}eager = False\n")
+    namespace = {}
+    code = compile(source, tensordict.base.__file__, "exec")
+    exec(code, vars(tensordict.base), namespace)
+    return namespace["_index_tensordict"]
+
+
+def _index_compile_record():
+    def index(td, i):
+        return td[i]
+
+    mask = torch.tensor([True, False, True, False])
+    cases = {
+        "flat int": (
+            TensorDict(a=torch.zeros(4, 3), b=torch.zeros(4), batch_size=[4]),
+            1,
+        ),
+        "flat slice": (
+            TensorDict({f"x{j}": torch.zeros(4, 3) for j in range(20)}, [4]),
+            slice(1, 3),
+        ),
+        "nested int": (
+            TensorDict(a=torch.zeros(4, 3), s={"b": torch.zeros(4)}, batch_size=[4]),
+            1,
+        ),
+        "nested long": (
+            TensorDict(a=torch.zeros(4, 3), s={"b": torch.zeros(4)}, batch_size=[4]),
+            torch.tensor([0, 2]),
+        ),
+        "param mask": (
+            TensorDict(
+                a=torch.zeros(4, 3),
+                p=torch.nn.Parameter(torch.zeros(4, 2)),
+                batch_size=[4],
+            ),
+            mask,
+        ),
+    }
+    record = {}
+    for name, (td, i) in cases.items():
+        torch._dynamo.reset()
+        out = torch._dynamo.explain(index)(td, i)
+        guards = {
+            re.sub(r"___\d+|_c\d+", "", str(guard).splitlines()[0])
+            for guard in out.out_guards
+        }
+        record[name] = out.graph_count, out.graph_break_count, guards
+    # the bool mask breaks the graph and Dynamo runs _index_tensordict eagerly:
+    # Parameters of new shapes must not make it compile more frames. The
+    # first round in a process compiles one frame more: count the second.
+    for _ in range(2):
+        torch._dynamo.reset()
+        counters.clear()
+        compiled = torch.compile(index)
+        for k in range(1, 4):
+            td = TensorDict(
+                a=torch.zeros(4, 3),
+                p=torch.nn.Parameter(torch.zeros(4, k)),
+                batch_size=[4],
+            )
+            compiled(td, mask)
+    record["frames"] = dict(counters["frames"])
+    torch._dynamo.reset()
+    return record
+
+
+def test_td_index_exact_tensor_shortcut_compiles_as_base(monkeypatch):
+    # #3458: under torch.compile, indexing compiles the graphs, graph breaks,
+    # guards and frames of the loop without the eager shortcut. Reading
+    # is_compiling adds one identity guard where nothing else reads it.
+    shortcut = _index_compile_record()
+    monkeypatch.setattr(
+        TensorDictBase, "_index_tensordict", _index_tensordict_without_shortcut()
+    )
+    base = _index_compile_record()
+    assert shortcut["frames"] == base["frames"]
+    extra = "Name: \"G['__import_tensordict_dot_base'].is_compiling\""
+    for name in base:
+        if name == "frames":
+            continue
+        graphs, breaks, guards = shortcut[name]
+        assert (graphs, breaks) == base[name][:2], name
+        assert guards in (base[name][2], base[name][2] | {extra}), name
 
 
 @pytest.mark.parametrize("mode", [None, "reduce-overhead"])
@@ -660,6 +1063,44 @@ class TestTD:
         data0 = TensorDict({"a": {"b": torch.arange(3)}}, [3])
         data1 = TensorDict({"a": {"b": torch.arange(3)}}, [3])
         assert (stack_tds(data0, data1) == stack_tds_c(data0, data1)).all()
+
+    def test_stack_lazy_stacks_other_stack_dims(self, mode):
+        # #3587: a compiled stack of lazy stacks with different stack dims
+        # pairs their members as before, also where the slices of the second
+        # one along the stack dim of the first cannot be stacked (ragged)
+        def make(ragged):
+            return [
+                lazy_stack(
+                    [
+                        TensorDict(
+                            x=torch.zeros(2),
+                            r=torch.zeros(2, i + 1 if ragged else 1),
+                            batch_size=[2],
+                        )
+                        for i in range(2)
+                    ],
+                    stack_dim,
+                )
+                for stack_dim in (0, 1)
+            ]
+
+        def stack_tds(td0, td1):
+            return torch.stack([td0, td1])
+
+        stack_tds_c = torch.compile(stack_tds, mode=mode)
+        for ragged in (False, True):
+            expected = stack_tds(*make(ragged))
+            result = stack_tds_c(*make(ragged))
+            assert type(result) is LazyStackedTensorDict
+            assert result.stack_dim == expected.stack_dim == 1
+            assert result.batch_size == expected.batch_size == (2, 2, 2)
+            for member, expected_member in zip(
+                result.tensordicts, expected.tensordicts
+            ):
+                assert type(member) is TensorDict
+                assert member.batch_size == expected_member.batch_size
+                assert member["r"].shape == expected_member["r"].shape
+                assert (member["x"] == 0).all()
 
     def test_stack_refine_names_nested(self, mode):
         def stack_and_refine(td0, td1):
@@ -849,6 +1290,23 @@ class TestTD:
         assert isinstance(result, LazyStackedTensorDict)
         assert result.stack_dim == 1
         assert (result == permute(data)).all()
+
+    @pytest.mark.parametrize("dynamic", [None, True])
+    def test_lazy_stack_numel_masked(self, dynamic, mode):
+        # #3442: numel() of a homogeneous stack with an unbacked batch size
+        def f(td, mask):
+            out = td[:, mask]
+            return out["a"].sum() * out.numel()
+
+        data = lazy_stack(
+            [TensorDict(a=torch.arange(4.0) + i, batch_size=[4]) for i in range(3)]
+        )
+        mask = torch.tensor([True, False, True, True])
+        with torch._dynamo.config.patch(
+            capture_dynamic_output_shape_ops=True, capture_scalar_outputs=True
+        ):
+            f_c = torch.compile(f, fullgraph=True, dynamic=dynamic, mode=mode)
+            torch.testing.assert_close(f_c(data, mask), f(data, mask))
 
     @pytest.mark.parametrize("dynamic", [False, True])
     def test_lazy_stack_get_through_leaf_default(self, dynamic, mode):
@@ -1176,6 +1634,34 @@ class TestTD:
             assert clone_c(data)["a", "c"] is not data["a", "c"]
         else:
             assert clone_c(data)["a", "c"] is data["a", "c"]
+
+    def test_clone_device_keeps_negative_zero(self, mode):
+        # #3581: the clone of a tensordict that has a device turned -0.0 into 0.0
+        def clone(td: TensorDict):
+            return td.clone()
+
+        clone_c = torch.compile(clone, fullgraph=True, mode=mode)
+        data = TensorDict(
+            {
+                "f32": torch.tensor([-0.0, 0.0, 1.0]),
+                "a": {
+                    "f64": torch.tensor([0.0, -0.0, 2.0], dtype=torch.float64),
+                    "bool": torch.tensor([True, False, True]),
+                },
+            },
+            batch_size=[3],
+            device="cpu",
+        )
+        for _ in range(2):
+            data_c = clone_c(data)
+            for key, value in data.items(True, True):
+                assert data_c[key] is not value
+                # a copy, not a new tensor over the source's memory
+                assert data_c[key].data_ptr() != value.data_ptr()
+                assert data_c[key].dtype == value.dtype
+                assert (data_c[key] == value).all()
+            assert torch.signbit(data_c["f32"]).tolist() == [True, False, False]
+            assert torch.signbit(data_c["a", "f64"]).tolist() == [False, True, False]
 
     @pytest.mark.parametrize("recurse", [True, False])
     def test_flatten_keys(self, recurse, mode):
@@ -1595,6 +2081,64 @@ class TestTD:
             assert out["a"].dtype == torch.half
             assert out["keep", "b"].dtype == torch.float32
             assert out["ids"].dtype == torch.long
+
+    @pytest.mark.parametrize("fullgraph", [False, True])
+    @pytest.mark.parametrize("dynamic", [None, True])
+    @pytest.mark.parametrize(
+        "dtypes",
+        [
+            (torch.int64,),
+            (torch.float32,),
+            (torch.int64, torch.float32),
+            (torch.float32, torch.int64),
+        ],
+    )
+    def test_consolidate_leaf_size_changes(self, dtypes, dynamic, fullgraph, mode):
+        # #3768: once a leaf size was dynamic, the compiled consolidate()
+        # raised or returned leaves that were truncated or held another
+        # leaf's bytes
+        def consolidate(td):
+            return td.consolidate()
+
+        consolidate_c = torch.compile(
+            consolidate, fullgraph=fullgraph, dynamic=dynamic, mode=mode
+        )
+        for n in (3, 5, 8):
+            td = TensorDict(
+                {
+                    f"k{i}": torch.arange(n, dtype=dtype)
+                    for i, dtype in enumerate(dtypes)
+                }
+            )
+            out = consolidate_c(td)
+            assert out.is_consolidated()
+            assert list(out.keys()) == list(td.keys())
+            for key, value in td.items():
+                torch.testing.assert_close(out[key], value, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("dynamic", [False, None])
+    @pytest.mark.parametrize("lazy", [False, True])
+    def test_consolidate_threads_nested(self, lazy, dynamic, mode):
+        # #3768: the compiled consolidate(num_threads=2) of a nested or lazy
+        # stacked tensordict raised an IndexError on torch 2.11
+        def consolidate(td):
+            return td.consolidate(num_threads=2)
+
+        if lazy:
+            td = LazyStackedTensorDict(
+                TensorDict(a=torch.arange(4)),
+                TensorDict(a=torch.arange(4, 8)),
+                stack_dim=0,
+            )
+        else:
+            td = TensorDict(a=torch.arange(4), b={"c": torch.arange(4.0)})
+        consolidate_c = torch.compile(consolidate, dynamic=dynamic, mode=mode)
+        out = consolidate_c(td)
+        expected = consolidate(td)
+        assert out.is_consolidated()
+        assert list(out.keys(True, True)) == list(expected.keys(True, True))
+        for key, value in expected.items(True, True):
+            torch.testing.assert_close(out[key], value, rtol=0, atol=0)
 
     @pytest.mark.skipif(
         is_npu_available(),
@@ -3162,7 +3706,8 @@ class TestNN:
         torch.testing.assert_close(sample, td["loc"])
         with set_interaction_type(InteractionType.RANDOM):
             sample = prob_mod_c(td.copy())["sample"]
-        assert (sample != td["loc"]).all()
+        # not .all(): about 1 in 17,000 draws of 1000 values holds an exact 0.0
+        assert (sample != td["loc"]).float().mean() > 0.99
         with set_interaction_type(InteractionType.MEAN):
             sample = prob_mod_c(td.copy())["sample"]
         torch.testing.assert_close(sample, td["loc"])
@@ -3183,12 +3728,12 @@ class TestNN:
             torch.testing.assert_close(sample, td["loc"])
             with set_interaction_type(InteractionType.RANDOM, thread_local=True):
                 sample = prob_mod_c(td.copy())["sample"]
-            assert (sample != td["loc"]).all()
+            assert (sample != td["loc"]).float().mean() > 0.99
             sample = prob_mod_c(td.copy())["sample"]
             torch.testing.assert_close(sample, td["loc"])
             with set_interaction_type(InteractionType.RANDOM, thread_local=True):
                 sample = prob_mod_c(td.copy())["sample"]
-            assert (sample != td["loc"]).all()
+            assert (sample != td["loc"]).float().mean() > 0.99
 
     @pytest.mark.parametrize("method", [False, True])
     def test_tdparams_gather(self, mode, method):
@@ -3556,6 +4101,31 @@ class TestExport:
         assert out.batch_size == torch.Size([4, 6])
         torch.testing.assert_close(out["y"], out["x"] * 2)
 
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_export_isin_dynamic_batch_size(self, strict):
+        # #3607: pins that isin exports with both batch sizes dynamic, and that
+        # one program serves short and long references and inputs
+        class Mod(torch.nn.Module):
+            def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+                return isin(
+                    TensorDict(x=x, batch_size=x.shape[0]),
+                    TensorDict(x=y, batch_size=y.shape[0]),
+                    key="x",
+                )
+
+        ep = torch.export.export(
+            Mod(),
+            args=(torch.arange(4) * 3, torch.arange(20)),
+            strict=strict,
+            dynamic_shapes={
+                "x": {0: torch.export.Dim("m")},
+                "y": {0: torch.export.Dim("n")},
+            },
+        )
+        for m, n in ((6, 3), (6, 30), (300, 5), (300, 300), (4, 11), (4, 12)):
+            x, y = torch.arange(m) * 3, torch.arange(n)
+            assert ep.module()(x, y).tolist() == torch.isin(x, y).tolist()
+
     class _TDInOutModule(torch.nn.Module):
         def forward(self, td: TensorDict) -> TensorDict:
             return TensorDict(c=td["a"] * 2 + td["b"], batch_size=td.batch_size)
@@ -3637,6 +4207,36 @@ class TestExport:
         out = ep.module()(td)
         assert out.names == ["n"]
         torch.testing.assert_close(out["a"], td["a"])
+
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_export_clone_device_keeps_negative_zero(self, strict):
+        # #3581: a program that clones a tensordict with a device keeps the
+        # -0.0 of its floating leaves, also after it is saved and loaded
+        class Mod(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.td = TensorDict(
+                    x=torch.tensor([-0.0, 0.0, 1.0]),
+                    y=torch.tensor([0.0, -0.0, 2.0], dtype=torch.float64),
+                    batch_size=[3],
+                    device="cpu",
+                )
+
+            def forward(self, a):
+                clone = self.td.clone()
+                return clone["x"] * a, clone["y"] * a
+
+        a = torch.full((3,), 2.0)
+        ep = torch.export.export(Mod(), (a,), strict=strict)
+        buffer = io.BytesIO()
+        torch.export.save(ep, buffer)
+        buffer.seek(0)
+        for module in (ep.module(), torch.export.load(buffer).module()):
+            out_x, out_y = module(a)
+            assert torch.signbit(out_x).tolist() == [True, False, False]
+            assert torch.signbit(out_y).tolist() == [False, True, False]
+            assert out_x.tolist() == [-0.0, 0.0, 2.0]
+            assert out_y.tolist() == [0.0, -0.0, 4.0]
 
     @pytest.mark.parametrize("strict", [False])  # , True])
     def test_export_with_td_params(self, strict):
@@ -4932,6 +5532,37 @@ class TestGuardCount:
         for _ in range(2):
             out, miss = compiled(td)
             torch.testing.assert_close(out, torch.ones(3))
+            assert miss is None
+        assert counter.frame_count == 1, f"Recompilation: {counter.frame_count} frames"
+
+    def test_lazy_stack_get_leaf_no_recompile(self):
+        # #3573: eager code stacks the members' entries for a leaf read of a
+        # lazy stack; a compiled read returns the same result and is traced
+        # once
+        def fn(td):
+            return td.get("observation") + 1, td["observation"], td.get("zz", None)
+
+        counter = CompileCounterWithBackend("eager")
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for _ in range(2):
+            td = lazy_stack(
+                [
+                    TensorDict(
+                        {
+                            "observation": torch.randn(3, 4),
+                            "next": {"r": torch.ones(3)},
+                        },
+                        batch_size=[3],
+                    )
+                    for _ in range(4)
+                ]
+            )
+            out, item, miss = compiled(td)
+            expected = torch.stack([member["observation"] for member in td.tensordicts])
+            assert type(item) is torch.Tensor
+            assert (item == expected).all()
+            assert (item == td.get("observation")).all()
+            assert (out == expected + 1).all()
             assert miss is None
         assert counter.frame_count == 1, f"Recompilation: {counter.frame_count} frames"
 

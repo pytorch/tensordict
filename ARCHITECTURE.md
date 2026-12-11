@@ -225,6 +225,7 @@ is `TensorDictStore`, *lazy store* is `LazyStackedTensorDictStore`,
 | `_masked_fill(mask, value)` | `masked_fill`, without `_masking_on_dense_copy` | return a filled copy; the default fills a clone in place | lazy |
 | `_fill_(key, value)` | `fill_`, and `zero_` with `_fills_without_reading` | fill the entry at the tuple `key`; raise `KeyError` if it is missing | file |
 | `_detach_()` | `detach_`, without `_storage_holds_no_gradients` | detach the leaves in place | sub (raises), lazy, params, typed |
+| `_fast_apply(fn, *others, call_on_nested, named, ...)` | the shape ops, the reductions, `new_*` and the other internal walks over the leaves | apply `fn` without checking its results; with `call_on_nested=True`, hand `fn` each entry, a non-tensor one as a `NonTensorData` | store (not for the `named` walks, a `list` entry, or a raw value in `others`) |
 | `_apply_(fn, *others, **kwargs)` | `apply_` | write the results into the leaves; the default calls `apply(..., inplace=True)` | lazy |
 | `_update_fast(source)` | `update` with default arguments, outside of `torch.compile` | write without the checks and return `True`, or write nothing and return `False` | `TensorDict` |
 | `_update_entries(source, *, clone, inplace, ...)` | `update` | write the entries, after the lock check and the handling of `None`, `self` and `keys_to_update` | sub, lazy, lazy store |
@@ -491,4 +492,14 @@ touches these places:
   tests with `.github/unittest/rl_linux_optdeps/scripts/run_all.sh`. Other
   CI helpers are in `.github/scripts/`.
 - Lint: `.pre-commit-config.yaml`, which runs `scripts/check_rst_titles.py`.
+  - ty: the `ty-ratchet` job in `lint.yml` runs `.github/scripts/ty_ratchet.py`,
+    which fails when a (file, rule) count of ty's diagnostics on
+    `tensordict/` rises above `.github/ty-baseline.json`; counts may fall.
+    Rises of the rules in the script's `REPORT_ONLY` are printed without
+    failing.
+    It runs against the environment pinned in
+    `.github/ty-requirements.txt`, whose header gives the commands to build
+    it locally; then run `python .github/scripts/ty_ratchet.py`. A PR that
+    bumps ty or a pin there reruns the script with `--update` and commits
+    the new baseline.
 - Packaging: `setup.py`, `pyproject.toml` and `version.txt`.

@@ -6,6 +6,7 @@ import contextlib
 import warnings
 
 import numpy as np
+import torch
 from tensordict.utils import (
     _parse_to,
     _user_stacklevel,
@@ -82,6 +83,24 @@ def _reverse_flatten_keys(self, args, kwargs, out):
             return out.unflatten_keys(sep, inplace=True)
         # A key held the separator before the block, so unflatten_keys
         # cannot tell it from a flattened nested key: keep main's result.
+    separator = kwargs.get("separator", sep)
+    if (
+        isinstance(separator, str)
+        and separator
+        and separator != sep
+        # unflatten_keys(sep) restores a flat tensordict whose keys hold no
+        # sep exactly: keep it there
+        and any(not isinstance(key, str) or sep in key for key in out.keys(True))
+        and all(
+            separator.join(parts).split(separator) == list(parts)
+            for parts in (
+                (key,) if isinstance(key, str) else key for key in out.keys(True)
+            )
+        )
+    ):
+        # unflatten_keys undoes the op exactly: every key splits back into
+        # its own parts
+        sep = separator
     if not out.is_locked:
         return out.update(self.unflatten_keys(sep), inplace=False)
     else:
@@ -91,12 +110,146 @@ def _reverse_flatten_keys(self, args, kwargs, out):
 LAST_OP_MAPS["flatten_keys"] = _reverse_flatten_keys
 
 
+def _is_plain_td(td):
+    # A genuine circular import: tensordict.base imports this module before
+    # tensordict._td defines TensorDict.
+    from tensordict._td import TensorDict
+
+    # exact TensorDicts at every depth, so that _get_tuple returns the stored
+    # leaf, and no non-tensor leaf
+    return type(td) is TensorDict and all(
+        isinstance(value, torch.Tensor) or _is_plain_td(value) for value in td.values()
+    )
+
+
+def _is_plain_leaf(tensor, wrapped=False):
+    if not (
+        type(tensor) is torch.Tensor
+        and tensor.layout is torch.strided
+        and not tensor.is_nested
+        and not tensor.is_quantized
+        and not tensor.is_inference()
+        and not tensor.is_meta
+        and not (tensor.requires_grad and torch.is_grad_enabled())
+        # a tensor that a torch.func transform wraps has no storage to compare;
+        # an empty one needs none (#3724). ``wrapped``: a transform is active
+        # and the call is not compiled (Dynamo has no rule for the check)
+        and not (
+            wrapped
+            and tensor.numel()
+            and torch._C._functorch.is_functorch_wrapped_tensor(tensor)
+        )
+    ):
+        return False
+    # no expanded or internally overlapping dims
+    extent = 1
+    for stride, size in sorted(
+        (stride, size)
+        for stride, size in zip(tensor.stride(), tensor.shape)
+        if size > 1
+    ):
+        if stride < extent:
+            return False
+        extent += stride * (size - 1)
+    return True
+
+
+def _storage_range(tensor):
+    storage = tensor.untyped_storage()
+    return storage.data_ptr(), storage.data_ptr() + storage.nbytes()
+
+
+def _unsplit_keys(self, out, separator):
+    """Returns the leaves of ``self`` under the keys of ``out`` they were split from.
+
+    Returns ``None`` unless splitting the keys of ``out`` at ``separator`` gives
+    the keys of ``self`` exactly, one for one, and ``out.update_`` takes every
+    leaf without raising, skipping or warning.
+    """
+    if not (_is_plain_td(self) and _is_plain_td(out)):
+        return None
+    keys = {}
+    for key in out.keys(True, True):
+        key = (key,) if isinstance(key, str) else key
+        # unflatten_keys splits the keys of the root only
+        keys[(*key[0].split(separator), *key[1:])] = key
+    self_keys = {
+        (key,) if isinstance(key, str) else key for key in self.keys(True, True)
+    }
+    if len(keys) != len(self_keys) or set(keys) != self_keys:
+        # the op made two keys of out one, or the block changed the keys
+        return None
+    pairs = []
+    # leaves can be wrapped tensors only under a torch.func transform
+    wrapped = not is_compiling() and torch._C._are_functorch_transforms_active()
+    for split_key, key in keys.items():
+        value = self._get_tuple(split_key, None)
+        dest = out._get_tuple(key, None)
+        # write nothing unless every pair is known to be safe for copy_
+        if not (
+            _is_plain_leaf(value, wrapped)
+            and _is_plain_leaf(dest, wrapped)
+            and value.shape == dest.shape
+            and value.device == dest.device
+            and not (value.is_complex() and not dest.is_complex())
+        ):
+            return None
+        pairs.append((key, value, dest))
+    # update_ copies one leaf at a time, so a value that shares memory with
+    # any entry, or an entry that shares memory with another, could be
+    # overwritten before it is read. Compare the byte ranges of the storages:
+    # from_numpy, from_dlpack or frombuffer can make a storage that starts
+    # inside another. Empty tensors can all have data_ptr 0.
+    ranges = sorted(_storage_range(dest) for _, _, dest in pairs if dest.numel())
+    if any(start < end for (_, end), (start, _) in zip(ranges, ranges[1:])):
+        return None
+    source = self.empty()
+    for key, value, dest in pairs:
+        if value is not dest and value.numel():
+            start, end = _storage_range(value)
+            if any(start < e and s < end for s, e in ranges):
+                return None
+        # a copy read before any write also covers memory that the address
+        # check cannot see shared, such as two mappings of one file
+        source.set(key, value if value is dest else value.clone())
+    return source
+
+
 def _reverse_unflatten_keys(self, args, kwargs, out):
     sep = args[0] if args else KEY_SEPARATOR
+    separator = kwargs.get("separator", sep)
+    if (
+        isinstance(separator, str)
+        and separator
+        and separator != sep
+        and not _changed_in_place(self, out)
+        and all(isinstance(key, str) for key in out.keys(True))
+        # with no key that holds the separator, the op changed nothing and
+        # flatten_keys(sep) restores the keys exactly: keep it there
+        and any(separator in key for key in out.keys(True))
+    ):
+        # flatten_keys undoes the op exactly: no key was nested before it
+        sep = separator
     if not out.is_locked:
         return out.update(self.flatten_keys(sep), inplace=False)
-    else:
-        return out.update_(self.flatten_keys(sep))
+    flat = self.flatten_keys(sep)
+    try:
+        return out.update_(flat)
+    except KeyError:
+        if not (
+            isinstance(separator, str)
+            and separator
+            and separator != sep
+            and not _changed_in_place(self, out)
+        ):
+            raise
+        # #3517: out holds nested keys, which flatten_keys cannot tell from
+        # the keys that the op split. Where the block kept the keys that the
+        # op made, write each leaf back under its key in out.
+        source = _unsplit_keys(self, out, separator)
+        if source is None:
+            raise
+    return out.update_(source)
 
 
 LAST_OP_MAPS["unflatten_keys"] = _reverse_unflatten_keys
@@ -349,9 +502,9 @@ LAST_OP_MAPS["squeeze"] = _reverse_squeeze
 
 
 def _reverse_to_module(self, args, kwargs, out):
-    if out is not None and not is_compiling():
-        from tensordict._base.convert import _restore_module
+    from tensordict._base.convert import _restore_memo, _restore_module
 
+    if out is not None and not is_compiling():
         return _restore_module(self, args, kwargs, out)
     try:
         with (
@@ -359,7 +512,8 @@ def _reverse_to_module(self, args, kwargs, out):
             if not is_compiling() and out is not None
             else contextlib.nullcontext()
         ):
-            return self.to_module(*args, **kwargs, swap_dest=out)
+            memo = _restore_memo(kwargs)
+            return self._to_module(*args, **{**kwargs, "memo": memo}, swap_dest=out)
     except AttributeError:
         # This is a bit unsafe but we assume that out won't have an unlock_() if it's not a TD
         raise RuntimeError(

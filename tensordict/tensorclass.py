@@ -1075,7 +1075,14 @@ def tensorclass(
             ``tensor_only``. Defaults to ``False``.
         frozen (bool, optional): if ``True``, assigning a field raises
             ``dataclasses.FrozenInstanceError``, as with
-            ``@dataclass(frozen=True)``. To block writes on one instance only,
+            ``@dataclass(frozen=True)``. In ``__post_init__``, fill a missing
+            field with ``self.set(name, value)``: ``object.__setattr__``
+            stores the value outside the tensordict, so pickle,
+            ``torch.save`` and ``to_dict()`` drop it. ``__post_init__`` also
+            runs when tensordict rebuilds a locked instance, so call ``set``
+            only when the field is missing, or pass
+            ``skip_post_init_on_rebuild=True`` (see :ref:`tensorclass-frozen`).
+            To block writes on one instance only,
             call ``lock_()`` on it or pass ``lock=True`` to the constructor:
             writes then raise a ``RuntimeError``. Defaults to ``False``.
         nocast (bool, optional): if ``True``, Tensor-compatible types such as
@@ -2761,7 +2768,10 @@ def _init_wrapper(
                             value, check_shape=True, non_blocking=False, key=key
                         )
             else:
-                set_value = type(self).set
+                # A shadow field named set hides the method
+                set_value = (
+                    _set if "set" in type(self).__expected_keys__ else type(self).set
+                )
                 for key, value in kwargs.items():
                     set_value(self, key, value)
             if hasattr(type(self), "__post_init__"):
@@ -3373,7 +3383,11 @@ def _memmap_(
         if executor is None:
             save_metadata()
         else:
-            futures.append(executor.submit(save_metadata))
+            # The worker reads its own copy: a NonTensorData result keeps
+            # _non_tensordict, and its _memmap_ writes to it after this call.
+            futures.append(
+                executor.submit(save_metadata, _non_tensordict=dict(_non_tensordict))
+            )
 
         prefix = prefix / "_tensordict"
     new_futures = []
@@ -3703,11 +3717,17 @@ def _non_tensor_keys(self):
 
 def _copy(self) -> Any:
     """Copies the tensorclass without cloning its tensors, like ``self.copy()``."""
+    if "copy" in type(self).__expected_keys__:
+        # A shadow field named copy hides the method
+        return _wrap_td_method("copy", copy_non_tensor=True)(self)
     return self.copy()
 
 
 def _deepcopy(self, memo: dict[int, Any]) -> Any:
     """Copies the tensorclass and clones its tensors, like ``self.clone()``."""
+    if "clone" in type(self).__expected_keys__:
+        # A shadow field named clone hides the method
+        return _wrap_td_method("clone", copy_non_tensor=True)(self)
     return self.clone()
 
 
@@ -3955,6 +3975,24 @@ def _setattr(self, key: str, value: Any) -> None:
             f"field. Its fields are {sorted(self.__expected_keys__)}."
             f"{_did_you_mean(key, self.__expected_keys__)}"
         )
+    if type(value) is torch.Tensor:
+        # The steps of _set and TensorDict.set for a plain tensor, inlined:
+        # keep them in sync with _set (#3453)
+        cls = type(self)
+        td = __dict__["_tensordict"]
+        if (
+            type(td) is TensorDict
+            and not cls._autocast
+            and cls._is_non_tensor is not True
+            and getattr(cls, "set", None) is _set
+        ):
+            if td._is_locked:
+                raise RuntimeError(_LOCK_ERROR)
+            non_tensordict = __dict__["_non_tensordict"]
+            if key in non_tensordict:
+                del non_tensordict[key]
+            td._set_str(key, value, inplace=False, validated=False)
+            return
     out = self.set(key, value)
     if out is not self:
         raise RuntimeError(
@@ -4401,6 +4439,42 @@ def _update_scalar_fields(self, input_dict: dict, keys_to_update) -> dict:
     return rest
 
 
+def _update_nocast_fields(self, input_dict: dict, keys_to_update) -> dict:
+    """Sets the numbers that ``input_dict`` gives to fields of a ``nocast`` class as ``setattr`` does.
+
+    With a non-empty batch size, the dict path of ``update`` would make a
+    Python number or a NumPy scalar a 0-d tensor that does not fit the batch
+    size. Returns the other entries.
+    """
+    for value in input_dict.values():
+        # np.timedelta64 is an np.number, but takes the dict path (#3512)
+        if isinstance(value, (int, float, np.number, np.bool_)) and not isinstance(
+            value, np.timedelta64
+        ):
+            break
+    else:
+        # no number: the common case, which takes the dict path as it is
+        return input_dict
+    expected_keys = type(self).__expected_keys__
+    selected = (
+        None
+        if keys_to_update is None
+        else {key for key in keys_to_update if len(_unravel_key_to_tuple(key)) == 1}
+    )
+    rest = {}
+    for key, value in input_dict.items():
+        if (
+            isinstance(value, (int, float, np.number, np.bool_))
+            and not isinstance(value, np.timedelta64)
+            and key in expected_keys
+            and (selected is None or key in selected or (key,) in selected)
+        ):
+            _set(self, key, value)
+        else:
+            rest[key] = value
+    return rest
+
+
 def _update(
     self,
     input_dict_or_td: dict[str, CompatibleType] | T | None = None,
@@ -4451,6 +4525,21 @@ def _update(
         ):
             # As setattr does (#1199): these calls raised before
             input_dict_or_td = _update_scalar_fields(
+                self, input_dict_or_td, keys_to_update
+            )
+            if not input_dict_or_td:
+                return self
+        elif (
+            type(self)._nocast
+            and not inplace
+            and not update_batch_size
+            and not ignore_lock
+            and not self._is_non_tensor
+            and self._tensordict.batch_dims
+            and not self._tensordict.is_locked
+        ):
+            # As setattr does on a nocast class: these calls raised before
+            input_dict_or_td = _update_nocast_fields(
                 self, input_dict_or_td, keys_to_update
             )
             if not input_dict_or_td:
@@ -6651,7 +6740,12 @@ class TensorClass(TensorCollection, metaclass=_TensorClassMeta):
     - ``frozen``: assigning a field raises ``FrozenInstanceError``, as with
       ``@dataclass(frozen=True)``. Subclasses of a frozen class are frozen
       too. A frozen class cannot subclass a non-frozen tensorclass: this
-      raises a ``TypeError``.
+      raises a ``TypeError``. In ``__post_init__``, fill a missing field
+      with ``self.set(name, value)``: ``object.__setattr__`` stores the value
+      outside the tensordict, so pickle, ``torch.save`` and ``to_dict()``
+      drop it. ``__post_init__`` also runs when tensordict rebuilds a locked
+      instance, so call ``set`` only when the field is missing, or add
+      ``"skip_post_init_on_rebuild"`` (see :ref:`tensorclass-frozen`).
 
           >>> class Foo(TensorClass["frozen"]):
           ...     x: torch.Tensor
@@ -7410,7 +7504,18 @@ class NonTensorDataBase(TensorClass):
     def share_memory_(self):
         if self._tensordict._is_shared:
             return self
-        with self.unlock_():
+        td = self._tensordict
+        # A locked parent forbids the unlock, and the write needs none: it
+        # goes through __dict__ (#3505). Memmapped data keeps the unlock.
+        in_locked_graph = (
+            td._is_locked
+            and not td._is_memmap
+            and any(
+                parent is not None and parent._is_locked
+                for parent in (ref() for ref in td._lock_parents_weakrefs)
+            )
+        )
+        with contextlib.nullcontext() if in_locked_graph else self.unlock_():
             self.__dict__["_non_tensordict"]["data"] = _share_memory_nontensor(
                 self.data, manager=_mp_manager()
             )
@@ -7719,7 +7824,9 @@ class NonTensorData(NonTensorDataBase):
         """Returns the entry expanded to a new batch size, as :meth:`torch.Tensor.expand` does.
 
         If the batch size changes, the result is a
-        :class:`~tensordict.NonTensorStack` whose elements share the value.
+        :class:`~tensordict.NonTensorStack` whose elements share the value,
+        unless a dimension that changes has size 0: the result is then an
+        empty :class:`~tensordict.NonTensorData`.
         A shape that :meth:`torch.Tensor.expand` rejects (fewer sizes than
         batch dimensions, or a size that differs from a batch dimension that
         is not 1) warns, and the batch size of the result can differ from the
@@ -7740,7 +7847,8 @@ class NonTensorData(NonTensorDataBase):
         shape = _get_shape_from_args(*args, **kwargs)
         if -1 in shape:
             shape = _resolve_expand_shape(shape, self.batch_size)
-        if not _expands_to(self.batch_size, shape):
+        valid = _expands_to(self.batch_size, shape)
+        if not valid:
             warnings.warn(
                 "Expanding a NonTensorData to a shape that torch.Tensor.expand "
                 "rejects does not raise today. Starting with "
@@ -7756,7 +7864,10 @@ class NonTensorData(NonTensorDataBase):
             j = -i - 1
             if i < self.ndim and self.batch_size[j] == s:
                 continue
-            elif i < self.ndim and self.batch_size[j] == 1:
+            if s == 0 and valid and min(shape) >= 0:
+                # torch.cat and torch.stack reject an empty list
+                return self.empty(batch_size=shape)
+            if i < self.ndim and self.batch_size[j] == 1:
                 out = torch.cat([out.copy() for _ in range(s)], j)
             else:
                 out = torch.stack([out.copy() for _ in range(s)])
@@ -8135,7 +8246,7 @@ class TensorAttrs(TensorClass):
             >>> attrs.tgt_dtype, attrs.tgt_shape
             (torch.float32, None)
         """
-        kwargs = {}
+        kwargs: dict[str, Any] = {}
         if "device" in fields:
             kwargs["tgt_device"] = tensor.device
         if "dtype" in fields:
@@ -8716,6 +8827,20 @@ class NonTensorStack(LazyStackedTensorDict):
                 stack_dim=self.stack_dim,
             )
 
+        sources = None
+        # A locked non-inplace update keeps its lock error, raised before any write
+        if isinstance(input_dict_or_td, NonTensorStack) and (
+            inplace or not self.is_locked
+        ):
+            # Check the row count before any row is written or the memmap
+            # folder is removed
+            sources = input_dict_or_td.unbind(self.stack_dim)
+            if len(sources) != len(self.tensordicts):
+                raise ValueError(
+                    f"Cannot update a NonTensorStack with {len(self.tensordicts)} rows "
+                    f"along dim {self.stack_dim} from a NonTensorStack with {len(sources)}."
+                )
+
         memmap = False
         if self._is_memmap and hasattr(self, "_path_to_memmap"):
             if break_on_memmap is None:
@@ -8736,9 +8861,9 @@ class NonTensorStack(LazyStackedTensorDict):
 
         # update content
         if isinstance(input_dict_or_td, NonTensorStack):
-            for leaf_dest, leaf_src in _zip_strict(
-                self.tensordicts, input_dict_or_td.unbind(self.stack_dim)
-            ):
+            if sources is None:
+                sources = input_dict_or_td.unbind(self.stack_dim)
+            for leaf_dest, leaf_src in _zip_strict(self.tensordicts, sources):
                 leaf_dest._update(
                     leaf_src,
                     clone=clone,
@@ -8760,7 +8885,7 @@ class NonTensorStack(LazyStackedTensorDict):
         return self
 
     # Override: an advanced index copies the entries, as it does for tensors.
-    def __getitem__(self, index: IndexType) -> NonTensorStack | NonTensorDataBase | Any:
+    def __getitem__(self, index: IndexType) -> NonTensorStack | NonTensorDataBase | Any:  # ty: ignore[invalid-method-override]  # an int index returns the element
         cls = type(index)
         if cls is not int and cls is not slice:
             # perf: a 1-D index tensor, array or list (or a 1-tuple of one,
