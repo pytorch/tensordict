@@ -2159,6 +2159,28 @@ class TestTD:
         for key, value in expected.items(True, True):
             torch.testing.assert_close(out[key], value, rtol=0, atol=0)
 
+    @pytest.mark.parametrize("op", ["rename_", "refine_names"])
+    def test_consolidated_names_no_recompile(self, op, mode):
+        # #3860: updating the record of consolidate() in these ops must not
+        # recompile once per distinct non-tensor string under compile
+        def fn(td):
+            getattr(td, op)("a")
+            return td["x"] + 1
+
+        torch._dynamo.reset_code_caches()
+        cnt = CompileCounterWithBackend("eager")
+        if mode is None:
+            fn_c = torch.compile(fn, fullgraph=True, backend=cnt)
+        else:
+            fn_c = torch.compile(fn, fullgraph=True, mode=mode)
+        for i in range(10):
+            td = TensorDict(
+                x=torch.zeros(2, 3), s=f"str{i}", batch_size=[2], device="cpu"
+            ).consolidate()
+            torch.testing.assert_close(fn_c(td), torch.ones(2, 3))
+        if mode is None:
+            assert cnt.frame_count == 1
+
     @pytest.mark.skipif(
         is_npu_available(),
         reason="torch.device in torch.compile is not supported on NPU currently.",
