@@ -366,8 +366,16 @@ def _has_exclusive_keys(td: LazyStackedTensorDict) -> bool:
 
 
 def _wrap_typed_entries(source: TensorDictBase, result: TensorDictBase) -> None:
-    """Wraps each entry of ``result`` whose counterpart in ``source`` is a TypedTensorDict in that class, in place."""
-    for key, value in source.items():
+    """Wraps each entry of ``result`` whose counterpart in ``source`` is a TypedTensorDict in that class, in place.
+
+    Only a ``TensorDict`` source is walked, through its own dict of entries, which
+    reads no leaf: ``items()`` of a lazy stack stacks every leaf (and raises for
+    ragged ones), and that of a file reads every dataset. Neither holds a
+    TypedTensorDict entry.
+    """
+    if not isinstance(source, TensorDict):
+        return
+    for key, value in source._tensordict.items():
         if isinstance(value, TypedTensorDict):
             loaded = result._get_str(key, None)
             if loaded is not None:

@@ -855,6 +855,28 @@ class TestTensorDictOps:
             assert isinstance(out._source, LazyStackedTensorDict)
             assert out.z.shape == (3,)
 
+    @pytest.mark.parametrize("method", ["memmap", "save", "dumps", "memmap_like"])
+    def test_archive_write_of_ragged_lazy_source_keeps_class(self, tmp_path, method):
+        # #3324: the walk for nested typed entries must not stack the leaves of
+        # a lazy source, which raises for ragged ones once the archive is written
+        deep = _ArchiveDeep.from_tensordict(
+            lazy_stack([TensorDict(z=torch.full((i + 1,), float(i))) for i in range(3)])
+        )
+        out = getattr(deep, method)(tmp_path / "deep.tdz")
+        assert type(out) is _ArchiveDeep
+        assert isinstance(out._source, LazyStackedTensorDict)
+        assert [member["z"].shape for member in out._source.tensordicts] == [
+            (1,),
+            (2,),
+            (3,),
+        ]
+        # the same source as a nested field of a TensorDict-backed class
+        inner = _ArchiveInner(y=torch.zeros(3), deep=deep, batch_size=[3])
+        out = getattr(inner, method)(tmp_path / "inner.tdz")
+        assert type(out) is _ArchiveInner
+        assert type(out.deep) is _ArchiveDeep
+        assert isinstance(out.deep._source, LazyStackedTensorDict)
+
     @pytest.mark.parametrize("method", ["memmap", "save", "memmap_like"])
     @pytest.mark.parametrize("suffix", ["", ".tdz"])
     def test_load_memmap_of_typed_write_is_tensordict(self, tmp_path, method, suffix):
