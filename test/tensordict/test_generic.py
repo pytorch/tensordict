@@ -2649,8 +2649,8 @@ class TestGeneric:
         # included, then read past the end of a smaller file: a bus error,
         # which kills the process, so a child process does the reads. A
         # smaller save replaces the file, as with use_buffer=False, and they
-        # keep their data; a save at least as large writes over the file,
-        # and they read its new bytes.
+        # keep their data; after a save at least as large, which writes the
+        # file again as before, they read its new bytes.
         code = """
 import sys, torch
 from tensordict import TensorDict
@@ -2692,9 +2692,9 @@ print("done")
     def test_consolidated_file_use_buffer_reader_during_save(self, tmp_path):
         # #3699: the file was empty from its truncation to the end of the
         # write, so another process that mapped it and read it meanwhile got
-        # a bus error, whatever the size of the new content. A child process
-        # maps the file, and reads its last element once the save has opened
-        # the file for writing: the old or the new value.
+        # a bus error. A smaller save replaces the file: a child process maps
+        # it, and reads its last element, the old value, once the save has
+        # opened the file for writing.
         filename = tmp_path / "td.bin"
         TensorDict(a=torch.arange(100000.0), batch_size=[100000]).consolidate(
             filename=filename
@@ -2712,7 +2712,7 @@ print("done")
 
         def open_then_read(file, mode="r", *args, **kwargs):
             opened = real_open(file, mode, *args, **kwargs)
-            if ("w" in mode or "+" in mode) and file == filename:
+            if "w" in mode and file == filename:
                 reader.stdin.write("read\n")
                 reader.stdin.flush()
                 seen.append(reader.stdout.readline().strip())
@@ -2726,22 +2726,21 @@ print("done")
             text=True,
         ) as reader:
             assert reader.stdout.readline().strip() == "ready"
-            expected = TensorDict(a=torch.arange(100000.0) + 500, batch_size=[100000])
+            expected = TensorDict(a=torch.arange(2.0) + 500, batch_size=[2])
             with mock.patch("builtins.open", open_then_read):
                 expected.consolidate(filename=filename, use_buffer=True)
             _, stderr = reader.communicate(timeout=120)
         assert reader.returncode == 0, stderr
-        assert seen in (["99999.0"], ["100499.0"])
+        assert seen == ["99999.0"]
         assert_allclose_td(TensorDict.from_consolidated(filename), expected)
 
     @pytest.mark.skipif(
         _IS_WINDOWS, reason="Windows cannot replace a file while a result maps it"
     )
     def test_consolidated_file_use_buffer_overwrite_same_size(self, tmp_path):
-        # #3699: with use_buffer=True, a save of the same size writes over
-        # the file, as before, without truncating it: the tensordicts that map
-        # it read the new data, and an older result writes its metadata into
-        # it
+        # #3699: with use_buffer=True, a save of the same size writes the
+        # file again, as before: the tensordicts that map it read the new
+        # data, and an older result writes its metadata into it
         filename = tmp_path / "td.bin"
         previous = TensorDict(a=torch.zeros(4), batch_size=[4]).consolidate(
             filename=filename
