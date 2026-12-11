@@ -13,6 +13,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from copy import copy
 from functools import wraps
+from itertools import islice
 from pathlib import Path
 from typing import (
     Any,
@@ -46,6 +47,8 @@ from tensordict.base import (
     T,
     TensorDictBase,
 )
+from tensordict.persistent import PersistentTensorDict
+from tensordict.store import TensorDictStore
 from tensordict.utils import (
     _BufferLegacy,
     _erase_cache_first,
@@ -64,7 +67,7 @@ from tensordict.utils import (
 )
 from torch import multiprocessing as mp, nn, Tensor
 from torch.compiler import is_compiling, is_dynamo_compiling
-from torch.nn.parameter import Buffer
+from torch.nn.parameter import Buffer, Parameter
 from torch.utils._pytree import tree_map
 
 if TYPE_CHECKING:
@@ -300,10 +303,24 @@ def _carry_over(func):
 def _apply_on_data(func):
     @wraps(func)
     def new_func(self, *args, **kwargs):  # type: ignore[misc]
-        getattr(self.data, func.__name__)(*args, **kwargs)
+        data = self.data
+        getattr(data, func.__name__)(*args, **kwargs)
+        if self._param_td._reads_return_copies:
+            _write_back_data(self._param_td, data, func.__name__)
         return self
 
     return new_func
+
+
+def _write_back_data(param_td, data, name):
+    # data holds copies of a file or a store: write its tensor leaves back
+    # after the method ran on it. Other types that read copies, such as a
+    # lazy stack or a wrapper of a file, are left as they are.
+    if (
+        type(param_td) in (PersistentTensorDict, TensorDictStore)
+        and not param_td._storage_is_read_only()
+    ):
+        param_td._write_back(*data._items_list(True, True), name)
 
 
 def _data_and_non_tensor(value):
@@ -346,6 +363,60 @@ def _raise_if_entry_missing(td, key):
         td = entry
 
 
+def _node_at(root, path, nodes, owners):
+    # The tensordict at path under root, for load_state_dict(assign=True),
+    # walked from the deepest tensordict on the path that nodes holds: one
+    # _get_str per tensordict, not one per leaf and level. nodes keeps each
+    # tensordict by its path, and owners the TensorDictParams among them.
+    depth = len(path)
+    node = None
+    while depth and node is None:
+        depth -= 1
+        node = nodes.get(path[:depth])
+    if node is None:
+        node = nodes[()] = root
+    for i in range(depth, len(path)):
+        node = node._get_str(path[i], NO_DEFAULT)
+        if isinstance(node, TensorDictParams):
+            owners.add(node)
+        nodes[path[: i + 1]] = node
+    return node
+
+
+def _erase_locked_caches(root):
+    # Erases the cached reads of root, of the tensordicts that its lock
+    # reaches, and of the locked tensordicts that hold them.
+    tds = [root]
+    while tds:
+        td = tds.pop()
+        # The same checks as in TensorDictParams._load_from_state_dict.
+        plain = type(td) is TensorDict
+        if not plain and not isinstance(td, TensorDictBase):
+            td = td._tensordict
+        if td._cache is not None:
+            td._erase_cache()
+        if td.is_locked:
+            for ref in td._lock_parents_weakrefs:
+                holder = ref()
+                if holder is not None and holder._cache is not None:
+                    holder._erase_cache()
+        if plain:
+            # What _lock_sub_tensordicts() returns, without a call for each
+            # parameter and buffer (a Buffer is a plain Tensor).
+            for value in td._tensordict.values():
+                cls = type(value)
+                if (
+                    cls is not Parameter
+                    and cls is not Tensor
+                    and _is_tensor_collection(cls)
+                ):
+                    tds.append(value)
+        elif not isinstance(td, TensorDictParams):
+            tds.extend(td._lock_sub_tensordicts())
+        else:
+            tds.append(td._param_td)
+
+
 def _apply_on_data_and_non_tensor(func):
     # As _apply_on_data, on a .data that holds the non-tensor leaves of the
     # wrapped tensordict, which .data rebuilds: the writes reach them (#2263).
@@ -366,6 +437,8 @@ def _apply_on_data_and_non_tensor(func):
         getattr(data, func.__name__)(*args, **kwargs)
         if has_non_tensor and replaces_leaves:
             _set_replaced_non_tensor(self._param_td, data)
+        if self._param_td._reads_return_copies:
+            _write_back_data(self._param_td, data, func.__name__)
         return self
 
     return new_func
@@ -552,11 +625,13 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
 
         params = None
         buffers = None
+        copied = None
         if isinstance(parameters, dict):
             parameters = TensorDict(parameters)
         elif isinstance(parameters, TensorDictParams):
             params = dict(parameters._parameters)
             buffers = dict(parameters._buffers)
+            copied = parameters
             parameters = parameters._param_td.copy().lock_()
             no_convert = "skip"
 
@@ -574,6 +649,8 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         if lock:
             self._param_td.lock_()
         self._reset_params(params=params, buffers=buffers)
+        if copied is not None:
+            self._copy_leaf_counts(copied)
         self._is_locked = False
         self._get_post_hook = []
 
@@ -614,8 +691,11 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
                 )
             params = dict(parameters._parameters)
             buffers = dict(parameters._buffers)
+            copied = parameters
             parameters = parameters._param_td
             no_convert = "skip"
+        else:
+            copied = None
 
         self = TensorDictParams.__new__(cls)
         nn.Module.__init__(self)
@@ -628,6 +708,8 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         if lock:
             self._param_td.lock_()
         self._reset_params(params=params, buffers=buffers)
+        if copied is not None:
+            self._copy_leaf_counts(copied)
         self._is_locked = False
         self._get_post_hook = []
         return self
@@ -651,6 +733,61 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
                 if new_val is not None:
                     val = new_val
         return val
+
+    def _copy_leaf_counts(self, other: TensorDictParams) -> None:
+        # For a copy that keeps the parameters and buffers of other, in order.
+        # A copy that registered its own leaves (_new_unsafe under
+        # torch.compile) has its own counts already.
+        if self.__dict__.get("_leaf_counts") is None:
+            self.__dict__["_leaf_counts"] = other.__dict__.get("_leaf_counts")
+
+    def _added_names(self) -> set[str] | None:
+        # The names that register_parameter, register_buffer and attribute
+        # assignment added since _reset_params registered the leaves. The
+        # registries keep insertion order and _reset_params fills them with
+        # the leaves first, so these names come after the recorded counts.
+        # nn.Module refuses a dotted name: one that is in a registry was put
+        # there for a leaf, or by a direct write.
+        counts = self.__dict__.get("_leaf_counts", False)
+        if counts is False:
+            # No record at all: unpickled from a release that kept none.
+            counts = self.__dict__["_leaf_counts"] = self._count_leaves()
+        if counts is None:
+            return None
+        n_params, n_buffers = counts
+        if len(self._parameters) <= n_params and len(self._buffers) <= n_buffers:
+            return None
+        # A non-persistent buffer has no key in a state dict, and the load
+        # keeps it already: leave it out, so that the load takes the plain path.
+        non_persistent = self._non_persistent_buffers_set
+        return {
+            name
+            for names, n in ((self._parameters, n_params), (self._buffers, n_buffers))
+            for name in islice(names, n, None)
+            if "." not in name and name not in non_persistent
+        } or None
+
+    def _count_leaves(self) -> tuple[int, int] | None:
+        # The counts that _reset_params would record now, if each registry
+        # still starts with the names of the leaves, in the order that it
+        # gives them. Otherwise a leaf is not registered, or a name among
+        # those of the leaves has lost its leaf: there are no counts to tell
+        # the names registered later by.
+        param_keys = []
+        buffer_keys = []
+        for key, value in self._param_td.items(True, True):
+            if isinstance(key, tuple):
+                key = ".".join(key)
+            if isinstance(value, nn.Parameter):
+                param_keys.append(key)
+            else:
+                buffer_keys.append(key)
+        if (
+            list(islice(self._parameters, len(param_keys))) == param_keys
+            and list(islice(self._buffers, len(buffer_keys))) == buffer_keys
+        ):
+            return len(param_keys), len(buffer_keys)
+        return None
 
     def _reset_params(self, params: dict | None = None, buffers: dict | None = None):
         parameters = self._param_td
@@ -678,9 +815,15 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
 
             self._parameters.update(dict(_zip_strict(param_keys, params)))
             self._buffers.update(dict(_zip_strict(buffer_keys, buffers)))
+            # What is registered from here on comes after the leaves: see
+            # _added_names. A plain dict write: setting an attribute of an
+            # nn.Module costs more.
+            self.__dict__["_leaf_counts"] = (len(self._parameters), len(self._buffers))
         else:
             self._parameters.update(params)
             self._buffers.update(buffers)
+            # A copied registry: the caller copies the counts of its source.
+            self.__dict__["_leaf_counts"] = None
 
     @classmethod
     def __torch_function__(
@@ -943,12 +1086,14 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
 
         """
         if not recurse:
-            return TensorDictParams._new_unsafe(
+            out = TensorDictParams._new_unsafe(
                 self._param_td._clone(False),
                 no_convert="skip",
                 params=dict(self._parameters),
                 buffers=dict(self._buffers),
             )
+            out._copy_leaf_counts(self)
+            return out
 
         memo = {}
 
@@ -1467,6 +1612,22 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         names = {**self._parameters, **self._buffers}
         local_state = {name: dest for name, dest in names.items() if dest is not None}
         keys = None
+        # The names that register_parameter and register_buffer added.
+        # state_dict() writes the leaves only: it has no key for these entries,
+        # unless a leaf has their name. They load as any other entry when the
+        # state dict has no value under the prefix (as in 0.15.4), and when
+        # there is no leaf: the state dict then has no key to tell it by.
+        # entries: the ones that assign=True keeps. It drops them when there
+        # is no leaf, unless it assigns one of them.
+        registered = entries = added_names = self._added_names()
+        if registered:
+            if not any(True for _ in self._param_td.keys(True, True)):
+                registered = entries = None
+            elif not any(
+                val is not None and key.startswith(prefix)
+                for key, val in state_dict.items()
+            ):
+                registered = None
         # The keys of non-persistent buffers that are not leaves, where the
         # leaf lookup below would raise: the base reports them as unexpected.
         unexpected = set()
@@ -1494,6 +1655,8 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
             else:
                 data.set(keys[name], val, inplace=True)
                 state_dict[prefix + name] = dest
+        # The tensordicts above the assigned leaves, by path.
+        nodes = {}
         if (
             local_metadata.get("assign_to_params_buffers", False)
             and not torch.__future__.get_swap_module_params_on_conversion()
@@ -1504,66 +1667,129 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
                 state_dict = dict(state_dict)
             # The TensorDictParams on the path of each leaf register it again.
             owners = {self}
-            for name, dest in local_state.items():
-                val = state_dict.get(prefix + name)
-                if val is None or val is dest:
-                    continue
-                if name not in keys and name in self._non_persistent_buffers_set:
-                    unexpected.add(prefix + name)
-                    continue
-                *path, last = _unravel_key_to_tuple(keys[name])
-                parent = self
-                for part in path:
-                    parent = parent._get_str(part, NO_DEFAULT)
+            # Whether to register the leaves again: once the loop ends, and
+            # also when an entry raises after another one was assigned.
+            register = False
+            try:
+                for name, dest in local_state.items():
+                    val = state_dict.get(prefix + name)
+                    if val is None or val is dest:
+                        continue
+                    if name not in keys and name in self._non_persistent_buffers_set:
+                        unexpected.add(prefix + name)
+                        continue
+                    if name not in keys and added_names and name in added_names:
+                        # Not a leaf: assign it as nn.Module does, and keep
+                        # the names that it keeps.
+                        if isinstance(dest, nn.Parameter):
+                            if isinstance(val, nn.Parameter):
+                                val.requires_grad_(dest.requires_grad)
+                            else:
+                                val = nn.Parameter(
+                                    val, requires_grad=dest.requires_grad
+                                )
+                        setattr(self, name, val)
+                        state_dict[prefix + name] = val
+                        entries = added_names
+                        continue
+                    key = _unravel_key_to_tuple(keys[name])
+                    path = key[:-1]
+                    parent = nodes.get(path)
+                    if parent is None:
+                        parent = _node_at(self, path, nodes, owners)
                     if isinstance(parent, TensorDictParams):
-                        owners.add(parent)
-                if isinstance(parent, TensorDictParams):
-                    parent = parent._param_td
-                # Cast before wrapping: the cast of a Parameter is a plain
-                # tensor, which would be registered as a buffer. Detach it so
-                # that it is a leaf, and keep its type and requires_grad as a
-                # load from the same device does.
-                if parent.device is not None and val.device != parent.device:
-                    is_param = isinstance(val, nn.Parameter)
-                    requires_grad = val.requires_grad
-                    val = val.detach().to(parent.device)
-                    if is_param:
-                        val = nn.Parameter(val, requires_grad=requires_grad)
-                    else:
-                        val.requires_grad_(requires_grad)
-                if isinstance(dest, nn.Parameter):
-                    if isinstance(val, nn.Parameter):
-                        val.requires_grad_(dest.requires_grad)
-                    else:
-                        val = nn.Parameter(val, requires_grad=dest.requires_grad)
-                # The base's copy_ of a tensor into itself is a no-op.
-                state_dict[prefix + name] = val
-                parent._set_str(
-                    last,
-                    val,
-                    inplace=False,
-                    # The shapes match: only a device may need a cast.
-                    validated=val.device == dest.device,
-                    ignore_lock=True,
-                    non_blocking=False,
-                )
-            for owner in owners:
-                # _reset_params only registers the leaves of _param_td: keep
-                # the None entries and the non-persistent buffers that are not
-                # leaves.
-                kept = owner._non_persistent_buffers_set
-                if kept:
-                    kept = kept.difference(
-                        keys if owner is self else owner._leaf_keys()
+                        parent = parent._param_td
+                    # Cast before wrapping: the cast of a Parameter is a plain
+                    # tensor, which would be registered as a buffer. Detach it so
+                    # that it is a leaf, and keep its type and requires_grad as a
+                    # load from the same device does.
+                    if parent.device is not None and val.device != parent.device:
+                        is_param = isinstance(val, nn.Parameter)
+                        requires_grad = val.requires_grad
+                        val = val.detach().to(parent.device)
+                        if is_param:
+                            val = nn.Parameter(val, requires_grad=requires_grad)
+                        else:
+                            val.requires_grad_(requires_grad)
+                    if isinstance(dest, nn.Parameter):
+                        if isinstance(val, nn.Parameter):
+                            val.requires_grad_(dest.requires_grad)
+                        else:
+                            val = nn.Parameter(val, requires_grad=dest.requires_grad)
+                    # The base's copy_ of a tensor into itself is a no-op.
+                    state_dict[prefix + name] = val
+                    parent._set_str(
+                        key[-1],
+                        val,
+                        inplace=False,
+                        # The shapes match: only a device may need a cast.
+                        validated=val.device == dest.device,
+                        ignore_lock=True,
+                        non_blocking=False,
                     )
-                params = {k: v for k, v in owner._parameters.items() if v is None}
-                buffers = {
-                    k: v for k, v in owner._buffers.items() if v is None or k in kept
-                }
-                owner._reset_params()
-                owner._parameters.update(params)
-                owner._buffers.update(buffers)
+                    register = True
+                register = True
+            finally:
+                if register:
+                    for owner in owners:
+                        # _reset_params only registers the leaves of _param_td: keep
+                        # the None entries, the non-persistent buffers that are not
+                        # leaves, and the registered names that are not leaves.
+                        kept = owner._non_persistent_buffers_set
+                        added = entries if owner is self else owner._added_names()
+                        if added:
+                            kept = kept | added
+                        if kept:
+                            kept = kept.difference(
+                                keys if owner is self else owner._leaf_keys()
+                            )
+                        if added:
+                            params = {
+                                k: v
+                                for k, v in owner._parameters.items()
+                                if v is None or (k in added and k in kept)
+                            }
+                        else:
+                            params = {
+                                k: v for k, v in owner._parameters.items() if v is None
+                            }
+                        buffers = {
+                            k: v
+                            for k, v in owner._buffers.items()
+                            if v is None or k in kept
+                        }
+                        owner._reset_params()
+                        owner._parameters.update(params)
+                        owner._buffers.update(buffers)
+                    # A locked tensordict caches some of its reads, such as detach(),
+                    # its view under vmap and the list of its leaves: erase them in
+                    # the tensordicts above an assigned leaf, and in the locked
+                    # tensordicts that hold those.
+                    for td in nodes.values():
+                        while True:
+                            # Most of them are TensorDicts, which need neither check.
+                            plain = type(td) is TensorDict
+                            if not plain and not isinstance(td, TensorDictBase):
+                                # A tensorclass: the cache is in the tensordict it
+                                # wraps.
+                                td = td._tensordict
+                            # An empty cache is left alone: a tensordict below another
+                            # one lists the same parents again, and setting an attribute
+                            # of a TensorDictParams, an nn.Module, costs more than the
+                            # check.
+                            if td._cache is not None:
+                                td._erase_cache()
+                            if td.is_locked:
+                                for ref in td._lock_parents_weakrefs:
+                                    holder = ref()
+                                    if holder is not None and holder._cache is not None:
+                                        holder._erase_cache()
+                            if plain or not isinstance(td, TensorDictParams):
+                                break
+                            td = td._param_td
         n = len(unexpected_keys)
+        n_missing = len(missing_keys)
+        n_errors = len(error_msgs)
         # The base now copies each entry into the (assigned) leaf, and reports
         # missing and unexpected keys.
         nn.Module._load_from_state_dict(
@@ -1576,11 +1802,103 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
             unexpected_keys,
             error_msgs,
         )
+        if (
+            len(error_msgs) > n_errors
+            and torch.__future__.get_swap_module_params_on_conversion()
+            and self._param_td.is_locked
+        ):
+            # The base swaps the content of each leaf with the loaded tensor,
+            # which torch refuses while something else refers to the leaf, as
+            # the cached view under vmap of a locked tensordict does. Erase the
+            # caches that the lock reaches, load the refused entries once more
+            # without the pre-hooks, which ran already, and drop the refusals
+            # that the second load does not repeat. All else stays as the first
+            # load left it.
+            head = f'While swapping the parameter named "{prefix}'
+            refused = [
+                i
+                for i in range(n_errors, len(error_msgs))
+                if error_msgs[i].startswith(head)
+                and (
+                    "Expected use_count of t1" in error_msgs[i]
+                    or "It is not possible to get the gradient edge" in error_msgs[i]
+                )
+            ]
+            if refused:
+                _erase_locked_caches(self)
+                # A message belongs to the key that starts it in torch's text.
+                # If no key or more than one key starts a message, load every
+                # entry again.
+                leads = {
+                    f'{head}{name}", whose dimensions in the model are ': key
+                    for name in local_state
+                    if (key := prefix + name) in state_dict
+                }
+                sizes = {len(lead) for lead in leads}
+                # With assign=False, torch's own module_load copied each entry
+                # of the leaf's shape into the leaf before torch refused the
+                # swap, and a value that shares storage with a leaf may have
+                # changed since: load the leaf into itself, a no-op copy. A
+                # leaf or value whose module_load is not torch's own (a tensor
+                # subclass) may load otherwise: load every entry again, as
+                # main does, since a later leaf that shares storage with it
+                # was written after it.
+                copied = not local_metadata.get("assign_to_params_buffers", False)
+                retry = {}
+                for i in refused:
+                    msg = error_msgs[i]
+                    found = [leads[msg[:n]] for n in sizes if msg[:n] in leads]
+                    if len(found) != 1:
+                        retry = state_dict
+                        break
+                    key = found[0]
+                    val = state_dict[key]
+                    dest = local_state[key[len(prefix) :]]
+                    plain = (
+                        isinstance(val, Tensor)
+                        and type(dest).module_load is Tensor.module_load
+                        and not torch.overrides.has_torch_function_variadic(dest, val)
+                    )
+                    if copied and plain and val.shape == dest.shape:
+                        val = dest
+                    elif copied or not plain:
+                        # a module_load of a tensor subclass may write into
+                        # the leaf whatever assign says
+                        retry = state_dict
+                        break
+                    retry[key] = val
+                again = []
+                hooks = self._load_state_dict_pre_hooks
+                saved = hooks.copy()
+                hooks.clear()
+                try:
+                    nn.Module._load_from_state_dict(
+                        self, retry, prefix, local_metadata, strict, [], [], again
+                    )
+                finally:
+                    hooks.update(saved)
+                # A refusal and its repeat share their text up to the first '", '.
+                again = {msg.split('", ', 1)[0] for msg in again}
+                for i in reversed(refused):
+                    if error_msgs[i].split('", ', 1)[0] not in again:
+                        del error_msgs[i]
         unexpected_keys[n:] = [
             key
             for key in unexpected_keys[n:]
             if key in unexpected or key[len(prefix) :] not in local_state
         ]
+        if registered and len(missing_keys) > n_missing:
+            # A registered name that is not a leaf has no key to miss.
+            param_td = self._param_td
+            missing_keys[n_missing:] = [
+                key
+                for key in missing_keys[n_missing:]
+                if (name := key[len(prefix) :]) not in registered
+                or (
+                    (leaf := param_td._get_str(name, None)) is not None
+                    and _default_is_leaf(type(leaf))
+                )
+            ]
 
     def _leaf_keys(self) -> dict[str, NestedKey]:
         # Maps each registered name to the key of its leaf in _param_td.
@@ -1588,6 +1906,60 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
             ".".join(key) if isinstance(key, tuple) else key: key
             for key in self._param_td.keys(True, True)
         }
+
+    @staticmethod
+    def _leaves_without_hooks(param_td, nested: list) -> dict:
+        # The leaves of param_td by dotted name, as items(True, True) gives
+        # them, read without the get_post_hooks of the nested TensorDictParams:
+        # each one is entered through its _param_td, and appended to nested.
+        leaves = {}
+        stack = [("", param_td)]
+        while stack:
+            prefix, td = stack.pop()
+            for key, val in td.items():
+                if isinstance(val, TensorDictParams):
+                    nested.append(val)
+                    val = val._param_td
+                if _default_is_leaf(type(val)):
+                    leaves[prefix + key] = val
+                else:
+                    stack.append((f"{prefix}{key}.", val))
+        return leaves
+
+    def _kept_registrations(self, leaves: dict, params: dict, buffers: dict) -> bool:
+        # True when nn.Module._apply kept each parameter of params and each
+        # buffer of buffers, or gave a buffer whose .data can be set, so that
+        # _apply replaces none of them, and each name of params and buffers
+        # that leaves has registers that leaf.
+        for name, val in params.items():
+            if self._parameters[name] is not val:
+                return False
+        for name, val in buffers.items():
+            new = self._buffers[name]
+            if val is not None and not (
+                new is val or torch._has_compatible_shallow_copy_type(val, new)
+            ):
+                return False
+        return all(
+            leaves[name] is val
+            for name, val in (*params.items(), *buffers.items())
+            if name in leaves
+        )
+
+    @staticmethod
+    def _registers_leaves_only(
+        leaves: dict, params: dict, buffers: dict, none_buffers: bool = False
+    ) -> bool:
+        # True when each name of params and buffers registers the leaf of
+        # leaves with that name or, with none_buffers, is a None buffer whose
+        # name no leaf has. _reset_params registers the leaves only (#3547).
+        for name, val in (*params.items(), *buffers.items()):
+            if name in leaves:
+                if val is not leaves[name]:
+                    return False
+            elif not (none_buffers and val is None and name in buffers):
+                return False
+        return True
 
     def items(
         self,
@@ -1675,6 +2047,15 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
 
     def _apply(self, fn, recurse=True):
         self._param_td._erase_cache()
+        # A locked tensordict caches reads such as detach() and dtype: erase
+        # them here and in the locked tensordicts that hold self (#3591).
+        if self._cache is not None:
+            self._erase_cache()
+        if self.is_locked:
+            for ref in self._lock_parents_weakrefs:
+                holder = ref()
+                if holder is not None and holder._cache is not None:
+                    holder._erase_cache()
         param_td = self._param_td
         self._param_td = param_td.copy()
         # Keep a list of buffers to update .data only
@@ -1682,7 +2063,31 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         params = dict(self._parameters)
         out: TensorDictBase = super()._apply(fn, recurse=recurse)
         replaced = {}
+        skip_none = None
         for key, val in bufs.items():
+            if val is None:
+                if skip_none is None:
+                    # register_buffer(name, None): nn.Module._apply skips it
+                    # too. Only if no other registration can be lost below:
+                    # they are all leaves, or the conversion kept them all.
+                    nested = []
+                    leaves = self._leaves_without_hooks(param_td, nested)
+                    skip_none = (
+                        self._registers_leaves_only(
+                            leaves, params, bufs, none_buffers=True
+                        )
+                        # #3772: or nothing is replaced and registered again
+                        or self._kept_registrations(leaves, params, bufs)
+                    ) and all(
+                        sub._registers_leaves_only(
+                            sub._leaves_without_hooks(sub._param_td, []),
+                            sub._parameters,
+                            sub._buffers,
+                        )
+                        for sub in nested
+                    )
+                if skip_none:
+                    continue
             new = self._buffers[key]
             if new is not val and not torch._has_compatible_shallow_copy_type(val, new):
                 # .data cannot be set across these tensor types (meta and
@@ -1725,8 +2130,11 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
                     ignore_lock=True,
                     non_blocking=False,
                 )
+            # _reset_params registers the leaves only: keep the None buffers of self
+            none_buffers = {k: v for k, v in self._buffers.items() if v is None}
             for owner in owners:
                 owner._reset_params()
+            self._buffers.update(none_buffers)
         # Check device and shape
         cbs = out._check_batch_size(raise_exception=False)
         if not cbs:
