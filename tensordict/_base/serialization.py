@@ -901,15 +901,15 @@ class _Serialization:
             filename (str or Path, optional): a file to use as the storage. The
                 leaves are views into a memory map of the file, and the
                 metadata is written after them, so that
-                :meth:`~.from_consolidated` can read the file back. An
-                existing file that is not empty is replaced by a new file,
-                with or without ``use_buffer``, and the tensordicts that map
-                the old file keep their data; its disk space is freed once
-                none of them maps it. If it cannot be replaced, as in a
-                directory that is not writable, or on Windows while the
-                file is open (for example mapped by a tensordict), the file
-                is written in place. Defaults to ``None``, which keeps the
-                storage in memory.
+                :meth:`~.from_consolidated` can read the file back. With
+                ``use_buffer=False``, an existing file that is not empty is
+                replaced by a new file, and the tensordicts that map the old
+                file keep their data; its disk space is freed once none of
+                them maps it. If it cannot be replaced, as in a directory
+                that is not writable, or on Windows while the file is open
+                (for example mapped by a tensordict), the file is written in
+                place. For ``use_buffer=True``, see ``use_buffer``. Defaults
+                to ``None``, which keeps the storage in memory.
 
         Keyword Args:
             num_threads (int, optional): the number of threads that copy the
@@ -938,10 +938,13 @@ class _Serialization:
                 the leaves are copied into a buffer in shared memory, which is
                 written to the file at the end. This can be faster on a remote
                 file system (for example NFS). In-place writes into the leaves
-                then do not reach the file. An existing file that cannot be
-                replaced (see ``filename``) is truncated before it is
-                written: do not read a tensordict that maps it afterwards.
-                Defaults to ``False``.
+                then do not reach the file. A save at least as large as the
+                existing file writes over it, and the tensordicts that map
+                the file read the new data. A smaller save replaces the file
+                by a new one, as with ``use_buffer=False``, unless the
+                file's owner bits lack read or write; a file that is not
+                replaced is truncated before it is written: do not read a
+                tensordict that maps it afterwards. Defaults to ``False``.
             share_memory (bool, optional): if ``True``, the storage is placed
                 in shared memory. Defaults to ``False``.
             pin_memory (bool, optional): if ``True``, the storage is placed in
@@ -1446,12 +1449,23 @@ class _Serialization:
             if use_buffer:
                 # #3699: open(..., "w+b") truncates the file under the
                 # tensordicts and processes that map it, and their next read
-                # past the new end is a bus error: replace the file first,
-                # unless the caller could not write or read the replacement
-                if _owner_can_read_write(filename):
-                    _replace_existing_file(filename)
-                with open(filename, "w+b") as f:
-                    f.write(total_storage._handler.buffer)
+                # past the new end is a bus error. A save that does not shrink
+                # the file writes over it without truncating it; one that
+                # does replaces it first, unless the caller could not write or
+                # read the replacement, which has the old file's mode.
+                buffer = total_storage._handler.buffer
+                try:
+                    old = os.stat(filename)
+                except OSError:
+                    old = None
+                mode = "w+b"
+                if old is not None and old.st_size:
+                    if len(buffer) >= old.st_size:
+                        mode = "r+b"
+                    elif old.st_mode & 0o600 == 0o600:
+                        _replace_existing_file(filename)
+                with open(filename, mode) as f:
+                    f.write(buffer)
             result._consolidated["filename"] = Path(filename).resolve()
             result._consolidated["file_id"] = _file_id(filename)
         if consolidate_futures is not None:
@@ -2882,20 +2896,6 @@ def _file_id(filename) -> tuple[int, int, int] | None:
     except OSError:
         return None
     return stat.st_dev, stat.st_ino, stat.st_size
-
-
-def _owner_can_read_write(filename) -> bool:
-    """Tells if the owner bits of the file at ``filename`` allow reading and writing.
-
-    A replacement made by :func:`_replace_existing_file` belongs to the caller
-    and has the old file's mode, so these bits decide if the caller can write
-    and read it (#3699). Returns ``True`` if ``os.stat`` fails, as
-    :func:`_replace_existing_file` then leaves the path as it is.
-    """
-    try:
-        return os.stat(filename).st_mode & 0o600 == 0o600
-    except OSError:
-        return True
 
 
 def _replace_existing_file(filename) -> None:
