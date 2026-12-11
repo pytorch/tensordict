@@ -1106,14 +1106,26 @@ class _ZarrBackend(_PersistentBackend):
                 raise err
 
     @staticmethod
-    def _check_fits(node, idx, value) -> None:
+    def _selection_shape(node, idx):
+        """The shape of ``node[idx]``, or ``None`` for an index torch cannot apply."""
+        try:
+            return tuple(_getitem_batch_size(torch.Size(node.shape), idx))
+        except Exception:
+            return None
+
+    @classmethod
+    def _check_fits(cls, node, idx, value):
+        """Raises if ``value`` does not fit ``node[idx]``.
+
+        Returns the shape of ``value`` without the leading 1s that the write
+        drops, or ``None`` if the selection's shape is unknown.
+        """
         # zarr cuts a value that is larger than the selection to fit it,
         # where numpy, h5py and torch raise.
-        try:
-            target = tuple(_getitem_batch_size(torch.Size(node.shape), idx))
-        except Exception:
+        target = cls._selection_shape(node, idx)
+        if target is None:
             # an index torch cannot apply: the write below handles it
-            return
+            return None
         shape = value_shape = tuple(getattr(value, "shape", ()))
         while len(shape) > len(target) and shape[0] == 1:
             shape = shape[1:]
@@ -1126,9 +1138,11 @@ class _ZarrBackend(_PersistentBackend):
                 f"Cannot write a value of shape {value_shape} into a "
                 f"selection of shape {target}."
             )
+        return shape
 
     def write_at(self, node, idx, value) -> None:
         idx = self._normalize_index(idx)
+        strings = None
         if (
             isinstance(value, _ZarrNonTensorPayload)
             and self.node_dtype(node).kind in ("T", "U", "O")
@@ -1145,6 +1159,20 @@ class _ZarrBackend(_PersistentBackend):
                 strings = _string_array(raw_value, node.ndim)
                 if strings is not None and strings.ndim == node.ndim:
                     value = strings
+                strings = None
+            if (
+                isinstance(value, _ZarrNonTensorPayload)
+                and isinstance(raw_value, np.ndarray)
+                and not self._is_bytes_column(node)
+            ):
+                # an array of strings at an index, or of another number of
+                # dimensions than the column (#3851); an empty selection
+                # keeps the value as it is
+                target = self._selection_shape(node, idx)
+                if target is not None and 0 not in target:
+                    strings = _string_array(raw_value, node.ndim)
+                    if strings is not None:
+                        value = strings
         if (
             isinstance(value, _ZarrNonTensorPayload)
             and idx is Ellipsis
@@ -1158,7 +1186,15 @@ class _ZarrBackend(_PersistentBackend):
             data = _bytes_array(raw_value, node.ndim)
             if data is not None and data.ndim == node.ndim:
                 value = data
-        self._check_fits(node, idx, value)
+        shape = self._check_fits(node, idx, value)
+        if strings is not None:
+            # zarr writes the str() of an array of shape (1,) into a single
+            # element: drop the leading 1s, as the write would (#3851); zarr
+            # 3.1.x writes a str array that is not C-ordered out of order
+            value = np.ascontiguousarray(strings).reshape(shape)
+            if value.ndim == 0:
+                # zarr 3.1.x takes a str, not a 0-d array, at an int index
+                value = value.item()
         try:
             node[idx] = value
         except (TypeError, IndexError, ValueError) as err:

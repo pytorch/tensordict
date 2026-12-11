@@ -1250,6 +1250,122 @@ class TestZarrNonTensor:
         assert td.set_("names", value) is td
         td.close()
 
+    # #3851: set_at_ of an array of strings wrote an object repr into a string
+    # column that zarr wrote
+    @pytest.mark.parametrize("dtype", [str, "U3"])
+    @pytest.mark.parametrize(
+        "idx,value,expected",
+        [
+            (1, np.array("z"), ["ann", "z", "cy"]),
+            (1, np.array(["z"]), ["ann", "z", "cy"]),
+            (slice(0, 2), np.array(["x", "y"]), ["x", "y", "cy"]),
+            (slice(0, 2), np.array("x"), ["x", "x", "cy"]),
+            ([0, 2], np.array(["x", "y"]), ["x", "bob", "y"]),
+            (slice(None), np.array(["x", "y", "z"]), ["x", "y", "z"]),
+        ],
+    )
+    def test_set_at_foreign_string_array(self, tmp_path, dtype, idx, value, expected):
+        path = tmp_path / "foreign.zarr"
+        root = zarr.open_group(str(path), mode="w")
+        root.create_array("names", shape=(3,), dtype=dtype)[:] = ["ann", "bob", "cy"]
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        with warnings.catch_warnings():
+            # zarr 3.1.x writes some of these indices through a copy
+            warnings.filterwarnings("ignore", "Indexing a zarr.Array", UserWarning)
+            assert td.set_at_("names", value, idx) is td
+        td.close()
+        reopened = zarr.open_group(str(path), mode="r", use_consolidated=False)
+        assert reopened["names"][:].tolist() == expected
+
+    # #3851: an array of strings that is not C-ordered, into a 2-D column,
+    # keeps its strings in place
+    @pytest.mark.parametrize("dtype", [str, "U3"])
+    @pytest.mark.parametrize(
+        "idx,value",
+        [
+            (slice(None), np.asfortranarray([["x", "y"], ["z", "u"], ["v", "w"]])),
+            (slice(0, 3), np.array([["x", "z", "v"], ["y", "u", "w"]]).T),
+            (None, np.asfortranarray([[["x", "y"], ["z", "u"], ["v", "w"]]])),
+        ],
+    )
+    def test_set_at_foreign_string_array_fortran(self, tmp_path, dtype, idx, value):
+        path = tmp_path / "foreign.zarr"
+        root = zarr.open_group(str(path), mode="w")
+        root.create_array("names", shape=(3, 2), dtype=dtype)[:] = [
+            ["ann", "bob"],
+            ["cy", "dee"],
+            ["eve", "fo"],
+        ]
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        if idx is None:
+            assert td.set_("names", value) is td
+        else:
+            assert td.set_at_("names", value, idx) is td
+        td.close()
+        reopened = zarr.open_group(str(path), mode="r", use_consolidated=False)
+        assert reopened["names"][:].tolist() == [["x", "y"], ["z", "u"], ["v", "w"]]
+
+    # #3851: set_ of an array of strings with another number of dimensions
+    # than the column wrote an object repr
+    @pytest.mark.parametrize("dtype", [str, "U3"])
+    @pytest.mark.parametrize(
+        "value,expected",
+        [
+            (np.array([["x", "y", "z"]]), ["x", "y", "z"]),
+            (np.array("x"), ["x", "x", "x"]),
+        ],
+    )
+    def test_set_foreign_string_array_ndim(self, tmp_path, dtype, value, expected):
+        path = tmp_path / "foreign.zarr"
+        root = zarr.open_group(str(path), mode="w")
+        root.create_array("names", shape=(3,), dtype=dtype)[:] = ["ann", "bob", "cy"]
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        assert td.set_("names", value) is td
+        td.close()
+        reopened = zarr.open_group(str(path), mode="r", use_consolidated=False)
+        assert reopened["names"][:].tolist() == expected
+
+    # #3851: an array of strings that does not fit the selection wrote an
+    # object repr; it raises and the column keeps its strings
+    @pytest.mark.parametrize("dtype", [str, "U3"])
+    @pytest.mark.parametrize(
+        "idx,value",
+        [
+            (None, np.array([["x"], ["y"], ["z"]])),
+            (slice(0, 2), np.array(["x", "y", "z"])),
+            (slice(None), np.array([["x"], ["y"], ["z"]])),
+        ],
+    )
+    def test_set_at_foreign_string_array_misfit(self, tmp_path, dtype, idx, value):
+        path = tmp_path / "foreign.zarr"
+        root = zarr.open_group(str(path), mode="w")
+        root.create_array("names", shape=(3,), dtype=dtype)[:] = ["ann", "bob", "cy"]
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        with pytest.raises(RuntimeError, match="Cannot write a value of shape"):
+            if idx is None:
+                td.set_("names", value)
+            else:
+                td.set_at_("names", value, idx)
+        td.close()
+        reopened = zarr.open_group(str(path), mode="r", use_consolidated=False)
+        assert reopened["names"][:].tolist() == ["ann", "bob", "cy"]
+
+    # #3851: an empty array of strings into an empty selection returns and
+    # writes nothing, as before
+    @pytest.mark.parametrize("dtype", [str, "U3"])
+    def test_set_at_foreign_string_array_empty(self, tmp_path, dtype):
+        value = np.array([], dtype=str)
+        path = tmp_path / "foreign.zarr"
+        root = zarr.open_group(str(path), mode="w")
+        root.create_array("names", shape=(3,), dtype=dtype)[:] = ["ann", "bob", "cy"]
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "Indexing a zarr.Array", UserWarning)
+            assert td.set_at_("names", value, slice(0, 0)) is td
+        td.close()
+        reopened = zarr.open_group(str(path), mode="r", use_consolidated=False)
+        assert reopened["names"][:].tolist() == ["ann", "bob", "cy"]
+
     # #3840: a nested list of different strings was written as its first string
     @pytest.mark.parametrize(
         "value", [[["a"], ["b"], ["c"]], [["a", "a"], ["b", "c"], ["d", "e"]]]
