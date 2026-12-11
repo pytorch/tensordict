@@ -1155,11 +1155,10 @@ class _ZarrBackend(_PersistentBackend):
             if isinstance(raw_value, str):
                 value = raw_value
             elif idx is Ellipsis:
-                # a whole column of strings (#3816)
-                strings = _string_array(raw_value, node.ndim)
-                if strings is not None and strings.ndim == node.ndim:
-                    value = strings
-                strings = None
+                # a whole column of strings (#3816, #3874)
+                whole = _string_array(raw_value, node.ndim)
+                if whole is not None and whole.ndim == node.ndim:
+                    value = strings = whole
             if (
                 isinstance(value, _ZarrNonTensorPayload)
                 and isinstance(raw_value, np.ndarray)

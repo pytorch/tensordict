@@ -1305,6 +1305,47 @@ class TestZarrNonTensor:
         reopened = zarr.open_group(str(path), mode="r", use_consolidated=False)
         assert reopened["names"][:].tolist() == [["x", "y"], ["z", "u"], ["v", "w"]]
 
+    @pytest.mark.parametrize("dtype", [str, "U3"])
+    @pytest.mark.parametrize("op", ["set_", "setitem", "set_at_"])
+    @pytest.mark.parametrize(
+        "transform", ["fortran", "transpose", "swapaxes", "object_fortran"]
+    )
+    @pytest.mark.parametrize("ndim", [2, 3])
+    def test_set_non_contiguous_str_array(self, tmp_path, dtype, op, transform, ndim):
+        if ndim == 2:
+            base = np.array([["u", "v", "w"], ["x", "y", "z"]])
+        else:
+            base = np.array(
+                [
+                    [["a", "b"], ["c", "d"], ["e", "f"]],
+                    [["g", "h"], ["i", "j"], ["k", "l"]],
+                ]
+            )
+        if transform == "fortran":
+            value = np.asfortranarray(base)
+        elif transform == "transpose":
+            value = np.ascontiguousarray(base.T).T
+        elif transform == "swapaxes":
+            value = np.ascontiguousarray(base.swapaxes(0, -1)).swapaxes(0, -1)
+        else:
+            value = np.asfortranarray(base.astype(object))
+        expected = base.tolist()
+        old = np.full(base.shape, "old")
+        path = tmp_path / "foreign.zarr"
+        root = zarr.open_group(str(path), mode="w")
+        root.create_array("names", shape=base.shape, dtype=dtype)[...] = old
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        if op == "set_":
+            assert td.set_("names", value) is td
+        elif op == "setitem":
+            td["names"] = value
+        else:
+            assert td.set_at_("names", value, ...) is td
+        assert td["names"].tolist() == expected
+        td.close()
+        reopened = zarr.open_group(str(path), mode="r", use_consolidated=False)
+        assert reopened["names"][...].tolist() == expected
+
     # #3851: set_ of an array of strings with another number of dimensions
     # than the column wrote an object repr
     @pytest.mark.parametrize("dtype", [str, "U3"])
