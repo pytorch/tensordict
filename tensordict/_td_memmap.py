@@ -43,10 +43,14 @@ _RESERVED_ENTRY_NAMES = frozenset(("shape", "device", "_type"))
 # the top-level meta.json under "_completed_save". A load reads the number of
 # members of a stack only if the stack was written by that save, and otherwise
 # counts the member directories.
-_TOP_LEVEL_SAVE = contextvars.ContextVar("_TOP_LEVEL_SAVE", default=None)
+_TOP_LEVEL_SAVE: contextvars.ContextVar[_TopLevelSave | None] = contextvars.ContextVar(
+    "_TOP_LEVEL_SAVE", default=None
+)
 # The completed save id of the top-level meta.json of the running load, "" if
 # it has none, or None outside of a load.
-_LOAD_COMPLETED_SAVE = contextvars.ContextVar("_LOAD_COMPLETED_SAVE", default=None)
+_LOAD_COMPLETED_SAVE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "_LOAD_COMPLETED_SAVE", default=None
+)
 
 
 class _TopLevelSave:
