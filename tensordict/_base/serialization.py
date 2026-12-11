@@ -938,13 +938,14 @@ class _Serialization:
                 the leaves are copied into a buffer in shared memory, which is
                 written to the file at the end. This can be faster on a remote
                 file system (for example NFS). In-place writes into the leaves
-                then do not reach the file. A save at least as large as the
-                existing file writes over it, and the tensordicts that map
-                the file read the new data. A smaller save replaces the file
-                by a new one, as with ``use_buffer=False``, unless the
-                file's owner bits lack read or write; a file that is not
-                replaced is truncated before it is written: do not read a
-                tensordict that maps it afterwards. Defaults to ``False``.
+                then do not reach the file. A save smaller than the existing
+                file replaces it by a new one, as with ``use_buffer=False``
+                (see ``filename``), unless the file's owner bits lack read or
+                write. Any other save, or one that cannot replace the file,
+                truncates the file before it writes it, so a tensordict or
+                process that maps the file may fault while the save runs;
+                after a save that does not shrink the file, the tensordicts
+                that map it read the new data. Defaults to ``False``.
             share_memory (bool, optional): if ``True``, the storage is placed
                 in shared memory. Defaults to ``False``.
             pin_memory (bool, optional): if ``True``, the storage is placed in
@@ -1448,23 +1449,22 @@ class _Serialization:
         if filename is not None:
             if use_buffer:
                 # #3699: open(..., "w+b") truncates the file under the
-                # tensordicts and processes that map it, and their next read
-                # past the new end is a bus error. A save that does not shrink
-                # the file writes over it without truncating it; one that
-                # does replaces it first, unless the caller could not write or
-                # read the replacement, which has the old file's mode.
+                # tensordicts and processes that map it, and after a save
+                # that shrinks it their next read past the new end is a bus
+                # error: replace the file first, unless the caller could not
+                # write or read the replacement, which has the old mode
                 buffer = total_storage._handler.buffer
                 try:
                     old = os.stat(filename)
                 except OSError:
                     old = None
-                mode = "w+b"
-                if old is not None and old.st_size:
-                    if len(buffer) >= old.st_size:
-                        mode = "r+b"
-                    elif old.st_mode & 0o600 == 0o600:
-                        _replace_existing_file(filename)
-                with open(filename, mode) as f:
+                if (
+                    old is not None
+                    and len(buffer) < old.st_size
+                    and old.st_mode & 0o600 == 0o600
+                ):
+                    _replace_existing_file(filename)
+                with open(filename, "w+b") as f:
                     f.write(buffer)
             result._consolidated["filename"] = Path(filename).resolve()
             result._consolidated["file_id"] = _file_id(filename)
