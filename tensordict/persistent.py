@@ -39,6 +39,7 @@ from tensordict._td_memmap import _format_metadata, _warn_if_reserved_entry_name
 from tensordict._tensorcollection import TensorCollection
 from tensordict.base import (
     _default_is_leaf,
+    _InplaceWriteError,
     _is_leaf_nontensor,
     _normalize_from_dict_args,
     _register_tensor_class,
@@ -247,6 +248,14 @@ class _PersistentBackend:
         shape = node.attrs.get(_STACK_ATTR)
         return None if shape is None else torch.Size(shape)
 
+    def wrote_non_tensor(self, node) -> bool:
+        """Whether ``node`` holds a non-tensor entry that tensordict wrote, and not another tool."""
+        return _STACK_ATTR in node.attrs
+
+    def foreign_strings(self, node) -> bool:
+        """Whether ``node`` is an array of strings that another tool wrote."""
+        raise NotImplementedError
+
     def holds_rows(self, node, batch_size) -> bool:
         """Whether the unmarked non-tensor ``node`` has one element per row of ``batch_size``."""
         return bool(batch_size) and node.shape[: len(batch_size)] == tuple(batch_size)
@@ -325,6 +334,19 @@ def _is_str_list(values, ndim) -> bool:
     return isinstance(values, list) and all(
         _is_str_list(value, ndim - 1) for value in values
     )
+
+
+def _reduced_nested_stack(value) -> bool:
+    """Whether the nested NonTensorStack ``value`` holds different str, which ``value.data`` reduces to one (#3840).
+
+    ``value.data`` compares only the first inner stack. A ragged stack is left out.
+    """
+    from tensordict.tensorclass import NonTensorStack
+
+    if type(value) is not NonTensorStack or -1 in value.batch_size:
+        return False
+    strings = value.tolist()
+    return _is_str_list(strings, value.batch_dims) and np.unique(strings).size > 1
 
 
 def _string_array(value, ndim):
@@ -713,6 +735,22 @@ class _H5Backend(_PersistentBackend):
             node, batch_size
         )
 
+    def wrote_non_tensor(self, node) -> bool:
+        import h5py
+
+        return (
+            _H5_STR_ATTR in node.attrs
+            or super().wrote_non_tensor(node)
+            or h5py.check_opaque_dtype(node.dtype)
+        )
+
+    def foreign_strings(self, node) -> bool:
+        import h5py
+
+        return h5py.check_string_dtype(
+            node.dtype
+        ) is not None and not self.wrote_non_tensor(node)
+
     def keys(self, file):
         return file.keys()
 
@@ -895,6 +933,22 @@ class _ZarrBackend(_PersistentBackend):
         return self._non_tensor_marker(node) is None and super().holds_rows(
             node, batch_size
         )
+
+    def wrote_non_tensor(self, node) -> bool:
+        return self._non_tensor_marker(node) is not None or super().wrote_non_tensor(
+            node
+        )
+
+    def foreign_strings(self, node) -> bool:
+        # the native string columns of write_at
+        kind = self.node_dtype(node).kind
+        if kind == "O":
+            from zarr.core.dtype import VariableLengthBytes
+
+            # a variable-length bytes column, as in _is_bytes_column
+            if isinstance(getattr(node.metadata, "dtype", None), VariableLengthBytes):
+                return False
+        return kind in ("T", "U", "O") and not self.wrote_non_tensor(node)
 
     def _non_tensor_marker(self, node):
         try:
@@ -2833,6 +2887,31 @@ class PersistentTensorDict(
         # shortcut set if we're placing a tensordict
         key = _unravel_key_to_tuple(key)
         first_key, subkey = key[0], key[1:]
+        if (
+            non_tensor
+            # the class, read without an import on this path
+            and type(original).__name__ == "NonTensorStack"
+            and type(original.tensordicts[0]) is type(original)
+            and type(value) is not _NonTensorStackArray
+            and idx is None
+            and _reduced_nested_stack(original)
+            and not self._storage_is_read_only()
+        ):
+            # #3840: value.data gave the first string of a nested stack of
+            # different strings
+            node = self.file[self._process_key(key)] if inplace else None
+            if node is not None and self._backend.is_array(node):
+                if self._backend.foreign_strings(node):
+                    # as TensorDict.set_ raises: the strings stay
+                    raise _InplaceWriteError(
+                        f"Failed to update '{key[-1]}' in tensordict {self}"
+                    )
+                if self._backend.wrote_non_tensor(node):
+                    node = None
+            if node is None:
+                value = self._backend.encode_non_tensor_stack(
+                    original.tolist(), original.batch_size
+                )
         if is_tensor_collection(value):
             target_td = self._get_str(first_key, default=None)
             if target_td is None:
