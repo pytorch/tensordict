@@ -1075,6 +1075,88 @@ class TestH5Serialization:
         with h5py.File(path, "r") as f:
             assert h5py.check_opaque_dtype(f["blob"].dtype)
 
+    # #3840: a nested list of different strings was written as its first string
+    @pytest.mark.parametrize(
+        "value", [[["a"], ["b"], ["c"]], [["a", "a"], ["b", "c"], ["d", "e"]]]
+    )
+    @pytest.mark.parametrize("target", ["new", "str", "stack", "names"])
+    def test_h5_set_nested_strings(self, tmp_path, value, target):
+        path = tmp_path / "file.h5"
+        with h5py.File(path, "w") as f:
+            f.create_dataset("names", data=["ann", "bob"], dtype=h5py.string_dtype())
+        h5td = PersistentTensorDict(filename=path, mode="r+")
+        h5td.set("str", "x")
+        h5td.set("stack", ["x", "y"])
+        if target == "new":
+            h5td.set(target, value)
+        elif target == "names":
+            # set replaces a dataset that h5py wrote
+            with pytest.warns(UserWarning, match="Replacing an array"):
+                h5td.set(target, value)
+        else:
+            h5td.set_(target, value)
+        assert h5td.get(target).tolist() == value
+        h5td.close()
+        h5td = PersistentTensorDict(filename=path, mode="r")
+        assert isinstance(h5td.get(target), NonTensorStack)
+        assert h5td.get(target).tolist() == value
+        h5td.close()
+
+    # #3840: set_ wrote the first string into every element of a string
+    # dataset that h5py wrote; it raises as TensorDict.set_ does
+    @pytest.mark.parametrize("kind", ["vlen", "S3"])
+    @pytest.mark.parametrize("shape", [(), (3,)])
+    def test_h5_set_nested_strings_foreign_raises(self, tmp_path, kind, shape):
+        dtype = h5py.string_dtype() if kind == "vlen" else "S3"
+        words = np.array([b"ann", b"bob", b"cy"][: int(np.prod(shape))]).reshape(shape)
+        path = tmp_path / "file.h5"
+        with h5py.File(path, "w") as f:
+            f.create_dataset("names", shape, dtype=dtype)[()] = np.array(
+                words.tolist(), dtype=dtype
+            )
+        h5td = PersistentTensorDict(filename=path, mode="r+")
+        with pytest.raises(
+            ValueError,
+            match="Failed to update 'names' in tensordict PersistentTensorDict",
+        ) as info:
+            h5td.set_("names", [["a"], ["b"], ["c"]])
+        # the error of TensorDict.set_
+        assert type(info.value).__name__ == "_InplaceWriteError"
+        h5td.close()
+        with h5py.File(path, "r") as f:
+            assert np.array(f["names"][()]).tolist() == words.tolist()
+            assert dict(f["names"].attrs) == {}
+
+    # #3840: a uniform nested list, a float dataset and a read-only file keep
+    # their behavior
+    def test_h5_set_nested_strings_unchanged(self, tmp_path):
+        path = tmp_path / "file.h5"
+        with h5py.File(path, "w") as f:
+            f.create_dataset("names", data=["ann", "bob"], dtype=h5py.string_dtype())
+            f["x"] = np.zeros(2)
+        h5td = PersistentTensorDict(filename=path, mode="r+")
+        with pytest.raises(ValueError, match="could not convert") as info:
+            h5td.set_("x", [["a"], ["b"]])
+        assert type(info.value) is ValueError
+        h5td.set_("names", [["a"], ["a"]])
+        h5td.close()
+        h5td = PersistentTensorDict(filename=path, mode="r")
+        with pytest.raises(OSError, match="no write intent"):
+            h5td.set_("names", [["b"], ["c"]])
+        h5td.close()
+        with h5py.File(path, "r") as f:
+            assert f["names"].asstr()[()].tolist() == ["a", "a"]
+            assert f["x"][()].tolist() == [0.0, 0.0]
+
+    # #3840: set_ over a key that holds a sub-tensordict raises as before
+    def test_h5_set_nested_strings_group_unchanged(self, tmp_path):
+        h5td = PersistentTensorDict(filename=tmp_path / "file.h5", mode="w")
+        h5td["sub"] = TensorDict(x=torch.zeros(3), batch_size=[3])
+        with pytest.raises(TypeError, match="A name should be string or bytes"):
+            h5td.set_("sub", [["a"], ["b"], ["c"]])
+        assert h5td["sub", "x"].tolist() == [0.0, 0.0, 0.0]
+        h5td.close()
+
     @pytest.mark.parametrize(
         "idx",
         [
