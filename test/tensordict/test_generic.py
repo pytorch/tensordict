@@ -4286,6 +4286,43 @@ print("done")
         # A copy that is not written to stays consolidated
         assert pickle.loads(pickle.dumps(td)).is_consolidated()
 
+    @pytest.mark.parametrize("operation", ["append", "insert", "extend"])
+    @pytest.mark.parametrize("check", ["state", "pickle", "torch.save", "to"])
+    def test_consolidated_unpickled_lazy_stack_add_member(self, operation, check):
+        # https://github.com/pytorch/tensordict/issues/3867
+        td = lazy_stack(
+            [TensorDict(x=torch.full((2,), value)) for value in (1.0, 2.0)]
+        ).consolidate()
+        td = pickle.loads(pickle.dumps(td))
+        assert not td.is_locked
+        assert td.is_consolidated()
+
+        new = TensorDict(x=torch.full((2,), 9.0))
+        if operation == "append":
+            td.append(new)
+        elif operation == "insert":
+            td.insert(0, new)
+        else:
+            td.extend([new])
+        expected = [9.0, 1.0, 2.0] if operation == "insert" else [1.0, 2.0, 9.0]
+
+        if check == "state":
+            assert not td.is_consolidated()
+            result = td
+        elif check == "pickle":
+            result = pickle.loads(pickle.dumps(td))
+        elif check == "torch.save":
+            buffer = io.BytesIO()
+            torch.save(td, buffer)
+            buffer.seek(0)
+            result = torch.load(buffer, weights_only=False)
+        else:
+            result = td.to("cpu")
+        assert len(result.tensordicts) == 3
+        torch.testing.assert_close(
+            result["x"], torch.tensor(expected).unsqueeze(-1).expand(-1, 2)
+        )
+
     def test_consolidated_locking_behavior(self):
         """Test that consolidated TensorDicts are automatically locked and unlock properly."""
         td = TensorDict(

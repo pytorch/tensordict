@@ -6150,6 +6150,7 @@ class LazyStackedTensorDict(TensorDictBase):
             batch_size = tensordict.batch_size
 
         self.tensordicts.insert(index, tensordict)
+        self._mark_consolidated_stale()
 
         N = len(self.tensordicts)
         self._batch_size = self._compute_batch_size(batch_size, self.stack_dim, N)
@@ -6217,6 +6218,7 @@ class LazyStackedTensorDict(TensorDictBase):
             ]
 
         self.tensordicts.extend(tensordict)
+        self._mark_consolidated_stale()
 
         N = len(self.tensordicts)
         self._batch_size = self._compute_batch_size(batch_size, self.stack_dim, N)
