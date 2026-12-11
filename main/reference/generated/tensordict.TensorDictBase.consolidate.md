@@ -41,12 +41,14 @@ metadata is written after them, so that
 `use_buffer=False`, an existing file that is not empty is
 replaced by a new file, and the tensordicts that map the old
 file keep their data; its disk space is freed once none of
-them maps it. With `use_buffer=True`, or on Windows while the
-file is open (for example mapped by a tensordict), the file
-is written in place. Without a buffer, the tensordicts that
-map it then see the new bytes, and a larger file keeps its
-size, with the metadata at its end. Defaults to `None`,
-which keeps the storage in memory.
+them maps it. If it cannot be replaced, as in a directory
+that is not writable, or on Windows while the file is open
+(for example mapped by a tensordict), the file is written in
+place. Without a buffer, the tensordicts that map it then see
+the new bytes, and a larger file keeps its size, with the
+metadata at its end. For `use_buffer=True`, see
+`use_buffer`. Defaults to `None`, which keeps the storage
+in memory.
 
 Keyword Arguments:
 
@@ -76,7 +78,16 @@ for them and returns the tensordict. Not supported with
 the leaves are copied into a buffer in shared memory, which is
 written to the file at the end. This can be faster on a remote
 file system (for example NFS). In-place writes into the leaves
-then do not reach the file. Defaults to `False`.
+then do not reach the file. A save smaller than the existing
+file replaces it by a new one, as with `use_buffer=False`
+(see `filename`), unless the file's owner bits lack read or
+write. Any other save, or one that cannot replace the file,
+truncates the file before it writes it, so a tensordict or
+process that maps the file may fault while the save runs,
+and after it if the save shrank the file; after a save that
+does not shrink the file, whether the tensordicts that map it
+read the new data depends on the platform. Defaults to
+`False`.
 - **share_memory** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, the storage is placed
 in shared memory. Defaults to `False`.
 - **pin_memory** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, the storage is placed in
