@@ -17,6 +17,16 @@ stored under the `"."`-joined key of the level (`""` for the root,
 `"n"` for the nested tensordict `"n"`). In a nested state dict,
 each nested `OrderedDict` has its own `_metadata`.
 
+A [`NonTensorStack`](tensordict.NonTensorStack.html#tensordict.NonTensorStack) entry, which holds one
+non-tensor value per batch element, is left out except for its
+metadata, and the call emits a `FutureWarning`. Starting with
+TensorDict 0.17, the default will change to storing these values in
+the state dict, and [`load_state_dict()`](tensordict.TensorDictBase.load_state_dict.html#tensordict.TensorDictBase.load_state_dict) will write them.
+Excluding such entries before calling `state_dict()`, and loading
+with `strict=False` into a tensordict that already holds them,
+gives the same result on both releases. [`memmap()`](tensordict.TensorDictBase.memmap.html#tensordict.TensorDictBase.memmap) and
+[`load_memmap()`](tensordict.TensorDictBase.load_memmap.html#tensordict.TensorDictBase.load_memmap) save and read their values.
+
 Parameters:
 
 - **destination** (*OrderedDict**,**optional*) - an `OrderedDict` to write the
