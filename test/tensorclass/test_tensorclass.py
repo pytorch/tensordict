@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import time
 import warnings
 import weakref
 import zipfile
@@ -8819,6 +8820,70 @@ class TestMemmap:
         assert not pickle_path.exists()
         assert MyClass.load_memmap(tmp_path, allow_pickle=False).value == "json"
 
+    @staticmethod
+    def _start_workers_late(monkeypatch):
+        # Every task of the 2-thread pool starts 20 ms late, after the caller's
+        # NonTensorData._memmap_ has returned.
+        executor = tensordict.utils._get_shared_executor(2)
+        submit = executor.submit
+
+        def late_submit(fn, *args, **kwargs):
+            def late(*a, **k):
+                time.sleep(0.02)
+                return fn(*a, **k)
+
+            return submit(late, *args, **kwargs)
+
+        monkeypatch.setattr(executor, "submit", late_submit)
+
+    @pytest.mark.parametrize("kind", ["str", "MetaData", "nested", "tc", "lazy"])
+    @pytest.mark.parametrize("call", ["memmap", "memmap_like", "save"])
+    def test_memmap_threads_no_pickle(self, kind, call, tmp_path, monkeypatch):
+        # #3718: with num_threads=2, the worker that writes the metadata of a
+        # non-tensor entry read the memmap metadata (with a Path) that the
+        # caller set on the result, and wrote it to other.pickle.
+        @tensorclass
+        class MyClass:
+            x: torch.Tensor
+            label: str
+
+        obj = {
+            "str": lambda: TensorDict(x=torch.arange(3), label="lbl"),
+            "MetaData": lambda: TensorDict(x=torch.arange(3), label=MetaData("lbl")),
+            "nested": lambda: TensorDict(x=torch.arange(3), sub={"label": "lbl"}),
+            "tc": lambda: MyClass(x=torch.arange(3), label="lbl"),
+            "lazy": lambda: lazy_stack(
+                [TensorDict(label="a"), TensorDict(label="b", extra="e")]
+            ),
+        }[kind]()
+        self._start_workers_late(monkeypatch)
+        getattr(obj, call)(tmp_path, num_threads=2)
+        assert not list(tmp_path.rglob("other.pickle"))
+        cls = MyClass if kind == "tc" else TensorDict
+        loaded = cls.load_memmap(tmp_path, allow_pickle=False)
+        if kind == "nested":
+            assert loaded["sub", "label"] == "lbl"
+        elif kind == "lazy":
+            assert loaded[0]["label"] == "a"
+            assert loaded[1]["extra"] == "e"
+        elif kind == "tc":
+            assert loaded.label == "lbl"
+        else:
+            assert loaded["label"] == "lbl"
+
+    def test_memmap_threads_pickle_value(self, tmp_path, monkeypatch):
+        # #3718: a value that needs pickle still goes to other.pickle with
+        # num_threads=2, alone as with num_threads=0, and the result keeps
+        # its memmap metadata.
+        self._start_workers_late(monkeypatch)
+        out = TensorDict(value=1 + 2j).memmap(tmp_path, num_threads=2)
+        with open(tmp_path / "value" / "other.pickle", "rb") as file:
+            assert pickle.load(file) == {"data": 1 + 2j}
+        leaf = out._get_str("value", None)
+        assert leaf._metadata["memmap_prefix"] == tmp_path / "value"
+        loaded = TensorDict.load_memmap(tmp_path, allow_pickle=True)
+        assert loaded["value"] == 1 + 2j
+
     def test_memmap_(self):
         @tensorclass
         class MyClass:
@@ -10007,6 +10072,30 @@ class _ShadowLock(TensorClass["shadow"]):
     lock_: torch.Tensor
 
 
+@tensorclass(shadow=True)
+class _ShadowMemmapDecorated:
+    indices: torch.Tensor
+    memmap: torch.Tensor
+
+
+class _ShadowMemmapAny(TensorClass["shadow"]):
+    indices: torch.Tensor
+    memmap: Any
+
+
+# the calls of the callable value below
+_MEMMAP_CALLS = []
+
+
+class _RecordedCall(TensorClass):
+    # a callable value for a field, which records its calls
+    answer: torch.Tensor
+
+    def __call__(self, *args, **kwargs):
+        _MEMMAP_CALLS.append(kwargs)
+        return "called"
+
+
 class TestShadow:
     def test_no_shadow(self):
         with pytest.raises(AttributeError):
@@ -10604,6 +10693,73 @@ class TestShadow:
         for i, result in enumerate(results):
             assert type(result) is cls
             assert (getattr(result, name) == (i != 2)).all()
+
+    @pytest.mark.parametrize("target", ["data", "data.tdz", None])
+    @pytest.mark.parametrize("function", ["save", "memmap"])
+    @pytest.mark.parametrize(
+        "cls", [_ShadowMemmap, _ShadowMemmapDecorated, _ShadowApply]
+    )
+    def test_shadow_field_save_function(self, cls, function, target, tmp_path):
+        # #3730: tensordict.save(obj, path) and tensordict.memmap(obj, path)
+        # called the shadow field named memmap. A field named apply already
+        # saved: its cases pin what a save gives.
+        name = "apply" if cls is _ShadowApply else "memmap"
+        c = cls(indices=torch.arange(3), **{name: torch.ones(3)}, batch_size=[3])
+        function = getattr(tensordict, function)
+        if target is None:
+            results = [function(c)]
+        else:
+            results = [function(c, tmp_path / target)]
+            results += [tensordict.load(tmp_path / target)]
+        for result in results:
+            assert type(result) is cls
+            assert result is not c
+            assert result.batch_size == torch.Size([3])
+            assert (result.indices == torch.arange(3)).all()
+            assert (result._tensordict[name] == 1).all()
+        assert results[0].is_locked is (target != "data.tdz")
+        # the source keeps its tensors
+        assert not c.is_locked
+        assert not isinstance(c._tensordict[name], MemoryMappedTensor)
+
+    @pytest.mark.parametrize("function", ["save", "memmap"])
+    def test_shadow_field_save_function_options(self, function, tmp_path):
+        # #3730: the same with threads, and c.memmap is still the field
+        c = _ShadowMemmap(indices=torch.arange(3), memmap=torch.ones(3), batch_size=[3])
+        function = getattr(tensordict, function)
+        results = [
+            function(c, tmp_path / "threads", num_threads=2),
+            tensordict.load(tmp_path / "threads"),
+        ]
+        for result in results:
+            assert type(result) is _ShadowMemmap
+            assert (result.indices == torch.arange(3)).all()
+            assert (result._tensordict["memmap"] == 1).all()
+        assert (c.memmap == 1).all()
+        assert not isinstance(c.memmap, MemoryMappedTensor)
+
+    @pytest.mark.parametrize("function", ["save", "memmap"])
+    def test_shadow_field_save_function_callable(self, function, tmp_path):
+        # #3730: tensordict.save and tensordict.memmap called a callable in the
+        # field named memmap and returned its result. As c.save(path) since
+        # #3695, they save the object, or raise as for any other field
+        del _MEMMAP_CALLS[:]
+        c = _ShadowMemmapAny(
+            indices=torch.arange(3),
+            memmap=_RecordedCall(answer=torch.ones(3), batch_size=[3]),
+            batch_size=[3],
+        )
+        function = getattr(tensordict, function)
+        saved = function(c, tmp_path / "data")
+        loaded = tensordict.load(tmp_path / "data")
+        for result in (saved, loaded):
+            assert type(result) is _ShadowMemmapAny
+            assert (result.indices == torch.arange(3)).all()
+            assert (result.get("memmap").answer == 1).all()
+        with pytest.raises(NotImplementedError, match="return_early is not supported"):
+            function(c, tmp_path / "data.tdz", return_early=True)
+        assert not (tmp_path / "data.tdz").exists()
+        assert not _MEMMAP_CALLS
 
     # A TensorClass subclass inherits TensorClass methods and properties, which
     # dataclass() used to take as the defaults of fields with the same name.

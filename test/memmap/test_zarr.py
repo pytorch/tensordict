@@ -19,10 +19,12 @@ from tensordict import (
     NonTensorData,
     NonTensorStack,
     PersistentTensorDict,
+    TensorClass,
     TensorDict,
 )
 from tensordict._td import _SubTensorDict
 from tensordict.base import _is_leaf_nontensor, is_tensor_collection
+from tensordict.nn import TensorDictParams
 from tensordict.utils import _NUMPY_TO_TORCH_DTYPE_DICT, is_non_tensor
 from torch import multiprocessing as mp
 from torch.utils.data import BatchSampler, DataLoader, SequentialSampler
@@ -51,6 +53,24 @@ class _CustomNonTensor:
         return isinstance(other, _CustomNonTensor)
 
 
+def _nested_source():
+    # n.y and n.m.y differ, so a write that reaches the wrong one shows
+    return TensorDict(
+        a=torch.zeros(3, 2),
+        n=TensorDict(
+            y=torch.arange(6.0).view(3, 2),
+            m=TensorDict(y=torch.zeros(3, 2), batch_size=[3]),
+            batch_size=[3],
+        ),
+        batch_size=[3],
+    )
+
+
+class _NestedData(TensorClass):
+    a: torch.Tensor
+    n: TensorDict
+
+
 try:
     import zarr
 
@@ -69,6 +89,30 @@ _ZARR_DTYPES = [
 
 @pytest.mark.skipif(not _has_zarr, reason="zarr>=3.0 not found.")
 class TestZarrRoundTrip:
+    @pytest.mark.parametrize("key", [("n", "y"), ("n", "m", "y")])
+    @pytest.mark.parametrize("method", ["set", "set_"])
+    def test_nested_set_returns_root(self, tmp_path, key, method):
+        source = TensorDict(
+            n=TensorDict(
+                y=torch.zeros(3),
+                m=TensorDict(y=torch.zeros(3), batch_size=[3]),
+                batch_size=[3],
+            ),
+            batch_size=[3],
+        )
+        td = PersistentTensorDict.from_dict(
+            source, filename=tmp_path / "nested.zarr", backend="zarr"
+        )
+        try:
+            result = getattr(td, method)(key, torch.ones(3))
+            assert result is td
+            result.set("z", torch.full((3,), 2.0))
+            torch.testing.assert_close(td[key], torch.ones(3))
+            torch.testing.assert_close(td["z"], torch.full((3,), 2.0))
+            assert "z" not in td["n"].keys()
+        finally:
+            td.close()
+
     def test_to_from_zarr(self, tmp_path):
         td = TensorDict(
             {
@@ -88,6 +132,54 @@ class TestZarrRoundTrip:
         assert (td_recon["a"] == td["a"]).all()
         assert (td_recon["b", "c"] == td["b", "c"]).all()
         assert (td_recon.to_tensordict() == td).all()
+
+    def test_keys_one_order(self, tmp_path):
+        # #3749: zarr listed the keys in a new order on each call, so
+        # zip(keys(), values()) paired keys with the values of other keys, and
+        # keys(sort=True) did not sort
+        source = TensorDict(
+            {k: torch.full((2,), float(i)) for i, k in enumerate("fbdace")},
+            batch_size=[2],
+        )
+        source["n"] = source.clone()
+        # sorts between "n" and "n/a"
+        source["n-b"] = torch.zeros(2)
+        td = PersistentTensorDict.from_dict(
+            source, filename=tmp_path / "td.zarr", backend="zarr"
+        )
+        try:
+            for sub, ref in ((td, source), (td["n"], source["n"])):
+                for args in ((), (True,), (True, True)):
+                    orders = {tuple(sub.keys(*args)) for _ in range(20)}
+                    assert len(orders) == 1, args
+                    assert list(sub.keys(*args, sort=True)) == list(
+                        ref.keys(*args, sort=True)
+                    )
+                    for key, value in zip(sub.keys(*args), sub.values(*args)):
+                        assert (value == sub[key]).all(), key
+        finally:
+            td.close()
+
+    def test_keys_consolidated_order(self, tmp_path):
+        # #3749: a file opened read-only lists its keys from consolidated
+        # metadata, in one order already: keys() keeps zarr's order there
+        names = ["B", "a", "Z", "a-b", "1", "10", "2"]
+        source = TensorDict(
+            {k: torch.full((2,), float(i)) for i, k in enumerate(names)},
+            batch_size=[2],
+        )
+        source["n"] = source.clone()
+        path = tmp_path / "td.zarr"
+        PersistentTensorDict.from_dict(source, filename=path, backend="zarr").close()
+        root = zarr.open_group(str(path), mode="r")
+        td = PersistentTensorDict(filename=path, backend="zarr", mode="r")
+        try:
+            for sub, group in ((td, root), (td["n"], root["n"])):
+                assert list(sub.keys()) == list(group.keys())
+                for key, value in zip(sub.keys(), sub.values()):
+                    assert (value == sub[key]).all(), key
+        finally:
+            td.close()
 
     @pytest.mark.parametrize(
         "data",
@@ -1014,6 +1106,296 @@ class TestZarrNonTensor:
         assert ztd.get("text").tolist() == ["x", "yy", "z"]
         ztd.close()
 
+    @pytest.mark.parametrize("method", ["apply_", "apply", "named_apply"])
+    def test_apply_inplace_keeps_nontensor(self, tmp_path, method):
+        # #3733: an in-place apply wrote some tensors, then raised a TypeError
+        # at the non-tensor entry
+        td = TensorDict(a=torch.zeros(2), b=torch.zeros(2), batch_size=[2])
+        td["s"] = NonTensorData("text", batch_size=[2])
+        ztd = td.to_zarr(tmp_path / "s.zarr")
+        if method == "apply_":
+            result = ztd.apply_(lambda x: x + 1)
+        elif method == "apply":
+            result = ztd.apply(lambda x: x + 1, inplace=True)
+        else:
+            result = ztd.named_apply(lambda name, x: x + 1, inplace=True)
+        assert result is ztd
+        assert ztd["a"].tolist() == [1.0, 1.0]
+        assert ztd["b"].tolist() == [1.0, 1.0]
+        assert ztd["s"] == "text"
+        ztd.close()
+
+    @pytest.mark.parametrize("method", ["set_", "set", "update"])
+    @pytest.mark.parametrize("value", ["new", 1234, {9}])
+    @pytest.mark.parametrize("key", ["s", ("n", "s")])
+    def test_set_nontensor_inplace(self, tmp_path, method, value, key):
+        # #3733: an in-place write of a non-tensor value raised a TypeError
+        td = TensorDict(a=torch.zeros(2), batch_size=[2])
+        td[key] = NonTensorData("old", batch_size=[2])
+        path = tmp_path / "s.zarr"
+        ztd = td.to_zarr(path)
+        written = value if isinstance(value, str) else NonTensorData(value, [2])
+        if method == "set_":
+            result = ztd.set_(key, written)
+        elif method == "set":
+            result = ztd.set(key, written, inplace=True)
+        else:
+            result = ztd.update({key: written}, inplace=True)
+        assert result is ztd
+        assert ztd[key] == value
+        assert ztd.get(key).batch_size == (2,)
+        ztd.close()
+        ztd = PersistentTensorDict.from_zarr(path, allow_pickle=True)
+        assert ztd.entry_class(key) is NonTensorData
+        assert ztd[key] == value
+        assert ztd["a"].tolist() == [0.0, 0.0]
+        ztd.close()
+
+    @pytest.mark.parametrize("dtype", [str, "U3"])
+    @pytest.mark.parametrize("method", ["set_", "set", "setitem"])
+    def test_set_foreign_string_array_inplace(self, tmp_path, dtype, method):
+        # #3763: an in-place write into a string column of a foreign store
+        # wrote the repr of the encoded payload instead of the string.
+        path = tmp_path / "foreign.zarr"
+        root = zarr.open_group(str(path), mode="w")
+        root.create_array("x", data=np.arange(2, dtype=np.float32))
+        column = root.create_array("labels", shape=(2,), dtype=dtype)
+        column[:] = ["old", "xyz"]
+        original_dtype = column.dtype
+
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        if method == "set_":
+            td.set_("labels", "new")
+        elif method == "set":
+            td.set("labels", "new", inplace=True)
+        else:
+            td["labels"] = "new"
+        td.close()
+
+        reopened = zarr.open_group(str(path), mode="r")
+        assert reopened["labels"].dtype == original_dtype
+        assert not reopened["labels"].attrs
+        assert reopened["labels"][:].tolist() == ["new", "new"]
+        assert reopened["x"][:].tolist() == [0.0, 1.0]
+
+    # #3816: apply_ wrote an object repr into a string column that zarr wrote
+    @pytest.mark.parametrize("dtype", [str, "U3"])
+    @pytest.mark.parametrize(
+        "method", ["apply_", "apply", "named_apply", "set_", "set_nested"]
+    )
+    @pytest.mark.parametrize("marked", [False, True])
+    def test_inplace_foreign_string_array(self, tmp_path, dtype, method, marked):
+        path = tmp_path / "foreign.zarr"
+        td = TensorDict(x=torch.zeros(3), batch_size=[3])
+        if marked:
+            # a string that tensordict wrote, in the same store (#3762)
+            td["s"] = NonTensorData("text", batch_size=[3])
+        td.to_zarr(path).close()
+        root = zarr.open_group(str(path), mode="a")
+        group = root.create_group("g") if method == "set_nested" else root
+        column = group.create_array("names", shape=(3,), dtype=dtype)
+        column[:] = ["ann", "bob", "cy"]
+        original_dtype = column.dtype
+        expected = ["ann", "bob", "cy"]
+        x = [1.0, 1.0, 1.0]
+
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        if method == "apply_":
+            result = td.apply_(lambda x: x + 1)
+        elif method == "apply":
+            result = td.apply(lambda x: x + 1, inplace=True)
+        elif method == "named_apply":
+            result = td.named_apply(lambda name, x: x + 1, inplace=True)
+        else:
+            key = ("g", "names") if method == "set_nested" else "names"
+            # a string longer than the fixed width is cut to it
+            result = td.set_(key, np.array(["xx", "yy", "zzzz"]))
+            expected = ["xx", "yy", "zzz" if dtype == "U3" else "zzzz"]
+            x = [0.0, 0.0, 0.0]
+        assert result is td
+        td.close()
+
+        reopened = zarr.open_group(str(path), mode="r", use_consolidated=False)
+        column = reopened["g"]["names"] if method == "set_nested" else reopened["names"]
+        assert column.dtype == original_dtype
+        assert not column.attrs
+        assert column[:].tolist() == expected
+        assert reopened["x"][:].tolist() == x
+        if marked:
+            td = PersistentTensorDict.from_zarr(path)
+            assert td["s"] == "text"
+            td.close()
+
+    def test_inplace_foreign_string_array_misfit(self, tmp_path):
+        # #3816: an array of strings that does not fit the column raises, and
+        # the column keeps its strings
+        path = tmp_path / "foreign.zarr"
+        root = zarr.open_group(str(path), mode="w")
+        root.create_array("names", shape=(3,), dtype=str)[:] = ["ann", "bob", "cy"]
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        with pytest.raises(RuntimeError, match="Cannot write a value of shape"):
+            td.set_("names", np.array(["xx", "yy"]))
+        td.close()
+        reopened = zarr.open_group(str(path), mode="r")
+        assert reopened["names"][:].tolist() == ["ann", "bob", "cy"]
+
+    def test_inplace_foreign_string_array_tensor_list(self, tmp_path):
+        # #3816: a list that is not all strings is not handed to numpy, which
+        # raises on tensors that require grad, so the write returns as before
+        path = tmp_path / "foreign.zarr"
+        root = zarr.open_group(str(path), mode="w")
+        root.create_array("names", shape=(3,), dtype="U3")[:] = ["ann", "bob", "cy"]
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        value = NonTensorData([torch.zeros(1, requires_grad=True)] * 3, batch_size=[3])
+        assert td.set_("names", value) is td
+        td.close()
+
+    # #3830: apply_ wrote an object repr into a bytes column that zarr wrote
+    @pytest.mark.parametrize("dtype", ["S3", "vlen"])
+    @pytest.mark.parametrize(
+        "method", ["apply_", "apply", "named_apply", "set_", "set_nested"]
+    )
+    @pytest.mark.parametrize("marked", [False, True])
+    def test_inplace_foreign_bytes_array(self, tmp_path, dtype, method, marked):
+        from zarr.core.dtype import VariableLengthBytes
+
+        path = tmp_path / "foreign.zarr"
+        td = TensorDict(x=torch.zeros(3), batch_size=[3])
+        if marked:
+            # a value that tensordict wrote, in the same store
+            td["s"] = NonTensorData(b"text", batch_size=[3])
+        td.to_zarr(path).close()
+        root = zarr.open_group(str(path), mode="a")
+        group = root.create_group("g") if method == "set_nested" else root
+        column = group.create_array(
+            "names",
+            shape=(3,),
+            dtype="S3" if dtype == "S3" else VariableLengthBytes(),
+        )
+        column[:] = np.array(
+            [b"ann", b"bob", b"cy"], dtype="S3" if dtype == "S3" else object
+        )
+        original_dtype = column.dtype
+        expected = [b"ann", b"bob", b"cy"]
+        x = [1.0, 1.0, 1.0]
+
+        td = PersistentTensorDict.from_zarr(path, mode="r+", allow_pickle=True)
+        if method == "apply_":
+            result = td.apply_(lambda x: x + 1)
+        elif method == "apply":
+            result = td.apply(lambda x: x + 1, inplace=True)
+        elif method == "named_apply":
+            result = td.named_apply(lambda name, x: x + 1, inplace=True)
+        else:
+            key = ("g", "names") if method == "set_nested" else "names"
+            # a value wider than the fixed width is cut to it
+            result = td.set_(key, np.array([b"xx", b"yy", b"zzzz"]))
+            expected = [b"xx", b"yy", b"zzz" if dtype == "S3" else b"zzzz"]
+            x = [0.0, 0.0, 0.0]
+        assert result is td
+        td.close()
+
+        reopened = zarr.open_group(str(path), mode="r", use_consolidated=False)
+        column = reopened["g"]["names"] if method == "set_nested" else reopened["names"]
+        assert column.dtype == original_dtype
+        assert not column.attrs
+        assert column[:].tolist() == expected
+        assert reopened["x"][:].tolist() == x
+        if marked:
+            td = PersistentTensorDict.from_zarr(path, allow_pickle=True)
+            assert td["s"] == b"text"
+            td.close()
+
+    @pytest.mark.parametrize("dtype", ["S3", "vlen"])
+    def test_inplace_foreign_bytes_array_zarr_format_2(self, tmp_path, dtype):
+        # #3830: the same in a zarr format 2 store
+        from zarr.core.dtype import VariableLengthBytes
+
+        path = str(tmp_path / "foreign.zarr")
+        root = zarr.open_group(path, mode="w", zarr_format=2)
+        root.create_array("x", shape=(3,), dtype="float32")[:] = 0
+        column = root.create_array(
+            "names",
+            shape=(3,),
+            dtype="S3" if dtype == "S3" else VariableLengthBytes(),
+        )
+        column[:] = np.array(
+            [b"ann", b"bob", b"cy"], dtype="S3" if dtype == "S3" else object
+        )
+        td = PersistentTensorDict(filename=path, mode="r+", backend="zarr")
+        assert td.apply_(lambda x: x + 1) is td
+        td.close()
+        reopened = zarr.open_group(path, mode="r")
+        assert reopened["names"][:].tolist() == [b"ann", b"bob", b"cy"]
+        assert reopened["x"][:].tolist() == [1.0, 1.0, 1.0]
+
+    @pytest.mark.xfail(
+        strict=True,
+        raises=AssertionError,
+        reason="#3830: apply_ still writes a repr into a 0-d bytes column",
+    )
+    def test_inplace_foreign_bytes_array_0d(self, tmp_path):
+        # #3830: apply_ should keep the bytes of a 0-d bytes column that zarr
+        # wrote. It writes as before, since a value can reach a 0-d write
+        # already reduced to the first element of a stack
+        path = str(tmp_path / "foreign.zarr")
+        root = zarr.open_group(path, mode="w")
+        root.create_array("x", shape=(3,), dtype="float32")[:] = 0
+        root.create_array("name", shape=(), dtype="S3")[...] = b"ann"
+        td = PersistentTensorDict(filename=path, mode="r+", backend="zarr")
+        assert td.batch_size == ()
+        assert td.apply_(lambda x: x + 1) is td
+        td.close()
+        reopened = zarr.open_group(path, mode="r")
+        assert reopened["x"][:].tolist() == [1.0, 1.0, 1.0]
+        assert reopened["name"][()] == b"ann"
+
+    @pytest.mark.parametrize("dtype", ["S3", "vlen"])
+    def test_inplace_foreign_bytes_array_misfit(self, tmp_path, dtype):
+        # #3830: an array of bytes that does not fit the column raises, and
+        # the column keeps its bytes
+        from zarr.core.dtype import VariableLengthBytes
+
+        path = str(tmp_path / "foreign.zarr")
+        root = zarr.open_group(path, mode="w")
+        root.create_array(
+            "names",
+            shape=(3,),
+            dtype="S3" if dtype == "S3" else VariableLengthBytes(),
+        )[:] = np.array(
+            [b"ann", b"bob", b"cy"], dtype="S3" if dtype == "S3" else object
+        )
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        with pytest.raises(RuntimeError, match="Cannot write a value of shape"):
+            td.set_("names", np.array([b"xx", b"yy"]))
+        td.close()
+        reopened = zarr.open_group(path, mode="r")
+        assert reopened["names"][:].tolist() == [b"ann", b"bob", b"cy"]
+
+    def test_set_nontensor_inplace_still_raises(self, tmp_path):
+        # #3733: an indexed write, and a write over a tensor or into a
+        # read-only store, still raise and leave the entries as they are. The
+        # read-only store raises the error of an in-place tensor write there
+        td = TensorDict(a=torch.zeros(2), batch_size=[2])
+        td["s"] = NonTensorData("old", batch_size=[2])
+        path = tmp_path / "s.zarr"
+        ztd = td.to_zarr(path)
+        with pytest.warns(UserWarning, match="Indexing a zarr.Array"):
+            with pytest.raises(TypeError, match="_ZarrNonTensorPayload"):
+                ztd.set_at_("s", "new", 0)
+        with pytest.warns(UserWarning, match="Indexing a zarr.Array"):
+            with pytest.raises(TypeError, match="_ZarrNonTensorPayload"):
+                ztd.set_("a", "new")
+        ztd.close()
+        ztd = PersistentTensorDict.from_zarr(path, mode="r")
+        with pytest.raises(ValueError, match="read-only"):
+            ztd.set_("s", "new")
+        ztd.close()
+        ztd = PersistentTensorDict.from_zarr(path)
+        assert ztd["s"] == "old"
+        assert ztd["a"].tolist() == [0.0, 0.0]
+        ztd.close()
+
     def test_foreign_column_as_stack(self, tmp_path):
         # a string column that another tool wrote, one string per row, reads
         # as a NonTensorStack of its rows with non_tensor_as_stack=True (#2545)
@@ -1147,6 +1529,61 @@ class TestZarrIndexing:
         ztd.set_at_("a", torch.zeros(2, 4), mask)
         assert (ztd.get_at("a", mask) == 0).all()
         assert (ztd.get_at("a", 1) == td["a"][1]).all()
+
+    @pytest.mark.parametrize(
+        "write",
+        [
+            lambda ztd: ztd.set_at_("a", torch.zeros(5), 0),
+            lambda ztd: ztd.update_at_({"a": torch.zeros(5, 4)}, slice(0, 2)),
+            lambda ztd: ztd.__setitem__(
+                0, TensorDict({"a": torch.zeros(4, 5)}, batch_size=[4])
+            ),
+        ],
+        ids=["set_at_", "update_at_", "setitem"],
+    )
+    def test_write_at_too_large_raises(self, ztd_and_td, write):
+        # #3742: zarr cut a value larger than the selection to fit it
+        ztd, td = ztd_and_td
+        with pytest.raises(RuntimeError, match="Cannot write a value of shape"):
+            write(ztd)
+        assert (ztd["a"] == td["a"]).all()
+
+    def test_write_at_broadcasts(self, ztd_and_td):
+        ztd, td = ztd_and_td
+        ztd.set_at_("a", torch.tensor(-1.0), 0)
+        ztd.set_at_("a", torch.full((1, 4), -2.0), 1)
+        ztd.update_at_({"a": torch.full((4,), -3.0)}, slice(2, 3))
+        assert (ztd["a"][0] == -1).all()
+        assert (ztd["a"][1] == -2).all()
+        assert (ztd["a"][2] == -3).all()
+
+    @pytest.mark.parametrize(
+        "index,value",
+        [
+            (
+                (0, slice(None), torch.tensor([0, 1])),
+                -torch.arange(1.0, 7.0).view(3, 2),
+            ),
+            ((0, slice(None), torch.tensor([0, 1])), torch.tensor(-1.0)),
+            ((0, Ellipsis, torch.tensor([1, 3])), torch.tensor(-1.0)),
+            ((1, slice(None), [0, 2]), -torch.arange(1.0, 7.0).view(3, 2)),
+        ],
+        ids=["int-slice-tensor", "int-slice-tensor-0d", "int-ellipsis-0d", "list"],
+    )
+    def test_write_at_int_before_index_array(self, tmp_path, index, value):
+        # #3742: a shape check with numpy's selection shape (2, 3), where
+        # torch gives (3, 2), rejected these writes
+        td = TensorDict(
+            {"a": torch.arange(24, dtype=torch.float32).view(2, 3, 4)},
+            batch_size=[2, 3, 4],
+        )
+        ztd = td.to_zarr(tmp_path / "s.zarr")
+        td.set_at_("a", value, index)
+        ztd.set_at_("a", value, index)
+        assert (ztd["a"] == td["a"]).all()
+        td[index] = 0.0
+        ztd[index] = 0.0
+        assert (ztd["a"] == td["a"]).all()
 
     def test_setitem_index(self, ztd_and_td):
         ztd, td = ztd_and_td
@@ -1310,9 +1747,184 @@ class TestZarrWriteOps:
         assert "new" in ztd.keys()
         assert ztd["new"].shape == torch.Size([3, 4])
 
+    @pytest.mark.parametrize("key", [("b", "c", "z"), ("b", "c", "z", "w")])
+    @pytest.mark.parametrize("method", ["set", "set_", "setitem", "update"])
+    def test_set_key_through_leaf(self, ztd, key, method):
+        # a key that goes through a leaf raises the KeyError of TensorDict:
+        # the zarr store raised an AttributeError (#3751)
+        c = ztd["b", "c"].clone()
+        with pytest.raises(KeyError, match="The entry c is already present"):
+            if method == "setitem":
+                ztd[key] = torch.ones(3, 4)
+            elif method == "update":
+                ztd.update({key: torch.ones(3, 4)})
+            else:
+                getattr(ztd, method)(key, torch.ones(3, 4))
+        assert set(ztd.keys(True, True)) == {"a", ("b", "c")}
+        torch.testing.assert_close(ztd["b", "c"], c)
+
     def test_set_replace_warns(self, ztd):
         with pytest.warns(UserWarning, match="Replacing an array"):
             ztd.set("a", torch.rand(3, 4), inplace=False)
+
+    @pytest.fixture
+    def nested_td(self, tmp_path):
+        td = PersistentTensorDict.from_dict(
+            _nested_source(), filename=tmp_path / "nested.zarr", backend="zarr"
+        )
+        try:
+            yield td
+        finally:
+            td.close()
+
+    @pytest.mark.parametrize("method", ["set", "set_"])
+    def test_nested_set_tensorclass(self, nested_td, method):
+        # before #3642, set wrote the value over n.y and set_ raised
+        tc = _NestedData.from_tensordict(nested_td)
+        result = getattr(tc, method)(("n", "m", "y"), torch.ones(3, 2))
+        assert result is tc
+        torch.testing.assert_close(nested_td["n", "m", "y"], torch.ones(3, 2))
+        torch.testing.assert_close(nested_td["n", "y"], _nested_source()["n", "y"])
+
+    def test_nested_set_params(self, nested_td):
+        params = TensorDictParams(nested_td, no_convert=True)
+        result = params.set(("n", "m", "y"), torch.ones(3, 2))
+        assert result is params
+        torch.testing.assert_close(nested_td["n", "m", "y"], torch.ones(3, 2))
+        torch.testing.assert_close(nested_td["n", "y"], _nested_source()["n", "y"])
+
+    @pytest.mark.parametrize(
+        "method,op", [("stack_tensors", torch.stack), ("cat_tensors", torch.cat)]
+    )
+    def test_nested_out_key_returns_root(self, nested_td, method, op):
+        source = _nested_source()
+        result = getattr(nested_td, method)("a", ("n", "y"), out_key=("n", "c"), dim=-1)
+        assert result is nested_td
+        torch.testing.assert_close(
+            nested_td["n", "c"], op([source["a"], source["n", "y"]], dim=-1)
+        )
+        torch.testing.assert_close(nested_td["n", "m", "y"], torch.zeros(3, 2))
+
+    def test_nested_set_locked_chain(self, nested_td):
+        # before #3642, the second set_ ran on td["n"] and raised a KeyError
+        nested_td.lock_()
+        result = nested_td.set_(("n", "y"), torch.ones(3, 2)).set_(
+            "a", torch.full((3, 2), 2.0)
+        )
+        assert result is nested_td
+        torch.testing.assert_close(nested_td["n", "y"], torch.ones(3, 2))
+        torch.testing.assert_close(nested_td["a"], torch.full((3, 2), 2.0))
+        torch.testing.assert_close(nested_td["n", "m", "y"], torch.zeros(3, 2))
+
+    def test_nested_set_inplace_returns_root(self, nested_td):
+        result = nested_td.set(("n", "y"), torch.ones(3, 2), inplace=True)
+        assert result is nested_td
+        torch.testing.assert_close(nested_td["n", "y"], torch.ones(3, 2))
+        torch.testing.assert_close(nested_td["n", "m", "y"], torch.zeros(3, 2))
+
+    @pytest.mark.parametrize(
+        "key,value_type",
+        [
+            (("o", "p"), TensorDict),
+            (("o", "p"), _NestedData),
+            (("o", "p", "n"), TensorDict),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "index",
+        [0, slice(0, 2), [0, 2], torch.tensor([True, False, True])],
+        ids=["int", "slice", "list", "mask"],
+    )
+    def test_nested_set_at_tensordict(self, tmp_path, key, value_type, index):
+        # #3732: set_at_ with a nested key and a tensordict or a tensorclass
+        # as the value raised a TypeError
+        twin = TensorDict(
+            o=TensorDict(p=_nested_source(), batch_size=[3]), batch_size=[3]
+        )
+        value = twin[key][index] + 1
+        if value_type is not TensorDict:
+            value = value_type.from_tensordict(value)
+        td = PersistentTensorDict.from_dict(
+            twin, filename=tmp_path / "set_at.zarr", backend="zarr"
+        )
+        try:
+            result = td.set_at_(key, value, index)
+            assert result is td
+            expected = _nested_source()["n", "y"]
+            expected[index] += 1
+            torch.testing.assert_close(td["o", "p", "n", "y"], expected)
+            # every entry is as after the same call on a TensorDict
+            assert twin.set_at_(key, value, index) is twin
+            assert (td.to_tensordict() == twin).all()
+        finally:
+            td.close()
+
+    @pytest.mark.parametrize("key", ["n", ("n", "m")])
+    @pytest.mark.parametrize("method", ["set_at_", "update_at_"])
+    def test_nested_set_at_ellipsis_uses_batch_dimensions(self, nested_td, key, method):
+        # #3741: an Ellipsis in the index was read against each leaf, not
+        # the batch dims, so the write hit the wrong axes or raised
+        twin = _nested_source()
+        index = (..., 0)
+        value = TensorDict(y=torch.tensor(7.0))
+
+        if method == "set_at_":
+            assert nested_td.set_at_(key, value, index) is nested_td
+        else:
+            assert nested_td.update_at_({key: value}, index) is nested_td
+
+        twin[key][index] = value
+        assert (nested_td.to_tensordict() == twin).all()
+
+    def test_nested_set_at_ellipsis_uses_collection_rank(self, tmp_path):
+        # #3741: the same, at a key whose batch rank differs from the root's
+        twin = TensorDict(
+            n=TensorDict(y=torch.zeros(2, 3, 4), batch_size=[2, 3]),
+            batch_size=[2],
+        )
+        value = TensorDict(y=torch.full((2, 4), 7.0), batch_size=[2])
+        td = PersistentTensorDict.from_dict(
+            twin, filename=tmp_path / "set_at.zarr", backend="zarr"
+        )
+        try:
+            td.set_at_("n", value, (..., 0))
+            twin["n"][..., 0] = value
+            torch.testing.assert_close(td["n", "y"], twin["n", "y"])
+        finally:
+            td.close()
+
+    def test_nested_set_at_tensordict_wrapped_or_locked(self, nested_td):
+        # #3732: the same through a tensorclass over the file, with a
+        # dictionary of nested keys, and on a locked file
+        value = TensorDict(y=torch.ones(2))
+        tc = _NestedData.from_tensordict(nested_td)
+        assert tc.set_at_(("n", "m"), value, 0) is tc
+        assert nested_td.update_at_({("n", "m"): value}, 1) is nested_td
+        nested_td.lock_()
+        assert nested_td.set_at_(("n", "m"), value, 2) is nested_td
+        torch.testing.assert_close(nested_td["n", "m", "y"], torch.ones(3, 2))
+        torch.testing.assert_close(nested_td["n", "y"], _nested_source()["n", "y"])
+        torch.testing.assert_close(nested_td["a"], torch.zeros(3, 2))
+
+    def test_nested_set_at_other_values_unchanged(self, nested_td):
+        # #3732 left these alone: a tensor at a nested key and a tensordict at
+        # a one-part key write, and a dict raises as it does on a TensorDict
+        twin = _nested_source()
+        for td in (nested_td, twin):
+            assert td.set_at_(("n", "m", "y"), torch.ones(2), 0) is td
+            assert td.set_at_("n", TensorDict(y=torch.full((2,), 7.0)), 1) is td
+            with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+                td.set_at_(("n", "m"), {"y": torch.full((2,), 9.0)}, 2)
+        assert (nested_td.to_tensordict() == twin).all()
+        assert not (twin == 9).any()
+
+    @pytest.mark.xfail(strict=True, reason="#3741")
+    def test_nested_set_at_missing_key_creates_no_group(self, nested_td):
+        # as td["n"].set_at_("zz", value, 0) does, the call creates the group
+        # n/zz before its KeyError; a TensorDict raises and writes nothing
+        with pytest.raises(KeyError):
+            nested_td.set_at_(("n", "zz"), TensorDict(y=torch.ones(2)), 0)
+        assert "zz" not in nested_td["n"].keys()
 
     def test_fill_zero(self, ztd):
         ztd.fill_("a", 1.0)
@@ -1423,6 +2035,39 @@ class TestZarrWriteOps:
         with pytest.raises(KeyError, match="key missing not found"):
             ztd._get_array("missing")
         assert reads == []
+
+    def test_set_nested_reads_no_data(self, nested_td, monkeypatch):
+        # #3731: tc.set(("n", "y"), value) on a tensorclass over the store
+        # read every array of n twice
+        tc = _NestedData.from_tensordict(nested_td)
+        reads = []
+        getitem = zarr.Array.__getitem__
+
+        def counting_getitem(self, *args, **kwargs):
+            reads.append(self.name)
+            return getitem(self, *args, **kwargs)
+
+        monkeypatch.setattr(zarr.Array, "__getitem__", counting_getitem)
+        assert tc.set(("n", "new"), torch.ones(3, 2)) is tc
+        assert nested_td.set("n", nested_td["n"]) is nested_td
+        assert reads == []
+        monkeypatch.undo()
+        source = _nested_source()
+        torch.testing.assert_close(nested_td["n", "new"], torch.ones(3, 2))
+        torch.testing.assert_close(nested_td["n", "y"], source["n", "y"])
+        torch.testing.assert_close(nested_td["n", "m", "y"], source["n", "m", "y"])
+
+    def test_set_requires_grad_raises(self, ztd):
+        # #3731: a value whose leaves require gradients is still refused
+        for value in (
+            torch.ones(3, 4, requires_grad=True),
+            TensorDict(x=torch.ones(3, 4, requires_grad=True), batch_size=[3, 4]),
+        ):
+            with pytest.raises(RuntimeError, match="requires_grad=True"):
+                ztd.set("new", value)
+        assert "new" not in ztd.keys()
+        assert ztd.requires_grad_().requires_grad is False
+        assert not ztd["a"].requires_grad
 
     def test_fill_zero_masked_fill_no_read(self, ztd, tmp_path, monkeypatch):
         # fill_, zero_, masked_fill_ and detach_ write to the store without
