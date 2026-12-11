@@ -1492,10 +1492,34 @@ class _Serialization:
             out=self if inplace else None,
             device=device,
         )
-        if inplace and result is not self and _lock_reaches_all(self):
+        if inplace and result is not self:
             # For a lazy stack, _fast_apply returns a new stack of its members:
-            # self is the one to consolidate and lock (#3702)
-            result = self
+            # self is the one to consolidate and lock (#3702), if its lock_()
+            # reaches every collection in it, so that no write can follow.
+            # Exact types: a subclass can lock otherwise, and a TypedTensorDict
+            # is not locked by its parent. Only collections are visited.
+            from tensordict._lazy import LazyStackedTensorDict
+            from tensordict._td import TensorDict
+
+            nodes = [self]
+            while nodes:
+                node = nodes.pop()
+                cls = type(node)
+                if cls is LazyStackedTensorDict:
+                    nodes.extend(node.tensordicts)
+                elif cls is TensorDict:
+                    for value in node._tensordict.values():
+                        if _is_tensor_collection(type(value)):
+                            nodes.append(value)
+                else:
+                    from tensordict.tensorclass import NonTensorData, NonTensorStack
+
+                    if cls is NonTensorStack:
+                        nodes.extend(node.tensordicts)
+                    elif cls is not NonTensorData:
+                        break
+            else:
+                result = self
         result._consolidated = {"storage": storage, "metadata": metadata_dict}
         # Lock the consolidated TensorDict to prevent modifications that could break consolidation
         result.lock_()
@@ -2900,34 +2924,6 @@ def _consolidated_metadata_json(metadata: dict) -> bytes:
     if isinstance(metadata_json, str):
         metadata_json = metadata_json.encode("utf-8")
     return metadata_json
-
-
-def _lock_reaches_all(td) -> bool:
-    """Whether ``td.lock_()`` locks every tensor collection in ``td`` (#3702).
-
-    ``consolidate(inplace=True)`` returns a lazy stack itself only then: a
-    collection that stays unlocked can be written after the call, and the
-    record of the stack would no longer match its content. The types are
-    exact, as a subclass can lock otherwise: a ``TypedTensorDict`` is not
-    locked by its parent. Only the collections are visited, not the leaves.
-    """
-    from tensordict._lazy import LazyStackedTensorDict
-    from tensordict._td import TensorDict
-    from tensordict.tensorclass import NonTensorData, NonTensorStack
-
-    nodes = [td]
-    while nodes:
-        node = nodes.pop()
-        cls = type(node)
-        if cls is LazyStackedTensorDict or cls is NonTensorStack:
-            nodes.extend(node.tensordicts)
-        elif cls is TensorDict:
-            for value in node._tensordict.values():
-                if _is_tensor_collection(type(value)):
-                    nodes.append(value)
-        elif cls is not NonTensorData:
-            return False
-    return True
 
 
 @torch.compiler.disable
