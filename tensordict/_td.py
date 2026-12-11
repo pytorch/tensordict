@@ -1952,6 +1952,12 @@ class TensorDict(TensorDictBase):
                     # Write into the stack: rebuilding it with
                     # maybe_to_stack() would cost O(size) per write
                     dest_val = dest
+                elif isinstance(dest, torch.Tensor):
+                    # A tensor entry cannot hold a non-tensor value: raise as
+                    # set_ does
+                    raise _InplaceWriteError(
+                        f"Failed to update '{key}' in tensordict {self}"
+                    )
                 else:
                     dest_val = dest.maybe_to_stack()
                 if (
