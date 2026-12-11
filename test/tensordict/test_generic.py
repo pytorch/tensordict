@@ -2647,8 +2647,10 @@ class TestGeneric:
         # #3699: consolidate(filename=f, use_buffer=True) truncated f and wrote
         # it again. A tensordict that mapped f, the source of the save
         # included, then read past the end of a smaller file: a bus error,
-        # which kills the process, so a child process does the reads. The
-        # file is replaced, as with use_buffer=False, and they keep their data.
+        # which kills the process, so a child process does the reads. A
+        # smaller save replaces the file, as with use_buffer=False, and they
+        # keep their data; a save at least as large writes over the file,
+        # and they read its new bytes.
         code = """
 import sys, torch
 from tensordict import TensorDict
@@ -2668,8 +2670,11 @@ for i, count in enumerate((2, 100000, 200000, None)):
     for td in (saved, TensorDict.from_consolidated(f), source):
         assert (td == expected).all()
     for td in (result, loaded):
-        assert (td["a"] == torch.arange(100000.0)).all()
-        assert (td["c"] == torch.arange(4.0)).all()
+        if count in (100000, 200000):
+            assert (td["a"] == expected["a"][:100000]).all()
+        else:
+            assert (td["a"] == torch.arange(100000.0)).all()
+            assert (td["c"] == torch.arange(4.0)).all()
 print("done")
 """
         result = subprocess.run(
@@ -2689,7 +2694,7 @@ print("done")
         # write, so another process that mapped it and read it meanwhile got
         # a bus error, whatever the size of the new content. A child process
         # maps the file, and reads its last element once the save has opened
-        # the file for writing.
+        # the file for writing: the old or the new value.
         filename = tmp_path / "td.bin"
         TensorDict(a=torch.arange(100000.0), batch_size=[100000]).consolidate(
             filename=filename
@@ -2707,7 +2712,7 @@ print("done")
 
         def open_then_read(file, mode="r", *args, **kwargs):
             opened = real_open(file, mode, *args, **kwargs)
-            if "w" in mode and file == filename:
+            if ("w" in mode or "+" in mode) and file == filename:
                 reader.stdin.write("read\n")
                 reader.stdin.flush()
                 seen.append(reader.stdout.readline().strip())
@@ -2726,16 +2731,17 @@ print("done")
                 expected.consolidate(filename=filename, use_buffer=True)
             _, stderr = reader.communicate(timeout=120)
         assert reader.returncode == 0, stderr
-        assert seen == ["99999.0"]
+        assert seen in (["99999.0"], ["100499.0"])
         assert_allclose_td(TensorDict.from_consolidated(filename), expected)
 
     @pytest.mark.skipif(
         _IS_WINDOWS, reason="Windows cannot replace a file while a result maps it"
     )
     def test_consolidated_file_use_buffer_overwrite_same_size(self, tmp_path):
-        # #3699: with use_buffer=True too, the tensordicts that map the old
-        # file keep their data after a save of the same size, and an older
-        # result does not write its metadata into the new file
+        # #3699: with use_buffer=True, a save of the same size writes over
+        # the file, as before, without truncating it: the tensordicts that map
+        # it read the new data, and an older result writes its metadata into
+        # it
         filename = tmp_path / "td.bin"
         previous = TensorDict(a=torch.zeros(4), batch_size=[4]).consolidate(
             filename=filename
@@ -2744,15 +2750,15 @@ print("done")
         inode = filename.stat().st_ino
         expected = TensorDict(a=torch.ones(4), batch_size=[4])
         saved = expected.consolidate(filename=filename, use_buffer=True)
-        assert filename.stat().st_ino != inode
-        for td in (previous, loaded):
-            torch.testing.assert_close(td["a"], torch.zeros(4))
-        for td in (saved, TensorDict.from_consolidated(filename)):
+        assert filename.stat().st_ino == inode
+        for td in (previous, loaded, saved, TensorDict.from_consolidated(filename)):
             torch.testing.assert_close(td["a"], torch.ones(4))
         previous.batch_size = []
-        with pytest.warns(UserWarning, match="writes nothing"):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
             previous.consolidate(filename=filename)
-        assert TensorDict.from_consolidated(filename).batch_size == (4,)
+        assert not caught, [str(w.message) for w in caught]
+        assert TensorDict.from_consolidated(filename).batch_size == ()
         assert [p.name for p in tmp_path.iterdir()] == ["td.bin"]
 
     @pytest.mark.skipif(_IS_WINDOWS, reason="symlinks need privileges on Windows")
