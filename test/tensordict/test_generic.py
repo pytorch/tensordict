@@ -2802,7 +2802,7 @@ print("done")
     @pytest.mark.skipif(
         _IS_WINDOWS or os.geteuid() == 0, reason="needs POSIX file permissions"
     )
-    @pytest.mark.parametrize("mode", [0o200, 0o466])
+    @pytest.mark.parametrize("mode", [0o200, 0o466], ids=oct)
     def test_consolidated_file_use_buffer_overwrite_owner_bits(self, tmp_path, mode):
         # #3699: with use_buffer=True, a file whose owner bits lack read or
         # write is not replaced, since the caller could not open the
