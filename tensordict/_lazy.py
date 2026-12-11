@@ -63,6 +63,7 @@ from tensordict.base import (
     _empty_misfit,
     _has_lazy_stack,
     _is_leaf_nontensor,
+    _is_leaf_written,
     _is_tensor_collection,
     _keep,
     _KeyThroughLeafError,
@@ -604,7 +605,7 @@ def _raise_if_update_fails(
                 default=None,
                 filter_empty=True,
                 named=True,
-                is_leaf=_is_leaf_nontensor,
+                is_leaf=_is_leaf_written,
             )
     # the copy of a member raises first at a leaf that requires grad
     if grad:
@@ -4486,7 +4487,22 @@ class LazyStackedTensorDict(TensorDictBase):
     # so a new key goes only into the members that the index touches.
     def _setitem_index(self, index: IndexType, value: Any) -> None:
         if is_tensor_collection(value) or isinstance(value, dict):
-            indexed_bs = _getitem_batch_size(self.batch_size, index)
+            try:
+                indexed_bs = _getitem_batch_size(self.batch_size, index)
+            except ValueError as err:
+                # a slice of a ragged dim, in eager mode only: under Dynamo,
+                # _slice_length gives it the length 0
+                if -1 not in self.batch_size or is_non_tensor(self):
+                    raise
+                plan = self._ragged_setitem_plan(index, value)
+                if plan is None:
+                    raise
+                try:
+                    for member, member_index, piece in plan:
+                        self._setitem_member(member, member_index, piece)
+                except Exception as write_error:
+                    raise err from write_error
+                return
             if isinstance(value, dict):
                 value = TensorDict._new_unsafe(
                     value, batch_size=indexed_bs, device=self.device
@@ -4520,6 +4536,57 @@ class LazyStackedTensorDict(TensorDictBase):
                 td[mask.select(self.stack_dim, member)] = value
         else:
             _set_at_each_key(self, value, index)
+
+    def _ragged_setitem_plan(self, index: IndexType, value: Any) -> list | None:
+        """The ``(member, member_index, piece)`` writes of ``value`` at an ``index`` that slices a ragged dim, for :meth:`_setitem_index`.
+
+        Each member takes its piece as ``member[member_index] = piece``, as a
+        stack without a ragged dim writes a part of a member. ``None`` keeps
+        the error of the indexed batch size, with nothing written: for a
+        dict, a whole member, a locked member, a piece without the rows of
+        its member, a tensor leaf of the member that does not take the leaf
+        of the piece, and an ``UnbatchedTensor`` leaf or destination. An
+        error while writing (a leaf that requires grad) keeps what the
+        members wrote before it, as a stack without a ragged dim does.
+        """
+        if not is_tensor_collection(value):
+            return None
+        try:
+            indexed_bs = _ragged_getitem_batch_size(self.batch_size, index)
+            lead = len(indexed_bs) - value.batch_dims
+            if lead < 0 or -1 in indexed_bs[:lead]:
+                return None
+            # the value gives the size of each ragged dim
+            target = indexed_bs[:lead] + torch.Size(
+                value_size if size == -1 else size
+                for size, value_size in zip(indexed_bs[lead:], value.batch_size)
+            )
+            if value.batch_size != target:
+                # expand would turn a NonTensorData into a NonTensorStack
+                if value._has_non_tensor:
+                    return None
+                value = value.expand(target)
+            plan = list(self._split_value(index, value))
+            for member, member_index, piece in plan:
+                td = self.tensordicts[member]
+                # a locked member would write its keys, then raise on a new one
+                if member_index is None or td.is_locked:
+                    return None
+                td = td[member_index]
+                if piece.batch_size != td.batch_size:
+                    return None
+                for key, leaf in piece.items(True, True, is_leaf=_is_leaf_nontensor):
+                    dest = td._get_tuple(_unravel_key_to_tuple(key), None)
+                    if _is_unbatched(leaf) or _is_unbatched(dest):
+                        return None
+                    if isinstance(dest, Tensor) and isinstance(leaf, Tensor):
+                        # the shape check of the write, on the meta device
+                        torch.empty(dest.shape, device="meta")[...] = torch.empty(
+                            leaf.shape, device="meta"
+                        )
+        except Exception:
+            return None
+        return plan
 
     def _mask_covers_stack_dim(self, index: IndexType, value: Any) -> bool:
         """Whether ``index`` is a boolean mask of the leading batch dims, the stack dim included, ``value`` a number or a 0-dim tensor, and the members share their keys."""
@@ -5601,7 +5668,6 @@ class LazyStackedTensorDict(TensorDictBase):
                 and lead > 0
                 and -1 in indexed_bs[:lead]
                 and not is_dynamo_compiling()
-                and isinstance(input_dict_or_td, TensorDictBase)
             ):
                 # the index keeps a ragged dim that the value lacks, which
                 # expand cannot add: each member broadcasts the value. Under
@@ -5609,8 +5675,15 @@ class LazyStackedTensorDict(TensorDictBase):
                 try:
                     expanded = input_dict_or_td.expand(indexed_bs)
                 except RuntimeError as expand_error:
+                    value = input_dict_or_td
+                    if is_tensorclass(value):
+                        if is_non_tensor(value) or value._non_tensordict:
+                            raise
+                        # A tensor-only tensorclass has the same writable
+                        # leaves as its backing tensordict (#3561).
+                        value = value._tensordict
                     return self._update_at_ragged_broadcast(
-                        input_dict_or_td,
+                        value,
                         idx,
                         indexed_bs,
                         lead,
