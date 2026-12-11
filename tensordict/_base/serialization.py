@@ -1503,36 +1503,6 @@ class _Serialization:
             out=self if inplace else None,
             device=device,
         )
-        if inplace and result is not self:
-            # For a lazy stack, _fast_apply returns a new stack of its members:
-            # self is the one to consolidate and lock (#3702), if its lock_()
-            # reaches every collection in it, so that no write can follow.
-            # Exact types: a subclass can lock otherwise, and a TypedTensorDict
-            # is not locked by its parent. Only collections are visited.
-            from tensordict._lazy import LazyStackedTensorDict
-            from tensordict._td import TensorDict
-
-            # root is self, read back from a list[Any]: result keeps its type
-            nodes: list[Any] = [self]
-            root = nodes[0]
-            while nodes:
-                node = nodes.pop()
-                cls = type(node)
-                if cls is LazyStackedTensorDict:
-                    nodes.extend(node.tensordicts)
-                elif cls is TensorDict:
-                    for value in node._tensordict.values():
-                        if _is_tensor_collection(type(value)):
-                            nodes.append(value)
-                else:
-                    from tensordict.tensorclass import NonTensorData, NonTensorStack
-
-                    if cls is NonTensorStack:
-                        nodes.extend(node.tensordicts)
-                    elif cls is not NonTensorData:
-                        break
-            else:
-                result = root
         result._consolidated = {"storage": storage, "metadata": metadata_dict}
         # Lock the consolidated TensorDict to prevent modifications that could break consolidation
         result.lock_()
