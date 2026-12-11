@@ -519,8 +519,8 @@ def load(
             data. Defaults to ``0``.
         allow_pickle (bool, optional): if ``True``, non-tensor entries that
             were pickled are unpickled. Only load pickles from trusted
-            sources. If ``False``, pickled entries raise a ``RuntimeError``. Defaults
-            to ``None``, which unpickles them with a ``FutureWarning``.
+            sources. If ``False`` or ``None`` (the default), pickled entries
+            raise a ``RuntimeError``.
 
     Returns:
         The saved tensordict, of the class it had when it was saved. Its
@@ -600,8 +600,8 @@ def load_memmap(
             data. Defaults to ``0``.
         allow_pickle (bool, optional): if ``True``, non-tensor entries that
             were pickled are unpickled. Only load pickles from trusted
-            sources. If ``False``, pickled entries raise a ``RuntimeError``. Defaults
-            to ``None``, which unpickles them with a ``FutureWarning``.
+            sources. If ``False`` or ``None`` (the default), pickled entries
+            raise a ``RuntimeError``.
 
     Returns:
         The saved tensordict, of the class it had when it was saved. Its

@@ -8738,6 +8738,24 @@ class TestMemmap:
             assert (dest.x == 2).all()
             assert dest.string == "newer"
 
+    def test_load_memmap_pickled_field_default_raises(self, tmp_path):
+        # #2223: a tensorclass with a pickled field needs allow_pickle=True
+        @tensorclass
+        class MyClass:
+            x: torch.Tensor
+            other: Any = None
+
+        MyClass(x=torch.ones(3), other={1, 2}, batch_size=[3]).memmap(tmp_path)
+        dest = MyClass(x=torch.zeros(3), batch_size=[3])
+        with pytest.raises(RuntimeError, match="allow_pickle=True"):
+            MyClass.load_memmap(tmp_path)
+        with pytest.raises(RuntimeError, match="allow_pickle=True"):
+            dest.load_memmap_(tmp_path)
+        assert MyClass.load_memmap(tmp_path, allow_pickle=True).other == {1, 2}
+        assert dest.load_memmap_(tmp_path, allow_pickle=True) is dest
+        assert dest.other == {1, 2}
+        assert (dest.x == 1).all()
+
     def test_load_memmap_redefined_class(self, tmp_path, monkeypatch):
         # TensorDict.load_memmap looks the saved class up by name, so the
         # lookup can return another class with the same name, e.g. one that is
