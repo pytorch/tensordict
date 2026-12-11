@@ -10019,7 +10019,8 @@ class TestGeneric:
     @pytest.mark.parametrize("keep_vars", [True, False])
     def test_state_dict_non_tensor_stack_warns(self, flatten, keep_vars):
         # #3721: state_dict() leaves out the values of a NonTensorStack, and
-        # warns once per call, at the caller's line, that 0.17 stores them
+        # warns at the caller's line, once for each level that holds one,
+        # that 0.17 stores them
         def make(texts):
             return TensorDict(
                 obs=torch.arange(3.0),
@@ -10032,11 +10033,13 @@ class TestGeneric:
         with warnings.catch_warnings(record=True) as record:
             warnings.simplefilter("always")
             sd = src.state_dict(flatten=flatten, keep_vars=keep_vars)
-        assert [type(w.message) for w in record] == [FutureWarning]
-        assert record[0].filename == __file__
-        assert "Starting with TensorDict 0.17, the default will change to" in str(
-            record[0].message
-        )
+        # one warning for the top level, one for the level of ("n", "m")
+        assert [type(w.message) for w in record] == [FutureWarning, FutureWarning]
+        for w in record:
+            assert w.filename == __file__
+            assert "Starting with TensorDict 0.17, the default will change to" in str(
+                w.message
+            )
         with pytest.warns(FutureWarning, match="leaves out the values"):
             src.state_dict(flatten=flatten, keep_vars=keep_vars)
         # The result is unchanged: the strings are not in the state dict

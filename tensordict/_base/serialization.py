@@ -21,7 +21,6 @@ import os.path
 import shutil
 import sys
 import tempfile
-import threading
 import warnings
 from concurrent.futures import wait
 from copy import copy
@@ -94,11 +93,6 @@ def _is_saved_tensorclass(prefix: Path) -> bool:
 
 # Windows cannot rename a directory that holds open (memory-mapped) files.
 _IS_WINDOWS = sys.platform == "win32"
-
-# Set while state_dict runs: True once it has left out the values of a
-# NonTensorStack, so that the outermost call warns once, however deep the
-# entries sit (#3721).
-_STATE_DICT_DROPS = threading.local()
 
 
 def _memmap_atomically(prefix: Path | None, write, *, existsok: bool):
@@ -435,50 +429,40 @@ class _Serialization:
             "device": self.device,
         }
 
-        # None until the loop meets a nested entry: a level that holds only
-        # tensors never touches the thread-local flag.
-        outer = None
-        try:
-            dotted = False
-            for key, item in self.items():
-                if "." in key:
-                    dotted = True
-                cls = type(item)
-                if not _is_tensor_collection(cls):
-                    if not keep_vars:
-                        destination[prefix + key] = item.detach()
-                    else:
-                        destination[prefix + key] = item
-                    continue
-                if outer is None:
-                    outer = getattr(_STATE_DICT_DROPS, "dropped", None) is None
-                    if outer:
-                        _STATE_DICT_DROPS.dropped = False
-                # A NonTensorStack writes its metadata but not its values. These
-                # are the reads of _is_non_tensor and _is_tensorclass, without
-                # their memo.
-                if getattr(cls, "_is_non_tensor", False) and not getattr(
-                    cls, "_is_tensorclass", False
-                ):
-                    _STATE_DICT_DROPS.dropped = True
-                if flatten:
-                    item.state_dict(
-                        destination=destination,
-                        prefix=prefix + key + ".",
-                        keep_vars=keep_vars,
-                        flatten=True,
-                    )
+        dotted = False
+        # Set when this level leaves out the values of a NonTensorStack (#3721)
+        dropped = False
+        for key, item in self.items():
+            if "." in key:
+                dotted = True
+            cls = type(item)
+            if not _is_tensor_collection(cls):
+                if not keep_vars:
+                    destination[prefix + key] = item.detach()
                 else:
-                    destination[prefix + key] = item.state_dict(
-                        keep_vars=keep_vars, flatten=False
-                    )
-            if flatten and (dotted or (not prefix.endswith(".") and "" in self.keys())):
-                _check_flat_state_dict_keys(self, prefix)
-        finally:
-            if outer:
-                dropped = _STATE_DICT_DROPS.dropped
-                _STATE_DICT_DROPS.dropped = None
-        if outer and dropped:
+                    destination[prefix + key] = item
+                continue
+            # A NonTensorStack writes its metadata but not its values. These
+            # are the reads of _is_non_tensor and _is_tensorclass, without
+            # their memo.
+            if getattr(cls, "_is_non_tensor", False) and not getattr(
+                cls, "_is_tensorclass", False
+            ):
+                dropped = True
+            if flatten:
+                item.state_dict(
+                    destination=destination,
+                    prefix=prefix + key + ".",
+                    keep_vars=keep_vars,
+                    flatten=True,
+                )
+            else:
+                destination[prefix + key] = item.state_dict(
+                    keep_vars=keep_vars, flatten=False
+                )
+        if flatten and (dotted or (not prefix.endswith(".") and "" in self.keys())):
+            _check_flat_state_dict_keys(self, prefix)
+        if dropped:
             warnings.warn(
                 "state_dict() leaves out the values of NonTensorStack entries, "
                 "which hold one non-tensor value per batch element (as "
