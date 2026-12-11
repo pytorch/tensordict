@@ -582,7 +582,13 @@ def _pad_lazy_stack_inplace(
         # as memmap_() does, so that a pickle or a move to another device
         # holds them. Pads with a negative side are left out: they keep the
         # members they should drop, a separate bug.
-        tensordict._mark_consolidated_stale()
+        # Mark this record and the records it links to, as
+        # _mark_consolidated_stale() does, without its walk over every
+        # member's lock parents.
+        consolidated = tensordict._consolidated
+        while consolidated is not None:
+            consolidated["stale"] = True
+            consolidated = consolidated.get("parent")
     return tensordict
 
 
