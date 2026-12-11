@@ -11482,11 +11482,12 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             _inv_caller = LAST_OP_MAPS.get(last_op)
             if _inv_caller is not None:
                 prev_ref = out_wr()
-                result = _inv_caller(self, args, kwargs, prev_ref)
-                return result
+                _inv_caller(self, args, kwargs, prev_ref)
             else:
                 raise NotImplementedError(f"Unrecognised function {last_op}.")
-        return self
+        # A true value would suppress an exception, and contextlib.ExitStack
+        # tests the value for truth, which a tensordict does not support
+        return False
 
     def clear_refs_for_compile_(self) -> Self:
         """Clears the record of the last operation of the tensordict and its nested tensordicts.
