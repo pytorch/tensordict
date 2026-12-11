@@ -43,8 +43,10 @@ replaced by a new file, and the tensordicts that map the old
 file keep their data; its disk space is freed once none of
 them maps it. With `use_buffer=True`, or on Windows while the
 file is open (for example mapped by a tensordict), the file
-is written in place. Defaults to `None`, which keeps the
-storage in memory.
+is written in place. Without a buffer, the tensordicts that
+map it then see the new bytes, and a larger file keeps its
+size, with the metadata at its end. Defaults to `None`,
+which keeps the storage in memory.
 
 Keyword Arguments:
 
