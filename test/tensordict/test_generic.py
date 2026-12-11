@@ -4335,6 +4335,90 @@ class TestGeneric:
         )
         assert result.returncode == 3, result.stderr
 
+    _EXIT_STACK_OPS = (
+        "unlock_",
+        "lock_",
+        "to_module",
+        "view",
+        "flatten_keys",
+        "tensorclass_unlock_",
+    )
+
+    @staticmethod
+    def _exit_stack_block(op):
+        # Returns the source, the block that op makes of it, a module with
+        # its weight, and whether the source is locked before the block
+        class Sample(TensorClass):
+            a: torch.Tensor
+
+        td = TensorDict(a={"b": torch.zeros(3, 1)}, batch_size=[3, 1])
+        if op == "tensorclass_unlock_":
+            td = Sample(a=torch.zeros(3, 1), batch_size=[3, 1])
+        module = torch.nn.Linear(2, 2)
+        weight = module.weight
+        if op.endswith("unlock_"):
+            block = td.lock_().unlock_()
+        elif op == "lock_":
+            block = td.lock_()
+        elif op == "to_module":
+            block = TensorDict.from_module(module).data.clone().zero_()
+            block = block.to_module(module)
+        elif op == "view":
+            block = td.view(-1)
+        elif op == "flatten_keys":
+            block = td.flatten_keys()
+        return td, block, module, weight, op.endswith("unlock_")
+
+    @pytest.mark.parametrize("exc_type", [None, ValueError, KeyboardInterrupt])
+    @pytest.mark.parametrize("op", _EXIT_STACK_OPS)
+    def test_context_manager_exit_stack(self, op, exc_type):
+        # #3646: contextlib.ExitStack closes the block as a with statement
+        # does, and does not raise "Converting a tensordict to boolean"
+        td, block, module, weight, was_locked = self._exit_stack_block(op)
+        with contextlib.nullcontext() if exc_type is None else pytest.raises(exc_type):
+            with contextlib.ExitStack() as stack:
+                result = stack.enter_context(block)
+                if op == "to_module":
+                    assert (module.weight == 0).all()
+                elif op.endswith("lock_"):
+                    assert td.is_locked is not was_locked
+                elif op == "view":
+                    result["a", "b"] = result["a", "b"] + 1
+                else:
+                    result["a.b"] = result["a.b"] + 1
+                if exc_type is not None:
+                    raise exc_type
+        assert td.is_locked is was_locked
+        assert module.weight is weight
+        if op in ("view", "flatten_keys"):
+            assert (td["a", "b"] == int(exc_type is None)).all()
+        queue = block._tensordict if op.startswith("tensorclass") else block
+        assert not queue._last_op_queue
+
+    def test_context_manager_async_exit_stack(self):
+        # #3646: contextlib.AsyncExitStack closes the block too
+        td = TensorDict(a={"b": torch.zeros(3)}, batch_size=[3]).lock_()
+
+        async def run():
+            async with contextlib.AsyncExitStack() as stack:
+                stack.enter_context(td.unlock_())
+                assert not td.is_locked
+                td["c"] = torch.ones(3)
+
+        asyncio.run(run())
+        assert td.is_locked
+        assert (td["c"] == 1).all()
+
+    @pytest.mark.parametrize("op", _EXIT_STACK_OPS)
+    def test_context_manager_exit_returns_false(self, op):
+        # #3646: __exit__ returns False, which does not suppress an exception,
+        # and not a tensordict, which cannot be tested for truth
+        td, block, module, weight, was_locked = self._exit_stack_block(op)
+        block.__enter__()
+        assert block.__exit__(None, None, None) is False
+        assert td.is_locked is was_locked
+        assert module.weight is weight
+
     def test_construct_from_kwargs(self):
         with pytest.raises(ValueError, match="not both"):
             TensorDict(a=1, source={"b": 2})

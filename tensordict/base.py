@@ -3976,6 +3976,11 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         (True, True)
     """
 
+    # As for torch.Tensor: a NumPy scalar or array on the left of an operator
+    # returns NotImplemented instead of converting the tensordict to an array,
+    # so that Python calls the reflected operator (gh-3583).
+    __array_priority__ = 1000
+
     _lazy: bool = False
     _is_locked: bool = False
     _is_shared: bool = False
@@ -5592,6 +5597,32 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
     # Cache functionality
     def _erase_cache(self):
         self._cache = None
+
+    def _erase_cache_and_parents(self) -> None:
+        """Erases the lock cache of this tensordict and of the locked tensordicts that hold it.
+
+        Call it on a locked tensordict after a write that the lock lets
+        through and that adds or replaces a leaf, such as ``make_memmap``:
+        the cached leaf lists, ``detach()`` and ``flatten_keys()`` of the
+        tensordict and of its lock parents would keep the old leaf (#3589).
+        A write into the storage of a leaf needs no call. Eager only: compiled
+        code would guard on the cache.
+        """
+        # Skip what holds no cache: the setattr of a TensorDictParams parent
+        # (nn.Module.__setattr__) costs more than the check
+        if self._cache is not None:
+            self._erase_cache()
+        if type(self)._lock_parents_weakrefs is TensorDictBase._lock_parents_weakrefs:
+            # The property stores an empty list on its first read: leave the
+            # tensordict as it is. A lazy stack lists the parents of its
+            # members instead
+            parents = self.__dict__.get("__lock_parents_weakrefs") or ()
+        else:
+            parents = self._lock_parents_weakrefs
+        for ref in parents:
+            parent = ref()
+            if parent is not None and parent._cache is not None:
+                parent._erase_cache()
 
     # Dim names functionality
     @property
@@ -11482,11 +11513,12 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             _inv_caller = LAST_OP_MAPS.get(last_op)
             if _inv_caller is not None:
                 prev_ref = out_wr()
-                result = _inv_caller(self, args, kwargs, prev_ref)
-                return result
+                _inv_caller(self, args, kwargs, prev_ref)
             else:
                 raise NotImplementedError(f"Unrecognised function {last_op}.")
-        return self
+        # A true value would suppress an exception, and contextlib.ExitStack
+        # tests the value for truth, which a tensordict does not support
+        return False
 
     def clear_refs_for_compile_(self) -> Self:
         """Clears the record of the last operation of the tensordict and its nested tensordicts.

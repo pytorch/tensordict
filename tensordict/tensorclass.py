@@ -349,6 +349,7 @@ _FALLBACK_METHOD_FROM_TD_NOWRAP = [
     "_set_names",
     "_sync_all",
     "_values_list",
+    "_wrap_archive_result",
     "all_gather",
     "all_reduce",
     "arecv",
@@ -1351,6 +1352,9 @@ _TENSORCLASS_MEMBER_NAMES = frozenset(dir(TensorDict)).union(
     "_is_non_tensor",
     # read only by the cache decorator of TensorDict methods, on the TensorDict
     "_cache",
+    # NumPy reads it on the instance, which forwards it to the TensorDict
+    # (gh-3583); a field may have this name, as before TensorDict had it
+    "__array_priority__",
 }
 
 
@@ -2117,7 +2121,8 @@ def _fields(cls) -> tuple[dataclasses.Field, ...]:
     """Returns the fields of the tensorclass.
 
     .. deprecated:: 0.15
-        Use ``dataclasses.fields(cls)`` instead. It returns the same tuple of
+        This method will be removed in TensorDict 0.17. Use
+        ``dataclasses.fields(cls)`` instead. It returns the same tuple of
         :class:`dataclasses.Field` objects.
     """
     return dataclasses.fields(cls)
@@ -2132,8 +2137,8 @@ def _extend(self, tensordict: list[TensorDictBase] | TensorDictBase) -> None:
     """Appends tensordicts to the lazy stack that the instance holds.
 
     .. deprecated:: 0.15
-        Build a new instance with :func:`tensordict.lazy_stack` or
-        :func:`torch.cat` instead.
+        This method will be removed in TensorDict 0.17. Build a new instance
+        with :func:`tensordict.lazy_stack` or :func:`torch.cat` instead.
     """
     self._tensordict.extend(tensordict)
 
@@ -4226,6 +4231,8 @@ def _wrap_td_method(
         return result
 
     if not is_property:
+        # help(tc.to) shows the docstring of TensorDict.to
+        doc = getattr(TensorDict, funcname).__doc__
 
         def wrapped_func(self, *args, **kwargs):
             if not is_compiling():
@@ -4267,6 +4274,7 @@ def _wrap_td_method(
                         kwargs["cast_filter"] = cast_filter
                 return uncast_func(self, *args, **kwargs)
 
+            wrapped_func.__doc__ = doc
             return wrapped_func
         if funcname == "where":
             unfiltered_func = wrapped_func
@@ -4287,8 +4295,10 @@ def _wrap_td_method(
                     other = other.select(*type(self).__expected_keys__, strict=False)
                 return unfiltered_func(self, condition, other, **kwargs)
 
+            wrapped_func.__doc__ = doc
             return wrapped_func
         if funcname not in _FIELD_KEY_ARGUMENT:
+            wrapped_func.__doc__ = doc
             return wrapped_func
         position, name = _FIELD_KEY_ARGUMENT[funcname]
         unchecked_func = wrapped_func
@@ -4303,6 +4313,7 @@ def _wrap_td_method(
                     _warn_non_field_keys(self, unknown, funcname)
             return result
 
+        wrapped_func.__doc__ = doc
         return wrapped_func
 
     def wrapped_func(self):
@@ -8443,7 +8454,8 @@ class NonTensorStack(LazyStackedTensorDict):
         """Expands a :class:`NonTensorData` into a stack of copies of it.
 
         .. deprecated:: 0.15
-            Use :meth:`NonTensorData.maybe_to_stack` instead. It differs in
+            This method will be removed in TensorDict 0.17. Use
+            :meth:`NonTensorData.maybe_to_stack` instead. It differs in
             two ways: its elements share the data object of ``non_tensor``,
             whereas this method copies it into every element; and when
             ``non_tensor`` has an empty batch size, it returns ``non_tensor``
