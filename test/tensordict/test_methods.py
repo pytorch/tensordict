@@ -2912,7 +2912,7 @@ class TestTensorDicts(TestTensorDictsBase):
         td.memmap(prefix=tmpdir, copy_existing=True)
         with pytest.raises(RuntimeError, match="allow_pickle=True"):
             TensorDict.load_memmap(tmpdir, allow_pickle=False)
-        with pytest.warns(FutureWarning, match="TensorDict 0.16, the default"):
+        with pytest.raises(RuntimeError, match="allow_pickle=True"):
             TensorDict.load_memmap(tmpdir)
         loaded = TensorDict.load_memmap(tmpdir, allow_pickle=True)
         assert is_non_tensor(loaded.get(("non", "json", "serializable")))
