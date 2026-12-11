@@ -391,6 +391,16 @@ class _Pair(TensorClass):
     y: torch.Tensor
 
 
+class _Leaf3822(TensorClass):
+    a: torch.Tensor
+
+
+class _Row3822(TensorClass):
+    a: torch.Tensor
+    s: str
+    inner: _Leaf3822
+
+
 class _SubTensor(torch.Tensor):
     pass
 
@@ -6015,6 +6025,67 @@ class TestLazyStackedTensorDict:
         assert t["a"][:, 0].tolist() == expected
         # the members keep their storage
         assert [m["a"].data_ptr() for m in t.tensordicts] == ptrs
+
+    @pytest.mark.parametrize("op", ["copy_", "inner copy_", "inner update_"])
+    @pytest.mark.parametrize("source", ["tensor", "reversed", "list", "roll", "unbind"])
+    def test_copy_from_reordered_read_tensorclass(self, op, source):
+        # #3822: copy_ from a reordered read of a lazy stack of tensorclasses
+        # wrote the wrong rows
+        ls = lazy_stack(
+            [
+                _Row3822(
+                    a=torch.full((2,), float(i)),
+                    s=f"x{i}",
+                    inner=_Leaf3822(a=torch.full((2,), float(i)), batch_size=[2]),
+                    batch_size=[2],
+                )
+                for i in range(4)
+            ]
+        )
+        members = ls._tensordict.tensordicts
+        ptrs = [(m["a"].data_ptr(), m["inner", "a"].data_ptr()) for m in members]
+        index = [1, 2, 3, 0] if source == "roll" else [3, 2, 1, 0]
+        if source == "tensor":
+            value = ls[torch.tensor(index)]
+        elif source == "reversed":
+            value = ls[::-1]
+        elif source == "unbind":
+            value = lazy_stack(list(ls.unbind(0))[::-1])
+        else:
+            value = ls[index]
+        if op == "copy_":
+            ls.copy_(value)
+        else:
+            getattr(ls._tensordict, op.split()[1])(value)
+        assert ls.a[:, 0].tolist() == [float(i) for i in index]
+        assert ls.inner.a[:, 0].tolist() == [float(i) for i in index]
+        assert [m.s for m in ls.unbind(0)] == [f"x{i}" for i in index]
+        # the members keep their storage
+        assert [
+            (m["a"].data_ptr(), m["inner", "a"].data_ptr()) for m in members
+        ] == ptrs
+
+    @pytest.mark.parametrize("op", ["copy_", "update_", "inner update_"])
+    @pytest.mark.parametrize("index", [[0, 2, 2, 3], [0, 1, 1, 3], [0, 0, 2, 3]])
+    def test_copy_from_read_tensorclass_expanded_member(self, op, index):
+        # #3822: a member that is its own piece is written from itself, as
+        # before, also where its leaf is expanded and could not be written to
+        ls = lazy_stack(
+            [
+                _Leaf3822(
+                    a=torch.zeros(1).expand(3)
+                    if i == 0
+                    else torch.full((3,), float(i)),
+                    batch_size=[3],
+                )
+                for i in range(4)
+            ]
+        )
+        if op == "inner update_":
+            ls._tensordict.update_(ls[index])
+        else:
+            getattr(ls, op)(ls[index])
+        assert ls.a[:, 0].tolist() == [float(i) for i in index]
 
     @pytest.mark.parametrize("op", ["copy_", "update_"])
     @pytest.mark.parametrize("index", [[1, 2, 3, 3], [1, 1, 2, 3], [3, 2, 1, 0]])
