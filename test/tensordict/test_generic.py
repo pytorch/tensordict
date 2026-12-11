@@ -2404,6 +2404,52 @@ class TestGeneric:
             assert result["b"].names == ["x", "y"]
             assert result.is_consolidated()
 
+    @pytest.mark.parametrize("kind", ["dense", "dense_inplace", "lazy", "tensorclass"])
+    @pytest.mark.parametrize("op", ["rename_", "refine_names"])
+    def test_consolidated_names_serialized(self, kind, op):
+        # #3860: rename_ and refine_names left the names in the metadata of
+        # consolidate() as they were, so pickle and torch.save gave back the
+        # old names
+        if kind == "lazy":
+            td = LazyStackedTensorDict(
+                *[
+                    TensorDict(
+                        a=torch.zeros(3),
+                        b={"c": torch.zeros(3, 4)},
+                        batch_size=[3],
+                        device="cpu",
+                    )
+                    for _ in range(2)
+                ],
+                stack_dim=0,
+            )
+        elif kind == "tensorclass":
+            td = _LazyStackPoint(x=torch.zeros(2, 3), batch_size=[2], device="cpu")
+        else:
+            td = TensorDict(
+                a=torch.zeros(2, 3),
+                b={"c": torch.zeros(2, 3, 4)},
+                d="a string",
+                batch_size=[2],
+                device="cpu",
+            )
+        td = td.consolidate(inplace=kind == "dense_inplace")
+        names = ["x", "y"][: td.batch_dims]
+        getattr(td, op)(*names)
+        assert td.names == names
+        buffer = io.BytesIO()
+        torch.save(td, buffer)
+        buffer.seek(0)
+        for result in (
+            pickle.loads(pickle.dumps(td)),
+            torch.load(buffer, weights_only=False),
+        ):
+            assert type(result) is type(td)
+            assert result.names == names
+            assert result.device == td.device
+            if kind != "tensorclass":
+                assert result["b"].names == td["b"].names
+
     def test_consolidated_nested_batch_size_consolidate_again(self):
         td = TensorDict(
             a=torch.zeros(2, 3), b={"c": torch.ones(2, 3, 4)}, batch_size=[2]

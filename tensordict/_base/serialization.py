@@ -1651,7 +1651,13 @@ class _Serialization:
         # the metadata of consolidate(): write the current batch sizes and
         # names into it
         consolidated = getattr(self, "_consolidated", None)
-        if consolidated is None or consolidated.get("metadata") is None:
+        if (
+            consolidated is None
+            or consolidated.get("metadata") is None
+            # pickle consolidates a stale record again: its metadata may list
+            # entries that are gone
+            or consolidated.get("stale", False)
+        ):
             return
         _update_consolidated_metadata(self, consolidated["metadata"])
 
