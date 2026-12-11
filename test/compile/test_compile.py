@@ -396,6 +396,25 @@ def test_lazy_softmax_ragged_compiles():
         torch.testing.assert_close(member["a"], expected["a"].softmax(0))
 
 
+@pytest.mark.parametrize("name", ["var", "std"])
+@pytest.mark.parametrize("flag", [False, True])
+def test_var_std_positional_bool_compiles(name, flag):
+    # #3720: the FutureWarning for a positional bool is skipped under compile,
+    # so the call keeps compiling without a graph break and keeps its result
+    td = TensorDict(
+        a=torch.randn(3, 4),
+        b=TensorDict(c=torch.randn(3, 2), batch_size=[3]),
+        batch_size=[3],
+    )
+    func = getattr(torch, name)
+    out = torch.compile(lambda td: func(td, 0, flag), fullgraph=True, backend="eager")(
+        td
+    )
+    expected = getattr(td, name)(0, keepdim=flag)
+    for key, value in expected.items(True, True):
+        torch.testing.assert_close(out.get(key), value)
+
+
 @pytest.mark.parametrize("op", ["copy_", "update_"])
 @pytest.mark.parametrize("stack_dim", [0, 1])
 @pytest.mark.parametrize("n", [4, 5])
