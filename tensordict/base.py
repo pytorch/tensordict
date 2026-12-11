@@ -2159,7 +2159,7 @@ def _warn_tuple_dtype(value: tuple, array: np.ndarray) -> None:
             return
     warnings.warn(
         f"A tuple of numbers is stored as a {old} tensor today. Starting with "
-        "TensorDict 0.16, the default will change to the tensor that "
+        "TensorDict 0.17, the default will change to the tensor that "
         f"torch.tensor(value) gives ({new}), as for a list of numbers. Pass "
         f"torch.tensor(value) to get {new} now, or "
         f"torch.tensor(value, dtype={old}) or a NumPy array to keep {old}.",
