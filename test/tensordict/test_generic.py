@@ -11473,6 +11473,141 @@ print("done")
             assert copy.batch_size == stack.batch_size
             assert torch.equal(copy["x"], expected)
 
+    @pytest.mark.parametrize(
+        "stack_dim,pad_size",
+        [
+            (0, [1, -1]),
+            (0, [-1, 1]),
+            (0, [2, -1]),
+            (0, [-1, 2]),
+            (0, [0, -1]),
+            (0, [-1, 0]),
+            (0, [-2, 2]),
+            (0, [-2, 3]),
+            (0, [2, -2]),
+            (0, [1, -1, 0, 2]),
+            (0, [-2, 2, 0, 1]),
+            (1, [0, 0, 1, -1]),
+            (1, [0, 0, -1, 1]),
+            (1, [0, 0, 0, -1]),
+            (1, [1, 0, -2, 2]),
+        ],
+    )
+    @pytest.mark.parametrize("use_method", [False, True])
+    def test_pad_inplace_lazy_stack_negative_stack_dim(
+        self, stack_dim, pad_size, use_method
+    ):
+        members = [
+            TensorDict(x=torch.arange(3.0) + 10 * i, batch_size=[3]) for i in range(2)
+        ]
+        stack = lazy_stack(members, dim=stack_dim)
+        ref = pad(
+            lazy_stack([m.clone() for m in members], dim=stack_dim),
+            pad_size,
+            value=9.0,
+        )
+        out = (
+            stack.pad(pad_size, value=9.0, inplace=True)
+            if use_method
+            else pad(stack, pad_size, value=9.0, inplace=True)
+        )
+        assert out is stack
+        assert len(stack.tensordicts) == stack.batch_size[stack_dim]
+        assert stack.batch_size == ref.batch_size
+        assert torch.equal(stack["x"], ref["x"])
+        assert torch.equal(stack.to_tensordict()["x"], ref["x"])
+        # Dropped constituents must not be mutated along non-stack dimensions.
+        for member in members:
+            if all(member is not kept for kept in stack.tensordicts):
+                assert member.batch_size == torch.Size([3])
+                assert member["x"].shape == (3,)
+
+    @pytest.mark.parametrize("pad_size", [[0, -2], [-1, -1]])
+    @pytest.mark.parametrize("named", [False, True])
+    @pytest.mark.parametrize("device", [None, torch.device("cpu")])
+    def test_pad_inplace_lazy_stack_negative_stack_dim_to_empty(
+        self, pad_size, named, device
+    ):
+        member_names = ["b"] if named else None
+        stack_dim_name = "a" if named else None
+        members = [
+            TensorDict(
+                x=torch.arange(3.0) + 10 * i,
+                batch_size=[3],
+                names=member_names,
+                device=device,
+            )
+            for i in range(2)
+        ]
+        stack = lazy_stack(members, dim=0, stack_dim_name=stack_dim_name)
+        ref = pad(
+            lazy_stack([m.clone() for m in members], dim=0),
+            pad_size,
+            value=9.0,
+        )
+        out = pad(stack, pad_size, value=9.0, inplace=True)
+        assert out is stack
+        assert len(stack.tensordicts) == 0
+        assert stack.batch_size == ref.batch_size == torch.Size([0, 3])
+        assert stack.device == device
+        if named:
+            assert stack.names == ["a", "b"]
+        assert stack.to_tensordict().batch_size == torch.Size([0, 3])
+
+    @pytest.mark.parametrize(
+        "stack_dim,pad_size",
+        [(0, [1, -1]), (0, [-1, 1]), (0, [0, -1]), (0, [-1, 0]), (1, [0, 0, 1, -1])],
+    )
+    @pytest.mark.parametrize("unpickled", [False, True])
+    def test_pad_inplace_lazy_stack_negative_stack_dim_consolidated(
+        self, stack_dim, pad_size, unpickled
+    ):
+        stack = lazy_stack(
+            [TensorDict(x=torch.arange(3.0) + i, batch_size=[3]) for i in range(2)],
+            dim=stack_dim,
+        ).consolidate()
+        if unpickled:
+            stack = pickle.loads(pickle.dumps(stack))
+        expected = pad(
+            lazy_stack(
+                [TensorDict(x=torch.arange(3.0) + i, batch_size=[3]) for i in range(2)],
+                dim=stack_dim,
+            ),
+            pad_size,
+            value=-1.0,
+        )["x"]
+        out = pad(stack, pad_size, value=-1.0, inplace=True)
+        assert out is stack
+        assert torch.equal(stack["x"], expected)
+        buffer = io.BytesIO()
+        torch.save(stack, buffer)
+        buffer.seek(0)
+        for copy in (
+            pickle.loads(pickle.dumps(stack)),
+            torch.load(buffer, weights_only=False),
+            stack.to("cpu"),
+            pickle.loads(pickle.dumps(stack.consolidate())),
+        ):
+            assert copy.batch_size == stack.batch_size
+            assert torch.equal(copy["x"], expected)
+
+    @pytest.mark.parametrize(
+        "pad_size", [[-3, 0], [0, -3], [-3, 4], [4, -3], [0, -3, 0, 1]]
+    )
+    @pytest.mark.parametrize("safe", [True, False])
+    def test_pad_inplace_lazy_stack_negative_stack_dim_invalid(self, pad_size, safe):
+        members = [
+            TensorDict(x=torch.arange(3.0) + 10 * i, batch_size=[3]) for i in range(2)
+        ]
+        stack = lazy_stack(members, dim=0)
+        with pytest.raises(RuntimeError):
+            pad(stack, pad_size, inplace=True, safe=safe)
+        assert len(stack.tensordicts) == 2
+        assert stack.batch_size == torch.Size([2, 3])
+        for member in members:
+            assert member.batch_size == torch.Size([3])
+            assert member["x"].shape == (3,)
+
     def test_pad_safe_catches_bad_pad_before_mutation(self):
         td = TensorDict(
             {"a": torch.ones(3, 4), "b": torch.zeros(3, 4, 2)},

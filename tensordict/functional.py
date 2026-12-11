@@ -310,12 +310,27 @@ def _pad_preflight(
             (pad_size[2 * i], pad_size[2 * i + 1]) for i in range(len(pad_size) // 2)
         ]
         if stack_dim < len(pairs):
+            left, right = pairs[stack_dim]
             non_stack_pairs = pairs[:stack_dim] + pairs[stack_dim + 1 :]
         else:
+            left, right = 0, 0
             non_stack_pairs = pairs
+        if inplace:
+            crop_left, crop_right = _validate_lazy_stack_inplace_stack_dim(
+                len(tensordict.tensordicts), stack_dim, left, right
+            )
+            n = len(tensordict.tensordicts)
+            tds = tensordict.tensordicts[crop_left : n - crop_right]
+            if not tds and (left > 0 or right > 0):
+                tds = [
+                    *(tensordict.tensordicts[:1] if left > 0 else ()),
+                    *(tensordict.tensordicts[-1:] if right > 0 else ()),
+                ]
+        else:
+            tds = tensordict.tensordicts
         constituent_pad_size: list[int] = [p for pair in non_stack_pairs for p in pair]
         if constituent_pad_size and any(p != 0 for p in constituent_pad_size):
-            for td_i in tensordict.tensordicts:
+            for td_i in tds:
                 _pad_preflight(td_i, constituent_pad_size, inplace=inplace)
         return
 
@@ -525,6 +540,33 @@ def _with_batch_size(
     )
 
 
+def _validate_lazy_stack_inplace_stack_dim(
+    n: int, stack_dim: int, left: int, right: int
+) -> tuple[int, int]:
+    """Validate stack-dimension pad widths for an in-place lazy-stack pad."""
+    crop_left = -left if left < 0 else 0
+    crop_right = -right if right < 0 else 0
+    if n + left + right < 0:
+        raise RuntimeError(
+            f"Pad ({left}, {right}) on dim {stack_dim} of "
+            f"LazyStackedTensorDict (size {n}) would produce a negative "
+            "output size."
+        )
+    if crop_left + crop_right > n:
+        raise RuntimeError(
+            f"Pad ({left}, {right}) on dim {stack_dim} of "
+            f"LazyStackedTensorDict (size {n}) crops more elements than "
+            "the dimension size."
+        )
+    if (left > 0 or right > 0) and not n:
+        raise RuntimeError(
+            "Cannot pad along the stack dimension of an empty "
+            "LazyStackedTensorDict: no template constituent is available to fill "
+            "the new slots."
+        )
+    return crop_left, crop_right
+
+
 def _pad_lazy_stack_inplace(
     tensordict: LazyStackedTensorDict,
     pad_size: Sequence[int],
@@ -532,9 +574,9 @@ def _pad_lazy_stack_inplace(
 ) -> LazyStackedTensorDict:
     """In-place pad for a LazyStackedTensorDict.
 
-    Pads each constituent along the non-stack dimensions in place, then grows
-    the stack dimension by appending/prepending zero-filled copies of the edge
-    constituents. The lazy stack's identity is preserved.
+    Crops or appends/prepends zero-filled copies along the stack dimension and
+    pads each surviving constituent along the non-stack dimensions in place.
+    The lazy stack's identity is preserved.
     """
     stack_dim = tensordict.stack_dim
     pairs = [(pad_size[2 * i], pad_size[2 * i + 1]) for i in range(len(pad_size) // 2)]
@@ -546,49 +588,75 @@ def _pad_lazy_stack_inplace(
         left, right = 0, 0
         non_stack_pairs = pairs
 
-    constituent_pad_size: list[int] = [p for pair in non_stack_pairs for p in pair]
+    n = len(tensordict.tensordicts)
+    crop_left, crop_right = _validate_lazy_stack_inplace_stack_dim(
+        n, stack_dim, left, right
+    )
 
-    if constituent_pad_size and any(p != 0 for p in constituent_pad_size):
-        for td_i in tensordict.tensordicts:
+    orig_first = tensordict.tensordicts[0] if n else None
+    orig_last = tensordict.tensordicts[-1] if n else None
+    orig_device = None
+    orig_empty_names = None
+    if n + left + right == 0 and n > 0:
+        orig_device = tensordict.device
+        if tensordict._has_names():
+            first_names = list(orig_first.names)
+            if all(list(td.names) == first_names for td in tensordict.tensordicts[1:]):
+                orig_empty_names = first_names
+
+    surviving = tensordict.tensordicts[crop_left : n - crop_right]
+    constituent_pad_size: list[int] = [p for pair in non_stack_pairs for p in pair]
+    has_non_stack_pad = bool(
+        constituent_pad_size and any(p != 0 for p in constituent_pad_size)
+    )
+
+    if has_non_stack_pad:
+        for td_i in surviving:
             pad(td_i, constituent_pad_size, value, inplace=True, safe=False)
 
-    if (left > 0 or right > 0) and not tensordict.tensordicts:
-        raise RuntimeError(
-            "Cannot pad along the stack dimension of an empty LazyStackedTensorDict: "
-            "no template constituent is available to fill the new slots."
-        )
+    def _edge_pads(
+        count: int,
+        surviving_edge: TensorDictBase | None,
+        fallback: TensorDictBase | None,
+    ) -> list[TensorDictBase]:
+        if count <= 0:
+            return []
+        template = surviving_edge
+        if template is None:
+            template = (
+                pad(fallback, constituent_pad_size, value, inplace=False, safe=False)
+                if has_non_stack_pad
+                else fallback
+            )
+        return [_pad_filler_like(template, value) for _ in range(count)]
 
-    if right > 0:
-        template = tensordict.tensordicts[-1]
-        new_pads = [_pad_filler_like(template, value) for _ in range(right)]
-        tensordict.tensordicts.extend(new_pads)
-    if left > 0:
-        template = tensordict.tensordicts[0]
-        new_pads = [_pad_filler_like(template, value) for _ in range(left)]
-        tensordict.tensordicts[:0] = new_pads
+    right_pads = _edge_pads(right, surviving[-1] if surviving else None, orig_last)
+    left_pads = _edge_pads(left, surviving[0] if surviving else None, orig_first)
+
+    if left != 0 or right != 0:
+        tensordict.tensordicts[:] = [*left_pads, *surviving, *right_pads]
+        if not tensordict.tensordicts and n > 0:
+            tensordict._device = orig_device
+            tensordict._empty_stack_names = orig_empty_names
 
     new_batch_size = list(tensordict.batch_size)
     for i, (l, r) in enumerate(pairs):
         new_batch_size[i] += l + r
     tensordict._change_batch_size(torch.Size(new_batch_size))
-    if (
-        (left > 0 or right > 0)
-        and left >= 0
-        and right >= 0
-        and not is_dynamo_compiling()
-        and hasattr(tensordict, "_consolidated")
-    ):
-        # The new members are not in the consolidated storage: mark it stale,
-        # as memmap_() does, so that a pickle or a move to another device
-        # holds them. Pads with a negative side are left out: they keep the
-        # members they should drop, a separate bug.
-        # Mark this record and the records it links to, as
-        # _mark_consolidated_stale() does, without its walk over every
-        # member's lock parents.
-        consolidated = tensordict._consolidated
-        while consolidated is not None:
-            consolidated["stale"] = True
-            consolidated = consolidated.get("parent")
+    if left != 0 or right != 0:
+        if not is_dynamo_compiling():
+            tensordict._erase_cache()
+        if not is_dynamo_compiling() and hasattr(tensordict, "_consolidated"):
+            # The member list changed: mark the consolidated storage stale, as
+            # memmap_() does, so pickle, torch.save, and device moves reflect
+            # the updated members.
+            # Mark this record and the records it links to, as
+            # _mark_consolidated_stale() does, without its walk over every
+            # member's lock parents.
+            consolidated = tensordict._consolidated
+            while consolidated is not None:
+                consolidated["stale"] = True
+                consolidated = consolidated.get("parent")
     return tensordict
 
 
