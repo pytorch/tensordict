@@ -1169,6 +1169,8 @@ class TestH5Serialization:
         path = tmp_path / "file.h5"
         h5td = PersistentTensorDict(filename=path, mode="w", batch_size=[3])
         h5td.set("old", torch.zeros(3))
+        h5td.set(("g", "x"), torch.ones(3))
+        h5td.file.attrs["note"] = "kept"
         with pytest.raises(UnicodeEncodeError, match="surrogates not allowed"):
             if write == "set":
                 h5td.set("k", value)
@@ -1176,10 +1178,15 @@ class TestH5Serialization:
                 h5td["k"] = value
             else:
                 h5td.update({"k": value})
-        assert list(h5td.keys(True)) == ["old"]
+        assert set(h5td.keys(True, True)) == {("g", "x"), "old"}
         h5td.close()
         with h5py.File(path, "r") as f:
-            assert list(f) == ["old"]
+            # nothing else was deleted
+            assert list(f) == ["g", "old"]
+            assert list(f["g"]) == ["x"]
+            assert f["g/x"][()].tolist() == [1.0, 1.0, 1.0]
+            assert f["old"][()].tolist() == [0.0, 0.0, 0.0]
+            assert f.attrs["note"] == "kept"
 
     @pytest.mark.parametrize(
         "idx",

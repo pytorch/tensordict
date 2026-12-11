@@ -222,8 +222,9 @@ class _PersistentBackend:
         """Creates the array ``key`` with ``value``, or returns ``False`` if ``key`` exists.
 
         With ``new=True``, if the write of ``value`` raises after this call
-        created the array, the array is deleted before the error propagates
-        (#3848). A failed delete leaves the array, and the error, as they are.
+        created the array, the h5 backend deletes the dataset before the error
+        propagates (#3848); a failed delete leaves the dataset, and the error,
+        as they are. The zarr backend ignores ``new``.
         """
         raise NotImplementedError
 
@@ -1211,6 +1212,7 @@ class _ZarrBackend(_PersistentBackend):
         return create_kwargs
 
     def try_create_dataset(self, file, key, value, kwargs, *, new=False) -> bool:
+        # new is ignored: deleting the array would delete every file under key/
         from zarr.errors import ContainsArrayError, ContainsGroupError
 
         attributes = {}
@@ -1249,16 +1251,7 @@ class _ZarrBackend(_PersistentBackend):
         except (ContainsArrayError, ContainsGroupError):
             return False
         if value.size:
-            try:
-                array[...] = value
-            except Exception:
-                if new:
-                    # this call created the array, which holds nothing of
-                    # value; an append-only store (e.g. ZipStore) keeps it
-                    # (#3848)
-                    with contextlib.suppress(Exception):
-                        self.delete(file, key)
-                raise
+            array[...] = value
         self._after_structural_change(file)
         return True
 

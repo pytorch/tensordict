@@ -1347,45 +1347,6 @@ class TestZarrNonTensor:
         assert td["sub", "x"].tolist() == [0.0, 0.0, 0.0]
         td.close()
 
-    # #3848: a write of strings that zarr cannot encode raised and left the
-    # new key part-written in the store
-    @pytest.mark.parametrize(
-        "value",
-        [["a", "\udcff", "c"], [["a"], ["\udcff"], ["c"]]],
-        ids=["flat", "nested"],
-    )
-    @pytest.mark.parametrize("write", ["set", "setitem", "update"])
-    @pytest.mark.parametrize("store", ["local", "zip"])
-    def test_set_unencodable_strings_new_key(self, tmp_path, value, write, store):
-        from zarr.storage import ZipStore
-
-        path = str(tmp_path / "s.zarr")
-        if store == "zip":
-            td = TensorDict(old=torch.zeros(3), batch_size=[3]).to_zarr(
-                ZipStore(path, mode="w")
-            )
-        else:
-            td = PersistentTensorDict.from_zarr(path, mode="w")
-            td.batch_size = [3]
-            td.set("old", torch.zeros(3))
-        # zarr 3.1 raises UnicodeEncodeError, later versions TypeError
-        with pytest.raises((UnicodeEncodeError, TypeError)):
-            if write == "set":
-                td.set("k", value)
-            elif write == "setitem":
-                td["k"] = value
-            else:
-                td.update({"k": value})
-        if store == "zip":
-            # an append-only store cannot delete what the write left: the
-            # error stays zarr's
-            td.close()
-            return
-        assert list(td.keys(True)) == ["old"]
-        td.close()
-        reopened = zarr.open_group(path, mode="r", use_consolidated=False)
-        assert list(reopened) == ["old"]
-
     # #3830: apply_ wrote an object repr into a bytes column that zarr wrote
     @pytest.mark.parametrize("dtype", ["S3", "vlen"])
     @pytest.mark.parametrize(
