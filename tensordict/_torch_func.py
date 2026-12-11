@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import itertools
+import warnings
 from functools import partial
 from typing import Any, Callable, Sequence, Tuple, TypeVar
 
@@ -32,6 +33,7 @@ from tensordict.utils import (
     _jagged_cat,
     _pass_through,
     _shape,
+    _user_stacklevel,
     _warn_dim_past_batch_dims,
     _zip_strict,
     DeviceType,
@@ -40,7 +42,7 @@ from tensordict.utils import (
     lazy_legacy,
 )
 from torch import Tensor
-from torch.compiler import is_compiling
+from torch.compiler import is_compiling, is_dynamo_compiling
 from torch.nn.parameter import (
     UninitializedBuffer,
     UninitializedParameter,
@@ -1100,13 +1102,37 @@ def _stack_uninit_params(list_of_params, dim: int = 0, out=None):
     return out
 
 
+def _warn_positional_unbiased() -> None:
+    # #3720: torch's parser has checked the arguments of torch.var and torch.std
+    # against their overloads, so a positional argument after dim, or a bool
+    # alone, is unbiased for torch. td.var and td.std read it as keepdim or dim.
+    if is_dynamo_compiling():
+        # Dynamo can trace neither the frame walk nor warnings.warn
+        return
+    warnings.warn(
+        "torch.var and torch.std on a tensordict read a bool passed by "
+        "position as dim or keepdim, where torch reads it as unbiased. "
+        "Starting with TensorDict 0.17, the default will change to reading "
+        "it as unbiased, as torch does. Pass dim and keepdim by name to keep "
+        "today's result, or pass correction by name (correction=0 for "
+        "unbiased=False, correction=1 for unbiased=True) to get the 0.17 "
+        "result.",
+        FutureWarning,
+        stacklevel=_user_stacklevel(),
+    )
+
+
 @implements_for_td(torch.var)
 def _var(td: T, *args: Any, **kwargs: Any) -> T:
+    if len(args) > 1 or (args and isinstance(args[0], bool)):
+        _warn_positional_unbiased()
     return td.var(*args, **kwargs)
 
 
 @implements_for_td(torch.std)
 def _std(td: T, *args: Any, **kwargs: Any) -> T:
+    if len(args) > 1 or (args and isinstance(args[0], bool)):
+        _warn_positional_unbiased()
     return td.std(*args, **kwargs)
 
 
