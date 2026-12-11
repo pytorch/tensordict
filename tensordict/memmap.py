@@ -1174,8 +1174,8 @@ class MemoryMappedTensor(torch.Tensor):
         """Rebuilds a MemoryMappedTensor from a shared-memory handler.
 
         .. deprecated:: 0.15
-            The handler is private, and this method has no replacement. It
-            will be removed in TensorDict 0.17.
+            This method will be removed in TensorDict 0.17. The handler is
+            private, and the method has no replacement.
 
         Args:
             handler: the shared-memory handler of the data.
