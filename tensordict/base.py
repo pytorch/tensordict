@@ -5754,7 +5754,13 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                         f"refine_names: cannot coerce TensorDict names {self.names} with {names_copy}."
                     )
         self._set_names(names)
-        if "_consolidated" in self.__dict__ and not is_dynamo_compiling():
+        if (
+            "_consolidated" in self.__dict__
+            and not is_dynamo_compiling()
+            # pickle consolidates a stale record again: its metadata may list
+            # entries that are gone
+            and not self.__dict__["_consolidated"].get("stale", False)
+        ):
             self._update_consolidated_metadata()
         return self
 
@@ -5872,7 +5878,13 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             self._set_names(None)
         else:
             self._set_names(names)
-        if "_consolidated" in self.__dict__ and not is_dynamo_compiling():
+        if (
+            "_consolidated" in self.__dict__
+            and not is_dynamo_compiling()
+            # pickle consolidates a stale record again: its metadata may list
+            # entries that are gone
+            and not self.__dict__["_consolidated"].get("stale", False)
+        ):
             self._update_consolidated_metadata()
         return self
 
