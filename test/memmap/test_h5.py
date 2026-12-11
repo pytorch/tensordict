@@ -1157,6 +1157,37 @@ class TestH5Serialization:
         assert h5td["sub", "x"].tolist() == [0.0, 0.0, 0.0]
         h5td.close()
 
+    # #3848: a write of strings that h5py cannot encode raised and left the
+    # new key part-written in the file
+    @pytest.mark.parametrize(
+        "value",
+        [["a", "\udcff", "c"], [["a"], ["\udcff"], ["c"]]],
+        ids=["flat", "nested"],
+    )
+    @pytest.mark.parametrize("write", ["set", "setitem", "update"])
+    def test_h5_set_unencodable_strings_new_key(self, tmp_path, value, write):
+        path = tmp_path / "file.h5"
+        h5td = PersistentTensorDict(filename=path, mode="w", batch_size=[3])
+        h5td.set("old", torch.zeros(3))
+        h5td.set(("g", "x"), torch.ones(3))
+        h5td.file.attrs["note"] = "kept"
+        with pytest.raises(UnicodeEncodeError, match="surrogates not allowed"):
+            if write == "set":
+                h5td.set("k", value)
+            elif write == "setitem":
+                h5td["k"] = value
+            else:
+                h5td.update({"k": value})
+        assert set(h5td.keys(True, True)) == {("g", "x"), "old"}
+        h5td.close()
+        with h5py.File(path, "r") as f:
+            # nothing else was deleted
+            assert list(f) == ["g", "old"]
+            assert list(f["g"]) == ["x"]
+            assert f["g/x"][()].tolist() == [1.0, 1.0, 1.0]
+            assert f["old"][()].tolist() == [0.0, 0.0, 0.0]
+            assert f.attrs["note"] == "kept"
+
     @pytest.mark.parametrize(
         "idx",
         [

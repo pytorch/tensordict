@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import json
 import math
@@ -217,7 +218,14 @@ class _PersistentBackend:
     def is_read_only(self, file) -> bool:
         raise NotImplementedError
 
-    def try_create_dataset(self, file, key, value, kwargs) -> bool:
+    def try_create_dataset(self, file, key, value, kwargs, *, new=False) -> bool:
+        """Creates the array ``key`` with ``value``, or returns ``False`` if ``key`` exists.
+
+        With ``new=True``, if the write of ``value`` raises after this call
+        created the array, the h5 backend deletes the dataset before the error
+        propagates (#3848); a failed delete leaves the dataset, and the error,
+        as they are. The zarr backend ignores ``new``.
+        """
         raise NotImplementedError
 
     def copy_dataset(self, dest_file, key, src_node, kwargs) -> None:
@@ -601,7 +609,7 @@ class _H5Backend(_PersistentBackend):
             stop = min(start + rows, node.shape[0])
             node[start:stop] = block[: stop - start]
 
-    def try_create_dataset(self, file, key, value, kwargs) -> bool:
+    def try_create_dataset(self, file, key, value, kwargs, *, new=False) -> bool:
         stack_shape = None
         if isinstance(value, _NonTensorStackArray):
             value, stack_shape = value.array, value.shape
@@ -616,6 +624,11 @@ class _H5Backend(_PersistentBackend):
         except (ValueError, OSError) as err:
             if "name already exists" in str(err):
                 return False
+            if new and isinstance(err, UnicodeEncodeError) and key in file:
+                # h5py created the dataset, then failed to encode a string
+                # that UTF-8 cannot hold, such as a lone surrogate (#3848)
+                with contextlib.suppress(Exception):
+                    del file[key]
             # e.g. a closed or read-only file: the write cannot be made
             raise
 
@@ -1198,7 +1211,8 @@ class _ZarrBackend(_PersistentBackend):
             create_kwargs["chunks"] = tuple(max(1, int(c)) for c in chunks)
         return create_kwargs
 
-    def try_create_dataset(self, file, key, value, kwargs) -> bool:
+    def try_create_dataset(self, file, key, value, kwargs, *, new=False) -> bool:
+        # new is ignored: deleting the array would delete every file under key/
         from zarr.errors import ContainsArrayError, ContainsGroupError
 
         attributes = {}
@@ -3025,9 +3039,19 @@ class PersistentTensorDict(
                 idx = self._process_index(idx, array)
                 self._backend.write_at(array, idx, value)
         else:
+            # #3848: a new top-level key of the tensordict opened on the file
+            # creates no group, so the array that a failed write created can
+            # go; a key that the file reads as a path ("/" in it, "", "." or
+            # "..") is left out
+            new = (
+                not subkey
+                and self._nested_parent is None
+                and "/" not in first_key
+                and first_key not in ("", ".", "..")
+            )
             key = self._process_key(key)
             if not self._backend.try_create_dataset(
-                self.file, key, value, self._dataset_kwargs
+                self.file, key, value, self._dataset_kwargs, new=new
             ):
                 warnings.warn(
                     "Replacing an array with another one is inefficient. "
