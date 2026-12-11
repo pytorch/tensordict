@@ -3267,10 +3267,10 @@ class TestGeneric:
     def test_consolidated_file_overwrite_replace_fails_compiled(
         self, tmp_path, old_file
     ):
-        # #3672: under torch.compile a file that cannot be replaced is
-        # written as before. The compiled call ends as the same compiled call
-        # on a new file does: both return the source and a file that reads
-        # it back, or both raise the same exception
+        # #3672: a compiled call over a file that cannot be replaced ends
+        # as the same compiled call on a new file does: both return the
+        # source and a file that reads it back, or both raise the same
+        # exception
         filename = tmp_path / "td.bin"
         source = TensorDict(a=torch.arange(6.0), b=torch.ones(6, 2), batch_size=[6])
         if old_file == "same_size":
@@ -3305,9 +3305,8 @@ class TestGeneric:
         _IS_WINDOWS, reason="simulates the in-place write of Windows with a mock"
     )
     def test_consolidated_file_overwrite_replace_fails_no_recompile(self, tmp_path):
-        # #3672: under torch.compile the size of a file that is written in
-        # place is not read, so a second in-place write, over a file of
-        # another size, compiles nothing more
+        # #3672: a second compiled in-place write, over a file of another
+        # size, compiles nothing more
         filename = tmp_path / "td.bin"
         source = TensorDict(a=torch.arange(6.0), b=torch.ones(6, 2), batch_size=[6])
 

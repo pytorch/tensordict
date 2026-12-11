@@ -1127,8 +1127,9 @@ class _Serialization:
                         f"int_repr() or dequantize() instead."
                     )
                 if is_compiling():
-                    # under torch.compile the file is written as before: the
-                    # size is not read, so that Dynamo has no value to guard
+                    # a call with a filename that Dynamo compiles runs
+                    # eagerly (#3717) and does not get here; other tracing
+                    # writes the file as before, without reading its size
                     _replace_existing_file(filename)
                 else:
                     inplace_filesize = _replace_existing_file(filename)
