@@ -509,6 +509,44 @@ def test_lazy_write_at_slice_ragged_dim_compiles_unchanged():
     ]
 
 
+@pytest.mark.parametrize("source", ["tensorclass", "decorated"])
+@pytest.mark.parametrize("case", ["dense", "ragged_expanded"])
+def test_lazy_update_at_tensorclass_compile_boundary(source, case):
+    # #3561: the eager ragged broadcast of a tensorclass value must leave the
+    # compiled call unchanged (it still needs the leading size-1 dim, #3562)
+    if source == "tensorclass":
+
+        class Value(TensorClass):
+            a: torch.Tensor
+
+    else:
+
+        @tensorclass
+        class Value:
+            a: torch.Tensor
+
+    sizes = (2, 2, 2) if case == "dense" else (2, 3, 1)
+    ls = lazy_stack([TensorDict(a=torch.zeros(n, 2), batch_size=[n]) for n in sizes])
+    value = Value(a=torch.ones(2), batch_size=[])
+    if case == "ragged_expanded":
+        value = value.unsqueeze(0)
+    ptrs = [td["a"].data_ptr() for td in ls.tensordicts]
+    source_leaf = value.a
+
+    def write(ls, value):
+        return ls.update_at_(value, 0)
+
+    compiled = torch.compile(write, fullgraph=True, backend="eager")
+    assert compiled(ls, value) is ls
+
+    for i, td in enumerate(ls.tensordicts):
+        expected = float(i == 0)
+        torch.testing.assert_close(td["a"], torch.full_like(td["a"], expected))
+    assert [td["a"].data_ptr() for td in ls.tensordicts] == ptrs
+    assert value.a is source_leaf
+    torch.testing.assert_close(value.a, torch.ones_like(value.a))
+
+
 @pytest.mark.parametrize(
     "write",
     [
@@ -2165,6 +2203,64 @@ class TestTD:
             assert out["keep", "b"].dtype == torch.float32
             assert out["ids"].dtype == torch.long
 
+    @pytest.mark.parametrize("fullgraph", [False, True])
+    @pytest.mark.parametrize("dynamic", [None, True])
+    @pytest.mark.parametrize(
+        "dtypes",
+        [
+            (torch.int64,),
+            (torch.float32,),
+            (torch.int64, torch.float32),
+            (torch.float32, torch.int64),
+        ],
+    )
+    def test_consolidate_leaf_size_changes(self, dtypes, dynamic, fullgraph, mode):
+        # #3768: once a leaf size was dynamic, the compiled consolidate()
+        # raised or returned leaves that were truncated or held another
+        # leaf's bytes
+        def consolidate(td):
+            return td.consolidate()
+
+        consolidate_c = torch.compile(
+            consolidate, fullgraph=fullgraph, dynamic=dynamic, mode=mode
+        )
+        for n in (3, 5, 8):
+            td = TensorDict(
+                {
+                    f"k{i}": torch.arange(n, dtype=dtype)
+                    for i, dtype in enumerate(dtypes)
+                }
+            )
+            out = consolidate_c(td)
+            assert out.is_consolidated()
+            assert list(out.keys()) == list(td.keys())
+            for key, value in td.items():
+                torch.testing.assert_close(out[key], value, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("dynamic", [False, None])
+    @pytest.mark.parametrize("lazy", [False, True])
+    def test_consolidate_threads_nested(self, lazy, dynamic, mode):
+        # #3768: the compiled consolidate(num_threads=2) of a nested or lazy
+        # stacked tensordict raised an IndexError on torch 2.11
+        def consolidate(td):
+            return td.consolidate(num_threads=2)
+
+        if lazy:
+            td = LazyStackedTensorDict(
+                TensorDict(a=torch.arange(4)),
+                TensorDict(a=torch.arange(4, 8)),
+                stack_dim=0,
+            )
+        else:
+            td = TensorDict(a=torch.arange(4), b={"c": torch.arange(4.0)})
+        consolidate_c = torch.compile(consolidate, dynamic=dynamic, mode=mode)
+        out = consolidate_c(td)
+        expected = consolidate(td)
+        assert out.is_consolidated()
+        assert list(out.keys(True, True)) == list(expected.keys(True, True))
+        for key, value in expected.items(True, True):
+            torch.testing.assert_close(out[key], value, rtol=0, atol=0)
+
     @pytest.mark.skipif(
         is_npu_available(),
         reason="torch.device in torch.compile is not supported on NPU currently.",
@@ -3731,7 +3827,8 @@ class TestNN:
         torch.testing.assert_close(sample, td["loc"])
         with set_interaction_type(InteractionType.RANDOM):
             sample = prob_mod_c(td.copy())["sample"]
-        assert (sample != td["loc"]).all()
+        # not .all(): about 1 in 17,000 draws of 1000 values holds an exact 0.0
+        assert (sample != td["loc"]).float().mean() > 0.99
         with set_interaction_type(InteractionType.MEAN):
             sample = prob_mod_c(td.copy())["sample"]
         torch.testing.assert_close(sample, td["loc"])
@@ -3752,12 +3849,12 @@ class TestNN:
             torch.testing.assert_close(sample, td["loc"])
             with set_interaction_type(InteractionType.RANDOM, thread_local=True):
                 sample = prob_mod_c(td.copy())["sample"]
-            assert (sample != td["loc"]).all()
+            assert (sample != td["loc"]).float().mean() > 0.99
             sample = prob_mod_c(td.copy())["sample"]
             torch.testing.assert_close(sample, td["loc"])
             with set_interaction_type(InteractionType.RANDOM, thread_local=True):
                 sample = prob_mod_c(td.copy())["sample"]
-            assert (sample != td["loc"]).all()
+            assert (sample != td["loc"]).float().mean() > 0.99
 
     @pytest.mark.parametrize("method", [False, True])
     def test_tdparams_gather(self, mode, method):
