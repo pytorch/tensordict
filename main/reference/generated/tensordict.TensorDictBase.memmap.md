@@ -108,9 +108,12 @@ Raises:
 
 Note
 
-For an archive, the result is `load_memmap(prefix)`: its leaves
-are views into one copy-on-write mapping of the file, so in-place
-writes do not reach the file, and it is not locked. Archives are
+For an archive, the result is `load_memmap(prefix)`, wrapped
+in the class of a [`TypedTensorDict`](tensordict.TypedTensorDict.html#tensordict.TypedTensorDict) (and of its
+nested `TypedTensorDict` and `TensorDict` fields, as for a
+directory): its leaves are views into one
+copy-on-write mapping of the file, so in-place writes do not
+reach the file, and it is not locked. Archives are
 written in one pass, so `num_threads` does not speed them up. An
 existing archive is replaced by a new file: a symlink is followed,
 but other hard links keep the old content.

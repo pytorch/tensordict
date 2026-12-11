@@ -60,8 +60,10 @@ legacy layout: do not use it with keys you do not trust.
 `None` is the same as `True`. Defaults to `True`.
 - **archive** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, `prefix` is a file, and a
 zero-filled archive is created there and loaded back with
-`load_memmap(prefix, mode="r+")`, so that in-place writes into
-the result reach the archive. Nested tensors are not supported.
+`load_memmap(prefix, mode="r+")` (wrapped in the class of a
+[`TypedTensorDict`](tensordict.TypedTensorDict.html#tensordict.TypedTensorDict), as for a directory), so
+that in-place writes into the result reach the archive. Nested
+tensors are not supported.
 Defaults to `None`, which creates an archive if `prefix`
 ends with `".tdz"`.
 
