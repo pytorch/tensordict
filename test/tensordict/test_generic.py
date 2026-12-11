@@ -20724,6 +20724,63 @@ print("done")
         out = td.clone().lock_()
         assert td.where(mask, 0, out=out) is out
 
+    @pytest.mark.parametrize(
+        "other_order",
+        [
+            ("a", "b", "c", "d", "e"),
+            ("e", "d", "c", "b", "a"),
+            ("c", "a", "e", "b", "d"),
+        ],
+    )
+    def test_where_pad_preserves_other_key_order(self, other_order):
+        mask = torch.tensor([True, False])
+        expected_tail = [k for k in other_order if k != "b"]
+
+        td = TensorDict(
+            {
+                "x": torch.zeros(2),
+                "b": torch.zeros(2),
+                "nested": TensorDict(
+                    {"x": torch.zeros(2), "b": torch.zeros(2)},
+                    batch_size=[2],
+                ),
+            },
+            batch_size=[2],
+        )
+        other = TensorDict(
+            {
+                **{k: torch.ones(2) for k in other_order},
+                "nested": TensorDict(
+                    {k: torch.ones(2) for k in other_order},
+                    batch_size=[2],
+                ),
+                "other_only_nested": TensorDict(
+                    {k: torch.ones(2) for k in other_order},
+                    batch_size=[2],
+                ),
+            },
+            batch_size=[2],
+        )
+
+        result = td.where(mask, other, pad=0)
+        assert list(result.keys()) == [
+            "x",
+            "b",
+            "nested",
+            *expected_tail,
+            "other_only_nested",
+        ]
+        assert list(result["nested"].keys()) == ["x", "b", *expected_tail]
+        assert list(result["other_only_nested"].keys()) == list(other_order)
+        for key in expected_tail:
+            assert torch.equal(result[key], torch.tensor([0.0, 1.0]))
+            assert torch.equal(result["nested", key], torch.tensor([0.0, 1.0]))
+
+        out = td.clone()
+        assert td.where(mask, other, pad=0, out=out) is out
+        assert list(out.keys()) == list(result.keys())
+        assert list(out["nested"].keys()) == list(result["nested"].keys())
+
     def test_torch_where_td_other_tensor_input(self):
         # torch.where(mask, tensor, td): the tensor broadcasts against each leaf
         # and the mask over the batch dims, as in torch.where(~mask, td, tensor)

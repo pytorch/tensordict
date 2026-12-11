@@ -2609,7 +2609,7 @@ class _PointwiseOps:
                 )
 
             result = self.empty() if out is None else out
-            other_keys = set(other.keys())
+            other_keys = dict.fromkeys(other.keys())
             # we turn into a list because out could be = to self!
             for key in list(self.keys()):
                 tensor = self._get_str(key, default=NO_DEFAULT)
@@ -2626,7 +2626,7 @@ class _PointwiseOps:
                 result._set_str(
                     key, val, inplace=False, validated=True, non_blocking=False
                 )
-                other_keys.discard(key)
+                other_keys.pop(key, None)
             for key in other_keys:
                 tensor = None
                 _other = other._get_str(key, default=NO_DEFAULT)
