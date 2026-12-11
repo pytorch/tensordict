@@ -9,6 +9,7 @@ import functools
 import gc
 import importlib.util
 import io
+import json
 import math
 import os
 import pickle
@@ -11308,6 +11309,164 @@ class TestLazyStackedTensorDict:
                 warnings.simplefilter("error")
                 td.set_at_("a", "s1", index)
             assert td.get("a").tolist() == expected.tolist()
+
+    @staticmethod
+    def _saved_3579(form, n, first):
+        def stack(first):
+            return lazy_stack(
+                [TensorDict(a=torch.full((2,), float(first + i))) for i in range(n)]
+            )
+
+        if form == "stack":
+            return stack(first)
+        if form == "entry":
+            return TensorDict(s=stack(first), x=torch.arange(n) + first, batch_size=[n])
+        if form == "stack_of_stacks":
+            return lazy_stack([stack(first + 10 * j) for j in range(n)])
+        if form == "tensorclass":
+            return _Pair(x=stack(first), y=torch.arange(n) + first, batch_size=[n])
+        raise ValueError(form)
+
+    @staticmethod
+    def _save_3579(route, td, path, **kwargs):
+        if route == "memmap_like":
+            return td.memmap_like(path, **kwargs)
+        if route == "save":
+            return td.save(path, **kwargs)
+        if route == "return_early":
+            return td.memmap(path, num_threads=2, return_early=True, **kwargs).result()
+        method, _, threads = route.partition("-")
+        if threads:
+            kwargs["num_threads"] = 2
+        return getattr(td, method)(path, **kwargs)
+
+    @pytest.mark.parametrize(
+        "form", ["stack", "entry", "stack_of_stacks", "tensorclass"]
+    )
+    @pytest.mark.parametrize(
+        "route",
+        [
+            "memmap",
+            "memmap_",
+            "memmap_like",
+            "save",
+            "memmap-threads",
+            "memmap_-threads",
+            "return_early",
+        ],
+    )
+    def test_memmap_over_longer_lazy_stack(self, tmp_path, form, route):
+        # #3579: a lazy stack saved over a longer one in the same directory
+        # loaded the leftover members of the earlier save.
+        self._save_3579(route, self._saved_3579(form, 5, 0), tmp_path)
+        latest = self._saved_3579(form, 3, 10)
+        result = self._save_3579(route, latest, tmp_path)
+        if route == "memmap_like":
+            latest = latest.apply(torch.zeros_like)
+        loaded = TensorDict.load_memmap(tmp_path)
+        assert type(loaded) is type(latest)
+        assert loaded.batch_size == latest.batch_size
+        assert (loaded == latest).all()
+        out = self._saved_3579(form, 3, 100)
+        assert out.load_memmap_(tmp_path) is out
+        assert (out == latest).all()
+        if form == "entry":
+            assert (result.memmap_refresh_() == latest).all()
+        # A save of the longer stack loads in full again.
+        self._save_3579(route, self._saved_3579(form, 5, 20), tmp_path)
+        assert TensorDict.load_memmap(tmp_path).batch_size[0] == 5
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    def test_memmap_over_longer_lazy_stack_empty_and_dim(self, tmp_path, num_threads):
+        # #3579: an empty stack, and a stack along another dim
+        lazy_stack([TensorDict(a=torch.zeros(2)) for _ in range(5)]).memmap_(
+            tmp_path / "empty", num_threads=num_threads
+        )
+        LazyStackedTensorDict(stack_dim=0).memmap_(
+            tmp_path / "empty", num_threads=num_threads
+        )
+        assert TensorDict.load_memmap(tmp_path / "empty").batch_size == (0,)
+        for n in (5, 3):
+            lazy_stack(
+                [TensorDict(a=torch.zeros(2), batch_size=[2]) for _ in range(n)],
+                dim=1,
+            ).memmap(tmp_path / "dim1", num_threads=num_threads)
+        loaded = TensorDict.load_memmap(tmp_path / "dim1")
+        assert loaded.batch_size == (2, 3)
+        assert loaded.stack_dim == 1
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    def test_memmap_refused_save_keeps_stack_of_stacks(self, tmp_path, num_threads):
+        # #3579: a save that is refused after an inner stack whose members are
+        # already mapped in the directory leaves the earlier save loading in full.
+        stacks = self._saved_3579("stack_of_stacks", 5, 0).memmap_(tmp_path)
+        new = lazy_stack([TensorDict(a=torch.zeros(2), device="cpu") for _ in range(3)])
+        refused = lazy_stack([stacks.tensordicts[0][:3], new])
+        with pytest.raises(RuntimeError, match="already exists"):
+            refused.memmap(tmp_path, num_threads=num_threads, existsok=False)
+        loaded = TensorDict.load_memmap(tmp_path)
+        assert loaded.batch_size == (5, 5)
+        assert (loaded == self._saved_3579("stack_of_stacks", 5, 0)).all()
+
+    @pytest.mark.parametrize("refusal", ["existsok", "copy_existing"])
+    def test_memmap_refused_save_keeps_lazy_stack_entry(self, tmp_path, refusal):
+        # #3579: the same for a stack entry of a tensordict, refused at a later
+        # entry
+        if refusal == "existsok":
+            x, kwargs = torch.arange(3) + 10, {"existsok": False}
+        else:
+            x = MemoryMappedTensor.from_tensor(
+                torch.arange(3) + 10, filename=tmp_path / "elsewhere.memmap"
+            )
+            kwargs = {}
+        saved = self._saved_3579("entry", 5, 0).memmap_(tmp_path / "saved")
+        refused = TensorDict(s=saved["s"][:3], x=x, batch_size=[3])
+        with pytest.raises(RuntimeError):
+            refused.memmap(tmp_path / "saved", **kwargs)
+        loaded = TensorDict.load_memmap(tmp_path / "saved")
+        assert (loaded == self._saved_3579("entry", 5, 0)).all()
+
+    def test_memmap_lazy_stack_format(self, tmp_path):
+        # #3579: a stack that finds a member left by a longer save records its
+        # number of members, which a load reads only with the save id that the
+        # top-level meta.json records.
+        def saved(n):
+            return TensorDict(
+                s=lazy_stack([TensorDict(a=torch.zeros(2))] * n), batch_size=[n]
+            )
+
+        def meta(*path):
+            with open(tmp_path.joinpath(*path, "meta.json")) as f:
+                return json.load(f)
+
+        saved(5).memmap(tmp_path)
+        # a save that leaves no stale member writes no new entry
+        assert "_completed_save" not in meta()
+        assert "num_members" not in meta("s")
+        assert "save_id" not in meta("s")
+        saved(3).memmap(tmp_path)
+        top, stack = meta(), meta("s")
+        assert top["_format_version"] == stack["_format_version"] == 1
+        assert stack["num_members"] == 3
+        assert top["_completed_save"] == stack["save_id"]
+        # a save without a lazy stack writes no save id
+        TensorDict(a=torch.zeros(3), batch_size=[3]).memmap(tmp_path / "flat")
+        assert "_completed_save" not in meta("flat")
+
+        # an entry named like the record keeps its entry
+        def named(n):
+            return TensorDict(
+                {
+                    "_completed_save": torch.zeros(n),
+                    "s": lazy_stack([TensorDict()] * n),
+                },
+                batch_size=[n],
+            )
+
+        named(5).memmap(tmp_path / "named")
+        named(3).memmap(tmp_path / "named")
+        assert "num_members" in meta("named", "s")
+        assert meta("named")["_completed_save"]["shape"] == [3]
 
 
 if __name__ == "__main__":

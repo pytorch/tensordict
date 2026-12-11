@@ -38,7 +38,12 @@ from tensordict._archive import (
 )
 from tensordict._deprecation import deprecated
 from tensordict._nestedkey import NestedKey
-from tensordict._td_memmap import _class_id
+from tensordict._td_memmap import (
+    _class_id,
+    _complete_save,
+    _LOAD_COMPLETED_SAVE,
+    _memmap_top_level,
+)
 from tensordict.base import (
     _default_is_leaf,
     _is_leaf_nontensor,
@@ -1765,8 +1770,9 @@ class _Serialization:
         if num_threads > 1:
             executor = _get_shared_executor(num_threads)
             futures = []
-            result = self._memmap_(
-                prefix=prefix,
+            result, save = _memmap_top_level(
+                self,
+                prefix,
                 copy_existing=copy_existing,
                 executor=executor,
                 futures=futures,
@@ -1781,10 +1787,14 @@ class _Serialization:
                 # re-raise the first error of the workers
                 for future in futures:
                     future.result()
+                _complete_save(self, prefix, save)
                 return result
-            return TensorDictFuture(futures, result)
-        result = self._memmap_(
-            prefix=prefix,
+            future = TensorDictFuture(futures, result)
+            future._on_result = lambda: _complete_save(self, prefix, save)
+            return future
+        result, save = _memmap_top_level(
+            self,
+            prefix,
             copy_existing=copy_existing,
             inplace=True,
             futures=None,
@@ -1794,6 +1804,7 @@ class _Serialization:
             existsok=existsok,
             robust_key=robust_key,
         )
+        _complete_save(self, prefix, save)
         return _td_method(result, "lock_")()
 
     def save(
@@ -2106,8 +2117,9 @@ class _Serialization:
         if num_threads > 1:
             executor = _get_shared_executor(num_threads)
             futures = []
-            result = self._memmap_(
-                prefix=prefix,
+            result, save = _memmap_top_level(
+                self,
+                prefix,
                 copy_existing=copy_existing,
                 executor=executor,
                 futures=futures,
@@ -2122,11 +2134,15 @@ class _Serialization:
                 # re-raise the first error of the workers
                 for future in futures:
                     future.result()
+                _complete_save(self, prefix, save)
                 return result
-            return TensorDictFuture(futures, result)
+            future = TensorDictFuture(futures, result)
+            future._on_result = lambda: _complete_save(self, prefix, save)
+            return future
 
-        result = self._memmap_(
-            prefix=prefix,
+        result, save = _memmap_top_level(
+            self,
+            prefix,
             copy_existing=copy_existing,
             inplace=False,
             executor=None,
@@ -2136,6 +2152,7 @@ class _Serialization:
             existsok=existsok,
             robust_key=robust_key,
         )
+        _complete_save(self, prefix, save)
         return _td_method(result, "lock_")()
 
     def memmap_like(
@@ -2279,8 +2296,9 @@ class _Serialization:
             input = _td_method(self, "apply")(
                 _memmap_like_stand_in, named=True, nested_keys=True
             )
-            result = input._memmap_(
-                prefix=prefix,
+            result, save = _memmap_top_level(
+                input,
+                prefix,
                 copy_existing=copy_existing,
                 executor=executor,
                 futures=futures,
@@ -2295,14 +2313,18 @@ class _Serialization:
                 # re-raise the first error of the workers
                 for future in futures:
                     future.result()
+                _complete_save(input, prefix, save)
                 return result
-            return TensorDictFuture(futures, result)
+            future = TensorDictFuture(futures, result)
+            future._on_result = lambda: _complete_save(input, prefix, save)
+            return future
 
         input = _td_method(self, "apply")(
             _memmap_like_stand_in, named=True, nested_keys=True
         )
-        result = input._memmap_(
-            prefix=prefix,
+        result, save = _memmap_top_level(
+            input,
+            prefix,
             copy_existing=copy_existing,
             inplace=False,
             like=True,
@@ -2312,6 +2334,7 @@ class _Serialization:
             existsok=existsok,
             robust_key=robust_key,
         )
+        _complete_save(input, prefix, save)
         return _td_method(result, "lock_")()
 
     def _wrap_archive_result(self, result: TensorDictBase) -> TensorDictBase:
@@ -2637,7 +2660,20 @@ class _Serialization:
             load_kwargs["allow_pickle"] = allow_pickle
         if mode is not None and not isinstance(prefix, _ArchivePath):
             load_kwargs["mode"] = mode
-        out = other_cls._load_memmap(prefix, metadata, **load_kwargs)
+        token = None
+        if _LOAD_COMPLETED_SAVE.get() is None and not _is_tensorclass(other_cls):
+            # The top-level meta.json, which records the save whose lazy
+            # stacks are complete (#3579). That of a tensorclass is in
+            # _tensordict, which is loaded next.
+            completed_save = metadata.get("_completed_save")
+            token = _LOAD_COMPLETED_SAVE.set(
+                completed_save if isinstance(completed_save, str) else ""
+            )
+        try:
+            out = other_cls._load_memmap(prefix, metadata, **load_kwargs)
+        finally:
+            if token is not None:
+                _LOAD_COMPLETED_SAVE.reset(token)
         if (
             not non_blocking
             and device is not None

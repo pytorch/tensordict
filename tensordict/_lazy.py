@@ -54,7 +54,11 @@ from tensordict._indexing import (
     _slices_ragged_dim,
 )
 from tensordict._td import _SubTensorDict, _TensorDictKeysView, TensorDict
-from tensordict._td_memmap import _format_metadata
+from tensordict._td_memmap import (
+    _format_metadata,
+    _LOAD_COMPLETED_SAVE,
+    _TOP_LEVEL_SAVE,
+)
 from tensordict._tensorcollection import TensorCollection
 from tensordict._unbatched import _unbatched_with_batch_size
 from tensordict.base import (
@@ -5114,6 +5118,15 @@ class LazyStackedTensorDict(TensorDictBase):
     ) -> Self:
         if prefix is not None:
             prefix = Path(prefix)
+            save = _TOP_LEVEL_SAVE.get()
+            n = len(self.tensordicts)
+            # A save over a longer stack leaves its extra members on disk: the
+            # load then reads only n members, once the save is complete (#3579).
+            num_members = (
+                {"num_members": n, "save_id": save.lazy_stack_id()}
+                if save is not None and os.path.exists(os.path.join(prefix, str(n)))
+                else {}
+            )
 
             def save_metadata(prefix=prefix, self=self):
                 prefix = Path(prefix)
@@ -5128,6 +5141,7 @@ class LazyStackedTensorDict(TensorDictBase):
                             **_format_metadata(type(self)),
                             "stack_dim": self.stack_dim,
                             "stack_dim_name": self._td_dim_name,
+                            **num_members,
                         }
                     )
                     # Ensure we write bytes to the binary file
@@ -5183,17 +5197,32 @@ class LazyStackedTensorDict(TensorDictBase):
         tensordicts = []
         i = 0
         stack_dim = metadata["stack_dim"]
+        # A save over a longer stack leaves its extra members on disk (#3579).
+        num_members = metadata.get("num_members")
+        save_id = _LOAD_COMPLETED_SAVE.get()
+        if (
+            not save_id
+            or metadata.get("save_id") != save_id
+            or type(num_members) is not int
+        ):
+            num_members = None
+
+        def is_saved(i):
+            return (num_members is None or i < num_members) and (
+                prefix / str(i)
+            ).exists()
+
         if out is not None:
             out = out.unbind(stack_dim)
             num_saved = 0
-            while (prefix / str(num_saved)).exists():
+            while is_saved(num_saved):
                 num_saved += 1
             if num_saved != len(out):
                 raise ValueError(
                     f"Cannot load {num_saved} stacked tensordicts into a stack "
                     f"of {len(out)} tensordicts."
                 )
-        while (prefix / str(i)).exists():
+        while is_saved(i):
             tensordicts.append(
                 TensorDict.load_memmap(
                     prefix / str(i),
