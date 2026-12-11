@@ -28,9 +28,8 @@ Keyword Arguments:
 - **allow_pickle** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - whether non-tensor data saved with
 [`pickle`](https://docs.python.org/3/library/pickle.html#module-pickle) may be loaded. Pickle can run arbitrary code: pass
 `True` only for data you trust. Defaults to `None`, which
-loads pickled data with a `FutureWarning`. Starting with
-TensorDict 0.16, the default will change to `False`. See
-[`load_memmap()`](tensordict.TensorDictBase.load_memmap.html#tensordict.TensorDictBase.load_memmap).
+raises a `RuntimeError` on pickled data, as `False` does.
+See [`load_memmap()`](tensordict.TensorDictBase.load_memmap.html#tensordict.TensorDictBase.load_memmap).
 - **mode** ([*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*,**optional*) - how the files are mapped: `"r"`, `"r+"`
 or `None`. See [`load_memmap()`](tensordict.TensorDictBase.load_memmap.html#tensordict.TensorDictBase.load_memmap). Defaults to `None`.
 

@@ -91,12 +91,11 @@ the entry (a tuple is loaded back as a list). Other values, such as a
 `other.pickle` file. Pickle can execute arbitrary code when it loads,
 so pass `allow_pickle=True` to
 [`load_memmap()`](tensordict.TensorDictBase.load_memmap.html#tensordict.TensorDictBase.load_memmap) only for data that you
-trust. Without it, loading a pickled value warns. Starting with
-TensorDict 0.16, the default will change to `allow_pickle=False`,
-which raises a `RuntimeError` for pickled values. The `dict`,
-`collections.OrderedDict`, `list` and `tuple` classes that
-[`from_pytree()`](tensordict.TensorDictBase.from_pytree.html#tensordict.TensorDictBase.from_pytree) records are also saved by
-name, and load without pickle.
+trust. Without it, loading a pickled value raises a `RuntimeError`
+(until TensorDict 0.16, it loaded the value with a `FutureWarning`).
+The `dict`, `collections.OrderedDict`, `list` and `tuple`
+classes that [`from_pytree()`](tensordict.TensorDictBase.from_pytree.html#tensordict.TensorDictBase.from_pytree) records are also
+saved by name, and load without pickle.
 
 ```
 >>> import tempfile

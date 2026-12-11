@@ -405,8 +405,8 @@ Keyword Arguments:
 
 - **allow_pickle** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - whether pickled non-tensor fields may
 be loaded. See [`load_memmap()`](tensordict.TensorDictBase.load_memmap.html#tensordict.TensorDictBase.load_memmap).
-Defaults to `None`, which loads pickled fields with a
-`FutureWarning`.
+Defaults to `None`, which raises a `RuntimeError` on pickled
+fields, as `False` does.
 - **mode** ([*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*,**optional*) - the mode of the memory maps. See
 [`load_memmap()`](tensordict.TensorDictBase.load_memmap.html#tensordict.TensorDictBase.load_memmap). Defaults to
 `None`.

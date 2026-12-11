@@ -40,8 +40,8 @@ the leaves of a compressed archive. It has no effect on other
 data. Defaults to `0`.
 - **allow_pickle** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, non-tensor entries that
 were pickled are unpickled. Only load pickles from trusted
-sources. If `False`, pickled entries raise a `RuntimeError`. Defaults
-to `None`, which unpickles them with a `FutureWarning`.
+sources. If `False` or `None` (the default), pickled entries
+raise a `RuntimeError`.
 
 Returns:
 
