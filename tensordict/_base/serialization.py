@@ -1446,8 +1446,10 @@ class _Serialization:
             if use_buffer:
                 # #3699: open(..., "w+b") truncates the file under the
                 # tensordicts and processes that map it, and their next read
-                # past the new end is a bus error: replace the file first
-                _replace_existing_file(filename)
+                # past the new end is a bus error: replace the file first,
+                # unless the caller could not write or read the replacement
+                if _owner_can_read_write(filename):
+                    _replace_existing_file(filename)
                 with open(filename, "w+b") as f:
                     f.write(total_storage._handler.buffer)
             result._consolidated["filename"] = Path(filename).resolve()
@@ -2880,6 +2882,20 @@ def _file_id(filename) -> tuple[int, int, int] | None:
     except OSError:
         return None
     return stat.st_dev, stat.st_ino, stat.st_size
+
+
+def _owner_can_read_write(filename) -> bool:
+    """Tells if the owner bits of the file at ``filename`` allow reading and writing.
+
+    A replacement made by :func:`_replace_existing_file` belongs to the caller
+    and has the old file's mode, so these bits decide if the caller can write
+    and read it (#3699). Returns ``True`` if ``os.stat`` fails, as
+    :func:`_replace_existing_file` then leaves the path as it is.
+    """
+    try:
+        return os.stat(filename).st_mode & 0o600 == 0o600
+    except OSError:
+        return True
 
 
 def _replace_existing_file(filename) -> None:

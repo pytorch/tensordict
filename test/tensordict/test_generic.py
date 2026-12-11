@@ -2799,6 +2799,29 @@ print("done")
         assert (loaded["a"] == torch.arange(100)).all()
         assert [p.name for p in tmp_path.iterdir()] == ["td.bin"]
 
+    @pytest.mark.skipif(
+        _IS_WINDOWS or os.geteuid() == 0, reason="needs POSIX file permissions"
+    )
+    @pytest.mark.parametrize("mode", [0o200, 0o466])
+    def test_consolidated_file_use_buffer_overwrite_owner_bits(self, tmp_path, mode):
+        # #3699: with use_buffer=True, a file whose owner bits lack read or
+        # write is not replaced, since the caller could not open the
+        # replacement, which has the same mode: the write fails as before and
+        # the file keeps its bytes. os.access says the file is writable, as
+        # for another user's file whose group or other bits allow it.
+        filename = tmp_path / "td.bin"
+        TensorDict(a=torch.arange(100), batch_size=[100]).consolidate(filename=filename)
+        data = filename.read_bytes()
+        filename.chmod(mode)
+        with mock.patch("os.access", return_value=True):
+            with pytest.raises(PermissionError):
+                TensorDict(a=torch.tensor([500, 501]), batch_size=[2]).consolidate(
+                    filename=filename, use_buffer=True
+                )
+        filename.chmod(0o600)
+        assert filename.read_bytes() == data
+        assert [p.name for p in tmp_path.iterdir()] == ["td.bin"]
+
     @pytest.mark.parametrize("new_count", [2, 100, 1000])
     def test_consolidated_file_use_buffer_replace_fails(self, tmp_path, new_count):
         # with use_buffer=True, a file that cannot be replaced (as on Windows
