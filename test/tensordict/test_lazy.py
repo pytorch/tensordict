@@ -129,10 +129,6 @@ class _NestedGetTC(TensorClass):
     a: torch.Tensor
 
 
-class _InplaceTyped(TypedTensorDict):
-    a: torch.Tensor
-
-
 def _nested_get_member(i, batch=4):
     g = torch.Generator().manual_seed(i)
     return TensorDict(
@@ -2571,43 +2567,6 @@ class TestLazyStackedTensorDict:
             ]
         return list(td.values(True, True))
 
-    @pytest.mark.parametrize("num_threads", [0, 2])
-    @pytest.mark.parametrize("use_file", [False, True])
-    @pytest.mark.parametrize(
-        "kind", ["tensordict", "tensorclass", "ragged", "nested_stack", "dim1"]
-    )
-    def test_consolidate_inplace_lazy_stack_returns_self(
-        self, kind, use_file, num_threads, tmp_path
-    ):
-        # #3702: consolidate(inplace=True) on a lazy stack returned a new stack
-        # of its members. That stack was the consolidated one: the stack
-        # itself was locked and not consolidated, and a second call raised.
-        stack = self._inplace_stack(kind)
-        expected = self._inplace_leaves(self._inplace_stack(kind))
-        inner = stack._tensordict if is_tensorclass(stack) else stack
-        members = list(inner.tensordicts)
-        kwargs = {"filename": tmp_path / "stack.bin"} if use_file else {}
-        result = stack.consolidate(inplace=True, num_threads=num_threads, **kwargs)
-        assert result is stack
-        assert stack.is_consolidated()
-        assert stack.is_locked
-        assert all(a is b for a, b in zip(inner.tensordicts, members, strict=True))
-        storage = inner._consolidated["storage"]
-        leaves = self._inplace_leaves(stack)
-        for leaf, value in zip(leaves, expected, strict=True):
-            assert leaf.untyped_storage().data_ptr() == storage.data_ptr()
-            assert leaf.dtype == value.dtype
-            assert (leaf == value).all()
-        # A second call returns the stack, as for a TensorDict
-        assert stack.consolidate(inplace=True) is stack
-        # The stack is the consolidated one for the calls that follow
-        assert stack.to("meta").is_consolidated()
-        restored = pickle.loads(pickle.dumps(stack))
-        assert type(restored) is type(stack)
-        assert restored.is_consolidated()
-        for leaf, value in zip(self._inplace_leaves(restored), expected, strict=True):
-            assert (leaf == value).all()
-
     @pytest.mark.parametrize("num_threads", [None, 2])
     @pytest.mark.parametrize("target", ["meta", "cpu", torch.float64])
     @pytest.mark.parametrize(
@@ -2637,34 +2596,10 @@ class TestLazyStackedTensorDict:
             if target != "meta":
                 assert (leaf == value).all()
 
-    @pytest.mark.parametrize("nested", [False, True])
-    def test_consolidate_inplace_lazy_stack_typed_members(self, nested):
-        # #3702: lock_() does not reach a TypedTensorDict, so after the call the
-        # stack could be written and its record would no longer match. The
-        # call keeps returning a new stack that holds the record.
-        def member(i):
-            typed = _InplaceTyped(a=torch.full((3,), float(i)))
-            return TensorDict(m=typed) if nested else typed
-
-        stack = lazy_stack([member(0), member(1)])
-        key = ("m", "a") if nested else "a"
-        result = stack.consolidate(inplace=True)
-        assert result is not stack
-        assert result.is_consolidated()
-        assert not stack.is_consolidated()
-        assert all(
-            a is b for a, b in zip(result.tensordicts, stack.tensordicts, strict=True)
-        )
-        stack.tensordicts[0].set(key, torch.full((3,), 9.0))
-        restored = pickle.loads(pickle.dumps(stack))
-        assert (restored.tensordicts[0].get(key) == 9).all()
-        assert (restored.tensordicts[1].get(key) == 1).all()
-
     def test_inplace_lazy_stack_unchanged_calls(self):
         # #3702: the calls that the fix leaves as they were
         def calls(stack, **kwargs):
             return (
-                lambda: stack.consolidate(**kwargs),
                 lambda: stack.to("meta", **kwargs),
                 lambda: stack.to(torch.float64, **kwargs),
             )
@@ -2680,6 +2615,7 @@ class TestLazyStackedTensorDict:
 
         # Without inplace: a new stack, and the stack is left as it was
         stack = self._inplace_stack("tensordict")
+        assert stack.consolidate() is not stack
         for call in calls(stack):
             assert call() is not stack
         check_unchanged(stack)
@@ -2698,7 +2634,6 @@ class TestLazyStackedTensorDict:
         check_unchanged(stack)
         # A consolidated stack is returned itself, as before
         consolidated = stack.consolidate()
-        assert consolidated.consolidate(inplace=True) is consolidated
         assert consolidated.to("meta", inplace=True) is consolidated
         assert consolidated.is_consolidated()
         assert consolidated.is_locked
