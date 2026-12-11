@@ -229,6 +229,11 @@ class _LazyStackPoint:
     x: torch.Tensor
 
 
+@tensorclass
+class _LazyStackHolder:
+    held: TensorDictBase
+
+
 def _save_and_load(data, save):
     # A copy of data made with pickle, with torch.save, or with the pickler of
     # the multiprocessing queues and pipes (test_pickle_in_*_block)
@@ -932,6 +937,64 @@ class TestGeneric:
         (grad,) = torch.autograd.grad(clone["leaf"].sum(), leaf)
         assert (grad == 1).all()
 
+    @pytest.mark.parametrize(
+        "dtype",
+        [
+            torch.uint16,
+            torch.uint32,
+            torch.uint64,
+            torch.float8_e4m3fn,
+            torch.float8_e4m3fnuz,
+            torch.float8_e5m2,
+            torch.float8_e5m2fnuz,
+            torch.float8_e8m0fnu,
+            torch.float4_e2m1fn_x2,
+            torch.bits1x8,
+            torch.bits2x4,
+            torch.bits4x2,
+            torch.bits8,
+            torch.bits16,
+        ],
+    )
+    @pytest.mark.parametrize("device", get_available_devices())
+    def test_clone_device_dtypes_without_add(self, dtype, device):
+        # #3818: the clone of a tensordict that has a device raised
+        # NotImplementedError for a leaf of a dtype that torch cannot add to
+        int_dtype = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}[
+            dtype.itemsize
+        ]
+        bits = torch.arange(6, dtype=int_dtype, device=device)
+        x = bits.view(dtype)
+        f32 = torch.tensor([-0.0, 0.0, 1.0, 2.0, 3.0, 4.0], device=device)
+
+        @tensorclass
+        class Data:
+            x: torch.Tensor
+
+        def make():
+            return TensorDict(x=x, f32=f32, batch_size=[6], device=device)
+
+        nested = TensorDict(n=make(), batch_size=[6], device=device)
+        stack = lazy_stack([make(), make()])
+        tc = Data(x=x, batch_size=[6], device=device)
+        for clone in (
+            make().clone(),
+            deepcopy(make()),
+            torch.clone(make()),
+            nested.clone()["n"],
+            stack.clone()[1],
+        ):
+            assert clone.device == torch.device(device)
+            assert clone["x"] is not x
+            assert clone["x"].dtype == dtype
+            assert clone["x"].data_ptr() != x.data_ptr()
+            assert torch.equal(clone["x"].view(int_dtype), bits)
+            # the floating leaf is cloned as without the other leaf (#3581)
+            assert torch.signbit(clone["f32"]).tolist()[:2] == [True, False]
+        tc_clone = tc.clone()
+        assert tc_clone.x.dtype == dtype
+        assert torch.equal(tc_clone.x.view(int_dtype), bits)
+
     @pytest.mark.skipif(
         is_npu_available(), reason="torch.nested_tensor is not adapted on NPU currently"
     )
@@ -1485,6 +1548,192 @@ class TestGeneric:
         check(source.consolidate(filename=path))
         check(TensorDict.from_consolidated(path))
 
+    @staticmethod
+    def _quantized_tensor():
+        with warnings.catch_warnings():
+            # recent torch releases warn that quantized tensors are deprecated
+            warnings.filterwarnings(
+                "ignore",
+                "torch.quantize_per_tensor, torch.quantize_per_channel",
+                UserWarning,
+            )
+            return torch.quantize_per_tensor(torch.arange(4.0), 0.1, 0, torch.quint8)
+
+    @staticmethod
+    def _quantized_holder(holder, q):
+        # a tensordict that holds q, and the key of q in the error message
+        if holder == "top":
+            return TensorDict(x=q), "'x'"
+        if holder == "after_plain":
+            return TensorDict(a=torch.zeros(3), x=q), "'x'"
+        if holder == "nested":
+            return TensorDict(n={"x": q}), "('n', 'x')"
+        if holder == "lazy_stack":
+            return lazy_stack([TensorDict(x=q), TensorDict(x=q)]), "('0', 'x')"
+        if holder == "tensorclass":
+            return TensorDict(tc=_LazyStackPoint(x=q)), "('tc', 'x')"
+        njt = torch.nested.nested_tensor([q, q], layout=torch.jagged)
+        return TensorDict(x=njt), "'x'"
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {},
+            {"metadata": True},
+            {"num_threads": 2},
+            {"num_threads": 2, "return_early": True},
+            {"inplace": True},
+            {"filename": True},
+            {"filename": True, "num_threads": 2},
+            {"filename": True, "use_buffer": True},
+        ],
+        ids=[
+            "default",
+            "metadata",
+            "threads",
+            "return_early",
+            "inplace",
+            "filename",
+            "filename_threads",
+            "filename_buffer",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "holder",
+        ["top", "after_plain", "nested", "lazy_stack", "tensorclass", "nested_tensor"],
+    )
+    def test_consolidate_quantized_raises(self, holder, kwargs, tmp_path):
+        # #3716: consolidate() ended the process with a segmentation fault
+        # when a leaf was a quantized tensor, because torch crashes when the
+        # bytes of such a tensor are copied. It raises instead, before it
+        # copies a leaf or touches the file. With a plain leaf copied first
+        # (after_plain), some of the calls raised a NotImplementedError of
+        # torch's instead.
+        q = self._quantized_tensor()
+        td, key = self._quantized_holder(holder, q)
+        kwargs = dict(kwargs)
+        path = tmp_path / "td.bin"
+        TensorDict(a=torch.arange(3.0)).consolidate(filename=path)
+        saved = path.read_bytes()
+        if kwargs.pop("filename", False):
+            kwargs["filename"] = path
+        message = (
+            f"Quantized tensors cannot be consolidated yet, but {key} is one. "
+            "Store its int_repr() or dequantize() instead."
+        )
+        with pytest.raises(NotImplementedError, match=f"^{re.escape(message)}$"):
+            td.consolidate(**kwargs)
+        assert path.read_bytes() == saved
+        assert not td.is_consolidated()
+        assert not td.is_locked
+        if holder == "top":
+            assert td["x"] is q
+        assert q.is_quantized
+        assert q.int_repr().tolist() == [0, 10, 20, 30]
+
+    @pytest.mark.parametrize("return_early", [False, True])
+    @pytest.mark.parametrize(
+        "holder",
+        ["top", "after_plain", "nested", "lazy_stack", "tensorclass", "nested_tensor"],
+    )
+    def test_consolidate_quantized_meta(self, holder, return_early):
+        # #3716: no bytes are copied into a meta storage, so with
+        # device="meta" a quantized leaf keeps the result it had: with worker
+        # threads, a meta leaf of dtype quint8; without them (one leaf and
+        # return_early=False), torch's NotImplementedError
+        q = self._quantized_tensor()
+        td, _ = self._quantized_holder(holder, q)
+        kwargs = {"device": "meta", "num_threads": 2, "return_early": return_early}
+        if holder in ("top", "nested", "tensorclass") and not return_early:
+            with pytest.raises(NotImplementedError) as excinfo:
+                td.consolidate(**kwargs)
+            assert "Quantized tensors cannot be consolidated" not in str(excinfo.value)
+            return
+        result = td.consolidate(**kwargs)
+        if return_early:
+            result = result.result()
+        assert result.is_consolidated()
+        if holder == "lazy_stack":
+            result = result.tensordicts[0]
+        key = {"nested": ("n", "x"), "tensorclass": ("tc", "x")}.get(holder, "x")
+        leaf = result.get(key)
+        assert leaf.dtype == torch.quint8
+        assert leaf.device.type == "meta"
+        if holder == "nested_tensor":
+            assert leaf.is_nested
+        else:
+            assert leaf.shape == q.shape
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "device",
+            "num_threads",
+            "device_filename",
+            "unbatched",
+            "buffer_early",
+            "metadata",
+        ],
+    )
+    def test_consolidate_quantized_other_error(self, case, tmp_path):
+        # #3716: a call that raises for another reason before the file is
+        # touched keeps that exception when a leaf is quantized too
+        q = self._quantized_tensor()
+        td = TensorDict(x=q)
+        path = tmp_path / "td.bin"
+        TensorDict(a=torch.arange(3.0)).consolidate(filename=path)
+        saved = path.read_bytes()
+        if case == "device":
+            # the text is torch's: only the type is pinned
+            kwargs, error, message = {"device": "nonsense"}, RuntimeError, ""
+        elif case == "num_threads":
+            # the text is Python's: only the type is pinned
+            kwargs, error, message = {"num_threads": "2"}, TypeError, ""
+        elif case == "device_filename":
+            kwargs, error = {"filename": path, "device": "meta"}, RuntimeError
+            message = "device and filename are mutually exclusive arguments."
+        elif case == "unbatched":
+            td["u"] = tensordict.UnbatchedTensor(torch.zeros(5))
+            kwargs, error = {"filename": path}, NotImplementedError
+            message = "UnbatchedTensor entries cannot be consolidated yet, but 'u'"
+        elif case == "buffer_early":
+            kwargs = {
+                "filename": path,
+                "use_buffer": True,
+                "num_threads": 2,
+                "return_early": True,
+            }
+            error = NotImplementedError
+            message = "return_early=True is not supported with use_buffer=True"
+        else:
+            td["o"] = NonTensorData(object())
+            kwargs, error = {"filename": path}, RuntimeError
+            message = "Failed to convert the metadata to json"
+        with pytest.raises(error, match=f"^{re.escape(message)}") as excinfo:
+            td.consolidate(**kwargs)
+        assert type(excinfo.value) is error
+        assert path.read_bytes() == saved
+        assert not td.is_consolidated()
+        assert not td.is_locked
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    def test_consolidate_quantized_values(self, num_threads, tmp_path):
+        # #3716: the integer and the float values of a quantized tensor, which
+        # the error names, consolidate as any other leaf
+        q = self._quantized_tensor()
+        td = TensorDict(i=q.int_repr(), f=q.dequantize(), a=torch.zeros(3))
+        path = tmp_path / "td.bin"
+        for td_c in (
+            td.consolidate(num_threads=num_threads),
+            td.consolidate(filename=path, num_threads=num_threads),
+            TensorDict.from_consolidated(path),
+        ):
+            assert td_c.is_consolidated()
+            assert td_c["i"].dtype == torch.uint8
+            assert td_c["i"].tolist() == [0, 10, 20, 30]
+            assert td_c["f"].dtype == torch.float32
+            assert_allclose_td(td_c, td)
+
     def test_consolidate_threads_after_closure_drop(self):
         # #3563: the worker threads are done with the functions that
         # consolidate() and to(device) drop before these return
@@ -1884,6 +2133,165 @@ class TestGeneric:
             pass
         assert type(td["points"]) is _LazyStackPoint
         assert type(td["points"][0]) is _LazyStackPoint
+
+    @pytest.mark.parametrize("device", ["cpu", "meta"])
+    @pytest.mark.parametrize(
+        "layout",
+        [
+            "entry",
+            "nested",
+            "tensorclass",
+            "tensorclass_members",
+            "nested_members",
+            "consolidated",
+        ],
+    )
+    def test_to_inplace_ragged_lazy_stack(self, layout, device):
+        # #3701: to(device, inplace=True) raised "Failed to stack tensors"
+        # when the tensordict held a lazy stack whose members differ in
+        # shape, and left td.device on the new device with no leaf moved. The
+        # tensordict has no device, so "cpu" is a change of device too.
+        if layout == "tensorclass_members":
+            members = [
+                _LazyStackPoint(x=torch.zeros(3)),
+                _LazyStackPoint(x=torch.ones(4)),
+            ]
+        elif layout == "nested_members":
+            members = [
+                TensorDict(x=torch.zeros(3), n=TensorDict(y=torch.zeros(5)), t="a"),
+                TensorDict(x=torch.ones(4), n=TensorDict(y=torch.ones(6)), t="b"),
+            ]
+        else:
+            members = [TensorDict(x=torch.zeros(3)), TensorDict(x=torch.ones(4))]
+        stack = lazy_stack(members)
+        if layout == "nested":
+            stack = TensorDict(held=stack, batch_size=[2])
+        elif layout == "tensorclass":
+            stack = _LazyStackHolder(held=stack, batch_size=[2])
+        td = TensorDict(a=torch.arange(2.0), s=stack, batch_size=[2])
+        if layout == "consolidated":
+            td = td.consolidate()
+        result = td.to(device, inplace=True)
+        device = torch.device(device)
+        assert result is td
+        assert td.device == device
+        assert td["a"].device == device
+        assert td.is_locked == (layout == "consolidated")
+        assert td.is_consolidated() == (layout == "consolidated")
+        stack = td["s"]
+        assert stack.device == device
+        if layout == "nested":
+            stack = stack["held"]
+        elif layout == "tensorclass":
+            assert type(stack) is _LazyStackHolder
+            stack = stack.held
+        elif layout == "tensorclass_members":
+            assert type(stack) is _LazyStackPoint
+            stack = stack._tensordict
+        assert type(stack) is LazyStackedTensorDict
+        for i, member in enumerate(stack.tensordicts):
+            assert member.device == device
+            leaves = [member["x"]]
+            if layout == "nested_members":
+                assert member["n"].device == device
+                assert member["t"] == "ab"[i]
+                leaves.append(member["n", "y"])
+            for leaf, length in zip(leaves, (3 + i, 5 + i), strict=False):
+                assert leaf.device == device
+                assert leaf.shape == (length,)
+                if device.type != "meta":
+                    assert (leaf == i).all()
+
+    @pytest.mark.parametrize("device", ["cpu", "meta"])
+    def test_to_inplace_lazy_stack_unbatched_does_not_warn(self, device):
+        # #3701: this call returned, with a UserWarning that the walk over
+        # the nested tensordicts raised when it read the stacked entry:
+        # "Stacking UnbatchedTensors with different data storage. Only the
+        # first element's data will be kept". The call stacks nothing, and
+        # each member keeps its own data.
+        members = [
+            TensorDict(
+                u=tensordict.UnbatchedTensor(torch.full((5,), float(i))),
+                x=torch.zeros(3),
+            )
+            for i in range(2)
+        ]
+        td = TensorDict(a=torch.zeros(2), s=lazy_stack(members), batch_size=[2])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            result = td.to(device, inplace=True)
+        device = torch.device(device)
+        assert result is td
+        assert td.device == device
+        assert td["a"].device == device
+        for i, member in enumerate(td["s"].tensordicts):
+            assert member.device == device
+            assert member["x"].device == device
+            unbatched = member.get("u")
+            assert type(unbatched) is tensordict.UnbatchedTensor
+            assert unbatched.device == device
+            assert unbatched.data.device == device
+            if device.type != "meta":
+                assert (unbatched.data == i).all()
+
+    def test_to_inplace_non_tensor_stack_and_params_keep_device(self):
+        # #3701: the entries whose device the in-place to does not set are
+        # left as they were
+        td = TensorDict(
+            a=torch.zeros(2),
+            nt=NonTensorStack("a", "b"),
+            p=TensorDictParams(TensorDict(b=torch.zeros(2), batch_size=[2])),
+            batch_size=[2],
+        )
+        params = td["p"]
+        assert td.to("meta", inplace=True) is td
+        assert td.device == torch.device("meta")
+        assert td["a"].device == torch.device("meta")
+        assert type(td.get("nt")) is NonTensorStack
+        assert td.get("nt").device is None
+        assert td["nt"] == ["a", "b"]
+        assert td["p"] is params
+        assert params.device is None
+
+    def test_to_inplace_ragged_lazy_stack_typed_root(self):
+        # #3701: a TypedTensorDict keeps its entries in a TensorDict, so the
+        # in-place move of one that holds a lazy stack of different shapes
+        # raised "Failed to stack tensors" too
+        class Typed(TypedTensorDict):
+            a: torch.Tensor
+            s: TensorDictBase
+
+        members = [TensorDict(x=torch.zeros(3)), TensorDict(x=torch.ones(4))]
+        td = Typed(a=torch.zeros(2), s=lazy_stack(members), batch_size=[2])
+        device = torch.device("meta")
+        assert td.to(device, inplace=True) is td
+        assert type(td) is Typed
+        assert td.device == device
+        assert td["a"].device == device
+        stack = td["s"]
+        assert type(stack) is LazyStackedTensorDict
+        assert stack.device == device
+        for member, length in zip(stack.tensordicts, (3, 4), strict=True):
+            assert member.device == device
+            assert member["x"].device == device
+            assert member["x"].shape == (length,)
+
+    @pytest.mark.parametrize("lengths", [(3, 4), (3, 3)])
+    def test_to_inplace_locked_lazy_stack_raises_lock_error(self, lengths):
+        # #3701: a locked lazy stack inside an unlocked tensordict cannot be
+        # moved in place. With members of different shapes the call raised
+        # "Failed to stack tensors"; it raises the error of the lock, as it
+        # does for members of one shape, and leaves the locked stack alone.
+        stack = lazy_stack([TensorDict(x=torch.full((n,), 1.0)) for n in lengths])
+        td = TensorDict(a=torch.zeros(2), s=stack.lock_(), batch_size=[2])
+        with pytest.raises(RuntimeError, match="Cannot modify locked TensorDict"):
+            td.to("meta", inplace=True)
+        assert td["s"] is stack
+        assert stack.is_locked
+        for member, length in zip(stack.tensordicts, lengths, strict=True):
+            assert member["x"].device == torch.device("cpu")
+            assert member["x"].shape == (length,)
+            assert (member["x"] == 1).all()
 
     def test_consolidate_to_inplace_locked_raises(self):
         # A tensordict that the user locked keeps raising
@@ -7833,6 +8241,56 @@ class TestGeneric:
         assert (td["x"] == torch.tensor([0.0, 1.0, 1.0, 0.0])[:, None]).all()
 
     @pytest.mark.parametrize(
+        "index,expected",
+        [
+            (slice(None), [5.0, 5.0]),
+            (slice(0, 1), [5.0, 0.0]),
+            (slice(0, 0), [0.0, 0.0]),
+        ],
+    )
+    def test_setitem_value_no_batch_dims(self, index, expected):
+        # #3820: td[index] = <TensorDict of batch []> raised RuntimeError
+        td = TensorDict(a=torch.zeros(2, 5), batch_size=[2])
+        td[index] = TensorDict(a=torch.ones(5), batch_size=[])
+        assert td["a"].sum(-1).tolist() == expected
+
+        # new keys: the rows that the index leaves out get zeros, and a
+        # NonTensorData stays a NonTensorData that fills every row
+        td = TensorDict(a=torch.zeros(2, 5), batch_size=[2])
+        td[index] = TensorDict(
+            a=torch.ones(5),
+            s=NonTensorData("x"),
+            n=TensorDict(b=torch.ones(3), t=NonTensorData("y")),
+            batch_size=[],
+        )
+        assert td["a"].sum(-1).tolist() == expected
+        assert (td["n", "b"] == td["a"][:, :3]).all()
+        assert type(td.get("s")) is NonTensorData
+        assert td.get("s").tolist() == ["x", "x"]
+        assert type(td.get(("n", "t"))) is NonTensorData
+        assert td.get(("n", "t")).tolist() == ["y", "y"]
+
+    def test_setitem_value_no_batch_dims_copy_step(self):
+        # a value of batch [] whose leaves start with the size of the index
+        # result takes that batch size and is written row by row, as before
+        # #3820's fix
+        td = TensorDict(a=torch.zeros(2), batch_size=[2])
+        td[:] = TensorDict(a=torch.arange(2.0), batch_size=[])
+        assert td["a"].tolist() == [0.0, 1.0]
+        td = TensorDict(a=torch.zeros(2, 5), batch_size=[2])
+        with pytest.raises(RuntimeError, match="The expanded size of the tensor"):
+            td[:] = TensorDict(a=torch.arange(2.0), batch_size=[])
+        td = TensorDict(a=torch.zeros(2), batch_size=[2])
+        td[0:1] = TensorDict(a=torch.ones(1), s=NonTensorData("x"), batch_size=[])
+        assert td["a"].tolist() == [1.0, 0.0]
+        assert type(td.get("s")) is NonTensorData
+        assert td.get("s").tolist() == ["x", "x"]
+        # a value with batch dims still raises
+        td = TensorDict(a=torch.zeros(2, 5), batch_size=[2])
+        with pytest.raises(RuntimeError, match="indexed destination TensorDict"):
+            td[:] = TensorDict(a=torch.ones(3, 5), batch_size=[3])
+
+    @pytest.mark.parametrize(
         "case",
         [
             "dense",
@@ -9372,6 +9830,35 @@ class TestGeneric:
         td = TensorDict.from_module(nn.Linear(4, 3))
         with pytest.raises(RuntimeError, match="Failed to update 'weight'"):
             td.load_state_dict({"weight": torch.zeros(5, 5), "bias": torch.zeros(3)})
+
+    @pytest.mark.parametrize("locked", [False, True])
+    def test_load_state_dict_from_module_without_params(self, locked):
+        # #3590: the state dict of a module has a _metadata key, but no value,
+        # for a submodule without parameters or buffers (ReLU, Dropout). The
+        # load adds no empty entry for it, so a locked tensordict loads too.
+        def make():
+            return nn.Sequential(
+                nn.Linear(3, 4), nn.ReLU(), nn.Sequential(nn.Dropout(), nn.Linear(4, 2))
+            )
+
+        src, m = make(), make()
+        td = TensorDict.from_module(m)
+        if locked:
+            td.lock_()
+        keys = set(td.keys(True))
+        td.load_state_dict(src.state_dict())
+        assert set(td.keys(True)) == keys
+        for p, p_src in zip(m.parameters(), src.parameters()):
+            assert torch.equal(p, p_src)
+        assert torch.stack([td, TensorDict.from_module(make())]).batch_size == (2,)
+
+    def test_load_state_dict_empty_nested_tensordict(self):
+        # #3590: an empty nested tensordict of a tensordict's state dict has a
+        # batch size in _metadata, and is still loaded
+        src = TensorDict({"a": 0, "e": TensorDict(batch_size=[2])}, [])
+        td = TensorDict().load_state_dict(src.state_dict(), strict=False)
+        assert set(td.keys(True)) == {"a", "e"}
+        assert td["e"].batch_size == (2,)
 
     def test_state_dict_flat_roundtrip(self):
         td = TensorDict({"a": 1, "b": {"c": 2, "d": {"e": 3}}}, [])
@@ -20030,6 +20517,18 @@ class TestGeneric:
         out = td.clone()
         assert td.apply(lambda x: x * 2, batch_size=[3], out=out) is out
         assert_allclose_td(out, td * 2)
+
+    def test_apply_inplace_frees_results(self):
+        td = TensorDict(a=torch.ones(3), b={"c": torch.ones(3), "d": torch.ones(3)})
+        refs = []
+
+        def fn(x):
+            assert all(r() is None for r in refs)
+            refs.append(weakref.ref(y := x + 1))
+            return y
+
+        td.apply(fn, inplace=True)
+        assert len(refs) == 3
 
     @pytest.mark.parametrize("nested_keys", [False, True])
     def test_named_apply_out(self, nested_keys):

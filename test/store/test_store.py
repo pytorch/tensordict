@@ -195,6 +195,24 @@ def _assert_store_matches(store, expected):
             torch.testing.assert_close(element[key], expected[i][key])
 
 
+def _nested_source():
+    # n.y and n.m.y differ, so a write that reaches the wrong one shows
+    return TensorDict(
+        a=torch.zeros(10, 2),
+        n=TensorDict(
+            y=torch.arange(20.0).view(10, 2),
+            m=TensorDict(y=torch.zeros(10, 2), batch_size=[10]),
+            batch_size=[10],
+        ),
+        batch_size=[10],
+    )
+
+
+class _NestedData(TensorClass):
+    a: torch.Tensor
+    n: TensorDict
+
+
 class TestTensorDictStore:
     """Tests for TensorDictStore requiring a running store server."""
 
@@ -205,6 +223,89 @@ class TestTensorDictStore:
         yield td
         td.clear_redis()
         td.close()
+
+    @pytest.mark.parametrize("key", [("n", "y", "z"), ("n", "y", "z", "w")])
+    @pytest.mark.parametrize("method", ["set", "set_", "setitem", "update"])
+    def test_set_key_through_leaf(self, store_td, key, method):
+        # a key that goes through a leaf raises the KeyError of TensorDict:
+        # the store raised an AttributeError (#3751)
+        store_td["n", "y"] = torch.zeros(10)
+        with pytest.raises(KeyError, match="The entry y is already present"):
+            if method == "setitem":
+                store_td[key] = torch.ones(10)
+            elif method == "update":
+                store_td.update({key: torch.ones(10)})
+            else:
+                getattr(store_td, method)(key, torch.ones(10))
+        assert set(store_td.keys(True, True)) == {("n", "y")}
+        assert (store_td["n", "y"] == 0).all()
+
+    @pytest.mark.parametrize("key", [("n", "y"), ("n", "m", "y")])
+    @pytest.mark.parametrize("method", ["set", "set_", "set_at_"])
+    def test_nested_set_returns_root(self, store_td, key, method):
+        store_td.set(
+            "n",
+            TensorDict(
+                y=torch.zeros(10),
+                m=TensorDict(y=torch.zeros(10), batch_size=[10]),
+                batch_size=[10],
+            ),
+        )
+        if method == "set_at_":
+            expected = torch.zeros(10)
+            expected[0] = 1
+            result = store_td.set_at_(key, torch.tensor(1.0), 0)
+        else:
+            expected = torch.ones(10)
+            result = getattr(store_td, method)(key, expected)
+        assert result is store_td
+        result.set("z", torch.full((10,), 2.0))
+        torch.testing.assert_close(store_td[key], expected)
+        torch.testing.assert_close(store_td["z"], torch.full((10,), 2.0))
+        assert "z" not in store_td["n"].keys()
+
+    @pytest.fixture
+    def nested_td(self, store_td):
+        store_td.update(_nested_source())
+        return store_td
+
+    @pytest.mark.parametrize("method", ["set", "set_"])
+    def test_nested_set_tensorclass(self, nested_td, method):
+        # before #3642, set wrote the value over n.y and set_ raised
+        tc = _NestedData.from_tensordict(nested_td)
+        result = getattr(tc, method)(("n", "m", "y"), torch.ones(10, 2))
+        assert result is tc
+        torch.testing.assert_close(nested_td["n", "m", "y"], torch.ones(10, 2))
+        torch.testing.assert_close(nested_td["n", "y"], _nested_source()["n", "y"])
+
+    @pytest.mark.parametrize(
+        "method,op", [("stack_tensors", torch.stack), ("cat_tensors", torch.cat)]
+    )
+    def test_nested_out_key_returns_root(self, nested_td, method, op):
+        source = _nested_source()
+        result = getattr(nested_td, method)("a", ("n", "y"), out_key=("n", "c"), dim=-1)
+        assert result is nested_td
+        torch.testing.assert_close(
+            nested_td["n", "c"], op([source["a"], source["n", "y"]], dim=-1)
+        )
+        torch.testing.assert_close(nested_td["n", "m", "y"], torch.zeros(10, 2))
+
+    def test_nested_set_locked_chain(self, nested_td):
+        # before #3642, the second set_ ran on td["n"] and raised a KeyError
+        nested_td.lock_()
+        result = nested_td.set_(("n", "y"), torch.ones(10, 2)).set_(
+            "a", torch.full((10, 2), 2.0)
+        )
+        assert result is nested_td
+        torch.testing.assert_close(nested_td["n", "y"], torch.ones(10, 2))
+        torch.testing.assert_close(nested_td["a"], torch.full((10, 2), 2.0))
+        torch.testing.assert_close(nested_td["n", "m", "y"], torch.zeros(10, 2))
+
+    def test_nested_set_inplace_returns_root(self, nested_td):
+        result = nested_td.set(("n", "y"), torch.ones(10, 2), inplace=True)
+        assert result is nested_td
+        torch.testing.assert_close(nested_td["n", "y"], torch.ones(10, 2))
+        torch.testing.assert_close(nested_td["n", "m", "y"], torch.zeros(10, 2))
 
     def test_basic_set_get(self, store_td):
         """Store and retrieve a tensor."""
@@ -572,6 +673,23 @@ class TestTensorDictStore:
         dest.update(store_td, update_batch_size=True)
         assert dest.batch_size == (10,)
         assert (dest["n", "m", "c"] == store_td["n", "m", "c"]).all()
+
+    def test_keys_sort(self, store_td):
+        # #3749: keys(sort=True) returned the nested keys unsorted
+        store_td["a"] = torch.randn(10, 2)
+        store_td["n", "b"] = torch.randn(10, 3)
+        store_td["n", "m", "c"] = torch.randn(10)
+
+        keys = ["a", "n", ("n", "b"), ("n", "m"), ("n", "m", "c")]
+        assert list(store_td.keys(True, sort=True)) == keys
+        assert list(store_td.to_tensordict().keys(True, sort=True)) == keys
+        assert list(store_td["n"].keys(True, sort=True)) == ["b", "m", ("m", "c")]
+        assert list(store_td.keys(True, True, sort=True)) == [
+            "a",
+            ("n", "b"),
+            ("n", "m", "c"),
+        ]
+        assert list(store_td.keys(sort=True)) == ["a", "n"]
 
     def test_keys_leaves_only(self, store_td):
         """Test keys with leaves_only=True."""
@@ -5831,6 +5949,46 @@ class TestNonTensorIndexing:
         finally:
             store.clear_redis()
             store.close()
+
+    @pytest.mark.parametrize("value", ["x", 3])
+    @pytest.mark.parametrize(
+        "batch_size,op",
+        [([], op) for op in ("expand", "reshape", "new_zeros", "sum")]
+        + [
+            ([2], op)
+            for op in ("expand", "reshape", "repeat", "flip", "new_zeros", "sum")
+        ],
+    )
+    def test_non_tensor_shape_ops(self, store_kwargs, value, batch_size, op):
+        # #3831: expand and reshape raised AttributeError on a store with a non-tensor entry
+        ops = {
+            "expand": lambda t: t.expand(3, *batch_size),
+            "reshape": lambda t: t.reshape(1, *batch_size),
+            "repeat": lambda t: t.repeat(2),
+            "flip": lambda t: t.flip(0),
+            "new_zeros": lambda t: t.new_zeros(3),
+            "sum": lambda t: t.sum(),
+        }
+        td = TensorDict(
+            a=torch.ones(*batch_size, 5),
+            s=NonTensorData(value, batch_size=batch_size),
+            batch_size=batch_size,
+        )
+        expected = ops[op](td)
+        prefix = f"td-test-{uuid.uuid4().hex}"
+        try:
+            store = TensorDictStore.from_tensordict(td, prefix=prefix, **store_kwargs)
+            out = ops[op](store)
+            # reads still return the stored value itself
+            assert store.get("s") == value
+            store.close()
+            assert type(out) is type(expected)
+            assert out.batch_size == expected.batch_size
+            assert torch.equal(out["a"], expected["a"])
+            assert type(out.get("s")) is type(expected.get("s"))
+            assert out.get("s").tolist() == expected.get("s").tolist()
+        finally:
+            _delete_namespace(prefix, store_kwargs)
 
 
 def test_lazy_store_pickle_path():
