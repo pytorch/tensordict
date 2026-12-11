@@ -339,14 +339,53 @@ def _is_str_list(values, ndim) -> bool:
 def _reduced_nested_stack(value) -> bool:
     """Whether the nested NonTensorStack ``value`` holds different str, which ``value.data`` reduces to one (#3840).
 
-    ``value.data`` compares only the first inner stack. A ragged stack is left out.
+    ``value.data`` compares only the first inner stack. A ragged stack is left
+    out, and so is a stack with a leaf that is not exactly ``str``. Two str
+    differ as numpy compares them: without their trailing NUL characters.
     """
     from tensordict.tensorclass import NonTensorStack
 
     if type(value) is not NonTensorStack or -1 in value.batch_size:
         return False
-    strings = value.tolist()
-    return _is_str_list(strings, value.batch_dims) and np.unique(strings).size > 1
+    first = None
+    differ = False
+    for row in _leaf_rows(value, value.batch_dims, NonTensorStack):
+        if row is None:
+            return False
+        if not row:
+            continue
+        if set(map(type, row)) != {str}:
+            return False
+        if differ:
+            # the other rows are still checked for a leaf that is not str
+            continue
+        if first is None:
+            first = row[0]
+        if row.count(first) != len(row):
+            stripped = first.rstrip("\x00")
+            differ = any(leaf.rstrip("\x00") != stripped for leaf in row)
+    return differ
+
+
+def _leaf_rows(node, ndim, stack_cls):
+    """The innermost lists of ``node.tolist()``, ``ndim`` deep, or ``None`` where an item is not a list."""
+    if ndim > 1 and type(node) is stack_cls and node.stack_dim == 0:
+        # node.tolist() is the list of the tolist() of its elements
+        for td in node.tensordicts:
+            yield from _leaf_rows(td, ndim - 1, stack_cls)
+    else:
+        yield from _list_rows(node.tolist(), ndim)
+
+
+def _list_rows(values, ndim):
+    """The innermost lists of the ``ndim``-deep nested list ``values``, or ``None`` where an item is not a list."""
+    if not isinstance(values, list):
+        yield None
+    elif ndim == 1:
+        yield values
+    else:
+        for value in values:
+            yield from _list_rows(value, ndim - 1)
 
 
 def _string_array(value, ndim):
