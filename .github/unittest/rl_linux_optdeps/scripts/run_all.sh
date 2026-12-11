@@ -138,7 +138,7 @@ uv_pip_install "hoptorch>=0.1.4"
 
 printf "* Installing torchrl\n"
 git clone https://github.com/pytorch/rl
-git -C rl checkout --detach "${TORCHRL_REF:-c327b5e74245f1c2f97acc41f6006079f1c168f9}"
+git -C rl checkout --detach "${TORCHRL_REF:-8f022588176d2d5239ffb9cff1e77c97e05c026c}"
 cd rl
 uv_pip_install --no-build-isolation --no-deps -e .
 

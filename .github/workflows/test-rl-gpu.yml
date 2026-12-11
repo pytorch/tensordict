@@ -15,7 +15,7 @@ on:
 env:
   # Keep reverse-dependency results reproducible. Bump this only after the
   # corresponding TorchRL revision has passed this integration suite.
-  TORCHRL_REF: c327b5e74245f1c2f97acc41f6006079f1c168f9
+  TORCHRL_REF: 8f022588176d2d5239ffb9cff1e77c97e05c026c
 
 concurrency:
   # Documentation suggests ${{ github.head_ref }}, but that's only available on pull_request/pull_request_target triggers, so using ${{ github.ref }}.
