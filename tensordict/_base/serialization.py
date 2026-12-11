@@ -948,8 +948,9 @@ class _Serialization:
                 truncates the file before it writes it, so a tensordict or
                 process that maps the file may fault while the save runs,
                 and after it if the save shrank the file; after a save that
-                does not shrink the file, the tensordicts that map it read
-                the new data. Defaults to ``False``.
+                does not shrink the file, whether the tensordicts that map it
+                read the new data depends on the platform. Defaults to
+                ``False``.
             share_memory (bool, optional): if ``True``, the storage is placed
                 in shared memory. Defaults to ``False``.
             pin_memory (bool, optional): if ``True``, the storage is placed in

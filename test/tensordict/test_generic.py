@@ -2662,7 +2662,7 @@ class TestGeneric:
         # they read depends on the platform, as before (on Linux, the new
         # bytes).
         code = """
-import sys, torch
+import os, sys, torch
 from tensordict import TensorDict
 for i, count in enumerate((2, 100000, 200000, None)):
     f = sys.argv[1] + str(i)
@@ -2676,7 +2676,10 @@ for i, count in enumerate((2, 100000, 200000, None)):
     else:
         source = TensorDict(a=torch.arange(float(count)) + 500, c=torch.ones(4))
     expected = source.clone()
+    inode = os.stat(f).st_ino
     saved = source.consolidate(filename=f, use_buffer=True)
+    # a smaller save replaces the file, any other writes it again
+    assert (os.stat(f).st_ino == inode) == (count in (100000, 200000))
     for td in (saved, TensorDict.from_consolidated(f), source):
         assert (td == expected).all()
     for td in (result, loaded):
