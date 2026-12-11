@@ -3202,6 +3202,27 @@ class TestNonTensorData:
         loaded = TensorDict.load_memmap(tmp_path, allow_pickle=True)
         assert loaded.tolist() == [{1, 2}, {3}]
 
+    def test_memmap_stack_of_sets_default_raises(self, tmp_path):
+        # #2223: a NonTensorStack saved as pickle.pkl raises by default
+        NonTensorStack({1, 2}, {3}).memmap(tmp_path)
+        assert (tmp_path / "pickle.pkl").exists()
+        with pytest.raises(RuntimeError, match="allow_pickle=True"):
+            TensorDict.load_memmap(tmp_path)
+
+    @pytest.mark.parametrize("route", ["pickle", "torch.save"])
+    def test_memmap_pickled_field_round_trip_default(self, tmp_path, route):
+        # #2223: pickling a memory-mapped tensordict does not reload it from disk
+        td = TensorDict(x=torch.arange(3), batch_size=[3])
+        td.set_non_tensor("v", {1, 2})
+        td = td.memmap(tmp_path / "td")
+        if route == "pickle":
+            loaded = pickle.loads(pickle.dumps(td))
+        else:
+            torch.save(td, tmp_path / "td.pt")
+            loaded = torch.load(tmp_path / "td.pt", weights_only=False)
+        assert loaded["v"] == {1, 2}
+        assert (loaded["x"] == torch.arange(3)).all()
+
     @pytest.mark.parametrize(
         "backend",
         [

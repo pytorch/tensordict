@@ -733,8 +733,8 @@ the ``other.pickle`` files:
   trust.
 - ``allow_pickle=True``: ``load_memmap`` loads the pickle files. Use this only
   for data from a source that you trust.
-- No value: tensordict 0.14 and 0.15 load the pickle files and emit a
-  ``FutureWarning``. The default changes to ``False`` in tensordict 0.16.
+- No value: since tensordict 0.16, the same as ``False``. Tensordict 0.14
+  and 0.15 loaded the pickle files and emitted a ``FutureWarning``.
 
 The ``date`` value of the example above is in a pickle file:
 
@@ -787,8 +787,8 @@ The zarr backend has a separate, additive ``allow_pickle`` read policy on
 decoding; ``True`` permits it for trusted data; the current default,
 ``None``, reads it with a ``FutureWarning`` only when a pickled field is
 accessed. Starting with TensorDict 0.17, the default will change to
-``allow_pickle=False`` for zarr. This does not change the memory-mapped
-loader's 0.16 schedule. Tensor and JSON zarr entries need no opt-in.
+``allow_pickle=False`` for zarr. The memory-mapped loader already rejects
+pickle by default since 0.16. Tensor and JSON zarr entries need no opt-in.
 See :ref:`storage-zarr` for the policy of newly written stores.
 
 tensordict also protects the paths that it writes:
