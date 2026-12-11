@@ -380,12 +380,12 @@ class _Serialization:
 
         A :class:`~tensordict.NonTensorStack` entry, which holds one
         non-tensor value per batch element, is left out except for its
-        metadata, and the call emits a ``FutureWarning``: starting with
-        TensorDict 0.17, the state dict will store these values, and
-        :meth:`~.load_state_dict` will write them. Excluding such entries
-        before calling ``state_dict()``, and loading with ``strict=False``
-        into a tensordict that already holds them, gives the same result on
-        both releases. :meth:`~.memmap` and
+        metadata, and the call emits a ``FutureWarning``. Starting with
+        TensorDict 0.17, the default will change to storing these values in
+        the state dict, and :meth:`~.load_state_dict` will write them.
+        Excluding such entries before calling ``state_dict()``, and loading
+        with ``strict=False`` into a tensordict that already holds them,
+        gives the same result on both releases. :meth:`~.memmap` and
         :meth:`~.load_memmap` save and read their values.
 
         Args:
@@ -435,22 +435,31 @@ class _Serialization:
             "device": self.device,
         }
 
-        outer = getattr(_STATE_DICT_DROPS, "dropped", None) is None
-        if outer:
-            _STATE_DICT_DROPS.dropped = False
+        # None until the loop meets a nested entry: a level that holds only
+        # tensors never touches the thread-local flag.
+        outer = None
         try:
             dotted = False
             for key, item in self.items():
                 if "." in key:
                     dotted = True
-                if not _is_tensor_collection(type(item)):
+                cls = type(item)
+                if not _is_tensor_collection(cls):
                     if not keep_vars:
                         destination[prefix + key] = item.detach()
                     else:
                         destination[prefix + key] = item
                     continue
-                # A NonTensorStack writes its metadata but not its values
-                if _is_non_tensor(type(item)) and not _is_tensorclass(type(item)):
+                if outer is None:
+                    outer = getattr(_STATE_DICT_DROPS, "dropped", None) is None
+                    if outer:
+                        _STATE_DICT_DROPS.dropped = False
+                # A NonTensorStack writes its metadata but not its values. These
+                # are the reads of _is_non_tensor and _is_tensorclass, without
+                # their memo.
+                if getattr(cls, "_is_non_tensor", False) and not getattr(
+                    cls, "_is_tensorclass", False
+                ):
                     _STATE_DICT_DROPS.dropped = True
                 if flatten:
                     item.state_dict(
