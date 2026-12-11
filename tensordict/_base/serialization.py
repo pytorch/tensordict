@@ -2915,18 +2915,19 @@ def _lock_reaches_all(td) -> bool:
     from tensordict._td import TensorDict
     from tensordict.tensorclass import NonTensorData, NonTensorStack
 
-    cls = type(td)
-    if cls is LazyStackedTensorDict or cls is NonTensorStack:
-        for member in td.tensordicts:
-            if not _lock_reaches_all(member):
-                return False
-        return True
-    if cls is TensorDict:
-        for value in td._tensordict.values():
-            if _is_tensor_collection(type(value)) and not _lock_reaches_all(value):
-                return False
-        return True
-    return cls is NonTensorData
+    nodes = [td]
+    while nodes:
+        node = nodes.pop()
+        cls = type(node)
+        if cls is LazyStackedTensorDict or cls is NonTensorStack:
+            nodes.extend(node.tensordicts)
+        elif cls is TensorDict:
+            for value in node._tensordict.values():
+                if _is_tensor_collection(type(value)):
+                    nodes.append(value)
+        elif cls is not NonTensorData:
+            return False
+    return True
 
 
 @torch.compiler.disable
