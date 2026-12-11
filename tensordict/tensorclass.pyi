@@ -1579,7 +1579,7 @@ class TensorClass(_TensorClassInitArgs):
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
         exc_tb: types.TracebackType | None,
-    ) -> None: ...
+    ) -> Literal[False]: ...
     def select(
         self,
         *keys: NestedKey,

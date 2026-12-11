@@ -27,7 +27,7 @@ from warnings import warn
 
 import numpy as np
 import torch
-from tensordict._archive import _memmap_tensor_from_path
+from tensordict._archive import _file_size, _memmap_tensor_from_path
 from tensordict._base.unsupported import _NoShapeOps
 from tensordict._indexing import (
     _entry_index,
@@ -44,6 +44,7 @@ from tensordict.base import (
     _flatten_nested_dicts,
     _foreach_copy_,
     _foreach_copy_compiled,
+    _get_eval_frame_callback,
     _has_lazy_stack,
     _holds_its_tensors,
     _in_dense_is_empty,
@@ -1952,6 +1953,12 @@ class TensorDict(TensorDictBase):
                     # Write into the stack: rebuilding it with
                     # maybe_to_stack() would cost O(size) per write
                     dest_val = dest
+                elif isinstance(dest, torch.Tensor):
+                    # A tensor entry cannot hold a non-tensor value: raise as
+                    # set_ does
+                    raise _InplaceWriteError(
+                        f"Failed to update '{key}' in tensordict {self}"
+                    )
                 else:
                     dest_val = dest.maybe_to_stack()
                 if (
@@ -2531,7 +2538,8 @@ class TensorDict(TensorDictBase):
             # Use encoded filename for file system operations
             safe_key = _encode_key_for_filesystem(key, robust=effective_robust_key)
             memmap_file = prefix / f"{safe_key}.memmap"
-            memmap_file_exists = memmap_file.exists()
+            memmap_file_size = _file_size(memmap_file)
+            memmap_file_exists = memmap_file_size is not None
 
             # If robust encoding is requested but file doesn't exist, try legacy filename
             if (
@@ -2542,10 +2550,12 @@ class TensorDict(TensorDictBase):
             ):
                 legacy_key = _encode_key_for_filesystem(key, robust=False)
                 legacy_file = prefix / f"{legacy_key}.memmap"
-                if legacy_file.exists():
+                legacy_file_size = _file_size(legacy_file)
+                if legacy_file_size is not None:
                     # Use legacy filename for backward compatibility
                     safe_key = legacy_key
                     memmap_file = legacy_file
+                    memmap_file_size = legacy_file_size
                     memmap_file_exists = True
 
             if dtype is None or shape is None:
@@ -2590,6 +2600,7 @@ class TensorDict(TensorDictBase):
                     dtype=_STR_DTYPE_TO_DTYPE[dtype],
                     shape=shape,
                     mode=mode,
+                    size=memmap_file_size,
                 )
                 if device is not None:
                     tensor = tensor.to(device, non_blocking=True)
@@ -2661,6 +2672,18 @@ class TensorDict(TensorDictBase):
         """Creates a sub-tensordict given a tuple key."""
         result = self
         for key_str in key:
+            # memmap_() registers no lock parent: erase the lock cache of each
+            # tensordict above the new entry (#3589). A tensorclass keeps its
+            # lock cache on the tensordict that it wraps. Eager only, also not
+            # in a frame that Dynamo runs eagerly, so that the frames Dynamo
+            # processes do not change
+            if (
+                not is_compiling()
+                and _get_eval_frame_callback is not None
+                and _get_eval_frame_callback() is None
+            ):
+                node = result._tensordict if is_tensorclass(result) else result
+                node._erase_cache_and_parents()
             result_tmp = result._get_str(key_str, default=None)
             if result_tmp is None:
                 result_tmp = result.empty()
@@ -3457,6 +3480,14 @@ def _set_memmap_entry(
         _save_metadata(td, prefix=td._memmap_prefix, metadata=metadata)
 
     td._set_str(key, memmap_tensor, validated=False, inplace=False, ignore_lock=True)
+    if (
+        not is_compiling()
+        and _get_eval_frame_callback is not None
+        and _get_eval_frame_callback() is None
+    ):
+        # The lock cache of td holds the previous leaves (#3589). Eager only,
+        # as in _make_memmap_subtd
+        (td._tensordict if is_tensorclass(td) else td)._erase_cache_and_parents()
 
     return memmap_tensor
 
