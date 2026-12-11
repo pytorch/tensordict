@@ -251,9 +251,35 @@ _SELF_NESTING_ERROR = (
 _UNDO_ON_ERROR_OPS = frozenset({"to_module", "lock_", "unlock_"})
 
 # The dtypes that _clone_recurse clones one leaf at a time: adding a number
-# turns a bool leaf into an integer one. A set, because the test runs once per
-# leaf and looking up torch.bool there costs more than the membership test.
-_CLONE_PER_LEAF_DTYPES = frozenset((torch.bool,))
+# turns a bool leaf into an integer one, and torch has no add for the other
+# dtypes, on CPU or CUDA, so the add raised NotImplementedError (#3818). A set,
+# because the test runs once per leaf and looking up torch.bool there costs more
+# than the membership test.
+_CLONE_PER_LEAF_DTYPES = frozenset(
+    (
+        torch.bool,
+        torch.uint16,
+        torch.uint32,
+        torch.uint64,
+        torch.float8_e4m3fn,
+        torch.float8_e4m3fnuz,
+        torch.float8_e5m2,
+        torch.float8_e5m2fnuz,
+        torch.float8_e8m0fnu,
+        torch.float4_e2m1fn_x2,
+        torch.bits1x8,
+        torch.bits2x4,
+        torch.bits4x2,
+        torch.bits8,
+        torch.bits16,
+    )
+)
+# While torch.compile or torch.export traces a clone, only bool leaves are
+# cloned one at a time, as before #3818: Inductor makes its own add for the uint
+# dtypes and most float8 ones, so such a compiled clone works, and it keeps its
+# graph. is_compiling() runs once per clone, and Dynamo reads it already while
+# it traces a clone, so the test adds no guard.
+_CLONE_PER_LEAF_DTYPES_TRACED = frozenset((torch.bool,))
 
 _GET_DEFAULTS_TO_NONE_REPLACEMENT = "td[key] to raise a KeyError for a missing key"
 
@@ -1629,7 +1655,10 @@ def _unflatten_state_dict(flat_sd):
 
     Creates intermediate nodes from both data keys and _metadata keys, so
     that tensor-collection nodes that carry only metadata (e.g. NonTensorData)
-    are preserved in the nested structure.
+    are preserved in the nested structure. A _metadata key without a batch
+    size, such as the ``{"version": 1}`` that ``nn.Module.state_dict`` writes
+    for each submodule, only annotates a node that holds data: a submodule
+    without parameters or buffers (a ``ReLU``) gets no node.
     """
     _metadata = getattr(flat_sd, "_metadata", None)
     root = collections.OrderedDict()
@@ -1653,12 +1682,22 @@ def _unflatten_state_dict(flat_sd):
         for meta_key, meta_value in _metadata.items():
             if meta_key == "":
                 root._metadata[""] = meta_value
-            else:
-                parts = meta_key.split(".")
-                current = root
+                continue
+            parts = meta_key.split(".")
+            current = root
+            if isinstance(meta_value, dict) and "batch_size" in meta_value:
                 for part in parts:
                     current = _ensure_nested(current, part)
-                current._metadata[""] = meta_value
+            else:
+                # A level without a batch size is not a tensor collection:
+                # nn.Module writes {"version": 1} for every submodule, even
+                # one without parameters or buffers, and an empty node would
+                # become an empty entry in load_state_dict (#3590).
+                for part in parts:
+                    current = current.get(part) if isinstance(current, dict) else None
+                if not isinstance(current, dict):
+                    continue
+            current._metadata[""] = meta_value
 
     return root
 
@@ -1848,6 +1887,34 @@ def _is_leaf_written(cls: Type) -> bool:
     if _is_tensor_collection(cls):
         return _pass_through_cls(cls)
     return issubclass(cls, torch.Tensor)
+
+
+def _nested_nodes(td: TensorDictBase) -> Iterator[TensorCollection]:
+    """Yields the nested tensor collections of ``td`` without reading the entries of a lazy stack.
+
+    ``td.values(True, True, is_leaf=_is_tensor_collection)`` yields the same
+    nodes and, below a lazy stack, the stacked entries of its members. It has
+    to read those, which raises for members of different shapes (#3701). They
+    are built on the fly, so a walk that sets an attribute of each node has
+    no use for them.
+
+    This holds for an exact :class:`~tensordict.TensorDict`, whose nodes are
+    read from its dictionary. A lazy node (a lazy stack, a sub-tensordict or
+    a legacy lazy view) is yielded and not entered. Any other class keeps the
+    ``values`` walk above, which goes below lazy stacks.
+    """
+    if type(td) is not _TENSORDICT_TYPE:
+        yield from td.values(True, True, is_leaf=_is_tensor_collection)  # ty: ignore[invalid-yield]  # this is_leaf yields collections only
+        return
+    for value in td._tensordict.values():
+        if not _is_tensor_collection(type(value)):
+            continue
+        yield value
+        if _pass_through(value):
+            continue
+        node = value._tensordict if is_tensorclass(value) else value
+        if not node._lazy:
+            yield from _nested_nodes(node)
 
 
 def _skip_non_tensor_dest(fn: Callable) -> Callable:
@@ -3775,6 +3842,27 @@ def _value_at_new_dim(td: TensorDictBase, value):
     return value.expand(batch_size)[0]
 
 
+def _value_at_batch_size(value: TensorDictBase, batch_size: torch.Size):
+    """Return ``value``, a tensor collection of batch size ``[]``, broadcast to ``batch_size``.
+
+    The tensors are expanded. A ``NonTensorData`` entry stays a
+    ``NonTensorData`` that holds its data for every element, as a value of
+    batch size ``batch_size`` would: ``expand`` makes it a ``NonTensorStack``,
+    which a write at an index pads with ``None`` (#3819).
+    """
+    from tensordict.tensorclass import NonTensorData
+
+    result = value.expand(batch_size)
+    # the expanded tree is new: unlock it for the writes if it is locked
+    # (expand keeps a lock), and the with block locks it again
+    with result.unlock_():
+        for key, item in value.items(True, True, is_leaf=_is_leaf_nontensor):
+            if isinstance(item, NonTensorData):
+                # NonTensorData.empty keeps the data (as in _expand_to_match_shape)
+                result.set(key, item.empty(batch_size=[*batch_size, *item.batch_size]))
+    return result
+
+
 def _flatten_nested_dicts(source: dict) -> dict:
     """Return ``source`` with the entries of its nested dicts under nested keys."""
     result = {}
@@ -4407,16 +4495,30 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     # try to expand on the left (broadcasting)
                     value = value.expand(indexed_bs)
                 else:
+                    source = value
                     try:
                         # copy and change batch_size if can't be expanded
                         value = value.copy()
                         value.batch_size = indexed_bs
                     except RuntimeError as err:
-                        raise RuntimeError(
-                            f"indexed destination TensorDict batch size is {indexed_bs} "
-                            f"(batch_size = {self.batch_size}, index={index}), "
-                            f"which differs from the source batch size {value.batch_size}"
-                        ) from err
+                        broadcast = None
+                        if not source.batch_dims:
+                            # a value of batch size [] is written to every
+                            # element, as a tensor is (#3820)
+                            try:
+                                broadcast = _value_at_batch_size(source, indexed_bs)
+                            except Exception:
+                                # the value cannot be expanded (e.g. a
+                                # TensorDictStore with a non-tensor entry):
+                                # raise the error below, as before
+                                pass
+                        if broadcast is None:
+                            raise RuntimeError(
+                                f"indexed destination TensorDict batch size is {indexed_bs} "
+                                f"(batch_size = {self.batch_size}, index={index}), "
+                                f"which differs from the source batch size {value.batch_size}"
+                            ) from err
+                        value = broadcast
 
             keys = set(self.keys())
             subtd = None
@@ -10079,7 +10181,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 else:
                     device = torch.device(device)
                     out._device = device
-                    for node in out.values(True, True, is_leaf=_is_tensor_collection):
+                    for node in _nested_nodes(out):
                         if is_tensorclass(node):
                             node._tensordict._device = device
                         else:
@@ -10114,8 +10216,15 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     if is_leaf is _is_leaf_written and _others[0] is None:
                         # a walk of update_, which has one other tensordict
                         nested_fn = _skip_non_tensor_dest(fn)
+                    # A stand-in with no entries pairs every leaf below with
+                    # the default (#3630). update_ keeps the non-tensor entries
+                    # of the parent, which _skip_non_tensor_dest skips (#3605).
                     _others = [
-                        self.empty(recurse=True) if _other is None else _other
+                        (
+                            self.empty(recurse=is_leaf is _is_leaf_written)
+                            if _other is None
+                            else _other
+                        )
                         for _other in _others
                     ]
                 else:
@@ -10188,6 +10297,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                         validated=checked,
                         non_blocking=False,
                     )
+            item_trsf = None
 
         if filter_empty and not any_set:
             return
@@ -10963,11 +11073,14 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         foreach_vals = {}
         all_float = True
         iter_vals = {}
+        per_leaf = (
+            _CLONE_PER_LEAF_DTYPES_TRACED if is_compiling() else _CLONE_PER_LEAF_DTYPES
+        )
         for key, val in zip(keys, vals):
             if (
                 type(val) is torch.Tensor
                 and not val.requires_grad
-                and (dtype := val.dtype) not in _CLONE_PER_LEAF_DTYPES
+                and (dtype := val.dtype) not in per_leaf
             ):
                 foreach_vals[key] = val
                 if all_float and not dtype.is_floating_point:
