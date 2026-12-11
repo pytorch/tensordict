@@ -5117,7 +5117,6 @@ class LazyStackedTensorDict(TensorDictBase):
         existsok,
     ) -> Self:
         if prefix is not None:
-            prefix = Path(prefix)
             save = _TOP_LEVEL_SAVE.get()
             n = len(self.tensordicts)
             # A save over a longer stack leaves its extra members on disk: the
@@ -5127,6 +5126,7 @@ class LazyStackedTensorDict(TensorDictBase):
                 if save is not None and os.path.exists(os.path.join(prefix, str(n)))
                 else {}
             )
+            prefix = Path(prefix)
 
             def save_metadata(prefix=prefix, self=self):
                 prefix = Path(prefix)
