@@ -1486,7 +1486,8 @@ class PersistentTensorDict(
         """The keyword arguments that the tensordict passes to the backend when it creates a dataset.
 
         .. deprecated:: 0.15
-            This is internal and has no replacement.
+            This is internal and has no replacement. This property will be
+            removed in TensorDict 0.17.
         """
         return self._dataset_kwargs
 
@@ -3207,7 +3208,7 @@ def _warn_h5_metadata_differs(
     stored = td._backend.stored_attrs_metadata
     metadata = stored(td.file)
     if metadata is None:
-        # every writer stores the root: a file written before 0.16, or by
+        # every writer stores the root: a file written before 0.15.4, or by
         # another program, loads as it did, without a warning
         return
     if batch_size is None:

@@ -2117,7 +2117,8 @@ def _fields(cls) -> tuple[dataclasses.Field, ...]:
     """Returns the fields of the tensorclass.
 
     .. deprecated:: 0.15
-        Use ``dataclasses.fields(cls)`` instead. It returns the same tuple of
+        This method will be removed in TensorDict 0.17. Use
+        ``dataclasses.fields(cls)`` instead. It returns the same tuple of
         :class:`dataclasses.Field` objects.
     """
     return dataclasses.fields(cls)
@@ -2132,8 +2133,8 @@ def _extend(self, tensordict: list[TensorDictBase] | TensorDictBase) -> None:
     """Appends tensordicts to the lazy stack that the instance holds.
 
     .. deprecated:: 0.15
-        Build a new instance with :func:`tensordict.lazy_stack` or
-        :func:`torch.cat` instead.
+        This method will be removed in TensorDict 0.17. Build a new instance
+        with :func:`tensordict.lazy_stack` or :func:`torch.cat` instead.
     """
     self._tensordict.extend(tensordict)
 
@@ -8443,7 +8444,8 @@ class NonTensorStack(LazyStackedTensorDict):
         """Expands a :class:`NonTensorData` into a stack of copies of it.
 
         .. deprecated:: 0.15
-            Use :meth:`NonTensorData.maybe_to_stack` instead. It differs in
+            This method will be removed in TensorDict 0.17. Use
+            :meth:`NonTensorData.maybe_to_stack` instead. It differs in
             two ways: its elements share the data object of ``non_tensor``,
             whereas this method copies it into every element; and when
             ``non_tensor`` has an empty batch size, it returns ``non_tensor``

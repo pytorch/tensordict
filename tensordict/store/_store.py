@@ -1746,7 +1746,8 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         """Returns a :class:`~tensordict.TensorDict` with a copy of the data of the store.
 
         .. deprecated:: 0.15
-            Use :meth:`to_tensordict` instead.
+            This method will be removed in TensorDict 0.17. Use
+            :meth:`to_tensordict` instead.
         """
         return self.to_tensordict()
 

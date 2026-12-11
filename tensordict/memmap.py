@@ -1174,7 +1174,8 @@ class MemoryMappedTensor(torch.Tensor):
         """Rebuilds a MemoryMappedTensor from a shared-memory handler.
 
         .. deprecated:: 0.15
-            The handler is private, and this method has no replacement.
+            The handler is private, and this method has no replacement. It
+            will be removed in TensorDict 0.17.
 
         Args:
             handler: the shared-memory handler of the data.
@@ -1310,7 +1311,8 @@ class MemoryMappedTensor(torch.Tensor):
         """The index of this tensor in the tensor that it was built from.
 
         .. deprecated:: 0.15
-            This is internal to pickling and has no replacement.
+            This is internal to pickling and has no replacement. This
+            property will be removed in TensorDict 0.17.
         """
         return self._index
 
@@ -1320,7 +1322,8 @@ class MemoryMappedTensor(torch.Tensor):
         """The shape of the tensor that this tensor was built from.
 
         .. deprecated:: 0.15
-            This is internal to pickling and has no replacement.
+            This is internal to pickling and has no replacement. This
+            property will be removed in TensorDict 0.17.
         """
         return self._parent_shape
 

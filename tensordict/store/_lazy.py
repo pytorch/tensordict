@@ -592,8 +592,9 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
             separator (str, optional): the string that joins the parts of a
                 nested key. Defaults to ``"."``.
             inplace (bool, optional): ignored; a new tensordict is always returned.
-                ``True`` is deprecated, and will raise a ``ValueError`` in 0.17,
-                as on the parent store. Defaults to ``False``.
+                ``True`` is deprecated and will be removed in TensorDict 0.17,
+                after which it raises a ``ValueError``, as on the parent store.
+                Defaults to ``False``.
             is_leaf (Callable, optional): see
                 :meth:`~tensordict.TensorDictBase.flatten_keys`. Defaults to
                 ``None``.
@@ -2089,7 +2090,8 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
         """Returns a local copy of the data of the store.
 
         .. deprecated:: 0.15
-            Use :meth:`to_tensordict` instead.
+            This method will be removed in TensorDict 0.17. Use
+            :meth:`to_tensordict` instead.
         """
         return self.to_tensordict()
 
