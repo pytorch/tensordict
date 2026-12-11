@@ -3479,21 +3479,12 @@ def _load_json_types(prefix: Path) -> dict | None:
 
 
 def _load_pickle_file(path, *, allow_pickle: bool | None):
-    if allow_pickle is False:
+    # None, the default, rejects pickle as False does since TensorDict 0.16
+    if allow_pickle is None or allow_pickle is False:
         raise RuntimeError(
             "Refusing to load pickled non-tensor data from a memory-mapped "
             "TensorDict. Pickle can execute arbitrary code. Pass "
             "allow_pickle=True only when the saved data is trusted."
-        )
-    if allow_pickle is None:
-        warnings.warn(
-            "TensorDict.load_memmap is loading a pickled non-tensor field. "
-            "This is only safe for trusted data. Starting with TensorDict "
-            "0.16, the default will change to allow_pickle=False. Pass "
-            "allow_pickle=True to acknowledge trusted data or "
-            "allow_pickle=False to reject pickle now.",
-            FutureWarning,
-            stacklevel=5,
         )
     with path.open("rb") as pickle_file:
         return pickle.load(pickle_file)
@@ -3574,8 +3565,8 @@ def _load_memmap_(
     Keyword Args:
         allow_pickle (bool, optional): whether pickled non-tensor fields may
             be loaded. See :meth:`~tensordict.TensorDictBase.load_memmap`.
-            Defaults to ``None``, which loads pickled fields with a
-            ``FutureWarning``.
+            Defaults to ``None``, which raises a ``RuntimeError`` on pickled
+            fields, as ``False`` does.
         mode (str, optional): the mode of the memory maps. See
             :meth:`~tensordict.TensorDictBase.load_memmap`. Defaults to
             ``None``.
@@ -7673,12 +7664,11 @@ class NonTensorData(NonTensorDataBase):
     ``other.pickle`` file. Pickle can execute arbitrary code when it loads,
     so pass ``allow_pickle=True`` to
     :meth:`~tensordict.TensorDictBase.load_memmap` only for data that you
-    trust. Without it, loading a pickled value warns. Starting with
-    TensorDict 0.16, the default will change to ``allow_pickle=False``,
-    which raises a ``RuntimeError`` for pickled values. The ``dict``,
-    ``collections.OrderedDict``, ``list`` and ``tuple`` classes that
-    :meth:`~tensordict.TensorDict.from_pytree` records are also saved by
-    name, and load without pickle.
+    trust. Without it, loading a pickled value raises a ``RuntimeError``
+    (until TensorDict 0.16, it loaded the value with a ``FutureWarning``).
+    The ``dict``, ``collections.OrderedDict``, ``list`` and ``tuple``
+    classes that :meth:`~tensordict.TensorDict.from_pytree` records are also
+    saved by name, and load without pickle.
 
         >>> import tempfile
         >>> from fractions import Fraction

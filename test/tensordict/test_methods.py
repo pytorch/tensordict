@@ -34,6 +34,7 @@ from tensordict import (
     lazy_legacy,
     lazy_stack,
     LazyStackedTensorDict,
+    load as tensordict_load,
     load_memmap,
     MemoryMappedTensor,
     pack_memmap,
@@ -2950,7 +2951,7 @@ class TestTensorDicts(TestTensorDictsBase):
         td.memmap(prefix=tmpdir, copy_existing=True)
         with pytest.raises(RuntimeError, match="allow_pickle=True"):
             TensorDict.load_memmap(tmpdir, allow_pickle=False)
-        with pytest.warns(FutureWarning, match="TensorDict 0.16, the default"):
+        with pytest.raises(RuntimeError, match="allow_pickle=True"):
             TensorDict.load_memmap(tmpdir)
         loaded = TensorDict.load_memmap(tmpdir, allow_pickle=True)
         assert is_non_tensor(loaded.get(("non", "json", "serializable")))
@@ -6099,6 +6100,69 @@ class TestTensorDicts(TestTensorDictsBase):
         outputs = inputs + 1
         outputs.backward(torch.ones_like(outputs))
         assert (inputs.grad == 1).all()
+
+
+def _memmap_dir_contents(path):
+    return {
+        str(file.relative_to(path)): file.read_bytes()
+        for file in sorted(Path(path).rglob("*"))
+        if file.is_file()
+    }
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        "TensorDict.load_memmap",
+        "TensorDict.load",
+        "tensordict.load_memmap",
+        "tensordict.load",
+        "load_memmap_",
+        "memmap_refresh_",
+    ],
+)
+def test_load_memmap_pickled_field_default_raises(route, tmp_path):
+    # #2223: the default refuses a pickled field, leaves the files, and does not warn
+    td = TensorDict(a=torch.arange(3), batch_size=[3])
+    td.set_non_tensor("pickled", {1, 2})
+    saved = td.memmap(tmp_path)
+    load = {
+        "TensorDict.load_memmap": lambda **kw: TensorDict.load_memmap(tmp_path, **kw),
+        "TensorDict.load": lambda **kw: TensorDict.load(tmp_path, **kw),
+        "tensordict.load_memmap": lambda **kw: load_memmap(tmp_path, **kw),
+        "tensordict.load": lambda **kw: tensordict_load(tmp_path, **kw),
+        "load_memmap_": lambda **kw: TensorDict().load_memmap_(tmp_path, **kw),
+        "memmap_refresh_": lambda **kw: saved.memmap_refresh_(**kw),
+    }[route]
+    before = _memmap_dir_contents(tmp_path)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(RuntimeError, match="allow_pickle=True"):
+            load()
+        assert _memmap_dir_contents(tmp_path) == before
+        if route == "memmap_refresh_":
+            # the refused refresh leaves ``saved`` unmapped, as with False
+            saved = td.memmap(tmp_path)
+        loaded = load(allow_pickle=True)
+    assert not [w for w in caught if issubclass(w.category, FutureWarning)]
+    assert loaded.get_non_tensor("pickled") == {1, 2}
+    assert (loaded["a"] == torch.arange(3)).all()
+
+
+def test_load_memmap_json_values_default_loads(tmp_path):
+    # #2223: tensors and JSON values load with the default, with no warning
+    td = TensorDict(a=torch.arange(3), batch_size=[3])
+    values = {"str": "x", "int": 1, "list": [1, "y"], "dict": {"k": [2, 3]}}
+    for key, value in values.items():
+        td.set_non_tensor(key, value)
+    td.memmap(tmp_path)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        loaded = TensorDict.load_memmap(tmp_path)
+    assert not [w for w in caught if issubclass(w.category, FutureWarning)]
+    for key, value in values.items():
+        assert loaded.get_non_tensor(key) == value
+    assert (loaded["a"] == torch.arange(3)).all()
 
 
 def test_update_select_flat_dict_source():
