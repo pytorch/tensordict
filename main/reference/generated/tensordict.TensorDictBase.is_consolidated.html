@@ -79,7 +79,7 @@
 
 <meta name="llm:navigation-file" content="https://docs.pytorch.org/tensordict/stable/llms.txt">
 <meta name="llm:sitemap" content="https://docs.pytorch.org/tensordict/stable/sitemap.xml">
-<meta name="llm:version" content="main (0.15.0.dev7124+gd18d6e828.d20261211)">
+<meta name="llm:version" content="main (0.15.0.dev7125+g332e05dfa.d20261211)">
 <meta name="llm:project" content="tensordict">
 <meta name="llm:page-type" content="api">
 <link rel="alternate" type="text/plain" href="https://docs.pytorch.org/tensordict/stable/llms.txt" title="LLM Navigation Guide">
@@ -185,7 +185,7 @@
   fbq('track', 'PageView');
 </script>
 <script>
-  document.documentElement.setAttribute('data-version', 'main (0.15.0.dev7124+gd18d6e828.d20261211)');
+  document.documentElement.setAttribute('data-version', 'main (0.15.0.dev7125+g332e05dfa.d20261211)');
 </script>
 <noscript>
   <img height="1" width="1" src="https://www.facebook.com/tr?id=243028289693773&ev=PageView&noscript=1" />
@@ -1763,7 +1763,9 @@ document.write(`
 <dt class="sig sig-object py" id="tensordict.TensorDictBase.is_consolidated">
 <span class="sig-prename descclassname"><span class="pre">TensorDictBase.</span></span><span class="sig-name descname"><span class="pre">is_consolidated</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="headerlink" href="#tensordict.TensorDictBase.is_consolidated" title="Link to this definition">#</a></dt>
 <dd><p>Whether the leaves of the tensordict are views into one storage made by <a class="reference internal" href="tensordict.TensorDictBase.consolidate.html#tensordict.TensorDictBase.consolidate" title="tensordict.TensorDictBase.consolidate"><code class="xref py py-meth docutils literal notranslate"><span class="pre">consolidate()</span></code></a>.</p>
-<p>Becomes <code class="docutils literal notranslate"><span class="pre">False</span></code> when the storage no longer matches the content: after
+<p>Becomes <code class="docutils literal notranslate"><span class="pre">False</span></code> after <a class="reference internal" href="tensordict.TensorDictBase.unlock_.html#tensordict.TensorDictBase.unlock_" title="tensordict.TensorDictBase.unlock_"><code class="xref py py-meth docutils literal notranslate"><span class="pre">unlock_()</span></code></a>, for a lazy stack as for a
+<a class="reference internal" href="tensordict.TensorDict.html#tensordict.TensorDict" title="tensordict.TensorDict"><code class="xref py py-class docutils literal notranslate"><span class="pre">TensorDict</span></code></a>, since its entries can then be
+replaced, and when the storage no longer matches the content: after
 <a class="reference internal" href="tensordict.TensorDictBase.memmap_.html#tensordict.TensorDictBase.memmap_" title="tensordict.TensorDictBase.memmap_"><code class="xref py py-meth docutils literal notranslate"><span class="pre">memmap_()</span></code></a> moves the leaves out of it, after an in-place write
 into a non-tensor entry, or after an entry is replaced, added or
 deleted in an unpickled copy (which is not locked). In-place writes
@@ -2137,7 +2139,7 @@ other methods, see <a class="reference internal" href="../td.html#api-tensordict
        "headline": "TensorDictBase.is_consolidated",
        "description": "A dict[str, torch.Tensor] that behaves like one tensor. - TensorDictBase.is_consolidated",
        "url": "/reference/generated/tensordict.TensorDictBase.is_consolidated.html",
-       "articleBody": "TensorDictBase.is_consolidated# TensorDictBase.is_consolidated()# Whether the leaves of the tensordict are views into one storage made by consolidate(). Becomes False when the storage no longer matches the content: after memmap_() moves the leaves out of it, after an in-place write into a non-tensor entry, or after an entry is replaced, added or deleted in an unpickled copy (which is not locked). In-place writes into the tensor leaves keep it True. Call consolidate() to build a new consolidated copy. Examples \u003e\u003e\u003e import torch \u003e\u003e\u003e from tensordict import TensorDict \u003e\u003e\u003e td = TensorDict(a=torch.zeros(3)) \u003e\u003e\u003e td.is_consolidated(), td.consolidate().is_consolidated() (False, True) Every tensordict class and every tensorclass has this method. For the other methods, see Methods by task.",
+       "articleBody": "TensorDictBase.is_consolidated# TensorDictBase.is_consolidated()# Whether the leaves of the tensordict are views into one storage made by consolidate(). Becomes False after unlock_(), for a lazy stack as for a TensorDict, since its entries can then be replaced, and when the storage no longer matches the content: after memmap_() moves the leaves out of it, after an in-place write into a non-tensor entry, or after an entry is replaced, added or deleted in an unpickled copy (which is not locked). In-place writes into the tensor leaves keep it True. Call consolidate() to build a new consolidated copy. Examples \u003e\u003e\u003e import torch \u003e\u003e\u003e from tensordict import TensorDict \u003e\u003e\u003e td = TensorDict(a=torch.zeros(3)) \u003e\u003e\u003e td.is_consolidated(), td.consolidate().is_consolidated() (False, True) Every tensordict class and every tensorclass has this method. For the other methods, see Methods by task.",
        "author": {
          "@type": "Organization",
          "name": "PyTorch Contributors",
