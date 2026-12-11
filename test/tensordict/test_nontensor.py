@@ -2566,6 +2566,26 @@ class TestNonTensorData:
         assert seen == ["reward", ("next", "text"), ("next", "obs"), "text"]
         assert td["text"] == "obs text" and td["next", "text"] == "next text"
 
+    @pytest.mark.parametrize("default", [None, 0])
+    def test_apply_is_leaf_nontensor_missing_node_gets_default(self, default):
+        # #3630: under a sub-tensordict that the other tensordict lacks, a
+        # non-tensor leaf is paired with the default, not with the entry of
+        # the same name one level up
+        td = TensorDict(
+            text="root",
+            next=TensorDict(text="nested", obs=torch.ones(2), batch_size=[2]),
+            batch_size=[2],
+        )
+        other = TensorDict(text="other root", batch_size=[2])
+        pairs = {}
+
+        def record(x, y):
+            if not isinstance(x, torch.Tensor):
+                pairs[x.data] = y if y is default else y.data
+
+        td.apply(record, other, default=default, is_leaf=is_leaf_nontensor)
+        assert pairs == {"root": "other root", "nested": default}
+
     @pytest.mark.parametrize("compiled", [False, True])
     @pytest.mark.parametrize("kind", ["tensor", "str", "tensorclass"])
     def test_merge_tensordicts_missing_node(self, kind, compiled):

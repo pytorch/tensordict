@@ -225,6 +225,7 @@ is `TensorDictStore`, *lazy store* is `LazyStackedTensorDictStore`,
 | `_masked_fill(mask, value)` | `masked_fill`, without `_masking_on_dense_copy` | return a filled copy; the default fills a clone in place | lazy |
 | `_fill_(key, value)` | `fill_`, and `zero_` with `_fills_without_reading` | fill the entry at the tuple `key`; raise `KeyError` if it is missing | file |
 | `_detach_()` | `detach_`, without `_storage_holds_no_gradients` | detach the leaves in place | sub (raises), lazy, params, typed |
+| `_fast_apply(fn, *others, call_on_nested, named, ...)` | the shape ops, the reductions, `new_*` and the other internal walks over the leaves | apply `fn` without checking its results; with `call_on_nested=True`, hand `fn` each entry, a non-tensor one as a `NonTensorData` | store (not for the `named` walks, a `list` entry, or a raw value in `others`) |
 | `_apply_(fn, *others, **kwargs)` | `apply_` | write the results into the leaves; the default calls `apply(..., inplace=True)` | lazy |
 | `_update_fast(source)` | `update` with default arguments, outside of `torch.compile` | write without the checks and return `True`, or write nothing and return `False` | `TensorDict` |
 | `_update_entries(source, *, clone, inplace, ...)` | `update` | write the entries, after the lock check and the handling of `None`, `self` and `keys_to_update` | sub, lazy, lazy store |
