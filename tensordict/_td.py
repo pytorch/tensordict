@@ -3328,19 +3328,21 @@ class TensorDict(TensorDictBase):
                         and not _is_tensor_collection(type(val))
                     ):
                         continue
-                    if type(val) is TensorDict:
+                    # a field of a shadow tensorclass can hide the method
+                    # (#3694)
+                    hidden = False
+                    try:
                         sub_items = val.items(
                             include_nested=include_nested,
                             leaves_only=leaves_only,
                             is_leaf=is_leaf,
                         )
-                    else:
-                        val_items = val.items
-                        if not callable(val_items):
-                            # a field of a shadow tensorclass hides the method
-                            # (#3694)
-                            val_items = _td_method(val, "items")
-                        sub_items = val_items(
+                    except TypeError:
+                        if callable(val.items):
+                            raise
+                        hidden = True
+                    if hidden:
+                        sub_items = _td_method(val, "items")(
                             include_nested=include_nested,
                             leaves_only=leaves_only,
                             is_leaf=is_leaf,

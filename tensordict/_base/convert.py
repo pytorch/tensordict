@@ -1995,19 +1995,22 @@ class _Conversion:
                     continue
                 if tolist_first:
                     value = value.tolist(convert_tensors=convert_tensors)
-                elif type(value) is _td_base._TENSORDICT_TYPE:
-                    value = value.to_dict(
-                        retain_none=retain_none, convert_tensors=convert_tensors
-                    )
                 else:
-                    to_dict = value.to_dict
-                    if not callable(to_dict):
-                        # a field of a shadow tensorclass hides the method
-                        # (#3694)
-                        to_dict = _td_method(value, "to_dict")
-                    value = to_dict(
-                        retain_none=retain_none, convert_tensors=convert_tensors
-                    )
+                    # a field of a shadow tensorclass can hide the method
+                    # (#3694)
+                    hidden = False
+                    try:
+                        value = value.to_dict(
+                            retain_none=retain_none, convert_tensors=convert_tensors
+                        )
+                    except TypeError:
+                        if callable(value.to_dict):
+                            raise
+                        hidden = True
+                    if hidden:
+                        value = _td_method(value, "to_dict")(
+                            retain_none=retain_none, convert_tensors=convert_tensors
+                        )
             elif convert_tensors:
                 if isinstance(value, torch.Tensor) and convert_tensors == "numpy":
                     value = value.numpy()

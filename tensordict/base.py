@@ -8638,19 +8638,22 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                             # in, so that a flat key takes the fast path instead
                             # of being rebuilt part by part on every level.
                             k_is_str = isinstance(k, str)
-                            if cls is _TENSORDICT_TYPE:
+                            # a field of a shadow tensorclass can hide the
+                            # method (#3694). Calling it first costs nothing
+                            # when it is there, unlike a check on every entry.
+                            hidden = False
+                            try:
                                 sub_items = val.items(
                                     include_nested=include_nested,
                                     leaves_only=leaves_only,
                                     is_leaf=is_leaf,
                                 )
-                            else:
-                                items = val.items
-                                if not callable(items):
-                                    # a field of a shadow tensorclass hides
-                                    # the method (#3694)
-                                    items = _td_method(val, "items")
-                                sub_items = items(
+                            except TypeError:
+                                if callable(val.items):
+                                    raise
+                                hidden = True
+                            if hidden:
+                                sub_items = _td_method(val, "items")(
                                     include_nested=include_nested,
                                     leaves_only=leaves_only,
                                     is_leaf=is_leaf,
@@ -8808,23 +8811,26 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     if include_nested and _is_tensor_collection(cls):
                         # Don't recurse into pass-through values (e.g., UnbatchedTensor)
                         if not _pass_through(val):
-                            if cls is _TENSORDICT_TYPE:
-                                yield from val.values(
+                            # a field of a shadow tensorclass can hide the
+                            # method (#3694)
+                            hidden = False
+                            try:
+                                sub_values = val.values(
                                     include_nested=include_nested,
                                     leaves_only=leaves_only,
                                     is_leaf=is_leaf,
                                 )
-                            else:
-                                values = val.values
-                                if not callable(values):
-                                    # a field of a shadow tensorclass hides
-                                    # the method (#3694)
-                                    values = _td_method(val, "values")
-                                yield from values(
+                            except TypeError:
+                                if callable(val.values):
+                                    raise
+                                hidden = True
+                            if hidden:
+                                sub_values = _td_method(val, "values")(
                                     include_nested=include_nested,
                                     leaves_only=leaves_only,
                                     is_leaf=is_leaf,
                                 )
+                            yield from sub_values
             elif leaves_only:
                 for k in self.keys(sort=sort):
                     val = self._get_str(k, NO_DEFAULT)
