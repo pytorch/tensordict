@@ -228,6 +228,14 @@ class _PersistentBackend:
     def encode_non_tensor(self, value):
         raise NotImplementedError
 
+    def write_strings(self, file, key, value) -> bool:
+        """Writes ``value`` into the string array ``key`` that another tool wrote, if it can.
+
+        Called only after the in-place write of a whole non-tensor entry
+        raised. Returns whether it wrote.
+        """
+        return False
+
     def encode_non_tensor_stack(self, values, shape):
         raise NotImplementedError
 
@@ -308,6 +316,61 @@ def _all_of_type(values, ndim, cls) -> bool:
     if ndim == 0:
         return type(values) is cls
     return all(_all_of_type(value, ndim - 1, cls) for value in values)
+
+
+def _is_str_list(values, ndim) -> bool:
+    """Whether ``values`` is an ``ndim``-deep nested list whose elements are all exactly ``str``."""
+    if ndim == 0:
+        return type(values) is str
+    return isinstance(values, list) and all(
+        _is_str_list(value, ndim - 1) for value in values
+    )
+
+
+def _string_array(value, ndim):
+    """``value`` as a numpy array of ``str``, or ``None`` if it holds anything else."""
+    if isinstance(value, list):
+        if not _is_str_list(value, ndim):
+            # numpy may raise on other elements, such as tensors that require grad
+            return None
+        try:
+            value = np.array(value, dtype=object)
+        except ValueError:
+            # arrays of different shapes
+            return None
+    if isinstance(value, np.ndarray) and (
+        value.dtype.kind in ("T", "U")
+        or (value.dtype.kind == "O" and all(type(item) is str for item in value.flat))
+    ):
+        return value
+    return None
+
+
+def _is_bytes_list(values, ndim) -> bool:
+    """Whether ``values`` is an ``ndim``-deep nested list whose elements are all exactly ``bytes``."""
+    if ndim == 0:
+        return type(values) is bytes
+    return isinstance(values, list) and all(
+        _is_bytes_list(value, ndim - 1) for value in values
+    )
+
+
+def _bytes_array(value, ndim):
+    """``value`` as a numpy array of ``bytes``, or ``None`` if it holds anything else."""
+    if isinstance(value, list):
+        if not _is_bytes_list(value, ndim):
+            return None
+        try:
+            value = np.array(value, dtype=object)
+        except ValueError:
+            # arrays of different shapes
+            return None
+    if type(value) is np.ndarray and (
+        value.dtype.kind == "S"
+        or (value.dtype.kind == "O" and all(type(item) is bytes for item in value.flat))
+    ):
+        return value
+    return None
 
 
 def _reopen(open_with, mode):
@@ -536,6 +599,70 @@ class _H5Backend(_PersistentBackend):
             return None
         return metadata
 
+    def write_strings(self, file, key, value) -> bool:
+        # #3823: h5py cannot write the opaque payload of encode_non_tensor
+        # into a string dataset that h5py wrote, but writes the strings
+        try:
+            data = value.data
+        except AttributeError:
+            # a stack of different values
+            return False
+        if type(data) not in (bytes, np.bytes_) and not (
+            type(data) is np.ndarray and data.dtype.kind in ("S", "O")
+        ):
+            return False
+        import h5py
+
+        node = file.get(key)
+        if not isinstance(node, h5py.Dataset) or node.file.mode != "r+":
+            return False
+        info = h5py.check_string_dtype(node.dtype)
+        if (
+            info is None
+            or h5py.check_opaque_dtype(node.dtype)
+            or np.shape(data) != node.shape
+            or _H5_STR_ATTR in node.attrs
+            or _STACK_ATTR in node.attrs
+        ):
+            # not a string dataset that another tool wrote, or not all of it
+            return False
+        if info.length is None:
+            # variable length: only an object array of str or of bytes that
+            # h5py writes without an error
+            if type(data) is not np.ndarray or data.dtype.kind != "O":
+                return False
+            if all(type(item) is str for item in data.flat):
+                encoding = "ascii" if info.encoding == "ascii" else "utf-8"
+                if not all(
+                    item.encode(encoding, "replace").decode(encoding) == item
+                    for item in data.flat
+                ):
+                    # h5py cannot encode it
+                    return False
+                nul = "\x00"
+            elif all(type(item) is bytes for item in data.flat):
+                nul = b"\x00"
+            else:
+                return False
+            if any(nul in item for item in data.flat):
+                # h5 strings cannot hold it
+                return False
+        else:
+            # fixed width: only bytes that fit, never truncated, and an
+            # array only in the dataset's encoding, as h5py writes them
+            dtype = np.asarray(data).dtype
+            if (
+                dtype.kind != "S"
+                or dtype.itemsize > node.dtype.itemsize
+                or (
+                    type(data) is np.ndarray
+                    and h5py.check_string_dtype(dtype).encoding != info.encoding
+                )
+            ):
+                return False
+        node[()] = data
+        return True
+
     def encode_non_tensor(self, value):
         if isinstance(value, str):
             return value
@@ -631,11 +758,13 @@ class _H5Backend(_PersistentBackend):
 class _ZarrNonTensorPayload:
     """Serialized non-tensor payload to be written as a 1D uint8 zarr array."""
 
-    __slots__ = ("payload", "encoding")
+    __slots__ = ("payload", "encoding", "raw")
 
-    def __init__(self, payload: bytes, encoding: str):
+    def __init__(self, payload: bytes, encoding: str, raw: Any = None):
         self.payload = payload
         self.encoding = encoding
+        # the value that was pickled, if it was
+        self.raw = raw
 
 
 _ZARR_NON_TENSOR_ATTR = "__tensordict_non_tensor__"
@@ -784,6 +913,22 @@ class _ZarrBackend(_PersistentBackend):
     def node_dtype(self, node):
         return np.dtype(node.dtype)
 
+    def _is_bytes_column(self, node) -> bool:
+        """Whether zarr typed ``node`` as fixed-width or variable-length bytes, with at least one dimension."""
+        if node.ndim == 0:
+            # a value can reach a 0-d write already reduced to the first
+            # element of a stack
+            return False
+        kind = self.node_dtype(node).kind
+        if kind == "S":
+            return True
+        if kind != "O":
+            return False
+        from zarr.core.dtype import VariableLengthBytes
+
+        # a variable-length string column is also of kind "O" with numpy 1
+        return isinstance(getattr(node.metadata, "dtype", None), VariableLengthBytes)
+
     def read_full(self, node):
         return node[...]
 
@@ -880,14 +1025,33 @@ class _ZarrBackend(_PersistentBackend):
         idx = self._normalize_index(idx)
         if (
             isinstance(value, _ZarrNonTensorPayload)
-            and value.encoding == "json"
             and self.node_dtype(node).kind in ("T", "U", "O")
             and self._non_tensor_marker(node) is None
         ):
             # A native string column stores the text directly.
-            raw_value = json.loads(value.payload)
+            raw_value = (
+                json.loads(value.payload) if value.encoding == "json" else value.raw
+            )
             if isinstance(raw_value, str):
                 value = raw_value
+            elif idx is Ellipsis:
+                # a whole column of strings (#3816)
+                strings = _string_array(raw_value, node.ndim)
+                if strings is not None and strings.ndim == node.ndim:
+                    value = strings
+        if (
+            isinstance(value, _ZarrNonTensorPayload)
+            and idx is Ellipsis
+            and self._is_bytes_column(node)
+            and self._non_tensor_marker(node) is None
+        ):
+            # a whole column of bytes (#3830)
+            raw_value = (
+                json.loads(value.payload) if value.encoding == "json" else value.raw
+            )
+            data = _bytes_array(raw_value, node.ndim)
+            if data is not None and data.ndim == node.ndim:
+                value = data
         self._check_fits(node, idx, value)
         try:
             node[idx] = value
@@ -1010,7 +1174,7 @@ class _ZarrBackend(_PersistentBackend):
                 return _ZarrNonTensorPayload(payload.encode("utf-8"), "json")
         except (TypeError, ValueError):
             pass
-        return _ZarrNonTensorPayload(pickle.dumps(value), "pickle")
+        return _ZarrNonTensorPayload(pickle.dumps(value), "pickle", value)
 
     def encode_non_tensor_stack(self, values, shape):
         if _all_of_type(values, len(shape), str):
@@ -2646,7 +2810,21 @@ class PersistentTensorDict(
         if not validated:
             value = self._validate_value(value, check_shape=idx is None, key=key)
         non_tensor = is_non_tensor(value)
-        value = self._to_numpy(value, key)
+        original = value
+        try:
+            value = self._to_numpy(value, key)
+        except TypeError:
+            # #3823: a string dataset that h5py wrote takes the strings
+            if not (
+                non_tensor
+                and inplace
+                and idx is None
+                and self._backend.write_strings(
+                    self.file, self._process_key(_unravel_key_to_tuple(key)), original
+                )
+            ):
+                raise
+            return self
         if not inplace:
             if idx is not None:
                 raise RuntimeError("Cannot pass an index to _set when inplace=False.")
@@ -2714,11 +2892,18 @@ class PersistentTensorDict(
                 self._backend.try_create_dataset(
                     self.file, key, value, self._dataset_kwargs
                 )
+            elif idx is None:
+                try:
+                    self._backend.write_at(array, (), value)
+                except OSError:
+                    # #3823: a string dataset that h5py wrote takes the strings
+                    if not (
+                        non_tensor
+                        and self._backend.write_strings(self.file, key, original)
+                    ):
+                        raise
             else:
-                if idx is None:
-                    idx = ()
-                else:
-                    idx = self._process_index(idx, array)
+                idx = self._process_index(idx, array)
                 self._backend.write_at(array, idx, value)
         else:
             key = self._process_key(key)

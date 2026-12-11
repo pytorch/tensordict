@@ -1178,6 +1178,200 @@ class TestZarrNonTensor:
         assert reopened["labels"][:].tolist() == ["new", "new"]
         assert reopened["x"][:].tolist() == [0.0, 1.0]
 
+    # #3816: apply_ wrote an object repr into a string column that zarr wrote
+    @pytest.mark.parametrize("dtype", [str, "U3"])
+    @pytest.mark.parametrize(
+        "method", ["apply_", "apply", "named_apply", "set_", "set_nested"]
+    )
+    @pytest.mark.parametrize("marked", [False, True])
+    def test_inplace_foreign_string_array(self, tmp_path, dtype, method, marked):
+        path = tmp_path / "foreign.zarr"
+        td = TensorDict(x=torch.zeros(3), batch_size=[3])
+        if marked:
+            # a string that tensordict wrote, in the same store (#3762)
+            td["s"] = NonTensorData("text", batch_size=[3])
+        td.to_zarr(path).close()
+        root = zarr.open_group(str(path), mode="a")
+        group = root.create_group("g") if method == "set_nested" else root
+        column = group.create_array("names", shape=(3,), dtype=dtype)
+        column[:] = ["ann", "bob", "cy"]
+        original_dtype = column.dtype
+        expected = ["ann", "bob", "cy"]
+        x = [1.0, 1.0, 1.0]
+
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        if method == "apply_":
+            result = td.apply_(lambda x: x + 1)
+        elif method == "apply":
+            result = td.apply(lambda x: x + 1, inplace=True)
+        elif method == "named_apply":
+            result = td.named_apply(lambda name, x: x + 1, inplace=True)
+        else:
+            key = ("g", "names") if method == "set_nested" else "names"
+            # a string longer than the fixed width is cut to it
+            result = td.set_(key, np.array(["xx", "yy", "zzzz"]))
+            expected = ["xx", "yy", "zzz" if dtype == "U3" else "zzzz"]
+            x = [0.0, 0.0, 0.0]
+        assert result is td
+        td.close()
+
+        reopened = zarr.open_group(str(path), mode="r", use_consolidated=False)
+        column = reopened["g"]["names"] if method == "set_nested" else reopened["names"]
+        assert column.dtype == original_dtype
+        assert not column.attrs
+        assert column[:].tolist() == expected
+        assert reopened["x"][:].tolist() == x
+        if marked:
+            td = PersistentTensorDict.from_zarr(path)
+            assert td["s"] == "text"
+            td.close()
+
+    def test_inplace_foreign_string_array_misfit(self, tmp_path):
+        # #3816: an array of strings that does not fit the column raises, and
+        # the column keeps its strings
+        path = tmp_path / "foreign.zarr"
+        root = zarr.open_group(str(path), mode="w")
+        root.create_array("names", shape=(3,), dtype=str)[:] = ["ann", "bob", "cy"]
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        with pytest.raises(RuntimeError, match="Cannot write a value of shape"):
+            td.set_("names", np.array(["xx", "yy"]))
+        td.close()
+        reopened = zarr.open_group(str(path), mode="r")
+        assert reopened["names"][:].tolist() == ["ann", "bob", "cy"]
+
+    def test_inplace_foreign_string_array_tensor_list(self, tmp_path):
+        # #3816: a list that is not all strings is not handed to numpy, which
+        # raises on tensors that require grad, so the write returns as before
+        path = tmp_path / "foreign.zarr"
+        root = zarr.open_group(str(path), mode="w")
+        root.create_array("names", shape=(3,), dtype="U3")[:] = ["ann", "bob", "cy"]
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        value = NonTensorData([torch.zeros(1, requires_grad=True)] * 3, batch_size=[3])
+        assert td.set_("names", value) is td
+        td.close()
+
+    # #3830: apply_ wrote an object repr into a bytes column that zarr wrote
+    @pytest.mark.parametrize("dtype", ["S3", "vlen"])
+    @pytest.mark.parametrize(
+        "method", ["apply_", "apply", "named_apply", "set_", "set_nested"]
+    )
+    @pytest.mark.parametrize("marked", [False, True])
+    def test_inplace_foreign_bytes_array(self, tmp_path, dtype, method, marked):
+        from zarr.core.dtype import VariableLengthBytes
+
+        path = tmp_path / "foreign.zarr"
+        td = TensorDict(x=torch.zeros(3), batch_size=[3])
+        if marked:
+            # a value that tensordict wrote, in the same store
+            td["s"] = NonTensorData(b"text", batch_size=[3])
+        td.to_zarr(path).close()
+        root = zarr.open_group(str(path), mode="a")
+        group = root.create_group("g") if method == "set_nested" else root
+        column = group.create_array(
+            "names",
+            shape=(3,),
+            dtype="S3" if dtype == "S3" else VariableLengthBytes(),
+        )
+        column[:] = np.array(
+            [b"ann", b"bob", b"cy"], dtype="S3" if dtype == "S3" else object
+        )
+        original_dtype = column.dtype
+        expected = [b"ann", b"bob", b"cy"]
+        x = [1.0, 1.0, 1.0]
+
+        td = PersistentTensorDict.from_zarr(path, mode="r+", allow_pickle=True)
+        if method == "apply_":
+            result = td.apply_(lambda x: x + 1)
+        elif method == "apply":
+            result = td.apply(lambda x: x + 1, inplace=True)
+        elif method == "named_apply":
+            result = td.named_apply(lambda name, x: x + 1, inplace=True)
+        else:
+            key = ("g", "names") if method == "set_nested" else "names"
+            # a value wider than the fixed width is cut to it
+            result = td.set_(key, np.array([b"xx", b"yy", b"zzzz"]))
+            expected = [b"xx", b"yy", b"zzz" if dtype == "S3" else b"zzzz"]
+            x = [0.0, 0.0, 0.0]
+        assert result is td
+        td.close()
+
+        reopened = zarr.open_group(str(path), mode="r", use_consolidated=False)
+        column = reopened["g"]["names"] if method == "set_nested" else reopened["names"]
+        assert column.dtype == original_dtype
+        assert not column.attrs
+        assert column[:].tolist() == expected
+        assert reopened["x"][:].tolist() == x
+        if marked:
+            td = PersistentTensorDict.from_zarr(path, allow_pickle=True)
+            assert td["s"] == b"text"
+            td.close()
+
+    @pytest.mark.parametrize("dtype", ["S3", "vlen"])
+    def test_inplace_foreign_bytes_array_zarr_format_2(self, tmp_path, dtype):
+        # #3830: the same in a zarr format 2 store
+        from zarr.core.dtype import VariableLengthBytes
+
+        path = str(tmp_path / "foreign.zarr")
+        root = zarr.open_group(path, mode="w", zarr_format=2)
+        root.create_array("x", shape=(3,), dtype="float32")[:] = 0
+        column = root.create_array(
+            "names",
+            shape=(3,),
+            dtype="S3" if dtype == "S3" else VariableLengthBytes(),
+        )
+        column[:] = np.array(
+            [b"ann", b"bob", b"cy"], dtype="S3" if dtype == "S3" else object
+        )
+        td = PersistentTensorDict(filename=path, mode="r+", backend="zarr")
+        assert td.apply_(lambda x: x + 1) is td
+        td.close()
+        reopened = zarr.open_group(path, mode="r")
+        assert reopened["names"][:].tolist() == [b"ann", b"bob", b"cy"]
+        assert reopened["x"][:].tolist() == [1.0, 1.0, 1.0]
+
+    @pytest.mark.xfail(
+        strict=True,
+        raises=AssertionError,
+        reason="#3830: apply_ still writes a repr into a 0-d bytes column",
+    )
+    def test_inplace_foreign_bytes_array_0d(self, tmp_path):
+        # #3830: apply_ should keep the bytes of a 0-d bytes column that zarr
+        # wrote. It writes as before, since a value can reach a 0-d write
+        # already reduced to the first element of a stack
+        path = str(tmp_path / "foreign.zarr")
+        root = zarr.open_group(path, mode="w")
+        root.create_array("x", shape=(3,), dtype="float32")[:] = 0
+        root.create_array("name", shape=(), dtype="S3")[...] = b"ann"
+        td = PersistentTensorDict(filename=path, mode="r+", backend="zarr")
+        assert td.batch_size == ()
+        assert td.apply_(lambda x: x + 1) is td
+        td.close()
+        reopened = zarr.open_group(path, mode="r")
+        assert reopened["x"][:].tolist() == [1.0, 1.0, 1.0]
+        assert reopened["name"][()] == b"ann"
+
+    @pytest.mark.parametrize("dtype", ["S3", "vlen"])
+    def test_inplace_foreign_bytes_array_misfit(self, tmp_path, dtype):
+        # #3830: an array of bytes that does not fit the column raises, and
+        # the column keeps its bytes
+        from zarr.core.dtype import VariableLengthBytes
+
+        path = str(tmp_path / "foreign.zarr")
+        root = zarr.open_group(path, mode="w")
+        root.create_array(
+            "names",
+            shape=(3,),
+            dtype="S3" if dtype == "S3" else VariableLengthBytes(),
+        )[:] = np.array(
+            [b"ann", b"bob", b"cy"], dtype="S3" if dtype == "S3" else object
+        )
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        with pytest.raises(RuntimeError, match="Cannot write a value of shape"):
+            td.set_("names", np.array([b"xx", b"yy"]))
+        td.close()
+        reopened = zarr.open_group(path, mode="r")
+        assert reopened["names"][:].tolist() == [b"ann", b"bob", b"cy"]
+
     def test_set_nontensor_inplace_still_raises(self, tmp_path):
         # #3733: an indexed write, and a write over a tensor or into a
         # read-only store, still raise and leave the entries as they are. The

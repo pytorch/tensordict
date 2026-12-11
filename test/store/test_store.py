@@ -5950,6 +5950,46 @@ class TestNonTensorIndexing:
             store.clear_redis()
             store.close()
 
+    @pytest.mark.parametrize("value", ["x", 3])
+    @pytest.mark.parametrize(
+        "batch_size,op",
+        [([], op) for op in ("expand", "reshape", "new_zeros", "sum")]
+        + [
+            ([2], op)
+            for op in ("expand", "reshape", "repeat", "flip", "new_zeros", "sum")
+        ],
+    )
+    def test_non_tensor_shape_ops(self, store_kwargs, value, batch_size, op):
+        # #3831: expand and reshape raised AttributeError on a store with a non-tensor entry
+        ops = {
+            "expand": lambda t: t.expand(3, *batch_size),
+            "reshape": lambda t: t.reshape(1, *batch_size),
+            "repeat": lambda t: t.repeat(2),
+            "flip": lambda t: t.flip(0),
+            "new_zeros": lambda t: t.new_zeros(3),
+            "sum": lambda t: t.sum(),
+        }
+        td = TensorDict(
+            a=torch.ones(*batch_size, 5),
+            s=NonTensorData(value, batch_size=batch_size),
+            batch_size=batch_size,
+        )
+        expected = ops[op](td)
+        prefix = f"td-test-{uuid.uuid4().hex}"
+        try:
+            store = TensorDictStore.from_tensordict(td, prefix=prefix, **store_kwargs)
+            out = ops[op](store)
+            # reads still return the stored value itself
+            assert store.get("s") == value
+            store.close()
+            assert type(out) is type(expected)
+            assert out.batch_size == expected.batch_size
+            assert torch.equal(out["a"], expected["a"])
+            assert type(out.get("s")) is type(expected.get("s"))
+            assert out.get("s").tolist() == expected.get("s").tolist()
+        finally:
+            _delete_namespace(prefix, store_kwargs)
+
 
 def test_lazy_store_pickle_path():
     # LazyStackedTensorDictStore moved from tensordict.store._store to
