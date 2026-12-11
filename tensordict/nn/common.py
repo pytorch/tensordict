@@ -567,6 +567,18 @@ class TensorDictModuleBase(nn.Module):
             cls._out_keys_apparent = out_keys
             cls.out_keys = TensorDictModuleBase.out_keys
         out = super().__new__(cls)
+        # Give each instance its own copy of the class-level keys, so that an
+        # in-place change on one instance does not show on the others (#3804).
+        in_keys = getattr(cls, "_in_keys", None)
+        if isinstance(in_keys, list):
+            out.__dict__["_in_keys"] = list(in_keys)
+        out_keys = getattr(cls, "_out_keys", None)
+        if isinstance(out_keys, list) and out_keys is getattr(
+            cls, "_out_keys_apparent", None
+        ):
+            out.__dict__["_out_keys"] = out.__dict__["_out_keys_apparent"] = list(
+                out_keys
+            )
         return out
 
     @staticmethod

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import functools
 import io
+import math
 import os
 import posixpath
 import shutil
@@ -824,21 +825,58 @@ class _ArchivePath:
         return hash((id(self.reader), self.at))
 
 
+def _file_size(path) -> int | None:
+    """Returns the size of the file at ``path``, or ``None`` if ``path.exists()`` is False.
+
+    It makes the one ``stat`` call that ``path.exists()`` makes. An archive
+    entry that exists has size 0: its size is not checked.
+    """
+    if isinstance(path, _ArchivePath):
+        return 0 if path.exists() else None
+    try:
+        return os.stat(path).st_size
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        # path.exists() raises or returns False, as it does for these errors
+        return os.stat(path).st_size if path.exists() else None
+
+
 def _memmap_tensor_from_path(
     path,
     *,
     dtype: torch.dtype,
     shape: torch.Size | torch.Tensor,
     mode: str | None = None,
+    size: int | None = None,
 ) -> torch.Tensor:
     """Loads a memmap leaf from either a real file or an archive entry.
 
     Real files yield :class:`~tensordict.MemoryMappedTensor` instances
     backed by their own file, mapped according to ``mode``; archive entries
-    yield zero-copy views into the shared mapping of the archive.
+    yield zero-copy views into the shared mapping of the archive. ``size`` is
+    the size of the file, if known: a file shorter than ``shape`` needs is
+    then refused before it is mapped.
     """
     if isinstance(path, _ArchivePath):
         return path.reader.leaf_tensor(path.at, dtype, shape)
+    if (
+        mode in (None, "r+")
+        and size is not None
+        and not isinstance(shape, torch.Tensor)
+    ):
+        # A shared mapping extends a short file with zeros (#3597): raise the
+        # error that the mapping of a read-only file raises, and leave the
+        # file alone. A missing or read-only file keeps the errors of
+        # from_filename. Nested tensors (whose shape is a tensor) and callers
+        # that do not pass the size are not checked: for them the check would
+        # cost more than the stat that the load already makes.
+        needed = math.prod(shape) * dtype.itemsize
+        if size < needed and os.access(path, os.W_OK):
+            raise RuntimeError(
+                f"file <{path}> size <{size}> is smaller than the required "
+                f"mapping size <{needed}>"
+            )
     return MemoryMappedTensor.from_filename(
         filename=str(path), dtype=dtype, shape=shape, mode=mode
     )
