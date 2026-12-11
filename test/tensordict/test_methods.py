@@ -7909,6 +7909,38 @@ class TestMemmapLoadMode:
         # in-place writes reach the files
         assert (TensorDict.load_memmap(tmp_path / "src") == 1).all()
 
+    @pytest.mark.parametrize("mode", [None, "r", "r+"])
+    @pytest.mark.parametrize(
+        "leaf", ["a.memmap", "nested/b.memmap", "stack/1/c.memmap"]
+    )
+    def test_short_file_raises(self, tmp_path, mode, leaf):
+        # #3597: a file shorter than meta.json says raised only with mode="r";
+        # the other modes returned zeros and extended the file.
+        td = self._save(tmp_path)
+        os.truncate(tmp_path / leaf, 5)
+        msg = "size <5> is smaller than the required mapping size"
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match=msg):
+                TensorDict.load_memmap(tmp_path, mode=mode)
+            with pytest.raises(RuntimeError, match=msg):
+                td.clone().load_memmap_(tmp_path, mode=mode)
+            assert os.path.getsize(tmp_path / leaf) == 5
+
+    @pytest.mark.parametrize("mode", [None, "r", "r+"])
+    def test_intact_save_loads(self, tmp_path, mode):
+        # #3597: the size check passes for an intact save, and for a file
+        # longer than meta.json says.
+        src = tmp_path / "src"
+        self._save(src)
+        TensorDict.load_memmap(src).add_(1)
+        with open(src / "nested" / "b.memmap", "ab") as file:
+            file.write(b"\0" * 8)
+        sizes = {path: path.stat().st_size for path in src.rglob("*.memmap")}
+        assert (TensorDict.load_memmap(src, mode=mode) == 1).all()
+        dest = self._save(tmp_path / "dest")
+        assert (dest.load_memmap_(src, mode=mode) == 1).all()
+        assert {path: path.stat().st_size for path in src.rglob("*.memmap")} == sizes
+
 
 class TestLoadMemmapOut:
     """``load_memmap(..., out=...)`` and ``load_memmap_``."""
