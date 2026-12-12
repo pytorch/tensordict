@@ -1047,6 +1047,21 @@ class TestTensorDictOps:
             m.set_("x", torch.ones(3))
             assert (source["x"][0] == 1).all()
 
+    def test_lock_decision_of_copies(self):
+        # #3858: pin. A copy decides again whether a parent's lock reaches its
+        # source: the clone of a TypedTensorDict over a _SubTensorDict holds a
+        # TensorDict, which the parent's lock_() locks
+        source = TensorDict(x=torch.zeros(2, 3), batch_size=[2])
+        m = _LockMember.from_tensordict(source._get_sub_tensordict(0))
+        TensorDict(m=m).lock_()
+        assert not m.is_locked
+        for copy in (m.clone(), pickle.loads(pickle.dumps(m.clone()))):
+            assert type(copy._source) is TensorDict
+            TensorDict(m=copy).lock_()
+            assert copy.is_locked
+            with pytest.raises(RuntimeError, match="Cannot modify locked TensorDict"):
+                copy.set("y", torch.ones(3))
+
     @pytest.mark.parametrize("stacked", [False, True])
     def test_lock_nested_typed_over_params_unchanged(self, stacked):
         # #3858: pin. A TypedTensorDict over a TensorDictParams keeps its own lock:

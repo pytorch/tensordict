@@ -4563,6 +4563,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             "_last_op_queue",
             "_cache",
             "__lock_parents_weakrefs",
+            # a TypedTensorDict decides it again for the source of the copy
+            "_source_holds_lock",
         ):
             result.pop(key, None)
         return result
