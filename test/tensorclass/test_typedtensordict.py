@@ -1061,6 +1061,17 @@ class TestTensorDictOps:
             assert copy.is_locked
             with pytest.raises(RuntimeError, match="Cannot modify locked TensorDict"):
                 copy.set("y", torch.ones(3))
+        # A pickled copy of a wrapper over a lazy stack decides again too: once
+        # its stack holds a TensorDictParams, a parent's lock_() leaves the
+        # stack to its own lock
+        m = _LockMember.from_tensordict(
+            lazy_stack([TensorDict(x=torch.zeros(3)), TensorDict(x=torch.zeros(3))])
+        )
+        TensorDict(m=m, batch_size=[2]).lock_().unlock_()
+        copy = pickle.loads(pickle.dumps(m))
+        copy._source.insert(2, TensorDictParams(TensorDict(x=torch.zeros(3))))
+        TensorDict(m=copy, batch_size=[3]).lock_()
+        assert not any(td.is_locked for td in copy._source.tensordicts)
 
     @pytest.mark.parametrize("stacked", [False, True])
     def test_lock_nested_typed_over_params_unchanged(self, stacked):

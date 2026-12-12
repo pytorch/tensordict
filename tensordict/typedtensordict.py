@@ -916,10 +916,15 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
         :func:`_source_holds_lock` rejects is left alone, and the wrapper is
         locked as any tensordict is. Returns ``None``.
         """
-        d = self.__dict__
-        holds = d[_HOLDS_LOCK] if _HOLDS_LOCK in d else self._decide_holds_lock()
-        if holds is _SOURCE_MAY_CHANGE:
+        if is_compiling:
+            # The stored decision would put its key into the guards, and a
+            # wrapper decided in eager mode would recompile
             holds = _source_holds_lock(self._source)
+        else:
+            d = self.__dict__
+            holds = d[_HOLDS_LOCK] if _HOLDS_LOCK in d else self._decide_holds_lock()
+            if holds is _SOURCE_MAY_CHANGE:
+                holds = _source_holds_lock(self._source)
         if not holds:
             return TensorDictBase._propagate_lock(
                 self, lock_parents_weakrefs, is_compiling=is_compiling

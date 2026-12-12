@@ -6039,6 +6039,41 @@ class TestGuardCount:
         assert first == 1, f"Expected 1 compile frame, got {first}"
         assert second == 1, f"Recompilation detected: {second} frames"
 
+    @pytest.mark.parametrize("source", ["dense", "sub"])
+    def test_lock_typed_member_decided_no_recompile(self, source):
+        # #3858: a compiled lock_() of a parent that holds a TypedTensorDict
+        # compiled again when it got a member that an eager lock_() had already
+        # decided for, and then a fresh one
+        def fn(td):
+            td.lock_()
+            return td["n"] + 1
+
+        def parent(decided):
+            if source == "dense":
+                m = _TTDState(a=torch.zeros(3), b=torch.zeros(3))
+            else:
+                m = _TTDState.from_tensordict(
+                    TensorDict(
+                        a=torch.zeros(2, 3), b=torch.zeros(2, 3), batch_size=[2]
+                    )._get_sub_tensordict(0)
+                )
+            if decided:
+                eager = TensorDict(m=m).lock_()
+                if source == "dense":
+                    eager.unlock_()
+            return TensorDict(m=m, n=torch.zeros(()))
+
+        torch._dynamo.reset()
+        cnt = CompileCounterWithBackend("eager")
+        compiled = torch.compile(fn, backend=cnt, fullgraph=True)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            for decided in (True, False, True, False):
+                td = parent(decided)
+                assert (compiled(td) == 1).all()
+                assert td.is_locked
+        assert cnt.frame_count == 1
+
     def test_getitem_str_key_guards(self):
         """``td["k"]`` guards little more than reading the entry from the dict."""
 
