@@ -6001,9 +6001,10 @@ class TestLazyStackedTensorDict:
             [[1.0, 1.0], [-1.0, -1.0], [-1.0, -1.0]],
             [[2.0, 2.0], [2.0, 2.0], [2.0, 2.0]],
         ]
-        # mixed dtypes keep the cast to the first member's dtype
+        # mixed dtypes keep the cast to the first member's dtype if it is the
+        # promoted dtype, if torch cannot promote them, or if the padding value
+        # does not fit the promoted dtype
         for first, second, expected in (
-            (torch.int64, torch.float32, [[1, 2, 3], [0, 0, -1]]),
             (torch.float32, torch.int64, [[1.0, 2.0, 3.0], [0.0, 0.0, -1.0]]),
             (torch.bool, torch.uint8, [[True, True, True], [False, False, True]]),
             (torch.int64, torch.uint16, [[1, 2, 3], [0, 0, -1]]),
@@ -6022,6 +6023,109 @@ class TestLazyStackedTensorDict:
         ls = lazy_stack([TensorDict(x=torch.ones(2, 3)), TensorDict(x=torch.ones(2))])
         with pytest.raises(RuntimeError):
             ls.get("x", as_padded_tensor=True)
+
+    @pytest.mark.parametrize("padding_side", ["right", "left"])
+    def test_get_padded_mixed_dtypes(self, padding_side):
+        # #3466: members of mixed dtypes were cast to the first member's
+        # dtype, which truncated floats; they get the dtype ls[key] gives
+        right = padding_side == "right"
+        # the issue's case, of equal sizes
+        for values in ([[1, 0], [0.25, 0.75]], [[0.25, 0.75], [1, 0]]):
+            ls = lazy_stack([TensorDict(r=torch.tensor(v)) for v in values])
+            out = ls.get("r", as_padded_tensor=True, padding_side=padding_side)
+            assert out.dtype == ls["r"].dtype == torch.float32
+            assert (out == ls["r"]).all()
+        # ragged sizes, flat and nested keys
+        ints, floats = torch.tensor([1, 2, 3]), torch.tensor([0.25, 0.75])
+        ls = lazy_stack(
+            [TensorDict(r=ints, n={"r": ints}), TensorDict(r=floats, n={"r": floats})]
+        )
+        expected = [[1, 2, 3], [0.25, 0.75, -1] if right else [-1, 0.25, 0.75]]
+        for key in ("r", ("n", "r")):
+            out = ls.get(
+                key, as_padded_tensor=True, padding_value=-1, padding_side=padding_side
+            )
+            assert out.dtype == torch.float32
+            assert out.tolist() == expected
+        out = LazyStackedTensorDict.lazy_stack(
+            [ints, floats],
+            as_padded_tensor=True,
+            padding_value=-1,
+            padding_side=padding_side,
+        )
+        assert out.dtype == torch.float32
+        assert out.tolist() == expected
+        # a lazy stack of lazy stacks
+        ls = lazy_stack(
+            [
+                lazy_stack([TensorDict(r=ints), TensorDict(r=ints[:1])]),
+                lazy_stack([TensorDict(r=floats), TensorDict(r=floats)]),
+            ]
+        )
+        out = ls.get("r", as_padded_tensor=True, padding_value=-1)
+        assert out.dtype == torch.float32
+        assert out.tolist() == [
+            [[1, 2, 3], [1, -1, -1]],
+            [[0.25, 0.75, -1], [0.25, 0.75, -1]],
+        ]
+        # neither dtype holds the other's values: uint8 and int8 give int16
+        small = [torch.tensor([200], dtype=torch.uint8), torch.tensor([-1, -2]).char()]
+        for members, expected in (
+            (small, [[200, 0], [-1, -2]] if right else [[0, 200], [-1, -2]]),
+            (small[::-1], [[-1, -2], [200, 0]] if right else [[-1, -2], [0, 200]]),
+        ):
+            ls = lazy_stack([TensorDict(r=t) for t in members])
+            out = ls.get("r", as_padded_tensor=True, padding_side=padding_side)
+            assert out.dtype == torch.int16
+            assert out.tolist() == expected
+        # 2-D members whose trailing dims differ are padded, not broadcast
+        ls = lazy_stack(
+            [
+                TensorDict(x=torch.ones(1, 2).long()),
+                TensorDict(x=torch.full((2, 1), 0.5)),
+            ]
+        )
+        out = ls.get("x", as_padded_tensor=True, padding_side=padding_side)
+        assert out.dtype == torch.float32
+        assert out.tolist() == [
+            [[1.0, 1.0], [0.0, 0.0]] if right else [[0.0, 0.0], [1.0, 1.0]],
+            [[0.5, 0.0], [0.5, 0.0]] if right else [[0.0, 0.5], [0.0, 0.5]],
+        ]
+
+    def test_get_padded_mixed_dtypes_unchanged(self):
+        # #3466: mixed dtypes keep the cast to the first member's dtype when
+        # the padding value does not fit the promoted dtype
+        ls = lazy_stack(
+            [
+                TensorDict(r=torch.tensor([1, 2, 3], dtype=torch.int32)),
+                TensorDict(r=torch.tensor([0.25, 0.75], dtype=torch.float16)),
+            ]
+        )
+        out = ls.get("r", as_padded_tensor=True, padding_value=1e5)
+        assert out.dtype == torch.int32
+        assert out[0].tolist() == [1, 2, 3] and out[1, -1].item() == 100000
+        # padding values that are not real numbers raise as before
+        for padding_value in (1j, None, "x"):
+            with pytest.raises(TypeError, match="pad_sequence"):
+                ls.get("r", as_padded_tensor=True, padding_value=padding_value)
+        # an int that int64 holds but its double does not
+        ls = lazy_stack(
+            [
+                TensorDict(r=torch.tensor([True, False, True])),
+                TensorDict(r=torch.tensor([1])),
+            ]
+        )
+        out = ls.get("r", as_padded_tensor=True, padding_value=2**63 - 1)
+        assert out.dtype == torch.bool
+        # members on different devices raise as before
+        ls = lazy_stack(
+            [
+                TensorDict(r=torch.tensor([1, 2, 3], dtype=torch.uint8)),
+                TensorDict(r=torch.tensor([-1, -2], dtype=torch.int8, device="meta")),
+            ]
+        )
+        with pytest.raises(RuntimeError, match="uint8_t without overflow"):
+            ls.get("r", as_padded_tensor=True, padding_value=-1)
 
     def test_lazy_stack_nested_tensordict_as_list(self):
         """Regression test: as_list should return list for leaf tensors,
