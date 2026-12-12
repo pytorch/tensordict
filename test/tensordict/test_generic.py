@@ -2471,6 +2471,28 @@ class TestGeneric:
             if kind != "tensorclass":
                 assert result["b"].names == td["b"].names
 
+    @pytest.mark.parametrize("op", ["rename_", "refine_names"])
+    def test_consolidated_names_record_mismatch(self, op):
+        # #3860: after a member is popped by hand from the tensordicts of an
+        # unpickled consolidated lazy stack, the record lists a member that is
+        # gone: rename_ and refine_names leave it as it is and return
+        td = LazyStackedTensorDict(
+            *[
+                TensorDict(
+                    x=torch.zeros(2),
+                    sub=TensorDict(y=torch.zeros(2), batch_size=[2]),
+                    batch_size=[2],
+                    device="cpu",
+                )
+                for _ in range(2)
+            ],
+            stack_dim=0,
+        )
+        td = pickle.loads(pickle.dumps(td.consolidate()))
+        td.tensordicts.pop()
+        assert getattr(td, op)("b", "c") is td
+        assert td.names == ["b", "c"]
+
     def test_consolidated_nested_batch_size_consolidate_again(self):
         td = TensorDict(
             a=torch.zeros(2, 3), b={"c": torch.ones(2, 3, 4)}, batch_size=[2]

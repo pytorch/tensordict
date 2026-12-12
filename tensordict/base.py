@@ -5699,6 +5699,69 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         else:
             return False
 
+    def _consolidated_record_matches(self) -> bool:
+        """Whether ``_update_consolidated_metadata()`` can walk this tensordict's consolidated record.
+
+        Mirrors the walk of ``_update_consolidated_metadata`` in
+        ``_base/serialization.py``. Returns ``False`` for anything that walk
+        could not resolve, and for any shape of record or tree it does not
+        recognise, such as a lazy stack whose ``tensordicts`` list was edited
+        by hand. Eager only: the callers check ``is_dynamo_compiling()`` first.
+        """
+
+        def matches(td, metadata) -> bool:
+            if not isinstance(metadata, dict):
+                return False
+            cls_metadata = metadata.get("cls_metadata")
+            non_tensors = metadata.get("non_tensors")
+            if not isinstance(cls_metadata, dict) or not isinstance(non_tensors, dict):
+                return False
+            entries = [
+                key
+                for key, value in metadata.items()
+                if key not in ("cls_metadata", "non_tensors", "leaves")
+                and isinstance(value, dict)
+            ]
+            members = getattr(td, "tensordicts", None)
+            if "stack_dim" in cls_metadata:
+                # a lazy stack records its members under "0", "1", ..., and its
+                # non-tensor members in "non_tensors"
+                if not isinstance(members, list) or not hasattr(td, "_td_dim_name"):
+                    return False
+                keys = [*entries, *non_tensors]
+                if len(keys) != len(members) or not all(
+                    isinstance(key, str) and key.isdigit() and int(key) < len(members)
+                    for key in keys
+                ):
+                    return False
+
+                def get(key):
+                    return members[int(key)]
+
+            else:
+                get_str = getattr(td, "_get_str", None)
+                if members is not None or get_str is None:
+                    return False
+
+                def get(key):
+                    return get_str(key, None)
+
+            for key, value in non_tensors.items():
+                if not (
+                    isinstance(value, (tuple, list))
+                    and len(value) == 3
+                    and is_tensor_collection(get(key))
+                ):
+                    return False
+            for key in entries:
+                sub = get(key)
+                if not is_tensor_collection(sub) or not matches(sub, metadata[key]):
+                    return False
+            return True
+
+        metadata = self.__dict__["_consolidated"].get("metadata")
+        return metadata is None or matches(self, metadata)
+
     def refine_names(self, *names) -> Self:
         """Names the unnamed batch dimensions, and checks the named ones, in place.
 
@@ -5760,6 +5823,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # pickle consolidates a stale record again: its metadata may list
             # entries that are gone
             and not self.__dict__["_consolidated"].get("stale", False)
+            # a raw edit of a lazy stack's ``tensordicts`` does not mark the
+            # record stale
+            and self._consolidated_record_matches()
         ):
             self._update_consolidated_metadata()
         return self
@@ -5884,6 +5950,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # pickle consolidates a stale record again: its metadata may list
             # entries that are gone
             and not self.__dict__["_consolidated"].get("stale", False)
+            # a raw edit of a lazy stack's ``tensordicts`` does not mark the
+            # record stale
+            and self._consolidated_record_matches()
         ):
             self._update_consolidated_metadata()
         return self
