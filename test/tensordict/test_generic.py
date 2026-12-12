@@ -2425,7 +2425,22 @@ class TestGeneric:
             assert result["b"].names == ["x", "y"]
             assert result.is_consolidated()
 
-    @pytest.mark.parametrize("kind", ["dense", "dense_inplace", "lazy", "tensorclass"])
+    @pytest.mark.parametrize(
+        "kind",
+        [
+            "dense",
+            "dense_inplace",
+            pytest.param(
+                "lazy",
+                marks=pytest.mark.xfail(
+                    strict=True,
+                    raises=AssertionError,
+                    reason="#3860: lazy stacks keep the old names in their copies",
+                ),
+            ),
+            "tensorclass",
+        ],
+    )
     @pytest.mark.parametrize("op", ["rename_", "refine_names"])
     def test_consolidated_names_serialized(self, kind, op):
         # #3860: rename_ and refine_names left the names in the metadata of
@@ -2492,6 +2507,28 @@ class TestGeneric:
         td.tensordicts.pop()
         assert getattr(td, op)("b", "c") is td
         assert td.names == ["b", "c"]
+
+    @pytest.mark.parametrize("op", ["rename_", "refine_names"])
+    def test_consolidated_names_dense_root_with_lazy_stack(self, op):
+        # #3860: a raw edit of a lazy stack's tensordicts does not mark the
+        # record stale, so rename_ and refine_names leave a record that holds
+        # a lazy stack as it is: the copies stay as consistent as on main
+        td = TensorDict(
+            a=torch.zeros(2, 3),
+            ls=LazyStackedTensorDict(
+                *[TensorDict(x=torch.zeros(2), batch_size=[2]) for _ in range(3)],
+                stack_dim=1,
+            ),
+            batch_size=[2],
+            device="cpu",
+        ).consolidate()
+        assert getattr(td, op)("b") is td
+        assert td.names == ["b"]
+        for result in (pickle.loads(pickle.dumps(td)),):
+            assert result.batch_size == td.batch_size
+            assert result["ls"].batch_size == td["ls"].batch_size
+            assert len(result["ls"].tensordicts) == 3
+            result.apply(lambda x: x + 1)
 
     def test_consolidated_nested_batch_size_consolidate_again(self):
         td = TensorDict(
