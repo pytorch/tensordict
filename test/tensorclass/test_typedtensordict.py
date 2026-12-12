@@ -686,6 +686,43 @@ class TestTensorDictOps:
         cpu_state = state.to("cpu")
         assert cpu_state.device == torch.device("cpu")
 
+    @pytest.mark.parametrize("setter", ["item", "set", "attribute"])
+    @pytest.mark.parametrize("inplace", [False, True])
+    def test_unlocked_consolidated_to_device_keeps_replacement(self, setter, inplace):
+        state = _archive_state().consolidate()
+        state.unlock_()
+        expected = torch.full((3,), 9.0)
+        if setter == "item":
+            state["x"] = expected
+        elif setter == "set":
+            state.set("x", expected)
+        else:
+            state.x = expected
+
+        converted = state.to("cpu", inplace=inplace)
+        torch.testing.assert_close(converted.x, expected)
+        assert isinstance(converted, _ArchiveState)
+        assert isinstance(converted.inner, _ArchiveInner)
+        assert not state.is_consolidated()
+        if inplace:
+            assert converted is state
+        reconsolidated = state.consolidate()
+        assert reconsolidated is not state
+        torch.testing.assert_close(reconsolidated.x, expected)
+
+    def test_unlock_context_drops_typed_consolidated_storage(self):
+        state = _archive_state().consolidate()
+        expected = torch.full((3,), 7.0)
+        with state.unlock_():
+            state.x = expected
+        assert state.is_locked
+        assert not state.is_consolidated()
+        converted = state.to("cpu")
+        torch.testing.assert_close(converted.x, expected)
+        torch.testing.assert_close(converted.inner.deep.z, state.inner.deep.z)
+        with pytest.raises(RuntimeError, match="Cannot modify locked"):
+            state.to("cpu", inplace=True)
+
     def test_contiguous(self, state):
         c = state.contiguous()
         assert set(c.keys()) == set(state.keys())

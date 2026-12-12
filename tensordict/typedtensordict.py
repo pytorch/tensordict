@@ -854,6 +854,9 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
     def unlock_(self, *args, **kwargs):
         self._source.unlock_(*args, **kwargs)
         self._erase_cache()
+        # Entries can now be replaced, invalidating the wrapper's storage record.
+        if "_consolidated" in self.__dict__:
+            del self.__dict__["_consolidated"]
         return self
 
     def _erase_cache(self):
