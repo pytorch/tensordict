@@ -80,10 +80,10 @@ def pad(
             one, and ``safe`` is ``True``. A tensordict that the lazy stack
             passed to ``pad`` holds at several places is padded once, when
             ``safe`` is ``True``, no side along the stack dimension is
-            negative, every tensordict in the stack is a
-            :class:`~tensordict.TensorDict` with no nested tensordicts, and
-            the call is not compiled. See :ref:`inplace-conventions`.
-            Defaults to ``False``.
+            negative, every tensordict in the stack is exactly a
+            :class:`~tensordict.TensorDict` that holds only tensors,
+            ``NonTensorData``, and unbatched entries, and the call is not
+            compiled. See :ref:`inplace-conventions`. Defaults to ``False``.
         safe (bool, optional): if ``True``, checks that every leaf can be
             padded before anything is changed, so that a bad ``pad_size``
             raises before an in-place pad changes some of the leaves. Set it
