@@ -79,7 +79,7 @@
 
 <meta name="llm:navigation-file" content="https://docs.pytorch.org/tensordict/stable/llms.txt">
 <meta name="llm:sitemap" content="https://docs.pytorch.org/tensordict/stable/sitemap.xml">
-<meta name="llm:version" content="main (0.15.0.dev7168+g19e3497f6.d20261211)">
+<meta name="llm:version" content="main (0.15.0.dev7178+gbde39eec8.d20261212)">
 <meta name="llm:project" content="tensordict">
 <meta name="llm:page-type" content="api">
 <link rel="alternate" type="text/plain" href="https://docs.pytorch.org/tensordict/stable/llms.txt" title="LLM Navigation Guide">
@@ -185,7 +185,7 @@
   fbq('track', 'PageView');
 </script>
 <script>
-  document.documentElement.setAttribute('data-version', 'main (0.15.0.dev7168+g19e3497f6.d20261211)');
+  document.documentElement.setAttribute('data-version', 'main (0.15.0.dev7178+gbde39eec8.d20261212)');
 </script>
 <noscript>
   <img height="1" width="1" src="https://www.facebook.com/tr?id=243028289693773&ev=PageView&noscript=1" />
@@ -1784,13 +1784,20 @@ entries hold <code class="docutils literal notranslate"><span class="pre">None</
 identity and keys, its leaves are replaced one by one with padded
 tensors, and the call returns it. A lazy stack pads each of its
 tensordicts in place and grows along the stack dimension with new
-tensordicts filled with <code class="docutils literal notranslate"><span class="pre">value</span></code>. See
+tensordicts filled with <code class="docutils literal notranslate"><span class="pre">value</span></code>. A negative side along its
+stack dimension drops its tensordicts on that side, when the pad
+changes no other dimension, the stack is not locked, the crop
+takes no more tensordicts than the stack has and leaves at least
+one, and <code class="docutils literal notranslate"><span class="pre">safe</span></code> is <code class="docutils literal notranslate"><span class="pre">True</span></code>. See
 <a class="reference internal" href="../../concepts/operations.html#inplace-conventions"><span class="std std-ref">In-place operations</span></a>. Defaults to <code class="docutils literal notranslate"><span class="pre">False</span></code>.</p></li>
 <li><p><strong>safe</strong> (<a class="reference external" href="https://docs.python.org/3/builtins/functions.html#bool" title="(in Python v3.15)"><em>bool</em></a><em>, </em><em>optional</em>) – if <code class="docutils literal notranslate"><span class="pre">True</span></code>, checks that every leaf can be
 padded before anything is changed, so that a bad <code class="docutils literal notranslate"><span class="pre">pad_size</span></code>
 raises before an in-place pad changes some of the leaves. Set it
 to <code class="docutils literal notranslate"><span class="pre">False</span></code> to skip the check when the inputs are known to be
-valid. Defaults to <code class="docutils literal notranslate"><span class="pre">True</span></code>.</p></li>
+valid. <code class="docutils literal notranslate"><span class="pre">safe=False</span></code> also keeps the tensordicts that a negative
+side along a lazy stack’s stack dimension would drop, as the
+calls <code class="docutils literal notranslate"><span class="pre">pad</span></code> makes on nested tensordicts do. Defaults to
+<code class="docutils literal notranslate"><span class="pre">True</span></code>.</p></li>
 </ul>
 </dd>
 <dt class="field-even">Returns<span class="colon">:</span></dt>
@@ -2181,7 +2188,7 @@ name, name the dimension of the result again with
        "headline": "pad",
        "description": "A dict[str, torch.Tensor] that behaves like one tensor. - pad",
        "url": "/reference/generated/tensordict.pad.html",
-       "articleBody": "pad# tensordict.pad(tensordict: T, pad_size: Sequence[int], value: float = 0.0, inplace: bool = False, safe: bool = True) \u2192 T# Pads all tensors in a tensordict along the batch dimensions with a constant value. Use it to grow the batch dimensions of one tensordict, for example to bring samples to a common size before you stack them. To pad and stack a list of tensordicts in one call, use pad_sequence() (see Stacking and variable-size data). Parameters: tensordict (TensorDictBase or tensorclass instance) \u2013 the tensordict to pad. pad_size (sequence of int) \u2013 the padding before and after each batch dimension, starting from the first one (unlike torch.nn.functional.pad(), which starts from the last): (dim0_before, dim0_after, dim1_before, dim1_after, ...). Its length must be even and at most twice the number of batch dimensions, or a RuntimeError is raised. value (float, optional) \u2013 the value of the padded elements. Non-tensor entries hold None there instead. Defaults to 0.0. inplace (bool, optional) \u2013 if True, the tensordict keeps its identity and keys, its leaves are replaced one by one with padded tensors, and the call returns it. A lazy stack pads each of its tensordicts in place and grows along the stack dimension with new tensordicts filled with value. See In-place operations. Defaults to False. safe (bool, optional) \u2013 if True, checks that every leaf can be padded before anything is changed, so that a bad pad_size raises before an in-place pad changes some of the leaves. Set it to False to skip the check when the inputs are known to be valid. Defaults to True. Returns: The padded tensordict. When inplace=True this is the same object as the input; otherwise a new tensordict, or a new tensorclass of the same type for a tensorclass input. Note With inplace=False, a lazy stack gives a TensorDict. If the stacked tensordicts have no names, it has no names either, even when the stack dimension has a name (from stack_dim_name or the names setter). To keep that name, name the dimension of the result again with refine_names(). Examples \u003e\u003e\u003e from tensordict import TensorDict, pad \u003e\u003e\u003e import torch \u003e\u003e\u003e td = TensorDict({\u0027a\u0027: torch.ones(3, 4, 1), ... \u0027b\u0027: torch.ones(3, 4, 1, 1)}, batch_size=[3, 4]) \u003e\u003e\u003e dim0_left, dim0_right, dim1_left, dim1_right = [0, 1, 0, 2] \u003e\u003e\u003e padded_td = pad(td, [dim0_left, dim0_right, dim1_left, dim1_right], value=0.0) \u003e\u003e\u003e print(padded_td.batch_size) torch.Size([4, 6]) \u003e\u003e\u003e print(padded_td.get(\"a\").shape) torch.Size([4, 6, 1]) \u003e\u003e\u003e print(padded_td.get(\"b\").shape) torch.Size([4, 6, 1, 1])",
+       "articleBody": "pad# tensordict.pad(tensordict: T, pad_size: Sequence[int], value: float = 0.0, inplace: bool = False, safe: bool = True) \u2192 T# Pads all tensors in a tensordict along the batch dimensions with a constant value. Use it to grow the batch dimensions of one tensordict, for example to bring samples to a common size before you stack them. To pad and stack a list of tensordicts in one call, use pad_sequence() (see Stacking and variable-size data). Parameters: tensordict (TensorDictBase or tensorclass instance) \u2013 the tensordict to pad. pad_size (sequence of int) \u2013 the padding before and after each batch dimension, starting from the first one (unlike torch.nn.functional.pad(), which starts from the last): (dim0_before, dim0_after, dim1_before, dim1_after, ...). Its length must be even and at most twice the number of batch dimensions, or a RuntimeError is raised. value (float, optional) \u2013 the value of the padded elements. Non-tensor entries hold None there instead. Defaults to 0.0. inplace (bool, optional) \u2013 if True, the tensordict keeps its identity and keys, its leaves are replaced one by one with padded tensors, and the call returns it. A lazy stack pads each of its tensordicts in place and grows along the stack dimension with new tensordicts filled with value. A negative side along its stack dimension drops its tensordicts on that side, when the pad changes no other dimension, the stack is not locked, the crop takes no more tensordicts than the stack has and leaves at least one, and safe is True. See In-place operations. Defaults to False. safe (bool, optional) \u2013 if True, checks that every leaf can be padded before anything is changed, so that a bad pad_size raises before an in-place pad changes some of the leaves. Set it to False to skip the check when the inputs are known to be valid. safe=False also keeps the tensordicts that a negative side along a lazy stack\u2019s stack dimension would drop, as the calls pad makes on nested tensordicts do. Defaults to True. Returns: The padded tensordict. When inplace=True this is the same object as the input; otherwise a new tensordict, or a new tensorclass of the same type for a tensorclass input. Note With inplace=False, a lazy stack gives a TensorDict. If the stacked tensordicts have no names, it has no names either, even when the stack dimension has a name (from stack_dim_name or the names setter). To keep that name, name the dimension of the result again with refine_names(). Examples \u003e\u003e\u003e from tensordict import TensorDict, pad \u003e\u003e\u003e import torch \u003e\u003e\u003e td = TensorDict({\u0027a\u0027: torch.ones(3, 4, 1), ... \u0027b\u0027: torch.ones(3, 4, 1, 1)}, batch_size=[3, 4]) \u003e\u003e\u003e dim0_left, dim0_right, dim1_left, dim1_right = [0, 1, 0, 2] \u003e\u003e\u003e padded_td = pad(td, [dim0_left, dim0_right, dim1_left, dim1_right], value=0.0) \u003e\u003e\u003e print(padded_td.batch_size) torch.Size([4, 6]) \u003e\u003e\u003e print(padded_td.get(\"a\").shape) torch.Size([4, 6, 1]) \u003e\u003e\u003e print(padded_td.get(\"b\").shape) torch.Size([4, 6, 1, 1])",
        "author": {
          "@type": "Organization",
          "name": "PyTorch Contributors",

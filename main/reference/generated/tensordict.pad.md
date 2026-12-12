@@ -25,13 +25,20 @@ entries hold `None` there instead. Defaults to `0.0`.
 identity and keys, its leaves are replaced one by one with padded
 tensors, and the call returns it. A lazy stack pads each of its
 tensordicts in place and grows along the stack dimension with new
-tensordicts filled with `value`. See
+tensordicts filled with `value`. A negative side along its
+stack dimension drops its tensordicts on that side, when the pad
+changes no other dimension, the stack is not locked, the crop
+takes no more tensordicts than the stack has and leaves at least
+one, and `safe` is `True`. See
 [In-place operations](../../concepts/operations.html#inplace-conventions). Defaults to `False`.
 - **safe** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, checks that every leaf can be
 padded before anything is changed, so that a bad `pad_size`
 raises before an in-place pad changes some of the leaves. Set it
 to `False` to skip the check when the inputs are known to be
-valid. Defaults to `True`.
+valid. `safe=False` also keeps the tensordicts that a negative
+side along a lazy stack's stack dimension would drop, as the
+calls `pad` makes on nested tensordicts do. Defaults to
+`True`.
 
 Returns:
 

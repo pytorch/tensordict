@@ -28,8 +28,10 @@ inconsistent state. `safe=True` catches the user errors
 before any leaf is changed.
 - **safe** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, checks that the padding works
 for every leaf before any leaf is changed. Pass `False` to
-skip this check when the inputs are known to be valid.
-Defaults to `True`.
+skip this check when the inputs are known to be valid. With
+`inplace=True`, `False` also keeps the tensordicts that a
+negative side along a lazy stack's stack dimension would drop
+(see [`pad()`](tensordict.pad.html#tensordict.pad)). Defaults to `True`.
 
 Returns:
 
