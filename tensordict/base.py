@@ -5709,34 +5709,46 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         members that are gone or changed. A record with a ``"parent"`` belongs
         to a sub-tensordict of an unpickled copy. Eager only: the callers
         check ``is_dynamo_compiling()`` first.
+
+        The answer depends only on the record's ``"parent"`` and on which of
+        its metadata nodes are dicts with a ``"stack_dim"``, which nothing
+        changes once the record is built, so the record keeps it under
+        ``"_dense_root"``.
         """
         consolidated = self.__dict__["_consolidated"]
-        if "parent" in consolidated and consolidated["parent"] is not None:
-            return False
-        if "metadata" not in consolidated or consolidated["metadata"] is None:
-            return True
-        # one pass over the metadata nodes, the root first, so that a lazy
-        # root returns at once; ``nodes += ...`` extends the list in place, so
-        # the loop visits the nested nodes too
-        nodes = [consolidated["metadata"]]
-        for node in nodes:
-            if node.__class__ is not dict and not isinstance(node, dict):
-                return False
-            if "cls_metadata" not in node:
-                return False
-            cls_metadata = node["cls_metadata"]
-            if (
-                cls_metadata.__class__ is not dict
-                and not isinstance(cls_metadata, dict)
-            ) or "stack_dim" in cls_metadata:
-                return False
-            for key in node:
-                if key in ("cls_metadata", "non_tensors", "leaves"):
-                    continue
-                value = node[key]
-                if value.__class__ is dict or isinstance(value, dict):
-                    nodes += (value,)
-        return True
+        if "_dense_root" in consolidated:
+            return consolidated["_dense_root"]
+        dense_root = "parent" not in consolidated or consolidated["parent"] is None
+        if (
+            dense_root
+            and "metadata" in consolidated
+            and consolidated["metadata"] is not None
+        ):
+            # one pass over the metadata nodes, the root first, so that a lazy
+            # root stops at once; ``nodes += ...`` extends the list in place,
+            # so the loop visits the nested nodes too
+            nodes = [consolidated["metadata"]]
+            for node in nodes:
+                if (
+                    node.__class__ is not dict and not isinstance(node, dict)
+                ) or "cls_metadata" not in node:
+                    dense_root = False
+                    break
+                cls_metadata = node["cls_metadata"]
+                if (
+                    cls_metadata.__class__ is not dict
+                    and not isinstance(cls_metadata, dict)
+                ) or "stack_dim" in cls_metadata:
+                    dense_root = False
+                    break
+                for key in node:
+                    if key in ("cls_metadata", "non_tensors", "leaves"):
+                        continue
+                    value = node[key]
+                    if value.__class__ is dict or isinstance(value, dict):
+                        nodes += (value,)
+        consolidated["_dense_root"] = dense_root
+        return dense_root
 
     def refine_names(self, *names) -> Self:
         """Names the unnamed batch dimensions, and checks the named ones, in place.
@@ -5793,17 +5805,19 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                         f"refine_names: cannot coerce TensorDict names {self.names} with {names_copy}."
                     )
         self._set_names(names)
-        if (
-            not is_dynamo_compiling()
-            and "_consolidated" in self.__dict__
-            # pickle consolidates a stale record again: its metadata may list
-            # entries that are gone
-            and not self.__dict__["_consolidated"].get("stale", False)
-            # a raw edit of a lazy stack's ``tensordicts`` does not mark the
-            # record stale: update only dense roots
-            and self._consolidated_record_is_dense_root()
-        ):
-            self._update_consolidated_metadata()
+        if not is_dynamo_compiling() and "_consolidated" in self.__dict__:
+            consolidated = self.__dict__["_consolidated"]
+            if (
+                # pickle consolidates a stale record again: its metadata may
+                # list entries that are gone
+                ("stale" not in consolidated or not consolidated["stale"])
+                # a sub-tensordict or member of an unpickled copy
+                and ("parent" not in consolidated or consolidated["parent"] is None)
+                # a raw edit of a lazy stack's ``tensordicts`` does not mark
+                # the record stale: update only dense roots
+                and self._consolidated_record_is_dense_root()
+            ):
+                self._update_consolidated_metadata()
         return self
 
     def rename(self, *names, **rename_map):
@@ -5920,17 +5934,19 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             self._set_names(None)
         else:
             self._set_names(names)
-        if (
-            not is_dynamo_compiling()
-            and "_consolidated" in self.__dict__
-            # pickle consolidates a stale record again: its metadata may list
-            # entries that are gone
-            and not self.__dict__["_consolidated"].get("stale", False)
-            # a raw edit of a lazy stack's ``tensordicts`` does not mark the
-            # record stale: update only dense roots
-            and self._consolidated_record_is_dense_root()
-        ):
-            self._update_consolidated_metadata()
+        if not is_dynamo_compiling() and "_consolidated" in self.__dict__:
+            consolidated = self.__dict__["_consolidated"]
+            if (
+                # pickle consolidates a stale record again: its metadata may
+                # list entries that are gone
+                ("stale" not in consolidated or not consolidated["stale"])
+                # a sub-tensordict or member of an unpickled copy
+                and ("parent" not in consolidated or consolidated["parent"] is None)
+                # a raw edit of a lazy stack's ``tensordicts`` does not mark
+                # the record stale: update only dense roots
+                and self._consolidated_record_is_dense_root()
+            ):
+                self._update_consolidated_metadata()
         return self
 
     def _has_names(self):
