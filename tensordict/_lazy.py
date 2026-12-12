@@ -6199,6 +6199,14 @@ class LazyStackedTensorDict(TensorDictBase):
 
         N = len(self.tensordicts)
         self._batch_size = self._compute_batch_size(batch_size, self.stack_dim, N)
+        if not is_dynamo_compiling() and hasattr(self, "_consolidated"):
+            # The new members are not in the consolidated storage. Mark this
+            # record and the records it links to, as _mark_consolidated_stale()
+            # does, without its walk over every member's lock parents.
+            consolidated = self._consolidated
+            while consolidated is not None:
+                consolidated["stale"] = True
+                consolidated = consolidated.get("parent")
 
     @_lock_blocked
     def append(self, tensordict: T) -> None:
@@ -6266,6 +6274,14 @@ class LazyStackedTensorDict(TensorDictBase):
 
         N = len(self.tensordicts)
         self._batch_size = self._compute_batch_size(batch_size, self.stack_dim, N)
+        if not is_dynamo_compiling() and hasattr(self, "_consolidated"):
+            # The new members are not in the consolidated storage. Mark this
+            # record and the records it links to, as _mark_consolidated_stale()
+            # does, without its walk over every member's lock parents.
+            consolidated = self._consolidated
+            while consolidated is not None:
+                consolidated["stale"] = True
+                consolidated = consolidated.get("parent")
 
     # Override: a stack is locked when all its members are.
     @TensorDictBase.is_locked.getter

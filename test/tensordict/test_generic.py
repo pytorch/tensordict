@@ -16562,7 +16562,7 @@ print("done")
         ],
     )
     def test_set_tuple_of_numbers_dtype(self, value, default_dtype):
-        # A tuple of numbers keeps NumPy's dtype until 0.16, with a
+        # A tuple of numbers keeps NumPy's dtype until 0.17, with a
         # FutureWarning where torch.tensor gives another dtype (#2679)
         old = torch.as_tensor(np.asarray(value)).dtype
         default = torch.get_default_dtype()
@@ -16588,7 +16588,7 @@ print("done")
                 assert w.filename == __file__
                 assert (
                     f"stored as a {old} tensor today. Starting with TensorDict "
-                    f"0.16, the default will change to the tensor that "
+                    f"0.17, the default will change to the tensor that "
                     f"torch.tensor(value) gives ({new})"
                 ) in str(w.message)
 

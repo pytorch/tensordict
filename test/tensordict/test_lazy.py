@@ -4120,6 +4120,50 @@ class TestLazyStackedTensorDict:
         assert (pickle.loads(pickle.dumps(loaded))["x"] == 8).all()
         assert (loaded.to("cpu")["x"] == 8).all()
 
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    @pytest.mark.parametrize("method", ["append", "insert", "extend"])
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_consolidate_unpickled_add_members(self, stack_dim, method, nested):
+        # #3867: after append, insert or extend on an unpickled consolidated
+        # lazy stack, is_consolidated() stayed True, pickle and torch.save
+        # dropped the new member, and to("cpu") read another member's values.
+        members = [
+            TensorDict(x=torch.full((2,), float(i)), batch_size=[2]) for i in (1, 2)
+        ]
+        stack = lazy_stack(members, stack_dim)
+        if nested:
+            loaded = pickle.loads(pickle.dumps(TensorDict(s=stack).consolidate()))
+            out = loaded["s"]
+        else:
+            loaded = out = pickle.loads(pickle.dumps(stack.consolidate()))
+        assert loaded.is_consolidated()
+        new = TensorDict(x=torch.full((2,), 9.0), batch_size=[2])
+        if method == "append":
+            out.append(new)
+            values = [1.0, 2.0, 9.0]
+        elif method == "insert":
+            out.insert(1, new)
+            values = [1.0, 9.0, 2.0]
+        else:
+            out.extend([new, new.clone()])
+            values = [1.0, 2.0, 9.0, 9.0]
+        expected = torch.stack([torch.full((2,), v) for v in values], stack_dim)
+        buffer = io.BytesIO()
+        torch.save(loaded, buffer)
+        buffer.seek(0)
+        for result in (
+            pickle.loads(pickle.dumps(loaded)),
+            torch.load(buffer, weights_only=False),
+            loaded.to("cpu"),
+            loaded.consolidate(),
+        ):
+            if nested:
+                result = result["s"]
+            assert isinstance(result, LazyStackedTensorDict)
+            torch.testing.assert_close(result["x"], expected)
+        assert not out.is_consolidated()
+        assert not loaded.is_consolidated()
+
     def test_batch_size_equal_list(self):
         lazy = lazy_stack(
             [TensorDict(a=torch.zeros(3), batch_size=[3]) for _ in range(2)]
