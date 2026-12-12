@@ -6485,6 +6485,27 @@ class TestNestedCompileRegion:
         torch.testing.assert_close(eager_result, compiled_result)
 
 
+
+@pytest.mark.parametrize("stack_dim", [0, 1])
+@pytest.mark.parametrize("amount", [1, -1])
+def test_pad_inplace_repeated_member_compile(stack_dim, amount):
+    shared = TensorDict({"x": torch.arange(3)}, batch_size=[3])
+    distinct = shared.clone()
+    td = lazy_stack([shared, shared, distinct], dim=stack_dim)
+    pads = [0, amount, 0, 0] if stack_dim == 1 else [0, 0, 0, amount]
+    expected = td.pad(pads, value=-2)
+
+    def apply(td):
+        return td.pad(pads, value=-2, inplace=True)
+
+    result = torch.compile(apply, backend="eager", fullgraph=True)(td)
+    assert result is td
+    assert td.tensordicts[0] is td.tensordicts[1] is shared
+    assert td.tensordicts[2] is distinct
+    assert shared.batch_size == distinct.batch_size == torch.Size([3 + amount])
+    torch.testing.assert_close(td["x"], expected["x"])
+
+
 if __name__ == "__main__":
     args, unknown = argparse.ArgumentParser().parse_known_args()
     pytest.main([__file__, "--capture", "no", "--exitfirst"] + unknown)

@@ -9157,6 +9157,30 @@ class TestMemmapArchive:
             td.memmap_like(archive, num_threads=2, return_early=True)
 
 
+
+@pytest.mark.parametrize("stack_dim", [0, 1])
+@pytest.mark.parametrize("amount", [1, -1])
+@pytest.mark.parametrize("method", [False, True])
+def test_pad_inplace_repeated_member(stack_dim, amount, method):
+    shared = TensorDict({"x": torch.arange(3)}, batch_size=[3])
+    distinct = shared.clone()
+    td = lazy_stack([shared, shared, distinct], dim=stack_dim)
+    pads = [0, amount, 0, 0] if stack_dim == 1 else [0, 0, 0, amount]
+    expected = pad(td, pads, value=-2)
+    result = (
+        td.pad(pads, value=-2, inplace=True)
+        if method
+        else pad(td, pads, value=-2, inplace=True)
+    )
+    assert result is td
+    assert td.tensordicts[0] is shared
+    assert td.tensordicts[1] is shared
+    assert td.tensordicts[2] is distinct
+    assert shared.batch_size == distinct.batch_size == torch.Size([3 + amount])
+    assert td.batch_size == expected.batch_size
+    torch.testing.assert_close(td["x"], expected["x"])
+
+
 if __name__ == "__main__":
     args, unknown = argparse.ArgumentParser().parse_known_args()
     pytest.main([__file__, "--capture", "no", "--exitfirst"] + unknown)

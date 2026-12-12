@@ -549,7 +549,12 @@ def _pad_lazy_stack_inplace(
     constituent_pad_size: list[int] = [p for pair in non_stack_pairs for p in pair]
 
     if constituent_pad_size and any(p != 0 for p in constituent_pad_size):
+        # Repeated indices can put the same member in several stack slots.
+        seen: set[int] = set()
         for td_i in tensordict.tensordicts:
+            if id(td_i) in seen:
+                continue
+            seen.add(id(td_i))
             pad(td_i, constituent_pad_size, value, inplace=True, safe=False)
 
     if (left > 0 or right > 0) and not tensordict.tensordicts:
