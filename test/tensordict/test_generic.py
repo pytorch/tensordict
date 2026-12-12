@@ -4443,6 +4443,100 @@ print("done")
         # A copy that is not written to stays consolidated
         assert pickle.loads(pickle.dumps(td)).is_consolidated()
 
+    @pytest.mark.parametrize("load", ["pickle", "mmap"])
+    @pytest.mark.parametrize(
+        "write",
+        [
+            "data",
+            "data_int",
+            "update_",
+            "nested",
+            "stack_row",
+            "set_at_",
+            "td_update_",
+            "lazy_member",
+        ],
+    )
+    def test_consolidated_unpickled_non_tensor_entry_write(self, write, load, tmp_path):
+        # #3892: a write through a non-tensor entry of an unpickled
+        # consolidated copy left is_consolidated() True, and the next pickle
+        # gave back the old value
+        if write == "lazy_member":
+            td = lazy_stack(
+                [TensorDict(a=torch.zeros(()), s="old") for _ in range(2)]
+            ).consolidate()
+        else:
+            td = TensorDict(
+                a=torch.zeros(2),
+                s="old",
+                n=NonTensorData(3),
+                sub=TensorDict(s="old", batch_size=[2]),
+                st=NonTensorStack("old", "old"),
+                batch_size=[2],
+            ).consolidate()
+        if load == "pickle":
+            copy = pickle.loads(pickle.dumps(td))
+        else:
+            torch.save(td, tmp_path / "td.pt")
+            copy = torch.load(tmp_path / "td.pt", mmap=True, weights_only=False)
+        assert copy.is_consolidated()
+        expected = copy.exclude("a").to_dict()
+        if write == "data":
+            copy.get("s").data = expected["s"] = "new"
+        elif write == "data_int":
+            copy.get("n").data = expected["n"] = 4
+        elif write == "update_":
+            copy.get("s").update_(NonTensorData("new"))
+            expected["s"] = "new"
+        elif write == "nested":
+            copy.get(("sub", "s")).data = expected["sub"]["s"] = "new"
+        elif write == "stack_row":
+            copy.get("st")[0].data = "new"
+            expected["st"] = ["new", "old"]
+        elif write == "set_at_":
+            copy.set_at_("st", "new", 0)
+            expected["st"] = ["new", "old"]
+        elif write == "td_update_":
+            copy.update_(TensorDict(s="new", batch_size=[2]))
+            expected["s"] = "new"
+        elif write == "lazy_member":
+            copy.tensordicts[0].get("s").data = "new"
+            expected["s"] = ["new", "old"]
+        assert copy.exclude("a").to_dict() == expected
+        assert not copy.is_consolidated()
+        again = pickle.loads(pickle.dumps(copy))
+        assert again.exclude("a").to_dict() == expected
+        buffer = io.BytesIO()
+        torch.save(copy, buffer)
+        buffer.seek(0)
+        again = torch.load(buffer, weights_only=False)
+        assert again.exclude("a").to_dict() == expected
+
+    def test_consolidated_unpickled_non_tensor_entry_link(self):
+        # #3892: the link from a non-tensor entry of an unpickled consolidated
+        # copy to the copy is weak, and no copy of the entry carries it
+        td = TensorDict(a=torch.zeros(2), s="old", batch_size=[2]).consolidate()
+        copy = pickle.loads(pickle.dumps(td))
+        entry = copy.get("s")
+        for other in (
+            pickle.loads(pickle.dumps(entry)),
+            entry.clone(),
+            deepcopy(entry),
+            entry.copy(),
+        ):
+            assert "_consolidated_holder" not in other.__dict__
+            other.data = "new"
+        assert copy.is_consolidated()
+        assert pickle.loads(pickle.dumps(copy))["s"] == "old"
+        # The entry does not keep the copy alive, and a write after the copy is
+        # gone does not raise
+        copy_ref = weakref.ref(copy)
+        del copy
+        gc.collect()
+        assert copy_ref() is None
+        entry.data = "new"
+        assert entry.data == "new"
+
     def test_consolidated_locking_behavior(self):
         """Test that consolidated TensorDicts are automatically locked and unlock properly."""
         td = TensorDict(
