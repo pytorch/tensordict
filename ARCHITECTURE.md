@@ -256,6 +256,8 @@ is `TensorDictStore`, *lazy store* is `LazyStackedTensorDictStore`,
 | `_repr_parts()` | `__repr__` | return the lines inside `ClassName(...)`, without reading data | lazy, NTS, store, lazy store, element |
 | `_wrap_archive_result(result)` | `memmap`, `memmap_like` after an archive write | return `result`, the archive reloaded with `load_memmap`, in the classes that a directory write returns, without copying data; the default returns it unchanged | typed (wraps it and its nested `TypedTensorDict` fields) |
 | `_new_unsafe(source, *, batch_size, ...)` | `split`, `contiguous`, `empty`, `_unbind`, `_index_tensordict` | build an instance without validation; accept every keyword of `TensorDict._new_unsafe` | `TensorDict`, params, typed |
+| `_reduce_get_metadata()` | `consolidate`, through `_reduce_vals_and_metadata` | return the metadata that `_from_dict_validated` of the class rebuilds `self` from; the default records the batch size, device, names and lock | lazy (the stack dim, its name and the lock), typed (the record of a lazy source, also under other typed wrappers, else the default) |
+| `_from_dict_validated(input_dict, **metadata)` | the loads of a consolidated tensordict (pickle, `torch.load`, `to` with a device, the distributed and ucxx receives), through `_rebuild_tensordict_files_consolidated` | build the instance from entries that are already valid and the metadata of `_reduce_get_metadata`; the default calls `from_dict` | `TensorDict`, typed (a record with `stack_dim` becomes a lazy stack that it wraps) |
 
 `from_h5` and `from_zarr` open the file with `PersistentTensorDict._open_h5`
 and `_open_zarr`. The `batch_size` setter checks a new batch size with

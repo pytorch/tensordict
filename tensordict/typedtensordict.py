@@ -1332,6 +1332,53 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
             _warn_missing_required(cls, td, "{}.from_dict()", "pass check=False")
         return cls._wrap_td(td)
 
+    # Override: a consolidated record of an instance over a lazy stack holds
+    # the stack's members under "0", "1", ...: rebuild them as that stack, as
+    # the record of the stack itself does (#3890).
+    @classmethod
+    def _from_dict_validated(cls, *args, **kwargs):
+        """Rebuilds an instance from the record of :meth:`_reduce_get_metadata`.
+
+        A record with a ``stack_dim`` rebuilds the members under ``"0"``,
+        ``"1"``, ... as a lazy stack and wraps it, with the warning of
+        :meth:`from_dict` for a missing field; any other record goes to
+        :meth:`from_dict`.
+        """
+        if "stack_dim" not in kwargs:
+            return cls.from_dict(*args, **kwargs)
+        td = LazyStackedTensorDict._from_dict_validated(*args, **kwargs)
+        _warn_missing_required(cls, td, "{}.from_dict()", "pass check=False")
+        return cls._wrap_td(td)
+
+    # Override: an instance over a lazy stack records the stack's metadata,
+    # with its stack dim, since consolidate() records the stack's members.
+    def _reduce_get_metadata(self):
+        """Returns the metadata that a consolidated record keeps for ``self``.
+
+        Over a lazy stack, also under other typed wrappers, it is the record
+        of the stack, which :meth:`_from_dict_validated` rebuilds as a stack;
+        over any other source, the record of a dense tensordict.
+        """
+        source = self._source
+        if type(source) is not TensorDict:
+            # A plain TensorDict skips isinstance, whose ABC check runs Python
+            # code; under compile, isinstance guards less than reading the MROs
+            while type(source) is not TensorDict and isinstance(
+                source, TypedTensorDict
+            ):
+                source = source._source
+            if type(source) is not TensorDict and isinstance(
+                source, LazyStackedTensorDict
+            ):
+                return source._reduce_get_metadata()
+        # The record of TensorDictBase, inlined: a dense source pays no call
+        return {
+            "device": str(self.device) if self.device is not None else None,
+            "names": self.names,
+            "batch_size": list(self.batch_size),
+            "is_locked": self._is_locked,
+        }
+
     # Override: builds from the source and wraps the result.
     def from_dict_instance(
         self,
