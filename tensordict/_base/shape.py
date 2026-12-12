@@ -1152,8 +1152,10 @@ class _ShapeOps:
                     before any leaf is changed.
             safe (bool, optional): if ``True``, checks that the padding works
                 for every leaf before any leaf is changed. Pass ``False`` to
-                skip this check when the inputs are known to be valid.
-                Defaults to ``True``.
+                skip this check when the inputs are known to be valid. With
+                ``inplace=True``, ``False`` also keeps the tensordicts that a
+                negative side along a lazy stack's stack dimension would drop
+                (see :func:`~tensordict.pad`). Defaults to ``True``.
 
         Returns:
             The padded tensordict, or ``self`` with ``inplace=True``.
