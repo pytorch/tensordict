@@ -5957,9 +5957,10 @@ class TestLazyStackedTensorDict:
             [[1.0, 1.0], [-1.0, -1.0], [-1.0, -1.0]],
             [[2.0, 2.0], [2.0, 2.0], [2.0, 2.0]],
         ]
-        # mixed dtypes keep the cast to the first member's dtype
+        # mixed dtypes keep the cast to the first member's dtype if it is the
+        # promoted dtype, if torch cannot promote them, or if the padding value
+        # does not fit the promoted dtype
         for first, second, expected in (
-            (torch.int64, torch.float32, [[1, 2, 3], [0, 0, -1]]),
             (torch.float32, torch.int64, [[1.0, 2.0, 3.0], [0.0, 0.0, -1.0]]),
             (torch.bool, torch.uint8, [[True, True, True], [False, False, True]]),
             (torch.int64, torch.uint16, [[1, 2, 3], [0, 0, -1]]),
