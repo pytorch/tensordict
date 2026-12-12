@@ -98,6 +98,10 @@ def _is_saved_tensorclass(prefix: Path) -> bool:
 
 # Windows cannot rename a directory that holds open (memory-mapped) files.
 _IS_WINDOWS = sys.platform == "win32"
+# torch.from_file writes a zero at the first byte of a file that it grows
+# (#3697), but not on macOS, and Windows maps files another way. Nothing ran on
+# other systems, so they keep the statements that ran before.
+_IS_LINUX = sys.platform.startswith("linux")
 
 
 def _memmap_atomically(prefix: Path | None, write, *, existsok: bool):
@@ -1187,13 +1191,12 @@ class _Serialization:
                     _replace_existing_file(filename)
                 else:
                     inplace_filesize = _replace_existing_file(filename)
-                    if not _IS_WINDOWS and 0 < inplace_filesize < filesize + suffix:
-                        # #3697: torch.from_file writes a zero at the first
-                        # byte of a file that it has to grow, and the source
-                        # can be a view of that byte. The file gets its final
-                        # size first, under the name that torch gets. Not on
-                        # Windows, where torch writes no zero and ftruncate()
-                        # writes the growth.
+                    if _IS_LINUX and 0 < inplace_filesize < filesize + suffix:
+                        # #3697: on Linux, torch.from_file writes a zero at the
+                        # first byte of a file that it has to grow, and the
+                        # source can be a view of that byte. The file gets its
+                        # final size first, under the name that torch gets.
+                        # Other systems keep the statements that ran before.
                         try:
                             # the flags that torch opens the file with, so a
                             # file that torch cannot open is not grown first

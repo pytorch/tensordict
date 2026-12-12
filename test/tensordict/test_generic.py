@@ -3555,14 +3555,14 @@ print("done")
     @pytest.mark.skipif(
         _IS_WINDOWS, reason="simulates the in-place write of Windows with a mock"
     )
-    @pytest.mark.parametrize("windows", [True, False])
-    def test_consolidated_file_overwrite_replace_fails_grows_windows(
-        self, tmp_path, windows
+    @pytest.mark.parametrize("linux", [True, False])
+    def test_consolidated_file_overwrite_replace_fails_grows_only_on_linux(
+        self, tmp_path, linux
     ):
-        # #3697: on Windows torch.from_file writes no zero, and truncate()
-        # would write the whole growth: the file is not grown before it is
-        # mapped there, and torch grows it. Elsewhere torch maps a file that
-        # has its final size
+        # #3697: the file is grown before it is mapped only on Linux, where
+        # torch.from_file writes a zero when it grows a file. Elsewhere torch
+        # maps the file at its old size and grows it, and the result is the
+        # same
         filename = tmp_path / "td.bin"
         TensorDict(a=torch.tensor([7, 8, 9])).consolidate(filename=filename)
         old_size = filename.stat().st_size
@@ -3578,11 +3578,11 @@ print("done")
 
         with (
             mock.patch("os.replace", side_effect=PermissionError),
-            mock.patch("tensordict._base.serialization._IS_WINDOWS", windows),
+            mock.patch("tensordict._base.serialization._IS_LINUX", linux),
             mock.patch("torch.from_file", spy),
         ):
             saved = source.consolidate(filename=filename)
-        assert mapped_sizes == [old_size if windows else len(fresh)]
+        assert mapped_sizes == [len(fresh) if linux else old_size]
         assert_allclose_td(saved, source)
         assert_allclose_td(TensorDict.from_consolidated(filename), source)
         assert filename.read_bytes() == fresh
