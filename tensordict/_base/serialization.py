@@ -1187,6 +1187,26 @@ class _Serialization:
                     _replace_existing_file(filename)
                 else:
                     inplace_filesize = _replace_existing_file(filename)
+                    if not _IS_WINDOWS and 0 < inplace_filesize < filesize + suffix:
+                        # #3697: torch.from_file writes a zero at the first
+                        # byte of a file that it has to grow, and the source
+                        # can be a view of that byte. The file gets its final
+                        # size first, under the name that torch gets. Not on
+                        # Windows, where torch writes no zero and ftruncate()
+                        # writes the growth.
+                        try:
+                            # the flags that torch opens the file with, so a
+                            # file that torch cannot open is not grown first
+                            fd = os.open(
+                                str(filename).encode(), os.O_RDWR | os.O_CREAT, 0o600
+                            )
+                            try:
+                                if os.fstat(fd).st_size < filesize + suffix:
+                                    os.ftruncate(fd, filesize + suffix)
+                            finally:
+                                os.close(fd)
+                        except (OSError, ValueError):
+                            pass
                 total_storage = torch.from_file(
                     str(filename),
                     size=filesize + suffix,
