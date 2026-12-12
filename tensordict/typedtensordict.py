@@ -1362,7 +1362,7 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
         source = self._source
         if type(source) is not TensorDict:
             # A plain TensorDict skips isinstance, whose ABC check runs Python
-            # code; isinstance, unlike reading the MROs, adds no compile guards
+            # code; under compile, isinstance guards less than reading the MROs
             while type(source) is not TensorDict and isinstance(
                 source, TypedTensorDict
             ):
