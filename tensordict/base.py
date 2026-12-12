@@ -5755,8 +5755,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     )
         self._set_names(names)
         if (
-            "_consolidated" in self.__dict__
-            and not is_dynamo_compiling()
+            not is_dynamo_compiling()
+            and "_consolidated" in self.__dict__
             # pickle consolidates a stale record again: its metadata may list
             # entries that are gone
             and not self.__dict__["_consolidated"].get("stale", False)
@@ -5879,8 +5879,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         else:
             self._set_names(names)
         if (
-            "_consolidated" in self.__dict__
-            and not is_dynamo_compiling()
+            not is_dynamo_compiling()
+            and "_consolidated" in self.__dict__
             # pickle consolidates a stale record again: its metadata may list
             # entries that are gone
             and not self.__dict__["_consolidated"].get("stale", False)
