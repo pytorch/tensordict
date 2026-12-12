@@ -75,8 +75,9 @@ def pad(
             tensordicts in place and grows along the stack dimension with new
             tensordicts filled with ``value``. A negative side along its
             stack dimension drops its tensordicts on that side, when the pad
-            changes no other dimension, the stack is not locked, at least one
-            tensordict is left, and ``safe`` is ``True``. See
+            changes no other dimension, the stack is not locked, the crop
+            takes no more tensordicts than the stack has and leaves at least
+            one, and ``safe`` is ``True``. See
             :ref:`inplace-conventions`. Defaults to ``False``.
         safe (bool, optional): if ``True``, checks that every leaf can be
             padded before anything is changed, so that a bad ``pad_size``
