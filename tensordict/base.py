@@ -5711,23 +5711,31 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         check ``is_dynamo_compiling()`` first.
         """
         consolidated = self.__dict__["_consolidated"]
-        if consolidated.get("parent") is not None:
+        if "parent" in consolidated and consolidated["parent"] is not None:
             return False
-        metadata = consolidated.get("metadata")
-        nodes = [] if metadata is None else [metadata]
-        while nodes:
-            node = nodes.pop()
-            if not isinstance(node, dict):
+        if "metadata" not in consolidated or consolidated["metadata"] is None:
+            return True
+        # one pass over the metadata nodes, the root first, so that a lazy
+        # root returns at once; ``nodes += ...`` extends the list in place, so
+        # the loop visits the nested nodes too
+        nodes = [consolidated["metadata"]]
+        for node in nodes:
+            if node.__class__ is not dict and not isinstance(node, dict):
                 return False
-            cls_metadata = node.get("cls_metadata")
-            if not isinstance(cls_metadata, dict) or "stack_dim" in cls_metadata:
+            if "cls_metadata" not in node:
                 return False
-            nodes.extend(
-                value
-                for key, value in node.items()
-                if key not in ("cls_metadata", "non_tensors", "leaves")
-                and isinstance(value, dict)
-            )
+            cls_metadata = node["cls_metadata"]
+            if (
+                cls_metadata.__class__ is not dict
+                and not isinstance(cls_metadata, dict)
+            ) or "stack_dim" in cls_metadata:
+                return False
+            for key in node:
+                if key in ("cls_metadata", "non_tensors", "leaves"):
+                    continue
+                value = node[key]
+                if value.__class__ is dict or isinstance(value, dict):
+                    nodes += (value,)
         return True
 
     def refine_names(self, *names) -> Self:
