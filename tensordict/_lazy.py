@@ -54,7 +54,11 @@ from tensordict._indexing import (
     _slices_ragged_dim,
 )
 from tensordict._td import _SubTensorDict, _TensorDictKeysView, TensorDict
-from tensordict._td_memmap import _format_metadata
+from tensordict._td_memmap import (
+    _format_metadata,
+    _LOAD_COMPLETED_SAVE,
+    _TOP_LEVEL_SAVE,
+)
 from tensordict._tensorcollection import TensorCollection
 from tensordict._unbatched import _unbatched_with_batch_size
 from tensordict.base import (
@@ -5113,6 +5117,15 @@ class LazyStackedTensorDict(TensorDictBase):
         existsok,
     ) -> Self:
         if prefix is not None:
+            save = _TOP_LEVEL_SAVE.get()
+            n = len(self.tensordicts)
+            # A save over a longer stack leaves its extra members on disk: the
+            # load then reads only n members, once the save is complete (#3579).
+            num_members = (
+                {"num_members": n, "save_id": save.lazy_stack_id()}
+                if save is not None and os.path.exists(os.path.join(prefix, str(n)))
+                else {}
+            )
             prefix = Path(prefix)
 
             def save_metadata(prefix=prefix, self=self):
@@ -5128,6 +5141,7 @@ class LazyStackedTensorDict(TensorDictBase):
                             **_format_metadata(type(self)),
                             "stack_dim": self.stack_dim,
                             "stack_dim_name": self._td_dim_name,
+                            **num_members,
                         }
                     )
                     # Ensure we write bytes to the binary file
@@ -5183,17 +5197,32 @@ class LazyStackedTensorDict(TensorDictBase):
         tensordicts = []
         i = 0
         stack_dim = metadata["stack_dim"]
+        # A save over a longer stack leaves its extra members on disk (#3579).
+        num_members = metadata.get("num_members")
+        save_id = _LOAD_COMPLETED_SAVE.get()
+        if (
+            not save_id
+            or metadata.get("save_id") != save_id
+            or type(num_members) is not int
+        ):
+            num_members = None
+
+        def is_saved(i):
+            return (num_members is None or i < num_members) and (
+                prefix / str(i)
+            ).exists()
+
         if out is not None:
             out = out.unbind(stack_dim)
             num_saved = 0
-            while (prefix / str(num_saved)).exists():
+            while is_saved(num_saved):
                 num_saved += 1
             if num_saved != len(out):
                 raise ValueError(
                     f"Cannot load {num_saved} stacked tensordicts into a stack "
                     f"of {len(out)} tensordicts."
                 )
-        while (prefix / str(i)).exists():
+        while is_saved(i):
             tensordicts.append(
                 TensorDict.load_memmap(
                     prefix / str(i),
@@ -6124,6 +6153,14 @@ class LazyStackedTensorDict(TensorDictBase):
 
         N = len(self.tensordicts)
         self._batch_size = self._compute_batch_size(batch_size, self.stack_dim, N)
+        if not is_dynamo_compiling() and hasattr(self, "_consolidated"):
+            # The new members are not in the consolidated storage. Mark this
+            # record and the records it links to, as _mark_consolidated_stale()
+            # does, without its walk over every member's lock parents.
+            consolidated = self._consolidated
+            while consolidated is not None:
+                consolidated["stale"] = True
+                consolidated = consolidated.get("parent")
 
     @_lock_blocked
     def append(self, tensordict: T) -> None:
@@ -6191,6 +6228,14 @@ class LazyStackedTensorDict(TensorDictBase):
 
         N = len(self.tensordicts)
         self._batch_size = self._compute_batch_size(batch_size, self.stack_dim, N)
+        if not is_dynamo_compiling() and hasattr(self, "_consolidated"):
+            # The new members are not in the consolidated storage. Mark this
+            # record and the records it links to, as _mark_consolidated_stale()
+            # does, without its walk over every member's lock parents.
+            consolidated = self._consolidated
+            while consolidated is not None:
+                consolidated["stale"] = True
+                consolidated = consolidated.get("parent")
 
     # Override: a stack is locked when all its members are.
     @TensorDictBase.is_locked.getter

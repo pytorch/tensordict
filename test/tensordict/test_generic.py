@@ -1462,6 +1462,27 @@ class TestGeneric:
         with pytest.raises(NotImplementedError, match="non_blocking"):
             td.consolidate(num_threads=4, return_early=True, non_blocking=True)
 
+    @pytest.mark.parametrize("return_early", [False, True])
+    @pytest.mark.parametrize("lazy", [False, True])
+    def test_consolidate_return_early_raise_waits(self, return_early, lazy):
+        # #3863: an inplace consolidate with return_early=True that raised on
+        # the calling thread left its copies running, so the entries it had
+        # replaced still read wrong values after the error
+        seven = torch.full((10**6,), 7.0)
+        for _ in range(5):
+            if lazy:
+                a = TensorDict(a=seven.clone())
+                td = lazy_stack([a, TensorDict(a=seven.clone()).lock_()])
+            else:
+                a = td = TensorDict(
+                    a=seven.clone(),
+                    nested=TensorDict(b=torch.ones(3)).lock_(),
+                    z=torch.zeros(3),
+                )
+            with pytest.raises(RuntimeError, match="locked"):
+                td.consolidate(inplace=True, num_threads=2, return_early=return_early)
+            assert torch.equal(a["a"], seven)
+
     @pytest.mark.parametrize(
         "call", ["consolidate", "to", "pickle", "from_consolidated"]
     )
@@ -3475,6 +3496,142 @@ print("done")
         expected = TensorDict(b=torch.arange(6.0) + 300, a=a)
         assert_allclose_td(saved, expected)
         assert_allclose_td(TensorDict.from_consolidated(filename), expected)
+
+    @pytest.mark.skipif(
+        _IS_WINDOWS, reason="simulates the in-place write of Windows with a mock"
+    )
+    @pytest.mark.parametrize(
+        "num_threads,return_early", [(0, False), (2, False), (2, True)]
+    )
+    @pytest.mark.parametrize(
+        "first",
+        [[7, 8, 9], [True, True, True], [0.1, 0.2, 0.3]],
+        ids=["int64", "bool", "float32"],
+    )
+    @pytest.mark.parametrize("source_kind", ["loaded", "in_memory"])
+    def test_consolidated_file_overwrite_replace_fails_grows(
+        self, tmp_path, source_kind, first, num_threads, return_early
+    ):
+        # #3697: a file that cannot be replaced is written in place, and here
+        # it gets larger. torch.from_file writes a zero at the first byte of
+        # a file that it grows, which is the first byte of a leaf that was
+        # read from that file: the file is grown before it is mapped. The
+        # "in_memory" source pins the file that such a call wrote before
+        filename = tmp_path / "td.bin"
+        TensorDict(a=torch.tensor(first)).consolidate(filename=filename)
+        a = TensorDict.from_consolidated(filename)["a"]
+        if source_kind == "in_memory":
+            a = a.clone()
+        source = TensorDict(a=a, b=torch.arange(100))
+        expected = source.clone()
+        expected.consolidate(filename=tmp_path / "fresh.bin")
+        fresh = (tmp_path / "fresh.bin").read_bytes()
+        os.remove(tmp_path / "fresh.bin")
+        assert len(fresh) > filename.stat().st_size
+        with mock.patch("os.replace", side_effect=PermissionError):
+            saved = source.consolidate(
+                filename=filename, num_threads=num_threads, return_early=return_early
+            )
+            if return_early:
+                saved = saved.result()
+        assert [p.name for p in tmp_path.iterdir()] == ["td.bin"]
+        loaded = TensorDict.from_consolidated(filename)
+        for key in ("a", "b"):
+            assert saved[key].tolist() == expected[key].tolist()
+            assert loaded[key].tolist() == expected[key].tolist()
+        # the same bytes as a new file
+        assert filename.read_bytes() == fresh
+
+    @pytest.mark.skipif(
+        _IS_WINDOWS, reason="simulates the in-place write of Windows with a mock"
+    )
+    def test_consolidated_file_overwrite_replace_fails_grows_bad_name(self, tmp_path):
+        # #3697: the file is grown under the name that torch.from_file gets.
+        # torch cannot use a name that is not valid UTF-8: the call raises,
+        # and the file is left as it was
+        TensorDict(a=torch.tensor([7, 8, 9])).consolidate(filename=tmp_path / "td.bin")
+        old = (tmp_path / "td.bin").read_bytes()
+        os.remove(tmp_path / "td.bin")
+        filename = os.path.join(tmp_path, os.fsdecode(b"td\xff.bin"))
+        try:
+            with open(filename, "wb") as file:
+                file.write(old)
+        except OSError:
+            pytest.skip("the file system refuses a name that is not valid UTF-8")
+        source = TensorDict(a=torch.tensor([7, 8, 9]), b=torch.arange(100))
+        with (
+            mock.patch("os.replace", side_effect=PermissionError),
+            pytest.raises(RuntimeError),
+        ):
+            source.consolidate(filename=filename)
+        assert len(os.listdir(tmp_path)) == 1
+        with open(filename, "rb") as file:
+            assert file.read() == old
+
+    @pytest.mark.skipif(
+        _IS_WINDOWS, reason="simulates the in-place write of Windows with a mock"
+    )
+    @pytest.mark.parametrize("grown", ["before", "during"])
+    def test_consolidated_file_overwrite_replace_fails_never_shortens(
+        self, tmp_path, grown
+    ):
+        # #3697: a file is only made larger before it is mapped. A file that
+        # is larger than what is written keeps its size, also when another
+        # writer makes it larger during the call, after its size was read
+        filename = tmp_path / "td.bin"
+        TensorDict(a=torch.tensor([7, 8, 9])).consolidate(filename=filename)
+        source = TensorDict(a=torch.tensor([7, 8, 9]), b=torch.arange(100))
+
+        def grow():
+            with open(filename, "ab") as file:
+                file.write(bytes(5000))
+            return filename.stat().st_size
+
+        def replace(*args):
+            if grown == "during":
+                sizes.append(grow())
+            raise PermissionError
+
+        sizes = [grow()] if grown == "before" else []
+        with mock.patch("os.replace", side_effect=replace):
+            saved = source.consolidate(filename=filename)
+        assert_allclose_td(saved, source)
+        assert [filename.stat().st_size] == sizes
+
+    @pytest.mark.skipif(
+        _IS_WINDOWS, reason="simulates the in-place write of Windows with a mock"
+    )
+    @pytest.mark.parametrize("linux", [True, False])
+    def test_consolidated_file_overwrite_replace_fails_grows_only_on_linux(
+        self, tmp_path, linux
+    ):
+        # #3697: the file is grown before it is mapped only on Linux, where
+        # torch.from_file writes a zero when it grows a file. Elsewhere torch
+        # maps the file at its old size and grows it, and the result is the
+        # same
+        filename = tmp_path / "td.bin"
+        TensorDict(a=torch.tensor([7, 8, 9])).consolidate(filename=filename)
+        old_size = filename.stat().st_size
+        source = TensorDict(a=torch.tensor([7, 8, 9]), b=torch.arange(100))
+        source.consolidate(filename=tmp_path / "fresh.bin")
+        fresh = (tmp_path / "fresh.bin").read_bytes()
+        mapped_sizes = []
+        from_file = torch.from_file
+
+        def spy(name, *args, **kwargs):
+            mapped_sizes.append(os.path.getsize(name))
+            return from_file(name, *args, **kwargs)
+
+        with (
+            mock.patch("os.replace", side_effect=PermissionError),
+            mock.patch("tensordict._base.serialization._IS_LINUX", linux),
+            mock.patch("torch.from_file", spy),
+        ):
+            saved = source.consolidate(filename=filename)
+        assert mapped_sizes == [len(fresh) if linux else old_size]
+        assert_allclose_td(saved, source)
+        assert_allclose_td(TensorDict.from_consolidated(filename), source)
+        assert filename.read_bytes() == fresh
 
     @pytest.mark.skipif(
         _IS_WINDOWS, reason="simulates the in-place write of Windows with a mock"
@@ -11461,6 +11618,252 @@ print("done")
         for key in ref.keys(include_nested=True, leaves_only=True):
             assert torch.equal(out[key], ref[key]), key
 
+    @pytest.mark.parametrize(
+        "stack_dim,pad_size", [(0, [1, 1]), (0, [0, 2]), (0, [1, 0]), (1, [0, 0, 1, 1])]
+    )
+    @pytest.mark.parametrize("unpickled", [False, True])
+    def test_pad_inplace_lazy_stack_stack_dim_consolidated(
+        self, stack_dim, pad_size, unpickled
+    ):
+        # #3859: growing a consolidated lazy stack along its stack dim kept the
+        # old consolidated storage, so a pickle or torch.save gave the stack
+        # from before the pad and to("cpu") repeated an old row in the new ones
+        stack = lazy_stack(
+            [TensorDict(x=torch.arange(3.0) + i, batch_size=[3]) for i in range(2)],
+            dim=stack_dim,
+        ).consolidate()
+        if unpickled:
+            stack = pickle.loads(pickle.dumps(stack))
+        out = pad(stack, pad_size, value=-1.0, inplace=True)
+        assert out is stack
+        dims = [*pad_size, 0, 0][:4]
+        expected = torch.nn.functional.pad(
+            torch.stack([torch.arange(3.0) + i for i in range(2)], stack_dim),
+            [*dims[2:], *dims[:2]],
+            value=-1.0,
+        )
+        assert torch.equal(stack["x"], expected)
+        buffer = io.BytesIO()
+        torch.save(stack, buffer)
+        buffer.seek(0)
+        for copy in (
+            pickle.loads(pickle.dumps(stack)),
+            torch.load(buffer, weights_only=False),
+            stack.to("cpu"),
+            pickle.loads(pickle.dumps(stack.consolidate())),
+        ):
+            assert copy.batch_size == stack.batch_size
+            assert torch.equal(copy["x"], expected)
+
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    @pytest.mark.parametrize(
+        "stack_pad", [[1, -1], [-1, 1], [-1, 0], [0, -1], [2, -1], [1, -2]]
+    )
+    @pytest.mark.parametrize("form", ["function", "method"])
+    def test_pad_inplace_lazy_stack_stack_dim_crop(self, stack_dim, stack_pad, form):
+        # #3862: a negative pad along the stack dim kept the members it should
+        # crop, so the stack had more members than its batch size
+        def make():
+            return lazy_stack(
+                [
+                    TensorDict(
+                        x=torch.arange(3.0) + 10 * i,
+                        y=TensorDict(z=torch.ones(3, 2) * i, batch_size=[3]),
+                        batch_size=[3],
+                    )
+                    for i in range(2)
+                ],
+                dim=stack_dim,
+            )
+
+        pad_size = [0, 0] * stack_dim + stack_pad
+        ref = pad(make(), pad_size, value=-1.0)
+        td = make()
+        if form == "function":
+            out = pad(td, pad_size, value=-1.0, inplace=True)
+        else:
+            out = td.pad(pad_size, value=-1.0, inplace=True)
+        assert out is td
+        assert td.batch_size == ref.batch_size
+        assert len(td.tensordicts) == ref.batch_size[stack_dim]
+        dense = td.to_tensordict()
+        assert set(dense.keys(True, True)) == set(ref.keys(True, True))
+        for key in ref.keys(True, True):
+            assert torch.equal(dense[key], ref[key]), key
+
+    @pytest.mark.parametrize("pad_size", [[1, -1], [-1, 0]])
+    def test_pad_inplace_lazy_stack_nested_stack_dim_crop(self, pad_size):
+        # #3862: a negative pad along the stack dim of a lazy stack of lazy
+        # stacks must crop its members and keep the inner stacks as they are
+        def make():
+            return lazy_stack(
+                [
+                    lazy_stack(
+                        [
+                            TensorDict(x=torch.arange(3.0) + 10 * i + j, batch_size=[3])
+                            for j in range(2)
+                        ]
+                    )
+                    for i in range(2)
+                ]
+            )
+
+        ref = pad(make(), pad_size, value=-1.0)
+        stack = make()
+        assert pad(stack, pad_size, value=-1.0, inplace=True) is stack
+        assert stack.batch_size == ref.batch_size
+        assert len(stack.tensordicts) == ref.batch_size[0]
+        assert all(len(m.tensordicts) == ref.batch_size[1] for m in stack.tensordicts)
+        assert torch.equal(stack.to_tensordict()["x"], ref["x"])
+
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    @pytest.mark.parametrize("stack_pad", [[1, -1], [-1, 0]])
+    def test_pad_inplace_lazy_stack_stack_dim_crop_consolidated(
+        self, stack_dim, stack_pad
+    ):
+        # #3862: a crop along the stack dim of an unpickled consolidated lazy
+        # stack (which, unlike the consolidated stack, is not locked) must not
+        # leave a pickle, torch.save or to("cpu") with the old members
+        stack = lazy_stack(
+            [TensorDict(x=torch.arange(3.0) + i, batch_size=[3]) for i in range(2)],
+            dim=stack_dim,
+        ).consolidate()
+        stack = pickle.loads(pickle.dumps(stack))
+        pad_size = [0, 0] * stack_dim + stack_pad
+        out = pad(stack, pad_size, value=-1.0, inplace=True)
+        assert out is stack
+        expected = torch.nn.functional.pad(
+            torch.stack([torch.arange(3.0) + i for i in range(2)], stack_dim),
+            [0, 0] * (1 - stack_dim) + stack_pad,
+            value=-1.0,
+        )
+        assert torch.equal(stack["x"], expected)
+        buffer = io.BytesIO()
+        torch.save(stack, buffer)
+        buffer.seek(0)
+        for copy in (
+            pickle.loads(pickle.dumps(stack)),
+            torch.load(buffer, weights_only=False),
+            stack.to("cpu"),
+        ):
+            assert copy.batch_size == stack.batch_size
+            assert torch.equal(copy["x"], expected)
+
+    def test_pad_inplace_lazy_stack_stack_dim_crop_float_raises_first(self):
+        # #3862: a float pad size must raise before the crop drops any member,
+        # as it raised before any write without the crop
+        stack = lazy_stack(
+            [TensorDict(x=torch.arange(3.0) + 10 * i, batch_size=[3]) for i in range(3)]
+        )
+        expected = stack.to_tensordict()["x"].clone()
+        with pytest.raises(TypeError):
+            pad(stack, [-1, -1.0], inplace=True)
+        assert len(stack.tensordicts) == 3
+        assert stack.batch_size == torch.Size([3, 3])
+        assert torch.equal(stack.to_tensordict()["x"], expected)
+
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    @pytest.mark.parametrize("route", ["index", "list", "cat", "repeat_interleave"])
+    @pytest.mark.parametrize(
+        "other_pad,stack_pad", [([0, 1], [0, 0]), ([0, -1], [0, 0]), ([1, 0], [0, 1])]
+    )
+    @pytest.mark.parametrize("form", ["function", "method"])
+    def test_pad_inplace_lazy_stack_repeated_member(
+        self, stack_dim, route, other_pad, stack_pad, form
+    ):
+        # #3880: a lazy stack that holds a tensordict at several places padded
+        # it once per place along the other dims
+        def make():
+            rows = lazy_stack(
+                [
+                    TensorDict(
+                        x=torch.arange(3.0) + 10 * i,
+                        z=torch.ones(3, 2) * i,
+                        batch_size=[3],
+                    )
+                    for i in range(2)
+                ],
+                dim=stack_dim,
+            )
+            if route == "index":
+                return rows[(slice(None),) * stack_dim + ([0, 0, 1],)]
+            if route == "list":
+                return lazy_stack([rows.tensordicts[0]] * 3, dim=stack_dim)
+            if route == "cat":
+                return torch.cat([rows, rows], dim=stack_dim)
+            return rows.repeat_interleave(2, dim=stack_dim)
+
+        if stack_dim == 0:
+            pad_size = stack_pad + other_pad
+        else:
+            pad_size = other_pad + stack_pad
+        ref = pad(make(), pad_size, value=-1.0)
+        td = make()
+        members = list(td.tensordicts)
+        if form == "function":
+            out = pad(td, pad_size, value=-1.0, inplace=True)
+        else:
+            out = td.pad(pad_size, value=-1.0, inplace=True)
+        assert out is td
+        assert td.batch_size == ref.batch_size
+        # The stack still holds the same objects at the repeated places
+        start = stack_pad[0]
+        kept = td.tensordicts[start : start + len(members)]
+        assert all(a is b for a, b in zip(kept, members))
+        dense = td.to_tensordict()
+        assert set(dense.keys(True, True)) == set(ref.keys(True, True))
+        for key in ref.keys(True, True):
+            assert torch.equal(dense[key], ref[key]), key
+
+    @pytest.mark.parametrize("form", ["function", "method"])
+    def test_pad_inplace_lazy_stack_repeated_member_non_tensor(self, form):
+        # #3880: a repeated tensordict with a string entry is padded once
+        def make():
+            rows = lazy_stack(
+                [
+                    TensorDict(
+                        x=torch.arange(3.0) + 10 * i,
+                        s=NonTensorData(f"s{i}", batch_size=[3]),
+                        batch_size=[3],
+                    )
+                    for i in range(2)
+                ]
+            )
+            return rows[[0, 0, 1]]
+
+        ref = pad(make(), [0, 0, 0, 1], value=-1.0)
+        td = make()
+        if form == "function":
+            out = pad(td, [0, 0, 0, 1], value=-1.0, inplace=True)
+        else:
+            out = td.pad([0, 0, 0, 1], value=-1.0, inplace=True)
+        assert out is td
+        assert td.tensordicts[0] is td.tensordicts[1]
+        assert td.batch_size == ref.batch_size
+        assert torch.equal(td.to_tensordict()["x"], ref["x"])
+        assert td["s"] == ref["s"]
+        assert td.tensordicts[0]["s"] == ["s0", "s0", "s0", None]
+
+    def test_pad_inplace_lazy_stack_repeated_member_ragged(self):
+        # #3880: with a tensordict padded once per place, ragged members could
+        # match by accident and read as one tensor. Each member is now padded
+        # once, so the read raises, as it does for the stack without repeats
+        a = TensorDict(x=torch.arange(3.0), batch_size=[3])
+        b = TensorDict(x=torch.arange(4.0), batch_size=[4])
+        twin = lazy_stack([a.clone(), a.clone(), b.clone()])
+        pad(twin, [0, 0, 0, 1], inplace=True)
+        stack = lazy_stack([a, a, b])
+        assert pad(stack, [0, 0, 0, 1], inplace=True) is stack
+        assert stack.tensordicts[0] is stack.tensordicts[1]
+        assert [m["x"].shape for m in stack.tensordicts] == [
+            m["x"].shape for m in twin.tensordicts
+        ]
+        assert stack.tensordicts[0]["x"].tolist() == [0.0, 1.0, 2.0, 0.0]
+        with pytest.raises(RuntimeError, match="Failed to stack tensors"):
+            twin["x"]
+        with pytest.raises(RuntimeError, match="Failed to stack tensors"):
+            stack["x"]
+
     def test_pad_safe_catches_bad_pad_before_mutation(self):
         td = TensorDict(
             {"a": torch.ones(3, 4), "b": torch.zeros(3, 4, 2)},
@@ -16205,7 +16608,7 @@ print("done")
         ],
     )
     def test_set_tuple_of_numbers_dtype(self, value, default_dtype):
-        # A tuple of numbers keeps NumPy's dtype until 0.16, with a
+        # A tuple of numbers keeps NumPy's dtype until 0.17, with a
         # FutureWarning where torch.tensor gives another dtype (#2679)
         old = torch.as_tensor(np.asarray(value)).dtype
         default = torch.get_default_dtype()
@@ -16231,7 +16634,7 @@ print("done")
                 assert w.filename == __file__
                 assert (
                     f"stored as a {old} tensor today. Starting with TensorDict "
-                    f"0.16, the default will change to the tensor that "
+                    f"0.17, the default will change to the tensor that "
                     f"torch.tensor(value) gives ({new})"
                 ) in str(w.message)
 
@@ -20711,6 +21114,63 @@ print("done")
         mask = torch.tensor([True, False, True])
         out = td.clone().lock_()
         assert td.where(mask, 0, out=out) is out
+
+    @pytest.mark.parametrize(
+        "other_order",
+        [
+            ("a", "b", "c", "d", "e"),
+            ("e", "d", "c", "b", "a"),
+            ("c", "a", "e", "b", "d"),
+        ],
+    )
+    def test_where_pad_preserves_other_key_order(self, other_order):
+        mask = torch.tensor([True, False])
+        expected_tail = [k for k in other_order if k != "b"]
+
+        td = TensorDict(
+            {
+                "x": torch.zeros(2),
+                "b": torch.zeros(2),
+                "nested": TensorDict(
+                    {"x": torch.zeros(2), "b": torch.zeros(2)},
+                    batch_size=[2],
+                ),
+            },
+            batch_size=[2],
+        )
+        other = TensorDict(
+            {
+                **{k: torch.ones(2) for k in other_order},
+                "nested": TensorDict(
+                    {k: torch.ones(2) for k in other_order},
+                    batch_size=[2],
+                ),
+                "other_only_nested": TensorDict(
+                    {k: torch.ones(2) for k in other_order},
+                    batch_size=[2],
+                ),
+            },
+            batch_size=[2],
+        )
+
+        result = td.where(mask, other, pad=0)
+        assert list(result.keys()) == [
+            "x",
+            "b",
+            "nested",
+            *expected_tail,
+            "other_only_nested",
+        ]
+        assert list(result["nested"].keys()) == ["x", "b", *expected_tail]
+        assert list(result["other_only_nested"].keys()) == list(other_order)
+        for key in expected_tail:
+            assert torch.equal(result[key], torch.tensor([0.0, 1.0]))
+            assert torch.equal(result["nested", key], torch.tensor([0.0, 1.0]))
+
+        out = td.clone()
+        assert td.where(mask, other, pad=0, out=out) is out
+        assert list(out.keys()) == list(result.keys())
+        assert list(out["nested"].keys()) == list(result["nested"].keys())
 
     def test_torch_where_td_other_tensor_input(self):
         # torch.where(mask, tensor, td): the tensor broadcasts against each leaf

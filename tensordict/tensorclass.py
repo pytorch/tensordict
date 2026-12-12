@@ -3399,19 +3399,26 @@ def _memmap_(
     if not isinstance(self, NonTensorDataBase):
         # TODO: We can't execute this using multiple threads because from_tensordict expects
         #  the tensordict and non_tensordict to be complete
-        td = self._tensordict._memmap_(
-            prefix=prefix,
-            # executor=None,
-            # futures=[],
-            executor=executor,
-            futures=new_futures,
-            inplace=inplace,
-            like=like,
-            copy_existing=copy_existing,
-            share_non_tensor=share_non_tensor,
-            existsok=existsok,
-            robust_key=robust_key,
-        )
+        try:
+            td = self._tensordict._memmap_(
+                prefix=prefix,
+                # executor=None,
+                # futures=[],
+                executor=executor,
+                futures=new_futures,
+                inplace=inplace,
+                like=like,
+                copy_existing=copy_existing,
+                share_non_tensor=share_non_tensor,
+                existsok=existsok,
+                robust_key=robust_key,
+            )
+        except Exception:
+            # #3863: the caller waits for the writes already given to the
+            # threads before the error leaves
+            if new_futures:
+                futures += new_futures
+            raise
         if new_futures:
             futures += new_futures
         td._device = torch.device("cpu")

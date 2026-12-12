@@ -5,7 +5,10 @@
 
 from __future__ import annotations
 
+import contextvars
+import json
 import os
+import uuid
 import warnings
 from pathlib import Path
 
@@ -32,6 +35,75 @@ _FORMAT_VERSION = 1
 # The entries of meta.json that _save_metadata writes over the entry of a key
 # with the same name, which load_memmap then does not restore (#3455).
 _RESERVED_ENTRY_NAMES = frozenset(("shape", "device", "_type"))
+
+# A lazy stack saved over a longer one leaves the extra member directories on
+# disk (#3579). A lazy stack of n members that finds a member directory n left
+# by an earlier save writes the id of the top-level save and n into its
+# meta.json; the top-level save, once it has returned, then records its id in
+# the top-level meta.json under "_completed_save". A load reads the number of
+# members of a stack only if the stack was written by that save, and otherwise
+# counts the member directories.
+_TOP_LEVEL_SAVE: contextvars.ContextVar[_TopLevelSave | None] = contextvars.ContextVar(
+    "_TOP_LEVEL_SAVE", default=None
+)
+# The completed save id of the top-level meta.json of the running load, "" if
+# it has none, or None outside of a load.
+_LOAD_COMPLETED_SAVE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "_LOAD_COMPLETED_SAVE", default=None
+)
+
+
+class _TopLevelSave:
+    """The id of a top-level save, created when a lazy stack finds stale members."""
+
+    __slots__ = ("save_id",)
+
+    def __init__(self):
+        self.save_id = None
+
+    def lazy_stack_id(self) -> str:
+        if self.save_id is None:
+            self.save_id = uuid.uuid4().hex
+        return self.save_id
+
+
+def _memmap_top_level(td, prefix, **kwargs):
+    """Calls ``td._memmap_`` for a top-level save, and returns its result and its save.
+
+    Pass the save to :func:`_complete_save` once the files are written.
+    """
+    save = _TopLevelSave() if prefix is not None else None
+    token = _TOP_LEVEL_SAVE.set(save)
+    try:
+        result = td._memmap_(prefix=prefix, **kwargs)
+    finally:
+        _TOP_LEVEL_SAVE.reset(token)
+    return result, save
+
+
+def _complete_save(td, prefix, save) -> None:
+    """Records in the top-level meta.json that ``save`` wrote its lazy stacks."""
+    if save is None or save.save_id is None:
+        return
+    from .utils import _is_tensorclass
+
+    if _is_tensorclass(type(td)):
+        # The meta.json of a tensorclass lists its non-tensor fields.
+        prefix = Path(prefix) / "_tensordict"
+    with open(Path(prefix) / "meta.json", "r+b") as f:
+        metadata = json.loads(f.read())
+        if isinstance(metadata.get("_completed_save"), dict):
+            # the entry of a key with this name
+            return
+        metadata["_completed_save"] = save.save_id
+        from tensordict._utils_key_json import json_dumps
+
+        json_str = json_dumps(metadata)
+        if isinstance(json_str, str):
+            json_str = json_str.encode("utf-8")
+        f.seek(0)
+        f.write(json_str)
+        f.truncate()
 
 
 def _class_id(cls: type) -> str:

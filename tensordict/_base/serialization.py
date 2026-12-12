@@ -38,7 +38,12 @@ from tensordict._archive import (
 )
 from tensordict._deprecation import deprecated
 from tensordict._nestedkey import NestedKey
-from tensordict._td_memmap import _class_id
+from tensordict._td_memmap import (
+    _class_id,
+    _complete_save,
+    _LOAD_COMPLETED_SAVE,
+    _memmap_top_level,
+)
 from tensordict.base import (
     _default_is_leaf,
     _is_leaf_nontensor,
@@ -93,6 +98,10 @@ def _is_saved_tensorclass(prefix: Path) -> bool:
 
 # Windows cannot rename a directory that holds open (memory-mapped) files.
 _IS_WINDOWS = sys.platform == "win32"
+# torch.from_file writes a zero at the first byte of a file that it grows,
+# except on macOS and Windows (#3697). Only on Linux, where the fix was
+# tested, does consolidate() grow the file before torch maps it.
+_IS_LINUX = sys.platform.startswith("linux")
 
 
 def _memmap_atomically(prefix: Path | None, write, *, existsok: bool):
@@ -1182,6 +1191,25 @@ class _Serialization:
                     _replace_existing_file(filename)
                 else:
                     inplace_filesize = _replace_existing_file(filename)
+                    if _IS_LINUX and 0 < inplace_filesize < filesize + suffix:
+                        # #3697: torch.from_file writes a zero at the first byte
+                        # of a file that it has to grow, and the source can be a
+                        # view of that byte. On Linux the file gets its final size
+                        # first, under the name that torch gets; other systems let
+                        # torch grow it.
+                        try:
+                            # the flags that torch opens the file with, so a
+                            # file that torch cannot open is not grown first
+                            fd = os.open(
+                                str(filename).encode(), os.O_RDWR | os.O_CREAT, 0o600
+                            )
+                            try:
+                                if os.fstat(fd).st_size < filesize + suffix:
+                                    os.ftruncate(fd, filesize + suffix)
+                            finally:
+                                os.close(fd)
+                        except (OSError, ValueError):
+                            pass
                 total_storage = torch.from_file(
                     str(filename),
                     size=filesize + suffix,
@@ -1533,14 +1561,30 @@ class _Serialization:
             device = None
         else:
             device = self.device
-        result = self._fast_apply(
-            assign_val,
-            named=True,
-            nested_keys=True,
-            is_leaf=_NESTED_TENSORS_AS_LISTS_NONTENSOR,
-            out=self if inplace else None,
-            device=device,
-        )
+        if consolidate_futures is None or is_compiling():
+            result = self._fast_apply(
+                assign_val,
+                named=True,
+                nested_keys=True,
+                is_leaf=_NESTED_TENSORS_AS_LISTS_NONTENSOR,
+                out=self if inplace else None,
+                device=device,
+            )
+        else:
+            try:
+                result = self._fast_apply(
+                    assign_val,
+                    named=True,
+                    nested_keys=True,
+                    is_leaf=_NESTED_TENSORS_AS_LISTS_NONTENSOR,
+                    out=self if inplace else None,
+                    device=device,
+                )
+            except Exception:
+                # #3863: let the copies already given to the threads finish
+                # before the error leaves, as with return_early=False
+                wait(consolidate_futures)
+                raise
         result._consolidated = {"storage": storage, "metadata": metadata_dict}
         # Lock the consolidated TensorDict to prevent modifications that could break consolidation
         result.lock_()
@@ -1803,26 +1847,38 @@ class _Serialization:
         if num_threads > 1:
             executor = _get_shared_executor(num_threads)
             futures = []
-            result = self._memmap_(
-                prefix=prefix,
-                copy_existing=copy_existing,
-                executor=executor,
-                futures=futures,
-                inplace=True,
-                like=False,
-                share_non_tensor=share_non_tensor,
-                existsok=existsok,
-                robust_key=robust_key,
-            )
+            try:
+                result, save = _memmap_top_level(
+                    self,
+                    prefix,
+                    copy_existing=copy_existing,
+                    executor=executor,
+                    futures=futures,
+                    inplace=True,
+                    like=False,
+                    share_non_tensor=share_non_tensor,
+                    existsok=existsok,
+                    robust_key=robust_key,
+                )
+            except Exception:
+                # #3863: let the writes already given to the threads
+                # finish before the error leaves, as num_threads=0 has
+                # made them
+                concurrent.futures.wait(futures)
+                raise
             if not return_early:
                 concurrent.futures.wait(futures)
                 # re-raise the first error of the workers
                 for future in futures:
                     future.result()
+                _complete_save(self, prefix, save)
                 return result
-            return TensorDictFuture(futures, result)
-        result = self._memmap_(
-            prefix=prefix,
+            future = TensorDictFuture(futures, result)
+            future._on_result = lambda: _complete_save(self, prefix, save)
+            return future
+        result, save = _memmap_top_level(
+            self,
+            prefix,
             copy_existing=copy_existing,
             inplace=True,
             futures=None,
@@ -1832,6 +1888,7 @@ class _Serialization:
             existsok=existsok,
             robust_key=robust_key,
         )
+        _complete_save(self, prefix, save)
         return _td_method(result, "lock_")()
 
     def save(
@@ -2144,27 +2201,39 @@ class _Serialization:
         if num_threads > 1:
             executor = _get_shared_executor(num_threads)
             futures = []
-            result = self._memmap_(
-                prefix=prefix,
-                copy_existing=copy_existing,
-                executor=executor,
-                futures=futures,
-                inplace=False,
-                like=False,
-                share_non_tensor=share_non_tensor,
-                existsok=existsok,
-                robust_key=robust_key,
-            )
+            try:
+                result, save = _memmap_top_level(
+                    self,
+                    prefix,
+                    copy_existing=copy_existing,
+                    executor=executor,
+                    futures=futures,
+                    inplace=False,
+                    like=False,
+                    share_non_tensor=share_non_tensor,
+                    existsok=existsok,
+                    robust_key=robust_key,
+                )
+            except Exception:
+                # #3863: let the writes already given to the threads
+                # finish before the error leaves, as num_threads=0 has
+                # made them
+                concurrent.futures.wait(futures)
+                raise
             if not return_early:
                 concurrent.futures.wait(futures)
                 # re-raise the first error of the workers
                 for future in futures:
                     future.result()
+                _complete_save(self, prefix, save)
                 return result
-            return TensorDictFuture(futures, result)
+            future = TensorDictFuture(futures, result)
+            future._on_result = lambda: _complete_save(self, prefix, save)
+            return future
 
-        result = self._memmap_(
-            prefix=prefix,
+        result, save = _memmap_top_level(
+            self,
+            prefix,
             copy_existing=copy_existing,
             inplace=False,
             executor=None,
@@ -2174,6 +2243,7 @@ class _Serialization:
             existsok=existsok,
             robust_key=robust_key,
         )
+        _complete_save(self, prefix, save)
         return _td_method(result, "lock_")()
 
     def memmap_like(
@@ -2317,30 +2387,42 @@ class _Serialization:
             input = _td_method(self, "apply")(
                 _memmap_like_stand_in, named=True, nested_keys=True
             )
-            result = input._memmap_(
-                prefix=prefix,
-                copy_existing=copy_existing,
-                executor=executor,
-                futures=futures,
-                inplace=False,
-                like=True,
-                share_non_tensor=share_non_tensor,
-                existsok=existsok,
-                robust_key=robust_key,
-            )
+            try:
+                result, save = _memmap_top_level(
+                    input,
+                    prefix,
+                    copy_existing=copy_existing,
+                    executor=executor,
+                    futures=futures,
+                    inplace=False,
+                    like=True,
+                    share_non_tensor=share_non_tensor,
+                    existsok=existsok,
+                    robust_key=robust_key,
+                )
+            except Exception:
+                # #3863: let the writes already given to the threads
+                # finish before the error leaves, as num_threads=0 has
+                # made them
+                concurrent.futures.wait(futures)
+                raise
             if not return_early:
                 concurrent.futures.wait(futures)
                 # re-raise the first error of the workers
                 for future in futures:
                     future.result()
+                _complete_save(input, prefix, save)
                 return result
-            return TensorDictFuture(futures, result)
+            future = TensorDictFuture(futures, result)
+            future._on_result = lambda: _complete_save(input, prefix, save)
+            return future
 
         input = _td_method(self, "apply")(
             _memmap_like_stand_in, named=True, nested_keys=True
         )
-        result = input._memmap_(
-            prefix=prefix,
+        result, save = _memmap_top_level(
+            input,
+            prefix,
             copy_existing=copy_existing,
             inplace=False,
             like=True,
@@ -2350,6 +2432,7 @@ class _Serialization:
             existsok=existsok,
             robust_key=robust_key,
         )
+        _complete_save(input, prefix, save)
         return _td_method(result, "lock_")()
 
     def _wrap_archive_result(self, result: TensorDictBase) -> TensorDictBase:
@@ -2675,7 +2758,20 @@ class _Serialization:
             load_kwargs["allow_pickle"] = allow_pickle
         if mode is not None and not isinstance(prefix, _ArchivePath):
             load_kwargs["mode"] = mode
-        out = other_cls._load_memmap(prefix, metadata, **load_kwargs)
+        token = None
+        if _LOAD_COMPLETED_SAVE.get() is None and not _is_tensorclass(other_cls):
+            # The top-level meta.json, which records the save whose lazy
+            # stacks are complete (#3579). That of a tensorclass is in
+            # _tensordict, which is loaded next.
+            completed_save = metadata.get("_completed_save")
+            token = _LOAD_COMPLETED_SAVE.set(
+                completed_save if isinstance(completed_save, str) else ""
+            )
+        try:
+            out = other_cls._load_memmap(prefix, metadata, **load_kwargs)
+        finally:
+            if token is not None:
+                _LOAD_COMPLETED_SAVE.reset(token)
         if (
             not non_blocking
             and device is not None

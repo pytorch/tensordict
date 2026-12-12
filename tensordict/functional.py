@@ -29,7 +29,7 @@ from tensordict.utils import (
     is_tensorclass,
     unravel_key,
 )
-from torch.compiler import is_compiling
+from torch.compiler import is_compiling, is_dynamo_compiling
 from torch.utils.data import default_collate
 
 __all__ = [
@@ -73,13 +73,26 @@ def pad(
             identity and keys, its leaves are replaced one by one with padded
             tensors, and the call returns it. A lazy stack pads each of its
             tensordicts in place and grows along the stack dimension with new
-            tensordicts filled with ``value``. See
-            :ref:`inplace-conventions`. Defaults to ``False``.
+            tensordicts filled with ``value``. A negative side along its
+            stack dimension drops its tensordicts on that side, when the pad
+            changes no other dimension, the stack is not locked, the crop
+            takes no more tensordicts than the stack has and leaves at least
+            one, and ``safe`` is ``True``. A tensordict that the lazy stack
+            passed to ``pad`` holds at several places is padded once, when
+            ``safe`` is ``True``, no side along the stack dimension is
+            negative, every tensordict in the stack is exactly a
+            :class:`~tensordict.TensorDict` that holds only tensors,
+            ``NonTensorData``, and unbatched entries, and the call is not
+            compiled. See :ref:`inplace-conventions`. Defaults to ``False``.
         safe (bool, optional): if ``True``, checks that every leaf can be
             padded before anything is changed, so that a bad ``pad_size``
             raises before an in-place pad changes some of the leaves. Set it
             to ``False`` to skip the check when the inputs are known to be
-            valid. Defaults to ``True``.
+            valid. ``safe=False`` also keeps the tensordicts that a negative
+            side along a lazy stack's stack dimension would drop, and pads a
+            tensordict that a lazy stack holds at several places once per
+            place, as the calls ``pad`` makes on nested tensordicts do.
+            Defaults to ``True``.
 
     Returns:
         The padded tensordict. When ``inplace=True`` this is the same object as
@@ -141,7 +154,12 @@ def pad(
         )
 
     if inplace and isinstance(tensordict, LazyStackedTensorDict):
-        return _pad_lazy_stack_inplace(tensordict, pad_size, value)
+        # The internal calls of pad (the loop over a lazy stack's members, and
+        # the loop over a tensordict's entries) pass safe=False, so only a
+        # stack that the caller pads with safe=True crops, or pads a
+        # tensordict it holds at several places once: a choice made stack by
+        # stack could leave a tree broken in another way.
+        return _pad_lazy_stack_inplace(tensordict, pad_size, value, safe)
 
     new_batch_size = list(tensordict.batch_size)
     for i in range(len(pad_size)):
@@ -529,12 +547,27 @@ def _pad_lazy_stack_inplace(
     tensordict: LazyStackedTensorDict,
     pad_size: Sequence[int],
     value: float,
+    direct: bool,
 ) -> LazyStackedTensorDict:
     """In-place pad for a LazyStackedTensorDict.
 
     Pads each constituent along the non-stack dimensions in place, then grows
     the stack dimension by appending/prepending zero-filled copies of the edge
-    constituents. The lazy stack's identity is preserved.
+    constituents, or drops the edge constituents for a negative side. The
+    lazy stack's identity is preserved.
+
+    ``direct`` is true only for the stack that the caller pads with
+    ``safe=True``: :func:`pad` passes its ``safe``, which its own recursive
+    calls set to ``False``. It gates two things. With ``direct=True``, a pad
+    of the stack dim alone (every other pair is zero) drops the members on
+    its negative sides, if the stack is not locked, keeps at least one
+    member, and the crop is not larger than it; and a pad of another dim
+    with no negative side along the stack dim pads a member that the stack
+    holds at several places once, when not compiling and when every member
+    is a ``TensorDict`` whose entries the pad replaces (tensors,
+    ``NonTensorData``, unbatched entries). With ``direct=False``, every
+    member stays and is padded once per place. ``direct`` has no default, as
+    a default adds a guard to every compiled pad.
     """
     stack_dim = tensordict.stack_dim
     pairs = [(pad_size[2 * i], pad_size[2 * i + 1]) for i in range(len(pad_size) // 2)]
@@ -548,8 +581,45 @@ def _pad_lazy_stack_inplace(
 
     constituent_pad_size: list[int] = [p for pair in non_stack_pairs for p in pair]
 
+    # A negative side along the stack dim crops the members on that side.
+    # Only unlocked stacks that keep at least one member, with a crop no
+    # larger than the stack and no pad of another dim, are cropped: every
+    # other input is left as it was.
+    crops = (
+        direct
+        and (left < 0 or right < 0)
+        and not any(constituent_pad_size)
+        and not tensordict.is_locked
+        and len(tensordict.tensordicts) + left + right > 0
+        and len(tensordict.tensordicts) + min(left, 0) + min(right, 0) >= 0
+    )
+
     if constituent_pad_size and any(p != 0 for p in constituent_pad_size):
-        for td_i in tensordict.tensordicts:
+        members = tensordict.tensordicts
+        # A stack can hold a tensordict at several places (stack[[0, 0]],
+        # lazy_stack([td] * 2)): pad it once. Only for the stack the caller
+        # pads, with no negative side along the stack dim (#3862), not under
+        # torch.compile, where id() would guard on every member, and only for
+        # flat members: a nested tensordict, lazy stack or NonTensorStack is
+        # padded in place, and two members could share it.
+        if (
+            direct
+            and left >= 0
+            and right >= 0
+            and not is_dynamo_compiling()
+            and len(set(map(id, members))) < len(members)
+        ):
+            distinct = list({id(td_i): td_i for td_i in members}.values())
+            if all(
+                type(td_i) is TensorDict
+                and all(
+                    type(v) is NonTensorData or not _is_tensor_collection(type(v))
+                    for v in td_i._tensordict.values()
+                )
+                for td_i in distinct
+            ):
+                members = distinct
+        for td_i in members:
             pad(td_i, constituent_pad_size, value, inplace=True, safe=False)
 
     if (left > 0 or right > 0) and not tensordict.tensordicts:
@@ -570,7 +640,32 @@ def _pad_lazy_stack_inplace(
     new_batch_size = list(tensordict.batch_size)
     for i, (l, r) in enumerate(pairs):
         new_batch_size[i] += l + r
-    tensordict._change_batch_size(torch.Size(new_batch_size))
+    # Built before the crop, so that a pad size that torch.Size rejects raises
+    # before any member is dropped, as on main.
+    new_batch_size = torch.Size(new_batch_size)
+    if crops:
+        # A side is either padded or cropped, so each crop drops only original
+        # members.
+        if left < 0:
+            del tensordict.tensordicts[:-left]
+        if right < 0:
+            del tensordict.tensordicts[len(tensordict.tensordicts) + right :]
+    tensordict._change_batch_size(new_batch_size)
+    if (
+        (((left > 0 or right > 0) and left >= 0 and right >= 0) or crops)
+        and not is_dynamo_compiling()
+        and hasattr(tensordict, "_consolidated")
+    ):
+        # The new members are not in the consolidated storage, or it still
+        # holds the cropped ones: mark it stale, as memmap_() does, so that a
+        # pickle or a move to another device holds the stack as it is now.
+        # Mark this record and the records it links to, as
+        # _mark_consolidated_stale() does, without its walk over every
+        # member's lock parents.
+        consolidated = tensordict._consolidated
+        while consolidated is not None:
+            consolidated["stale"] = True
+            consolidated = consolidated.get("parent")
     return tensordict
 
 

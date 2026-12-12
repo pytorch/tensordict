@@ -3250,6 +3250,10 @@ class TensorDictFuture:
 
     """
 
+    # Called once, after the writes succeeded: a save records that it is
+    # complete (#3579).
+    _on_result = None
+
     def __init__(self, futures, resulting_td):
         self.futures = futures
         self.resulting_td = resulting_td
@@ -3262,6 +3266,9 @@ class TensorDictFuture:
         concurrent.futures.wait(self.futures)
         for future in self.futures:
             future.result()
+        on_result, self._on_result = self._on_result, None
+        if on_result is not None:
+            on_result()
         return self.resulting_td
 
 
