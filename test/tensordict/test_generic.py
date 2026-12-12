@@ -11580,6 +11580,108 @@ print("done")
         assert stack.batch_size == torch.Size([3, 3])
         assert torch.equal(stack.to_tensordict()["x"], expected)
 
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    @pytest.mark.parametrize("route", ["index", "list", "cat", "repeat_interleave"])
+    @pytest.mark.parametrize(
+        "other_pad,stack_pad", [([0, 1], [0, 0]), ([0, -1], [0, 0]), ([1, 0], [0, 1])]
+    )
+    @pytest.mark.parametrize("form", ["function", "method"])
+    def test_pad_inplace_lazy_stack_repeated_member(
+        self, stack_dim, route, other_pad, stack_pad, form
+    ):
+        # #3880: a lazy stack that holds a tensordict at several places padded
+        # it once per place along the other dims
+        def make():
+            rows = lazy_stack(
+                [
+                    TensorDict(
+                        x=torch.arange(3.0) + 10 * i,
+                        z=torch.ones(3, 2) * i,
+                        batch_size=[3],
+                    )
+                    for i in range(2)
+                ],
+                dim=stack_dim,
+            )
+            if route == "index":
+                return rows[(slice(None),) * stack_dim + ([0, 0, 1],)]
+            if route == "list":
+                return lazy_stack([rows.tensordicts[0]] * 3, dim=stack_dim)
+            if route == "cat":
+                return torch.cat([rows, rows], dim=stack_dim)
+            return rows.repeat_interleave(2, dim=stack_dim)
+
+        if stack_dim == 0:
+            pad_size = stack_pad + other_pad
+        else:
+            pad_size = other_pad + stack_pad
+        ref = pad(make(), pad_size, value=-1.0)
+        td = make()
+        members = list(td.tensordicts)
+        if form == "function":
+            out = pad(td, pad_size, value=-1.0, inplace=True)
+        else:
+            out = td.pad(pad_size, value=-1.0, inplace=True)
+        assert out is td
+        assert td.batch_size == ref.batch_size
+        # The stack still holds the same objects at the repeated places
+        start = stack_pad[0]
+        kept = td.tensordicts[start : start + len(members)]
+        assert all(a is b for a, b in zip(kept, members))
+        dense = td.to_tensordict()
+        assert set(dense.keys(True, True)) == set(ref.keys(True, True))
+        for key in ref.keys(True, True):
+            assert torch.equal(dense[key], ref[key]), key
+
+    @pytest.mark.parametrize("form", ["function", "method"])
+    def test_pad_inplace_lazy_stack_repeated_member_non_tensor(self, form):
+        # #3880: a repeated tensordict with a string entry is padded once
+        def make():
+            rows = lazy_stack(
+                [
+                    TensorDict(
+                        x=torch.arange(3.0) + 10 * i,
+                        s=NonTensorData(f"s{i}", batch_size=[3]),
+                        batch_size=[3],
+                    )
+                    for i in range(2)
+                ]
+            )
+            return rows[[0, 0, 1]]
+
+        ref = pad(make(), [0, 0, 0, 1], value=-1.0)
+        td = make()
+        if form == "function":
+            out = pad(td, [0, 0, 0, 1], value=-1.0, inplace=True)
+        else:
+            out = td.pad([0, 0, 0, 1], value=-1.0, inplace=True)
+        assert out is td
+        assert td.tensordicts[0] is td.tensordicts[1]
+        assert td.batch_size == ref.batch_size
+        assert torch.equal(td.to_tensordict()["x"], ref["x"])
+        assert td["s"] == ref["s"]
+        assert td.tensordicts[0]["s"] == ["s0", "s0", "s0", None]
+
+    def test_pad_inplace_lazy_stack_repeated_member_ragged(self):
+        # #3880: with a tensordict padded once per place, ragged members could
+        # match by accident and read as one tensor. Each member is now padded
+        # once, so the read raises, as it does for the stack without repeats
+        a = TensorDict(x=torch.arange(3.0), batch_size=[3])
+        b = TensorDict(x=torch.arange(4.0), batch_size=[4])
+        twin = lazy_stack([a.clone(), a.clone(), b.clone()])
+        pad(twin, [0, 0, 0, 1], inplace=True)
+        stack = lazy_stack([a, a, b])
+        assert pad(stack, [0, 0, 0, 1], inplace=True) is stack
+        assert stack.tensordicts[0] is stack.tensordicts[1]
+        assert [m["x"].shape for m in stack.tensordicts] == [
+            m["x"].shape for m in twin.tensordicts
+        ]
+        assert stack.tensordicts[0]["x"].tolist() == [0.0, 1.0, 2.0, 0.0]
+        with pytest.raises(RuntimeError, match="Failed to stack tensors"):
+            twin["x"]
+        with pytest.raises(RuntimeError, match="Failed to stack tensors"):
+            stack["x"]
+
     def test_pad_safe_catches_bad_pad_before_mutation(self):
         td = TensorDict(
             {"a": torch.ones(3, 4), "b": torch.zeros(3, 4, 2)},

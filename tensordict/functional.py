@@ -77,16 +77,22 @@ def pad(
             stack dimension drops its tensordicts on that side, when the pad
             changes no other dimension, the stack is not locked, the crop
             takes no more tensordicts than the stack has and leaves at least
-            one, and ``safe`` is ``True``. See
-            :ref:`inplace-conventions`. Defaults to ``False``.
+            one, and ``safe`` is ``True``. A tensordict that the lazy stack
+            passed to ``pad`` holds at several places is padded once, when
+            ``safe`` is ``True``, no side along the stack dimension is
+            negative, every tensordict in the stack is a
+            :class:`~tensordict.TensorDict` with no nested tensordicts, and
+            the call is not compiled. See :ref:`inplace-conventions`.
+            Defaults to ``False``.
         safe (bool, optional): if ``True``, checks that every leaf can be
             padded before anything is changed, so that a bad ``pad_size``
             raises before an in-place pad changes some of the leaves. Set it
             to ``False`` to skip the check when the inputs are known to be
             valid. ``safe=False`` also keeps the tensordicts that a negative
-            side along a lazy stack's stack dimension would drop, as the
-            calls ``pad`` makes on nested tensordicts do. Defaults to
-            ``True``.
+            side along a lazy stack's stack dimension would drop, and pads a
+            tensordict that a lazy stack holds at several places once per
+            place, as the calls ``pad`` makes on nested tensordicts do.
+            Defaults to ``True``.
 
     Returns:
         The padded tensordict. When ``inplace=True`` this is the same object as
@@ -150,8 +156,9 @@ def pad(
     if inplace and isinstance(tensordict, LazyStackedTensorDict):
         # The internal calls of pad (the loop over a lazy stack's members, and
         # the loop over a tensordict's entries) pass safe=False, so only a
-        # stack that the caller pads with safe=True crops: a crop decided
-        # stack by stack could leave a tree broken in another way.
+        # stack that the caller pads with safe=True crops, or pads a
+        # tensordict it holds at several places once: a choice made stack by
+        # stack could leave a tree broken in another way.
         return _pad_lazy_stack_inplace(tensordict, pad_size, value, safe)
 
     new_batch_size = list(tensordict.batch_size)
@@ -540,7 +547,7 @@ def _pad_lazy_stack_inplace(
     tensordict: LazyStackedTensorDict,
     pad_size: Sequence[int],
     value: float,
-    crop: bool,
+    direct: bool,
 ) -> LazyStackedTensorDict:
     """In-place pad for a LazyStackedTensorDict.
 
@@ -549,13 +556,18 @@ def _pad_lazy_stack_inplace(
     constituents, or drops the edge constituents for a negative side. The
     lazy stack's identity is preserved.
 
-    ``crop`` says whether a negative side along the stack dim may drop
-    members. With ``crop=True``, a pad of the stack dim alone (every other
-    pair is zero) drops the members on its negative sides, if the stack is
-    not locked, keeps at least one member, and the crop is not larger than
-    it; with ``crop=False`` every member stays. :func:`pad` passes its
-    ``safe``, which its own recursive calls set to ``False``. ``crop`` has no
-    default, as a default adds a guard to every compiled pad.
+    ``direct`` is true only for the stack that the caller pads with
+    ``safe=True``: :func:`pad` passes its ``safe``, which its own recursive
+    calls set to ``False``. It gates two things. With ``direct=True``, a pad
+    of the stack dim alone (every other pair is zero) drops the members on
+    its negative sides, if the stack is not locked, keeps at least one
+    member, and the crop is not larger than it; and a pad of another dim
+    with no negative side along the stack dim pads a member that the stack
+    holds at several places once, when not compiling and when every member
+    is a ``TensorDict`` whose entries the pad replaces (tensors,
+    ``NonTensorData``, unbatched entries). With ``direct=False``, every
+    member stays and is padded once per place. ``direct`` has no default, as
+    a default adds a guard to every compiled pad.
     """
     stack_dim = tensordict.stack_dim
     pairs = [(pad_size[2 * i], pad_size[2 * i + 1]) for i in range(len(pad_size) // 2)]
@@ -574,7 +586,7 @@ def _pad_lazy_stack_inplace(
     # larger than the stack and no pad of another dim, are cropped: every
     # other input is left as it was.
     crops = (
-        crop
+        direct
         and (left < 0 or right < 0)
         and not any(constituent_pad_size)
         and not tensordict.is_locked
@@ -583,7 +595,31 @@ def _pad_lazy_stack_inplace(
     )
 
     if constituent_pad_size and any(p != 0 for p in constituent_pad_size):
-        for td_i in tensordict.tensordicts:
+        members = tensordict.tensordicts
+        # A stack can hold a tensordict at several places (stack[[0, 0]],
+        # lazy_stack([td] * 2)): pad it once. Only for the stack the caller
+        # pads, with no negative side along the stack dim (#3862), not under
+        # torch.compile, where id() would guard on every member, and only for
+        # flat members: a nested tensordict, lazy stack or NonTensorStack is
+        # padded in place, and two members could share it.
+        if (
+            direct
+            and left >= 0
+            and right >= 0
+            and not is_dynamo_compiling()
+            and len(set(map(id, members))) < len(members)
+        ):
+            distinct = list({id(td_i): td_i for td_i in members}.values())
+            if all(
+                type(td_i) is TensorDict
+                and all(
+                    type(v) is NonTensorData or not _is_tensor_collection(type(v))
+                    for v in td_i._tensordict.values()
+                )
+                for td_i in distinct
+            ):
+                members = distinct
+        for td_i in members:
             pad(td_i, constituent_pad_size, value, inplace=True, safe=False)
 
     if (left > 0 or right > 0) and not tensordict.tensordicts:

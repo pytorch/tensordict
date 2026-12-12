@@ -1154,8 +1154,10 @@ class _ShapeOps:
                 for every leaf before any leaf is changed. Pass ``False`` to
                 skip this check when the inputs are known to be valid. With
                 ``inplace=True``, ``False`` also keeps the tensordicts that a
-                negative side along a lazy stack's stack dimension would drop
-                (see :func:`~tensordict.pad`). Defaults to ``True``.
+                negative side along a lazy stack's stack dimension would drop,
+                and pads a tensordict that a lazy stack holds at several places
+                once per place (see :func:`~tensordict.pad`). Defaults to
+                ``True``.
 
         Returns:
             The padded tensordict, or ``self`` with ``inplace=True``.
