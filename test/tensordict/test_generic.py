@@ -3454,6 +3454,142 @@ print("done")
     @pytest.mark.skipif(
         _IS_WINDOWS, reason="simulates the in-place write of Windows with a mock"
     )
+    @pytest.mark.parametrize(
+        "num_threads,return_early", [(0, False), (2, False), (2, True)]
+    )
+    @pytest.mark.parametrize(
+        "first",
+        [[7, 8, 9], [True, True, True], [0.1, 0.2, 0.3]],
+        ids=["int64", "bool", "float32"],
+    )
+    @pytest.mark.parametrize("source_kind", ["loaded", "in_memory"])
+    def test_consolidated_file_overwrite_replace_fails_grows(
+        self, tmp_path, source_kind, first, num_threads, return_early
+    ):
+        # #3697: a file that cannot be replaced is written in place, and here
+        # it gets larger. torch.from_file writes a zero at the first byte of
+        # a file that it grows, which is the first byte of a leaf that was
+        # read from that file: the file is grown before it is mapped. The
+        # "in_memory" source pins the file that such a call wrote before
+        filename = tmp_path / "td.bin"
+        TensorDict(a=torch.tensor(first)).consolidate(filename=filename)
+        a = TensorDict.from_consolidated(filename)["a"]
+        if source_kind == "in_memory":
+            a = a.clone()
+        source = TensorDict(a=a, b=torch.arange(100))
+        expected = source.clone()
+        expected.consolidate(filename=tmp_path / "fresh.bin")
+        fresh = (tmp_path / "fresh.bin").read_bytes()
+        os.remove(tmp_path / "fresh.bin")
+        assert len(fresh) > filename.stat().st_size
+        with mock.patch("os.replace", side_effect=PermissionError):
+            saved = source.consolidate(
+                filename=filename, num_threads=num_threads, return_early=return_early
+            )
+            if return_early:
+                saved = saved.result()
+        assert [p.name for p in tmp_path.iterdir()] == ["td.bin"]
+        loaded = TensorDict.from_consolidated(filename)
+        for key in ("a", "b"):
+            assert saved[key].tolist() == expected[key].tolist()
+            assert loaded[key].tolist() == expected[key].tolist()
+        # the same bytes as a new file
+        assert filename.read_bytes() == fresh
+
+    @pytest.mark.skipif(
+        _IS_WINDOWS, reason="simulates the in-place write of Windows with a mock"
+    )
+    def test_consolidated_file_overwrite_replace_fails_grows_bad_name(self, tmp_path):
+        # #3697: the file is grown under the name that torch.from_file gets.
+        # torch cannot use a name that is not valid UTF-8: the call raises,
+        # and the file is left as it was
+        TensorDict(a=torch.tensor([7, 8, 9])).consolidate(filename=tmp_path / "td.bin")
+        old = (tmp_path / "td.bin").read_bytes()
+        os.remove(tmp_path / "td.bin")
+        filename = os.path.join(tmp_path, os.fsdecode(b"td\xff.bin"))
+        try:
+            with open(filename, "wb") as file:
+                file.write(old)
+        except OSError:
+            pytest.skip("the file system refuses a name that is not valid UTF-8")
+        source = TensorDict(a=torch.tensor([7, 8, 9]), b=torch.arange(100))
+        with (
+            mock.patch("os.replace", side_effect=PermissionError),
+            pytest.raises(RuntimeError),
+        ):
+            source.consolidate(filename=filename)
+        assert len(os.listdir(tmp_path)) == 1
+        with open(filename, "rb") as file:
+            assert file.read() == old
+
+    @pytest.mark.skipif(
+        _IS_WINDOWS, reason="simulates the in-place write of Windows with a mock"
+    )
+    @pytest.mark.parametrize("grown", ["before", "during"])
+    def test_consolidated_file_overwrite_replace_fails_never_shortens(
+        self, tmp_path, grown
+    ):
+        # #3697: a file is only made larger before it is mapped. A file that
+        # is larger than what is written keeps its size, also when another
+        # writer makes it larger during the call, after its size was read
+        filename = tmp_path / "td.bin"
+        TensorDict(a=torch.tensor([7, 8, 9])).consolidate(filename=filename)
+        source = TensorDict(a=torch.tensor([7, 8, 9]), b=torch.arange(100))
+
+        def grow():
+            with open(filename, "ab") as file:
+                file.write(bytes(5000))
+            return filename.stat().st_size
+
+        def replace(*args):
+            if grown == "during":
+                sizes.append(grow())
+            raise PermissionError
+
+        sizes = [grow()] if grown == "before" else []
+        with mock.patch("os.replace", side_effect=replace):
+            saved = source.consolidate(filename=filename)
+        assert_allclose_td(saved, source)
+        assert [filename.stat().st_size] == sizes
+
+    @pytest.mark.skipif(
+        _IS_WINDOWS, reason="simulates the in-place write of Windows with a mock"
+    )
+    @pytest.mark.parametrize("linux", [True, False])
+    def test_consolidated_file_overwrite_replace_fails_grows_only_on_linux(
+        self, tmp_path, linux
+    ):
+        # #3697: the file is grown before it is mapped only on Linux, where
+        # torch.from_file writes a zero when it grows a file. Elsewhere torch
+        # maps the file at its old size and grows it, and the result is the
+        # same
+        filename = tmp_path / "td.bin"
+        TensorDict(a=torch.tensor([7, 8, 9])).consolidate(filename=filename)
+        old_size = filename.stat().st_size
+        source = TensorDict(a=torch.tensor([7, 8, 9]), b=torch.arange(100))
+        source.consolidate(filename=tmp_path / "fresh.bin")
+        fresh = (tmp_path / "fresh.bin").read_bytes()
+        mapped_sizes = []
+        from_file = torch.from_file
+
+        def spy(name, *args, **kwargs):
+            mapped_sizes.append(os.path.getsize(name))
+            return from_file(name, *args, **kwargs)
+
+        with (
+            mock.patch("os.replace", side_effect=PermissionError),
+            mock.patch("tensordict._base.serialization._IS_LINUX", linux),
+            mock.patch("torch.from_file", spy),
+        ):
+            saved = source.consolidate(filename=filename)
+        assert mapped_sizes == [len(fresh) if linux else old_size]
+        assert_allclose_td(saved, source)
+        assert_allclose_td(TensorDict.from_consolidated(filename), source)
+        assert filename.read_bytes() == fresh
+
+    @pytest.mark.skipif(
+        _IS_WINDOWS, reason="simulates the in-place write of Windows with a mock"
+    )
     @pytest.mark.parametrize("num_threads,return_early", [(0, False), (2, True)])
     def test_consolidated_file_overwrite_replace_fails_func_transform(
         self, tmp_path, num_threads, return_early
