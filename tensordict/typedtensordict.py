@@ -1361,10 +1361,15 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
         """
         source = self._source
         if type(source) is not TensorDict:
-            # Read the MROs: isinstance of these ABCs calls Python code
-            while TypedTensorDict in type(source).__mro__:
+            # A plain TensorDict skips isinstance, whose ABC check runs Python
+            # code; isinstance, unlike reading the MROs, adds no compile guards
+            while type(source) is not TensorDict and isinstance(
+                source, TypedTensorDict
+            ):
                 source = source._source
-            if LazyStackedTensorDict in type(source).__mro__:
+            if type(source) is not TensorDict and isinstance(
+                source, LazyStackedTensorDict
+            ):
                 return source._reduce_get_metadata()
         # The record of TensorDictBase, inlined: a dense source pays no call
         return {
