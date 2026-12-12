@@ -5690,6 +5690,31 @@ class TestGuardCount:
             assert miss is None
         assert counter.frame_count == 1, f"Recompilation: {counter.frame_count} frames"
 
+    def test_lazy_stack_pad_inplace_new_stacks_no_recompile(self):
+        # #3880: an in-place pad of a lazy stack along another dim must not
+        # guard on its members' identity: a new stack on each call compiles
+        # once
+        def fn(td):
+            td.pad([0, 0, 0, 1], value=-1.0, inplace=True)
+            return td.get("x") + 1
+
+        counter = CompileCounterWithBackend("eager")
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for i in range(10):
+            td = lazy_stack(
+                [
+                    TensorDict(x=torch.full((3,), float(i + j)), batch_size=[3])
+                    for j in range(3)
+                ]
+            )
+            out = compiled(td)
+            assert td.batch_size == torch.Size([3, 4])
+            expected = torch.stack(
+                [torch.tensor([i + j] * 3 + [-1.0]) for j in range(3)]
+            )
+            assert torch.equal(out, expected + 1)
+        assert counter.frame_count == 1, f"Recompilation: {counter.frame_count} frames"
+
     @pytest.mark.parametrize("variant", ["flat", "nested", "tensorclass"])
     def test_get_missing_key_guards(self, variant):
         # gh-2980: a get that misses guards on the key being absent, so the
