@@ -587,6 +587,25 @@ class _TypedTensorDictMeta(type(TensorDictBase)):
         )
 
 
+def _source_holds_lock(source: TensorDictBase) -> bool:
+    """Whether a parent's lock reaches the source of a ``TypedTensorDict``.
+
+    True for a ``TensorDict``, and for a lazy stack or a ``TypedTensorDict``
+    made of them. Any other source keeps the lock on the wrapper (#3858):
+    locking a ``_SubTensorDict`` raises, a locked ``TensorDictParams``
+    rejects in-place writes, and a locked ``PersistentTensorDict`` warns
+    when it renames a key.
+    """
+    cls = type(source)
+    if cls is TensorDict:
+        return True
+    if cls is LazyStackedTensorDict:
+        return all(_source_holds_lock(td) for td in source.tensordicts)
+    if isinstance(source, TypedTensorDict):
+        return _source_holds_lock(source._source)
+    return False
+
+
 class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDictMeta):
     """A :class:`~tensordict.TensorDictBase` subclass whose fields are declared as class annotations.
 
@@ -858,6 +877,56 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
 
     def _erase_cache(self):
         self._cache = None
+
+    # Override: a parent's lock_() locks the source, which holds the lock, as
+    # lock_() does (#3858); see _source_holds_lock for the sources it locks.
+    def _propagate_lock(self, lock_parents_weakrefs=None, *, is_compiling):
+        """Locks the source with the parents of this typed tensordict.
+
+        A parent's ``lock_()`` calls it, as it calls ``_propagate_lock`` on each
+        of its sub-tensordicts. The source registers the parents, so that
+        ``unlock_()`` of this typed tensordict raises while a parent is locked,
+        and locks its own sub-tensordicts. A source that
+        :func:`_source_holds_lock` rejects is left alone, and the wrapper is
+        locked as any tensordict is. Returns ``None``.
+        """
+        if not _source_holds_lock(self._source):
+            return TensorDictBase._propagate_lock(
+                self, lock_parents_weakrefs, is_compiling=is_compiling
+            )
+        self._source._propagate_lock(lock_parents_weakrefs, is_compiling=is_compiling)
+
+    # Override: a parent's unlock_() unlocks the source, which holds the lock.
+    def _propagate_unlock(self):
+        """Unlocks the source, and returns the sub-tensordicts it unlocked.
+
+        A parent's ``unlock_()`` calls it, then checks that no other locked
+        parent holds this typed tensordict or the returned sub-tensordicts. A
+        source that :func:`_source_holds_lock` rejects is left alone, and the
+        wrapper is unlocked as any tensordict is.
+        """
+        if not _source_holds_lock(self._source):
+            return TensorDictBase._propagate_unlock(self)
+        self._erase_cache()
+        # As the base hook does: the storage of consolidate() goes stale once
+        # the entries can change again
+        self.__dict__.pop("_consolidated", None)
+        return self._source._propagate_unlock()
+
+    # Override: the source registers the parents that hold its lock.
+    @property
+    def _lock_parents_weakrefs(self):
+        """The weakrefs of the locked parents that ``unlock_()`` checks: the source's, where the source holds the lock."""
+        if not _source_holds_lock(self._source):
+            return TensorDictBase._lock_parents_weakrefs.fget(self)
+        return self._source._lock_parents_weakrefs
+
+    @_lock_parents_weakrefs.setter
+    def _lock_parents_weakrefs(self, value: list):
+        if not _source_holds_lock(self._source):
+            TensorDictBase._lock_parents_weakrefs.fset(self, value)
+        else:
+            self._source._lock_parents_weakrefs = value
 
     # Override: the source has a lock cache and lock parents of its own.
     def _erase_cache_and_parents(self) -> None:

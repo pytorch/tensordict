@@ -15,6 +15,7 @@ try:
 except ImportError:
     from typing_extensions import NotRequired
 
+import pickle
 import tempfile
 import warnings
 
@@ -27,6 +28,7 @@ from tensordict import (
     set_printoptions,
     tensorclass,
     TensorDict,
+    TensorDictParams,
     TypedTensorDict,
 )
 from tensordict.base import _default_is_leaf, TensorDictBase
@@ -657,6 +659,55 @@ def _collection_types(td):
     }
 
 
+class _LockMember(TypedTensorDict):
+    x: Tensor
+
+
+class _LockOuter(TypedTensorDict):
+    m: _LockMember
+
+
+@tensorclass
+class _LockHolder:
+    m: TensorDictBase
+
+
+def _held_by_stack(member, consolidate=False):
+    stack = lazy_stack([member, member.clone()])
+    stack = stack.consolidate() if consolidate else stack.lock_()
+    return stack, stack.tensordicts[0]
+
+
+def _held_by_td(member, consolidate=False):
+    td = TensorDict(m=member)
+    td = td.consolidate() if consolidate else td.lock_()
+    return td, td["m"]
+
+
+# Each parent kind builds a locked parent of ``member``, and returns it with the
+# member that it holds.
+_LOCK_PARENTS = {
+    "td": _held_by_td,
+    "stack": _held_by_stack,
+    "tensorclass": lambda m: (lambda p: (p, p.m))(
+        _LockHolder(m=m, batch_size=[]).lock_()
+    ),
+    "typed": lambda m: (lambda p: (p, p.m))(_LockOuter(m=m).lock_()),
+    "consolidated_td": lambda m: _held_by_td(m, consolidate=True),
+    "consolidated_stack": lambda m: _held_by_stack(m, consolidate=True),
+}
+
+_LOCKED_WRITES = {
+    "set_new": lambda m: m.set("y", torch.ones(3)),
+    "set_existing": lambda m: m.set("x", torch.ones(3)),
+    "setitem": lambda m: m.__setitem__("x", torch.ones(3)),
+    "update": lambda m: m.update({"x": torch.ones(3)}),
+    "del": lambda m: m.__delitem__("x"),
+    "pop": lambda m: m.pop("x"),
+    "rename_key_": lambda m: m.rename_key_("x", "z"),
+}
+
+
 class TestTensorDictOps:
     @pytest.fixture
     def state(self):
@@ -887,6 +938,158 @@ class TestTensorDictOps:
         loaded = TensorDict.load_memmap(path)
         assert set(_collection_types(loaded).values()) == {TensorDict}
         assert type(loaded) is TensorDict
+
+    def test_lock_reaches_nested_typed_issue(self):
+        # #3858: a parent's lock_() left a nested TypedTensorDict writable,
+        # so a pickle after consolidate() returned the old values
+        stack = lazy_stack(
+            [_LockMember(x=torch.zeros(3)), _LockMember(x=torch.ones(3))]
+        )
+        stack.lock_()
+        assert [m.is_locked for m in stack.tensordicts] == [True, True]
+        with pytest.raises(RuntimeError, match="Cannot modify locked TensorDict"):
+            stack.tensordicts[0].set("x", torch.full((3,), 9.0))
+        assert (stack.tensordicts[0]["x"] == 0).all()
+
+        td = TensorDict(m=_LockMember(x=torch.zeros(3))).lock_()
+        assert td["m"].is_locked
+        with pytest.raises(RuntimeError, match="Cannot modify locked TensorDict"):
+            td["m"]["x"] = torch.full((3,), 5.0)
+        assert (td["m", "x"] == 0).all()
+
+        out = lazy_stack(
+            [_LockMember(x=torch.zeros(3)), _LockMember(x=torch.ones(3))]
+        ).consolidate()
+        with pytest.raises(RuntimeError, match="Cannot modify locked TensorDict"):
+            out.tensordicts[0].set("x", torch.full((3,), 9.0))
+        out.tensordicts[0].set_("x", torch.full((3,), 9.0))
+        loaded = pickle.loads(pickle.dumps(out))
+        assert (loaded.tensordicts[0]["x"] == 9).all()
+
+        stack.unlock_()
+        td.unlock_()
+        assert not stack.tensordicts[0].is_locked and not td["m"].is_locked
+        stack.tensordicts[0].set("y", torch.ones(3))
+        td["m"]["y"] = torch.ones(3)
+
+    @pytest.mark.parametrize("parent", sorted(_LOCK_PARENTS))
+    @pytest.mark.parametrize("write", sorted(_LOCKED_WRITES))
+    def test_locked_parent_blocks_writes_into_nested_typed(self, parent, write):
+        # #3858: these writes into a nested TypedTensorDict of a locked parent
+        # went through; they raise before they write, as for a nested TensorDict
+        for member in (_LockMember(x=torch.zeros(3)), TensorDict(x=torch.zeros(3))):
+            _, held = _LOCK_PARENTS[parent](member)
+            with pytest.raises(RuntimeError, match="Cannot modify locked TensorDict"):
+                _LOCKED_WRITES[write](held)
+            assert held.is_locked
+            assert list(held.keys()) == ["x"]
+            assert (held["x"] == 0).all()
+            # writes into the existing leaves still work
+            held.set_("x", torch.ones(3))
+            held.update_({"x": torch.full((3,), 2.0)})
+            assert (held["x"] == 2).all()
+
+    @pytest.mark.parametrize("parent", ["td", "stack"])
+    def test_member_unlock_raises_while_parent_locked(self, parent):
+        # #3858: a nested TypedTensorDict unlocked itself while its parent was
+        # locked; it raises and stays locked, as a nested TensorDict does
+        for member in (_LockMember(x=torch.zeros(3)), TensorDict(x=torch.zeros(3))):
+            locked_parent, held = _LOCK_PARENTS[parent](member)
+            with pytest.raises(RuntimeError, match="part of a locked graph"):
+                held.unlock_()
+            assert held.is_locked
+            with pytest.raises(RuntimeError, match="Cannot modify locked TensorDict"):
+                held.set("y", torch.ones(3))
+            assert locked_parent.is_locked
+
+    @pytest.mark.parametrize(
+        "member",
+        [
+            lambda: _LockMember(x=torch.zeros(3)).lock_(),
+            lambda: FrozenClass(x=torch.zeros(3)),
+            lambda: _LockMember(x=torch.zeros(3)).consolidate(),
+            lambda: TensorDict(x=torch.zeros(3)).lock_(),
+        ],
+        ids=["prelocked", "frozen", "consolidated", "dense"],
+    )
+    def test_parent_unlock_unlocks_prelocked_typed(self, member):
+        # #3858: a TypedTensorDict locked before its parent stayed locked after
+        # the parent's lock_() and unlock_(); it is unlocked with the parent, as
+        # a nested TensorDict locked before its parent is
+        m = member()
+        td = TensorDict(m=m).lock_()
+        assert m.is_locked
+        td.unlock_()
+        assert not m.is_locked
+        m.set("y", torch.ones(3))
+        # a consolidated member stops being consolidated, so to() reads the
+        # new values
+        assert not m.is_consolidated()
+        m.set("x", torch.ones(3))
+        assert (m.to("cpu")["x"] == 1).all()
+
+    def test_lock_nested_typed_over_sub_tensordict_unchanged(self):
+        # #3858: pin. A TypedTensorDict over a _SubTensorDict keeps its own lock:
+        # the sub-tensordict cannot be locked, and the parent's lock_()
+        # must not raise
+        source = TensorDict(x=torch.zeros(2, 3), batch_size=[2])
+        for parent in (
+            lambda m: TensorDict(m=m),
+            lambda m: lazy_stack(
+                [m, _LockMember.from_tensordict(source._get_sub_tensordict(1))]
+            ),
+        ):
+            m = _LockMember.from_tensordict(source._get_sub_tensordict(0))
+            p = parent(m).lock_()
+            assert p.is_locked
+            assert not m.is_locked
+            assert not source.is_locked
+            m.set_("x", torch.ones(3))
+            assert (source["x"][0] == 1).all()
+
+    @pytest.mark.parametrize("stacked", [False, True])
+    def test_lock_nested_typed_over_params_unchanged(self, stacked):
+        # #3858: pin. A TypedTensorDict over a TensorDictParams keeps its own lock:
+        # a locked TensorDictParams rejects the in-place writes that a
+        # locked parent allows
+        def member():
+            source = TensorDictParams(TensorDict(x=torch.zeros(3)))
+            if stacked:
+                source = lazy_stack(
+                    [source, TensorDictParams(TensorDict(x=torch.zeros(3)))]
+                )
+            return _LockMember.from_tensordict(source)
+
+        m = member()
+        td = TensorDict(m=m, batch_size=m.batch_size).lock_()
+        assert not m.is_locked
+        value = torch.ones(m.batch_size + (3,))
+        with torch.no_grad():
+            m.set_("x", value)
+            m.set("x", value, inplace=True)
+        assert (m["x"] == 1).all()
+        assert td.is_locked
+
+    @pytest.mark.skipif(not _has_h5py, reason="h5py not installed")
+    @pytest.mark.parametrize("view", [False, True])
+    def test_lock_nested_typed_over_h5_unchanged(self, tmp_path, view):
+        # #3858: pin. A TypedTensorDict over a file, or a row of one, keeps its own lock:
+        # the row cannot be locked, and a locked file warns when it
+        # renames a key
+        h5 = PersistentTensorDict.from_dict(
+            TensorDict(x=torch.zeros(2, 3), batch_size=[2]), tmp_path / "f.h5"
+        )
+        m = _LockMember.from_tensordict(h5[0] if view else h5)
+        td = TensorDict(m=m, batch_size=m.batch_size).lock_()
+        assert td.is_locked
+        assert not m.is_locked
+        m.set_("x", torch.ones(m.batch_size + (3,)))
+        assert (h5["x"][0] == 1).all()
+        if not view:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                m.rename_key_("x", "z")
+            assert list(h5.keys()) == ["z"]
 
 
 # ---------------------------------------------------------------------------
