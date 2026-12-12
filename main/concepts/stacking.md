@@ -272,7 +272,16 @@ arguments to [`get()`](../reference/generated/tensordict.TensorDictBase.get.html
 - `as_list=True` returns a list with one tensor for each element.
 - `as_padded_tensor=True` returns one tensor, padded to the longest element.
 Set the padding with `padding_value` (default `0.0`) and
-`padding_side` (`"right"` or `"left"`).
+`padding_side` (`"right"` or `"left"`). Elements of mixed dtypes get
+the dtype that [`torch.stack()`](https://docs.pytorch.org/docs/stable/generated/torch.stack.html#torch.stack) gives them, unless torch cannot promote
+the dtypes, the elements are on different devices, or `padding_value` is
+not a Python `bool`, `int` or `float` in the range of the promoted
+dtype: then they are cast to the first element's dtype. So with a 0-d
+tensor, or a NumPy scalar other than `numpy.float64` (which subclasses
+`float`), as `padding_value`, the result keeps the first element's
+dtype. The same holds for an `int` that is past the promoted dtype's
+range once converted to a double, such as `2**63 - 1` when the dtypes
+promote to `int64`, since torch pads with a double.
 - `as_nested_tensor=True` returns a nested tensor ([`torch.nested`](https://docs.pytorch.org/docs/stable/nested.html#module-torch.nested)). The
 default layout is `torch.jagged`. Set another one with `layout`.
 
