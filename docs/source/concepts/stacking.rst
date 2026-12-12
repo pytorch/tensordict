@@ -302,7 +302,10 @@ arguments to :meth:`~tensordict.TensorDictBase.get`:
 - ``as_list=True`` returns a list with one tensor for each element.
 - ``as_padded_tensor=True`` returns one tensor, padded to the longest element.
   Set the padding with ``padding_value`` (default ``0.0``) and
-  ``padding_side`` (``"right"`` or ``"left"``).
+  ``padding_side`` (``"right"`` or ``"left"``). Mixed dtypes are promoted as
+  in :func:`torch.stack`. If the dtypes cannot be promoted or the padding
+  value would overflow the promoted dtype, the result uses the first
+  member's dtype.
 - ``as_nested_tensor=True`` returns a nested tensor (:mod:`torch.nested`). The
   default layout is ``torch.jagged``. Set another one with ``layout``.
 

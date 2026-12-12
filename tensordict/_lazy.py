@@ -139,7 +139,7 @@ from tensordict.utils import (
     NestedKey,
 )
 from torch import Tensor
-from torch.compiler import is_compiling, is_dynamo_compiling
+from torch.compiler import assume_constant_result, is_compiling, is_dynamo_compiling
 from torch.nn.utils.rnn import pad_sequence
 
 if TYPE_CHECKING:
@@ -394,23 +394,59 @@ class _LazyStackedTensorDictKeysView(_TensorDictKeysView):
             yield key if prefix is None else full_key
 
 
+@assume_constant_result
+def _promote_pad_dtypes(dtypes: tuple[torch.dtype, ...]) -> torch.dtype | None:
+    # Dynamo guards the input dtypes. Resolve promotion while tracing: a
+    # failed promote_types in the graph cannot be caught at run time.
+    try:
+        return functools.reduce(torch.promote_types, dtypes)
+    except RuntimeError:
+        # e.g. int64 with uint16, or float32 with float8
+        return None
+
+
+def _padding_fits(dtype: torch.dtype, value: float | int | bool) -> bool:
+    # pad_sequence takes the fill value as a double, even for integer inputs.
+    if dtype.is_floating_point or dtype.is_complex:
+        # NaN and infinities are valid floating-point fills.
+        return not (torch.finfo(dtype).max < abs(value) < float("inf"))
+    info = torch.iinfo(dtype)
+    return info.min <= float(value) <= info.max
+
+
 def _pad_tensors(
     tensors: list[Tensor], padding_value: float | int | bool, padding_side: str
 ) -> Tensor:
-    ndim = tensors[0].ndim
-    dtype = tensors[0].dtype
-    trailing = tensors[0].shape[1:]
-    # pad_sequence pads only dim 0: it copies every tensor into an output
-    # shaped like the first one, which broadcasts the other dims where they
-    # have size 1. Tensors of one ndim and dtype whose other dims differ skip
-    # it; mixed dtypes keep its cast to the first dtype. The shape check comes
-    # first, so that tensors with equal trailing dims pay one pass only; it
-    # reads the ndim first, as pad_sequence reports tensors of other ndims.
-    if not (
-        ndim > 1
-        and any(t.ndim != ndim or t.shape[1:] != trailing for t in tensors)
-        and all(t.ndim == ndim and t.dtype == dtype for t in tensors)
-    ):
+    first = tensors[0]
+    ndim = first.ndim
+    first_dtype = first.dtype
+    trailing = first.shape[1:]
+    mixed = pad_trailing = False
+    for t in islice(tensors, 1, None):
+        if t.ndim != ndim:
+            # Leave tensors of different ranks to pad_sequence.
+            mixed = pad_trailing = False
+            break
+        if t.dtype != first_dtype:
+            mixed = True
+        if ndim > 1 and t.shape[1:] != trailing:
+            pad_trailing = True
+
+    promoted = None
+    if mixed:
+        promoted = _promote_pad_dtypes(tuple(t.dtype for t in tensors))
+        if promoted is None or not _padding_fits(promoted, padding_value):
+            # Keep the old cast to the first dtype, e.g. for bool and uint8
+            # with padding_value=-1, which would overflow uint8.
+            promoted = None
+            pad_trailing = False
+        elif not pad_trailing and first_dtype != promoted:
+            # pad_sequence allocates from the first member and copies the
+            # rest into the output. Only the first needs a separate cast.
+            tensors = [first.to(promoted), *islice(tensors, 1, None)]
+
+    # pad_sequence broadcasts size-1 trailing dims instead of padding them.
+    if not pad_trailing:
         try:
             return pad_sequence(
                 tensors,
@@ -435,6 +471,9 @@ def _pad_tensors(
                 if padding_side == "right"
                 else [max_size - size, 0]
             )
+        # Cast before padding so an integer member keeps a fractional fill.
+        if promoted is not None and t.dtype != promoted:
+            t = t.to(promoted)
         padded.append(torch.nn.functional.pad(t, pad, value=padding_value))
     return pad_sequence(
         padded,

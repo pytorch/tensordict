@@ -396,6 +396,35 @@ def test_lazy_softmax_ragged_compiles():
         torch.testing.assert_close(member["a"], expected["a"].softmax(0))
 
 
+def test_lazy_get_padded_mixed_dtypes_compiles():
+    # #3466: promotion, an unsupported dtype pair and an overflowing fill
+    # must all work in the same graph.
+    def read(ls):
+        return tuple(
+            ls.get(key, as_padded_tensor=True, padding_value=-1)
+            for key in ("reward", "count", "mask")
+        )
+
+    ls = lazy_stack(
+        [
+            TensorDict(
+                reward=torch.tensor([1, 0]),
+                count=torch.tensor([3, 4]),
+                mask=torch.tensor([True, False]),
+            ),
+            TensorDict(
+                reward=torch.tensor([0.25]),
+                count=torch.tensor([5], dtype=torch.uint16),
+                mask=torch.tensor([0], dtype=torch.uint8),
+            ),
+        ]
+    )
+    reward, count, mask = torch.compile(read, fullgraph=True, backend="eager")(ls)
+    torch.testing.assert_close(reward, torch.tensor([[1.0, 0.0], [0.25, -1.0]]))
+    torch.testing.assert_close(count, torch.tensor([[3, 4], [5, -1]]))
+    torch.testing.assert_close(mask, torch.tensor([[True, False], [False, True]]))
+
+
 @pytest.mark.parametrize("name", ["var", "std"])
 @pytest.mark.parametrize("flag", [False, True])
 def test_var_std_positional_bool_compiles(name, flag):

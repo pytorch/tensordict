@@ -5934,6 +5934,44 @@ class TestLazyStackedTensorDict:
             expected
         )
 
+    def test_get_padded_promotes_dtypes(self):
+        # #3466: pad_sequence used to truncate the rewards to integers.
+        rewards = torch.tensor([0.25, 0.75], requires_grad=True)
+        rows = [
+            torch.tensor([1, 0]),
+            rewards,
+            torch.tensor([0.5, 1.5], dtype=torch.float64),
+        ]
+        ls = lazy_stack([TensorDict(r=row) for row in rows])
+        out = ls.get("r", as_padded_tensor=True)
+        torch.testing.assert_close(out, torch.stack(rows))
+        out.sum().backward()
+        torch.testing.assert_close(rewards.grad, torch.ones_like(rewards))
+
+    @pytest.mark.parametrize("padding_side", ["right", "left"])
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_get_padded_mixed_ragged(self, padding_side, reverse):
+        rows = [torch.tensor([[1], [2]]), torch.tensor([[0.25, 0.75]])]
+        expected = torch.full((2, 2, 2), -0.5)
+        edge = 0 if padding_side == "right" else -1
+        expected[0, :, edge] = torch.tensor([1.0, 2.0])
+        expected[1, edge, :] = torch.tensor([0.25, 0.75])
+        if reverse:
+            rows.reverse()
+            expected = expected.flip(0)
+        ls = lazy_stack([TensorDict(r=row) for row in rows])
+        kwargs = {
+            "as_padded_tensor": True,
+            "padding_side": padding_side,
+            "padding_value": -0.5,
+        }
+        torch.testing.assert_close(ls.get("r", **kwargs), expected)
+        torch.testing.assert_close(
+            LazyStackedTensorDict.lazy_stack(rows, **kwargs), expected
+        )
+        for row, member in zip(rows, ls.tensordicts):
+            assert member["r"] is row
+
     def test_get_padded_unchanged(self):
         # #3445: inputs that were padded correctly keep their result
         ls = lazy_stack(
@@ -5957,13 +5995,12 @@ class TestLazyStackedTensorDict:
             [[1.0, 1.0], [-1.0, -1.0], [-1.0, -1.0]],
             [[2.0, 2.0], [2.0, 2.0], [2.0, 2.0]],
         ]
-        # mixed dtypes keep the cast to the first member's dtype
-        for first, second, expected in (
-            (torch.int64, torch.float32, [[1, 2, 3], [0, 0, -1]]),
-            (torch.float32, torch.int64, [[1.0, 2.0, 3.0], [0.0, 0.0, -1.0]]),
-            (torch.bool, torch.uint8, [[True, True, True], [False, False, True]]),
-            (torch.int64, torch.uint16, [[1, 2, 3], [0, 0, -1]]),
-            (torch.float32, torch.float8_e4m3fn, [[1, 2, 3], [0.25, 0.75, -1]]),
+        # Keep the first dtype if promotion fails or the fill would overflow.
+        for first, second, fill, expected in (
+            (torch.bool, torch.uint8, -1, [[True, True, True], [False, False, True]]),
+            (torch.int32, torch.float16, 1e5, [[1, 2, 3], [0, 0, 100000]]),
+            (torch.int64, torch.uint16, -1, [[1, 2, 3], [0, 0, -1]]),
+            (torch.float32, torch.float8_e4m3fn, -1, [[1, 2, 3], [0.25, 0.75, -1]]),
         ):
             ls = lazy_stack(
                 [
@@ -5971,7 +6008,7 @@ class TestLazyStackedTensorDict:
                     TensorDict(r=torch.tensor([0.25, 0.75]).to(second)),
                 ]
             )
-            out = ls.get("r", as_padded_tensor=True, padding_value=-1)
+            out = ls.get("r", as_padded_tensor=True, padding_value=fill)
             assert out.dtype == first
             assert out.tolist() == expected
         # tensors of different ndims still raise
