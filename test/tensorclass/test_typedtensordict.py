@@ -15,6 +15,7 @@ try:
 except ImportError:
     from typing_extensions import NotRequired
 
+import pickle
 import tempfile
 import warnings
 
@@ -1057,6 +1058,20 @@ class TestEdgeCases:
 # ---------------------------------------------------------------------------
 
 
+# Pickled by reference by the consolidated round trips (#3890)
+class _StackedState(TypedTensorDict):
+    x: Tensor
+
+
+class _StackedOuter(TypedTensorDict):
+    x: Tensor
+
+
+class _StackedPair(TypedTensorDict):
+    x: Tensor
+    y: Tensor
+
+
 class TestFromTensordict:
     def _make_td(self):
         return TensorDict(
@@ -1922,6 +1937,146 @@ class TestFromTensordict:
         td = TensorDict({}, batch_size=[5])
         with pytest.raises(TypeError, match="missing required field"):
             PredictorState.from_tensordict(td)
+
+    @staticmethod
+    def _consolidated_round_trip(td, route, tmp_path):
+        if route == "twice":
+            return pickle.loads(pickle.dumps(td.consolidate()))
+        if route == "pickle":
+            return pickle.loads(pickle.dumps(td))
+        path = tmp_path / "td.pt"
+        torch.save(td, path)
+        return torch.load(path, weights_only=False, mmap=route == "mmap")
+
+    @pytest.mark.parametrize("route", ["pickle", "save", "mmap", "twice"])
+    @pytest.mark.parametrize(
+        "stack_dim,shape", [(0, (3,)), (0, (2,)), (1, (3, 2)), (1, (3, 3))]
+    )
+    def test_from_tensordict_lazy_stack_consolidated_round_trip(
+        self, route, stack_dim, shape, tmp_path
+    ):
+        # #3890: the record of a TypedTensorDict over a lazy stack had no
+        # stack_dim, so the load built a dense tensordict with keys "0" and
+        # "1": it raised, or kept those keys when the shapes fit (2,), and a
+        # second consolidate() raised a KeyError.
+        tds = [
+            TensorDict(x=torch.full(shape, float(i)), batch_size=shape[:stack_dim])
+            for i in range(2)
+        ]
+        state = _StackedState.from_tensordict(lazy_stack(tds, stack_dim))
+        td = TensorDict(m=state, batch_size=state.batch_size[:1]).consolidate()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            result = self._consolidated_round_trip(td, route, tmp_path)["m"]
+        assert type(result) is _StackedState
+        assert type(result._source) is LazyStackedTensorDict
+        assert result._source.stack_dim == stack_dim
+        assert result.batch_size == state.batch_size
+        assert set(result.keys()) == {"x"}
+        for member, expected in zip(result._source.tensordicts, tds):
+            torch.testing.assert_close(member["x"], expected["x"])
+
+    @pytest.mark.parametrize("route", ["pickle", "save", "mmap", "twice"])
+    def test_from_tensordict_lazy_stack_consolidated_nested_layouts(
+        self, route, tmp_path
+    ):
+        # #3890: these layouts raised on load, like a TypedTensorDict over a
+        # lazy stack of TensorDicts.
+        def members(start, n=2):
+            return [
+                TensorDict(x=torch.full((3,), float(i)))
+                for i in range(start, start + n)
+            ]
+
+        layouts = {
+            # over a lazy stack of TypedTensorDicts
+            "typed_members": _StackedState.from_tensordict(
+                LazyStackedTensorDict(
+                    *[_StackedState.from_tensordict(td) for td in members(0)]
+                )
+            ),
+            # a lazy stack of TypedTensorDicts over lazy stacks
+            "stack_of_typed": LazyStackedTensorDict(
+                _StackedState.from_tensordict(lazy_stack(members(0))),
+                _StackedState.from_tensordict(lazy_stack(members(2))),
+            ),
+            # over a lazy stack of lazy stacks
+            "nested_stacks": _StackedState.from_tensordict(
+                lazy_stack([lazy_stack(members(0)), lazy_stack(members(2))], 1)
+            ),
+        }
+        td = TensorDict(layouts, batch_size=[2]).consolidate()
+        result = self._consolidated_round_trip(td, route, tmp_path)
+        for key, value in layouts.items():
+            assert set(result[key].keys()) == {"x"}
+            torch.testing.assert_close(result[key]["x"], value["x"])
+
+        def layout(td):
+            # the classes from the root down to the members' sources
+            source = getattr(td, "_source", None)
+            return (
+                type(td).__name__,
+                layout(source) if source is not None else None,
+                getattr(td, "stack_dim", None),
+                [layout(member) for member in getattr(td, "tensordicts", [])],
+            )
+
+        for key, value in layouts.items():
+            assert layout(result[key]) == layout(value)
+        assert layout(result["typed_members"])[1] == (
+            "LazyStackedTensorDict",
+            None,
+            0,
+            [("_StackedState", ("TensorDict", None, None, []), None, [])] * 2,
+        )
+
+    def test_from_tensordict_lazy_stack_consolidated_typed_source(self):
+        # #3890: a TypedTensorDict over one over a lazy stack raised on load.
+        # It loads over the stack, without the inner class, as it does over a
+        # TensorDict.
+        tds = [TensorDict(x=torch.full((3,), float(i))) for i in range(2)]
+        state = _StackedOuter.from_tensordict(
+            _StackedState.from_tensordict(lazy_stack(tds))
+        )
+        td = TensorDict(m=state, batch_size=[2]).consolidate()
+        result = pickle.loads(pickle.dumps(td))["m"]
+        assert type(result) is _StackedOuter
+        assert type(result._source) is LazyStackedTensorDict
+        assert result._source.stack_dim == 0
+        torch.testing.assert_close(result["x"], state["x"])
+
+    def test_from_tensordict_lazy_stack_consolidated_missing_field(self):
+        # #3890: with check=False and a missing field, the load raised; now it
+        # warns as from_dict does, as for the same instance over a TensorDict.
+        tds = [TensorDict(x=torch.full((3,), float(i))) for i in range(2)]
+        state = _StackedPair.from_tensordict(lazy_stack(tds), check=False)
+        td = TensorDict(m=state, batch_size=[2]).consolidate()
+        with pytest.warns(FutureWarning, match="misses the required field"):
+            result = pickle.loads(pickle.dumps(td))["m"]
+        assert type(result) is _StackedPair
+        assert type(result._source) is LazyStackedTensorDict
+        assert set(result.keys()) == {"x"}
+        torch.testing.assert_close(result["x"], state["x"])
+
+    def test_from_tensordict_consolidated_dense_record(self):
+        # #3890: a record without a stack_dim, as a TypedTensorDict over a
+        # TensorDict writes, and as every record written before, still loads
+        # as a TypedTensorDict over a TensorDict.
+        state = _StackedState.from_tensordict(
+            TensorDict(x=torch.arange(6.0).view(2, 3), batch_size=[2])
+        )
+        td = TensorDict(m=state, batch_size=[2]).consolidate()
+        assert "stack_dim" not in state._reduce_get_metadata()
+        result = pickle.loads(pickle.dumps(td))["m"]
+        assert type(result) is _StackedState
+        assert type(result._source) is TensorDict
+        torch.testing.assert_close(result["x"], state["x"])
+        rebuilt = _StackedState._from_dict_validated(
+            {"x": torch.zeros(2, 3)}, batch_size=[2], device=None, names=None
+        )
+        assert type(rebuilt) is _StackedState
+        assert type(rebuilt._source) is TensorDict
+        assert rebuilt.batch_size == torch.Size([2])
 
 
 # ---------------------------------------------------------------------------
