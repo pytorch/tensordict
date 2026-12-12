@@ -11473,6 +11473,113 @@ print("done")
             assert copy.batch_size == stack.batch_size
             assert torch.equal(copy["x"], expected)
 
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    @pytest.mark.parametrize(
+        "stack_pad", [[1, -1], [-1, 1], [-1, 0], [0, -1], [2, -1], [1, -2]]
+    )
+    @pytest.mark.parametrize("form", ["function", "method"])
+    def test_pad_inplace_lazy_stack_stack_dim_crop(self, stack_dim, stack_pad, form):
+        # #3862: a negative pad along the stack dim kept the members it should
+        # crop, so the stack had more members than its batch size
+        def make():
+            return lazy_stack(
+                [
+                    TensorDict(
+                        x=torch.arange(3.0) + 10 * i,
+                        y=TensorDict(z=torch.ones(3, 2) * i, batch_size=[3]),
+                        batch_size=[3],
+                    )
+                    for i in range(2)
+                ],
+                dim=stack_dim,
+            )
+
+        pad_size = [0, 0] * stack_dim + stack_pad
+        ref = pad(make(), pad_size, value=-1.0)
+        td = make()
+        if form == "function":
+            out = pad(td, pad_size, value=-1.0, inplace=True)
+        else:
+            out = td.pad(pad_size, value=-1.0, inplace=True)
+        assert out is td
+        assert td.batch_size == ref.batch_size
+        assert len(td.tensordicts) == ref.batch_size[stack_dim]
+        dense = td.to_tensordict()
+        assert set(dense.keys(True, True)) == set(ref.keys(True, True))
+        for key in ref.keys(True, True):
+            assert torch.equal(dense[key], ref[key]), key
+
+    @pytest.mark.parametrize("pad_size", [[1, -1], [-1, 0]])
+    def test_pad_inplace_lazy_stack_nested_stack_dim_crop(self, pad_size):
+        # #3862: a negative pad along the stack dim of a lazy stack of lazy
+        # stacks must crop its members and keep the inner stacks as they are
+        def make():
+            return lazy_stack(
+                [
+                    lazy_stack(
+                        [
+                            TensorDict(x=torch.arange(3.0) + 10 * i + j, batch_size=[3])
+                            for j in range(2)
+                        ]
+                    )
+                    for i in range(2)
+                ]
+            )
+
+        ref = pad(make(), pad_size, value=-1.0)
+        stack = make()
+        assert pad(stack, pad_size, value=-1.0, inplace=True) is stack
+        assert stack.batch_size == ref.batch_size
+        assert len(stack.tensordicts) == ref.batch_size[0]
+        assert all(len(m.tensordicts) == ref.batch_size[1] for m in stack.tensordicts)
+        assert torch.equal(stack.to_tensordict()["x"], ref["x"])
+
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    @pytest.mark.parametrize("stack_pad", [[1, -1], [-1, 0]])
+    def test_pad_inplace_lazy_stack_stack_dim_crop_consolidated(
+        self, stack_dim, stack_pad
+    ):
+        # #3862: a crop along the stack dim of an unpickled consolidated lazy
+        # stack (which, unlike the consolidated stack, is not locked) must not
+        # leave a pickle, torch.save or to("cpu") with the old members
+        stack = lazy_stack(
+            [TensorDict(x=torch.arange(3.0) + i, batch_size=[3]) for i in range(2)],
+            dim=stack_dim,
+        ).consolidate()
+        stack = pickle.loads(pickle.dumps(stack))
+        pad_size = [0, 0] * stack_dim + stack_pad
+        out = pad(stack, pad_size, value=-1.0, inplace=True)
+        assert out is stack
+        expected = torch.nn.functional.pad(
+            torch.stack([torch.arange(3.0) + i for i in range(2)], stack_dim),
+            [0, 0] * (1 - stack_dim) + stack_pad,
+            value=-1.0,
+        )
+        assert torch.equal(stack["x"], expected)
+        buffer = io.BytesIO()
+        torch.save(stack, buffer)
+        buffer.seek(0)
+        for copy in (
+            pickle.loads(pickle.dumps(stack)),
+            torch.load(buffer, weights_only=False),
+            stack.to("cpu"),
+        ):
+            assert copy.batch_size == stack.batch_size
+            assert torch.equal(copy["x"], expected)
+
+    def test_pad_inplace_lazy_stack_stack_dim_crop_float_raises_first(self):
+        # #3862: a float pad size must raise before the crop drops any member,
+        # as it raised before any write without the crop
+        stack = lazy_stack(
+            [TensorDict(x=torch.arange(3.0) + 10 * i, batch_size=[3]) for i in range(3)]
+        )
+        expected = stack.to_tensordict()["x"].clone()
+        with pytest.raises(TypeError):
+            pad(stack, [-1, -1.0], inplace=True)
+        assert len(stack.tensordicts) == 3
+        assert stack.batch_size == torch.Size([3, 3])
+        assert torch.equal(stack.to_tensordict()["x"], expected)
+
     def test_pad_safe_catches_bad_pad_before_mutation(self):
         td = TensorDict(
             {"a": torch.ones(3, 4), "b": torch.zeros(3, 4, 2)},
