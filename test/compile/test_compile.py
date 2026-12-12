@@ -396,6 +396,21 @@ def test_lazy_softmax_ragged_compiles():
         torch.testing.assert_close(member["a"], expected["a"].softmax(0))
 
 
+def test_lazy_get_padded_mixed_dtypes_compiles():
+    # #3466: members of mixed dtypes are padded in the dtype ls[key] gives,
+    # without a graph break
+    ls = lazy_stack(
+        [TensorDict(r=torch.tensor([1, 2, 3])), TensorDict(r=torch.tensor([0.25]))]
+    )
+    out = torch.compile(
+        lambda ls: ls.get("r", as_padded_tensor=True, padding_value=-1),
+        fullgraph=True,
+        backend="eager",
+    )(ls)
+    assert out.dtype == torch.float32
+    assert out.tolist() == [[1, 2, 3], [0.25, -1, -1]]
+
+
 @pytest.mark.parametrize("name", ["var", "std"])
 @pytest.mark.parametrize("flag", [False, True])
 def test_var_std_positional_bool_compiles(name, flag):

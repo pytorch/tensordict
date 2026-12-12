@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import bisect
 import functools
+import math
 import numbers
 import operator
 import os
@@ -139,7 +140,7 @@ from tensordict.utils import (
     NestedKey,
 )
 from torch import Tensor
-from torch.compiler import is_compiling, is_dynamo_compiling
+from torch.compiler import assume_constant_result, is_compiling, is_dynamo_compiling
 from torch.nn.utils.rnn import pad_sequence
 
 if TYPE_CHECKING:
@@ -394,18 +395,63 @@ class _LazyStackedTensorDictKeysView(_TensorDictKeysView):
             yield key if prefix is None else full_key
 
 
+@assume_constant_result
+def _promote_dtypes(dtypes: tuple[torch.dtype, ...]) -> torch.dtype | None:
+    # torch.compile takes the result as a constant and does not trace the try
+    try:
+        return functools.reduce(torch.promote_types, dtypes)
+    except RuntimeError:
+        return None
+
+
+def _padded_dtype(
+    tensors: list[Tensor], padding_value: float | int | bool
+) -> torch.dtype | None:
+    # #3466: the dtype torch.stack gives, if torch can promote the dtypes and
+    # the padding value is a real number in its range; otherwise None. Tensors
+    # of other ndims or on other devices get None too, and keep the result or
+    # error of the cast to the first dtype.
+    ndim = tensors[0].ndim
+    device = tensors[0].device
+    if any(t.ndim != ndim or t.device != device for t in tensors):
+        return None
+    dtype = _promote_dtypes(tuple(t.dtype for t in tensors))
+    if dtype is None or not isinstance(padding_value, (bool, int, float)):
+        return None
+    if dtype.is_floating_point or dtype.is_complex:
+        if torch.finfo(dtype).max < abs(padding_value) < math.inf:
+            return None
+    else:
+        info = torch.iinfo(dtype)
+        # pad_sequence and F.pad take the padding value as a double
+        if not info.min <= padding_value <= info.max or float(padding_value) > info.max:
+            return None
+    return dtype
+
+
 def _pad_tensors(
     tensors: list[Tensor], padding_value: float | int | bool, padding_side: str
 ) -> Tensor:
-    ndim = tensors[0].ndim
     dtype = tensors[0].dtype
+    mixed = False
+    for t in tensors:
+        if t.dtype is not dtype:
+            mixed = True
+            break
+    if mixed:
+        promoted = _padded_dtype(tensors, padding_value)
+        if promoted is not None:
+            dtype = promoted
+            tensors = [t.to(dtype) for t in tensors]
+    ndim = tensors[0].ndim
     trailing = tensors[0].shape[1:]
     # pad_sequence pads only dim 0: it copies every tensor into an output
     # shaped like the first one, which broadcasts the other dims where they
     # have size 1. Tensors of one ndim and dtype whose other dims differ skip
-    # it; mixed dtypes keep its cast to the first dtype. The shape check comes
-    # first, so that tensors with equal trailing dims pay one pass only; it
-    # reads the ndim first, as pad_sequence reports tensors of other ndims.
+    # it; mixed dtypes that _padded_dtype cannot promote keep its cast to the
+    # first dtype. The shape check comes first, so that tensors with equal
+    # trailing dims pay one pass only; it reads the ndim first, as
+    # pad_sequence reports tensors of other ndims.
     if not (
         ndim > 1
         and any(t.ndim != ndim or t.shape[1:] != trailing for t in tensors)
