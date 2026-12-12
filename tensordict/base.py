@@ -6813,9 +6813,18 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 dimensions give members that are transposed and padded with
                 ``padding_value``. Build the lazy stacks along dimension 0, or
                 call ``contiguous()`` on the inner stacks whose entries have
-                the same shape. See :ref:`stacking-variable-size`. Exclusive
-                with ``as_list`` and ``as_nested_tensor``. Defaults to
-                ``False``.
+                the same shape. Members of mixed dtypes are promoted as
+                :func:`torch.stack` promotes them, which can round integers
+                that the promoted floating or complex dtype cannot hold. They
+                are cast to the first member's dtype instead if torch cannot
+                promote the dtypes, if the members are on different devices,
+                or if ``padding_value`` is not a Python ``bool``, ``int`` or
+                ``float`` in the range of the promoted dtype. So with a 0-d
+                tensor, or a NumPy scalar other than ``numpy.float64`` (which
+                subclasses ``float``), as ``padding_value``, the result keeps
+                the first member's dtype. See :ref:`stacking-variable-size`.
+                Exclusive with ``as_list`` and ``as_nested_tensor``. Defaults
+                to ``False``.
             as_nested_tensor (bool, optional): if ``True``, a lazy stack returns
                 the entries as a nested tensor (:mod:`torch.nested`). A lazy
                 stack of lazy stacks raises a ``ValueError``, as a nested
