@@ -1250,6 +1250,40 @@ class TestZarrNonTensor:
         assert td.set_("names", value) is td
         td.close()
 
+    # #3874: a whole-column write of a Fortran-ordered array of strings into a
+    # single-chunk column put the strings in the wrong cells with zarr < 3.3
+    @pytest.mark.parametrize("kind", ["U", "object", "masked", "matrix"])
+    @pytest.mark.parametrize("layout", ["fortran", "transpose"])
+    @pytest.mark.parametrize("method", ["set_", "setitem", "set_at_"])
+    def test_set_foreign_string_array_fortran(self, tmp_path, kind, layout, method):
+        path = tmp_path / "foreign.zarr"
+        root = zarr.open_group(str(path), mode="w")
+        root.create_array("names", shape=(2, 3), dtype=str)[...] = np.array(
+            [["a", "b", "c"], ["d", "e", "f"]]
+        )
+        expected = [["u", "v", "w"], ["x", "y", "z"]]
+        dtype = object if kind == "object" else "U1"
+        if layout == "fortran":
+            value = np.asfortranarray(np.array(expected, dtype=dtype))
+        else:
+            # the transpose of a C-ordered (3, 2) array
+            value = np.array([list(col) for col in zip(*expected)], dtype=dtype).T
+        if kind == "masked":
+            value = np.ma.masked_array(value, mask=False)
+        elif kind == "matrix":
+            value = np.asmatrix(value)
+        assert value.flags.f_contiguous and not value.flags.c_contiguous
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        if method == "set_":
+            assert td.set_("names", value) is td
+        elif method == "setitem":
+            td["names"] = value
+        else:
+            assert td.set_at_("names", value, ...) is td
+        td.close()
+        reopened = zarr.open_group(str(path), mode="r", use_consolidated=False)
+        assert reopened["names"][...].tolist() == expected
+
     # #3851: set_at_ of an array of strings wrote an object repr into a string
     # column that zarr wrote
     @pytest.mark.parametrize("dtype", [str, "U3"])
@@ -1584,6 +1618,38 @@ class TestZarrNonTensor:
         td.close()
         reopened = zarr.open_group(path, mode="r")
         assert reopened["names"][:].tolist() == [b"ann", b"bob", b"cy"]
+
+    # #3874: a whole-column write of a Fortran-ordered array of bytes into a
+    # single-chunk column put the bytes in the wrong cells with zarr < 3.3
+    @pytest.mark.parametrize("kind", ["S", "object"])
+    @pytest.mark.parametrize("layout", ["fortran", "transpose"])
+    @pytest.mark.parametrize("method", ["set_", "setitem", "set_at_"])
+    def test_set_foreign_bytes_array_fortran(self, tmp_path, kind, layout, method):
+        from zarr.core.dtype import VariableLengthBytes
+
+        path = str(tmp_path / "foreign.zarr")
+        root = zarr.open_group(path, mode="w")
+        root.create_array("names", shape=(2, 3), dtype=VariableLengthBytes())[...] = (
+            np.array([[b"a", b"b", b"c"], [b"d", b"e", b"f"]], dtype=object)
+        )
+        expected = [[b"u", b"v", b"w"], [b"x", b"y", b"z"]]
+        dtype = "S1" if kind == "S" else object
+        if layout == "fortran":
+            value = np.asfortranarray(np.array(expected, dtype=dtype))
+        else:
+            # the transpose of a C-ordered (3, 2) array
+            value = np.array([list(col) for col in zip(*expected)], dtype=dtype).T
+        assert value.flags.f_contiguous and not value.flags.c_contiguous
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        if method == "set_":
+            assert td.set_("names", value) is td
+        elif method == "setitem":
+            td["names"] = value
+        else:
+            assert td.set_at_("names", value, ...) is td
+        td.close()
+        reopened = zarr.open_group(path, mode="r", use_consolidated=False)
+        assert reopened["names"][...].tolist() == expected
 
     def test_set_nontensor_inplace_still_raises(self, tmp_path):
         # #3733: an indexed write, and a write over a tensor or into a

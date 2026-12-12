@@ -1145,7 +1145,7 @@ class _ZarrBackend(_PersistentBackend):
         strings = None
         if (
             isinstance(value, _ZarrNonTensorPayload)
-            and self.node_dtype(node).kind in ("T", "U", "O")
+            and (kind := self.node_dtype(node).kind) in ("T", "U", "O")
             and self._non_tensor_marker(node) is None
         ):
             # A native string column stores the text directly.
@@ -1158,6 +1158,15 @@ class _ZarrBackend(_PersistentBackend):
                 # a whole column of strings (#3816)
                 strings = _string_array(raw_value, node.ndim)
                 if strings is not None and strings.ndim == node.ndim:
+                    if (
+                        strings.flags.f_contiguous
+                        and not strings.flags.c_contiguous
+                        and kind != "U"
+                    ):
+                        # zarr before 3.3 can write a Fortran-ordered str
+                        # array into a variable-length column in memory
+                        # order (#3874)
+                        strings = np.asanyarray(strings, order="C")
                     value = strings
                 strings = None
             if (
@@ -1185,6 +1194,14 @@ class _ZarrBackend(_PersistentBackend):
             )
             data = _bytes_array(raw_value, node.ndim)
             if data is not None and data.ndim == node.ndim:
+                if (
+                    data.flags.f_contiguous
+                    and not data.flags.c_contiguous
+                    and kind != "S"
+                ):
+                    # the same for bytes (#3874); the first test of this
+                    # method set kind to the column's
+                    data = np.ascontiguousarray(data)
                 value = data
         shape = self._check_fits(node, idx, value)
         if strings is not None:
