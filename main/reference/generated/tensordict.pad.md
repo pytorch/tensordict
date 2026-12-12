@@ -29,16 +29,22 @@ tensordicts filled with `value`. A negative side along its
 stack dimension drops its tensordicts on that side, when the pad
 changes no other dimension, the stack is not locked, the crop
 takes no more tensordicts than the stack has and leaves at least
-one, and `safe` is `True`. See
-[In-place operations](../../concepts/operations.html#inplace-conventions). Defaults to `False`.
+one, and `safe` is `True`. A tensordict that the lazy stack
+passed to `pad` holds at several places is padded once, when
+`safe` is `True`, no side along the stack dimension is
+negative, every tensordict in the stack is exactly a
+[`TensorDict`](tensordict.TensorDict.html#tensordict.TensorDict) that holds only tensors,
+`NonTensorData`, and unbatched entries, and the call is not
+compiled. See [In-place operations](../../concepts/operations.html#inplace-conventions). Defaults to `False`.
 - **safe** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, checks that every leaf can be
 padded before anything is changed, so that a bad `pad_size`
 raises before an in-place pad changes some of the leaves. Set it
 to `False` to skip the check when the inputs are known to be
 valid. `safe=False` also keeps the tensordicts that a negative
-side along a lazy stack's stack dimension would drop, as the
-calls `pad` makes on nested tensordicts do. Defaults to
-`True`.
+side along a lazy stack's stack dimension would drop, and pads a
+tensordict that a lazy stack holds at several places once per
+place, as the calls `pad` makes on nested tensordicts do.
+Defaults to `True`.
 
 Returns:
 
