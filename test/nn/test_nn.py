@@ -9313,6 +9313,88 @@ class TestTensorDictParams:
         assert isinstance(params["a"], nn.Parameter)
         assert sorted(dict(params.named_parameters())) == ["a", "n.c"]
 
+    @staticmethod
+    def _unlock_stack(structure):
+        def p():
+            return TensorDictParams(TensorDict(x=torch.zeros(3)))
+
+        def d():
+            return TensorDict(x=torch.zeros(3))
+
+        if structure == "nested":
+            return lazy_stack([lazy_stack([p(), p()]), lazy_stack([d(), d()])])
+        return lazy_stack([p() if c == "P" else d() for c in structure])
+
+    @pytest.mark.parametrize("structure", ["PP", "PD", "DP", "PPD", "nested"])
+    def test_unlock_lazy_stack(self, structure):
+        # #3889: a TensorDictParams member adds itself to the lock parents of
+        # the members after it, and unlock_() of the stack raised "part of a
+        # locked graph" on that member, leaving the stack locked
+        stack = self._unlock_stack(structure).lock_()
+
+        def nodes(td):
+            if isinstance(td, (TensorDict, TensorDictParams)):
+                return [td]
+            return [td] + [n for m in td.tensordicts for n in nodes(m)]
+
+        assert all(n.is_locked for n in nodes(stack))
+        assert stack.unlock_() is stack
+        assert not any(n.is_locked for n in nodes(stack))
+        stack.set("y", torch.ones(stack.batch_size + (3,)))
+        stack.lock_()
+        with stack.unlock_():
+            stack.set("z", torch.ones(stack.batch_size + (3,)))
+        assert all(n.is_locked for n in nodes(stack))
+        stack.unlock_()
+        assert not any(n.is_locked for n in nodes(stack))
+        assert "z" in stack.keys()
+
+    def test_unlock_lazy_stack_second_holder_raises(self):
+        # #3889: a member that another locked tensordict also holds still
+        # blocks unlock_() of the stack, which raises before it changes
+        # anything
+        stack = self._unlock_stack("PP").share_memory_().lock_()
+        holder = TensorDict(b=stack.tensordicts[1]).lock_()
+        with pytest.raises(RuntimeError, match="part of a locked graph"):
+            stack.unlock_()
+        assert stack.is_locked and holder.is_locked
+        assert all(td.is_locked for td in stack.tensordicts)
+        assert all(td.is_shared() for td in stack.tensordicts)
+
+    def test_unlock_lazy_stack_content_held_raises(self):
+        # #3889: the content of a TensorDictParams member that another locked
+        # tensordict also holds still blocks unlock_() of the stack, which
+        # raises before it changes anything
+        content = TensorDict(x=torch.zeros(3))
+        params = TensorDictParams(content, no_convert="skip")
+        holder = TensorDict(c=content).lock_()
+        stack = lazy_stack([params, TensorDict(x=torch.zeros(3))]).lock_()
+        with pytest.raises(RuntimeError, match="part of a locked graph"):
+            stack.unlock_()
+        assert stack.is_locked and params.is_locked and content.is_locked
+        with pytest.raises(RuntimeError, match="Cannot modify locked"):
+            holder["c"]["y"] = torch.ones(3)
+        # once the holder is gone, the stack unlocks
+        del holder
+        stack.unlock_()
+        assert not stack.is_locked
+        assert not params.is_locked and not content.is_locked
+
+    def test_unlock_lazy_stack_compiled(self):
+        # #3889: unlock_() graph-breaks under torch.compile, so the compiled
+        # call raised "part of a locked graph" like the eager one
+        torch._dynamo.reset()
+
+        def unlock(td):
+            td.unlock_()
+            return td.is_locked
+
+        compiled = torch.compile(unlock, backend="eager")
+        for _ in range(2):
+            stack = self._unlock_stack("PP").lock_()
+            assert compiled(stack) is False
+            assert not any(td.is_locked for td in stack.tensordicts)
+
     @pytest.mark.parametrize(
         "op",
         [

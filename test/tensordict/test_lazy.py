@@ -2282,6 +2282,56 @@ class TestLazyStackedTensorDict:
         expected = list(_TensorDictKeysView(stack, True, False))
         assert list(stack.keys(True)) == expected
 
+    @pytest.mark.parametrize("content_first", [True, False])
+    def test_unlock_member_held_by_member(self, content_first):
+        # #3889: unlock_() of a stack raised "part of a locked graph" when
+        # one member also holds another, although the same call unlocks both
+        content = TensorDict(x=torch.zeros(3))
+        holder = TensorDict(c=content)
+        stack = lazy_stack([content, holder] if content_first else [holder, content])
+        stack.lock_()
+        assert stack.unlock_() is stack
+        assert not stack.is_locked
+        assert not content.is_locked
+        assert not holder.is_locked
+        stack.set("y", torch.ones(2, 3))
+        with stack.lock_():
+            assert content.is_locked and holder.is_locked
+        # another locked tensordict that holds the content still blocks it
+        other = TensorDict(c=content)
+        stack.lock_()
+        other.lock_()
+        with pytest.raises(RuntimeError, match="part of a locked graph"):
+            stack.unlock_()
+        assert stack.is_locked and content.is_locked and holder.is_locked
+
+    @pytest.mark.parametrize("first", ["params", "content"])
+    def test_unlock_non_tensor_stack_member_no_warning(self, first):
+        # #3889: the check that lets these stacks unlock walked the
+        # NonTensorData of a NonTensorStack entry through the tensorclass
+        # fallback, which warned on every unlock_()
+        content = TensorDict(x=torch.zeros(3))
+        if first == "params":
+            stack = lazy_stack(
+                [
+                    TensorDictParams(content, no_convert="skip"),
+                    TensorDict(x=torch.zeros(3), s=NonTensorStack("u", "v")),
+                ]
+            )
+        else:
+            stack = lazy_stack(
+                [
+                    content,
+                    TensorDict(c=content, x=torch.zeros(3), s=NonTensorStack("u", "v")),
+                ]
+            )
+        stack.lock_()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert stack.unlock_() is stack
+        assert not stack.is_locked
+        assert not any(td.is_locked for td in stack.tensordicts)
+
     @pytest.mark.parametrize("include_nested", [False, True])
     def test_non_tensor_items_listed_keys(self, include_nested):
         # non_tensor_items() gives the non-tensor entries of the keys that the

@@ -13066,7 +13066,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             sub_tds.append(value)
         return sub_tds
 
-    def _check_unlock(self, first_attempt=True):
+    def _check_unlock(self, first_attempt=True, *, _unlock_root=False):
         if not first_attempt:
             gc.collect()
         obj = None
@@ -13088,13 +13088,53 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
         if first_attempt:
             del obj
-            return self._check_unlock(False)
+            return self._check_unlock(False, _unlock_root=_unlock_root)
+        # A lock parent that this same unlock_() unlocks (a member of a lazy
+        # stack, see #3889) does not block it. Eager only: the dry run reads
+        # the identity of every node, which Dynamo would guard on.
+        if (
+            _unlock_root
+            and not is_compiling()
+            and self._unlock_blocked_only_by_itself()
+        ):
+            return
         raise RuntimeError(
             "Cannot unlock a tensordict that is part of a locked graph. "
             "Unlock the root tensordict first. If the tensordict is part of multiple graphs, "
             "group the graphs under a common tensordict an unlock this root. "
             f"self: {self}, obj: {obj}"
         )
+
+    def _unlock_dry_run(self, unlocked: dict, checked: list) -> bool:
+        """Collects the nodes that ``_propagate_unlock`` would unlock and check, without changing any.
+
+        ``unlocked`` maps ``id(node)`` to each node the call unlocks and
+        ``checked`` lists the nodes ``unlock_`` checks afterwards. Returns
+        ``False`` for a node whose ``_propagate_unlock`` it does not mirror.
+        """
+        if type(self)._propagate_unlock is not TensorDictBase._propagate_unlock:
+            return False
+        for value in self._lock_sub_tensordicts():
+            node = value._tensordict if _is_tensorclass(type(value)) else value
+            if id(node) not in unlocked:
+                unlocked[id(node)] = node
+                if not node._unlock_dry_run(unlocked, checked):
+                    return False
+            checked.append(node)
+        return True
+
+    def _unlock_blocked_only_by_itself(self) -> bool:
+        """Whether every locked lock parent that ``unlock_`` would meet is a node that the same call unlocks."""
+        unlocked = {id(self): self}
+        checked = [self]
+        if not self._unlock_dry_run(unlocked, checked):
+            return False
+        for node in checked:
+            for ref in node._lock_parents_weakrefs:
+                obj = ref()
+                if obj is not None and obj._is_locked and id(obj) not in unlocked:
+                    return False
+        return True
 
     @_as_context_manager("is_locked")
     def unlock_(self) -> Self:
@@ -13124,7 +13164,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         """
         # Raise before _propagate_unlock clears the storage flags of the nodes.
         if self._is_locked:
-            self._check_unlock()
+            self._check_unlock(_unlock_root=True)
         try:
             sub_tds = self._propagate_unlock()
             for sub_td in sub_tds:
