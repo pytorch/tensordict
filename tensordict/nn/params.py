@@ -170,6 +170,11 @@ def _wrap_like(tensor, orig):
     return _maybe_make_param_or_buffer(tensor)
 
 
+def _is_inplace(inplace):
+    # inplace can be BEST_ATTEMPT_INPLACE, which has no truth value
+    return inplace is not False and inplace is not None
+
+
 # Override: the methods decorated with _unlock_and_set, _get_post_hook,
 # _fallback, _fallback_property, _carry_over and _apply_on_data forward to
 # _param_td, so that results keep their nn.Parameters.
@@ -209,15 +214,23 @@ class _unlock_and_set:
                 if value is _self:
                     key = args[0] if args else kwargs.get("key")
                     raise ValueError(_SELF_NESTING_ERROR.format(key))
+            if _self.is_locked:
+                if not _is_inplace(kwargs.get("inplace", False)):
+                    # if the root (TensorDictParams) is locked, we still want to raise an exception
+                    raise RuntimeError(_LOCK_ERROR)
+                # #3899: an in-place write of an existing entry is allowed on a
+                # locked tensordict. _param_td is locked whenever the root is,
+                # so it accepts the write and still rejects a missing key.
+                out = getattr(_self._param_td, name)(*args, **kwargs)
+                if out is _self._param_td:
+                    return _self
+                return out
             if not _self.no_convert:
                 args = tree_map(_maybe_make_param, args)
                 kwargs = tree_map(_maybe_make_param, kwargs)
             else:
                 args = tree_map(_maybe_make_param_or_buffer, args)
                 kwargs = tree_map(_maybe_make_param_or_buffer, kwargs)
-            if _self.is_locked:
-                # if the root (TensorDictParams) is locked, we still want to raise an exception
-                raise RuntimeError(_LOCK_ERROR)
             with (
                 _self._param_td.unlock_()
                 if _self._param_td.is_locked
@@ -888,6 +901,21 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
     ) -> TensorDictBase:
         if ignore_lock and ignore_lock is not _UPDATE_IGNORE_LOCK_WARNED:
             _warn_update_ignore_lock(stacklevel=3)
+        if self.is_locked and not ignore_lock and _is_inplace(inplace):
+            # #3899: _param_td is part of the locked graph and cannot be
+            # unlocked. It is locked too, so it writes the existing entries in
+            # place, as a locked TensorDict does, and rejects a missing key.
+            self._param_td.update(
+                input_dict_or_td,
+                clone=clone,
+                inplace=inplace,
+                keys_to_update=keys_to_update,
+                non_blocking=non_blocking,
+                is_leaf=is_leaf,
+                update_batch_size=update_batch_size,
+                **kwargs,
+            )
+            return self
         # Not ``with self._param_td.unlock_()``: Dynamo cannot enter a
         # tensordict passed into the compiled region as a context manager.
         relock = self._param_td.is_locked

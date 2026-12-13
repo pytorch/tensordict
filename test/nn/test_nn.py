@@ -34,6 +34,7 @@ import torch
 from _utils_internal import is_npu_available
 from functorch import make_functional_with_buffers as make_functional_functorch
 from tensordict import (
+    from_module,
     is_leaf_nontensor,
     is_tensor_collection,
     lazy_stack,
@@ -6080,6 +6081,74 @@ class TestTensorDictParams:
         leaf.data = "y"
         assert params["n", "s"] == "y"
 
+    @pytest.mark.parametrize("lock", ["lock_", "lock_arg_and_lock_", "root"])
+    @pytest.mark.parametrize("call", ["update", "set", "set_str_tuple"])
+    def test_locked_inplace_write(self, lock, call):
+        # #3899: update(..., inplace=True) and set(..., inplace=True) write the
+        # existing entries of a locked TensorDictParams, as on a locked
+        # TensorDict, and keep the parameter objects.
+        params = TensorDictParams(
+            TensorDict(w=torch.zeros(2), n=TensorDict(v=torch.zeros(2))),
+            lock=lock == "lock_arg_and_lock_",
+        )
+        w, v = params["w"], params["n", "v"]
+        if lock == "root":
+            root = TensorDict(a=params).lock_()
+        else:
+            params.lock_()
+        assert params.is_locked
+        new = {"w": torch.ones(2), "n": {"v": torch.ones(2)}}
+        with torch.no_grad():
+            if call == "update":
+                if lock == "root":
+                    assert root.update({"a": new}, inplace=True) is root
+                else:
+                    assert params.update(new, inplace=True) is params
+            elif call == "set":
+                if lock == "root":
+                    root.set(("a", "w"), torch.ones(2), inplace=True)
+                    root.set(("a", "n", "v"), torch.ones(2), inplace=True)
+                else:
+                    assert params.set("w", torch.ones(2), inplace=True) is params
+                    params.set(("n", "v"), torch.ones(2), inplace=True)
+            else:
+                params._set_str("w", torch.ones(2), inplace=True, validated=False)
+                params._set_tuple(
+                    ("n", "v"), torch.ones(2), inplace=True, validated=False
+                )
+        assert params.is_locked
+        assert params["w"] is w and params["n", "v"] is v
+        assert isinstance(w, nn.Parameter) and isinstance(v, nn.Parameter)
+        assert (w == 1).all() and (v == 1).all()
+        # a missing key still raises, as on a locked TensorDict
+        with pytest.raises(RuntimeError, match="locked"):
+            if call == "update" and lock == "root":
+                root.update({"a": {"x": torch.ones(2)}}, inplace=True)
+            elif call == "update":
+                params.update({"x": torch.ones(2)}, inplace=True)
+            elif lock == "root":
+                root.set(("a", "x"), torch.ones(2), inplace=True)
+            else:
+                params.set("x", torch.ones(2), inplace=True)
+        assert "x" not in params.keys()
+        # a write that is not in place still raises
+        with pytest.raises(RuntimeError, match="locked"):
+            params.set("w", torch.ones(2))
+
+    def test_from_module_inplace_update(self):
+        # #3899: from_module(..., as_module=True) returns a locked
+        # TensorDictParams; update(..., inplace=True) writes into the module.
+        module = nn.Linear(3, 2)
+        weight, bias = module.weight, module.bias
+        params = from_module(module, as_module=True)
+        assert params.is_locked
+        with torch.no_grad():
+            params.update(
+                {"weight": torch.ones(2, 3), "bias": torch.zeros(2)}, inplace=True
+            )
+        assert module.weight is weight and module.bias is bias
+        assert (module.weight == 1).all() and (module.bias == 0).all()
+
     @pytest.mark.parametrize("name", ["save", "dumps", "memmap", "memmap_like"])
     def test_save_family_signature(self, name):
         # #3320: memmap_like forwards every argument to the wrapped
@@ -9432,9 +9501,11 @@ class TestTensorDictParams:
         params = self._params().lock_()
         with pytest.raises(RuntimeError, match="locked"):
             params.update({"q": torch.ones(4)})
-        with pytest.raises(RuntimeError, match="locked"):
-            with torch.no_grad():
-                params.update(params.data * 0, inplace=True)
+        # #3899: an in-place update of the existing entries is allowed
+        with torch.no_grad():
+            assert params.update(params.data * 0, inplace=True) is params
+        assert params.is_locked
+        assert (params["a"] == 0).all()
 
     def test_update_update_batch_size(self):
         params = self._params()
