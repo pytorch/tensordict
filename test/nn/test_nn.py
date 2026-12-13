@@ -14,6 +14,7 @@ import os
 import pathlib
 import pickle
 import re
+import sys
 import threading
 import typing
 import unittest
@@ -10140,17 +10141,31 @@ class TestTensorDictParams:
         # #3896: the check before the write visits each tensordict once, so
         # a tensordict that holds itself through another one raises at once
         # instead of growing the walk until it runs out of memory.
-        def cycle():
+        def cycle(with_params=False):
             a = TensorDict(x=torch.ones(2))
             b = TensorDict(y=torch.ones(2))
             a["b"] = b
             b["a"] = a
+            if with_params:
+                b["p"] = TensorDictParams(TensorDict(z=torch.zeros(3)))
             return a
 
-        with pytest.raises((RecursionError, RuntimeError)):
-            cycle().memmap_()
-        with pytest.raises((RecursionError, RuntimeError)):
-            cycle().memmap_(tmp_path)
+        # Without a TensorDictParams the walk passes and the write recurses
+        # around the cycle. A low recursion limit makes Python raise long
+        # before the C stack runs out, which crashed Python 3.10.
+        old_limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(len(inspect.stack(0)) + 300)
+        try:
+            with pytest.raises(
+                RuntimeError, match="Cannot build a memmap TensorDict in-place"
+            ):
+                cycle(with_params=True).memmap_()
+            with pytest.raises((RecursionError, RuntimeError)):
+                cycle().memmap_()
+            with pytest.raises((RecursionError, RuntimeError)):
+                cycle().memmap_(tmp_path)
+        finally:
+            sys.setrecursionlimit(old_limit)
 
 
 class TestCompositeDist:
