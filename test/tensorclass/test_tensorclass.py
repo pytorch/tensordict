@@ -24,6 +24,7 @@ import subprocess
 import sys
 import textwrap
 import time
+import types
 import warnings
 import weakref
 import zipfile
@@ -8603,6 +8604,60 @@ class _ArchivedShadowHolder(TensorClass):
     x: torch.Tensor
 
 
+# #3900: a tensorclass defined twice and five times, as by a rerun notebook
+# cell, in modules that pickle can find it in, and every loader that looks the
+# saved class up by its name.
+_ISSUE_3900_SOURCE = """
+import importlib.util
+import sys
+import types
+
+import torch
+import tensordict
+from tensordict import TensorDict
+
+for run in range(4):
+    for count in (2, 5):
+        module = types.ModuleType(f"issue_3900_{run}_{count}")
+        sys.modules[module.__name__] = module
+        exec(
+            "import torch\\n"
+            "from tensordict import tensorclass\\n"
+            f"for version in range({count}):\\n"
+            "    @tensorclass\\n"
+            "    class Foo:\\n"
+            "        x: torch.Tensor\\n",
+            module.__dict__,
+        )
+        foo = module.Foo(x=torch.ones(3), batch_size=[3])
+        nested = TensorDict(a=foo, batch_size=[3])
+        path = f"{module.__name__}"
+        foo.memmap(path)
+        nested.memmap(path + "_nested")
+        tensordict.save(foo, path + ".tdz")
+        nested.consolidate(filename=path + ".bin")
+        loaded = {
+            "tensordict.load_memmap": tensordict.load_memmap(path),
+            "TensorDict.load_memmap": TensorDict.load_memmap(path),
+            "tensordict.load": tensordict.load(path),
+            "tdz": tensordict.load(path + ".tdz"),
+            "nested": TensorDict.load_memmap(path + "_nested")["a"],
+            "from_consolidated": tensordict.from_consolidated(path + ".bin")["a"],
+        }
+        if importlib.util.find_spec("safetensors") is not None:
+            tensordict.to_safetensors(foo, path + ".st")
+            tensordict.to_safetensors(nested, path + "_nested.st")
+            loaded["from_safetensors"] = tensordict.from_safetensors(path + ".st")
+            loaded["nested from_safetensors"] = tensordict.from_safetensors(
+                path + "_nested.st"
+            )["a"]
+        for name, value in loaded.items():
+            assert type(value) is module.Foo, (count, name)
+            assert (value.x == 1).all(), (count, name)
+print("ok")
+"""
+
+
 class TestMemmap:
     def test_empty_tensor_roundtrip(self, tmp_path):
         @tensorclass
@@ -8781,6 +8836,150 @@ class TestMemmap:
         assert TensorDict.load_memmap(tmp_path, out=dest) is dest
         assert (dest.x == 1).all()
         assert dest.string == "new"
+
+    @pytest.mark.parametrize("process", range(2))
+    def test_load_redefined_class_current_definition(self, tmp_path, process):
+        # #3900: the loaders that look a saved tensorclass up by its name
+        # returned any definition of a class that was defined more than once,
+        # as by a rerun notebook cell, in an order that changed from process
+        # to process. Each process meets other orders, and each module below
+        # another one.
+        tmp_path.joinpath("user.py").write_text(_ISSUE_3900_SOURCE)
+        env = dict(os.environ)
+        root = str(Path(tensordict.__file__).parent.parent)
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [root, env.get("PYTHONPATH")]))
+        result = subprocess.run(
+            [sys.executable, "user.py"],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout.strip().endswith("ok"), result.stdout
+
+    def test_load_redefined_class_other_fields(self, tmp_path, monkeypatch):
+        # #3900: data that the current definition cannot hold, saved before
+        # the class was redefined with other fields, is still loaded with the
+        # definition that the lookup by name finds.
+        module = types.ModuleType("_issue_3900_other_fields")
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+        exec(
+            "import torch\n"
+            "from tensordict import tensorclass\n"
+            "@tensorclass\n"
+            "class Foo:\n"
+            "    x: torch.Tensor\n"
+            "    y: torch.Tensor\n"
+            "Old = Foo\n"
+            "@tensorclass\n"
+            "class Foo:\n"
+            "    x: torch.Tensor\n",
+            module.__dict__,
+        )
+        module.Old(x=torch.ones(3), y=torch.zeros(3), batch_size=[3]).memmap(tmp_path)
+        # make the lookup by name return the old definition
+        monkeypatch.setattr(
+            tensordict.base,
+            "_ACCEPTED_CLASSES",
+            (module.Old,) + tensordict.base._ACCEPTED_CLASSES,
+        )
+        for loaded in (
+            tensordict.load_memmap(tmp_path),
+            TensorDict.load_memmap(tmp_path),
+            module.Old.load_memmap(tmp_path),
+        ):
+            assert type(loaded) is module.Old
+            assert (loaded.x == 1).all()
+            assert (loaded.y == 0).all()
+        with pytest.raises(ValueError, match="must correspond to the class"):
+            module.Foo.load_memmap(tmp_path)
+
+    def test_load_redefined_class_post_init(self, tmp_path, monkeypatch):
+        # #3900: data that fits the current definition is loaded once, as
+        # that definition, whose __post_init__ runs once and whose errors
+        # propagate, as with Foo.load_memmap.
+        module = types.ModuleType("_issue_3900_post_init")
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+        exec(
+            "import torch\n"
+            "from tensordict import tensorclass\n"
+            "@tensorclass\n"
+            "class Foo:\n"
+            "    x: torch.Tensor\n"
+            "Old = Foo\n"
+            "calls = []\n"
+            "@tensorclass\n"
+            "class Foo:\n"
+            "    x: torch.Tensor\n"
+            "    def __post_init__(self):\n"
+            "        calls.append(self.x.clone())\n"
+            "        if (self.x < 0).any():\n"
+            "            raise ValueError('negative x')\n",
+            module.__dict__,
+        )
+        module.Old(x=torch.ones(3), batch_size=[3]).memmap(tmp_path / "ones")
+        module.Old(x=-torch.ones(3), batch_size=[3]).memmap(tmp_path / "neg")
+        # make the lookup by name return the old definition
+        monkeypatch.setattr(
+            tensordict.base,
+            "_ACCEPTED_CLASSES",
+            (module.Old,) + tensordict.base._ACCEPTED_CLASSES,
+        )
+        loaded = tensordict.load_memmap(tmp_path / "ones")
+        assert type(loaded) is module.Foo
+        assert (loaded.x == 1).all()
+        assert len(module.calls) == 1
+        for load in (tensordict.load_memmap, TensorDict.load_memmap):
+            with pytest.raises(ValueError, match="negative x"):
+                load(tmp_path / "neg")
+        with pytest.raises(ValueError, match="negative x"):
+            module.Foo.load_memmap(tmp_path / "neg")
+        assert len(module.calls) == 4
+        assert type(module.Old.load_memmap(tmp_path / "neg")) is module.Old
+        assert len(module.calls) == 4
+
+    def test_load_redefined_class_wrapped_load_memmap(self, tmp_path, monkeypatch):
+        # #3900: a class whose _load_memmap is not the default one, even a
+        # functools.wraps copy of it, gets the keywords and the class of the
+        # lookup by name, as before.
+        module = types.ModuleType("_issue_3900_wrapped_load_memmap")
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+        exec(
+            "import functools\n"
+            "import torch\n"
+            "from tensordict import tensorclass\n"
+            "from tensordict.tensorclass import _load_memmap\n"
+            "calls = []\n"
+            "definitions = []\n"
+            "for _ in range(2):\n"
+            "    @tensorclass\n"
+            "    class Foo:\n"
+            "        x: torch.Tensor\n"
+            "    @functools.wraps(_load_memmap)\n"
+            "    def load(cls, prefix, metadata, device=None, out=None, *,\n"
+            "             robust_key, allow_pickle=None):\n"
+            "        calls.append(cls)\n"
+            "        return _load_memmap(cls, prefix, metadata, device=device,\n"
+            "                            out=out, robust_key=robust_key,\n"
+            "                            allow_pickle=allow_pickle)\n"
+            "    Foo._load_memmap = classmethod(load)\n"
+            "    definitions.append(Foo)\n",
+            module.__dict__,
+        )
+        old = module.definitions[0]
+        old(x=torch.ones(3), batch_size=[3]).memmap(tmp_path)
+        # make the lookup by name return the old definition
+        monkeypatch.setattr(
+            tensordict.base,
+            "_ACCEPTED_CLASSES",
+            (old,) + tensordict.base._ACCEPTED_CLASSES,
+        )
+        loaded = tensordict.load_memmap(tmp_path)
+        assert type(loaded) is old
+        assert (loaded.x == 1).all()
+        assert module.calls == [old]
 
     def test_load_memmap_other_class(self, tmp_path):
         @tensorclass

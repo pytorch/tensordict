@@ -16,7 +16,11 @@ import torch
 from tensordict._lazy import LazyStackedTensorDict
 from tensordict._td import TensorDict
 from tensordict._unbatched import UnbatchedTensor
-from tensordict.base import is_tensor_collection
+from tensordict.base import (
+    _current_definition,
+    _REDEFINED_CLASSES,
+    is_tensor_collection,
+)
 from tensordict.tensorclass import NonTensorStack
 from tensordict.utils import _is_tensorclass, DeviceType, is_non_tensor
 
@@ -236,7 +240,10 @@ def _decode_level(level: dict, file, device, path, names_used: set):
             td.names = level["names"]
     class_name = level.get("class")
     if class_name is not None:
-        return _find_tensorclass(class_name, path)._from_tensordict(td)
+        cls = _find_tensorclass(class_name, path)
+        if (cls.__module__, cls.__qualname__) in _REDEFINED_CLASSES:
+            cls = _current_definition(cls, td.keys())
+        return cls._from_tensordict(td)
     return td
 
 

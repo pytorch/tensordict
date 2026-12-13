@@ -107,6 +107,11 @@ def _rebuild_tensordict_files_consolidated(
             )
         if isinstance(cls, str):
             cls = _consolidated_cls(cls)
+            if (
+                cls.__module__,
+                cls.__qualname__,
+            ) in _td_base._REDEFINED_CLASSES and not is_compiling():
+                cls = _td_base._current_definition(cls, d.keys())
         is_tc = _is_tensorclass(cls)
         if is_tc:
             # Hold the class, as in memory, so that a pickle of the result
