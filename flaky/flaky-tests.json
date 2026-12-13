@@ -1,13 +1,13 @@
 {
-  "generated_at": "2026-12-12T06:29:38.512295+00:00",
+  "generated_at": "2026-12-13T06:27:30.405546+00:00",
   "repository": "pytorch/tensordict",
   "analysis_period": {
-    "start": "2026-12-10",
-    "end": "2026-12-11",
+    "start": "2026-12-11",
+    "end": "2026-12-12",
     "runs_analyzed": 30
   },
   "summary": {
-    "total_tests": 81398,
+    "total_tests": 81579,
     "flaky_count": 0,
     "flaky_case_count": 0,
     "new_flaky_count": 0,
