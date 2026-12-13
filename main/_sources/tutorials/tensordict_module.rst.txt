@@ -417,13 +417,13 @@ It times each version in eager mode, then compiled with
  .. code-block:: none
 
     Eager
-      Regular:      135.2 us
-      TDM:          148.5 us
-      Sequential:   196.8 us
+      Regular:      133.3 us
+      TDM:          147.4 us
+      Sequential:   193.4 us
     Compiled
-      Regular:      142.5 us
-      TDM:          157.4 us
-      Sequential:   169.9 us
+      Regular:      140.7 us
+      TDM:          155.3 us
+      Sequential:   167.4 us
 
 
 
@@ -603,7 +603,7 @@ Further reading
 
 .. rst-class:: sphx-glr-timing
 
-   **Total running time of the script:** (0 minutes 17.706 seconds)
+   **Total running time of the script:** (0 minutes 17.202 seconds)
 
 
 .. _sphx_glr_download_tutorials_tensordict_module.py:
