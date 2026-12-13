@@ -2722,6 +2722,18 @@ class _Serialization:
                 other_cls = next(
                     (c for c in accepted_classes if str(c) == type_name), None
                 )
+            # A name defined more than once matches any of its definitions:
+            # the default tensorclass loader picks the current one if the
+            # loaded fields fit it. (The tensorclass decorator shadows the
+            # tensordict.tensorclass module attribute.)
+            current_definition = (
+                out is None
+                and other_cls is not None
+                and (other_cls.__module__, other_cls.__qualname__)
+                in tensordict.base._REDEFINED_CLASSES
+                and getattr(other_cls._load_memmap, "__func__", None)
+                is sys.modules["tensordict.tensorclass"]._load_memmap
+            )
             if other_cls is None:
                 # The saved name includes the module, which differs when the
                 # class was saved from __main__ (a script or a notebook): use
@@ -2745,11 +2757,14 @@ class _Serialization:
                 other_cls = cls
         else:
             other_cls = cls
+            current_definition = False
         load_kwargs = {
             "device": device,
             "out": out,
             "robust_key": robust_key,
         }
+        if current_definition:
+            load_kwargs["current_definition"] = True
         # Avoid changing the default call contract of third-party registered
         # tensor collection loaders. They only see the new private keywords
         # when the caller explicitly selects a pickle policy, or a mode for

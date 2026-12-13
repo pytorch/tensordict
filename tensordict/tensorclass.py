@@ -63,6 +63,7 @@ from tensordict._tensorcollection import TensorCollection
 from tensordict._torch_func import _POINTWISE_FUNCTIONS, TD_HANDLED_FUNCTIONS
 from tensordict._utils_options import _set_capture_non_tensor_stack
 from tensordict.base import (
+    _current_definition,
     _is_accepted_class,
     _is_leaf_nontensor,
     _is_tensor_collection,
@@ -3504,6 +3505,7 @@ def _load_memmap(
     *,
     robust_key,
     allow_pickle: bool | None = None,
+    current_definition: bool = False,
     **kwargs,
 ):
     non_tensordict = dict(metadata)
@@ -3541,6 +3543,12 @@ def _load_memmap(
         if not issubclass(cls, NonTensorDataBase):
             raise ValueError("The _tensordict directory seems to be missing.")
         td = TensorDict(device="cpu") if tc_out is None else tc_out._tensordict
+    if current_definition:
+        # Loaded by a lookup of a redefined name (#3900): build the instance
+        # as the definition that the name refers to now, if the fields fit.
+        current = _current_definition(cls, [*td.keys(), *non_tensordict])
+        if getattr(current._load_memmap, "__func__", None) is _load_memmap:
+            cls = current
     result = cls._from_tensordict(td, non_tensordict, rebuild=False)
     if tc_out is not None:
         tc_out._non_tensordict.clear()

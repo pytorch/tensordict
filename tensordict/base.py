@@ -1564,11 +1564,59 @@ def _set_subtensordict_type(cls):
 _TD_HANDLED_FUNCTIONS: dict[Callable, Callable] = {}
 
 
+# The first registered class of each (module, qualname), and the definitions,
+# oldest first, of each one that was registered more than once, as a notebook
+# cell that defines a tensorclass does when it is rerun (#3900).
+_DEFINED_CLASSES: dict[tuple[str, str], type] = {}
+_REDEFINED_CLASSES: dict[tuple[str, str], list[type]] = {}
+
+
 def _register_tensor_class(cls):
     global _ACCEPTED_CLASSES
+    name = (cls.__module__, cls.__qualname__)
+    definitions = _REDEFINED_CLASSES.get(name)
+    if definitions is not None:
+        if cls not in definitions:
+            definitions.append(cls)
+    else:
+        first = _DEFINED_CLASSES.setdefault(name, cls)
+        if first is not cls:
+            _REDEFINED_CLASSES[name] = [first, cls]
     _ACCEPTED_CLASSES = set(_ACCEPTED_CLASSES)
     _ACCEPTED_CLASSES.add(cls)
     _ACCEPTED_CLASSES = tuple(_ACCEPTED_CLASSES)
+
+
+def _current_definition(cls: type, keys: Iterable[Any]) -> type:
+    """Returns the definition of a redefined tensorclass name to load data with ``keys`` as.
+
+    ``cls`` is the class that a loader found by a saved name, whose
+    ``(module, qualname)`` is in ``_REDEFINED_CLASSES``. The loaders take the
+    first match in ``_ACCEPTED_CLASSES``, whose order changes from process to
+    process, so ``cls`` can be any definition (#3900). The name is resolved as
+    ``pickle`` resolves it, but through the ``__dict__`` of the module and of
+    each enclosing class, so that no user code runs. If it refers to another
+    registered definition, both being tensorclasses, and ``keys`` are fields
+    of it, that definition is returned, so that building the instance passes
+    the field check of ``_from_tensordict``. Otherwise, as for a class defined
+    in a function or for data saved before its class was redefined with other
+    fields, ``cls`` is returned.
+    """
+    name = (cls.__module__, cls.__qualname__)
+    current = sys.modules.get(name[0])
+    for part in name[1].split("."):
+        namespace = getattr(current, "__dict__", None)
+        current = namespace.get(part) if isinstance(namespace, Mapping) else None
+    if (
+        isinstance(current, type)
+        and current is not cls
+        and any(current is other for other in _REDEFINED_CLASSES.get(name, ()))
+        and _is_tensorclass(cls)
+        and _is_tensorclass(current)
+        and set(keys) <= current.__expected_keys__
+    ):
+        return current
+    return cls
 
 
 # What the results of _is_accepted_class were computed for, and the results:
