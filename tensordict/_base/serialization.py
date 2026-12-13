@@ -54,6 +54,7 @@ from tensordict.base import (
     _sync_cuda_transfer,
     _unflatten_state_dict,
     is_compiling,
+    is_dynamo_compiling,
     is_tensor_collection,
     NO_DEFAULT,
     Self,
@@ -191,6 +192,105 @@ def _rebase_memmap_paths(data, old: Path, new: Path) -> None:
         elif isinstance(node, TensorDict):
             node._memmap_prefix = rebase(node._memmap_prefix)
             nodes.extend(node._tensordict.values())
+
+
+# How the check of memmap_ walks a type, memoized per type (#3896). The
+# kinds from _WALK_ENTRIES on are containers. The types of kind _WALK_STOP
+# are also kept in a set, so the walk skips these entries at once.
+_MEMMAP_WALK_KIND: dict[type, int] = {}
+_MEMMAP_WALK_LEAVES: set[type] = set()
+(
+    _WALK_STOP,
+    _WALK_REFUSED,
+    _WALK_ENTRIES,
+    _WALK_MEMBERS,
+    _WALK_TENSORDICT,
+    _WALK_SOURCE,
+) = range(6)
+
+
+def _memmap_walk_kind(cls: type) -> int:
+    """Returns how ``memmap_`` checks an entry of type ``cls`` before it writes (#3896).
+
+    A ``TensorDictParams``, which refuses an in-place memmap, gives
+    ``_WALK_REFUSED``. A container whose in-place ``_memmap_`` maps its
+    entries gives where these entries are. Other types, and classes that
+    define their own ``_memmap_``, are not walked.
+    """
+    # Imported here: these modules import this one.
+    from tensordict._lazy import LazyStackedTensorDict
+    from tensordict._td import TensorDict
+    from tensordict.nn.params import TensorDictParams
+    from tensordict.tensorclass import _memmap_ as _tensorclass_memmap_
+    from tensordict.typedtensordict import TypedTensorDict
+
+    if issubclass(cls, torch.Tensor):
+        kind = _WALK_STOP
+    elif issubclass(cls, TensorDictParams) and cls._memmap_ is TensorDict._memmap_:
+        kind = _WALK_REFUSED
+    elif issubclass(cls, TensorDict) and cls._memmap_ is TensorDict._memmap_:
+        kind = _WALK_ENTRIES
+    elif (
+        issubclass(cls, LazyStackedTensorDict)
+        and cls._memmap_ is LazyStackedTensorDict._memmap_
+    ):
+        kind = _WALK_MEMBERS
+    elif issubclass(cls, TypedTensorDict) and cls._memmap_ is TypedTensorDict._memmap_:
+        kind = _WALK_SOURCE
+    elif _is_tensorclass(cls) and cls._memmap_ is _tensorclass_memmap_:
+        kind = _WALK_TENSORDICT
+    else:
+        kind = _WALK_STOP
+    _MEMMAP_WALK_KIND[cls] = kind
+    if kind == _WALK_STOP:
+        _MEMMAP_WALK_LEAVES.add(cls)
+    return kind
+
+
+def _seed_memmap_walk_kinds() -> None:
+    """Memoizes the built-in types, so that ``memmap_`` checks them with no call."""
+    from tensordict._lazy import LazyStackedTensorDict
+    from tensordict._td import TensorDict
+    from tensordict._unbatched import UnbatchedTensor
+    from tensordict.nn.params import TensorDictParams
+    from tensordict.persistent import PersistentTensorDict
+    from tensordict.store import LazyStackedTensorDictStore, TensorDictStore
+    from tensordict.tensorclass import MetaData, NonTensorData, NonTensorStack
+    from tensordict.typedtensordict import TypedTensorDict
+
+    for cls in (
+        torch.Tensor,
+        torch.nn.Parameter,
+        MemoryMappedTensor,
+        UnbatchedTensor,
+        TensorDict,
+        LazyStackedTensorDict,
+        NonTensorData,
+        MetaData,
+        NonTensorStack,
+        TensorDictParams,
+        TypedTensorDict,
+        PersistentTensorDict,
+        TensorDictStore,
+        LazyStackedTensorDictStore,
+    ):
+        _memmap_walk_kind(cls)
+
+
+def _memmap_raises_before_writing(td) -> bool:
+    """Whether ``td._memmap_(inplace=True)`` raises before it writes a file.
+
+    A tensordict in shared memory, or with an ``UnbatchedTensor`` entry,
+    raises its own error first: :meth:`memmap_` keeps it.
+    """
+    from tensordict._td import TensorDict
+    from tensordict.typedtensordict import TypedTensorDict
+
+    while isinstance(td, TypedTensorDict):
+        td = td._source
+    if not isinstance(td, TensorDict) or type(td)._memmap_ is not TensorDict._memmap_:
+        return False
+    return td._is_shared or any(_is_unbatched(value) for value in td.values())
 
 
 def _memmap_like_stand_in(key: NestedKey, x: torch.Tensor) -> torch.Tensor:
@@ -1844,6 +1944,41 @@ class _Serialization:
                 ),
                 existsok=existsok,
             )
+        if not is_dynamo_compiling():
+            # #3896: a TensorDictParams at any depth refuses an in-place
+            # memmap before anything is written. Once the types are
+            # memoized, the walk makes no call per leaf.
+            walk_kind = _MEMMAP_WALK_KIND
+            leaves = _MEMMAP_WALK_LEAVES
+            nodes = [self]
+            seen = {}
+            for node in nodes:
+                cls = type(node)
+                kind = walk_kind[cls] if cls in walk_kind else _memmap_walk_kind(cls)
+                if kind >= _WALK_ENTRIES:
+                    # A tensordict can hold itself through another one:
+                    # expand each container once.
+                    node_id = id(node)
+                    if node_id in seen:
+                        continue
+                    seen[node_id] = None
+                if kind == _WALK_ENTRIES:
+                    for value in node._tensordict.values():
+                        if type(value) not in leaves:
+                            nodes += (value,)
+                elif kind == _WALK_MEMBERS:
+                    nodes += node.tensordicts
+                elif kind == _WALK_TENSORDICT:
+                    nodes += (node._tensordict,)
+                elif kind == _WALK_SOURCE:
+                    nodes += (node._source,)
+                elif kind == _WALK_REFUSED:
+                    if _memmap_raises_before_writing(self):
+                        break
+                    raise RuntimeError(
+                        "Cannot build a memmap TensorDict in-place. Use memmap "
+                        "or memmap_like instead."
+                    )
         if num_threads > 1:
             executor = _get_shared_executor(num_threads)
             futures = []
