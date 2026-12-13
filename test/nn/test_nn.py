@@ -10122,6 +10122,19 @@ class TestTensorDictParams:
             assert outer.memmap_(tmp_path / cls.__name__) is outer
             assert outer.is_memmap() and type(outer["c"]) is cls
 
+        # A _memmap_ set after the class was first seen is used from then on.
+        class LaterOwnMemmap(TensorDict):
+            pass
+
+        TensorDict(c=LaterOwnMemmap(b=torch.ones(2))).memmap_()
+        LaterOwnMemmap._memmap_ = OwnMemmap._memmap_
+        outer = TensorDict(
+            a=torch.ones(2),
+            c=LaterOwnMemmap(p=TensorDictParams(TensorDict(x=torch.zeros(3)))),
+        )
+        assert outer.memmap_(tmp_path / "later") is outer
+        assert type(outer["c"]) is LaterOwnMemmap
+
     @pytest.mark.timeout(30)
     def test_memmap_inplace_cycle_raises(self, tmp_path):
         # #3896: the check before the write visits each tensordict once, so

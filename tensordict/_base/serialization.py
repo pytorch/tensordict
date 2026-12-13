@@ -194,10 +194,13 @@ def _rebase_memmap_paths(data, old: Path, new: Path) -> None:
             nodes.extend(node._tensordict.values())
 
 
-# How the check of memmap_ walks a type, memoized per type (#3896). The
-# kinds from _WALK_ENTRIES on are containers. The types of kind _WALK_STOP
-# are also kept in a set, so the walk skips these entries at once.
-_MEMMAP_WALK_KIND: dict[type, int] = {}
+# How the check of memmap_ walks a type, memoized per type with the
+# _memmap_ it was computed from, so that a class whose _memmap_ changes is
+# looked at again (#3896). The kinds from _WALK_ENTRIES on are containers.
+# The types of kind _WALK_STOP that have no _memmap_ or are tensors, whose
+# kind cannot change, are also kept in a set, so the walk skips these
+# entries at once.
+_MEMMAP_WALK_KIND: dict[type, tuple[int, object]] = {}
 _MEMMAP_WALK_LEAVES: set[type] = set()
 (
     _WALK_STOP,
@@ -241,8 +244,12 @@ def _memmap_walk_kind(cls: type) -> int:
         kind = _WALK_TENSORDICT
     else:
         kind = _WALK_STOP
-    _MEMMAP_WALK_KIND[cls] = kind
-    if kind == _WALK_STOP:
+    try:
+        memmap_impl = cls._memmap_
+    except AttributeError:  # a tensor, or another type with no _memmap_
+        memmap_impl = None
+    _MEMMAP_WALK_KIND[cls] = (kind, memmap_impl)
+    if kind == _WALK_STOP and (memmap_impl is None or issubclass(cls, torch.Tensor)):
         _MEMMAP_WALK_LEAVES.add(cls)
     return kind
 
@@ -1954,7 +1961,12 @@ class _Serialization:
             seen = {}
             for node in nodes:
                 cls = type(node)
-                kind = walk_kind[cls] if cls in walk_kind else _memmap_walk_kind(cls)
+                if cls in walk_kind:
+                    kind, memmap_impl = walk_kind[cls]
+                    if memmap_impl is not cls._memmap_:
+                        kind = _memmap_walk_kind(cls)
+                else:
+                    kind = _memmap_walk_kind(cls)
                 if kind >= _WALK_ENTRIES:
                     # A tensordict can hold itself through another one:
                     # expand each container once.
