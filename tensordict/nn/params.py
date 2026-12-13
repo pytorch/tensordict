@@ -918,7 +918,8 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
     ) -> TensorDictBase:
         if ignore_lock and ignore_lock is not _UPDATE_IGNORE_LOCK_WARNED:
             _warn_update_ignore_lock(stacklevel=3)
-        if self._is_locked and inplace and not ignore_lock and self._param_td.is_locked:
+        # inplace first: an update that is not in place reads no lock flag
+        if inplace and self._is_locked and not ignore_lock and self._param_td.is_locked:
             # The content is part of the locked graph and cannot be unlocked:
             # write in place through it, as a locked TensorDict does. The
             # entries stay the same tensors, so they need no new registration.
