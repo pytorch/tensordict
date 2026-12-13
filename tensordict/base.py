@@ -4563,6 +4563,10 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             "_last_op_queue",
             "_cache",
             "__lock_parents_weakrefs",
+            # a TypedTensorDict decides it again for the source of the copy:
+            # its _SOURCE_MAY_CHANGE sentinel would unpickle as another object
+            # and read as True
+            "_source_holds_lock",
         ):
             result.pop(key, None)
         return result

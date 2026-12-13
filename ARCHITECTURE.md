@@ -246,6 +246,9 @@ is `TensorDictStore`, *lazy store* is `LazyStackedTensorDictStore`,
 | `_rename_key(old_key, new_key)` | `rename_key_` | move the entry | file, store, lazy store, element (raises) |
 | `_popped_value(value)` | `pop`, `popitem` | return a copy of a nested view that `del_` is about to delete | file, store |
 | `_lock_sub_tensordicts()` | `lock_`, `unlock_`, the default `_rename_subtds` | return the sub-tensordicts to reach, without reading data | file, store, lazy store, element |
+| `_propagate_lock(lock_parents_weakrefs, *, is_compiling)` | `lock_`, and a parent's `_propagate_lock` on each sub-tensordict | lock `self` and its sub-tensordicts, and register the parents that hold the lock | `TensorDict`, sub (raises), lazy, params, the legacy lazy views, typed (locks the source where `_source_holds_lock` allows it) |
+| `_propagate_unlock()` | `unlock_`, and a parent's `_propagate_unlock` on each sub-tensordict | unlock `self` and its sub-tensordicts, and return the sub-tensordicts to check | sub, lazy, params, the legacy lazy views, typed (as `_propagate_lock`) |
+| `_lock_parents_weakrefs` | `unlock_`, `_propagate_lock`, `_erase_cache_and_parents`, a lazy stack's `_lock_parents_weakrefs`, and the cache erasure of `TensorDictParams` | the weakrefs of the parents that hold the lock | lazy (those of its members), typed (as `_propagate_lock`) |
 | `_rename_subtds(value)` | each change of names | rename the sub-tensordicts; the default renames those of `_lock_sub_tensordicts` | `TensorDict`, sub, lazy, file, params, typed |
 | `_share_memory_()` | `share_memory_` | place the leaves in shared memory and lock; the default raises | `TensorDict`, sub (raises), lazy, params, typed |
 | `_contiguous_inplace(canonical)` | `contiguous(inplace=True)` | make the leaves contiguous; the default raises | `TensorDict` |
