@@ -112,6 +112,7 @@ from tensordict.utils import (
     _GENERIC_NESTED_ERR,
     _infer_size_impl,
     _is_non_tensor,
+    _is_tensorclass,
     _is_unbatched,
     _KEY_ERROR,
     _lock_blocked,
@@ -6356,11 +6357,12 @@ class LazyStackedTensorDict(TensorDictBase):
         if type(self)._propagate_unlock is not LazyStackedTensorDict._propagate_unlock:
             return False
         for child in self.tensordicts:
-            if id(child) not in unlocked:
-                unlocked[id(child)] = child
-                if not child._unlock_dry_run(unlocked, checked):
+            node = child._tensordict if _is_tensorclass(type(child)) else child
+            if id(node) not in unlocked:
+                unlocked[id(node)] = node
+                if not node._unlock_dry_run(unlocked, checked):
                     return False
-            checked.append(child)
+            checked.append(node)
         return True
 
     # Override: adds the exclusive fields and the stack dim.

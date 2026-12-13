@@ -2305,6 +2305,33 @@ class TestLazyStackedTensorDict:
             stack.unlock_()
         assert stack.is_locked and content.is_locked and holder.is_locked
 
+    @pytest.mark.parametrize("first", ["params", "content"])
+    def test_unlock_non_tensor_stack_member_no_warning(self, first):
+        # #3889: the check that lets these stacks unlock walked the
+        # NonTensorData of a NonTensorStack entry through the tensorclass
+        # fallback, which warned on every unlock_()
+        content = TensorDict(x=torch.zeros(3))
+        if first == "params":
+            stack = lazy_stack(
+                [
+                    TensorDictParams(content, no_convert="skip"),
+                    TensorDict(x=torch.zeros(3), s=NonTensorStack("u", "v")),
+                ]
+            )
+        else:
+            stack = lazy_stack(
+                [
+                    content,
+                    TensorDict(c=content, x=torch.zeros(3), s=NonTensorStack("u", "v")),
+                ]
+            )
+        stack.lock_()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert stack.unlock_() is stack
+        assert not stack.is_locked
+        assert not any(td.is_locked for td in stack.tensordicts)
+
     @pytest.mark.parametrize("include_nested", [False, True])
     def test_non_tensor_items_listed_keys(self, include_nested):
         # non_tensor_items() gives the non-tensor entries of the keys that the
