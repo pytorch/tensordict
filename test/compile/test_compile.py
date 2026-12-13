@@ -1088,6 +1088,56 @@ class TestTD:
         for r, e in zip(result.tensordicts, expected.tensordicts):
             assert (r == e).all()
 
+    @pytest.mark.parametrize(
+        "index",
+        [
+            [0, 2],
+            [2, 0, 2],
+            [],
+            range(0, 3, 2),
+            ([0, 2], [1, 3]),
+            (slice(None), [0, 2]),
+        ],
+        ids=str,
+    )
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    def test_lazy_stack_index_list(self, index, stack_dim, mode):
+        # #3901: a list on the stack dim was read back from a tensor with
+        # tolist(), whose values Dynamo cannot guard on: fullgraph=True raised
+        def make():
+            td = TensorDict(
+                a=torch.arange(24.0).reshape(3, 4, 2),
+                b={"c": torch.arange(12).reshape(3, 4)},
+                batch_size=[3, 4],
+            )
+            return lazy_stack(list(td.unbind(stack_dim)), stack_dim)
+
+        def read(td):
+            return td[index]
+
+        def write(td, value):
+            td[index] = value
+            return td
+
+        def write_scalar(td):
+            td[index] = -1.0
+            return td
+
+        expected = read(make())
+        result = torch.compile(read, fullgraph=True, mode=mode)(make())
+        assert type(result) is type(expected)
+        assert result.batch_size == expected.batch_size
+        assert (result.to_tensordict() == expected.to_tensordict()).all()
+
+        value = expected.to_tensordict().apply(lambda x: -2 - x)
+        expected = write(make(), value)
+        result = torch.compile(write, fullgraph=True, mode=mode)(make(), value)
+        assert (result.to_tensordict() == expected.to_tensordict()).all()
+
+        expected = write_scalar(make())
+        result = torch.compile(write_scalar, fullgraph=True, mode=mode)(make())
+        assert (result.to_tensordict() == expected.to_tensordict()).all()
+
     def test_stack(self, mode):
         def stack_tds(td0, td1):
             # return TensorDict.stack([td0, td1])
@@ -5711,6 +5761,39 @@ class TestGuardCount:
             assert (out == expected + 1).all()
             assert miss is None
         assert counter.frame_count == 1, f"Recompilation: {counter.frame_count} frames"
+
+    def test_lazy_stack_index_list_new_stacks_no_recompile(self):
+        # #3901: a read and a write with a list on the stack dim broke the
+        # graph; on new stacks they now compile once
+        def read(td):
+            return td[[0, 2]]
+
+        def write(td, value):
+            td[[0, 2]] = value
+            return td
+
+        read_counter = CompileCounterWithBackend("eager")
+        read_c = torch.compile(read, backend=read_counter, fullgraph=True)
+        write_counter = CompileCounterWithBackend("eager")
+        write_c = torch.compile(write, backend=write_counter, fullgraph=True)
+        value = TensorDict(x=torch.full((2, 4), -1.0), batch_size=[2, 4])
+        for i in range(10):
+            members = [
+                TensorDict(x=torch.full((4,), float(i + j)), batch_size=[4])
+                for j in range(3)
+            ]
+            out = read_c(lazy_stack(members))
+            assert type(out) is LazyStackedTensorDict
+            assert out.batch_size == torch.Size([2, 4])
+            assert torch.equal(
+                out.get("x"), torch.tensor([[i] * 4, [i + 2] * 4]).float()
+            )
+            td = write_c(lazy_stack(members), value)
+            assert torch.equal(
+                td.get("x"), torch.tensor([[-1] * 4, [i + 1] * 4, [-1] * 4]).float()
+            )
+        assert read_counter.frame_count == 1, f"{read_counter.frame_count} frames"
+        assert write_counter.frame_count == 1, f"{write_counter.frame_count} frames"
 
     def test_lazy_stack_pad_inplace_new_stacks_no_recompile(self):
         # #3880: an in-place pad of a lazy stack along another dim must not

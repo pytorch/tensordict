@@ -6410,6 +6410,55 @@ class TestLazyStackedTensorDict:
             dense.update_at_(value, index)
         assert (lazy.to_tensordict() == dense).all()
 
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    @pytest.mark.parametrize(
+        "index",
+        [
+            ([0], [1, 3]),
+            ([2], [[1, 3], [0, 2]]),
+            ([0, 2], [[1], [3]]),
+            (range(2, -1, -1), [[0], [3]]),
+            ([0, 2], slice(None), [1, 0]),
+            ([1, 0], 0, [1, 0]),
+            ([], [1]),
+            ([1], []),
+            ([-1, 0, -1], [[3, 2, 1]]),
+        ],
+        ids=str,
+    )
+    @pytest.mark.parametrize("op", ["getitem", "setitem", "setitem_scalar"])
+    def test_lazy_index_list_broadcast_matches_dense(self, stack_dim, index, op):
+        # #3901: a list on the stack dim is read without a tensor; it
+        # broadcasts against the other advanced indices as in the dense
+        # tensordict
+        shape = (3, 4, 2) if stack_dim == 0 else (2, 3, 4, 2)
+        if stack_dim == 1:
+            index = (slice(None),) + index
+        numel = math.prod(shape)
+        dense = TensorDict(
+            {
+                "a": torch.arange(float(numel)).view(shape),
+                "nested": {"b": torch.arange(2.0 * numel).view(*shape, 2)},
+            },
+            shape,
+        )
+        lazy = LazyStackedTensorDict.lazy_stack(
+            dense.clone().unbind(stack_dim), stack_dim
+        )
+        if op == "getitem":
+            result, expected = lazy[index], dense[index]
+            assert result.batch_size == expected.batch_size
+            assert (result.to_tensordict() == expected).all()
+            return
+        if op == "setitem":
+            value = dense[index].apply(lambda x: -1 - x)
+            lazy[index] = value
+            dense[index] = value
+        else:
+            lazy[index] = -1.0
+            dense[index] = -1.0
+        assert (lazy.to_tensordict() == dense).all()
+
     @pytest.mark.parametrize(
         "stack_dim,member_shape,index,source_index",
         [

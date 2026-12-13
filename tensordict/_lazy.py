@@ -2525,7 +2525,33 @@ class LazyStackedTensorDict(TensorDictBase):
         stack_component = components[position][self.stack_dim - first]
         # the flat positions of the block that come from each member
         positions = {}
-        members = stack_component.expand(shape).reshape(-1).tolist()
+        # A list or range of ints is read as it is: under torch.compile,
+        # tolist() turns the values of a constant list into unbacked SymInts,
+        # which the bounds check below cannot guard on. A list of one item
+        # keeps tolist(), as testing the type of its item adds a guard to a
+        # call that compiles today.
+        members = None
+        stack_element = elements[position][1]
+        is_list = type(stack_element) is list or type(stack_element) is range
+        if is_list and len(stack_element) != 1:
+            members = [*stack_element]
+            for member in members:
+                if type(member) is not int:
+                    members = None
+                    break
+            # a tuple, torch.Size or str elsewhere in the index is read as an
+            # int (#3632): such an index keeps tolist() too
+            for kind, element, _ in elements:
+                if kind == _INT and isinstance(element, (tuple, str)):
+                    members = None
+                    break
+        if members is None:
+            members = stack_component.expand(shape).reshape(-1).tolist()
+        else:
+            # the list is 1-d and not of length 1, so it spans the last dim of
+            # the block and repeats over the others
+            if len(shape) > 1:
+                members = members * shape[:-1].numel()
         for flat_position, member in enumerate(members):
             if not -num_members <= member < num_members:
                 raise IndexError(
