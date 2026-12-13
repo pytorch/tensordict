@@ -9432,9 +9432,9 @@ class TestTensorDictParams:
         params = self._params().lock_()
         with pytest.raises(RuntimeError, match="locked"):
             params.update({"q": torch.ones(4)})
-        with pytest.raises(RuntimeError, match="locked"):
-            with torch.no_grad():
-                params.update(params.data * 0, inplace=True)
+        with torch.no_grad():
+            assert params.update(params.data * 0, inplace=True) is params
+        assert (params.data == 0).all()
 
     @staticmethod
     def _locked_params(form):
