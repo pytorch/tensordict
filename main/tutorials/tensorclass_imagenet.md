@@ -349,8 +349,8 @@ measure(train_dataloader_tc, "train, tensorclass DataLoader")
 ```
 
 ```
-train, regular DataLoader: 1090 images per second, 0.20 s
-train, tensorclass DataLoader: 2467 images per second, 0.09 s
+train, regular DataLoader: 1017 images per second, 0.22 s
+train, tensorclass DataLoader: 2812 images per second, 0.08 s
 ```
 
 The tensorclass data loader reads `uint8` batches from the memory-mapped
@@ -367,8 +367,8 @@ measure(val_dataloader_tc, "val, tensorclass DataLoader")
 ```
 
 ```
-val, regular DataLoader: 668 images per second, 0.19 s
-val, tensorclass DataLoader: 27259 images per second, 0.00 s
+val, regular DataLoader: 600 images per second, 0.22 s
+val, tensorclass DataLoader: 19412 images per second, 0.01 s
 ```
 
 The rates above come from the machine that built this page. They depend on
@@ -415,7 +415,7 @@ again.
 - [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) applies the same idea to
 a smaller dataset and trains a model on it.
 
-**Total running time of the script:** (0 minutes 1.316 seconds)
+**Total running time of the script:** (0 minutes 1.455 seconds)
 
 [`Download Jupyter notebook: tensorclass_imagenet.ipynb`](../_downloads/a4db2295c156dd86b1f4437d354c9744/tensorclass_imagenet.ipynb)
 
