@@ -1048,7 +1048,7 @@ class TestTensorDictOps:
             assert (source["x"][0] == 1).all()
 
     def test_lock_decision_of_copies(self):
-        # #3858: pin. A copy decides again whether a parent's lock reaches its
+        # #3858: A copy decides again whether a parent's lock reaches its
         # source: the clone of a TypedTensorDict over a _SubTensorDict holds a
         # TensorDict, which the parent's lock_() locks
         source = TensorDict(x=torch.zeros(2, 3), batch_size=[2])
