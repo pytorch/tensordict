@@ -5683,8 +5683,7 @@ def _mark_consolidated_holder_stale(__dict__: dict) -> None:
     record (``_consolidated``) holds the old value. The record, and the records
     it links to through ``"parent"``, are marked stale, so that the next pickle
     consolidates again. Does nothing if the holder is gone. Callers skip it
-    under Dynamo, so a compiled write leaves the record as it is and adds no
-    guards.
+    under Dynamo, so a compiled write leaves the record as it is.
     """
     holder = __dict__["_consolidated_holder"]()
     if holder is not None:
