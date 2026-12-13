@@ -5529,6 +5529,8 @@ def _set(
                 while is_non_tensor(value):
                     value = value.data
                 self._non_tensordict[key] = value
+                if "_consolidated_holder" in __dict__ and not is_dynamo_compiling():
+                    _mark_consolidated_holder_stale(__dict__)
                 return self
             if non_tensor:
                 # Read the metadata from the TensorDict: with shadow=True,
@@ -5643,6 +5645,8 @@ def _set(
                 _del_partial_field(self._tensordict, key)
             if self_is_non_tensor:
                 self._non_tensordict[key] = value
+                if "_consolidated_holder" in __dict__ and not is_dynamo_compiling():
+                    _mark_consolidated_holder_stale(__dict__)
             # _set_none_field, inlined: a None field is a missing key
             elif "_init_none_fields" in __dict__:
                 __dict__["_init_none_fields"][key] = None
@@ -5670,6 +5674,22 @@ def _set(
     )
 
 
+def _mark_consolidated_holder_stale(__dict__: dict) -> None:
+    """Marks the consolidated record of the tensordict that holds a rebuilt entry as stale.
+
+    ``__dict__`` is the ``__dict__`` of a non-tensor entry that
+    ``_rebuild_tensordict_files_consolidated`` built, after a write of its data:
+    its ``"_consolidated_holder"`` is a weak reference to the tensordict whose
+    record (``_consolidated``) holds the old value. The record, and the records
+    it links to through ``"parent"``, are marked stale, so that the next pickle
+    consolidates again. Does nothing if the holder is gone. Callers skip it
+    under Dynamo, so a compiled write leaves the record as it is.
+    """
+    holder = __dict__["_consolidated_holder"]()
+    if holder is not None:
+        holder._mark_consolidated_stale()
+
+
 def _set_str(
     self,
     key: NestedKey,
@@ -5687,6 +5707,9 @@ def _set_str(
         while isinstance(value, (NonTensorData, NonTensorStack)):
             value = value.data
         self._non_tensordict[key] = value
+        __dict__ = self.__dict__
+        if "_consolidated_holder" in __dict__ and not is_dynamo_compiling():
+            _mark_consolidated_holder_stale(__dict__)
         return self
     else:
         if key in self._non_tensordict:
@@ -5718,6 +5741,9 @@ def _set_at_str(
         while isinstance(value, (NonTensorData, NonTensorStack)):
             value = value.data
         self._non_tensordict[key] = value
+        __dict__ = self.__dict__
+        if "_consolidated_holder" in __dict__ and not is_dynamo_compiling():
+            _mark_consolidated_holder_stale(__dict__)
         return self
     else:
         if key in self._non_tensordict:

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import copyreg
+import weakref
 from multiprocessing import reduction
 
 import tensordict.base as _td_base
@@ -106,17 +107,25 @@ def _rebuild_tensordict_files_consolidated(
             )
         if isinstance(cls, str):
             cls = _consolidated_cls(cls)
-            if _is_tensorclass(cls):
-                # Hold the class, as in memory, so that a pickle of the result
-                # names it by reference rather than by a string to look up
-                consolidated["metadata"]["cls"] = cls
+        is_tc = _is_tensorclass(cls)
+        if is_tc:
+            # Hold the class, as in memory, so that a pickle of the result
+            # names it by reference rather than by a string to look up
+            consolidated["metadata"]["cls"] = cls
         result = cls._from_dict_validated(d, **cls_metadata)
         if is_locked:
             result = result.lock_()
-        if _is_tensorclass(cls):
-            result._tensordict._consolidated = consolidated
-        else:
-            result._consolidated = consolidated
+        holder = result._tensordict if is_tc else result
+        holder._consolidated = consolidated
+        if non_tensor:
+            # The entries of an unlocked copy have no lock parents: link each
+            # one to the tensordict that holds its record, so that a write
+            # through the entry (entry.data = ..., update_) marks that record
+            # stale (see _mark_consolidated_holder_stale in tensorclass.py).
+            # A weak reference, so that an entry does not keep the storage.
+            holder_ref = weakref.ref(holder)
+            for key in non_tensor:
+                d[key].__dict__["_consolidated_holder"] = holder_ref
         return result
 
     result = from_metadata()
