@@ -1359,6 +1359,19 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
             return self._param_td._propagate_unlock()
         return []
 
+    # Override: mirrors _propagate_unlock, which skips a kept content lock.
+    def _unlock_dry_run(self, unlocked: dict, checked: list) -> bool:
+        if type(self)._propagate_unlock is not TensorDictParams._propagate_unlock:
+            return False
+        if self._lock_content:
+            return True
+        param_td = self._param_td
+        checked.append(param_td)
+        if id(param_td) in unlocked:
+            return True
+        unlocked[id(param_td)] = param_td
+        return param_td._unlock_dry_run(unlocked, checked)
+
     @property
     def data(self) -> Self:
         return self._param_td._data()

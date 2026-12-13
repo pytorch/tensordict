@@ -6351,6 +6351,18 @@ class LazyStackedTensorDict(TensorDictBase):
         sub_tds = [item for value in sub_tds.values() for item in value]
         return sub_tds
 
+    # Override: mirrors _propagate_unlock, which walks the members.
+    def _unlock_dry_run(self, unlocked: dict, checked: list) -> bool:
+        if type(self)._propagate_unlock is not LazyStackedTensorDict._propagate_unlock:
+            return False
+        for child in self.tensordicts:
+            if id(child) not in unlocked:
+                unlocked[id(child)] = child
+                if not child._unlock_dry_run(unlocked, checked):
+                    return False
+            checked.append(child)
+        return True
+
     # Override: adds the exclusive fields and the stack dim.
     def _repr_parts(self) -> list[str]:
         fields = _td_fields(self)
