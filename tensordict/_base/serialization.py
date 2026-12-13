@@ -202,6 +202,11 @@ def _rebase_memmap_paths(data, old: Path, new: Path) -> None:
 # entries at once.
 _MEMMAP_WALK_KIND: dict[type, tuple[int, object]] = {}
 _MEMMAP_WALK_LEAVES: set[type] = set()
+# TensorDict and LazyStackedTensorDict themselves, set at import: the walk
+# gives them their kind without the memo, so a _memmap_ assigned to these two
+# classes after import is not seen.
+_WALK_EXACT_TD: type | None = None
+_WALK_EXACT_LAZY: type | None = None
 (
     _WALK_STOP,
     _WALK_REFUSED,
@@ -265,6 +270,9 @@ def _seed_memmap_walk_kinds() -> None:
     from tensordict.tensorclass import MetaData, NonTensorData, NonTensorStack
     from tensordict.typedtensordict import TypedTensorDict
 
+    global _WALK_EXACT_TD, _WALK_EXACT_LAZY
+    _WALK_EXACT_TD = TensorDict
+    _WALK_EXACT_LAZY = LazyStackedTensorDict
     for cls in (
         torch.Tensor,
         torch.nn.Parameter,
@@ -1957,11 +1965,17 @@ class _Serialization:
             # memoized, the walk makes no call per leaf.
             walk_kind = _MEMMAP_WALK_KIND
             leaves = _MEMMAP_WALK_LEAVES
+            exact_td = _WALK_EXACT_TD
+            exact_lazy = _WALK_EXACT_LAZY
             nodes = [self]
             seen = {}
             for node in nodes:
                 cls = type(node)
-                if cls in walk_kind:
+                if cls is exact_td:
+                    kind = _WALK_ENTRIES
+                elif cls is exact_lazy:
+                    kind = _WALK_MEMBERS
+                elif cls in walk_kind:
                     kind, memmap_impl = walk_kind[cls]
                     if memmap_impl is not cls._memmap_:
                         kind = _memmap_walk_kind(cls)
