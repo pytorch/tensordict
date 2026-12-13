@@ -2425,6 +2425,111 @@ class TestGeneric:
             assert result["b"].names == ["x", "y"]
             assert result.is_consolidated()
 
+    @pytest.mark.parametrize(
+        "kind",
+        [
+            "dense",
+            "dense_inplace",
+            pytest.param(
+                "lazy",
+                marks=pytest.mark.xfail(
+                    strict=True,
+                    raises=AssertionError,
+                    reason="#3860: lazy stacks keep the old names in their copies",
+                ),
+            ),
+            "tensorclass",
+        ],
+    )
+    @pytest.mark.parametrize("op", ["rename_", "refine_names"])
+    def test_consolidated_names_serialized(self, kind, op):
+        # #3860: rename_ and refine_names left the names in the metadata of
+        # consolidate() as they were, so pickle and torch.save gave back the
+        # old names
+        if kind == "lazy":
+            td = LazyStackedTensorDict(
+                *[
+                    TensorDict(
+                        a=torch.zeros(3),
+                        b={"c": torch.zeros(3, 4)},
+                        batch_size=[3],
+                        device="cpu",
+                    )
+                    for _ in range(2)
+                ],
+                stack_dim=0,
+            )
+        elif kind == "tensorclass":
+            td = _LazyStackPoint(x=torch.zeros(2, 3), batch_size=[2], device="cpu")
+        else:
+            td = TensorDict(
+                a=torch.zeros(2, 3),
+                b={"c": torch.zeros(2, 3, 4)},
+                d="a string",
+                batch_size=[2],
+                device="cpu",
+            )
+        td = td.consolidate(inplace=kind == "dense_inplace")
+        names = ["x", "y"][: td.batch_dims]
+        getattr(td, op)(*names)
+        assert td.names == names
+        buffer = io.BytesIO()
+        torch.save(td, buffer)
+        buffer.seek(0)
+        for result in (
+            pickle.loads(pickle.dumps(td)),
+            torch.load(buffer, weights_only=False),
+        ):
+            assert type(result) is type(td)
+            assert result.names == names
+            assert result.device == td.device
+            if kind != "tensorclass":
+                assert result["b"].names == td["b"].names
+
+    @pytest.mark.parametrize("op", ["rename_", "refine_names"])
+    def test_consolidated_names_record_mismatch(self, op):
+        # #3860: after a member is popped by hand from the tensordicts of an
+        # unpickled consolidated lazy stack, the record lists a member that is
+        # gone: rename_ and refine_names leave it as it is and return
+        td = LazyStackedTensorDict(
+            *[
+                TensorDict(
+                    x=torch.zeros(2),
+                    sub=TensorDict(y=torch.zeros(2), batch_size=[2]),
+                    batch_size=[2],
+                    device="cpu",
+                )
+                for _ in range(2)
+            ],
+            stack_dim=0,
+        )
+        td = pickle.loads(pickle.dumps(td.consolidate()))
+        td.tensordicts.pop()
+        assert getattr(td, op)("b", "c") is td
+        assert td.names == ["b", "c"]
+
+    @pytest.mark.parametrize("op", ["rename_", "refine_names"])
+    def test_consolidated_names_dense_root_with_lazy_stack(self, op):
+        # #3860: a raw edit of a lazy stack's tensordicts does not mark the
+        # record stale, so rename_ and refine_names leave a record that holds
+        # a lazy stack as it is: the copies stay as consistent as on main
+        td = TensorDict(
+            a=torch.zeros(2, 3),
+            ls=LazyStackedTensorDict(
+                *[TensorDict(x=torch.zeros(2), batch_size=[2]) for _ in range(3)],
+                stack_dim=1,
+            ),
+            batch_size=[2],
+            device="cpu",
+        ).consolidate()
+        assert getattr(td, op)("b") is td
+        assert td.names == ["b"]
+        for result in (pickle.loads(pickle.dumps(td)),):
+            assert result.batch_size == td.batch_size
+            assert result["ls"].batch_size == td["ls"].batch_size
+            assert len(result["ls"].tensordicts) == 3
+            result.apply(lambda x: x + 1)
+
     def test_consolidated_nested_batch_size_consolidate_again(self):
         td = TensorDict(
             a=torch.zeros(2, 3), b={"c": torch.ones(2, 3, 4)}, batch_size=[2]
