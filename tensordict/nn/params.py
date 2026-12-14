@@ -4,6 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 from __future__ import annotations
 
+import builtins
 import collections
 import functools
 import inspect
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import (
     Any,
     Callable,
+    cast,
     Iterator,
     List,
     OrderedDict,
@@ -42,6 +44,7 @@ from tensordict.base import (
     _register_tensor_class,
     _SELF_NESTING_ERROR,
     _SetMissingEntryError,
+    BEST_ATTEMPT_INPLACE,
     CompatibleType,
     NO_DEFAULT,
     T,
@@ -185,8 +188,11 @@ class _unlock_and_set:
 
     def __call__(self, func):
         name = func.__name__
-        # p["x"] = p would write p into the tensordict that p wraps
-        check_self = name in ("__setitem__", "set")
+        # p["x"] = p would write p into the tensordict that p wraps. The name,
+        # not a second flag: Dynamo guards each closure value that a call reads.
+        check_self = name if name in ("__setitem__", "set") else None
+        # writes that a locked content takes in place, as a locked TensorDict
+        writes = name in ("set", "_set_str", "_set_tuple")
         # computed once: building it on every call cost more with each parameter
         signature = inspect.signature(func) if self.only_for_kwargs else None
 
@@ -204,18 +210,41 @@ class _unlock_and_set:
                         meth = getattr(_self._param_td, name)
                         out = meth(*args, **kwargs)
                         return out
+            locked = _self.is_locked
             if check_self:
+                if check_self == "set" and locked:
+                    # set(key, item, inplace) takes inplace positionally too,
+                    # which @_lock_blocked does not read
+                    inplace = args[2] if len(args) > 2 else kwargs.get("inplace", False)
+                    if not inplace and not kwargs.get("ignore_lock", False):
+                        raise RuntimeError(_LOCK_ERROR)
                 value = args[1] if len(args) > 1 else kwargs.get("item")
                 if value is _self:
                     key = args[0] if args else kwargs.get("key")
                     raise ValueError(_SELF_NESTING_ERROR.format(key))
+            if locked and writes:
+                if check_self != "set":
+                    inplace = kwargs.get("inplace", False)
+                if (
+                    (inplace is True or inplace is BEST_ATTEMPT_INPLACE)
+                    and _self._param_td.is_locked
+                    and not kwargs.get("ignore_lock", False)
+                ):
+                    # An in-place write: the locked content writes an existing
+                    # entry and refuses a new one, as a locked TensorDict does.
+                    # The value is only copied, so it is not made a Parameter,
+                    # which would not compile (#2791).
+                    out = getattr(_self._param_td, name)(*args, **kwargs)
+                    if out is _self._param_td:
+                        return _self
+                    return out
             if not _self.no_convert:
                 args = tree_map(_maybe_make_param, args)
                 kwargs = tree_map(_maybe_make_param, kwargs)
             else:
                 args = tree_map(_maybe_make_param_or_buffer, args)
                 kwargs = tree_map(_maybe_make_param_or_buffer, kwargs)
-            if _self.is_locked:
+            if locked:
                 # if the root (TensorDictParams) is locked, we still want to raise an exception
                 raise RuntimeError(_LOCK_ERROR)
             with (
@@ -741,7 +770,8 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         if self.__dict__.get("_leaf_counts") is None:
             self.__dict__["_leaf_counts"] = other.__dict__.get("_leaf_counts")
 
-    def _added_names(self) -> set[str] | None:
+    # builtins.set: in the class body, set is TensorDictParams.set
+    def _added_names(self) -> builtins.set[str] | None:
         # The names that register_parameter, register_buffer and attribute
         # assignment added since _reset_params registered the leaves. The
         # registries keep insertion order and _reset_params fills them with
@@ -856,9 +886,9 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         value: Any,
     ) -> None: ...
 
-    @_lock_blocked
+    # Not @_lock_blocked: _unlock_and_set makes its check.
     @_unlock_and_set
-    def set(
+    def set(  # ty: ignore[invalid-attribute-override]  # _unlock_and_set returns the wrapped method
         self,
         key: NestedKey,
         item: CompatibleType,
@@ -888,6 +918,23 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
     ) -> TensorDictBase:
         if ignore_lock and ignore_lock is not _UPDATE_IGNORE_LOCK_WARNED:
             _warn_update_ignore_lock(stacklevel=3)
+        # inplace first: an update that is not in place reads no lock flag
+        if inplace and self._is_locked and not ignore_lock and self._param_td.is_locked:
+            # The content is part of the locked graph and cannot be unlocked:
+            # write in place through it, as a locked TensorDict does. The
+            # entries stay the same tensors, so they need no new registration.
+            TensorDictBase.update(
+                self,
+                input_dict_or_td,
+                clone=clone,
+                inplace=inplace,
+                keys_to_update=keys_to_update,
+                non_blocking=non_blocking,
+                is_leaf=is_leaf,
+                update_batch_size=update_batch_size,
+                **kwargs,
+            )
+            return self
         # Not ``with self._param_td.unlock_()``: Dynamo cannot enter a
         # tensordict passed into the compiled region as a context manager.
         relock = self._param_td.is_locked
@@ -1657,7 +1704,8 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
                 continue
             if keys is None:
                 keys = self._leaf_keys()
-                data = self.data
+                # data is a TensorDict, though the property's hint says Self
+                data = cast(TensorDictBase, self.data)
                 state_dict = dict(state_dict)
             if val is None:
                 del state_dict[prefix + name]

@@ -4615,6 +4615,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # its _SOURCE_MAY_CHANGE sentinel would unpickle as another object
             # and read as True
             "_source_holds_lock",
+            # the vmap level that marks a lazy stack (#3594, #3621): the copy
+            # is read after that vmap returns, or in another process
+            "_vmap_mark",
         ):
             result.pop(key, None)
         return result

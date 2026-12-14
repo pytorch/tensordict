@@ -2353,6 +2353,11 @@ class TensorDict(TensorDictBase):
         existsok,
         robust_key,
     ) -> Self:
+        top_level_save = (
+            _TOP_LEVEL_SAVE.get() if inplace and executor is not None else None
+        )
+        if top_level_save is not None:
+            top_level_save.wait_inplace(self)
         for key, value in self.items():
             if _is_unbatched(value):
                 # the leaf would be written and loaded back as a plain tensor
@@ -2384,6 +2389,11 @@ class TensorDict(TensorDictBase):
             dest._is_memmap = True
             dest._is_shared = False  # since they are mutually exclusive
 
+        own_futures = (
+            []
+            if top_level_save is not None and top_level_save.inplace_futures is not None
+            else None
+        )
         for key, value in self.items():
             type_value = type(value)
             if _is_tensor_collection(type_value):
@@ -2441,24 +2451,28 @@ class TensorDict(TensorDictBase):
                         _warn_if_existing_file_smaller(
                             value, key, _memmap_filename(prefix, key, robust_key)
                         )
-                    futures.append(
-                        executor.submit(
-                            _populate_memmap,
-                            dest=dest,
-                            value=value,
-                            key=key,
-                            copy_existing=copy_existing,
-                            prefix=prefix,
-                            like=like,
-                            existsok=existsok,
-                            robust_key=robust_key,
-                            warn_existing_size=False,
-                        )
+                    fut = executor.submit(
+                        _populate_memmap,
+                        dest=dest,
+                        value=value,
+                        key=key,
+                        copy_existing=copy_existing,
+                        prefix=prefix,
+                        like=like,
+                        existsok=existsok,
+                        robust_key=robust_key,
+                        warn_existing_size=False,
                     )
+                    futures.append(fut)
+                    if own_futures is not None:
+                        own_futures.append(fut)
                 if prefix is not None:
                     _update_metadata(
                         metadata=metadata, key=key, value=value, is_collection=False
                     )
+
+        if top_level_save is not None and own_futures:
+            top_level_save.record_inplace(self, own_futures)
 
         if prefix is not None:
             if executor is None:

@@ -2181,6 +2181,106 @@ class TestAtomicSaveClaims:
         assert (loaded == self._td(1.0)).all()
 
 
+@pytest.mark.parametrize(
+    "num_threads,return_early", [(0, False), (2, False), (2, True)]
+)
+@pytest.mark.parametrize("holder", ["siblings", "nested", "lazy_stack", "tensorclass"])
+def test_memmap_inplace_shared_subtd_raises(
+    tmp_path, num_threads, return_early, holder
+):
+    # #3905: memmap_ with threads must raise consistently like num_threads=0
+    # when the same tensordict is visited under more than one key.
+    for i in range(20):
+        s = TensorDict(c=torch.ones(1))
+        if holder == "siblings":
+            td = TensorDict(a=s, b=s)
+        elif holder == "nested":
+            td = TensorDict(a=s, b=TensorDict(d=s))
+        elif holder == "lazy_stack":
+            td = LazyStackedTensorDict.lazy_stack([s, s])
+        else:
+            tc = _AtomicTC(x=torch.ones(1), batch_size=[])
+            td = TensorDict(a=tc, b=tc)
+        prefix = tmp_path / f"{holder}_{i}"
+        with pytest.raises(RuntimeError, match="already has a file associated"):
+            out = td.memmap_(prefix, num_threads=num_threads, return_early=return_early)
+            if return_early:
+                out.result()
+
+
+@_posix_only
+@pytest.mark.parametrize("num_threads", [0, 2])
+def test_memmap_inplace_shared_subtd_atomic_raises(tmp_path, num_threads):
+    # #3905: atomic=True with threads must raise and remove the temp directory.
+    for i in range(10):
+        s = TensorDict(c=torch.ones(1))
+        td = TensorDict(a=s, b=s)
+        run_dir = tmp_path / f"run_{i}"
+        run_dir.mkdir()
+        with pytest.raises(RuntimeError, match="already has a file associated"):
+            td.memmap_(run_dir / "ckpt", num_threads=num_threads, atomic=True)
+        assert os.listdir(run_dir) == []
+
+
+@pytest.mark.parametrize(
+    "num_threads,return_early", [(0, False), (2, False), (2, True)]
+)
+def test_memmap_inplace_shared_subtd_copy_existing(tmp_path, num_threads, return_early):
+    # #3905: with copy_existing=True, repeated in-place visits must complete in
+    # traversal order so the shared leaf deterministically maps the last path.
+    for i in range(20):
+        s = TensorDict(c=torch.ones(16))
+        td = TensorDict(a=s, b=s, e=s)
+        prefix = tmp_path / f"ce_{i}"
+        out = td.memmap_(
+            prefix,
+            copy_existing=True,
+            num_threads=num_threads,
+            return_early=return_early,
+        )
+        if return_early:
+            out = out.result()
+        assert out is td
+        assert Path(s["c"].filename).resolve() == (prefix / "e" / "c.memmap").resolve()
+        loaded = TensorDict.load_memmap(prefix)
+        for key in ("a", "b", "e"):
+            assert (loaded[key, "c"] == 1).all()
+
+
+def test_memmap_inplace_shared_subtd_non_conflicting(tmp_path):
+    # Anonymous memmap_, empty shared sub-td, shared leaf tensor, and
+    # non-inplace memmap all succeed with threads as they do with num_threads=0.
+    s_anon = TensorDict(c=torch.ones(4))
+    TensorDict(a=s_anon, b=s_anon).memmap_(None, num_threads=2)
+    assert s_anon["c"]._filename is None
+    assert (s_anon["c"] == 1).all()
+
+    s_empty = TensorDict()
+    TensorDict(a=s_empty, b=s_empty).memmap_(tmp_path / "empty", num_threads=2)
+
+    x = torch.ones(4)
+    td_leaf = TensorDict(a=x, b=x).memmap_(tmp_path / "leaf", num_threads=2)
+    assert (
+        Path(td_leaf["a"].filename).resolve()
+        == (tmp_path / "leaf" / "a.memmap").resolve()
+    )
+    assert (
+        Path(td_leaf["b"].filename).resolve()
+        == (tmp_path / "leaf" / "b.memmap").resolve()
+    )
+
+    s_ni = TensorDict(c=torch.ones(4))
+    out_ni = TensorDict(a=s_ni, b=s_ni).memmap(tmp_path / "noninplace", num_threads=2)
+    assert (
+        Path(out_ni["a", "c"].filename).resolve()
+        == (tmp_path / "noninplace" / "a" / "c.memmap").resolve()
+    )
+    assert (
+        Path(out_ni["b", "c"].filename).resolve()
+        == (tmp_path / "noninplace" / "b" / "c.memmap").resolve()
+    )
+
+
 if __name__ == "__main__":
     args, unknown = argparse.ArgumentParser().parse_known_args()
     pytest.main([__file__, "--capture", "no", "--exitfirst"] + unknown)

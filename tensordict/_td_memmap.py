@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextvars
 import json
 import os
@@ -54,19 +55,27 @@ _LOAD_COMPLETED_SAVE: contextvars.ContextVar[str | None] = contextvars.ContextVa
 
 
 class _TopLevelSave:
-    """The id of a top-level save, created when a lazy stack finds stale members.
+    """State shared across a top-level memmap save.
 
-    A threaded out-of-place save also lists the tensordicts it fills, with the
-    keys of their sources, and the tensordicts it builds around them, with no
-    keys: the threads insert the leaves in the order they finish, and
-    :func:`_complete_save` puts the keys back in order and erases the lock
+    ``save_id`` is created when a lazy stack finds stale members (#3579).
+    ``inplace_futures`` maps ``id(td)`` to ``(td, futures)`` for each
+    :class:`~tensordict.TensorDict` whose leaf writes were queued in place, so
+    a later visit to the same object waits for those writes before reading its
+    leaves again (#3905).
+    ``key_orders`` lists the tensordicts that a threaded out-of-place save
+    fills, with the keys of their sources, and the tensordicts it builds around
+    them, with no keys: the threads insert the leaves in the order they finish,
+    and :func:`_complete_save` puts the keys back in order and erases the lock
     caches (#3909).
     """
 
-    __slots__ = ("save_id", "key_orders")
+    __slots__ = ("save_id", "inplace_futures", "key_orders")
 
-    def __init__(self):
-        self.save_id = None
+    def __init__(self, *, track_inplace: bool = False):
+        self.save_id: str | None = None
+        self.inplace_futures: (
+            dict[int, tuple[object, list[concurrent.futures.Future]]] | None
+        ) = {} if track_inplace else None
         self.key_orders = []
 
     def lazy_stack_id(self) -> str:
@@ -74,16 +83,27 @@ class _TopLevelSave:
             self.save_id = uuid.uuid4().hex
         return self.save_id
 
+    def wait_inplace(self, td) -> None:
+        if self.inplace_futures is None:
+            return
+        prev = self.inplace_futures.get(id(td))
+        if prev is not None:
+            concurrent.futures.wait(prev[1])
+
+    def record_inplace(self, td, futures: list) -> None:
+        if self.inplace_futures is not None and futures:
+            self.inplace_futures[id(td)] = (td, futures)
+
 
 def _memmap_top_level(td, prefix, **kwargs):
     """Calls ``td._memmap_`` for a top-level save, and returns its result and its save.
 
     Pass the save to :func:`_complete_save` once the files are written.
     """
+    track_inplace = bool(kwargs.get("inplace")) and kwargs.get("executor") is not None
     save = (
-        _TopLevelSave()
-        if prefix is not None
-        or (kwargs["executor"] is not None and not kwargs["inplace"])
+        _TopLevelSave(track_inplace=track_inplace)
+        if prefix is not None or kwargs.get("executor") is not None
         else None
     )
     token = _TOP_LEVEL_SAVE.set(save)
@@ -91,6 +111,8 @@ def _memmap_top_level(td, prefix, **kwargs):
         result = td._memmap_(prefix=prefix, **kwargs)
     finally:
         _TOP_LEVEL_SAVE.reset(token)
+        if save is not None:
+            save.inplace_futures = None
     return result, save
 
 
