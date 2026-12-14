@@ -4965,7 +4965,8 @@ def _setitem(self, item: NestedKey, value: Any) -> None:
                 f"or set({item!r}, value)."
             )
 
-    if istuple and len(item) == 1:
+    if istuple and len(item) == 1 and not isinstance(item[0], tuple):
+        # a 1-tuple of a tuple stays as is (#3632)
         return _setitem(self, item[0], value)
     if (
         (

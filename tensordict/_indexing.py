@@ -107,10 +107,10 @@ def _read_element(element):
     * ``_MASK``: a boolean mask with one or more dims;
     * ``_BOOL``: a scalar bool, which torch reads as a 0-d mask.
 
-    The returned element is the given one, except that a list of bools or a
-    nested list is returned as a tensor and a uint8 tensor as a boolean mask,
-    as torch reads them. A NumPy bool scalar raises an ``IndexError``, as in
-    torch with NumPy 2.3 and later.
+    The returned element is the given one, except that a tuple is read as a
+    list, a list of bools or a nested list is returned as a tensor and a uint8
+    tensor as a boolean mask, as torch reads them. A NumPy bool scalar raises
+    an ``IndexError``, as in torch with NumPy 2.3 and later.
     """
     # The slice is read first, and Ellipsis by its type: under torch.compile,
     # an ``is`` test on a slice fixes the bounds that it holds.
@@ -120,6 +120,9 @@ def _read_element(element):
         return _NONE, 0, element
     if type(element) is EllipsisType:
         return _ELLIPSIS, 0, element
+    if type(element) is int:
+        # read first, so that the test for tuples below costs the ints nothing
+        return _INT, 1, element
     if isinstance(element, bool):
         return _BOOL, 0, element
     if isinstance(element, np.bool_):
@@ -145,6 +148,10 @@ def _read_element(element):
         is_mask = element.dtype == torch.bool
     elif isinstance(element, np.ndarray):
         is_mask = element.dtype == np.dtype("bool")
+    elif isinstance(element, tuple):
+        # torch reads a tuple in an index as a list, and the tuples in it as
+        # lists
+        return _read_element([list(e) if isinstance(e, tuple) else e for e in element])
     else:
         # an int, or anything else that torch reads as one
         return _INT, 1, element

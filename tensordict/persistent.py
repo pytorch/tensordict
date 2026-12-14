@@ -2242,7 +2242,17 @@ class PersistentTensorDict(
     @classmethod
     def _process_index(cls, idx, array=None):
         if isinstance(idx, tuple):
-            return tuple(cls._process_index(_idx, array) for _idx in idx)
+            return tuple(
+                # torch reads a tuple inside the index as a list, and numpy
+                # reads the lists in it as its rows: they stay lists (#3632)
+                tuple(
+                    i if isinstance(i, list) else cls._process_index(i, array)
+                    for i in _idx
+                )
+                if isinstance(_idx, tuple)
+                else cls._process_index(_idx, array)
+                for _idx in idx
+            )
         if isinstance(idx, torch.Tensor):
             return idx.cpu().detach().numpy()
         if isinstance(idx, (range, list)):

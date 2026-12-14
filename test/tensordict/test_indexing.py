@@ -1073,6 +1073,302 @@ class TestStoresMatchDense:
         _check_known_failures(f"{case_name} setitem", failures)
 
 
+@tensorclass
+class _TupleTC:
+    x: torch.Tensor
+    n: TensorDict
+
+
+def _tuple_td():
+    x = torch.arange(60.0).reshape(3, 4, 5)
+    return TensorDict(
+        x=x, n=TensorDict(y=x + 100, batch_size=[3, 4, 5]), batch_size=[3, 4, 5]
+    )
+
+
+def _tuple_td_of_lazy(dim, path=None):
+    x = torch.arange(60.0).reshape(3, 4, 5)
+    inner = TensorDict(y=x + 100, batch_size=[3, 4, 5])
+    return TensorDict(
+        x=x, n=lazy_stack(list(inner.unbind(dim)), dim), batch_size=[3, 4, 5]
+    )
+
+
+def _tuple_lazy(dim, path):
+    return lazy_stack(list(_tuple_td().unbind(dim)), dim)
+
+
+_TUPLE_CONTAINERS = {
+    "TensorDict": lambda path: _tuple_td(),
+    **{
+        f"lazy stack dim {dim}": functools.partial(_tuple_lazy, dim) for dim in range(3)
+    },
+    **{
+        f"TensorDict of lazy stacks dim {dim}": functools.partial(
+            _tuple_td_of_lazy, dim
+        )
+        for dim in range(3)
+    },
+    "memmap": lambda path: _tuple_td().memmap_(path),
+    "shared": lambda path: _tuple_td().share_memory_(),
+    "tensorclass": lambda path: _TupleTC(
+        x=_tuple_td()["x"], n=_tuple_td()["n"], batch_size=[3, 4, 5]
+    ),
+    "TensorDictParams": lambda path: TensorDictParams(_tuple_td(), no_convert=True),
+    "sub-tensordict": lambda path: _tuple_td()._get_sub_tensordict((slice(None),)),
+    "h5": lambda path: _tuple_td().to_h5(path / "td.h5"),
+    "zarr": lambda path: _tuple_td().to_zarr(path / "td.zarr"),
+}
+_S = slice(None)
+# indices with a tuple inside, all of which torch takes for a tensor of shape (3, 4, 5)
+_TUPLE_INDICES = [
+    ((0, 1), _S),
+    (_S, (0, 1)),
+    ((0, 1), (1, 2)),
+    (..., (0, 1)),
+    (((0, 1), (1, 2)), _S),
+    ((True, False, True), _S),
+    ((), _S),
+    ((2,), slice(1, 3)),
+    ((0, 1), None),
+    (None, (0, 1)),
+    ((0, 1), [1, 2]),
+    ((0, 1), torch.tensor([1, 2])),
+    (([0, 1], [1, 2]),),
+    ((-1, -2),),
+]
+
+
+def _as_lists(index):
+    def element(e):
+        return [element(i) for i in e] if isinstance(e, tuple) else e
+
+    return tuple(element(e) for e in index)
+
+
+def _tuple_leaves(obj):
+    td = obj if isinstance(obj, tensordict.base.TensorDictBase) else obj._tensordict
+    return {key: td.get(key) for key in td.keys(True, True)}
+
+
+class TestTupleInIndex:
+    """#3632: a tuple inside an index is read as the list with its elements, as torch does."""
+
+    @staticmethod
+    def _make(name, tmp_path):
+        if name == "h5":
+            pytest.importorskip("h5py")
+        if name == "zarr":
+            pytest.importorskip("zarr", minversion="3")
+        count = itertools.count()
+
+        def make():
+            path = tmp_path / str(next(count))
+            path.mkdir()
+            return _TUPLE_CONTAINERS[name](path)
+
+        return make
+
+    @staticmethod
+    def _calls():
+        def getitem(c, index):
+            return c[index]
+
+        def get_at(c, index):
+            return c.get_at("x", index)
+
+        def setitem_scalar(c, index):
+            c[index] = 7.0
+
+        def setitem(c, index):
+            c[index] = c[_as_lists(index)].apply(lambda t: t + 1000)
+
+        def set_at_(c, index):
+            c.set_at_("x", c.get_at("x", _as_lists(index)) + 1000, index)
+
+        def update_at_(c, index):
+            value = c[_as_lists(index)].apply(lambda t: t + 1000)
+            if not isinstance(value, tensordict.base.TensorDictBase):
+                value = value._tensordict
+            c.update_at_(value, index)
+
+        return [getitem, get_at, setitem_scalar, setitem, set_at_, update_at_]
+
+    @pytest.mark.parametrize("name", list(_TUPLE_CONTAINERS))
+    def test_matches_torch(self, name, tmp_path):
+        # #3632: each container and entry point gives what torch gives for the
+        # same index on the leaves, as for the list form of the index
+        make = self._make(name, tmp_path)
+        dense = {k: v.clone() for k, v in make().to_tensordict().items(True, True)}
+        failures = {}
+        for index, call in itertools.product(_TUPLE_INDICES, self._calls()):
+            case = f"{call.__name__} {index}"
+            try:
+                # the list form: the limits of a container (h5 takes one
+                # advanced index, parameters refuse in-place writes) are
+                # those of the list form too
+                call(make(), _as_lists(index))
+            except Exception:
+                continue
+            container = make()
+            try:
+                with torch.no_grad():
+                    result = call(container, index)
+            except Exception as err:
+                failures[case] = _describe(err)
+                continue
+            if call.__name__ == "getitem":
+                shape = dense["x"][index].shape
+                got = _tuple_leaves(result)
+                if result.batch_size != shape:
+                    failures[case] = f"batch size {tuple(result.batch_size)}"
+                elif any(not torch.equal(got[k], v[index]) for k, v in dense.items()):
+                    failures[case] = "values"
+                continue
+            if call.__name__ == "get_at":
+                if not torch.equal(result, dense["x"][index]):
+                    failures[case] = "values"
+                continue
+            got = _tuple_leaves(container)
+            for key, value in dense.items():
+                expected = value.clone()
+                if call.__name__ == "setitem_scalar":
+                    expected[index] = 7.0
+                elif call.__name__ != "set_at_" or key == "x":
+                    expected[index] = value[index] + 1000
+                if not torch.equal(got[key], expected):
+                    failures[case] = f"values of {key}"
+        assert not failures, failures
+
+    @pytest.mark.parametrize("name", list(_TUPLE_CONTAINERS))
+    def test_as_list_form(self, name, tmp_path):
+        # #3632: a read with a tuple inside the index gives what the list form
+        # gives, lock state and flags included
+        make = self._make(name, tmp_path)
+        container = make()
+        for index in _TUPLE_INDICES:
+            try:
+                expected = container[_as_lists(index)]
+            except Exception:
+                continue
+            result = container[index]
+            assert type(result) is type(expected), index
+            assert result.batch_size == expected.batch_size, index
+            assert result.is_locked == expected.is_locked, index
+            if isinstance(result, tensordict.base.TensorDictBase):
+                assert result._is_shared == expected._is_shared, index
+                assert result._is_memmap == expected._is_memmap, index
+            assert (result == expected).all(), index
+
+    def test_issue_repro(self):
+        # #3632: the forms of the issue
+        x = torch.zeros(3, 4, 5)
+        td = TensorDict(x=x, batch_size=[3, 4, 5])
+        assert td[(0, 1), :].batch_size == (2, 4, 5)
+        assert td[(0, 1), (1, 2)].batch_size == (2, 5)
+        assert td[:, (0, 1)].batch_size == (3, 2, 5)
+        assert td[(0, 1), :].reshape(-1).batch_size == (40,)
+        td[(0, 1), :] = -1.0
+        x[(0, 1), :] = -1.0
+        assert torch.equal(td["x"], x)
+
+    def test_lazy_stack_dim0_write(self):
+        # #3632: a write through a parent and its lazy stack writes the same cells
+        td = _tuple_td_of_lazy(0)
+        td[:, (0, 1)] = -1.0
+        x = torch.arange(60.0).reshape(3, 4, 5)
+        x[:, (0, 1)] = -1.0
+        assert torch.equal(td["x"], x)
+        y = torch.arange(60.0).reshape(3, 4, 5) + 100
+        y[:, (0, 1)] = -1.0
+        assert torch.equal(td["n", "y"], y)
+
+    def test_unchanged(self):
+        # #3632: indices without a tuple inside, and a top-level tuple of ints,
+        # read and write as before
+        td = _tuple_td()
+        x = td["x"].clone()
+        assert torch.equal(td[0, 1]["x"], x[0, 1])
+        assert torch.equal(td[(0,)]["x"], x[0])
+        assert td[[0, 1], :].batch_size == (2, 4, 5)
+        td[[2], 1:3] = 7.0
+        x[[2], 1:3] = 7.0
+        assert torch.equal(td["x"], x)
+
+    def test_write_does_not_warn(self):
+        # #3632: a tuple inside the index of a write is no longer read as
+        # chained indices, which warned
+        td = _tuple_td()
+        x = td["x"].clone()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            td[(2,), 1:3] = 7.0
+        x[(2,), 1:3] = 7.0
+        assert torch.equal(td["x"], x)
+
+    def test_no_batch_dims(self):
+        # #3632: on a tensordict without batch dims, a tuple inside the index
+        # raises as its list form does
+        td = TensorDict(x=torch.tensor(3.0))
+        for index in [((),), (((),),), ((None,),), ((True,),)]:
+            with pytest.raises(Exception) as tuple_form:
+                td[index]
+            with pytest.raises(Exception) as list_form:
+                td[_as_lists(index)]
+            assert tuple_form.type is list_form.type, index
+
+    def test_zarr_scalar_write(self, tmp_path):
+        # #3632: a 2-d index given as a tuple of lists, written with a number
+        pytest.importorskip("zarr", minversion="3")
+        dense = _tuple_td()
+        td = dense.clone().to_zarr(tmp_path / "td.zarr")
+        with warnings.catch_warnings():
+            # zarr reads the index in memory
+            warnings.simplefilter("ignore", UserWarning)
+            td[(([0, 1], [1, 2]),)] = 7.0
+        dense[([[0, 1], [1, 2]],)] = 7.0
+        assert (td.to_tensordict() == dense).all()
+
+    @pytest.mark.parametrize("fullgraph", [True, False])
+    def test_compile(self, fullgraph):
+        # #3632: compiled reads and writes with a tuple inside the index give
+        # what torch gives
+        def read(td):
+            return td[(0, 1), :]
+
+        def read_last(td):
+            return td[:, (0, 2)]
+
+        def write(td):
+            td[(0, 1), :] = 2.0
+            return td
+
+        x = torch.arange(60.0).reshape(3, 4, 5)
+        for f in (read, read_last):
+            compiled = torch.compile(f, fullgraph=fullgraph, backend="eager")
+            result = compiled(_tuple_td())
+            assert result.batch_size == f(x).shape
+            assert torch.equal(result["x"], f(x))
+            assert torch.equal(result["n", "y"], f(x + 100))
+        compiled = torch.compile(write, fullgraph=fullgraph, backend="eager")
+        result = compiled(_tuple_td())
+        assert torch.equal(result["x"], write(x.clone()))
+        assert torch.equal(result["n", "y"], write(x + 100))
+
+    def test_compile_lazy_stack(self):
+        # #3632: a compiled read of a lazy stack with a tuple on its stack dim
+        def read(td):
+            return td[(0, 2), 1]
+
+        lazy = lazy_stack(list(_tuple_td().unbind(0)), 0)
+        expected = read(lazy)
+        result = torch.compile(read, backend="eager")(lazy)
+        assert result.batch_size == (2, 5)
+        assert (result == expected).all()
+        x = torch.arange(60.0).reshape(3, 4, 5)
+        assert torch.equal(result["x"], x[(0, 2), 1])
+
+
 if __name__ == "__main__":
     args, unknown = argparse.ArgumentParser().parse_known_args()
     pytest.main([__file__, "--capture", "no", "--exitfirst"] + unknown)
