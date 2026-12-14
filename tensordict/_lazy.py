@@ -699,6 +699,23 @@ _GATHER = 2  # an advanced index indexes the stack dim
 _STACK_ERROR = "Failed to stack tensors within a tensordict"
 
 
+# Under vmap over the stack dim (#3594, #3621), the hooked copy that vmap runs
+# on records its vmap level in ``_vmap_mark``, and so does every stack that its
+# stack-building methods return (and that theirs return): such a stack has the
+# members' unbatched leaves, so vmap would put the whole batch in each row. The
+# level's exit raises for it (nn/functional_modules.py). The callers test
+# is_dynamo_compiling() before they read the mark, so that compiled calls get no
+# guard on it.
+def _copy_vmap_mark(src, out):
+    if (
+        out is not src
+        and type(out) is LazyStackedTensorDict
+        and not out._is_vmapped
+        and not is_compiling()
+    ):
+        out._vmap_mark = src._vmap_mark
+
+
 def _entry_shapes(td: TensorCollection) -> dict[tuple[str, ...], torch.Size | None]:
     """Returns the shapes of the leaves of the dense copy of ``td`` by key, without stacking them.
 
@@ -1333,6 +1350,7 @@ class LazyStackedTensorDict(TensorDictBase):
     """
 
     _is_vmapped: bool = False
+    _vmap_mark: int | None = None
     _device: torch.device | None = None
 
     @property
@@ -3538,6 +3556,8 @@ class LazyStackedTensorDict(TensorDictBase):
         out._hook_out = hook_out
         out._hook_in = hook_in
         out._is_vmapped = True
+        if not is_compiling():
+            out._vmap_mark = vmap_level
         out._batch_size = torch.Size(
             [dim for i, dim in enumerate(out._batch_size) if i != out.stack_dim]
         )
@@ -3888,6 +3908,8 @@ class LazyStackedTensorDict(TensorDictBase):
         if warning is not None:
             # once the result exists: a call that raises, as before 0.15, warns not
             warnings.warn(warning, FutureWarning, stacklevel=_user_stacklevel())
+        if not is_dynamo_compiling() and self._vmap_mark is not None:
+            _copy_vmap_mark(self, result)
         return result
 
     def _clone(self, recurse: bool = True) -> Self:
@@ -3916,6 +3938,8 @@ class LazyStackedTensorDict(TensorDictBase):
                 stack_dim=self.stack_dim,
                 stack_dim_name=self._td_dim_name,
             )
+        if not is_dynamo_compiling() and self._vmap_mark is not None:
+            _copy_vmap_mark(self, result)
         return result
 
     # Override: the batch size of a lazy stack follows its members.
@@ -4489,6 +4513,8 @@ class LazyStackedTensorDict(TensorDictBase):
                         td.empty(device=device) if r is None else r
                         for td, r in zip(self.tensordicts, results)
                     ]
+                # a stack built into the members of out= is not marked
+                mark = out is None and not is_dynamo_compiling()
                 try:
                     out = type(self)(
                         *results,
@@ -4502,6 +4528,8 @@ class LazyStackedTensorDict(TensorDictBase):
                         f"values. Check that the outputs of apply() are all None or all non-None. "
                         f"Otherwise, please report this bug on tensordict github."
                     ) from e
+                if mark and self._vmap_mark is not None:
+                    _copy_vmap_mark(self, out)
             else:
                 out = None
         else:
@@ -4547,6 +4575,8 @@ class LazyStackedTensorDict(TensorDictBase):
         result = self._new_lazy_unsafe(
             *tensordicts, stack_dim=self.stack_dim, stack_dim_name=self._td_dim_name
         )
+        if not is_dynamo_compiling() and self._vmap_mark is not None:
+            _copy_vmap_mark(self, result)
         return result
 
     # Override: excludes in each member, so a heterogeneous stack stays heterogeneous.
@@ -4563,6 +4593,8 @@ class LazyStackedTensorDict(TensorDictBase):
         result = type(self)(
             *tensordicts, stack_dim=self.stack_dim, stack_dim_name=self._td_dim_name
         )
+        if not is_dynamo_compiling() and self._vmap_mark is not None:
+            _copy_vmap_mark(self, result)
         return result
 
     # Override: writes the part of the value that falls in each member into it,
@@ -4799,7 +4831,10 @@ class LazyStackedTensorDict(TensorDictBase):
                 self_expand.tensordicts, other.unbind(self_expand.stack_dim)
             ):
                 out.append(getattr(td0, op)(td1))
-            return LazyStackedTensorDict.lazy_stack(out, self_expand.stack_dim)
+            result = LazyStackedTensorDict.lazy_stack(out, self_expand.stack_dim)
+            if not is_dynamo_compiling() and self._vmap_mark is not None:
+                _copy_vmap_mark(self, result)
+            return result
         if isinstance(other, (numbers.Number, Tensor)):
             if (
                 isinstance(other, Tensor)
@@ -4816,7 +4851,10 @@ class LazyStackedTensorDict(TensorDictBase):
                 # A number, a 0-dim tensor or a tensor that only broadcasts
                 # against the members goes whole to each member
                 out = [getattr(td, op)(other) for td in self.tensordicts]
-            return LazyStackedTensorDict.lazy_stack(out, self.stack_dim)
+            result = LazyStackedTensorDict.lazy_stack(out, self.stack_dim)
+            if not is_dynamo_compiling() and self._vmap_mark is not None:
+                _copy_vmap_mark(self, result)
+            return result
         if op not in ("__eq__", "__ne__"):
             raise ValueError(f"Incompatible value {type(other)} for op {op}.")
         return default

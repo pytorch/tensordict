@@ -217,6 +217,83 @@ class TestVmap:
         else:
             assert out.shape[out_dim] == x.shape[in_dim]
 
+    @staticmethod
+    def _lazy_rows(n=2):
+        return LazyStackedTensorDict.lazy_stack(
+            [TensorDict({"x": torch.arange(3.0) + 10 * i}) for i in range(n)]
+        )
+
+    @pytest.mark.parametrize(
+        "fn",
+        [
+            lambda td: td.copy(),
+            lambda td: td * 2,
+            lambda td: td.clone().apply(lambda x: x + 1),
+            TensorDictSequential(
+                TensorDictModule(lambda x: x * 2, in_keys=["x"], out_keys=["h"]),
+                inplace="empty",
+            ),
+        ],
+        ids=["copy", "mul", "clone_apply", "seq_inplace_empty"],
+    )
+    def test_vmap_lazy_stack_whole_batch_raises(self, fn):
+        # #3594, #3621: a stack built from the members of the lazy stack that
+        # vmap runs over holds the whole batch in each row; vmap raises for it
+        # instead of returning batch size (2, 2)
+        td = self._lazy_rows()
+        with pytest.raises(RuntimeError, match="whole batch in each row"):
+            vmap(fn)(td)
+        # the input is left as it was
+        assert (td.get("x") == self._lazy_rows().get("x")).all()
+        assert list(td.keys()) == ["x"]
+
+    def test_vmap_lazy_stack_unchanged(self):
+        # #3594, #3621: the calls that vmap gets right over a lazy stack, or
+        # whose stack does not come from the vmapped stack's own methods, keep
+        # their result
+        x = self._lazy_rows().get("x")
+        double = TensorDictModule(lambda x: x * 2, in_keys=["x"], out_keys=["h"])
+
+        # a constant stack is broadcast, as vmap does with any constant
+        const = self._lazy_rows()
+        out = vmap(lambda td: const)(self._lazy_rows())
+        assert isinstance(out, LazyStackedTensorDict)
+        assert out.batch_size == (2, 2)
+        assert (out.get("x") == x.expand(2, 2, 3)).all()
+        # the members restacked by hand are a constant too
+        out = vmap(lambda td: LazyStackedTensorDict.lazy_stack(td.tensordicts))(
+            self._lazy_rows()
+        )
+        assert out.batch_size == (2, 2)
+        assert (out.get("x") == x.expand(2, 2, 3)).all()
+
+        # get and set
+        out = vmap(lambda td: td.set("h", td.get("x") * 2))(self._lazy_rows())
+        assert isinstance(out, LazyStackedTensorDict)
+        assert out.batch_size == (2,)
+        assert (out.get("h") == x * 2).all()
+        assert (vmap(lambda td: td.get("x") * 2)(self._lazy_rows()) == x * 2).all()
+
+        # modules
+        for module in (double, TensorDictSequential(double)):
+            out = vmap(module)(self._lazy_rows())
+            assert isinstance(out, LazyStackedTensorDict)
+            assert out.batch_size == (2,)
+            assert (out.get("h") == x * 2).all()
+
+        # in-place calls write the input
+        for fn in (lambda td: td.mul_(2), lambda td: td.apply_(lambda t: t * 2)):
+            td = self._lazy_rows()
+            out = vmap(fn)(td)
+            assert out.batch_size == (2,)
+            assert (out.get("x") == x * 2).all()
+            assert (td.get("x") == x * 2).all()
+
+        # one member: the whole batch is the row, so vmap does not raise (the
+        # shape is not pinned: it keeps an extra dim of 1)
+        out = vmap(lambda td: td * 2)(self._lazy_rows(1))
+        assert (out.get("x").reshape(1, 3) == x[:1] * 2).all()
+
 
 class TestNativeFunctorch:
     def test_vamp_basic(self):
