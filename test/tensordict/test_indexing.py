@@ -191,6 +191,36 @@ def _expected_names(batch_size, index, names):
     ]
 
 
+_tensor = torch.tensor
+# #3914: lists of three bools that torch reads as the mask [True, False, True]
+_BOOL_TENSOR_LISTS = {
+    "0-d bool": [_tensor(True), _tensor(False), _tensor(True)],
+    "1-element bool": [_tensor([True]), _tensor([False]), _tensor([True])],
+    "python and tensor": [True, _tensor(False), True],
+    "numpy and tensor": [np.True_, _tensor(False), np.True_],
+    "0-d uint8": [_tensor(v, dtype=torch.uint8) for v in (1, 0, 2)],
+    "bool and uint8": [_tensor(True), _tensor(0, dtype=torch.uint8), True],
+}
+_IGNORE_UINT8_MASK_WARNING = pytest.mark.filterwarnings(
+    "ignore:indexing with dtype torch.uint8 is now deprecated:UserWarning"
+)
+
+
+def _bool_tensor_list_index(form, where):
+    """An index of a (3, 4) batch with the list of bools ``form`` in it."""
+    mask = list(_BOOL_TENSOR_LISTS[form])
+    if where == "alone":
+        return (mask,)
+    if where == "first":
+        return mask, slice(None)
+    # the list masks dim 1, of size 4
+    mask.append(_tensor(False))
+    if where == "second":
+        return slice(None), mask
+    # the mask broadcasts with the list of ints of dim 0
+    return [0, 2], mask
+
+
 class TestTensorDictMatchesTorch:
     """A TensorDict gives what torch gives for the same index on a tensor."""
 
@@ -280,6 +310,32 @@ class TestTensorDictMatchesTorch:
                 shown = [n if n is not Ellipsis else "?" for n in expected]
                 failures[case] = f"names {result}, expected {shown}"
         _check_known_failures(f"TensorDict names {batch_size}", failures)
+
+    @_IGNORE_UINT8_MASK_WARNING
+    @pytest.mark.parametrize("form", list(_BOOL_TENSOR_LISTS))
+    @pytest.mark.parametrize("where", ["alone", "first", "second", "with ints"])
+    def test_list_of_bool_tensors(self, form, where):
+        # #3914: torch reads a list of one-element bool or uint8 tensors as a
+        # mask, as it reads a list of bools
+        index = _bool_tensor_list_index(form, where)
+        reference = self._reference((3, 4))
+        expected = reference[index]
+        td = TensorDict(
+            x=reference.clone(), nested={"y": reference.clone()}, batch_size=[3, 4]
+        )
+        result = td[index]
+        assert result.batch_size == expected.shape
+        assert torch.equal(result["x"], expected)
+        assert result["nested"].batch_size == expected.shape
+        written = reference.clone()
+        written[index] = -torch.ones(expected.shape)
+        td[index] = TensorDict(
+            x=-torch.ones(expected.shape),
+            nested={"y": -torch.ones(expected.shape)},
+            batch_size=expected.shape,
+        )
+        assert torch.equal(td["x"], written)
+        assert torch.equal(td["nested", "y"], written)
 
 
 @tensorclass
@@ -958,6 +1014,33 @@ class TestContainersMatchDense:
         result = torch.compile(lambda td: td[lst], backend="eager", fullgraph=True)(td)
         assert result.batch_size == expected.batch_size
         assert (result == expected).all()
+
+    @_IGNORE_UINT8_MASK_WARNING
+    @pytest.mark.parametrize("form", list(_BOOL_TENSOR_LISTS))
+    @pytest.mark.parametrize("where", ["alone", "first", "second", "with ints"])
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    def test_lazy_stack_list_of_bool_tensors(self, form, where, stack_dim):
+        # #3914: a lazy stack reads a list of one-element bool or uint8 tensors
+        # as torch's mask, not as the positions 1, 0, 1 of its members
+        index = _bool_tensor_list_index(form, where)
+        reference = torch.arange(24.0).view(3, 4, 2)
+        expected = reference[index]
+        lazy = lazy_stack(
+            [
+                TensorDict(x=x.clone(), batch_size=x.shape[:-1])
+                for x in reference.unbind(stack_dim)
+            ],
+            stack_dim,
+        )
+        result = lazy[index]
+        assert result.batch_size == expected.shape[:-1]
+        assert torch.equal(result["x"], expected)
+        written = reference.clone()
+        written[index] = -torch.ones(expected.shape)
+        lazy[index] = TensorDict(
+            x=-torch.ones(expected.shape), batch_size=expected.shape[:-1]
+        )
+        assert torch.equal(lazy["x"], written)
 
 
 @functools.cache
