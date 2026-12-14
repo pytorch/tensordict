@@ -705,7 +705,8 @@ _STACK_ERROR = "Failed to stack tensors within a tensordict"
 # members' unbatched leaves, so vmap would put the whole batch in each row. The
 # level's exit raises for it (nn/functional_modules.py). The callers test
 # is_dynamo_compiling() before they read the mark, so that compiled calls get no
-# guard on it.
+# guard on it. The mark is copied only while the vmap that set it (or one
+# inside it) runs, so that a copy made after that vmap returns is not marked.
 def _copy_vmap_mark(src, out):
     if (
         out is not src
@@ -713,7 +714,9 @@ def _copy_vmap_mark(src, out):
         and not out._is_vmapped
         and not is_compiling()
     ):
-        out._vmap_mark = src._vmap_mark
+        level = torch._C._functorch.maybe_current_level()
+        if level is not None and level >= src._vmap_mark:
+            out._vmap_mark = src._vmap_mark
 
 
 def _entry_shapes(td: TensorCollection) -> dict[tuple[str, ...], torch.Size | None]:

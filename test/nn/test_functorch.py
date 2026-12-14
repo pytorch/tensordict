@@ -4,6 +4,8 @@
 # LICENSE file in the root directory of this source tree.
 
 import argparse
+import copy
+import pickle
 import subprocess
 import sys
 import warnings
@@ -293,6 +295,24 @@ class TestVmap:
         # shape is not pinned: it keeps an extra dim of 1)
         out = vmap(lambda td: td * 2)(self._lazy_rows(1))
         assert (out.get("x").reshape(1, 3) == x[:1] * 2).all()
+
+    def test_vmap_lazy_stack_kept_copy_unchanged(self):
+        # #3594, #3621: a copy made of a stack after the vmap that built it has
+        # returned (by a method, deepcopy or pickle) is a constant of a later
+        # vmap, which broadcasts it
+        kept = []
+        vmap(lambda td: (kept.append(td.clone()), td.get("x"))[1])(self._lazy_rows())
+        x = self._lazy_rows().get("x")
+        for copied, expected in (
+            (kept[0].clone(), x),
+            (kept[0] * 2, x * 2),
+            (copy.deepcopy(kept[0]), x),
+            (pickle.loads(pickle.dumps(kept[0])), x),
+        ):
+            out = vmap(lambda t, copied=copied: copied)(torch.zeros(3))
+            assert isinstance(out, LazyStackedTensorDict)
+            assert out.batch_size == (3, 2)
+            assert (out.get("x") == expected.expand(3, 2, 3)).all()
 
 
 class TestNativeFunctorch:
