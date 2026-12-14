@@ -1317,6 +1317,41 @@ class TestTupleInIndex:
                 td[_as_lists(index)]
             assert tuple_form.type is list_form.type, index
 
+    @pytest.mark.parametrize(
+        "inner",
+        [
+            (torch.tensor(True), torch.tensor(False), torch.tensor(True)),
+            (True, torch.tensor(False), True),
+            tuple(torch.tensor(v, dtype=torch.uint8) for v in (1, 0, 1)),
+            (torch.tensor([True]), torch.tensor([False]), torch.tensor([True])),
+        ],
+        ids=["bool", "mixed", "uint8", "bool-1d"],
+    )
+    def test_bool_tensors_keep_reading(self, inner):
+        # #3632: a tuple holding bool or uint8 tensors is not read as its list
+        # form, which does not read them as torch's mask: it reads as before
+        index = (inner,)
+        leaf = torch.arange(24.0).reshape(3, 4, 2)
+        td = TensorDict(a=leaf.clone(), batch_size=[3, 4])
+        if inner[1].ndim == 0:
+            td[index] = -1.0
+            td.set_at_("a", -1.0, index)
+            assert torch.equal(td["a"], leaf)
+        else:
+            with pytest.raises(IndexError):
+                td[index] = -1.0
+        lazy = LazyStackedTensorDict(
+            *[TensorDict(a=leaf[i].clone(), batch_size=[4]) for i in range(3)],
+            stack_dim=0,
+        )
+        with pytest.raises(TypeError, match="Invalid index type"):
+            lazy[index]
+        with pytest.raises(TypeError, match="Invalid index type"):
+            lazy[index] = -1.0
+        with pytest.raises(TypeError, match="Invalid index type"):
+            lazy.set_at_("a", -1.0, index)
+        assert torch.equal(lazy["a"], leaf)
+
     def test_zarr_scalar_write(self, tmp_path):
         # #3632: a 2-d index given as a tuple of lists, written with a number
         pytest.importorskip("zarr", minversion="3")

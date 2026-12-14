@@ -94,6 +94,22 @@ def _entry_index(index):
     return index
 
 
+def _holds_mask_tensor(element) -> bool:
+    """Whether a tuple or list in an index holds a bool or uint8 tensor, at any depth.
+
+    torch reads such tensors in a list as a mask, but tensordict reads a list of
+    them as ints, so a tuple that holds one keeps the reading it had before
+    #3632.
+    """
+    for e in element:
+        if isinstance(e, (tuple, list)):
+            if _holds_mask_tensor(e):
+                return True
+        elif isinstance(e, torch.Tensor) and e.dtype in (torch.bool, torch.uint8):
+            return True
+    return False
+
+
 def _read_element(element):
     """Read an element of an index as torch does.
 
@@ -108,7 +124,7 @@ def _read_element(element):
     * ``_BOOL``: a scalar bool, which torch reads as a 0-d mask.
 
     The returned element is the given one, except that a tuple is read as a
-    list, a list of bools or a nested list is returned as a tensor and a uint8
+    list (unless it holds bool or uint8 tensors), a list of bools or a nested list is returned as a tensor and a uint8
     tensor as a boolean mask, as torch reads them. A NumPy bool scalar raises
     an ``IndexError``, as in torch with NumPy 2.3 and later.
     """
@@ -148,7 +164,7 @@ def _read_element(element):
         is_mask = element.dtype == torch.bool
     elif isinstance(element, np.ndarray):
         is_mask = element.dtype == np.dtype("bool")
-    elif isinstance(element, tuple):
+    elif isinstance(element, tuple) and not _holds_mask_tensor(element):
         # torch reads a tuple in an index as a list, and the tuples in it as
         # lists
         return _read_element([list(e) if isinstance(e, tuple) else e for e in element])

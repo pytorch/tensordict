@@ -29,7 +29,7 @@ from tensordict._base.unsupported import (
     _NoVmap,
 )
 from tensordict._deprecation import deprecated
-from tensordict._indexing import convert_ellipsis_to_idx
+from tensordict._indexing import _holds_mask_tensor, convert_ellipsis_to_idx
 from tensordict._td import (
     _TensorDictKeysView,
     _unravel_key_to_tuple,
@@ -2249,7 +2249,7 @@ class PersistentTensorDict(
                     i if isinstance(i, list) else cls._process_index(i, array)
                     for i in _idx
                 )
-                if isinstance(_idx, tuple)
+                if isinstance(_idx, tuple) and not _holds_mask_tensor(_idx)
                 else cls._process_index(_idx, array)
                 for _idx in idx
             )
