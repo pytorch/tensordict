@@ -62,15 +62,21 @@ class _TopLevelSave:
     :class:`~tensordict.TensorDict` whose leaf writes were queued in place, so
     a later visit to the same object waits for those writes before reading its
     leaves again (#3905).
+    ``key_orders`` lists the tensordicts that a threaded out-of-place save
+    fills, with the keys of their sources, and the tensordicts it builds around
+    them, with no keys: the threads insert the leaves in the order they finish,
+    and :func:`_complete_save` puts the keys back in order and erases the lock
+    caches (#3909).
     """
 
-    __slots__ = ("save_id", "inplace_futures")
+    __slots__ = ("save_id", "inplace_futures", "key_orders")
 
     def __init__(self, *, track_inplace: bool = False):
         self.save_id: str | None = None
         self.inplace_futures: (
             dict[int, tuple[object, list[concurrent.futures.Future]]] | None
         ) = {} if track_inplace else None
+        self.key_orders = []
 
     def lazy_stack_id(self) -> str:
         if self.save_id is None:
@@ -97,7 +103,7 @@ def _memmap_top_level(td, prefix, **kwargs):
     track_inplace = bool(kwargs.get("inplace")) and kwargs.get("executor") is not None
     save = (
         _TopLevelSave(track_inplace=track_inplace)
-        if prefix is not None or track_inplace
+        if prefix is not None or kwargs.get("executor") is not None
         else None
     )
     token = _TOP_LEVEL_SAVE.set(save)
@@ -111,8 +117,24 @@ def _memmap_top_level(td, prefix, **kwargs):
 
 
 def _complete_save(td, prefix, save) -> None:
-    """Records in the top-level meta.json that ``save`` wrote its lazy stacks."""
-    if save is None or save.save_id is None:
+    """Completes a top-level save once its files are written.
+
+    Puts the keys that a threaded save filled back in the order of their
+    sources, erases the lock caches of the tensordicts it built, and records
+    in the top-level meta.json that ``save`` wrote its lazy stacks.
+    """
+    if save is None:
+        return
+    for dest, keys in save.key_orders:
+        if keys:
+            entries = dest._tensordict
+            for key in keys:
+                if key in entries:
+                    entries[key] = entries.pop(key)
+        if dest._cache is not None:
+            # a cache built while the leaves were written keeps their order
+            dest._erase_cache()
+    if save.save_id is None:
         return
     from .utils import _is_tensorclass
 

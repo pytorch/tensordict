@@ -36,7 +36,11 @@ from tensordict._td import (
     NO_DEFAULT,
     TensorDict,
 )
-from tensordict._td_memmap import _format_metadata, _warn_if_reserved_entry_name
+from tensordict._td_memmap import (
+    _format_metadata,
+    _TOP_LEVEL_SAVE,
+    _warn_if_reserved_entry_name,
+)
 from tensordict._tensorcollection import TensorCollection
 from tensordict.base import (
     _default_is_leaf,
@@ -2658,6 +2662,11 @@ class PersistentTensorDict(
                 futures.append(
                     executor.submit(save_metadata, dest, prefix / "meta.json", metadata)
                 )
+        if executor is not None:
+            save = _TOP_LEVEL_SAVE.get()
+            if save is not None:
+                # #3909: the threads insert the leaves in the order they finish
+                save.key_orders.append((dest, list(self.keys())))
         return dest
 
     def _popped_value(self, value):
