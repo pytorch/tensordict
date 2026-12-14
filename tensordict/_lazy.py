@@ -705,8 +705,10 @@ _STACK_ERROR = "Failed to stack tensors within a tensordict"
 # members' unbatched leaves, so vmap would put the whole batch in each row. The
 # level's exit raises for it (nn/functional_modules.py). The callers test
 # is_dynamo_compiling() before they read the mark, so that compiled calls get no
-# guard on it. The mark is copied only while the vmap that set it (or one
-# inside it) runs, so that a copy made after that vmap returns is not marked.
+# guard on it. The mark is copied only while a functorch level at least as deep
+# as the mark is active (the vmap that set it, a transform inside it, or a later
+# one at the same depth), and pickles leave it out, so that a copy made after
+# that vmap returns is not marked.
 def _copy_vmap_mark(src, out):
     if (
         out is not src
