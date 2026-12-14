@@ -2539,8 +2539,8 @@ class LazyStackedTensorDict(TensorDictBase):
                 if type(member) is not int:
                     members = None
                     break
-            # a tuple, torch.Size or str elsewhere in the index is read as an
-            # int (#3632): such an index keeps tolist() too
+            # a str elsewhere in the index is read as an int: such an index
+            # keeps tolist() too
             for kind, element, _ in elements:
                 if kind == _INT and isinstance(element, (tuple, str)):
                     members = None
