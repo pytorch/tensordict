@@ -2441,6 +2441,8 @@ class TensorDict(TensorDictBase):
                         _warn_if_existing_file_smaller(
                             value, key, _memmap_filename(prefix, key, robust_key)
                         )
+                    if not inplace:
+                        dest._tensordict[key] = value
                     futures.append(
                         executor.submit(
                             _populate_memmap,

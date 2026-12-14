@@ -14,11 +14,13 @@ import warnings
 from contextlib import nullcontext
 from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
+from threading import Event
 
 import pytest
 import torch
 from _utils_internal import get_available_devices
 from tensordict import (
+    _td,
     LazyStackedTensorDict,
     NonTensorData,
     NonTensorStack,
@@ -1824,6 +1826,41 @@ class TestNestedTensor:
 
 
 class TestReadWrite:
+    @pytest.mark.parametrize("method", ["memmap", "memmap_like"])
+    @pytest.mark.parametrize("with_prefix", [False, True])
+    @pytest.mark.parametrize("return_early", [False, True])
+    def test_threaded_memmap_preserves_key_order(
+        self, method, with_prefix, return_early, tmp_path, monkeypatch
+    ):
+        td = TensorDict(
+            first=torch.ones(3),
+            nested={"value": torch.full((3,), 2)},
+            last=torch.full((3,), 3),
+            batch_size=[3],
+        )
+        last_written = Event()
+        populate = _td._populate_memmap
+
+        def populate_out_of_order(*, key, **kwargs):
+            if key == "first":
+                assert last_written.wait(TIMEOUT)
+            result = populate(key=key, **kwargs)
+            if key == "last":
+                last_written.set()
+            return result
+
+        monkeypatch.setattr(_td, "_populate_memmap", populate_out_of_order)
+        prefix = tmp_path / "td" if with_prefix else None
+        out = getattr(td, method)(prefix, num_threads=2, return_early=return_early)
+        if return_early:
+            out = out.result()
+
+        assert list(out.keys()) == list(td.keys())
+        assert out.is_memmap()
+        for key in td.keys(include_nested=True, leaves_only=True):
+            expected = torch.zeros_like(td[key]) if method == "memmap_like" else td[key]
+            torch.testing.assert_close(out[key], expected)
+
     @pytest.mark.skipif(_IS_ROOT, reason="root can write to read-only files")
     def test_read_only(self, tmpdir):
         tmpdir = Path(tmpdir)
