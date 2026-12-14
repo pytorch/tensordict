@@ -9514,9 +9514,134 @@ class TestTensorDictParams:
         params = self._params().lock_()
         with pytest.raises(RuntimeError, match="locked"):
             params.update({"q": torch.ones(4)})
-        with pytest.raises(RuntimeError, match="locked"):
-            with torch.no_grad():
-                params.update(params.data * 0, inplace=True)
+        with torch.no_grad():
+            assert params.update(params.data * 0, inplace=True) is params
+        assert (params.data == 0).all()
+
+    @staticmethod
+    def _locked_params(form):
+        # #3899: the ways a TensorDictParams ends up locked. Returns the
+        # params, the tensordict to write through and the key prefix there.
+        content = TensorDict(w=torch.zeros(2), sub=TensorDict(v=torch.zeros(2)))
+        if form == "as_module":
+            module = nn.Module()
+            module.w = nn.Parameter(torch.zeros(2))
+            module.sub = nn.Module()
+            module.sub.v = nn.Parameter(torch.zeros(2))
+            params = TensorDict.from_module(module, as_module=True, lock=True)
+            return params, params, ()
+        params = TensorDictParams(content, lock=form in ("lock=True", "lock=True root"))
+        if form.endswith("root"):
+            return params, TensorDict(a=params).lock_(), ("a",)
+        return params.lock_(), params, ()
+
+    @staticmethod
+    def _write_inplace(target, prefix, route, value):
+        if route == "update":
+            target.update(
+                {(*prefix, "w"): value, (*prefix, "sub", "v"): value}, inplace=True
+            )
+        elif route == "update_nested":
+            source = {"w": value, "sub": {"v": value}}
+            if prefix:
+                source = {"a": source}
+            target.update(source, inplace=True)
+        elif route == "set":
+            target.set((*prefix, "w"), value, inplace=True)
+            target.set((*prefix, "sub", "v"), value, inplace=True)
+        else:
+            target.set((*prefix, "w"), value, True)
+            target.set((*prefix, "sub", "v"), value, True)
+
+    _LOCKED_FORMS = ["lock_", "lock=True", "root", "lock=True root", "as_module"]
+    _INPLACE_ROUTES = ["update", "update_nested", "set", "set_positional"]
+
+    @pytest.mark.parametrize("route", _INPLACE_ROUTES)
+    @pytest.mark.parametrize("form", _LOCKED_FORMS)
+    def test_write_inplace_locked(self, form, route):
+        # #3899: an in-place update or set of existing keys on a locked
+        # TensorDictParams raised a lock error, where a locked TensorDict
+        # writes them.
+        params, target, prefix = self._locked_params(form)
+        leaves = [params["w"], params["sub", "v"]]
+        with torch.no_grad():
+            self._write_inplace(target, prefix, route, torch.ones(2))
+        assert params["w"] is leaves[0]
+        assert params["sub", "v"] is leaves[1]
+        assert all(isinstance(leaf, nn.Parameter) for leaf in leaves)
+        assert all((leaf == 1).all() for leaf in leaves)
+        assert params.is_locked and target.is_locked
+        registered = dict(params.named_parameters())
+        assert registered.keys() == {"w", "sub.v"}
+        assert registered["w"] is leaves[0] and registered["sub.v"] is leaves[1]
+
+    @pytest.mark.parametrize("form", ["root", "lock=True root"])
+    def test_set__locked_root(self, form):
+        # #3899: set_() through a locked root raised a lock error.
+        params, target, prefix = self._locked_params(form)
+        leaf = params["w"]
+        with torch.no_grad():
+            target.set_((*prefix, "w"), torch.ones(2))
+        assert params["w"] is leaf
+        assert (leaf == 1).all()
+
+    @pytest.mark.parametrize("route", _INPLACE_ROUTES)
+    @pytest.mark.parametrize("form", _LOCKED_FORMS)
+    def test_write_inplace_locked_grad(self, form, route):
+        # #3899: with grad on, torch refuses an in-place write into a
+        # Parameter, as for a locked TensorDict, instead of the lock error.
+        params, target, prefix = self._locked_params(form)
+        twin = TensorDict(w=nn.Parameter(torch.zeros(2))).lock_()
+        with pytest.raises(RuntimeError, match="Failed to update") as twin_error:
+            twin.set("w", torch.ones(2), inplace=True)
+        with pytest.raises(type(twin_error.value), match="Failed to update"):
+            self._write_inplace(target, prefix, route, torch.ones(2))
+        assert (params["w"] == 0).all()
+        assert isinstance(params["w"], nn.Parameter)
+        assert params.is_locked and target.is_locked
+
+    @pytest.mark.parametrize("content", ["lock=True", "shared", "memmap"])
+    def test_update_inplace_locked_new_nested_key(self, content):
+        # #3899: with content locked beforehand, an in-place update of a
+        # locked TensorDictParams added a new nested key, as a plain Tensor.
+        # A locked TensorDict refuses it.
+        td = TensorDict(w=torch.zeros(2), sub=TensorDict(v=torch.zeros(2)))
+        if content == "shared":
+            td.share_memory_()
+        elif content == "memmap":
+            td.memmap_()
+        params = TensorDictParams(
+            td, lock=content == "lock=True", no_convert=content == "memmap"
+        ).lock_()
+        with pytest.raises(RuntimeError, match="Cannot modify locked TensorDict"):
+            params.update({"sub": {"z": torch.ones(2)}}, inplace=True)
+        assert ("sub", "z") not in params.keys(True)
+        assert params.is_locked
+
+    @pytest.mark.parametrize("route", ["update", "set"])
+    @pytest.mark.parametrize("form", ["lock_", "lock=True"])
+    def test_write_inplace_locked_compiled(self, form, route):
+        # #3899: a compiled in-place update or set on a locked
+        # TensorDictParams raised a lock error. The write builds no
+        # nn.Parameter, so it compiles without a graph break.
+        params, _, _ = self._locked_params(form)
+        leaf = params["w"]
+
+        def fn(params, value):
+            if route == "update":
+                params.update({"w": value}, inplace=True)
+            else:
+                params.set("w", value, inplace=True)
+            return params["w"] + 0
+
+        with torch.no_grad():
+            result = torch.compile(fn, backend="eager", fullgraph=True)(
+                params, torch.ones(2)
+            )
+        assert (result == 1).all()
+        assert params["w"] is leaf
+        assert (leaf == 1).all()
+        assert params.is_locked
 
     def test_update_update_batch_size(self):
         params = self._params()
