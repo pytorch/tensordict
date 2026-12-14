@@ -14,6 +14,7 @@ import os
 import pathlib
 import pickle
 import re
+import sys
 import threading
 import typing
 import unittest
@@ -10220,6 +10221,158 @@ class TestTensorDictParams:
         for file in files:
             assert list(file.keys(True, True)) == ["y"]
             file.close()
+
+    @staticmethod
+    def _holder_of_params(holder):
+        def params():
+            return TensorDictParams(TensorDict(x=torch.zeros(3)))
+
+        if holder == "td":
+            return TensorDict(a=torch.ones(2), p=params(), z=torch.ones(2))
+        if holder == "nested":
+            return TensorDict(
+                a=torch.ones(2), n=TensorDict(b=torch.ones(1), p=params())
+            )
+        if holder == "lazy":
+            return lazy_stack(
+                [TensorDict(a=torch.ones(2), p=params()) for _ in range(2)]
+            )
+        if holder == "tensorclass":
+
+            @tensorclass
+            class TC:
+                a: torch.Tensor
+                p: TensorDictBase
+
+            return TC(a=torch.ones(2), p=params())
+        if holder == "typed":
+
+            class Typed(TypedTensorDict):
+                a: torch.Tensor
+                p: TensorDictBase
+
+            return Typed(a=torch.ones(2), p=params())
+        net = nn.ModuleDict({"lin": nn.Linear(2, 2), "p": params()})
+        return TensorDict.from_module(net, as_module=False)
+
+    @pytest.mark.parametrize(
+        "holder", ["td", "nested", "lazy", "tensorclass", "typed", "from_module"]
+    )
+    @pytest.mark.parametrize(
+        "kwargs",
+        [None, {}, {"num_threads": 2}, {"atomic": True}],
+        ids=["no_path", "path", "num_threads", "atomic"],
+    )
+    def test_memmap_inplace_holder_raises(self, tmp_path, holder, kwargs):
+        # #3896: memmap_() of a tensordict holding a TensorDictParams raised
+        # an AttributeError part-way, with some leaves already mapped.
+        td = self._holder_of_params(holder)
+
+        def state():
+            leaves = [(k, type(v)) for k, v in td.items(True, True)]
+            return leaves, td.is_memmap(), td.is_locked, td.device
+
+        before = state()
+        with pytest.raises(
+            RuntimeError, match="Cannot build a memmap TensorDict in-place"
+        ):
+            if kwargs is None:
+                td.memmap_()
+            else:
+                td.memmap_(tmp_path / "out", **kwargs)
+        assert state() == before
+        assert before[1] is False
+        assert not any(tmp_path.iterdir())
+
+    def test_memmap_holder_siblings(self, tmp_path):
+        # #3896: the calls that work on a tensordict holding a
+        # TensorDictParams are unchanged.
+        td = self._holder_of_params("td")
+        out = td.memmap(tmp_path / "a")
+        assert out.is_memmap() and type(out["p"]) is TensorDict
+        out = td.memmap_like(tmp_path / "b")
+        assert out.is_memmap() and type(out["p"]) is TensorDict
+        assert not td.is_memmap()
+        td.share_memory_()
+        assert td.is_shared()
+        assert type(td["p"]) is TensorDictParams
+        assert type(td["p", "x"]) is nn.Parameter
+        with pytest.raises(
+            RuntimeError, match="memmap and shared memory are mutually exclusive"
+        ):
+            td.memmap_()
+        net = nn.ModuleDict({"p": TensorDictParams(TensorDict(x=torch.zeros(3)))})
+        with pytest.raises(
+            RuntimeError, match="Cannot build a memmap TensorDict in-place"
+        ):
+            TensorDict.from_module(net, as_module=True).memmap_(tmp_path / "c")
+        assert not (tmp_path / "c").exists()
+
+        # A tensorclass or TypedTensorDict with its own _memmap_ is not walked.
+        @tensorclass
+        class OwnMemmap:
+            p: TensorDictBase
+
+            def _memmap_(self, *args, **kwargs):
+                return self
+
+        class TypedOwnMemmap(TypedTensorDict):
+            p: TensorDictBase
+
+            def _memmap_(self, *args, inplace=True, **kwargs):
+                return self
+
+        for cls in (OwnMemmap, TypedOwnMemmap):
+            holder = cls(p=TensorDictParams(TensorDict(x=torch.zeros(3))))
+            assert type(holder.memmap_(tmp_path / f"{cls.__name__}_top")) is cls
+            holder = cls(p=TensorDictParams(TensorDict(x=torch.zeros(3))))
+            outer = TensorDict(a=torch.ones(2), c=holder)
+            assert outer.memmap_(tmp_path / cls.__name__) is outer
+            assert outer.is_memmap() and type(outer["c"]) is cls
+
+        # A _memmap_ set after the class was first seen is used from then on.
+        class LaterOwnMemmap(TensorDict):
+            pass
+
+        TensorDict(c=LaterOwnMemmap(b=torch.ones(2))).memmap_()
+        LaterOwnMemmap._memmap_ = OwnMemmap._memmap_
+        outer = TensorDict(
+            a=torch.ones(2),
+            c=LaterOwnMemmap(p=TensorDictParams(TensorDict(x=torch.zeros(3)))),
+        )
+        assert outer.memmap_(tmp_path / "later") is outer
+        assert type(outer["c"]) is LaterOwnMemmap
+
+    @pytest.mark.timeout(30)
+    def test_memmap_inplace_cycle_raises(self, tmp_path):
+        # #3896: the check before the write visits each tensordict once, so
+        # a tensordict that holds itself through another one raises at once
+        # instead of growing the walk until it runs out of memory.
+        def cycle(with_params=False):
+            a = TensorDict(x=torch.ones(2))
+            b = TensorDict(y=torch.ones(2))
+            a["b"] = b
+            b["a"] = a
+            if with_params:
+                b["p"] = TensorDictParams(TensorDict(z=torch.zeros(3)))
+            return a
+
+        # Without a TensorDictParams the walk passes and the write recurses
+        # around the cycle. A low recursion limit makes Python raise long
+        # before the C stack runs out, which crashed Python 3.10.
+        old_limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(len(inspect.stack(0)) + 300)
+        try:
+            with pytest.raises(
+                RuntimeError, match="Cannot build a memmap TensorDict in-place"
+            ):
+                cycle(with_params=True).memmap_()
+            with pytest.raises((RecursionError, RuntimeError)):
+                cycle().memmap_()
+            with pytest.raises((RecursionError, RuntimeError)):
+                cycle().memmap_(tmp_path)
+        finally:
+            sys.setrecursionlimit(old_limit)
 
 
 class TestCompositeDist:

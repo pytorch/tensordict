@@ -14,6 +14,7 @@ from tensordict._archive import (
     unpack_memmap,
 )
 from tensordict._arrow import from_arrow, to_arrow
+from tensordict._base.serialization import _seed_memmap_walk_kinds
 from tensordict._base.shape import PackLayout
 from tensordict._lazy import LazyStackedTensorDict
 from tensordict._nestedkey import NestedKey
@@ -110,6 +111,9 @@ from tensordict.utils import (
     unravel_key_to_tuple,
 )
 from torch._C._functorch import is_batchedtensor as _is_batchedtensor
+
+# memmap_ checks the built-in types with no call (#3896).
+_seed_memmap_walk_kinds()
 
 __version__ = None  # type: ignore
 try:
