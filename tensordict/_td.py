@@ -2469,6 +2469,11 @@ class TensorDict(TensorDictBase):
                 )
             else:
                 futures.append(executor.submit(_save_metadata, dest, prefix, metadata))
+        if executor is not None and not inplace:
+            save = _TOP_LEVEL_SAVE.get()
+            if save is not None:
+                # #3909: the threads insert the leaves in the order they finish
+                save.key_orders.append((dest, list(self.keys())))
         dest._is_locked = True
         dest._memmap_prefix = prefix
         return dest
@@ -4219,6 +4224,11 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
         )
         if not inplace:
             result = _SubTensorDict(_source, idx=self.idx)
+            if executor is not None:
+                save = _TOP_LEVEL_SAVE.get()
+                if save is not None:
+                    # #3909: its lock cache is erased once the keys are in order
+                    save.key_orders.append((result, ()))
         else:
             result = self
         return result
@@ -4687,6 +4697,7 @@ from tensordict._td_memmap import (
     _populate_memmap,
     _populate_storage,
     _save_metadata,
+    _TOP_LEVEL_SAVE,
     _update_metadata,
     _warn_if_existing_file_smaller,
 )

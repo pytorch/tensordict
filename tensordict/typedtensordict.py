@@ -15,6 +15,7 @@ import torch
 from tensordict._lazy import LazyStackedTensorDict
 from tensordict._pytree import _register_td_node
 from tensordict._td import _StateFromSource, TensorDict
+from tensordict._td_memmap import _TOP_LEVEL_SAVE
 from tensordict.base import (
     _is_tensor_collection,
     _register_tensor_class,
@@ -1019,7 +1020,13 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
             return self
         if result is None:
             return None
-        return type(self)._wrap_td(result)
+        result = type(self)._wrap_td(result)
+        if kwargs.get("executor") is not None:
+            save = _TOP_LEVEL_SAVE.get()
+            if save is not None:
+                # #3909: its lock cache is erased once the keys are in order
+                save.key_orders.append((result, ()))
+        return result
 
     # Override: an archive written by memmap or memmap_like is reloaded as the
     # source's class at every level; wrap the result, and each nested entry

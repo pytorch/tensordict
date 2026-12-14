@@ -54,12 +54,20 @@ _LOAD_COMPLETED_SAVE: contextvars.ContextVar[str | None] = contextvars.ContextVa
 
 
 class _TopLevelSave:
-    """The id of a top-level save, created when a lazy stack finds stale members."""
+    """The id of a top-level save, created when a lazy stack finds stale members.
 
-    __slots__ = ("save_id",)
+    A threaded out-of-place save also lists the tensordicts it fills, with the
+    keys of their sources, and the tensordicts it builds around them, with no
+    keys: the threads insert the leaves in the order they finish, and
+    :func:`_complete_save` puts the keys back in order and erases the lock
+    caches (#3909).
+    """
+
+    __slots__ = ("save_id", "key_orders")
 
     def __init__(self):
         self.save_id = None
+        self.key_orders = []
 
     def lazy_stack_id(self) -> str:
         if self.save_id is None:
@@ -72,7 +80,12 @@ def _memmap_top_level(td, prefix, **kwargs):
 
     Pass the save to :func:`_complete_save` once the files are written.
     """
-    save = _TopLevelSave() if prefix is not None else None
+    save = (
+        _TopLevelSave()
+        if prefix is not None
+        or (kwargs["executor"] is not None and not kwargs["inplace"])
+        else None
+    )
     token = _TOP_LEVEL_SAVE.set(save)
     try:
         result = td._memmap_(prefix=prefix, **kwargs)
@@ -82,8 +95,24 @@ def _memmap_top_level(td, prefix, **kwargs):
 
 
 def _complete_save(td, prefix, save) -> None:
-    """Records in the top-level meta.json that ``save`` wrote its lazy stacks."""
-    if save is None or save.save_id is None:
+    """Completes a top-level save once its files are written.
+
+    Puts the keys that a threaded save filled back in the order of their
+    sources, erases the lock caches of the tensordicts it built, and records
+    in the top-level meta.json that ``save`` wrote its lazy stacks.
+    """
+    if save is None:
+        return
+    for dest, keys in save.key_orders:
+        if keys:
+            entries = dest._tensordict
+            for key in keys:
+                if key in entries:
+                    entries[key] = entries.pop(key)
+        if dest._cache is not None:
+            # a cache built while the leaves were written keeps their order
+            dest._erase_cache()
+    if save.save_id is None:
         return
     from .utils import _is_tensorclass
 

@@ -3,6 +3,7 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 import argparse
+import concurrent.futures
 import gc
 import io
 import os
@@ -24,6 +25,7 @@ from tensordict import (
     NonTensorStack,
     tensorclass,
     TensorDict,
+    TypedTensorDict,
 )
 from tensordict._base import serialization as td_serialization
 from tensordict.memmap import _is_writable, MemoryMappedTensor
@@ -1219,6 +1221,69 @@ def test_empty_anonymous_td(method, num_threads, batch, tmp_path):
         assert anon[key]._handler is not None
     if method != "memmap_like":
         assert (anon["obs"] == td["obs"]).all()
+
+
+def _key_order_td():
+    return TensorDict(
+        c=torch.zeros(4),
+        nested=TensorDict(e=torch.ones(4), d=torch.zeros(4, 2), batch_size=[4]),
+        a=torch.ones(4, 3),
+        b=torch.arange(4),
+        batch_size=[4],
+    )
+
+
+class _KeyOrderState(TypedTensorDict):
+    c: torch.Tensor
+    nested: TensorDict
+    a: torch.Tensor
+    b: torch.Tensor
+
+
+# #3909: with num_threads > 1, memmap() and memmap_like() returned the keys in
+# the order in which the threads had written the leaves
+@pytest.mark.parametrize("method", ["memmap", "memmap_like"])
+@pytest.mark.parametrize("with_prefix", [False, True])
+@pytest.mark.parametrize("return_early", [False, True])
+def test_memmap_threads_keep_key_order(method, with_prefix, return_early, tmp_path):
+    td = _key_order_td()
+    stack = LazyStackedTensorDict(td[:2].clone(), td[2:].exclude("a").clone())
+    for i in range(20):
+        for data in (td, stack):
+            prefix = tmp_path / f"{i}{type(data).__name__}" if with_prefix else None
+            out = getattr(data, method)(
+                prefix, num_threads=4, return_early=return_early
+            )
+            if return_early:
+                out = out.result()
+            assert list(out.keys(True)) == list(data.keys(True))
+            if data is stack:
+                for member, out_member in zip(data.tensordicts, out.tensordicts):
+                    assert list(out_member.keys(True)) == list(member.keys(True))
+
+
+# #3909: the lists that a locked result caches when it is read before
+# result() take the order of the source once result() has returned
+@pytest.mark.parametrize("method", ["memmap", "memmap_like"])
+@pytest.mark.parametrize("holder", ["td", "lazy_stack", "typed"])
+def test_memmap_threads_key_order_after_cached_read(method, holder):
+    td = _key_order_td()
+    if holder == "lazy_stack":
+        td = LazyStackedTensorDict(td[:2].clone(), td[2:].clone())
+    elif holder == "typed":
+        td = _KeyOrderState.from_tensordict(td)
+    keys = list(td.keys(True, True))
+    flat_keys = list(td.flatten_keys(".").keys())
+    shapes = [value.shape for value in td._values_list(True, True)]
+    for _ in range(20):
+        future = getattr(td, method)(num_threads=4, return_early=True)
+        concurrent.futures.wait(future.futures)
+        future.resulting_td._values_list(True, True)
+        future.resulting_td.flatten_keys(".")
+        out = future.result()
+        assert list(out.keys(True, True)) == keys
+        assert list(out.flatten_keys(".").keys()) == flat_keys
+        assert [value.shape for value in out._values_list(True, True)] == shapes
 
 
 # #3566: the leaf with no elements behaves like the one of a tensordict that is
