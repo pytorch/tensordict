@@ -11,10 +11,12 @@ from typing import Any, Callable
 import torch
 import torch.utils._pytree
 from tensordict._deprecation import deprecated, warn_deprecated_env_var
+from tensordict._lazy import LazyStackedTensorDict
 from tensordict._pytree import PYTREE_REGISTERED_LAZY_TDS, PYTREE_REGISTERED_TDS
 from tensordict.base import is_tensor_collection
 from tensordict.utils import _is_unbatched, _strtobool
 from torch import nn
+from torch.compiler import is_compiling
 from torch.nn.modules.module import _global_parameter_registration_hooks
 from torch.utils._pytree import SUPPORTED_NODES
 
@@ -270,6 +272,19 @@ of dimensionality {_vmap_dim(arg)} so expected in_dim to satisfy
 
     vmap_src._create_batched_inputs = _create_batched_inputs
 
+    def _batched_at(td, vmap_level):
+        # reads the members' own values: values(True, True) on a lazy stack
+        # would stack every leaf
+        if type(td) is LazyStackedTensorDict:
+            return any(_batched_at(member, vmap_level) for member in td.tensordicts)
+        for value in td.values():
+            if isinstance(value, Tensor):
+                if torch._C._functorch.maybe_get_level(value) >= vmap_level:
+                    return True
+            elif is_tensor_collection(value) and _batched_at(value, vmap_level):
+                return True
+        return False
+
     def _unwrap_batched(
         batched_outputs: Any,
         out_dims: int | tuple[int, ...],
@@ -310,6 +325,27 @@ of dimensionality {_vmap_dim(arg)} so expected in_dim to satisfy
                 incompatible_error()
         flat_outputs = []
         for batched_output, out_dim in zip(flat_batched_outputs, flat_out_dims):
+            # #3594, #3621: a stack built by the stack-building methods of the
+            # lazy stack that this level runs over (copy, clone, select,
+            # exclude, empty, arithmetic, apply, comparisons) holds the whole
+            # batch, not one row
+            if (
+                type(batched_output) is LazyStackedTensorDict
+                and batched_output._vmap_mark == vmap_level
+                and not batched_output._is_vmapped
+                and out_dim is not None
+                # one member: the whole batch is the row
+                and batch_size > 1
+                and not is_compiling()
+                and not _batched_at(batched_output, vmap_level)
+            ):
+                raise RuntimeError(
+                    f"vmap({_get_name(func)}): the function returns a lazy stack "
+                    "that holds the whole batch in each row, built by copy(), "
+                    "clone(), select(), arithmetic, apply() or a similar method "
+                    "of the lazy stack that vmap runs over. Call to_tensordict() "
+                    "on the lazy stack before vmap."
+                )
             if _is_unbatched(batched_output):
                 out = batched_output._maybe_remove_batch_dim(
                     _get_name(func),
