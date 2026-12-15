@@ -228,6 +228,27 @@ console_handler.setFormatter(formatter)
 logger.addHandler(console_handler)
 
 
+def _sub_index(tensor: Tensor, idx: IndexType) -> Tensor:
+    """Allows indexing of tensors with nested tuples.
+
+     >>> tensor = torch.arange(24).reshape(2, 3, 4)
+     >>> tuple1, tuple2 = (0, slice(1, None)), (slice(None), 2)
+     >>> sub_tensor1 = tensor[tuple1][tuple2]
+     >>> sub_tensor2 = _sub_index(tensor, (tuple1, tuple2))
+     >>> assert torch.allclose(sub_tensor1, sub_tensor2)
+
+    Args:
+        tensor (Tensor): tensor to be indexed.
+        idx (tuple of indices): indices sequence to be used.
+
+    """
+    if isinstance(idx, tuple) and len(idx) and isinstance(idx[0], tuple):
+        idx0 = idx[0]
+        idx1 = idx[1:]
+        return _sub_index(_sub_index(tensor, idx0), idx1)
+    return tensor[idx]
+
+
 def _copy(self: list[int]) -> list[int]:
     return list(self)
 
