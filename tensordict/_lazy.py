@@ -5290,6 +5290,11 @@ class LazyStackedTensorDict(TensorDictBase):
             results = LazyStackedTensorDict.lazy_stack(
                 results, dim=self.stack_dim, stack_dim_name=self._td_dim_name
             )
+            if executor is not None:
+                save = _TOP_LEVEL_SAVE.get()
+                if save is not None:
+                    # #3909: its lock cache is erased once the keys are in order
+                    save.key_orders.append((results, ()))
         else:
             results = self
             # The leaves leave the consolidated storage
@@ -7332,6 +7337,11 @@ class _CustomOpTensorDict(TensorDictBase):
                 inv_op_kwargs=self.inv_op_kwargs,
                 batch_size=self.batch_size,
             )
+            if executor is not None:
+                save = _TOP_LEVEL_SAVE.get()
+                if save is not None:
+                    # #3909: its lock cache is erased once the keys are in order
+                    save.key_orders.append((dest, ()))
         else:
             dest = self
 
