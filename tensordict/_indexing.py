@@ -53,11 +53,27 @@ _BOOL = 6
 
 
 def _is_list_of_bools(index) -> bool:
-    """Whether ``index`` is a non-empty list of bools (a boolean mask for torch)."""
+    """Whether ``index`` is a non-empty list of bools (a boolean mask for torch).
+
+    The bools may be Python or NumPy bools, or bool or uint8 tensors of one
+    element, which torch reads as bools in a list (#3914).
+    """
     return (
         isinstance(index, list)
         and bool(index)
-        and all(isinstance(elt, (bool, np.bool_)) for elt in index)
+        and all(
+            isinstance(elt, (bool, np.bool_))
+            or (
+                # under torch.compile, an int, constant or input, must not
+                # reach the tensor test: that test would add a guard to a
+                # list of ints, and so would a test of its exact type
+                not isinstance(elt, int)
+                and isinstance(elt, torch.Tensor)
+                and elt.dtype in (torch.bool, torch.uint8)
+                and elt.numel() == 1
+            )
+            for elt in index
+        )
     )
 
 
