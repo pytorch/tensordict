@@ -1327,30 +1327,32 @@ class TestTupleInIndex:
         ],
         ids=["bool", "mixed", "uint8", "bool-1d"],
     )
-    def test_bool_tensors_keep_reading(self, inner):
-        # #3632: a tuple holding bool or uint8 tensors is not read as its list
-        # form, which does not read them as torch's mask: it reads as before
-        index = (inner,)
+    @pytest.mark.parametrize("where", ["alone", "first", "mixed"])
+    @pytest.mark.filterwarnings("ignore:indexing with dtype torch.uint8:UserWarning")
+    def test_bool_tensors_read_as_mask(self, inner, where):
+        # #3632: a tuple holding bool or uint8 tensors reads as its list form,
+        # which torch and tensordict read as a mask (#3914)
+        index = {
+            "alone": (inner,),
+            "first": (inner, slice(None)),
+            "mixed": ((0, 1), inner + (inner[1],)),
+        }[where]
         leaf = torch.arange(24.0).reshape(3, 4, 2)
+        expected = leaf[index]
+        value = -torch.ones(expected.shape)
+        written = leaf.clone()
+        written[index] = value
         td = TensorDict(a=leaf.clone(), batch_size=[3, 4])
-        if inner[1].ndim == 0:
-            td[index] = -1.0
-            td.set_at_("a", -1.0, index)
-            assert torch.equal(td["a"], leaf)
-        else:
-            with pytest.raises(IndexError):
-                td[index] = -1.0
         lazy = LazyStackedTensorDict(
             *[TensorDict(a=leaf[i].clone(), batch_size=[4]) for i in range(3)],
             stack_dim=0,
         )
-        with pytest.raises(TypeError, match="Invalid index type"):
-            lazy[index]
-        with pytest.raises(TypeError, match="Invalid index type"):
-            lazy[index] = -1.0
-        with pytest.raises(TypeError, match="Invalid index type"):
-            lazy.set_at_("a", -1.0, index)
-        assert torch.equal(lazy["a"], leaf)
+        for container in (td, lazy):
+            result = container[index]
+            assert result.batch_size == expected.shape[:-1]
+            assert torch.equal(result["a"], expected)
+            container[index] = TensorDict(a=value, batch_size=expected.shape[:-1])
+            assert torch.equal(container["a"], written)
 
     def test_zarr_scalar_write(self, tmp_path):
         # #3632: a 2-d index given as a tuple of lists, written with a number
@@ -1362,6 +1364,19 @@ class TestTupleInIndex:
             warnings.simplefilter("ignore", UserWarning)
             td[(([0, 1], [1, 2]),)] = 7.0
         dense[([[0, 1], [1, 2]],)] = 7.0
+        assert (td.to_tensordict() == dense).all()
+
+    @pytest.mark.parametrize("backend", ["h5", "zarr"])
+    def test_persistent_bool_tensors_write(self, backend, tmp_path):
+        # #3632: a tuple of bool tensors reaches h5py and zarr as one mask
+        td = self._make(backend, tmp_path)()
+        dense = _tuple_td()
+        index = ((torch.tensor(True), torch.tensor(False), torch.tensor(True)),)
+        with warnings.catch_warnings():
+            # zarr reads the index in memory
+            warnings.simplefilter("ignore", UserWarning)
+            td[index] = -1.0
+        dense[index] = -1.0
         assert (td.to_tensordict() == dense).all()
 
     @pytest.mark.parametrize("fullgraph", [True, False])

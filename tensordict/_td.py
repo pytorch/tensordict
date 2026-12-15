@@ -32,7 +32,6 @@ from tensordict._base.unsupported import _NoShapeOps
 from tensordict._indexing import (
     _entry_index,
     _getitem_batch_size,
-    _holds_mask_tensor,
     convert_ellipsis_to_idx,
 )
 from tensordict._nestedkey import NestedKey
@@ -121,7 +120,6 @@ from tensordict.utils import (
     _STR_DTYPE_TO_DTYPE,
     _StringKeys,
     _StringOnlyDict,
-    _sub_index,
     _unravel_key_to_tuple,
     _user_stacklevel,
     _zip_strict,
@@ -1912,7 +1910,7 @@ class TensorDict(TensorDictBase):
                 isinstance(idx, tuple)
                 and len(idx) == 1
                 # a 1-tuple of a tuple stays as is (#3632)
-                and (not isinstance(idx[0], tuple) or _holds_mask_tensor(idx[0]))
+                and not isinstance(idx[0], tuple)
             ):
                 idx = idx[0]
             dest = tensor_in
@@ -2014,40 +2012,25 @@ class TensorDict(TensorDictBase):
             #     )
             return
 
-        if (
-            isinstance(idx, tuple)
-            and len(idx)
-            and isinstance(idx[0], tuple)
-            # torch reads a tuple inside an index as a list (#3632); one that
-            # holds bool or uint8 tensors keeps the chained reading
-            and _holds_mask_tensor(idx[0])
-        ):
-            warn(
-                "Multiple indexing can lead to unexpected behaviours when "
-                "setting items, for instance `td[idx1][idx2] = other` may "
-                "not write to the desired location if idx1 is a list/tensor."
+        # torch reads a tuple inside an index as a list (#3632)
+        tensor_out = _set_item(
+            tensor_in, idx, value, validated=validated, non_blocking=non_blocking
+        )
+        if tensor_in is not tensor_out:
+            if self._is_shared or self._is_memmap:
+                raise RuntimeError(self._SHARED_INPLACE_ERROR)
+            # this happens only when a NonTensorData becomes a NonTensorStack
+            # so it is legitimate (there is no in-place modification of a tensor
+            # that was expected to happen but didn't).
+            # For this reason we can ignore the locked attribute of the td.
+            self._set_str(
+                key,
+                tensor_out,
+                validated=True,
+                inplace=False,
+                ignore_lock=True,
+                non_blocking=non_blocking,
             )
-            tensor_in = _sub_index(tensor_in, idx)
-            tensor_in.copy_(value, non_blocking=non_blocking)
-        else:
-            tensor_out = _set_item(
-                tensor_in, idx, value, validated=validated, non_blocking=non_blocking
-            )
-            if tensor_in is not tensor_out:
-                if self._is_shared or self._is_memmap:
-                    raise RuntimeError(self._SHARED_INPLACE_ERROR)
-                # this happens only when a NonTensorData becomes a NonTensorStack
-                # so it is legitimate (there is no in-place modification of a tensor
-                # that was expected to happen but didn't).
-                # For this reason we can ignore the locked attribute of the td.
-                self._set_str(
-                    key,
-                    tensor_out,
-                    validated=True,
-                    inplace=False,
-                    ignore_lock=True,
-                    non_blocking=non_blocking,
-                )
 
         return self
 
@@ -3774,26 +3757,9 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
                 non_blocking=non_blocking,
             )
             validated = True
-        if (
-            isinstance(idx, tuple)
-            and len(idx)
-            and isinstance(idx[0], tuple)
-            # torch reads a tuple inside an index as a list (#3632); one that
-            # holds bool or uint8 tensors keeps the chained reading
-            and _holds_mask_tensor(idx[0])
-        ):
-            warn(
-                "Multiple indexing can lead to unexpected behaviours when "
-                "setting items, for instance `td[idx1][idx2] = other` may "
-                "not write to the desired location if idx1 is a list/tensor."
-            )
-            tensor_in = _sub_index(tensor_in, idx)
-            tensor_in.copy_(value)
-            tensor_out = tensor_in
-        else:
-            tensor_out = _set_item(
-                tensor_in, idx, value, validated=validated, non_blocking=non_blocking
-            )
+        tensor_out = _set_item(
+            tensor_in, idx, value, validated=validated, non_blocking=non_blocking
+        )
         # make sure that the value is updated
         self._source._set_at_str(
             key, tensor_out, self.idx, validated=validated, non_blocking=non_blocking

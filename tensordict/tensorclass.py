@@ -54,7 +54,6 @@ import torch
 from tensordict import base as _td_base
 from tensordict._base.serialization import _check_flat_state_dict_keys
 from tensordict._deprecation import deprecated, warn_deprecated
-from tensordict._indexing import _holds_mask_tensor
 from tensordict._lazy import _GATHER, _where_selects_whole, LazyStackedTensorDict
 from tensordict._nestedkey import NestedKey
 from tensordict._pytree import _register_td_node
@@ -4966,11 +4965,7 @@ def _setitem(self, item: NestedKey, value: Any) -> None:
                 f"or set({item!r}, value)."
             )
 
-    if (
-        istuple
-        and len(item) == 1
-        and (not isinstance(item[0], tuple) or _holds_mask_tensor(item[0]))
-    ):
+    if istuple and len(item) == 1 and not isinstance(item[0], tuple):
         # a 1-tuple of a tuple stays as is (#3632)
         return _setitem(self, item[0], value)
     if (

@@ -29,7 +29,7 @@ from tensordict._base.unsupported import (
     _NoVmap,
 )
 from tensordict._deprecation import deprecated
-from tensordict._indexing import _holds_mask_tensor, convert_ellipsis_to_idx
+from tensordict._indexing import convert_ellipsis_to_idx
 from tensordict._td import (
     _TensorDictKeysView,
     _unravel_key_to_tuple,
@@ -1464,6 +1464,17 @@ _BACKENDS: dict[str, Type[_PersistentBackend]] = {
 }
 
 
+def _holds_mask_tensor(element) -> bool:
+    """Whether a tuple or list in an index holds a bool or uint8 tensor, at any depth."""
+    for e in element:
+        if isinstance(e, (tuple, list)):
+            if _holds_mask_tensor(e):
+                return True
+        elif isinstance(e, torch.Tensor) and e.dtype in (torch.bool, torch.uint8):
+            return True
+    return False
+
+
 class PersistentTensorDict(
     _NoShapeOps, _NoVmap, _NoSetNonTensor, _NoSelectExclude, TensorDictBase
 ):
@@ -2243,13 +2254,19 @@ class PersistentTensorDict(
     def _process_index(cls, idx, array=None):
         if isinstance(idx, tuple):
             return tuple(
-                # torch reads a tuple inside the index as a list, and numpy
-                # reads the lists in it as its rows: they stay lists (#3632)
-                tuple(
+                # torch reads a tuple inside the index as a list (#3632). One
+                # that holds bool or uint8 tensors is converted as a whole, as
+                # its list is, so that h5py and zarr get a mask, not one 0-d
+                # array per element
+                cls._process_index(list(_idx), array)
+                if isinstance(_idx, tuple) and _holds_mask_tensor(_idx)
+                # numpy reads the lists in the other tuples as its rows: they
+                # stay lists
+                else tuple(
                     i if isinstance(i, list) else cls._process_index(i, array)
                     for i in _idx
                 )
-                if isinstance(_idx, tuple) and not _holds_mask_tensor(_idx)
+                if isinstance(_idx, tuple)
                 else cls._process_index(_idx, array)
                 for _idx in idx
             )

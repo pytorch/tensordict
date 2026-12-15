@@ -57,7 +57,6 @@ from tensordict._indexing import (
     _expand_batch_ellipsis,
     _getitem_batch_size,
     _getitem_names,
-    _holds_mask_tensor,
     _is_new_dim_index,
     _LIST_INDEX_MIN_LEN,
     _list_to_indices,
@@ -4500,7 +4499,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             isinstance(index, tuple)
             and len(index) == 1
             # a 1-tuple of a tuple stays as is: (i, j) alone means two dims (#3632)
-            and (not isinstance(index[0], tuple) or _holds_mask_tensor(index[0]))
+            and not isinstance(index[0], tuple)
         ):
             index = index[0]
         if (
@@ -12829,9 +12828,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 return
             if isinstance(index, tuple):
                 # a 1-tuple of a tuple stays as is (#3632)
-                if len(index) == 1 and (
-                    not isinstance(index[0], tuple) or _holds_mask_tensor(index[0])
-                ):
+                if len(index) == 1 and not isinstance(index[0], tuple):
                     return _check_for_invalid_index(index[0])
                 # None and the scalar bools use no dim
                 elif all(_read_element(idx)[1] == 0 for idx in index):
