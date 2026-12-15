@@ -64,9 +64,10 @@ def _is_list_of_bools(index) -> bool:
         and all(
             isinstance(elt, (bool, np.bool_))
             or (
-                # an int is tested first: under torch.compile, the test for
-                # tensors would add a guard to a list of ints
-                type(elt) is not int
+                # under torch.compile, an int, constant or input, must not
+                # reach the tensor test: that test would add a guard to a
+                # list of ints, and so would a test of its exact type
+                not isinstance(elt, int)
                 and isinstance(elt, torch.Tensor)
                 and elt.dtype in (torch.bool, torch.uint8)
                 and elt.numel() == 1
