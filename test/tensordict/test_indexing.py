@@ -1453,14 +1453,31 @@ class TestTupleInIndex:
     def test_persistent_bool_tensors_write(self, backend, tmp_path):
         # #3632: a tuple of bool tensors reaches h5py and zarr as one mask
         td = self._make(backend, tmp_path)()
-        dense = _tuple_td()
         index = ((torch.tensor(True), torch.tensor(False), torch.tensor(True)),)
         with warnings.catch_warnings():
             # zarr reads the index in memory
             warnings.simplefilter("ignore", UserWarning)
             td[index] = -1.0
-        dense[index] = -1.0
-        assert (td.to_tensordict() == dense).all()
+        result = td.to_tensordict()
+        for key, leaf in _tuple_td().items(True, True):
+            leaf[index] = -1.0
+            assert torch.equal(result[key], leaf), key
+
+    @pytest.mark.parametrize("backend", ["h5", "zarr"])
+    def test_persistent_numpy_mask_in_tuple(self, backend, tmp_path):
+        # #3632: a NumPy mask inside an inner tuple, which torch rejects here,
+        # raises as its list form does and writes nothing
+        mask = np.array([True, False, True])
+        make = self._make(backend, tmp_path)
+        errors = []
+        for index in (((mask,),), ([mask],)):
+            td = make()
+            with pytest.raises(Exception) as info, warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                td[index] = -1.0
+            errors.append(info.type)
+            assert (td.to_tensordict() == _tuple_td()).all()
+        assert errors[0] is errors[1]
 
     @pytest.mark.parametrize("fullgraph", [True, False])
     def test_compile(self, fullgraph):

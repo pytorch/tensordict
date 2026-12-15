@@ -1469,12 +1469,14 @@ _BACKENDS: dict[str, Type[_PersistentBackend]] = {
 
 
 def _holds_mask_tensor(element) -> bool:
-    """Whether a tuple or list in an index holds a bool or uint8 tensor, at any depth."""
+    """Whether a tuple or list in an index holds a bool or uint8 tensor or NumPy array, at any depth."""
     for e in element:
         if isinstance(e, (tuple, list)):
             if _holds_mask_tensor(e):
                 return True
         elif isinstance(e, torch.Tensor) and e.dtype in (torch.bool, torch.uint8):
+            return True
+        elif isinstance(e, np.ndarray) and e.dtype in (np.bool_, np.uint8):
             return True
     return False
 
@@ -2259,9 +2261,11 @@ class PersistentTensorDict(
         if isinstance(idx, tuple):
             return tuple(
                 # torch reads a tuple inside the index as a list (#3632). One
-                # that holds bool or uint8 tensors is converted as a whole, as
-                # its list is, so that h5py and zarr get a mask, not one 0-d
-                # array per element
+                # that holds bool or uint8 tensors or arrays is converted as a
+                # whole, as its list is, so that h5py and zarr read it as they
+                # read its list: converted element by element, 0-d bool
+                # tensors would reach them as separate 0-d arrays, and NumPy
+                # masks as a nested tuple that zarr reads as a mask
                 cls._process_index(list(_idx), array)
                 if isinstance(_idx, tuple) and _holds_mask_tensor(_idx)
                 # numpy reads the lists in the other tuples as its rows: they
