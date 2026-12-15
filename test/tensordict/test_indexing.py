@@ -191,6 +191,42 @@ def _expected_names(batch_size, index, names):
     ]
 
 
+@pytest.mark.parametrize("lazy", [False, True], ids=["dense", "lazy"])
+@pytest.mark.parametrize(
+    "index",
+    [
+        pytest.param(
+            [torch.tensor(True), torch.tensor(False), torch.tensor(True)], id="bool"
+        ),
+        pytest.param(
+            [torch.tensor([True]), torch.tensor([False]), torch.tensor([True])],
+            id="singleton-bool",
+        ),
+        pytest.param(
+            [torch.tensor(value, dtype=torch.uint8) for value in (1, 0, 1)], id="byte"
+        ),
+        pytest.param([True, torch.tensor(False), True], id="mixed-bool"),
+        pytest.param([torch.tensor(False) for _ in range(3)], id="all-false"),
+        pytest.param([torch.tensor(1), torch.tensor(0), torch.tensor(1)], id="integer"),
+    ],
+)
+def test_list_of_bool_tensors_indexing(lazy, index):
+    reference = torch.arange(24.0).reshape(3, 4, 2)
+    td = TensorDict({"x": reference.clone()}, batch_size=[3, 4])
+    if lazy:
+        td = lazy_stack(list(td.unbind(0)))
+
+    expected = reference[index, :]
+    result = td[index, :]
+    assert result.batch_size == expected.shape[:2]
+    torch.testing.assert_close(result["x"], expected)
+
+    value = torch.full_like(expected, -1)
+    reference[index, :] = value
+    td[index, :] = TensorDict({"x": value}, batch_size=expected.shape[:2])
+    torch.testing.assert_close(td["x"], reference)
+
+
 class TestTensorDictMatchesTorch:
     """A TensorDict gives what torch gives for the same index on a tensor."""
 

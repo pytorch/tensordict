@@ -53,11 +53,19 @@ _BOOL = 6
 
 
 def _is_list_of_bools(index) -> bool:
-    """Whether ``index`` is a non-empty list of bools (a boolean mask for torch)."""
+    """Whether torch reads a non-empty list as a boolean mask."""
     return (
         isinstance(index, list)
         and bool(index)
-        and all(isinstance(elt, (bool, np.bool_)) for elt in index)
+        and all(
+            isinstance(elt, (bool, np.bool_))
+            or (
+                isinstance(elt, torch.Tensor)
+                and elt.dtype in (torch.bool, torch.uint8)
+                and elt.numel() == 1
+            )
+            for elt in index
+        )
     )
 
 
