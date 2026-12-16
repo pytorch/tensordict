@@ -1468,6 +1468,19 @@ _BACKENDS: dict[str, Type[_PersistentBackend]] = {
 }
 
 
+def _holds_mask_tensor(element) -> bool:
+    """Whether a tuple or list in an index holds a bool or uint8 tensor or NumPy array, at any depth."""
+    for e in element:
+        if isinstance(e, (tuple, list)):
+            if _holds_mask_tensor(e):
+                return True
+        elif isinstance(e, torch.Tensor) and e.dtype in (torch.bool, torch.uint8):
+            return True
+        elif isinstance(e, np.ndarray) and e.dtype in (np.bool_, np.uint8):
+            return True
+    return False
+
+
 class PersistentTensorDict(
     _NoShapeOps, _NoVmap, _NoSetNonTensor, _NoSelectExclude, TensorDictBase
 ):
@@ -2246,7 +2259,25 @@ class PersistentTensorDict(
     @classmethod
     def _process_index(cls, idx, array=None):
         if isinstance(idx, tuple):
-            return tuple(cls._process_index(_idx, array) for _idx in idx)
+            return tuple(
+                # torch reads a tuple inside the index as a list (#3632). One
+                # that holds bool or uint8 tensors or arrays is converted as a
+                # whole, as its list is, so that h5py and zarr read it as they
+                # read its list: converted element by element, 0-d bool
+                # tensors would reach them as separate 0-d arrays, and NumPy
+                # masks as a nested tuple that zarr reads as a mask
+                cls._process_index(list(_idx), array)
+                if isinstance(_idx, tuple) and _holds_mask_tensor(_idx)
+                # numpy reads the lists in the other tuples as its rows: they
+                # stay lists
+                else tuple(
+                    i if isinstance(i, list) else cls._process_index(i, array)
+                    for i in _idx
+                )
+                if isinstance(_idx, tuple)
+                else cls._process_index(_idx, array)
+                for _idx in idx
+            )
         if isinstance(idx, torch.Tensor):
             return idx.cpu().detach().numpy()
         if isinstance(idx, (range, list)):

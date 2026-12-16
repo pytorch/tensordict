@@ -4495,7 +4495,12 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # NonTensorData keeps the leaf path (its _tensordict is empty)
             value = value._tensordict
 
-        if isinstance(index, tuple) and len(index) == 1:
+        if (
+            isinstance(index, tuple)
+            and len(index) == 1
+            # a 1-tuple of a tuple stays as is: (i, j) alone means two dims (#3632)
+            and not isinstance(index[0], tuple)
+        ):
             index = index[0]
         if (
             # skip the call for the indices that _is_new_dim_index rejects first
@@ -12825,7 +12830,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             ):
                 return
             if isinstance(index, tuple):
-                if len(index) == 1:
+                # a 1-tuple of a tuple stays as is (#3632)
+                if len(index) == 1 and not isinstance(index[0], tuple):
                     return _check_for_invalid_index(index[0])
                 # None and the scalar bools use no dim
                 elif all(_read_element(idx)[1] == 0 for idx in index):

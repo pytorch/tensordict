@@ -3485,7 +3485,11 @@ def isin(
 
 def _index_preserve_data_ptr(index):
     if isinstance(index, tuple):
-        return all(_index_preserve_data_ptr(idx) for idx in index)
+        # a tuple inside the index is read as a list, which copies (#3632)
+        return all(
+            not isinstance(idx, tuple) and _index_preserve_data_ptr(idx)
+            for idx in index
+        )
     # slices first: under torch.compile, ``index is None`` on a slice fixes the
     # SymInt bounds it holds (gh-2899)
     if isinstance(index, slice):
