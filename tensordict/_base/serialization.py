@@ -586,7 +586,10 @@ class _Serialization:
                 )
         if flatten and (dotted or (not prefix.endswith(".") and "" in self.keys())):
             _check_flat_state_dict_keys(self, prefix)
-        if dropped:
+        # Dynamo can trace neither the frame walk of _user_stacklevel nor
+        # warnings.warn, so compiled calls skip the warning, as torch.var's
+        # does (#3720)
+        if dropped and not is_dynamo_compiling():
             warnings.warn(
                 "state_dict() leaves out the values of NonTensorStack entries, "
                 "which hold one non-tensor value per batch element (as "

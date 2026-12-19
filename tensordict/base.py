@@ -43,9 +43,16 @@ from typing import (
 
 import numpy as np
 import torch
+
+# Import _contextlib, and with it tensordict.utils, before _archive. When
+# tensordict.utils was first imported from tensordict.memmap, which _archive
+# imports, torch._inductor.config, which tensordict.utils imports through
+# torch._dynamo, took 5 to 13 times longer to import (#3928).
+from tensordict._contextlib import LAST_OP_MAPS
+
+# isort: split
 from tensordict._archive import _td_method
 from tensordict._base.unsupported import _unsupported
-from tensordict._contextlib import LAST_OP_MAPS
 from tensordict._deprecation import (
     deprecated,
     deprecation_message,
@@ -13144,6 +13151,15 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             return
 
         if first_attempt:
+            # The dry run below also runs before the gc.collect() of the second
+            # attempt, which it can save: gc.collect() can only drop lock
+            # parents, so a dry run that passes here passes there too.
+            if (
+                not is_compiling()
+                and _unlock_root
+                and self._unlock_blocked_only_by_itself()
+            ):
+                return
             del obj
             return self._check_unlock(False, _unlock_root=_unlock_root)
         # A lock parent that this same unlock_() unlocks (a member of a lazy
