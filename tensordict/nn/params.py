@@ -2203,6 +2203,10 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         cd = out._check_device(raise_exception=False)
         if not cd:
             out.auto_device_()
+        if param_td.is_locked:
+            # copy() above does not carry the lock: without it, module.to(...)
+            # or .double() would let the nested tensordicts take new keys.
+            self._param_td.lock_()
         return out
 
 
