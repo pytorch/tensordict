@@ -24,6 +24,7 @@ import os
 import pickle
 import shutil
 import sys
+import threading
 import warnings
 import weakref
 from collections.abc import Iterable, Iterator, Mapping
@@ -8058,6 +8059,9 @@ def _reconstruct_typed_metadata(item, data, state):
     return instance
 
 
+_TYPED_METADATA_LOCK = threading.RLock()
+
+
 class _MetaDataMeta(_TensorClassMeta):
     def __new__(
         mcs,
@@ -8085,10 +8089,12 @@ class _MetaDataMeta(_TensorClassMeta):
             # Only allow type specification on the base MetaData class
             raise TypeError(f"Cannot specify type for {cls.__name__}")
 
-        # Check cache first
-        if item in cls._typed_class_cache:  # type: ignore
-            return cls._typed_class_cache[item]  # type: ignore
+        with _TYPED_METADATA_LOCK:
+            if item not in cls._typed_class_cache:
+                cls._typed_class_cache[item] = cls._make_typed_class(item)
+            return cls._typed_class_cache[item]
 
+    def _make_typed_class(cls, item):
         # Create a new class that validates the data type
         type_name = getattr(item, "__name__", str(item))
         class_name = f"MetaData[{type_name}]"
@@ -8119,9 +8125,6 @@ class _MetaDataMeta(_TensorClassMeta):
             return (_reconstruct_typed_metadata, (item, self.data, self.__dict__))
 
         TypedMetaData.__reduce__ = __reduce__
-
-        # Cache the class
-        cls._typed_class_cache[item] = TypedMetaData  # type: ignore
 
         return TypedMetaData
 

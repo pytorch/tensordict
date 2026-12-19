@@ -19,6 +19,7 @@ import sys
 import threading
 import warnings
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from copy import copy as shallow_copy, deepcopy
 from dataclasses import dataclass
 from multiprocessing.managers import BaseProxy
@@ -61,6 +62,7 @@ if os.getenv("PYTORCH_TEST_FBCODE"):
         get_available_devices,
         is_npu_available,
         legacy_lazy_mode,
+        LockContention,
     )
 else:
     IS_FB = False
@@ -69,6 +71,7 @@ else:
         get_available_devices,
         is_npu_available,
         legacy_lazy_mode,
+        LockContention,
     )
 
 
@@ -4561,6 +4564,34 @@ class TestNonTensorData:
 
 
 class TestMetaData:
+    def test_typed_metadata_cache_miss(self, monkeypatch):
+        module = sys.modules[MetaData.__module__]
+        race = LockContention(monkeypatch, module, "_TYPED_METADATA_LOCK")
+
+        class Cache(dict):
+            def __contains__(self, key):
+                found = super().__contains__(key)
+                race.pause()
+                return found
+
+        monkeypatch.setattr(MetaData, "_typed_class_cache", Cache())
+        first, second = race.run(lambda: MetaData[int], lambda: MetaData[int])
+        assert first is second is MetaData[int]
+
+    def test_concurrent_typed_metadata(self):
+        class Payload:
+            pass
+
+        start = threading.Barrier(8, timeout=10)
+
+        def create(_):
+            start.wait()
+            return MetaData[Payload](Payload())
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            instances = list(pool.map(create, range(8)))
+        assert all(type(obj) is MetaData[Payload] for obj in instances)
+
     def test_typed_metadata(self):
         d = MetaData[int](0, batch_size=(3,))
         assert d.data == 0
