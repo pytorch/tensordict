@@ -430,6 +430,41 @@ def test_var_std_positional_bool_compiles(name, flag):
         torch.testing.assert_close(out.get(key), value)
 
 
+# The full version, not TORCH_VERSION, so that 2.16 nightlies such as
+# 2.16.0.dev20261102, which still have #2793, are skipped too
+@pytest.mark.skipif(
+    version.parse(torch.__version__) < version.parse("2.16.0"),
+    reason="#2793: Dynamo can't compile state_dict() with fullgraph=True on torch 2.11, 2.14, 2.15, or early 2.16 nightlies",
+)
+@pytest.mark.parametrize("where", ["top", "nested", "lazy"])
+@pytest.mark.parametrize("flatten", [False, True])
+def test_state_dict_non_tensor_stack_compiles(where, flatten):
+    # #3721: the FutureWarning for a NonTensorStack that the state dict leaves
+    # out is skipped under compile, so the call compiles without a graph break
+    if where == "lazy":
+        td = lazy_stack(
+            [
+                TensorDict(a=torch.zeros(()), s=NonTensorData("x")),
+                TensorDict(a=torch.ones(()), s=NonTensorData("y")),
+            ]
+        )
+    else:
+        td = TensorDict(
+            a=torch.zeros(2),
+            n=TensorDict(b=torch.ones(2), batch_size=[2]),
+            batch_size=[2],
+        )
+        td["s" if where == "top" else ("n", "s")] = NonTensorStack("x", "y")
+    with pytest.warns(FutureWarning, match="NonTensorStack"):
+        expected = td.state_dict(flatten=flatten)["a"] + 1
+    out = torch.compile(
+        lambda td: td.state_dict(flatten=flatten)["a"] + 1,
+        fullgraph=True,
+        backend="eager",
+    )(td)
+    torch.testing.assert_close(out, expected)
+
+
 @pytest.mark.parametrize("op", ["copy_", "update_"])
 @pytest.mark.parametrize("stack_dim", [0, 1])
 @pytest.mark.parametrize("n", [4, 5])
