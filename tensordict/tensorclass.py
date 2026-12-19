@@ -9547,6 +9547,7 @@ class NonTensorStack(LazyStackedTensorDict):
     def __setitem__(self, index: IndexType, value: Any):
         memmap = False
         if self._is_memmap and hasattr(self, "_path_to_memmap"):
+            previous = _BREAK_ON_MEMMAP.value
             _BREAK_ON_MEMMAP.value = False
             memmap = True
         try:
@@ -9561,7 +9562,8 @@ class NonTensorStack(LazyStackedTensorDict):
                     prefix=self._path_to_memmap, inplace=True, robust_key=True
                 )
         finally:
-            _BREAK_ON_MEMMAP.value = True
+            if memmap:
+                _BREAK_ON_MEMMAP.value = previous
 
     def _setitem_member(self, member: int, member_index: IndexType, piece) -> None:
         td = self.tensordicts[member]
@@ -9581,6 +9583,7 @@ class NonTensorStack(LazyStackedTensorDict):
         """Lets the members of a memory-mapped stack be written, and writes the stack to its path again at the end."""
         memmap = self._is_memmap and hasattr(self, "_path_to_memmap")
         if memmap:
+            previous = _BREAK_ON_MEMMAP.value
             _BREAK_ON_MEMMAP.value = False
         try:
             yield
@@ -9589,7 +9592,8 @@ class NonTensorStack(LazyStackedTensorDict):
                     prefix=self._path_to_memmap, inplace=True, robust_key=True
                 )
         finally:
-            _BREAK_ON_MEMMAP.value = True
+            if memmap:
+                _BREAK_ON_MEMMAP.value = previous
 
     # Override: a memory-mapped stack is written again after its members.
     def _update_at_(

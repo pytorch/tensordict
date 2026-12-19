@@ -3435,6 +3435,24 @@ class TestNonTensorData:
         assert record[0].filename == __file__
         assert data.data == "d"
 
+    @pytest.mark.parametrize("mapped", [False, True])
+    def test_nested_writes_restore_memmap_guard(self, tmp_path, mapped):
+        outer = NonTensorStack("a", "b").memmap_(tmp_path / "outer")
+        inner = NonTensorStack("x", "y")
+        if mapped:
+            inner.memmap_(tmp_path / "inner")
+
+        with outer._rewrite_memmap():
+            inner[0] = "z"
+            outer[0].update_(NonTensorData("c"))
+            with pytest.raises(ValueError, match="aborted"), inner._rewrite_memmap():
+                raise ValueError("aborted")
+            outer[1].update_(NonTensorData("d"))
+
+        assert TensorDict.load_memmap(tmp_path / "outer").tolist() == ["c", "d"]
+        with pytest.raises(RuntimeError, match="Cannot update a leaf"):
+            outer[0].update_(NonTensorData("e"))
+
     def test_stack_data_reads_threads(self):
         # #3622: NonTensorStack.data turned the capture mode on for the whole
         # process while it ran: another thread's read of equal values raised
