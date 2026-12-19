@@ -55,6 +55,7 @@ from tensordict.store import TensorDictStore
 from tensordict.utils import (
     _BufferLegacy,
     _erase_cache_first,
+    _is_tensorclass,
     _KEY_ERROR,
     _lock_blocked,
     _LOCK_ERROR,
@@ -1417,6 +1418,9 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         if id(param_td) in unlocked:
             return True
         unlocked[id(param_td)] = param_td
+        if _is_tensorclass(type(param_td)):
+            # What the tensorclass fallback would call, without its warning.
+            return param_td._tensordict._unlock_dry_run(unlocked, checked)
         return param_td._unlock_dry_run(unlocked, checked)
 
     @property
