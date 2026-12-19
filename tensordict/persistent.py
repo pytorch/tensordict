@@ -552,6 +552,8 @@ class _H5Backend(_PersistentBackend):
                 raise err
 
     def write_at(self, node, idx, value) -> None:
+        if type(value) is np.ndarray and value.size == 0:
+            self._check_empty_fits(node, idx, value)
         try:
             node[idx] = value
         except TypeError as err:
@@ -586,6 +588,53 @@ class _H5Backend(_PersistentBackend):
                 node[idx] = torch.as_tensor(value)
             else:
                 raise err
+
+    @staticmethod
+    def _check_empty_fits(node, idx, value) -> None:
+        """Raises as h5py does when an empty ``value`` does not fit ``node[idx]``.
+
+        For an index of integers and slices, h5py accepts an empty value with
+        extra leading dimensions of size 0 or 1 for a selection that is not
+        empty, and reads past its buffer: that crashes the process on a
+        string dataset and writes garbage into the others (#3923). Other
+        values and indices go to h5py, which raises for them itself.
+        """
+        import h5py
+
+        base = h5py.check_vlen_dtype(node.dtype)
+        if base is not None and base not in (str, bytes):
+            # an element of a ragged dataset takes an empty array
+            return
+        if not node.shape:
+            return
+        for item in idx if isinstance(idx, tuple) else (idx,):
+            if not (
+                item is Ellipsis
+                or (isinstance(item, slice) and (item.step is None or item.step > 0))
+                or (isinstance(item, (int, np.integer)) and not isinstance(item, bool))
+                or (
+                    isinstance(item, np.ndarray)
+                    and item.ndim == 0
+                    and item.dtype.kind in "iu"
+                )
+            ):
+                return
+        try:
+            target = np.broadcast_to(np.empty((), dtype=bool), node.shape)[idx].shape
+        except Exception:
+            return
+        lead = value.ndim - len(target)
+        if (
+            lead > 0
+            and 0 not in target
+            and 0 in value.shape[:lead]
+            and all(size <= 1 for size in value.shape[:lead])
+            and all(
+                size in (1, count)
+                for size, count in zip(value.shape[lead:], target, strict=True)
+            )
+        ):
+            raise TypeError(f"Can't broadcast {value.shape} -> {target}")
 
     def write_masked(self, node, mask, value) -> None:
         node[mask] = value
