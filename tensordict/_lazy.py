@@ -2548,15 +2548,15 @@ class LazyStackedTensorDict(TensorDictBase):
         stack_component = components[position][self.stack_dim - first]
         # the flat positions of the block that come from each member
         positions = {}
-        # A list or range of ints is read as it is: under torch.compile,
-        # tolist() turns the values of a constant list into unbacked SymInts,
-        # which the bounds check below cannot guard on. A list of one item
-        # keeps tolist(), as testing the type of its item adds a guard to a
-        # call that compiles today.
+        # In eager code a list or range of ints is read as it is, which is
+        # faster than tolist(). Under torch.compile it goes through tolist(),
+        # which breaks the graph: compiled in one graph, a write of a list
+        # read of the same stack skipped the memory check of _split_value and
+        # wrote the wrong rows (#3927). A list of one item keeps tolist().
         members = None
         stack_element = elements[position][1]
         is_list = type(stack_element) is list or type(stack_element) is range
-        if is_list and len(stack_element) != 1:
+        if is_list and len(stack_element) != 1 and not is_dynamo_compiling():
             members = [*stack_element]
             for member in members:
                 if type(member) is not int:
