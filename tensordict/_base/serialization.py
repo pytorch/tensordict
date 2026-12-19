@@ -1790,7 +1790,7 @@ class _Serialization:
                     device=torch.device("cpu"),
                 )
                 if data.numel()
-                else torch.empty(0, dtype=torch.uint8)
+                else torch.empty(0, dtype=torch.uint8, device=torch.device("cpu"))
             )
 
         from tensordict._reductions import _rebuild_tensordict_files_consolidated
