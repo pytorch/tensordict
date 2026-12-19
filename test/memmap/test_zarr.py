@@ -1066,6 +1066,23 @@ class TestZarrNonTensor:
         assert root["c"].attrs.get("__tensordict_non_tensor__") is not None
         assert root["c"].dtype == np.dtype("uint8")
 
+    def test_clone_string_stack(self, tmp_path):
+        td = TensorDict(text=NonTensorStack("x", "yy"), batch_size=[2])
+        ztd = td.to_zarr(tmp_path / "source.zarr")
+        clone = ztd.clone(newfile=tmp_path / "copy.zarr")
+        assert clone["text"].tolist() == ["x", "yy"]
+        assert ztd["text"].tolist() == ["x", "yy"]
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_rename_string_stack(self, tmp_path, nested):
+        key = ("old", "text") if nested else "old"
+        td = TensorDict({key: NonTensorStack("x", "yy")}, batch_size=[2])
+        ztd = td.to_zarr(tmp_path / "source.zarr")
+        ztd.rename_key_("old", "new")
+        assert "old" not in ztd.keys()
+        new_key = ("new", "text") if nested else "new"
+        assert ztd[new_key].tolist() == ["x", "yy"]
+
     def test_nontensor_stack(self, tmp_path):
         # one value per row is written as an array of the stack's shape (a
         # payload if the values are not strings) and read back as a

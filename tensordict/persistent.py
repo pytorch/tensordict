@@ -1319,7 +1319,8 @@ class _ZarrBackend(_PersistentBackend):
         array = parent.create_array(
             name,
             shape=src_node.shape,
-            dtype=src_node.dtype,
+            # NumPy 1.x exposes variable-length strings as ambiguous object dtype.
+            dtype=src_node.metadata.dtype,
             **self._create_kwargs(src_node.shape, {**kwargs, "attributes": attributes}),
         )
         if src_node.size:
@@ -1404,7 +1405,7 @@ class _ZarrBackend(_PersistentBackend):
             array = parent.create_array(
                 name,
                 shape=node.shape,
-                dtype=node.dtype,
+                dtype=node.metadata.dtype,
                 chunks=node.chunks,
                 attributes=dict(node.attrs),
             )
