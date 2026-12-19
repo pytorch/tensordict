@@ -8042,6 +8042,58 @@ class TestTensorClass:
         assert data.get_at(("y", "foo"), slice(2, 3), "working") == "working"
         assert data.get_at("foo", slice(2, 3), "working") == "working"
 
+    def test_tensorclass_get_at_non_tensor(self):
+        # https://github.com/pytorch/tensordict/issues/3918
+        @tensorclass
+        class MyData:
+            x: torch.Tensor
+            s: str
+
+        data = MyData(x=torch.arange(4), s="abcd", batch_size=[4])
+        assert data.get_at("s", 0) == "abcd"
+        assert data.get_at("s", slice(1, 3)) == "abcd"
+        assert data.get_at("s", [0, 2]) == "abcd"
+
+        @tensorclass(nocast=True)
+        class NoCastData:
+            x: torch.Tensor
+            s: str
+            b: bytes
+            t: tuple
+            i: int
+            f: float
+            d: dict
+
+        nc = NoCastData(
+            x=torch.arange(4),
+            s="abcd",
+            b=b"abcd",
+            t=(10, 20, 30, 40),
+            i=42,
+            f=3.5,
+            d={0: "zero", "a": 1},
+            batch_size=[4],
+        )
+        for idx in (0, slice(1, 3), [0, 2]):
+            assert nc.get_at("s", idx) == "abcd"
+            assert nc.get_at("b", idx) == b"abcd"
+            assert nc.get_at("t", idx) == (10, 20, 30, 40)
+            assert nc.get_at("i", idx) == 42
+            assert nc.get_at("f", idx) == 3.5
+            assert nc.get_at("d", idx) == {0: "zero", "a": 1}
+
+        # Lazy stack of tensorclasses with different strings
+        stack = torch.stack(
+            [
+                MyData(x=torch.tensor(0), s="ab", batch_size=[]),
+                MyData(x=torch.tensor(1), s="cd", batch_size=[]),
+                MyData(x=torch.tensor(2), s="ef", batch_size=[]),
+            ]
+        )
+        assert stack.get_at("s", 0) == "ab"
+        assert list(stack.get_at("s", [0, 2])) == ["ab", "ef"]
+        assert stack.get_at("s", [0, 2]) == stack[[0, 2]].s
+
     def test_tensorclass_get_at_passes_get_kwargs(self):
         # https://github.com/pytorch/tensordict/issues/2830
         @tensorclass

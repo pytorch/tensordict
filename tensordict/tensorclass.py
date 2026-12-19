@@ -5943,6 +5943,38 @@ def _get_at(self, key: NestedKey, *args, **kwargs):
         default = NO_DEFAULT
 
     try:
+        if len(key) > 1:
+            entry = _getattr(self, key[0], **kwargs)
+            if _is_tensor_collection(type(entry)):
+                return entry.get_at(key[1:], index, default=NO_DEFAULT, **kwargs)
+            out = self.get(key, NO_DEFAULT, **kwargs)
+            return None if out is None else out[index]
+
+        item = key[0]
+        if item in type(self).__expected_keys__:
+            _non_tensordict = self._non_tensordict
+            if _non_tensordict and item not in self._tensordict.keys():
+                if item in _non_tensordict:
+                    # A non-tensor field holds one value for the whole batch,
+                    # as obj[index].field does.
+                    return self.get(key, NO_DEFAULT, **kwargs)
+            td = self._tensordict
+            if type(td) is TensorDict:
+                raw = td._tensordict.get(item, _UNSET)
+            else:
+                raw = td._get_str(item, _UNSET, **kwargs)
+                if raw is _UNSET and is_compiling() and item in td.keys():
+                    raw = td._get_str(item, None, **kwargs)
+                if raw is _UNSET:
+                    raw = _partial_field(td, item)
+            if is_non_tensor(raw):
+                if isinstance(raw, NonTensorStack):
+                    indexed = raw[index]
+                    if isinstance(indexed, NonTensorStack):
+                        return indexed.tolist(as_linked_list=True)
+                    return indexed.data if is_non_tensor(indexed) else indexed
+                return raw.data
+
         # the other keywords go on to get, as TensorDictBase.get_at does
         out = self.get(key, NO_DEFAULT, **kwargs)
         # A None field is None at every index, as obj[index].field is
