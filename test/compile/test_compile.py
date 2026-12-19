@@ -432,7 +432,7 @@ def test_var_std_positional_bool_compiles(name, flag):
 
 @pytest.mark.skipif(
     TORCH_VERSION < version.parse("2.16.0"),
-    reason="#2793: Dynamo can't compile state_dict() with fullgraph=True before torch 2.16",
+    reason="#2793: Dynamo can't compile state_dict() with fullgraph=True on torch 2.11, 2.14, or 2.15",
 )
 @pytest.mark.parametrize("where", ["top", "nested", "lazy"])
 @pytest.mark.parametrize("flatten", [False, True])
