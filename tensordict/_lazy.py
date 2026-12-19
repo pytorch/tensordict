@@ -5287,9 +5287,17 @@ class LazyStackedTensorDict(TensorDictBase):
                 )
             )
         if not inplace:
-            results = LazyStackedTensorDict.lazy_stack(
+            stacked = LazyStackedTensorDict.lazy_stack(
                 results, dim=self.stack_dim, stack_dim_name=self._td_dim_name
             )
+            # #3921: lazy_stack wraps members of one tensorclass in that class;
+            # keep a lazy stack of the members, as memmap_() does. The __mro__
+            # test costs no profiled call, unlike isinstance.
+            if LazyStackedTensorDict not in type(stacked).__mro__:
+                stacked = LazyStackedTensorDict(
+                    *results, stack_dim=self.stack_dim, stack_dim_name=self._td_dim_name
+                )
+            results = stacked
             if executor is not None:
                 save = _TOP_LEVEL_SAVE.get()
                 if save is not None:
