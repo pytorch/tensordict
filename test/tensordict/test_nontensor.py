@@ -3408,6 +3408,23 @@ class TestNonTensorData:
         assert record[0].filename == __file__
         assert data.data == "d"
 
+    def test_memmap_leaf_guard_is_thread_local(self, tmp_path):
+        first = NonTensorStack("a", "b").memmap_(tmp_path / "first")
+        second = NonTensorStack("c", "d").memmap_(tmp_path / "second")
+
+        def update_leaf():
+            second[0].update_(NonTensorData("e"))
+
+        with ThreadPoolExecutor(1) as pool, first._rewrite_memmap():
+            with pytest.raises(RuntimeError, match="memmaped parent"):
+                pool.submit(update_leaf).result(timeout=10)
+            NonTensorStack("x", "y")[0] = "z"
+            first[0].update_(NonTensorData("f"))
+        assert TensorDict.load_memmap(tmp_path / "first").tolist() == ["f", "b"]
+        assert second.tolist() == ["c", "d"]
+        with pytest.raises(RuntimeError, match="memmaped parent"):
+            update_leaf()
+
     @pytest.mark.skipif(IS_FB, reason="deactivating on fbcode")
     def test_memmap_stack_updates(self, tmpdir):
         data = torch.stack([NonTensorData(data=0), NonTensorData(data=1)], 0)

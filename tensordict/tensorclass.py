@@ -24,6 +24,7 @@ import os
 import pickle
 import shutil
 import sys
+import threading
 import warnings
 import weakref
 from collections.abc import Iterable, Iterator, Mapping
@@ -7301,8 +7302,7 @@ class NonTensorDataBase(TensorClass):
             elif inplace and self._is_memmap:
                 _is_memmaped_from_above = self._is_memmaped_from_above()
                 if break_on_memmap is None:
-                    global _BREAK_ON_MEMMAP
-                    break_on_memmap = _BREAK_ON_MEMMAP
+                    break_on_memmap = _memmap_write.break_on_memmap
                 if _is_memmaped_from_above and break_on_memmap:
                     raise RuntimeError(
                         "Cannot update a leaf NonTensorDataBase from a memmaped parent NonTensorStack. "
@@ -8449,8 +8449,11 @@ def _non_tensor_value_differs(dest: NonTensorData, value: Any) -> bool | None:
         return None
 
 
-# For __setitem__ and _update_at_ we don't pass a kwarg but use a global variable instead
-_BREAK_ON_MEMMAP = True
+class _MemmapWrite(threading.local):
+    break_on_memmap = True
+
+
+_memmap_write = _MemmapWrite()
 
 
 class NonTensorStack(LazyStackedTensorDict):
@@ -9018,8 +9021,7 @@ class NonTensorStack(LazyStackedTensorDict):
         memmap = False
         if self._is_memmap and hasattr(self, "_path_to_memmap"):
             if break_on_memmap is None:
-                global _BREAK_ON_MEMMAP
-                break_on_memmap = _BREAK_ON_MEMMAP
+                break_on_memmap = _memmap_write.break_on_memmap
             if not break_on_memmap:
                 raise RuntimeError(
                     "Calling _update with break_on_memmap=False is not permitted if the stack has a path."
@@ -9153,29 +9155,17 @@ class NonTensorStack(LazyStackedTensorDict):
             result.lock_()
         return result
 
-    # Override: a NonTensorStack is a value: what it takes is wrapped in a
-    # NonTensorData (a list in a NonTensorStack), and a memory-mapped stack is
-    # written again after the write. (Not with _rewrite_memmap: a generator
-    # context manager costs about 10% of a write.)
     def __setitem__(self, index: IndexType, value: Any):
-        memmap = False
+        if not is_tensor_collection(value):
+            if isinstance(value, list):
+                value = NonTensorStack(*value)
+            else:
+                value = NonTensorData(data=value)
         if self._is_memmap and hasattr(self, "_path_to_memmap"):
-            global _BREAK_ON_MEMMAP
-            _BREAK_ON_MEMMAP = False
-            memmap = True
-        try:
-            if not is_tensor_collection(value):
-                if isinstance(value, list):
-                    value = NonTensorStack(*value)
-                else:
-                    value = NonTensorData(data=value)
+            with self._rewrite_memmap():
+                super().__setitem__(index, value)
+        else:
             super().__setitem__(index, value)
-            if memmap:
-                self._memmap_(
-                    prefix=self._path_to_memmap, inplace=True, robust_key=True
-                )
-        finally:
-            _BREAK_ON_MEMMAP = True
 
     def _setitem_member(self, member: int, member_index: IndexType, piece) -> None:
         td = self.tensordicts[member]
@@ -9193,18 +9183,16 @@ class NonTensorStack(LazyStackedTensorDict):
     @contextlib.contextmanager
     def _rewrite_memmap(self):
         """Lets the members of a memory-mapped stack be written, and writes the stack to its path again at the end."""
-        global _BREAK_ON_MEMMAP
-        memmap = self._is_memmap and hasattr(self, "_path_to_memmap")
-        if memmap:
-            _BREAK_ON_MEMMAP = False
+        if not self._is_memmap or not hasattr(self, "_path_to_memmap"):
+            yield
+            return
+        previous = _memmap_write.break_on_memmap
+        _memmap_write.break_on_memmap = False
         try:
             yield
-            if memmap:
-                self._memmap_(
-                    prefix=self._path_to_memmap, inplace=True, robust_key=True
-                )
         finally:
-            _BREAK_ON_MEMMAP = True
+            _memmap_write.break_on_memmap = previous
+        self._memmap_(prefix=self._path_to_memmap, inplace=True, robust_key=True)
 
     # Override: a memory-mapped stack is written again after its members.
     def _update_at_(
@@ -9580,7 +9568,7 @@ def _stored_non_tensor(dest, source, break_on_memmap: bool | None = None):
     if isinstance(source, NonTensorStack):
         return source
     if break_on_memmap is None:
-        break_on_memmap = _BREAK_ON_MEMMAP
+        break_on_memmap = _memmap_write.break_on_memmap
     if dest._is_memmap and dest._is_memmaped_from_above() and break_on_memmap:
         # the write raises: only the stack writes its members
         return None
