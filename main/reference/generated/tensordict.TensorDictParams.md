@@ -59,7 +59,7 @@ and silently use the stored values:
 through it), [`torch.export.export()`](https://docs.pytorch.org/docs/stable/user_guide/torch_compiler/export/api_reference.html#torch.export.export), which captures the
 top-level entries that the forward reads by key (`params["w"]`)
 as constants, and FSDP2
-([`torch.distributed.fsdp.fully_shard()`](https://docs.pytorch.org/docs/stable/distributed.fsdp.fully_shard.html#torch.distributed.fsdp.fully_shard)), where the forward
+([`torch.distributed.fsdp.fully_shard()`](https://docs.pytorch.org/docs/stable/distributed/fsdp.fully_shard.html#torch.distributed.fsdp.fully_shard)), where the forward
 reads the original entries, so the sharded parameters get no
 gradient and the optimizer does not train them. To call a module
 with other values for its entries, use

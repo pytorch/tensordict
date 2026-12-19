@@ -19,7 +19,7 @@ Parameters:
 
 Keyword Arguments:
 
-- **group** (*torch.distributed.ProcessGroup**,**optional*) - the process group.
+- **group** ([*ProcessGroup*](https://docs.pytorch.org/docs/stable/distributed.html#torch.distributed.ProcessGroup)*,**optional*) - the process group.
 Defaults to `None`, the default process group.
 - **group_dst** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the rank of the receiver in `group`,
 which must be given. Exclusive with `dst`. As in [`send()`](tensordict.TensorDictBase.send.html#tensordict.TensorDictBase.send),

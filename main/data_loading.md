@@ -1,7 +1,7 @@
 # Load data and share it between processes
 
 A tensordict with a batch dimension is a dataset. A
-[`DataLoader`](https://docs.pytorch.org/docs/stable/data.html#torch.utils.data.DataLoader) reads each batch from it with one index
+[`DataLoader`](https://docs.pytorch.org/docs/stable/utils/data.html#torch.utils.data.DataLoader) reads each batch from it with one index
 operation, and the batch is a tensordict. Processes on one node can also share
 one tensordict, in shared memory or in memory-mapped files, and see the writes
 of the other processes.
@@ -54,7 +54,7 @@ torch.Size([2])
 ## A dataset that returns tensordicts
 
 A dataset can return one tensordict for each sample, for example a list of
-tensordicts, or a [`Dataset`](https://docs.pytorch.org/docs/stable/data.html#torch.utils.data.Dataset) whose `__getitem__`
+tensordicts, or a [`Dataset`](https://docs.pytorch.org/docs/stable/utils/data.html#torch.utils.data.Dataset) whose `__getitem__`
 builds a tensordict. The `DataLoader` then gets a list of tensordicts for
 each batch. The default `collate_fn` stacks them into one tensordict, as
 [`collate()`](reference/generated/tensordict.collate.html#tensordict.collate) does (see below). A batch of tensorclasses keeps
@@ -161,7 +161,7 @@ through `data[indices]`, but the workers of the `DataLoader` then send
 an HDF5 or zarr [`PersistentTensorDict`](reference/generated/tensordict.PersistentTensorDict.html#tensordict.PersistentTensorDict) batch as a lazy
 view, which the main process reads. With `batch_size=None`, also pass
 `collate_fn=lambda x: x`. Without a `collate_fn`, the `DataLoader`
-passes each batch to [`torch.utils.data.default_convert()`](https://docs.pytorch.org/docs/stable/data.html#torch.utils.data.default_convert), which reads a
+passes each batch to [`torch.utils.data.default_convert()`](https://docs.pytorch.org/docs/stable/utils/data.html#torch.utils.data.default_convert), which reads a
 mapping by iterating over its keys, and iterating over a tensordict gives its
 rows, so the call raises a `TypeError`:
 

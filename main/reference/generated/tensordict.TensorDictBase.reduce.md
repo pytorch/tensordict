@@ -38,7 +38,7 @@ the tensordict, even if an earlier one raises. On rank `dst`,
 the leaves of a lazy stack give a
 [`torch.futures.Future`](https://docs.pytorch.org/docs/stable/futures.html#torch.futures.Future) instead, which also writes the
 result back. Defaults to `False`.
-- **group** (*torch.distributed.ProcessGroup**,**optional*) - the process group.
+- **group** ([*ProcessGroup*](https://docs.pytorch.org/docs/stable/distributed.html#torch.distributed.ProcessGroup)*,**optional*) - the process group.
 Defaults to `None`, the default process group.
 
 Keyword Arguments:

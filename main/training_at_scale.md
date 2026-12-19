@@ -3,7 +3,7 @@
 This page answers the questions that come up when tensordicts feed a large
 training job: how to copy batches to the GPU while the model runs, how to
 resume a data loader, how to checkpoint with
-[`torch.distributed.checkpoint`](https://docs.pytorch.org/docs/stable/distributed.checkpoint.html#module-torch.distributed.checkpoint), what works on DTensor leaves, how to cast
+[`torch.distributed.checkpoint`](https://docs.pytorch.org/docs/stable/distributed/checkpoint.html#module-torch.distributed.checkpoint), what works on DTensor leaves, how to cast
 for mixed precision, how to send tensordicts to other processes, and what each
 collective costs. Most answers use methods that you already know from
 [Devices, dtypes, and memory](concepts/devices.html#devices), [Load data and share it between processes](data_loading.html#data-loading) and [Distributed tensordicts](distributed.html#distributed).
@@ -89,7 +89,7 @@ one copy and the pinned batch in three.
 to the `DataLoader`. A new loader that loads the state of an old one goes
 on with the batches that the old one had not yet given.
 
-Wrap the tensordict in a small [`Dataset`](https://docs.pytorch.org/docs/stable/data.html#torch.utils.data.Dataset) before you
+Wrap the tensordict in a small [`Dataset`](https://docs.pytorch.org/docs/stable/utils/data.html#torch.utils.data.Dataset) before you
 pass it to `StatefulDataLoader`. A tensordict has `state_dict()` and
 `load_state_dict()` methods, so the loader takes it for a dataset with a
 state: the state of the loader then holds every tensor of the dataset, and
@@ -253,8 +253,8 @@ tensordict for other uses, such as a dataset or a file that you open without
 
 ## DTensor leaves and FSDP2
 
-FSDP2 ([`torch.distributed.fsdp.fully_shard()`](https://docs.pytorch.org/docs/stable/distributed.fsdp.fully_shard.html#torch.distributed.fsdp.fully_shard)) and tensor parallelism
-turn parameters into [`DTensor`](https://docs.pytorch.org/docs/stable/distributed.tensor.html#torch.distributed.tensor.DTensor) objects: each
+FSDP2 ([`torch.distributed.fsdp.fully_shard()`](https://docs.pytorch.org/docs/stable/distributed/fsdp.fully_shard.html#torch.distributed.fsdp.fully_shard)) and tensor parallelism
+turn parameters into [`DTensor`](https://docs.pytorch.org/docs/stable/distributed/tensor.html#torch.distributed.tensor.DTensor) objects: each
 rank holds a shard, and the shape of the DTensor is the global shape. A
 tensordict can hold DTensor leaves, and its batch size refers to the global
 shape. These operations work, and return tensordicts of DTensors where the

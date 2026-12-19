@@ -68,7 +68,7 @@ To give each sample its own random parameters, transform the samples in the
 dataset, before the batch is built. Samples for object detection have
 different numbers of boxes, so `torch.stack` cannot stack them. Pass
 [`lazy_stack()`](reference/generated/tensordict.lazy_stack.html#tensordict.lazy_stack) as the `collate_fn` of the
-[`DataLoader`](https://docs.pytorch.org/docs/stable/data.html#torch.utils.data.DataLoader) instead (see [Load data and share it between processes](data_loading.html#data-loading)):
+[`DataLoader`](https://docs.pytorch.org/docs/stable/utils/data.html#torch.utils.data.DataLoader) instead (see [Load data and share it between processes](data_loading.html#data-loading)):
 
 ```
 >>> from tensordict import lazy_stack

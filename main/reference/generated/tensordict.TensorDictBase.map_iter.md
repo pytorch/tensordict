@@ -57,7 +57,7 @@ new [`torch.Generator`](https://docs.pytorch.org/docs/stable/generated/torch.Gen
 every call, and emits a [`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning). Starting with
 TensorDict 0.17, the default will change to drawing the base
 seed from the global torch RNG, as
-[`DataLoader`](https://docs.pytorch.org/docs/stable/data.html#torch.utils.data.DataLoader) does, which also advances
+[`DataLoader`](https://docs.pytorch.org/docs/stable/utils/data.html#torch.utils.data.DataLoader) does, which also advances
 it by one draw. Pass `generator=torch.default_generator` for
 that behaviour now, or `generator=torch.Generator()` to keep
 the current seeds. To leave the workers unseeded, pass a

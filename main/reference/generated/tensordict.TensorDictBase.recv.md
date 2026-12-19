@@ -18,12 +18,12 @@ with UCXX, which ignores the other arguments. Exclusive with
 
 Keyword Arguments:
 
-- **group** (*torch.distributed.ProcessGroup**,**optional*) - the process group.
+- **group** ([*ProcessGroup*](https://docs.pytorch.org/docs/stable/distributed.html#torch.distributed.ProcessGroup)*,**optional*) - the process group.
 Defaults to `None`, the default process group.
 - **group_src** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the rank of the sender in `group`, which
 must be given. Exclusive with `src`. The messages then go through
 the backend of `group` directly, so `group` can be a standalone
-`ProcessGroup` built on a store, never
+[`ProcessGroup`](https://docs.pytorch.org/docs/stable/distributed.html#torch.distributed.ProcessGroup) built on a store, never
 registered by [`init_process_group()`](https://docs.pytorch.org/docs/stable/distributed.html#torch.distributed.init_process_group) or
 [`new_group()`](https://docs.pytorch.org/docs/stable/distributed.html#torch.distributed.new_group). Defaults to `None`.
 - **init_tag** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the `init_tag` that the sender passed.

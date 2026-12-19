@@ -3,7 +3,7 @@
 How do you batch samples that have different sizes in PyTorch, such as
 molecules with different numbers of atoms, meshes with different numbers of
 vertices, point clouds, or token sequences? The default `collate_fn` of a
-[`DataLoader`](https://docs.pytorch.org/docs/stable/data.html#torch.utils.data.DataLoader) calls [`torch.stack()`](https://docs.pytorch.org/docs/stable/generated/torch.stack.html#torch.stack), which raises
+[`DataLoader`](https://docs.pytorch.org/docs/stable/utils/data.html#torch.utils.data.DataLoader) calls [`torch.stack()`](https://docs.pytorch.org/docs/stable/generated/torch.stack.html#torch.stack), which raises
 for them, and padding every sample to the largest one wastes memory and
 compute. A [`TensorDict`](reference/generated/tensordict.TensorDict.html#tensordict.TensorDict) or
 [`TensorClass`](reference/generated/tensordict.TensorClass.html#tensordict.TensorClass) holds such a batch without padding, as

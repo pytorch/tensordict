@@ -2,7 +2,7 @@
 
 tensordict.collate(*batch: [Any](https://docs.python.org/3/library/typing.html#typing.Any)*, ***, *pad_keys: [Mapping](https://docs.python.org/3/library/typing.html#typing.Mapping)[[NestedKey](tensordict.NestedKey.html#tensordict.NestedKey), [float](https://docs.python.org/3/builtins/functions.html#float)] | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *nested_keys: [Sequence](https://docs.python.org/3/library/typing.html#typing.Sequence)[[NestedKey](tensordict.NestedKey.html#tensordict.NestedKey)] | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *mask_key: [NestedKey](tensordict.NestedKey.html#tensordict.NestedKey) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*) → [Any](https://docs.python.org/3/library/typing.html#typing.Any)
 
-Collates a list of samples into a batch, for [`DataLoader`](https://docs.pytorch.org/docs/stable/data.html#torch.utils.data.DataLoader).
+Collates a list of samples into a batch, for [`DataLoader`](https://docs.pytorch.org/docs/stable/utils/data.html#torch.utils.data.DataLoader).
 
 Pass it as `collate_fn` when the samples are tensordicts or
 tensorclasses, or tuples or dicts that hold them, such as
@@ -20,7 +20,7 @@ tensorclass keeps its type.
 - tensors go through [`torch.stack()`](https://docs.pytorch.org/docs/stable/generated/torch.stack.html#torch.stack).
 - mappings give a `dict` and tuples a tuple (a namedtuple keeps its
 type), with each entry collated across the samples.
-- anything else goes through [`torch.utils.data.default_collate()`](https://docs.pytorch.org/docs/stable/data.html#torch.utils.data.default_collate).
+- anything else goes through [`torch.utils.data.default_collate()`](https://docs.pytorch.org/docs/stable/utils/data.html#torch.utils.data.default_collate).
 
 The keyword arguments batch variable-length entries of the tensordicts
 and tensorclasses in the batch. Pass them with

@@ -79,7 +79,7 @@
 
 <meta name="llm:navigation-file" content="https://docs.pytorch.org/tensordict/stable/llms.txt">
 <meta name="llm:sitemap" content="https://docs.pytorch.org/tensordict/stable/sitemap.xml">
-<meta name="llm:version" content="main (0.15.0.dev7235+gcab4e364b.d20261216)">
+<meta name="llm:version" content="main (0.15.0.dev7242+g504a44fe8.d20261219)">
 <meta name="llm:project" content="tensordict">
 <meta name="llm:page-type" content="documentation">
 <link rel="alternate" type="text/plain" href="https://docs.pytorch.org/tensordict/stable/llms.txt" title="LLM Navigation Guide">
@@ -185,7 +185,7 @@
   fbq('track', 'PageView');
 </script>
 <script>
-  document.documentElement.setAttribute('data-version', 'main (0.15.0.dev7235+gcab4e364b.d20261216)');
+  document.documentElement.setAttribute('data-version', 'main (0.15.0.dev7242+g504a44fe8.d20261219)');
 </script>
 <noscript>
   <img height="1" width="1" src="https://www.facebook.com/tr?id=243028289693773&ev=PageView&noscript=1" />
@@ -1740,7 +1740,7 @@ tensordict, without knowing its inputs. For what a tensordict is, see
 <a class="reference internal" href="overview.html#overview"><span class="std std-ref">What is TensorDict?</span></a>.</p>
 <section id="wrap-a-module-tensordictmodule">
 <h2>Wrap a module: TensorDictModule<a class="headerlink" href="#wrap-a-module-tensordictmodule" title="Link to this heading">#</a></h2>
-<p><a class="reference internal" href="reference/generated/tensordict.nn.TensorDictModule.html#tensordict.nn.TensorDictModule" title="tensordict.nn.TensorDictModule"><code class="xref py py-class docutils literal notranslate"><span class="pre">TensorDictModule</span></code></a> wraps a <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html#torch.nn.Module" title="(in PyTorch v2.15)"><code class="xref py py-class docutils literal notranslate"><span class="pre">torch.nn.Module</span></code></a>, or
+<p><a class="reference internal" href="reference/generated/tensordict.nn.TensorDictModule.html#tensordict.nn.TensorDictModule" title="tensordict.nn.TensorDictModule"><code class="xref py py-class docutils literal notranslate"><span class="pre">TensorDictModule</span></code></a> wraps a <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html#torch.nn.Module" title="(in PyTorch v2.16)"><code class="xref py py-class docutils literal notranslate"><span class="pre">torch.nn.Module</span></code></a>, or
 any other callable, and gives it a list of input keys (<code class="docutils literal notranslate"><span class="pre">in_keys</span></code>) and output
 keys (<code class="docutils literal notranslate"><span class="pre">out_keys</span></code>). When you call it with a tensordict, it reads the entries
 at <code class="docutils literal notranslate"><span class="pre">in_keys</span></code>, calls the wrapped module with them, and writes the results at
@@ -1763,7 +1763,7 @@ particles:</p>
 <code class="docutils literal notranslate"><span class="pre">out</span></code> and <code class="docutils literal notranslate"><span class="pre">td</span></code> are two names for one object, so <code class="docutils literal notranslate"><span class="pre">module(td)</span></code> without an
 assignment has the same effect as <code class="docutils literal notranslate"><span class="pre">td</span> <span class="pre">=</span> <span class="pre">module(td)</span></code>. A module can read any
 entry of the tensordict, so modules that share keys make a graph.</p>
-<p>A <a class="reference internal" href="reference/generated/tensordict.nn.TensorDictModule.html#tensordict.nn.TensorDictModule" title="tensordict.nn.TensorDictModule"><code class="xref py py-class docutils literal notranslate"><span class="pre">TensorDictModule</span></code></a> is a <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html#torch.nn.Module" title="(in PyTorch v2.15)"><code class="xref py py-class docutils literal notranslate"><span class="pre">torch.nn.Module</span></code></a>.
+<p>A <a class="reference internal" href="reference/generated/tensordict.nn.TensorDictModule.html#tensordict.nn.TensorDictModule" title="tensordict.nn.TensorDictModule"><code class="xref py py-class docutils literal notranslate"><span class="pre">TensorDictModule</span></code></a> is a <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html#torch.nn.Module" title="(in PyTorch v2.16)"><code class="xref py py-class docutils literal notranslate"><span class="pre">torch.nn.Module</span></code></a>.
 Save it with <code class="docutils literal notranslate"><span class="pre">state_dict()</span></code> and move it with <code class="docutils literal notranslate"><span class="pre">to()</span></code>, as any other module.
 The parameters of the wrapped module have the prefix <code class="docutils literal notranslate"><span class="pre">module.</span></code>, for
 example <code class="docutils literal notranslate"><span class="pre">module.weight</span></code>.</p>
@@ -1934,7 +1934,7 @@ skips the <code class="docutils literal notranslate"><span class="pre">dispatch<
 <span class="go">tensor([-1.1619, -0.3873,  0.3873,  1.1619])</span>
 </pre></div>
 </div>
-<p>A plain <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html#torch.nn.Module" title="(in PyTorch v2.15)"><code class="xref py py-class docutils literal notranslate"><span class="pre">torch.nn.Module</span></code></a> with <code class="docutils literal notranslate"><span class="pre">in_keys</span></code> and <code class="docutils literal notranslate"><span class="pre">out_keys</span></code>
+<p>A plain <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html#torch.nn.Module" title="(in PyTorch v2.16)"><code class="xref py py-class docutils literal notranslate"><span class="pre">torch.nn.Module</span></code></a> with <code class="docutils literal notranslate"><span class="pre">in_keys</span></code> and <code class="docutils literal notranslate"><span class="pre">out_keys</span></code>
 attributes also works in a sequence (see <a class="reference internal" href="#chain-modules-tensordictsequential">Chain modules:
 TensorDictSequential</a>), if its <code class="docutils literal notranslate"><span class="pre">forward</span></code> takes a tensordict, writes its
 outputs into it, and returns it.</p>
@@ -1967,7 +1967,7 @@ TensorClassModuleBase</a>).</p>
 </section>
 <section id="chain-modules-tensordictsequential">
 <h2>Chain modules: TensorDictSequential<a class="headerlink" href="#chain-modules-tensordictsequential" title="Link to this heading">#</a></h2>
-<p><a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.nn.Sequential.html#torch.nn.Sequential" title="(in PyTorch v2.15)"><code class="xref py py-class docutils literal notranslate"><span class="pre">torch.nn.Sequential</span></code></a> gives the output of each module to the next
+<p><a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.nn.Sequential.html#torch.nn.Sequential" title="(in PyTorch v2.16)"><code class="xref py py-class docutils literal notranslate"><span class="pre">torch.nn.Sequential</span></code></a> gives the output of each module to the next
 module as its only input, so it cannot hold a module with several inputs.
 <a class="reference internal" href="reference/generated/tensordict.nn.TensorDictSequential.html#tensordict.nn.TensorDictSequential" title="tensordict.nn.TensorDictSequential"><code class="xref py py-class docutils literal notranslate"><span class="pre">TensorDictSequential</span></code></a> runs a sequence of tensordict
 modules on one tensordict. Each module reads its <code class="docutils literal notranslate"><span class="pre">in_keys</span></code> from that
@@ -2036,7 +2036,7 @@ tensordict. The sequence does not track the keys of a callable that has no
 <span class="go">(tensor([2., 0., 2.]), tensor([-1., -1., -1.]), tensor([20., 20., 20.]))</span>
 </pre></div>
 </div>
-<p>A <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.nn.Sequential.html#torch.nn.Sequential" title="(in PyTorch v2.15)"><code class="xref py py-class docutils literal notranslate"><span class="pre">torch.nn.Sequential</span></code></a> of tensordict modules runs on a tensordict,
+<p>A <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.nn.Sequential.html#torch.nn.Sequential" title="(in PyTorch v2.16)"><code class="xref py py-class docutils literal notranslate"><span class="pre">torch.nn.Sequential</span></code></a> of tensordict modules runs on a tensordict,
 because each module returns the tensordict. But it has no <code class="docutils literal notranslate"><span class="pre">in_keys</span></code> and
 <code class="docutils literal notranslate"><span class="pre">out_keys</span></code>, so keyword calls, <code class="docutils literal notranslate"><span class="pre">select_out_keys</span></code>, and
 <code class="docutils literal notranslate"><span class="pre">select_subsequence</span></code> do not work on it. Use
@@ -2165,7 +2165,7 @@ computes <code class="docutils literal notranslate"><span class="pre">&quot;y&qu
 all in the list.</p></li>
 <li><p><a class="reference internal" href="reference/generated/tensordict.nn.skip_existing.html#tensordict.nn.skip_existing" title="tensordict.nn.skip_existing"><code class="xref py py-func docutils literal notranslate"><span class="pre">skip_existing()</span></code></a> returns the current value. It is
 <code class="docutils literal notranslate"><span class="pre">False</span></code> outside the block.</p></li>
-<li><p>Skipping is not compatible with <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile" title="(in PyTorch v2.15)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.compile()</span></code></a>. With
+<li><p>Skipping is not compatible with <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile" title="(in PyTorch v2.16)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.compile()</span></code></a>. With
 <code class="docutils literal notranslate"><span class="pre">fullgraph=True</span></code>, the call raises an error.</p></li>
 </ul>
 <p><code class="docutils literal notranslate"><span class="pre">set_skip_existing</span></code> also works as a decorator on the <code class="docutils literal notranslate"><span class="pre">forward</span></code> of a
@@ -2219,7 +2219,7 @@ parameters. It reads the parameters of the distribution at <code class="docutils
 <code class="docutils literal notranslate"><span class="pre">distribution_class(**params,</span> <span class="pre">**distribution_kwargs)</span></code>, and writes one value
 at each key of <code class="docutils literal notranslate"><span class="pre">out_keys</span></code>. The last part of each key in <code class="docutils literal notranslate"><span class="pre">in_keys</span></code> must be
 the name of an argument of the distribution, for example <code class="docutils literal notranslate"><span class="pre">&quot;loc&quot;</span></code> and
-<code class="docutils literal notranslate"><span class="pre">&quot;scale&quot;</span></code> for <a class="reference external" href="https://docs.pytorch.org/docs/stable/distributions.html#torch.distributions.normal.Normal" title="(in PyTorch v2.15)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Normal</span></code></a>. A dict <code class="docutils literal notranslate"><span class="pre">in_keys</span></code> maps
+<code class="docutils literal notranslate"><span class="pre">&quot;scale&quot;</span></code> for <a class="reference external" href="https://docs.pytorch.org/docs/stable/distributions.html#torch.distributions.normal.Normal" title="(in PyTorch v2.16)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Normal</span></code></a>. A dict <code class="docutils literal notranslate"><span class="pre">in_keys</span></code> maps
 each argument name to a key of the tensordict.</p>
 <p>To compute the parameters with a network, put one or more
 <a class="reference internal" href="reference/generated/tensordict.nn.TensorDictModule.html#tensordict.nn.TensorDictModule" title="tensordict.nn.TensorDictModule"><code class="xref py py-class docutils literal notranslate"><span class="pre">TensorDictModule</span></code></a> before it, in a
@@ -2253,7 +2253,7 @@ of the network into a location and a positive scale:</p>
 <a class="reference internal" href="reference/generated/tensordict.nn.distributions.Delta.html#tensordict.nn.distributions.Delta" title="tensordict.nn.distributions.Delta"><code class="xref py py-class docutils literal notranslate"><span class="pre">Delta</span></code></a>, which always returns its
 parameter. With it, the module copies its input to <code class="docutils literal notranslate"><span class="pre">out_keys</span></code>.</p>
 <p><code class="docutils literal notranslate"><span class="pre">distribution_class</span></code> can also be your own
-<a class="reference external" href="https://docs.pytorch.org/docs/stable/distributions.html#torch.distributions.distribution.Distribution" title="(in PyTorch v2.15)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Distribution</span></code></a> subclass, or any
+<a class="reference external" href="https://docs.pytorch.org/docs/stable/distributions.html#torch.distributions.distribution.Distribution" title="(in PyTorch v2.16)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Distribution</span></code></a> subclass, or any
 callable that returns a distribution. The module calls it with the entries
 of <code class="docutils literal notranslate"><span class="pre">in_keys</span></code> as keyword arguments. To set the value that the
 <code class="docutils literal notranslate"><span class="pre">DETERMINISTIC</span></code> interaction type returns (see below), give the class a
@@ -2309,8 +2309,8 @@ raises <code class="docutils literal notranslate"><span class="pre">NotImplement
 <li><p><code class="docutils literal notranslate"><span class="pre">DETERMINISTIC</span></code>: the <code class="docutils literal notranslate"><span class="pre">deterministic_sample</span></code> attribute of the
 distribution. If the distribution does not have one, the module uses the
 mode for distributions with enumerable support (for example
-<a class="reference external" href="https://docs.pytorch.org/docs/stable/distributions.html#torch.distributions.categorical.Categorical" title="(in PyTorch v2.15)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Categorical</span></code></a> and
-<a class="reference external" href="https://docs.pytorch.org/docs/stable/distributions.html#torch.distributions.bernoulli.Bernoulli" title="(in PyTorch v2.15)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Bernoulli</span></code></a>) and the mean for the others. For a
+<a class="reference external" href="https://docs.pytorch.org/docs/stable/distributions.html#torch.distributions.categorical.Categorical" title="(in PyTorch v2.16)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Categorical</span></code></a> and
+<a class="reference external" href="https://docs.pytorch.org/docs/stable/distributions.html#torch.distributions.bernoulli.Bernoulli" title="(in PyTorch v2.16)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Bernoulli</span></code></a>) and the mean for the others. For a
 distribution class that tensordict does not know, the module chooses from
 its support and warns.</p></li>
 </ul>
@@ -2362,7 +2362,7 @@ deterministic value <code class="docutils literal notranslate"><span class="pre"
 <p>The <code class="docutils literal notranslate"><span class="pre">generator</span></code> argument of
 <a class="reference internal" href="reference/generated/tensordict.nn.ProbabilisticTensorDictModule.html#tensordict.nn.ProbabilisticTensorDictModule" title="tensordict.nn.ProbabilisticTensorDictModule"><code class="xref py py-class docutils literal notranslate"><span class="pre">ProbabilisticTensorDictModule</span></code></a> makes the samples
 reproducible without a change to the global random state. Under
-<a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile" title="(in PyTorch v2.15)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.compile()</span></code></a>, the module ignores it. See its reference.</p>
+<a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile" title="(in PyTorch v2.16)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.compile()</span></code></a>, the module ignores it. See its reference.</p>
 </section>
 <section id="where-the-log-probability-goes">
 <span id="modules-log-prob-keys"></span><h3>Where the log-probability goes<a class="headerlink" href="#where-the-log-probability-goes" title="Link to this heading">#</a></h3>
@@ -2418,11 +2418,11 @@ the first</p></td>
 </div>
 <p>The rule for the default: the module adds <code class="docutils literal notranslate"><span class="pre">&quot;_log_prob&quot;</span></code> to the last part of
 each out-key. Each log-probability has the shape that the distribution
-gives. A <a class="reference external" href="https://docs.pytorch.org/docs/stable/distributions.html#torch.distributions.normal.Normal" title="(in PyTorch v2.15)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Normal</span></code></a> with a value of shape <code class="docutils literal notranslate"><span class="pre">[5,</span> <span class="pre">2]</span></code>
+gives. A <a class="reference external" href="https://docs.pytorch.org/docs/stable/distributions.html#torch.distributions.normal.Normal" title="(in PyTorch v2.16)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Normal</span></code></a> with a value of shape <code class="docutils literal notranslate"><span class="pre">[5,</span> <span class="pre">2]</span></code>
 gives a log-probability of shape <code class="docutils literal notranslate"><span class="pre">[5,</span> <span class="pre">2]</span></code>. To get one log-probability for
 each of the 5 rows, give a <code class="docutils literal notranslate"><span class="pre">distribution_class</span></code> that returns
 <code class="docutils literal notranslate"><span class="pre">Independent(Normal(loc,</span> <span class="pre">scale),</span> <span class="pre">1)</span></code>.
-<a class="reference external" href="https://docs.pytorch.org/docs/stable/distributions.html#torch.distributions.independent.Independent" title="(in PyTorch v2.15)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Independent</span></code></a> sums the
+<a class="reference external" href="https://docs.pytorch.org/docs/stable/distributions.html#torch.distributions.independent.Independent" title="(in PyTorch v2.16)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Independent</span></code></a> sums the
 log-probability over the last dimension.</p>
 <p>The <code class="docutils literal notranslate"><span class="pre">log_prob</span></code> methods follow the same setting. For one distribution,
 they return a tensor. For a
@@ -2500,7 +2500,7 @@ for ensembles, target networks, meta-learning, and per-sample gradients.</p>
 <h3>Extract and swap parameters<a class="headerlink" href="#extract-and-swap-parameters" title="Link to this heading">#</a></h3>
 <p><a class="reference internal" href="reference/generated/tensordict.TensorDict.html#tensordict.TensorDict.from_module" title="tensordict.TensorDict.from_module"><code class="xref py py-meth docutils literal notranslate"><span class="pre">from_module()</span></code></a> returns the parameters and buffers
 of a module in a tensordict. The entries are the module’s own
-<a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.nn.parameter.Parameter.html#torch.nn.parameter.Parameter" title="(in PyTorch v2.15)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Parameter</span></code></a> objects, so an in-place change to them changes
+<a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.nn.parameter.Parameter.html#torch.nn.parameter.Parameter" title="(in PyTorch v2.16)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Parameter</span></code></a> objects, so an in-place change to them changes
 the module. <a class="reference internal" href="reference/generated/tensordict.TensorDictBase.to_module.html#tensordict.TensorDictBase.to_module" title="tensordict.TensorDict.to_module"><code class="xref py py-meth docutils literal notranslate"><span class="pre">to_module()</span></code></a> puts the entries of a
 tensordict into a module. In a <code class="docutils literal notranslate"><span class="pre">with</span></code> block, it puts the original
 parameters back at the end of the block:</p>
@@ -2542,7 +2542,7 @@ optimizer, and load its state, with the parameters in the same order:</p>
 <p><a class="reference internal" href="reference/generated/tensordict.TensorDictBase.from_modules.html#tensordict.TensorDictBase.from_modules" title="tensordict.TensorDict.from_modules"><code class="xref py py-meth docutils literal notranslate"><span class="pre">from_modules()</span></code></a> stacks the parameters of several
 modules of the same structure into one tensordict, with a leading batch
 dimension. <a class="reference internal" href="reference/generated/tensordict.nn.functional_vmap.html#tensordict.nn.functional_vmap" title="tensordict.nn.functional_vmap"><code class="xref py py-func docutils literal notranslate"><span class="pre">functional_vmap()</span></code></a> calls one module with each
-set of parameters, with <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.vmap.html#torch.vmap" title="(in PyTorch v2.15)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.vmap()</span></code></a>, and stacks the outputs:</p>
+set of parameters, with <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.vmap.html#torch.vmap" title="(in PyTorch v2.16)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.vmap()</span></code></a>, and stacks the outputs:</p>
 <div class="doctest highlight-default notranslate"><div class="highlight"><pre><span></span><span class="gp">&gt;&gt;&gt; </span><span class="kn">from</span><span class="w"> </span><span class="nn">tensordict.nn</span><span class="w"> </span><span class="kn">import</span> <span class="n">functional_vmap</span>
 <span class="gp">&gt;&gt;&gt; </span><span class="n">nets</span> <span class="o">=</span> <span class="p">[</span><span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">(</span><span class="mi">3</span><span class="p">,</span> <span class="mi">1</span><span class="p">)</span> <span class="k">for</span> <span class="n">_</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="mi">4</span><span class="p">)]</span>
 <span class="gp">&gt;&gt;&gt; </span><span class="n">stacked</span> <span class="o">=</span> <span class="n">TensorDict</span><span class="o">.</span><span class="n">from_modules</span><span class="p">(</span><span class="o">*</span><span class="n">nets</span><span class="p">)</span>
@@ -2567,18 +2567,18 @@ dimension that indexes the sets:</p>
 </div>
 <p>The parameters can have several batch dimensions, for example
 <code class="docutils literal notranslate"><span class="pre">stacked.reshape(2,</span> <span class="pre">2)</span></code>. The outputs then get all of them as leading
-dimensions. For a module that <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.vmap.html#torch.vmap" title="(in PyTorch v2.15)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.vmap()</span></code></a> cannot handle, such as
-<a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.nn.GRU.html#torch.nn.GRU" title="(in PyTorch v2.15)"><code class="xref py py-class docutils literal notranslate"><span class="pre">torch.nn.GRU</span></code></a>, <code class="docutils literal notranslate"><span class="pre">loop=True</span></code> calls the sets one at a time and stacks
+dimensions. For a module that <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.vmap.html#torch.vmap" title="(in PyTorch v2.16)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.vmap()</span></code></a> cannot handle, such as
+<a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.nn.GRU.html#torch.nn.GRU" title="(in PyTorch v2.16)"><code class="xref py py-class docutils literal notranslate"><span class="pre">torch.nn.GRU</span></code></a>, <code class="docutils literal notranslate"><span class="pre">loop=True</span></code> calls the sets one at a time and stacks
 the results in the same layout.</p>
 <p>The <a class="reference internal" href="tutorials/functional.html"><span class="doc">functional tutorial</span></a> explains the
-<a class="reference internal" href="reference/generated/tensordict.TensorDictBase.to_module.html#tensordict.TensorDictBase.to_module" title="tensordict.TensorDict.to_module"><code class="xref py py-meth docutils literal notranslate"><span class="pre">to_module()</span></code></a> and <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.vmap.html#torch.vmap" title="(in PyTorch v2.15)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.vmap()</span></code></a> pattern that
+<a class="reference internal" href="reference/generated/tensordict.TensorDictBase.to_module.html#tensordict.TensorDictBase.to_module" title="tensordict.TensorDict.to_module"><code class="xref py py-meth docutils literal notranslate"><span class="pre">to_module()</span></code></a> and <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.vmap.html#torch.vmap" title="(in PyTorch v2.16)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.vmap()</span></code></a> pattern that
 this function wraps. <a class="reference internal" href="compile.html#compile"><span class="std std-ref">torch.compile, torch.func, torch.export, and CUDA graphs</span></a> shows that pattern under
-<a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile" title="(in PyTorch v2.15)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.compile()</span></code></a> and with <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.func.grad.html#torch.func.grad" title="(in PyTorch v2.15)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.func.grad()</span></code></a> for per-sample
+<a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile" title="(in PyTorch v2.16)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.compile()</span></code></a> and with <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.func.grad.html#torch.func.grad" title="(in PyTorch v2.16)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.func.grad()</span></code></a> for per-sample
 gradients.</p>
 <p><a class="reference internal" href="reference/generated/tensordict.nn.EnsembleModule.html#tensordict.nn.EnsembleModule" title="tensordict.nn.EnsembleModule"><code class="xref py py-class docutils literal notranslate"><span class="pre">EnsembleModule</span></code></a> does the same for a
 <a class="reference internal" href="reference/generated/tensordict.nn.TensorDictModule.html#tensordict.nn.TensorDictModule" title="tensordict.nn.TensorDictModule"><code class="xref py py-class docutils literal notranslate"><span class="pre">TensorDictModule</span></code></a>. It makes <code class="docutils literal notranslate"><span class="pre">num_copies</span></code> copies of
 the parameters of the module, initializes each copy again, and calls the
-module on the input with <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.vmap.html#torch.vmap" title="(in PyTorch v2.15)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.vmap()</span></code></a>. The output has a leading batch
+module on the input with <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.vmap.html#torch.vmap" title="(in PyTorch v2.16)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.vmap()</span></code></a>. The output has a leading batch
 dimension of size <code class="docutils literal notranslate"><span class="pre">num_copies</span></code>:</p>
 <div class="doctest highlight-default notranslate"><div class="highlight"><pre><span></span><span class="gp">&gt;&gt;&gt; </span><span class="kn">from</span><span class="w"> </span><span class="nn">tensordict.nn</span><span class="w"> </span><span class="kn">import</span> <span class="n">EnsembleModule</span>
 <span class="gp">&gt;&gt;&gt; </span><span class="n">ensemble</span> <span class="o">=</span> <span class="n">EnsembleModule</span><span class="p">(</span>
@@ -2634,7 +2634,7 @@ wraps: you can index it, set entries, and call <code class="docutils literal not
 apply:</p>
 <ul class="simple">
 <li><p>When you set an entry, <code class="docutils literal notranslate"><span class="pre">float16</span></code>, <code class="docutils literal notranslate"><span class="pre">float32</span></code>, and <code class="docutils literal notranslate"><span class="pre">float64</span></code> tensors
-become <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.nn.parameter.Parameter.html#torch.nn.parameter.Parameter" title="(in PyTorch v2.15)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Parameter</span></code></a>. Tensors of all other dtypes, including
+become <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.nn.parameter.Parameter.html#torch.nn.parameter.Parameter" title="(in PyTorch v2.16)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Parameter</span></code></a>. Tensors of all other dtypes, including
 <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code>, complex, and <code class="docutils literal notranslate"><span class="pre">bool</span></code>, become buffers. An optimizer does not see
 a buffer. With <code class="docutils literal notranslate"><span class="pre">no_convert=True</span></code>, all tensors that are not already
 parameters become buffers.</p></li>
@@ -2654,9 +2654,9 @@ value, but <code class="docutils literal notranslate"><span class="pre">paramete
 <a class="reference internal" href="reference/generated/tensordict.TensorDictParams.html#tensordict.TensorDictParams" title="tensordict.TensorDictParams"><code class="xref py py-class docutils literal notranslate"><span class="pre">TensorDictParams</span></code></a> instead.</p></li>
 <li><p>A <a class="reference internal" href="reference/generated/tensordict.TensorDictParams.html#tensordict.TensorDictParams" title="tensordict.TensorDictParams"><code class="xref py py-class docutils literal notranslate"><span class="pre">TensorDictParams</span></code></a> reads its entries from the
 tensordict that it wraps, not from the <code class="docutils literal notranslate"><span class="pre">_parameters</span></code> of the module.
-<a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.func.functional_call.html#torch.func.functional_call" title="(in PyTorch v2.15)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.func.functional_call()</span></code></a> and FSDP2 swap parameters by writing
+<a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.func.functional_call.html#torch.func.functional_call" title="(in PyTorch v2.16)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.func.functional_call()</span></code></a> and FSDP2 swap parameters by writing
 <code class="docutils literal notranslate"><span class="pre">_parameters</span></code>, so they silently use the stored values, and
-<a class="reference external" href="https://docs.pytorch.org/docs/stable/user_guide/torch_compiler/export/api_reference.html#torch.export.export" title="(in PyTorch v2.15)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.export.export()</span></code></a> captures the top-level entries that the
+<a class="reference external" href="https://docs.pytorch.org/docs/stable/user_guide/torch_compiler/export/api_reference.html#torch.export.export" title="(in PyTorch v2.16)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.export.export()</span></code></a> captures the top-level entries that the
 forward reads by key as constants. To call a module with other values, use <code class="docutils literal notranslate"><span class="pre">from_module</span></code> and
 <code class="docutils literal notranslate"><span class="pre">to_module</span></code> (see <a class="reference internal" href="#modules-parameters"><span class="std std-ref">Parameters as tensordicts</span></a>).</p></li>
 </ul>
@@ -2680,8 +2680,8 @@ forward reads by key as constants. To call a module with other values, use <code
 </section>
 <section id="compile-and-capture-modules">
 <h2>Compile and capture modules<a class="headerlink" href="#compile-and-capture-modules" title="Link to this heading">#</a></h2>
-<p>The modules of <a class="reference internal" href="reference/nn.html#module-tensordict.nn" title="tensordict.nn"><code class="xref py py-mod docutils literal notranslate"><span class="pre">tensordict.nn</span></code></a> work with <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile" title="(in PyTorch v2.15)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.compile()</span></code></a>,
-<a class="reference external" href="https://docs.pytorch.org/docs/stable/func.api.html#module-torch.func" title="(in PyTorch v2.15)"><code class="xref py py-mod docutils literal notranslate"><span class="pre">torch.func</span></code></a>, and <a class="reference external" href="https://docs.pytorch.org/docs/stable/user_guide/torch_compiler/export/api_reference.html#torch.export.export" title="(in PyTorch v2.15)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.export.export()</span></code></a>. A module that writes into
+<p>The modules of <a class="reference internal" href="reference/nn.html#module-tensordict.nn" title="tensordict.nn"><code class="xref py py-mod docutils literal notranslate"><span class="pre">tensordict.nn</span></code></a> work with <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile" title="(in PyTorch v2.16)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.compile()</span></code></a>,
+<a class="reference external" href="https://docs.pytorch.org/docs/stable/func.api.html#module-torch.func" title="(in PyTorch v2.16)"><code class="xref py py-mod docutils literal notranslate"><span class="pre">torch.func</span></code></a>, and <a class="reference external" href="https://docs.pytorch.org/docs/stable/user_guide/torch_compiler/export/api_reference.html#torch.export.export" title="(in PyTorch v2.16)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.export.export()</span></code></a>. A module that writes into
 its input recompiles when the key set of the input changes. For this limit,
 the others, and their workarounds, see <a class="reference internal" href="compile.html#compile"><span class="std std-ref">torch.compile, torch.func, torch.export, and CUDA graphs</span></a>. To record a module as
 a CUDA graph and replay it, use <a class="reference internal" href="reference/generated/tensordict.nn.CudaGraphModule.html#tensordict.nn.CudaGraphModule" title="tensordict.nn.CudaGraphModule"><code class="xref py py-class docutils literal notranslate"><span class="pre">CudaGraphModule</span></code></a> (see
@@ -2691,15 +2691,15 @@ a CUDA graph and replay it, use <a class="reference internal" href="reference/ge
 <h2>See also<a class="headerlink" href="#see-also" title="Link to this heading">#</a></h2>
 <ul class="simple">
 <li><p><a class="reference internal" href="reference/nn.html#api-nn"><span class="std std-ref">tensordict.nn</span></a>: the reference of every class and function on this page.</p></li>
-<li><p><a class="reference internal" href="compile.html#compile"><span class="std std-ref">torch.compile, torch.func, torch.export, and CUDA graphs</span></a>: <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile" title="(in PyTorch v2.15)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.compile()</span></code></a>, <a class="reference external" href="https://docs.pytorch.org/docs/stable/func.api.html#module-torch.func" title="(in PyTorch v2.15)"><code class="xref py py-mod docutils literal notranslate"><span class="pre">torch.func</span></code></a>,
-<a class="reference external" href="https://docs.pytorch.org/docs/stable/user_guide/torch_compiler/export/api_reference.html#torch.export.export" title="(in PyTorch v2.15)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.export.export()</span></code></a>, and CUDA graphs with tensordict modules.</p></li>
+<li><p><a class="reference internal" href="compile.html#compile"><span class="std std-ref">torch.compile, torch.func, torch.export, and CUDA graphs</span></a>: <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile" title="(in PyTorch v2.16)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.compile()</span></code></a>, <a class="reference external" href="https://docs.pytorch.org/docs/stable/func.api.html#module-torch.func" title="(in PyTorch v2.16)"><code class="xref py py-mod docutils literal notranslate"><span class="pre">torch.func</span></code></a>,
+<a class="reference external" href="https://docs.pytorch.org/docs/stable/user_guide/torch_compiler/export/api_reference.html#torch.export.export" title="(in PyTorch v2.16)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.export.export()</span></code></a>, and CUDA graphs with tensordict modules.</p></li>
 <li><p>The <a class="reference internal" href="tutorials/tensordict_module.html"><span class="doc">TensorDictModule tutorial</span></a>: a
 residual block built step by step from tensordict modules, plain functions
 in a sequence, and a first probabilistic module.</p></li>
 <li><p>The <a class="reference internal" href="tutorials/functional.html"><span class="doc">functional tutorial</span></a>: functional calls,
 ensembles, and <code class="docutils literal notranslate"><span class="pre">vmap</span></code> with <code class="docutils literal notranslate"><span class="pre">from_module</span></code> and <code class="docutils literal notranslate"><span class="pre">to_module</span></code>.</p></li>
 <li><p>The <a class="reference internal" href="tutorials/export.html"><span class="doc">export tutorial</span></a>: export a tensordict module
-with <a class="reference external" href="https://docs.pytorch.org/docs/stable/user_guide/torch_compiler/export/api_reference.html#torch.export.export" title="(in PyTorch v2.15)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.export.export()</span></code></a>, and select its outputs first.</p></li>
+with <a class="reference external" href="https://docs.pytorch.org/docs/stable/user_guide/torch_compiler/export/api_reference.html#torch.export.export" title="(in PyTorch v2.16)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.export.export()</span></code></a>, and select its outputs first.</p></li>
 <li><p><a class="reference external" href="https://pytorch.org/rl/">TorchRL</a>: policies, value networks, and losses
 built from these modules.</p></li>
 </ul>

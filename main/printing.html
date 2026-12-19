@@ -79,7 +79,7 @@
 
 <meta name="llm:navigation-file" content="https://docs.pytorch.org/tensordict/stable/llms.txt">
 <meta name="llm:sitemap" content="https://docs.pytorch.org/tensordict/stable/sitemap.xml">
-<meta name="llm:version" content="main (0.15.0.dev7235+gcab4e364b.d20261216)">
+<meta name="llm:version" content="main (0.15.0.dev7242+g504a44fe8.d20261219)">
 <meta name="llm:project" content="tensordict">
 <meta name="llm:page-type" content="documentation">
 <link rel="alternate" type="text/plain" href="https://docs.pytorch.org/tensordict/stable/llms.txt" title="LLM Navigation Guide">
@@ -185,7 +185,7 @@
   fbq('track', 'PageView');
 </script>
 <script>
-  document.documentElement.setAttribute('data-version', 'main (0.15.0.dev7235+gcab4e364b.d20261216)');
+  document.documentElement.setAttribute('data-version', 'main (0.15.0.dev7242+g504a44fe8.d20261219)');
 </script>
 <noscript>
   <img height="1" width="1" src="https://www.facebook.com/tr?id=243028289693773&ev=PageView&noscript=1" />
@@ -1855,8 +1855,8 @@ that appear. Most options choose the attributes of the detailed display: if
 all your work is on the CPU and nothing is shared, <code class="docutils literal notranslate"><span class="pre">device=cpu</span></code> and
 <code class="docutils literal notranslate"><span class="pre">is_shared=False</span></code> repeat on every line of it and tell you nothing. It
 works for the whole process, as a context manager, or as a decorator, as
-<a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.no_grad.html#torch.no_grad" title="(in PyTorch v2.15)"><code class="xref py py-class docutils literal notranslate"><span class="pre">torch.no_grad</span></code></a> does for the last two. Its role is similar to
-<a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.set_printoptions.html#torch.set_printoptions" title="(in PyTorch v2.15)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.set_printoptions()</span></code></a>, which is only a function.</p>
+<a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.no_grad.html#torch.no_grad" title="(in PyTorch v2.16)"><code class="xref py py-class docutils literal notranslate"><span class="pre">torch.no_grad</span></code></a> does for the last two. Its role is similar to
+<a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.set_printoptions.html#torch.set_printoptions" title="(in PyTorch v2.16)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.set_printoptions()</span></code></a>, which is only a function.</p>
 <section id="for-the-whole-process">
 <h3>For the whole process<a class="headerlink" href="#for-the-whole-process" title="Link to this heading">#</a></h3>
 <p>Call <code class="docutils literal notranslate"><span class="pre">set_printoptions(...).set()</span></code> to change the defaults for the rest of

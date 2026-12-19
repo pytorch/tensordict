@@ -16,7 +16,7 @@ Parameters:
 
 Keyword Arguments:
 
-- **group** (*torch.distributed.ProcessGroup**,**optional*) - the process group.
+- **group** ([*ProcessGroup*](https://docs.pytorch.org/docs/stable/distributed.html#torch.distributed.ProcessGroup)*,**optional*) - the process group.
 Defaults to `None`, the default process group.
 - **async_op** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, returns the list of `Work`
 objects of the reductions without waiting for them: call `wait()`

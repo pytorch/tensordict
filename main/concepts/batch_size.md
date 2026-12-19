@@ -366,7 +366,7 @@ True
 ```
 
 If a dataset returns tensordicts with no batch dimensions, the default collate
-function of [`torch.utils.data.DataLoader`](https://docs.pytorch.org/docs/stable/data.html#torch.utils.data.DataLoader) stacks them into a tensordict
+function of [`torch.utils.data.DataLoader`](https://docs.pytorch.org/docs/stable/utils/data.html#torch.utils.data.DataLoader) stacks them into a tensordict
 with one batch dimension (see [Load data and share it between processes](../data_loading.html#data-loading)).
 
 ## See also

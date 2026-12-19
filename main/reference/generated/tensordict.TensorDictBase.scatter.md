@@ -21,7 +21,7 @@ ranks. Defaults to `None`.
 
 Keyword Arguments:
 
-- **group** (*torch.distributed.ProcessGroup**,**optional*) - the process group.
+- **group** ([*ProcessGroup*](https://docs.pytorch.org/docs/stable/distributed.html#torch.distributed.ProcessGroup)*,**optional*) - the process group.
 Defaults to `None`, which uses the default group.
 - **device** ([*device*](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device)*or*[*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*,**optional*) - on the receiving ranks, the
 device of the receive buffer. Defaults to `None`, which uses

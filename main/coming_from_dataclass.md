@@ -4,7 +4,7 @@ Many PyTorch projects keep a batch in a `@dataclass` of tensors, and then
 write the operations that the batch needs: a `to(device)` and a
 `pin_memory()` that move every field, a `__getitem__` that slices every
 field, and a `stack` or `collate_fn` helper for the
-[`DataLoader`](https://docs.pytorch.org/docs/stable/data.html#torch.utils.data.DataLoader). Each new field means an edit to each of
+[`DataLoader`](https://docs.pytorch.org/docs/stable/utils/data.html#torch.utils.data.DataLoader). Each new field means an edit to each of
 these methods. A [`TensorClass`](reference/generated/tensordict.TensorClass.html#tensordict.TensorClass) declares its fields in the
 same way, and has these operations for all its fields, nested ones too. It is
 also a pytree, so [`torch.compile()`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile), [`torch.vmap()`](https://docs.pytorch.org/docs/stable/generated/torch.vmap.html#torch.vmap) and

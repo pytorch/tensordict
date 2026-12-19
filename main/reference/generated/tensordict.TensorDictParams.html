@@ -79,7 +79,7 @@
 
 <meta name="llm:navigation-file" content="https://docs.pytorch.org/tensordict/stable/llms.txt">
 <meta name="llm:sitemap" content="https://docs.pytorch.org/tensordict/stable/sitemap.xml">
-<meta name="llm:version" content="main (0.15.0.dev7235+gcab4e364b.d20261216)">
+<meta name="llm:version" content="main (0.15.0.dev7242+g504a44fe8.d20261219)">
 <meta name="llm:project" content="tensordict">
 <meta name="llm:page-type" content="api">
 <link rel="alternate" type="text/plain" href="https://docs.pytorch.org/tensordict/stable/llms.txt" title="LLM Navigation Guide">
@@ -185,7 +185,7 @@
   fbq('track', 'PageView');
 </script>
 <script>
-  document.documentElement.setAttribute('data-version', 'main (0.15.0.dev7235+gcab4e364b.d20261216)');
+  document.documentElement.setAttribute('data-version', 'main (0.15.0.dev7242+g504a44fe8.d20261219)');
 </script>
 <noscript>
   <img height="1" width="1" src="https://www.facebook.com/tr?id=243028289693773&ev=PageView&noscript=1" />
@@ -1766,8 +1766,8 @@ documentation.</p>
 <dl class="py class">
 <dt class="sig sig-object py" id="tensordict.TensorDictParams">
 <em class="property"><span class="pre">class</span><span class="w"> </span></em><span class="sig-prename descclassname"><span class="pre">tensordict.</span></span><span class="sig-name descname"><span class="pre">TensorDictParams</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">parameters</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><a class="reference internal" href="tensordict.TensorDictBase.html#tensordict.TensorDictBase" title="tensordict.base.TensorDictBase"><span class="pre">TensorDictBase</span></a><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><a class="reference external" href="https://docs.python.org/3/builtins/stdtypes.html#dict" title="(in Python v3.15)"><span class="pre">dict</span></a><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><a class="reference external" href="https://docs.python.org/3/builtins/constants.html#None" title="(in Python v3.15)"><span class="pre">None</span></a></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">*</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">no_convert</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">lock</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><a class="reference external" href="https://docs.python.org/3/builtins/functions.html#bool" title="(in Python v3.15)"><span class="pre">bool</span></a></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">False</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">**</span></span><span class="n"><span class="pre">kwargs</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#tensordict.TensorDictParams" title="Link to this definition">#</a></dt>
-<dd><p>Bases: <a class="reference internal" href="tensordict.TensorDictBase.html#tensordict.TensorDictBase" title="tensordict.base.TensorDictBase"><code class="xref py py-class docutils literal notranslate"><span class="pre">TensorDictBase</span></code></a>, <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html#torch.nn.Module" title="(in PyTorch v2.15)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Module</span></code></a></p>
-<p>A TensorDict whose entries are registered as the parameters and buffers of an <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html#torch.nn.Module" title="(in PyTorch v2.15)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Module</span></code></a>.</p>
+<dd><p>Bases: <a class="reference internal" href="tensordict.TensorDictBase.html#tensordict.TensorDictBase" title="tensordict.base.TensorDictBase"><code class="xref py py-class docutils literal notranslate"><span class="pre">TensorDictBase</span></code></a>, <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html#torch.nn.Module" title="(in PyTorch v2.16)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Module</span></code></a></p>
+<p>A TensorDict whose entries are registered as the parameters and buffers of an <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html#torch.nn.Module" title="(in PyTorch v2.16)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Module</span></code></a>.</p>
 <p>Use it to keep a TensorDict of parameters on a module, for example the
 stacked weights of an ensemble or a copy of the weights for a target
 network. A plain TensorDict attribute is not seen by <code class="docutils literal notranslate"><span class="pre">module.parameters()</span></code>,
@@ -1777,7 +1777,7 @@ seen by all three, so an optimizer can train its entries.</p>
 it, set entries, and call <a class="reference internal" href="tensordict.TensorDictBase.to_module.html#tensordict.TensorDictBase.to_module" title="tensordict.TensorDictBase.to_module"><code class="xref py py-meth docutils literal notranslate"><span class="pre">to_module()</span></code></a> to
 load the values into a module. <code class="xref py py-meth docutils literal notranslate"><span class="pre">named_parameters()</span></code> names each entry
 by its nested key joined with <code class="docutils literal notranslate"><span class="pre">&quot;.&quot;</span></code>, for example <code class="docutils literal notranslate"><span class="pre">&quot;0.weight&quot;</span></code>, as
-<a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html#torch.nn.Module" title="(in PyTorch v2.15)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Module</span></code></a> does.</p>
+<a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html#torch.nn.Module" title="(in PyTorch v2.16)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Module</span></code></a> does.</p>
 <p>When you set an entry, float16, float32 and float64 tensors become
 <code class="xref py py-class docutils literal notranslate"><span class="pre">Parameter</span></code>. Tensors of all other dtypes (including
 bfloat16, complex and bool) become buffers. An optimizer built from
@@ -1808,11 +1808,11 @@ tensordict that it wraps, not from the <code class="docutils literal notranslate
 <code class="docutils literal notranslate"><span class="pre">_buffers</span></code> of the module. The tools that swap the parameters
 of a module by writing <code class="docutils literal notranslate"><span class="pre">_parameters</span></code> therefore do not reach it,
 and silently use the stored values:
-<a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.func.functional_call.html#torch.func.functional_call" title="(in PyTorch v2.15)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.func.functional_call()</span></code></a> (and <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.func.grad.html#torch.func.grad" title="(in PyTorch v2.15)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.func.grad()</span></code></a>
-through it), <a class="reference external" href="https://docs.pytorch.org/docs/stable/user_guide/torch_compiler/export/api_reference.html#torch.export.export" title="(in PyTorch v2.15)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.export.export()</span></code></a>, which captures the
+<a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.func.functional_call.html#torch.func.functional_call" title="(in PyTorch v2.16)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.func.functional_call()</span></code></a> (and <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.func.grad.html#torch.func.grad" title="(in PyTorch v2.16)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.func.grad()</span></code></a>
+through it), <a class="reference external" href="https://docs.pytorch.org/docs/stable/user_guide/torch_compiler/export/api_reference.html#torch.export.export" title="(in PyTorch v2.16)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.export.export()</span></code></a>, which captures the
 top-level entries that the forward reads by key (<code class="docutils literal notranslate"><span class="pre">params[&quot;w&quot;]</span></code>)
 as constants, and FSDP2
-(<a class="reference external" href="https://docs.pytorch.org/docs/stable/distributed.fsdp.fully_shard.html#torch.distributed.fsdp.fully_shard" title="(in PyTorch v2.15)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.distributed.fsdp.fully_shard()</span></code></a>), where the forward
+(<a class="reference external" href="https://docs.pytorch.org/docs/stable/distributed/fsdp.fully_shard.html#torch.distributed.fsdp.fully_shard" title="(in PyTorch v2.16)"><code class="xref py py-func docutils literal notranslate"><span class="pre">torch.distributed.fsdp.fully_shard()</span></code></a>), where the forward
 reads the original entries, so the sharded parameters get no
 gradient and the optimizer does not train them. To call a module
 with other values for its entries, use
