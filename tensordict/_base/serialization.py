@@ -61,6 +61,7 @@ from tensordict.base import (
 )
 from tensordict.memmap import _raise_if_jagged, MemoryMappedTensor
 from tensordict.utils import (
+    _disable_compile,
     _DTYPE_TO_STR_DTYPE,
     _encode_key_for_filesystem,
     _get_robust_key_setting_with_warning,
@@ -3262,7 +3263,7 @@ def _consolidated_metadata_json(metadata: dict) -> bytes:
     return metadata_json
 
 
-@torch.compiler.disable
+@_disable_compile
 def _consolidate_eager(td, filename, **kwargs):
     """Runs ``consolidate(filename, **kwargs)`` on ``td`` outside of ``torch.compile``.
 

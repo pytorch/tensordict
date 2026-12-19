@@ -87,6 +87,7 @@ from tensordict.utils import (
     _compact_repr,
     _convert_list_to_stack,
     _copy_cached_result,
+    _DEFER_DYNAMO,
     _erase_cache_first,
     _expand_as_right_by_shape,
     _foreach,
@@ -161,7 +162,9 @@ __all__ = [
     "set_get_defaults_to_none",
 ]
 
-_foreach_copy_compiled = allow_in_graph(_foreach_copy_)
+_foreach_copy_compiled = (
+    _foreach_copy_ if _DEFER_DYNAMO else allow_in_graph(_foreach_copy_)
+)
 
 _has_h5 = importlib.util.find_spec("h5py") is not None
 

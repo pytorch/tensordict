@@ -19,6 +19,7 @@ import re
 import signal
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 import types
@@ -2336,6 +2337,37 @@ def test_logging_level_env_var(level, expected_level, shows_debug):
     assert ("[tensordict][DEBUG] debug message" in result.stderr) is shows_debug
 
 
+@pytest.mark.skipif(
+    not sysconfig.get_config_var("Py_GIL_DISABLED"), reason="free-threaded Python"
+)
+def test_eager_import_does_not_load_triton(tmp_path):
+    (tmp_path / "triton.py").write_text(
+        "raise AssertionError('eager import loaded Triton')"
+    )
+    code = (
+        "import sys, torch\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import tensordict, tensordict.nn\n"
+        "td = tensordict.TensorDict(x=torch.ones(4), batch_size=[4])\n"
+        "assert torch.equal((td + 1)['x'], torch.full((4,), 2.0))\n"
+        "assert 'triton' not in sys.modules\n"
+        "assert not sys._is_gil_enabled()\n"
+        "sys.path.pop(0)\n"
+        "def run(td):\n"
+        "    return torch.vmap(lambda row: row['x'] + 1)(td)\n"
+        "out = torch.compile(run, fullgraph=True, backend='eager')(td)\n"
+        "assert torch.equal(out, td['x'] + 1)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path)],
+        env={k: v for k, v in os.environ.items() if k != "PYTHON_GIL"},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize("scenario", ["import", "dynamo_first"])
 def test_import_registers_dynamo_functions(scenario):
     # tensordict registers some of its functions with Dynamo when it is
@@ -2349,7 +2381,7 @@ def test_import_registers_dynamo_functions(scenario):
         "import tensordict, tensordict.nn\n"
         "from tensordict import base\n"
         "from torch._dynamo import trace_rules\n"
-        "assert trace_rules.lookup_callable(base._foreach_copy_compiled) is not None\n"
+        "assert trace_rules.lookup(base._foreach_copy_compiled) is trace_rules.TorchInGraphFunctionVariable\n"
         "def lock(td):\n"
         "    td.lock_()\n"
         "    return td['a'] + 1\n"
@@ -2522,7 +2554,7 @@ _COMPILE_CHECKS = (
         "tensordict's Dynamo registrations",
         "from tensordict import base\n"
         "from torch._dynamo import trace_rules\n"
-        "assert trace_rules.lookup_callable(base._foreach_copy_compiled) is not None\n",
+        "assert trace_rules.lookup(base._foreach_copy_compiled) is trace_rules.TorchInGraphFunctionVariable\n",
     ),
     (
         "torch.compile of a locked TensorDict",

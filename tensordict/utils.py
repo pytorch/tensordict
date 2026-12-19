@@ -9,6 +9,7 @@ import concurrent.futures
 import contextvars
 import functools
 import html
+import importlib.util
 import itertools
 import logging
 import math
@@ -16,6 +17,7 @@ import os
 import queue
 import re
 import sys
+import sysconfig
 import threading
 import time
 import warnings
@@ -53,12 +55,7 @@ from torch import Tensor
 from torch._C._functorch import (  # noqa: F401  # @manual=fbcode//caffe2:torch
     is_batchedtensor,
 )
-from torch.compiler import (
-    allow_in_graph,
-    assume_constant_result,
-    is_compiling,
-    is_dynamo_compiling,
-)
+from torch.compiler import allow_in_graph, is_compiling, is_dynamo_compiling
 from torch.nn.parameter import (
     Buffer,
     UninitializedBuffer,
@@ -123,9 +120,26 @@ __all__ = [
 ]
 
 
-# Dynamo cannot trace these C++ functions: allow_in_graph lets torch.compile call them
-_add_batch_dim = allow_in_graph(torch._C._functorch._add_batch_dim)
-_remove_batch_dim = allow_in_graph(torch._C._functorch._remove_batch_dim)
+# Importing Dynamo also imports Triton, whose native extension can enable
+# the GIL. Keep eager CUDA usable without importing either on these builds.
+_DEFER_DYNAMO = bool(sysconfig.get_config_var("Py_GIL_DISABLED")) and (
+    importlib.util.find_spec("triton") is not None
+)
+if _DEFER_DYNAMO and not TYPE_CHECKING:
+    from torch._functorch.vmap import _add_batch_dim, _remove_batch_dim
+
+    _disable_compile = torch._disable_dynamo
+
+    def _assume_constant_result(fn):
+        # The marker set by torch.compiler.assume_constant_result.
+        fn._dynamo_marked_constant = True
+        return fn
+
+else:
+    _add_batch_dim = allow_in_graph(torch._C._functorch._add_batch_dim)
+    _remove_batch_dim = allow_in_graph(torch._C._functorch._remove_batch_dim)
+    _disable_compile = torch.compiler.disable
+    _assume_constant_result = torch.compiler.assume_constant_result
 
 
 if not _has_funcdim:
@@ -4321,7 +4335,7 @@ def _lock_warn():
     )
 
 
-_lock_warn = assume_constant_result(_lock_warn)
+_lock_warn = _assume_constant_result(_lock_warn)
 
 
 _zip_strict = functools.partial(zip, strict=True)
