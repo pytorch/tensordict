@@ -29,6 +29,7 @@ from tensordict import (
     lazy_stack,
     LazyStackedTensorDict,
     MemoryMappedTensor,
+    MetaData,
     NonTensorData,
     NonTensorStack,
     PersistentTensorDict,
@@ -11890,6 +11891,28 @@ class TestLazyStackedTensorDict:
         loaded = TensorDict.load_memmap(tmp_path / "long")
         assert len(loaded.tensordicts) == 2
         assert (loaded == out).all()
+
+    @pytest.mark.parametrize("route", ["memmap", "memmap_like", "save"])
+    def test_memmap_lazy_stack_of_same_metadata(self, tmp_path, route):
+        # #3921: lazy_stack merges equal MetaData members into one MetaData;
+        # the out-of-place routes keep the lazy stack, as memmap_() does
+        cfg = {"lr": 0.1}
+        out = getattr(LazyStackedTensorDict(MetaData(cfg), MetaData(cfg)), route)(
+            tmp_path / "s"
+        )
+        assert type(out) is LazyStackedTensorDict
+        assert out.is_memmap() and out.is_locked
+        assert [type(td) for td in out.tensordicts] == [MetaData, MetaData]
+        assert [td.data for td in out.tensordicts] == [cfg, cfg]
+        loaded = TensorDict.load_memmap(tmp_path / "s")
+        assert type(loaded) is LazyStackedTensorDict
+        assert [td.data for td in loaded.tensordicts] == [cfg, cfg]
+        parent = TensorDict(
+            m=LazyStackedTensorDict(MetaData(cfg), MetaData(cfg)), batch_size=[2]
+        )
+        out = getattr(parent, route)(tmp_path / "p")
+        assert type(out.get("m")) is LazyStackedTensorDict
+        assert [td.data for td in out.get("m").tensordicts] == [cfg, cfg]
 
 
 if __name__ == "__main__":
