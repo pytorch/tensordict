@@ -2200,6 +2200,34 @@ def test_import_loads_dynamo_before_runtime_wrappers():
     assert result.stdout.strip() == "ok"
 
 
+def test_import_loads_utils_before_archive_and_memmap():
+    # #3928: when tensordict.utils was first imported from tensordict.memmap,
+    # which tensordict._archive imports, torch._inductor.config, which
+    # tensordict.utils imports through torch._dynamo, took 5 to 13 times
+    # longer to import. The finder records which of the two modules had
+    # started to import when tensordict.utils started.
+    code = (
+        "import sys\n"
+        "class Finder:\n"
+        "    started = None\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name == 'tensordict.utils' and Finder.started is None:\n"
+        "            Finder.started = [\n"
+        "                n for n in ('tensordict._archive', 'tensordict.memmap')\n"
+        "                if n in sys.modules\n"
+        "            ]\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, Finder())\n"
+        "import tensordict\n"
+        "print(Finder.started)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=300
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "[]"
+
+
 def _run_in_fresh_interpreter(steps):
     """Runs ``(label, source)`` steps in one fresh interpreter, in order.
 
