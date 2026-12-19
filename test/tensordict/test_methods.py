@@ -6165,7 +6165,7 @@ def test_load_memmap_pickle_refusal_names_file(tmp_path, archive, stack):
     expected = f"{path}::{entry}" if archive else str(path / entry)
     with pytest.raises(RuntimeError, match="Refusing to load pickled") as err:
         load_memmap(path, allow_pickle=False)
-    assert str(err.value).endswith(f"Refused file: {expected}")
+    assert str(err.value).endswith(f"Refused file: {expected!r}")
 
 
 def test_load_memmap_json_values_default_loads(tmp_path):
