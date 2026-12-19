@@ -1412,6 +1412,26 @@ class TestNonTensorData:
         assert torch.equal(td[0]["n", "s"], torch.as_tensor(value))
         assert td[2]["n", "s"] == "v"
 
+    def test_stack_data_keeps_capture_mode(self):
+        comparing, release = threading.Event(), threading.Event()
+
+        class Value:
+            def __eq__(self, other):
+                comparing.set()
+                return release.wait(10)
+
+        with set_capture_non_tensor_stack(False), ThreadPoolExecutor(1) as pool:
+            stack = NonTensorStack(Value(), Value())
+            reading = pool.submit(getattr, stack, "data")
+            try:
+                assert comparing.wait(10)
+                other = torch.stack([NonTensorData("a"), NonTensorData("a")])
+                assert isinstance(other, NonTensorStack)
+                assert not capture_non_tensor_stack()
+            finally:
+                release.set()
+            assert reading.result() is stack[0].data
+
     def test_set_at_non_tensor_stack_data(self):
         # The members of a NonTensorStack are NonTensorData: set_at_ writes
         # the value into the first one, which holds it as it is

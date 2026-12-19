@@ -61,7 +61,6 @@ from tensordict._td import is_tensor_collection, NO_DEFAULT, TensorDict, TensorD
 from tensordict._td_memmap import _format_metadata
 from tensordict._tensorcollection import TensorCollection
 from tensordict._torch_func import _POINTWISE_FUNCTIONS, TD_HANDLED_FUNCTIONS
-from tensordict._utils_options import _set_capture_non_tensor_stack
 from tensordict.base import (
     _current_definition,
     _is_accepted_class,
@@ -7981,8 +7980,7 @@ class NonTensorData(NonTensorDataBase):
             if out.batch_size != result.batch_size:
                 raise RuntimeError("out.batch_size and cat batch size must match.")
             if isinstance(out, NonTensorData) and isinstance(result, NonTensorStack):
-                with _set_capture_non_tensor_stack(True):
-                    result = cls._stack_non_tensor(values, dim=dim)
+                result = cls._stack_non_tensor(values, dim=dim, capture=True)
             out.update_(result)
             return out
         return result
@@ -8135,19 +8133,23 @@ class NonTensorData(NonTensorDataBase):
         list_of_non_tensor: list[NonTensorDataBase | NonTensorStack],
         dim: int = 0,
         raise_if_non_unique=False,
+        *,
+        capture: bool | None = None,
     ):
         # checks have been performed previously, so we're sure the list is non-empty
         first = list_of_non_tensor[0]
 
         ids = set()
         firstdata = NO_DEFAULT
-        return_stack = not capture_non_tensor_stack()
+        if capture is None:
+            capture = capture_non_tensor_stack()
+        return_stack = not capture
         if return_stack:
             return NonTensorStack(*list_of_non_tensor, stack_dim=dim)
         for data in list_of_non_tensor:
             if not isinstance(data, cls):
                 if raise_if_non_unique:
-                    cls._stack_non_tensor(data, raise_if_non_unique=raise_if_non_unique)
+                    cls._stack_non_tensor(data, raise_if_non_unique=True, capture=True)
                 else:
                     return_stack = True
                 break
@@ -8163,8 +8165,6 @@ class NonTensorData(NonTensorDataBase):
                     )
                 return_stack = True
                 break
-        else:
-            return_stack = not capture_non_tensor_stack()
         if not return_stack:
             batch_size = list(first.batch_size)
             batch_size.insert(dim, len(list_of_non_tensor))
@@ -9242,13 +9242,12 @@ class NonTensorStack(LazyStackedTensorDict):
             'x'
         """
         try:
-            with _set_capture_non_tensor_stack(True):
-                nt = NonTensorData._stack_non_tensor(
-                    self.tensordicts, raise_if_non_unique=True
-                )
-                if not isinstance(nt, NonTensorData):
-                    raise ValueError
-                return nt.data
+            nt = NonTensorData._stack_non_tensor(
+                self.tensordicts, raise_if_non_unique=True, capture=True
+            )
+            if not isinstance(nt, NonTensorData):
+                raise ValueError
+            return nt.data
         except ValueError:
             raise AttributeError(
                 "Cannot get the non-unique data of a NonTensorStack. Use .tolist() instead."
