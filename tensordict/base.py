@@ -24,7 +24,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from functools import lru_cache, wraps
 from pathlib import Path
 from textwrap import indent
-from threading import local
+from threading import local, RLock
 from types import EllipsisType
 from typing import (
     Any,
@@ -1574,6 +1574,7 @@ _TD_HANDLED_FUNCTIONS: dict[Callable, Callable] = {}
 # The first registered class of each (module, qualname), and the definitions,
 # oldest first, of each one that was registered more than once, as a notebook
 # cell that defines a tensorclass does when it is rerun (#3900).
+_REGISTRATION_LOCK = RLock()
 _DEFINED_CLASSES: dict[tuple[str, str], type] = {}
 _REDEFINED_CLASSES: dict[tuple[str, str], list[type]] = {}
 
@@ -1581,17 +1582,14 @@ _REDEFINED_CLASSES: dict[tuple[str, str], list[type]] = {}
 def _register_tensor_class(cls):
     global _ACCEPTED_CLASSES
     name = (cls.__module__, cls.__qualname__)
-    definitions = _REDEFINED_CLASSES.get(name)
-    if definitions is not None:
-        if cls not in definitions:
-            definitions.append(cls)
-    else:
+    with _REGISTRATION_LOCK:
         first = _DEFINED_CLASSES.setdefault(name, cls)
         if first is not cls:
-            _REDEFINED_CLASSES[name] = [first, cls]
-    _ACCEPTED_CLASSES = set(_ACCEPTED_CLASSES)
-    _ACCEPTED_CLASSES.add(cls)
-    _ACCEPTED_CLASSES = tuple(_ACCEPTED_CLASSES)
+            definitions = _REDEFINED_CLASSES.setdefault(name, [first])
+            if cls not in definitions:
+                definitions.append(cls)
+        if cls not in _ACCEPTED_CLASSES:
+            _ACCEPTED_CLASSES = (*_ACCEPTED_CLASSES, cls)
 
 
 def _current_definition(cls: type, keys: Iterable[Any]) -> type:
@@ -1599,8 +1597,8 @@ def _current_definition(cls: type, keys: Iterable[Any]) -> type:
 
     ``cls`` is the class that a loader found by a saved name, whose
     ``(module, qualname)`` is in ``_REDEFINED_CLASSES``. The loaders take the
-    first match in ``_ACCEPTED_CLASSES``, whose order changes from process to
-    process, so ``cls`` can be any definition (#3900). The name is resolved as
+    first match in ``_ACCEPTED_CLASSES``, so ``cls`` can be any definition
+    (#3900). The name is resolved as
     ``pickle`` resolves it, but through the ``__dict__`` of the module and of
     each enclosing class, so that no user code runs. If it refers to another
     registered definition, both being tensorclasses, and ``keys`` are fields
@@ -1691,8 +1689,8 @@ def _is_accepted_class(cls: type) -> bool:
     hit = memo.get(cls)
     if hit is not None and hit[1] is mro:
         return hit[0]
-    # issubclass walks the tuple, in an order that changes from process to
-    # process, and calls ABCMeta.__subclasscheck__ for each ABC in it.
+    # issubclass walks the tuple, in registration order,
+    # and calls ABCMeta.__subclasscheck__ for each ABC in it.
     out = issubclass(cls, _ACCEPTED_CLASSES)
     if cls in _TENSOR_COLLECTION_MEMO:
         # Only a class that _TENSOR_COLLECTION_MEMO keeps alive already, as
