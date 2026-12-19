@@ -9361,6 +9361,20 @@ class TestTensorDictParams:
         assert not stack.is_locked
         assert calls == []
 
+    def test_unlock_lazy_stack_tensorclass_content_no_warning(self):
+        # #3889: the dry run of a TensorDictParams over a tensorclass went
+        # through the tensorclass fallback, which warns
+        @tensorclass
+        class TC:
+            x: torch.Tensor
+
+        params = TensorDictParams(TC(x=torch.zeros(3)), no_convert="skip")
+        stack = lazy_stack([params, TensorDict(x=torch.zeros(3))]).lock_()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            stack.unlock_()
+        assert not stack.is_locked
+
     def test_unlock_lazy_stack_second_holder_raises(self):
         # #3889: a member that another locked tensordict also holds still
         # blocks unlock_() of the stack, which raises before it changes
