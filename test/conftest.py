@@ -20,8 +20,10 @@ except Exception:
 # declared free-threading support switches the GIL on, and every later test of
 # the process then runs with the GIL. The free-threaded CI jobs set
 # TD_CHECK_GIL=1 to fail the run when that happens.
-_check_gil = os.environ.get("TD_CHECK_GIL") == "1" and bool(
-    sysconfig.get_config_var("Py_GIL_DISABLED")
+_expected_python = os.environ.get("TD_TEST_PYTHON", "")
+_check_gil = _expected_python.endswith("t") or (
+    os.environ.get("TD_CHECK_GIL") == "1"
+    and sysconfig.get_config_var("Py_GIL_DISABLED")
 )
 # Whether the GIL was on before the first test ran, and the test that is failed
 # for it: once, and again when that test is run again (pytest-rerunfailures),
@@ -67,6 +69,15 @@ def pytest_addoption(parser):
 
 
 def pytest_configure(config):
+    if _expected_python.endswith("t"):
+        version = f"{sys.version_info.major}.{sys.version_info.minor}t"
+        if (
+            not sysconfig.get_config_var("Py_GIL_DISABLED")
+            or version != _expected_python
+        ):
+            raise pytest.UsageError(
+                f"Expected Python {_expected_python}, got {sys.version}"
+            )
     config.addinivalue_line("markers", "slow: mark test as slow to run")
 
 

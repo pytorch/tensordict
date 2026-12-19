@@ -19,6 +19,7 @@ export LIST_TO_STACK=1
 export TD_CHECK_INVARIANTS=1
 # test/conftest.py fails the run if the GIL turns on
 export TD_CHECK_GIL=1
+export TD_TEST_PYTHON="$PYTHON_VERSION"
 # thread_unsafe_tests.py, the plugin that marks the tests to run in one thread,
 # and reports them at the end
 export PYTHONPATH="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )${PYTHONPATH:+:$PYTHONPATH}"

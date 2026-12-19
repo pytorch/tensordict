@@ -149,6 +149,16 @@ def test_ci_credential_reusable_permission_ceiling(filename):
                 )
 
 
+def test_ci_free_threaded_unit_tests():
+    job = _credential_workflow("test-linux.yml")["jobs"]["test-cpu"]
+    assert {"3.14t", "3.15t"} <= set(job["strategy"]["matrix"]["python_version"])
+    run = next(step for step in job["steps"] if "run_test.sh" in step.get("run", ""))
+    assert run["env"]["PYTHON_VERSION"] == "${{ matrix.python_version }}"
+    for script in ("run_test.sh", "run_test_threads.sh"):
+        source = (_ROOT / ".github/unittest/linux/scripts" / script).read_text()
+        assert 'export TD_TEST_PYTHON="$PYTHON_VERSION"' in source
+
+
 def test_ci_credential_nightly_publisher():
     workflow = _credential_workflow("nightly_build.yml")
     assert "secrets." not in json.dumps(workflow.get("env", {}))
