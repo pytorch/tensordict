@@ -1279,8 +1279,14 @@ class _Serialization:
                 storage.share_memory_()
         else:
             # Represent the json metadata as a tensor
+            metadata_json = _consolidated_metadata_json(metadata_dict)
+            # #3920: trailing spaces, which json reads past, make the file
+            # size a multiple of 16 bytes, the largest element size. The
+            # leaves view the whole file, and torch.save stores the size of
+            # their storage as a whole number of elements.
+            metadata_json += b" " * (-(filesize + len(metadata_json) + 8) % 16)
             metadata_dict_json = torch.as_tensor(
-                bytearray(_consolidated_metadata_json(metadata_dict)), dtype=torch.uint8
+                bytearray(metadata_json), dtype=torch.uint8
             )
             len_metadata = torch.tensor(
                 [metadata_dict_json.numel()], dtype=torch.int64
@@ -1755,22 +1761,38 @@ class _Serialization:
             ...     print(loaded["b", "c"], loaded.is_consolidated())
             tensor([1., 1., 1.]) True
         """
+        size = os.path.getsize(filename)
         file = torch.from_file(
             str(filename),
             dtype=torch.uint8,
-            size=os.path.getsize(filename),
+            size=size,
             # needed when device ctx differs
             device=torch.device("cpu"),
         )
         metadata_size = file[-8:].clone().view(torch.int64)
         metadata = file[-metadata_size - 8 : -8]
         metadata = json.loads(bytes(metadata.tolist()))
+        data = file[: -metadata_size - 8]
+        if size % 16:
+            # #3920: torch.save stores the size of a leaf's storage as a
+            # whole number of elements. consolidate() pads its files to 16
+            # bytes, the largest element size; for other files, such as
+            # those of older versions, the leaves view a map of the data
+            # alone, whose size is a multiple of 8 (16 for complex128).
+            data = (
+                torch.from_file(
+                    str(filename),
+                    dtype=torch.uint8,
+                    size=data.numel(),
+                    device=torch.device("cpu"),
+                )
+                if data.numel()
+                else torch.empty(0, dtype=torch.uint8)
+            )
 
         from tensordict._reductions import _rebuild_tensordict_files_consolidated
 
-        return _rebuild_tensordict_files_consolidated(
-            metadata, file[: -metadata_size - 8]
-        )
+        return _rebuild_tensordict_files_consolidated(metadata, data)
 
     def is_consolidated(self):
         """Whether the leaves of the tensordict are views into one storage made by :meth:`~.consolidate`.
