@@ -1519,6 +1519,115 @@ class TestTupleInIndex:
         assert torch.equal(result["x"], x[(0, 2), 1])
 
 
+@tensorclass
+class _NestedListTC:
+    x: torch.Tensor
+    n: TensorDict
+
+
+def _nested_list_containers():
+    td = _tuple_td()
+    return {
+        "TensorDict": td,
+        "tensorclass": _NestedListTC(x=td["x"], n=td["n"], batch_size=td.batch_size),
+        **{
+            f"lazy stack dim {dim}": lazy_stack(list(td.unbind(dim)), dim)
+            for dim in range(3)
+        },
+    }
+
+
+# lists whose elements are not lists, each next to the list of lists with the
+# same values, which torch and tensordict already read the same way
+_NESTED_LIST_INDICES = {
+    "tuples": [(0, 1), (1, 2)],
+    "ranges": [range(0, 2), range(1, 3)],
+    "ndarrays": [np.array([0, 1]), np.array([1, 2])],
+    "tuple of lists": [([0, 1],), ([1, 2],)],
+    "tuple then list": [(0, 1), [1, 2]],
+    "single tuple": [(0, 1)],
+    "empty tuples": [(), ()],
+    "NumPy ints in tuples": [(np.int64(0), np.int64(1)), (np.int64(1), np.int64(2))],
+}
+_NESTED_LIST_FORMS = {
+    "tuples": ([[0, 1], [1, 2]],),
+    "ranges": ([[0, 1], [1, 2]],),
+    "ndarrays": ([[0, 1], [1, 2]],),
+    "tuple of lists": ([[[0, 1]], [[1, 2]]],),
+    "tuple then list": ([[0, 1], [1, 2]],),
+    "single tuple": ([[0, 1]],),
+    "empty tuples": ([[], []],),
+    "NumPy ints in tuples": ([[0, 1], [1, 2]],),
+}
+
+
+class TestNestedListOfSequences:
+    """#3922: a list of tuples, ranges or ndarrays is an N-D index, as a list of lists is."""
+
+    @pytest.mark.parametrize("container", list(_nested_list_containers()))
+    @pytest.mark.parametrize("case", list(_NESTED_LIST_INDICES))
+    @pytest.mark.parametrize("where", ["alone", "first", "second"])
+    def test_matches_torch(self, container, case, where):
+        index = _NESTED_LIST_INDICES[case]
+        list_form = _NESTED_LIST_FORMS[case][0]
+        index, list_form = {
+            "alone": (index, list_form),
+            "first": ((index, slice(None)), (list_form, slice(None))),
+            "second": ((slice(None), index), (slice(None), list_form)),
+        }[where]
+        obj = _nested_list_containers()[container]
+        dense = {k: v.clone() for k, v in obj.to_tensordict().items(True, True)}
+        torch_index = index if isinstance(index, tuple) else (index,)
+        try:
+            expected = dense["x"][torch_index]
+            reference = obj[list_form]
+        except IndexError:
+            # a lazy stack along a dim other than 0 cannot read an index that
+            # selects nothing, as with the list of empty lists [[], []]
+            pytest.skip("the list form of this index is not supported here")
+        result = obj[index]
+        assert result.batch_size == expected.shape
+        for key, leaf in _tuple_leaves(result).items():
+            assert torch.equal(leaf, dense[key][torch_index]), key
+        assert result.batch_size == reference.batch_size
+        assert (result == reference).all()
+
+    def test_issue_repro(self):
+        # #3922: the forms of the issue
+        td = TensorDict(a=torch.arange(12).reshape(3, 4), batch_size=[3, 4])
+        for index in ([(0, 1), (1, 2)], [range(2), range(1, 3)]):
+            out = td[index]
+            assert out.batch_size == (2, 2, 4)
+            assert out["a"].shape == (2, 2, 4)
+            assert out[0].batch_size == (2, 4)
+            assert out.reshape(-1).batch_size == (16,)
+        lazy = lazy_stack(list(td.unbind(1)), 1)
+        assert lazy[[(0, 1), (1, 2)]]["a"].shape == (2, 2, 4)
+
+    @pytest.mark.parametrize(
+        "index",
+        [
+            [np.int64(0), np.int64(2)],
+            [torch.tensor(0), torch.tensor(2)],
+            [],
+            [[0, 1], (1, 2)],
+            [0, 1],
+        ],
+        ids=["np ints", "0-d tensors", "empty", "list then tuple", "ints"],
+    )
+    def test_unchanged(self, index):
+        # #3922: lists that are not nested sequences of this kind read as before
+        td = _tuple_td()
+        result = td[index]
+        assert result.batch_size == td["x"][(index,)].shape
+
+    def test_ragged_raises(self):
+        # #3922: a ragged list of tuples raises what the leaves raise
+        td = _tuple_td()
+        with pytest.raises(ValueError):
+            td[[(0, 1), (1,)]]
+
+
 if __name__ == "__main__":
     args, unknown = argparse.ArgumentParser().parse_known_args()
     pytest.main([__file__, "--capture", "no", "--exitfirst"] + unknown)

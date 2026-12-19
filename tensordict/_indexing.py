@@ -78,8 +78,20 @@ def _is_list_of_bools(index) -> bool:
 
 
 def _nested_list_to_tensor(index):
-    """Converts a nested list index to a tensor, which is how torch reads it."""
-    if isinstance(index, list) and index and isinstance(index[0], list):
+    """Converts a nested list index to a tensor, which is how torch reads it.
+
+    The elements of the list may be lists, tuples, ranges or ndarrays with one
+    or more dims (#3922).
+    """
+    if (
+        isinstance(index, list)
+        and index
+        and (
+            isinstance(index[0], (list, tuple, range))
+            # a 0-d ndarray is not a sequence, and torch rejects it
+            or (isinstance(index[0], np.ndarray) and index[0].ndim > 0)
+        )
+    ):
         return torch.tensor(index)
     return index
 
