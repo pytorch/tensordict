@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 import torch
-from _utils_internal import get_available_devices
+from _utils_internal import get_available_devices, LockContention
 from tensordict import (
     LazyStackedTensorDict,
     NonTensorData,
@@ -1238,6 +1238,29 @@ class _KeyOrderState(TypedTensorDict):
     nested: TensorDict
     a: torch.Tensor
     b: torch.Tensor
+
+
+def test_memmap_concurrent_result_error(monkeypatch, tmp_path):
+    calls = []
+
+    def fail(*args):
+        calls.append(args)
+        race.pause()
+        raise OSError("cannot complete save")
+
+    monkeypatch.setattr(td_serialization, "_complete_save", fail)
+    future = _key_order_td().memmap(tmp_path, num_threads=2, return_early=True)
+
+    race = LockContention(monkeypatch, future, "_result_lock")
+
+    def wait():
+        with pytest.raises(OSError, match="cannot complete save") as error:
+            future.result()
+        return error.value
+
+    first, second = race.run(wait, wait)
+    assert first is second is wait()
+    assert len(calls) == 1
 
 
 # #3909: with num_threads > 1, memmap() and memmap_like() returned the keys in

@@ -4278,13 +4278,11 @@ class _TensorClassFuture(TensorDictFuture):
 
     def __init__(self, future: TensorDictFuture, wrap: Callable) -> None:
         super().__init__(future.futures, future.resulting_td)
+        self._future = future
         self._wrap = wrap
-        self._wrapped = None
 
-    def result(self):
-        if self._wrapped is None:
-            self._wrapped = self._wrap(super().result())
-        return self._wrapped
+    def _finish(self):
+        return self._wrap(self._future.result())
 
 
 def _wrap_td_method(

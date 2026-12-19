@@ -3727,7 +3727,16 @@ class TestTensorClass:
         calls.clear()
         future = data.consolidate(num_threads=2, return_early=True)
         assert calls == []
+        start = threading.Barrier(8, timeout=10)
+
+        def wait(_):
+            start.wait()
+            return future.result()
+
+        with ThreadPoolExecutor(8) as pool:
+            results = list(pool.map(wait, range(8)))
         result = future.result()
+        assert all(other is result for other in results)
         assert isinstance(result, CheckedData)
         assert len(calls) == 1
         torch.testing.assert_close(calls[0], torch.ones(3))
