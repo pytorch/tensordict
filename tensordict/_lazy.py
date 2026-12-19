@@ -2548,15 +2548,15 @@ class LazyStackedTensorDict(TensorDictBase):
         stack_component = components[position][self.stack_dim - first]
         # the flat positions of the block that come from each member
         positions = {}
-        # A list or range of ints is read as it is: under torch.compile,
-        # tolist() turns the values of a constant list into unbacked SymInts,
-        # which the bounds check below cannot guard on. A list of one item
-        # keeps tolist(), as testing the type of its item adds a guard to a
-        # call that compiles today.
+        # In eager code a list or range of ints is read as it is, which is
+        # faster than tolist(). Under torch.compile it goes through tolist(),
+        # which breaks the graph: compiled in one graph, a write of a list
+        # read of the same stack skipped the memory check of _split_value and
+        # wrote the wrong rows (#3927). A list of one item keeps tolist().
         members = None
         stack_element = elements[position][1]
         is_list = type(stack_element) is list or type(stack_element) is range
-        if is_list and len(stack_element) != 1:
+        if is_list and len(stack_element) != 1 and not is_dynamo_compiling():
             members = [*stack_element]
             for member in members:
                 if type(member) is not int:
@@ -6393,6 +6393,16 @@ class LazyStackedTensorDict(TensorDictBase):
     @property
     def _lock_parents_weakrefs(self):
         """Weakrefs of all tensordicts that need to be unlocked for this to be unlocked."""
+        if is_dynamo_compiling():
+            # Dynamo cannot compare two weakrefs and breaks the graph on the
+            # filter below. With nested graph breaks, the code after that
+            # break got the objects that the weakrefs point to. So weakrefs
+            # are only filtered outside Dynamo, and when there are none the
+            # empty list stays in the graph.
+            for tensordict in self.tensordicts:
+                if tensordict._lock_parents_weakrefs:
+                    return self._lock_parents_weakrefs_eager()
+            return []
         _lock_parents_weakrefs = []
         for tensordict in self.tensordicts:
             _lock_parents_weakrefs = (
@@ -6402,6 +6412,11 @@ class LazyStackedTensorDict(TensorDictBase):
             item for item in _lock_parents_weakrefs if item is not weakref.ref(self)
         ]
         return _lock_parents_weakrefs
+
+    @torch.compiler.disable
+    def _lock_parents_weakrefs_eager(self):
+        """Returns ``_lock_parents_weakrefs`` outside of ``torch.compile``."""
+        return self._lock_parents_weakrefs
 
     # Override: walks the members; a stack keeps no parent list of its own.
     def _propagate_lock(self, lock_parents_weakrefs=None, *, is_compiling):
