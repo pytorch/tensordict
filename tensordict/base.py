@@ -13151,6 +13151,15 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             return
 
         if first_attempt:
+            # The dry run below also runs before the gc.collect() of the second
+            # attempt, which it can save: gc.collect() can only drop lock
+            # parents, so a dry run that passes here passes there too.
+            if (
+                not is_compiling()
+                and _unlock_root
+                and self._unlock_blocked_only_by_itself()
+            ):
+                return
             del obj
             return self._check_unlock(False, _unlock_root=_unlock_root)
         # A lock parent that this same unlock_() unlocks (a member of a lazy
