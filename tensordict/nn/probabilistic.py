@@ -1011,7 +1011,7 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
                 )
             if clpa:
                 # Old behaviour - discouraged
-                with set_composite_lp_aggregate(False):
+                with set_composite_lp_aggregate(False, thread_local=True):
                     td = dist.log_prob(tensordict)
                     tensordict.update(td)
                 lp = sum(td.sum(dim="feature").values(True, True))
@@ -1079,7 +1079,7 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
                 # Score the draw the distribution sampled, not a value recovered
                 # from the sample (e.g. atanh of a saturated tanh)
                 lp_context = (
-                    set_composite_lp_aggregate(False)
+                    set_composite_lp_aggregate(False, thread_local=True)
                     if isinstance(dist, CompositeDistribution)
                     else contextlib.nullcontext()
                 )
@@ -1111,7 +1111,7 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
                         )
                     if clpa:
                         if log_prob is None:
-                            with set_composite_lp_aggregate(False):
+                            with set_composite_lp_aggregate(False, thread_local=True):
                                 # We want the tensordict to do the sum and such
                                 log_prob = dist.log_prob(out_tensors)
                         if log_prob is not out_tensors:
@@ -1825,7 +1825,7 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
                     break
             else:
                 raise ValueError("Could not find a default interaction in the modules.")
-        with set_interaction_type(type):
+        with set_interaction_type(type, thread_local=True):
             if not kwargs:
                 return tds(tensordict, tensordict_out)
             # TensorDictSequential.forward raises for keyword arguments, so run

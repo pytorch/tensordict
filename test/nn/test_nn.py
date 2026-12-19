@@ -22,6 +22,7 @@ import warnings
 import weakref
 from collections import OrderedDict
 from collections.abc import MutableSequence
+from concurrent.futures import ThreadPoolExecutor
 
 import functorch
 import pytest
@@ -272,6 +273,44 @@ class TestInteractionType:
             thread.join(10)
         assert seen == {"thread": first[1]}
         assert read() == base
+
+    def test_get_dist_params_keeps_the_interaction_in_its_thread(self):
+        with ThreadPoolExecutor(1) as pool:
+
+            def read_mode(x):
+                assert interaction_type() == InteractionType.RANDOM
+                assert pool.submit(interaction_type).result(timeout=10) is None
+                return x
+
+            seq = ProbabilisticTensorDictSequential(
+                TensorDictModule(read_mode, in_keys=["x"], out_keys=["loc"]),
+                ProbabilisticTensorDictModule(
+                    in_keys=["loc"],
+                    out_keys=["sample"],
+                    distribution_class=Normal,
+                    distribution_kwargs={"scale": 1.0},
+                    default_interaction_type="random",
+                ),
+            )
+            seq.get_dist_params(TensorDict(x=torch.zeros(2)))
+
+    def test_log_prob_keeps_aggregation_in_its_thread(self):
+        with set_composite_lp_aggregate(True), ThreadPoolExecutor(1) as pool:
+
+            class CheckedNormal(Normal):
+                def log_prob(self, value):
+                    assert not composite_lp_aggregate()
+                    assert pool.submit(composite_lp_aggregate).result(timeout=10)
+                    return super().log_prob(value)
+
+            module = ProbabilisticTensorDictModule(
+                in_keys=["params"],
+                out_keys=["a"],
+                distribution_class=CompositeDistribution,
+                distribution_kwargs={"distribution_map": {"a": CheckedNormal}},
+            )
+            params = TensorDict(a={"loc": torch.zeros(2), "scale": torch.ones(2)})
+            module.log_prob(TensorDict(params=params, a=torch.ones(2)))
 
     def test_thread_local_module(self):
         # The policy of a thread outside the block returns the mean while

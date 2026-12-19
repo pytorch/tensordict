@@ -533,7 +533,7 @@ class CompositeDistribution(d.Distribution, Mapping):
         """
         aggregate_probabilities = composite_lp_aggregate()
         if not aggregate_probabilities:
-            with set_composite_lp_aggregate(False):
+            with set_composite_lp_aggregate(False, thread_local=True):
                 return self.log_prob_composite(sample)
         slp = 0.0
         for name, dist in self.dists.items():
