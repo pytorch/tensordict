@@ -150,9 +150,12 @@ THREAD_UNSAFE_TESTS = (
         ),
     ),
     (
-        "R1: sampling with generator= swaps the process-wide RNG, a known issue in docs/source/thread_safety.rst",
+        "sets or compares the process-wide RNG state during sampling",
         (
-            "test/nn/test_nn.py::TestProbabilisticTensorDictModule::test_generator_*",
+            "test/nn/test_nn.py::TestProbabilisticTensorDictModule::test_concurrent_generator_streams",
+            "test/nn/test_nn.py::TestProbabilisticTensorDictModule::test_generator_isolates_global_rng",
+            "test/nn/test_nn.py::TestProbabilisticTensorDictModule::test_generator_module_level_generator",
+            "test/nn/test_nn.py::TestProbabilisticTensorDictModule::test_generator_no_overhead_when_unset",
             "test/nn/test_nn.py::TestProbabilisticTensorDictModule::test_torch_dist_sample_then_log_prob",
         ),
     ),

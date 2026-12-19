@@ -185,6 +185,19 @@ def test_probseq(benchmark):
     )
 
 
+@pytest.mark.parametrize("generator", [None, 42])
+def test_prob_module_generator(benchmark, generator):
+    module = ProbabilisticTensorDictModule(
+        in_keys=["loc", "scale"],
+        out_keys=["action"],
+        distribution_class=torch.distributions.Normal,
+        default_interaction_type="random",
+        generator=generator,
+    )
+    td = TensorDict(loc=torch.zeros(64), scale=torch.ones(64))
+    benchmark(module, td)
+
+
 # Creation
 def test_instantiation_functorch(benchmark, net):
     benchmark(_functorch_make_functional, net)

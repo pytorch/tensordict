@@ -235,11 +235,15 @@ both calls return
   that later module calls return the stored outputs instead of running, or turn
   it off inside the block, so that modules compute and overwrite stored
   outputs. A block with ``thread_local=True`` avoids both.
-- While a probabilistic module samples with ``generator=``, other threads
-  that draw random numbers draw from that generator, and advance it, instead
-  of the global one. Two threads that sample with ``generator=`` at the same
-  time can draw from each other's generator or from the global one, and can
-  leave each generator, and the global one, in another's state. To avoid this,
+- In eager mode, :class:`~tensordict.nn.ProbabilisticTensorDictModule`
+  samples PyTorch's ``Normal`` and ``Categorical`` directly from the supplied
+  generator. Give each worker its own generator on the sampling device.
+  Compiled modules ignore ``generator=``.
+
+  For other distributions, including subclasses, sampling with
+  ``generator=`` temporarily replaces PyTorch's global random state.
+  TensorDict serializes these replacements, but other threads that use
+  the global generator can still draw from the wrong stream. To avoid this,
   hold one lock around such sampling and around every other random draw.
 - :meth:`~tensordict.TensorDict.from_modules` with its default arguments turns
   the deprecated lazy legacy mode off during the call, and

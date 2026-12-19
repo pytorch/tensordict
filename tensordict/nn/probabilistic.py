@@ -9,10 +9,11 @@ import collections
 import contextlib
 import re
 import sys
+import threading
 import warnings
 from collections.abc import MutableSequence
 from textwrap import indent
-from typing import Any, Callable, Dict, List, overload, TYPE_CHECKING
+from typing import Any, Callable, cast, Dict, List, overload, TYPE_CHECKING
 
 import torch
 from tensordict._deprecation import deprecated, deprecated_attributes, warn_deprecated
@@ -346,6 +347,9 @@ class set_interaction_type(_DecoratorContextManager):
             _interaction_type.exit_block(prev, self._token)
 
 
+_GENERATOR_LOCK = threading.RLock()
+
+
 @contextlib.contextmanager
 def _use_generator(generator: torch.Generator | None):
     """Temporarily route the global RNG through ``generator`` for the duration of the block.
@@ -363,14 +367,14 @@ def _use_generator(generator: torch.Generator | None):
         return
     device = generator.device
     if device.type == "cuda":
-        with torch.random.fork_rng(devices=[device.index]):
+        with _GENERATOR_LOCK, torch.random.fork_rng(devices=[device.index]):
             torch.cuda.set_rng_state(generator.get_state(), device)
             try:
                 yield
             finally:
                 generator.set_state(torch.cuda.get_rng_state(device))
     else:
-        with torch.random.fork_rng(devices=[]):
+        with _GENERATOR_LOCK, torch.random.fork_rng(devices=[]):
             torch.set_rng_state(generator.get_state())
             try:
                 yield
@@ -601,8 +605,13 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
               drawn from that generator, back at the key. If the input has
               no such entry, the global generator is used.
 
-            Sampling with a generator does not change the state of the global
-            generator, and works with every distribution. Under
+            For :class:`~torch.distributions.Normal` and
+            :class:`~torch.distributions.Categorical` the module draws directly
+            from the supplied generator. Other distributions, including
+            subclasses, temporarily replace the global RNG state and restore
+            it after sampling. TensorDict serializes these replacements.
+            Do not use the global RNG concurrently with them, including from
+            modules without an explicit generator. Under
             :func:`torch.compile`, the argument is ignored, without a warning.
 
     Examples:
@@ -1432,6 +1441,23 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
             num_samples = self.num_samples
             if num_samples is None:
                 num_samples = torch.Size(())
+            if generator is not None and not is_compiling():
+                if type(dist) is D.Normal:
+                    noise = torch.empty(
+                        num_samples + dist.batch_shape,
+                        dtype=dist.loc.dtype,
+                        device=dist.loc.device,
+                    ).normal_(generator=generator)
+                    return dist.loc + noise * dist.scale
+                if type(dist) is D.Categorical:
+                    probs = cast(Tensor, dist.probs)
+                    draws = torch.multinomial(
+                        probs.reshape(-1, probs.shape[-1]),
+                        num_samples.numel(),
+                        replacement=True,
+                        generator=generator,
+                    )
+                    return draws.T.reshape(num_samples + dist.batch_shape)
             with _use_generator(generator):
                 if dist.has_rsample:
                     return dist.rsample(num_samples)

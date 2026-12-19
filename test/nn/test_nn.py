@@ -39,7 +39,7 @@ import tensordict.nn.params
 import tensordict.nn.probabilistic
 import tensordict.nn.utils
 import torch
-from _utils_internal import is_npu_available
+from _utils_internal import is_npu_available, LockContention
 from functorch import make_functional_with_buffers as make_functional_functorch
 from tensordict import (
     is_leaf_nontensor,
@@ -7552,6 +7552,100 @@ class TestProbabilisticTensorDictModule:
             default_interaction_type=default_interaction_type,
             generator=generator,
         )
+
+    @pytest.mark.parametrize("distribution", [Normal, Categorical])
+    @pytest.mark.parametrize(
+        "device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    )
+    def test_generator_draws_without_global_rng(
+        self, distribution, device, monkeypatch
+    ):
+        shape = torch.Size([2, 3])
+        loc = torch.ones(4, 5, device=device, requires_grad=True)
+        params = (
+            {"loc": loc, "scale": loc.exp()}
+            if distribution is Normal
+            else {"logits": loc}
+        )
+        generator = torch.Generator(device=device).manual_seed(23)
+        module = ProbabilisticTensorDictModule(
+            in_keys=list(params),
+            out_keys=["sample"],
+            distribution_class=distribution,
+            default_interaction_type="random",
+            generator=generator,
+            num_samples=shape,
+        )
+        with torch.random.fork_rng(devices=[loc.device.index] if loc.is_cuda else []):
+            if loc.is_cuda:
+                torch.cuda.set_rng_state(generator.get_state(), loc.device)
+            else:
+                torch.set_rng_state(generator.get_state())
+            dist = distribution(**params)
+            expected = dist.rsample(shape) if dist.has_rsample else dist.sample(shape)
+            after = (
+                torch.cuda.get_rng_state(loc.device)
+                if loc.is_cuda
+                else torch.get_rng_state()
+            )
+
+        def unexpected_fork(*args, **kwargs):
+            pytest.fail("sampling replaced the global RNG")
+
+        monkeypatch.setattr(torch.random, "fork_rng", unexpected_fork)
+        result = module(TensorDict(params, [4]))["sample"]
+        torch.testing.assert_close(result, expected)
+        assert torch.equal(after, generator.get_state())
+        if distribution is Normal:
+            torch.testing.assert_close(
+                torch.autograd.grad(result.sum(), loc, retain_graph=True)[0],
+                torch.autograd.grad(expected.sum(), loc)[0],
+            )
+
+    def test_concurrent_generator_streams(self):
+        class CustomNormal(Normal):
+            pass
+
+        start = threading.Barrier(8, timeout=10)
+
+        def draw(seed, concurrent=False):
+            module = ProbabilisticTensorDictModule(
+                in_keys=["loc", "scale"],
+                out_keys=["sample"],
+                distribution_class=CustomNormal,
+                default_interaction_type="random",
+                generator=seed,
+            )
+            td = TensorDict(loc=torch.zeros(64), scale=torch.ones(64))
+            if concurrent:
+                start.wait()
+            return torch.stack([module(td)["sample"] for _ in range(16)])
+
+        expected = [draw(seed) for seed in range(8)]
+        before = torch.get_rng_state()
+        with ThreadPoolExecutor(8) as pool:
+            actual = list(pool.map(lambda seed: draw(seed, True), range(8)))
+        assert torch.equal(before, torch.get_rng_state())
+        for samples, reference in zip(actual, expected):
+            assert torch.equal(samples, reference)
+
+    def test_concurrent_fallback_advances_shared_generator_twice(self, monkeypatch):
+        sampling = tensordict.nn.probabilistic
+        race = LockContention(monkeypatch, sampling, "_GENERATOR_LOCK")
+        generator = torch.Generator().manual_seed(42)
+        reference = torch.Generator().manual_seed(42)
+        before = torch.get_rng_state()
+
+        def draw():
+            with sampling._use_generator(generator):
+                race.pause()
+                return torch.rand(4)
+
+        first, second = race.run(draw, draw)
+        assert torch.equal(first, torch.rand(4, generator=reference))
+        assert torch.equal(second, torch.rand(4, generator=reference))
+        assert torch.equal(generator.get_state(), reference.get_state())
+        assert torch.equal(torch.get_rng_state(), before)
 
     def test_generator_module_level_generator(self):
         """Two actors with same-seeded Generators should produce identical samples."""
