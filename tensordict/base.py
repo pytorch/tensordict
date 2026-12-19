@@ -4622,6 +4622,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # weakrefs, and the copy is in no block
             "_last_op_queue",
             "_cache",
+            # a TypedTensorDict's link to the lock cache of its source (#3931)
+            "_cache_source",
             "__lock_parents_weakrefs",
             # a TypedTensorDict decides it again for the source of the copy:
             # its _SOURCE_MAY_CHANGE sentinel would unpickle as another object

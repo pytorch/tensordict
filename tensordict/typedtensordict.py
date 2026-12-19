@@ -8,6 +8,7 @@ from __future__ import annotations
 import inspect
 import sys
 import warnings
+from collections import defaultdict
 from collections.abc import Callable, Sequence
 from typing import Any, ClassVar
 
@@ -885,6 +886,29 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
 
     def _erase_cache(self):
         self._cache = None
+
+    # Override: the lock that this cache depends on is the source's, which the
+    # source itself or another wrapper of it can release and take again
+    # without reaching this wrapper (#3931). Every unlock of the source erases
+    # its own lock cache, so the cache of this wrapper is kept only while the
+    # source still has the lock cache it had when this one was made.
+    @property
+    def _cache(self):
+        d = self.__dict__
+        cache = d.get("_cache")
+        if cache is not None and d.get("_cache_source") is not self._source._cache:
+            cache = d["_cache"] = None
+        return cache
+
+    @_cache.setter
+    def _cache(self, value):
+        d = self.__dict__
+        if value is not None:
+            source = self._source
+            if source._cache is None:
+                source._cache = defaultdict(dict)
+            d["_cache_source"] = source._cache
+        d["_cache"] = value
 
     def _decide_holds_lock(self) -> bool:
         """Returns :func:`_source_holds_lock` of the source, and keeps it where it cannot change.

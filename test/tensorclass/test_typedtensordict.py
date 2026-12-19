@@ -830,6 +830,29 @@ class TestTensorDictOps:
         state.is_locked = True
         assert (state.detach()["eta"] == 1).all()
 
+    @pytest.mark.parametrize("writer", ["m2", "m1", "src"])
+    @pytest.mark.parametrize("locker", ["src", "m1", "parent"])
+    def test_cache_after_source_relocked_elsewhere(self, locker, writer):
+        # #3931: a wrapper whose source is unlocked, written and locked again
+        # through something else returns the new values from its cached reads.
+        class _X(TypedTensorDict):
+            x: torch.Tensor
+
+        src = TensorDict(x=torch.zeros(3), batch_size=[3])
+        m1 = _X.from_tensordict(src)
+        m2 = _X.from_tensordict(src)
+        lock = {"src": src, "m1": m1, "parent": TensorDict(m=m1, batch_size=[3])}
+        lock = lock[locker]
+        lock.lock_()
+        assert m2.detach() is m2.detach()  # cached while the lock holds
+        m2.flatten_keys()
+        lock.unlock_()
+        {"m2": m2, "m1": m1, "src": src}[writer].set("x", torch.ones(3))
+        lock.lock_()
+        assert (m2.detach()["x"] == 1).all()
+        assert (m2.flatten_keys()["x"] == 1).all()
+        assert m2.detach() is m2.detach()
+
     # #3324: an archive write returned the TensorDict that load_memmap gives,
     # while a directory write returns the class, at every level.
     @pytest.mark.parametrize("cls", [_ArchiveState, _ArchiveSubState])
