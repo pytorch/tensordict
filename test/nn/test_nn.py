@@ -9350,6 +9350,17 @@ class TestTensorDictParams:
         assert not any(n.is_locked for n in nodes(stack))
         assert "z" in stack.keys()
 
+    @pytest.mark.parametrize("structure", ["PP", "PD", "PPD", "nested"])
+    def test_unlock_lazy_stack_without_gc_collect(self, structure, monkeypatch):
+        # #3889: unlock_() of a lazy stack whose only locked lock parents are
+        # its own members ran a full gc.collect() before it found that out
+        stack = self._unlock_stack(structure).lock_()
+        calls = []
+        monkeypatch.setattr(gc, "collect", lambda *args, **kwargs: calls.append(1))
+        stack.unlock_()
+        assert not stack.is_locked
+        assert calls == []
+
     def test_unlock_lazy_stack_second_holder_raises(self):
         # #3889: a member that another locked tensordict also holds still
         # blocks unlock_() of the stack, which raises before it changes

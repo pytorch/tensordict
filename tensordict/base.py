@@ -13150,18 +13150,20 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 pass
             return
 
-        if first_attempt:
-            del obj
-            return self._check_unlock(False, _unlock_root=_unlock_root)
         # A lock parent that this same unlock_() unlocks (a member of a lazy
         # stack, see #3889) does not block it. Eager only: the dry run reads
-        # the identity of every node, which Dynamo would guard on.
+        # the identity of every node, which Dynamo would guard on. It runs
+        # before the gc.collect() of the second attempt, which can only drop
+        # lock parents, so a dry run that passes here would pass after it.
         if (
             _unlock_root
             and not is_compiling()
             and self._unlock_blocked_only_by_itself()
         ):
             return
+        if first_attempt:
+            del obj
+            return self._check_unlock(False, _unlock_root=_unlock_root)
         raise RuntimeError(
             "Cannot unlock a tensordict that is part of a locked graph. "
             "Unlock the root tensordict first. If the tensordict is part of multiple graphs, "
