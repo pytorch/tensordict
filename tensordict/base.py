@@ -76,6 +76,7 @@ from tensordict._nestedkey import NestedKey
 from tensordict._td_memmap import _FORMAT_VERSION
 from tensordict._tensorcollection import TensorCollection
 from tensordict._unbatched import _unbatched_with_batch_size
+from tensordict._utils_options import _suppress_capture
 from tensordict.memmap import MemoryMappedTensor
 from tensordict.utils import (
     _add_batch_dim_pre_hook,
@@ -134,7 +135,6 @@ from tensordict.utils import (
     is_tensorclass,
     KEY_SEPARATOR,
     list_to_stack,
-    set_capture_non_tensor_stack,
     unravel_key,
     unravel_key_list,
 )
@@ -11316,7 +11316,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     from tensordict._lazy import LazyStackedTensorDict
 
                     # We want to be able to return whichever data structure
-                    with set_capture_non_tensor_stack(False):
+                    with _suppress_capture:
                         out = LazyStackedTensorDict.maybe_dense_stack(imaplist, dim)
                 else:
                     out = torch.cat(imaplist, dim)

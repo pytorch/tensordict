@@ -9,9 +9,57 @@ import subprocess
 import sys
 import threading
 import warnings
+from concurrent.futures import ThreadPoolExecutor
+from multiprocessing.pool import ThreadPool
 
 import pytest
 import torch
+from tensordict import (
+    capture_non_tensor_stack,
+    lazy_legacy,
+    LazyStackedTensorDict,
+    set_capture_non_tensor_stack,
+    set_lazy_legacy,
+    TensorDict,
+)
+
+
+def test_from_modules_does_not_change_lazy_mode(monkeypatch):
+    stack = torch.stack
+    with pytest.warns(DeprecationWarning, match="legacy lazy mode"):
+        legacy = set_lazy_legacy(True)
+    with legacy, ThreadPoolExecutor(1) as other:
+
+        def check_mode(values, *args, **kwargs):
+            assert not lazy_legacy()
+            assert other.submit(lazy_legacy).result(timeout=10)
+            return stack(values, *args, **kwargs)
+
+        monkeypatch.setattr(torch, "stack", check_mode)
+        params = TensorDict.from_modules(torch.nn.Linear(2, 3), torch.nn.Linear(2, 3))
+        assert params["weight"].shape == (2, 3, 2)
+        assert lazy_legacy()
+
+
+def test_map_does_not_change_capture_mode(monkeypatch):
+    stack = LazyStackedTensorDict.maybe_dense_stack
+    with pytest.warns(DeprecationWarning, match="set_capture_non_tensor_stack"):
+        capture = set_capture_non_tensor_stack(True)
+    with capture, ThreadPool(1) as pool:
+
+        def check_mode(values, dim):
+            assert not capture_non_tensor_stack()
+            assert pool.apply(capture_non_tensor_stack)
+            return stack(values, dim)
+
+        monkeypatch.setattr(
+            LazyStackedTensorDict, "maybe_dense_stack", staticmethod(check_mode)
+        )
+        td = TensorDict(x=torch.arange(2), batch_size=[2])
+        assert torch.equal(
+            td.map(lambda row: row, chunksize=0, pool=pool)["x"], td["x"]
+        )
+        assert capture_non_tensor_stack()
 
 
 def test_utils_options_import_paths_are_preserved():

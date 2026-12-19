@@ -241,14 +241,6 @@ both calls return
   time can draw from each other's generator or from the global one, and can
   leave each generator, and the global one, in another's state. To avoid this,
   hold one lock around such sampling and around every other random draw.
-- :meth:`~tensordict.TensorDict.from_modules` with its default arguments turns
-  the deprecated lazy legacy mode off during the call, and
-  :meth:`~tensordict.TensorDict.map` with ``chunksize=0`` turns off the
-  deprecated capture of non-tensor stacks. If you turned one of these modes on,
-  other threads read it as off during the call, calls or blocks that overlap can
-  leave it changed, and two :meth:`~tensordict.TensorDict.from_modules` calls at
-  the same time can raise an ``IndexError``. Make such calls before you start
-  threads.
 - :meth:`~tensordict.TensorDict.from_zarr` and
   :meth:`~tensordict.TensorDict.to_zarr` turn off all warnings in all
   threads for part of the call, except on free-threaded Python, where

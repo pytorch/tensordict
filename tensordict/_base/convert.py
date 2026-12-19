@@ -40,6 +40,7 @@ from tensordict._tabular import (
     _write_json,
     _write_parquet,
 )
+from tensordict._utils_options import _suppress_lazy_legacy
 from tensordict.base import (
     __base__setattr__,
     _has_h5,
@@ -71,7 +72,6 @@ from tensordict.utils import (
     ftdim,
     is_non_tensor,
     LinkedList,
-    set_lazy_legacy,
 )
 from torch import nn, Tensor
 from torch.nn.modules.module import _EXTRA_STATE_KEY_SUFFIX
@@ -1424,7 +1424,7 @@ class _Conversion:
                 batch_size=torch.Size([len(param_list), *param_list[0].batch_size]),
             )
         else:
-            with set_lazy_legacy(False), torch.no_grad():
+            with _suppress_lazy_legacy, torch.no_grad():
                 params = torch.stack(param_list)
 
             # Make sure params are params, buffers are buffers

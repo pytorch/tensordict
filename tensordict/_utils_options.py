@@ -27,6 +27,20 @@ __all__ = [
 ]
 
 
+class _SuppressMode(threading.local):
+    depth = 0
+
+    def __enter__(self):
+        self.depth += 1
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.depth -= 1
+
+
+_suppress_lazy_legacy = _SuppressMode()
+_suppress_capture = _SuppressMode()
+
+
 def _strtobool(val: str) -> bool:
     val = val.lower()
     if val in ("y", "yes", "t", "true", "on", "1"):
@@ -350,6 +364,8 @@ def lazy_legacy(allow_none=False):
         return None
     if lazy_op is None:
         return _DEFAULT_LAZY_OP
+    if not is_compiling() and _suppress_lazy_legacy.depth:
+        return False
     return _strtobool(lazy_op) if isinstance(lazy_op, str) else lazy_op
 
 
@@ -509,6 +525,8 @@ def capture_non_tensor_stack(allow_none=False):
         return None
     if capture is None:
         return _DEFAULT_CAPTURE_NONTENSOR_STACK
+    if not is_compiling() and _suppress_capture.depth:
+        return False
     if isinstance(capture, str) and capture.lower() == "none":
         return _DEFAULT_CAPTURE_NONTENSOR_STACK
     return _strtobool(capture) if isinstance(capture, str) else capture
