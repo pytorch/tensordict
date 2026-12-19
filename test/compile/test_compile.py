@@ -430,9 +430,11 @@ def test_var_std_positional_bool_compiles(name, flag):
         torch.testing.assert_close(out.get(key), value)
 
 
+# The full version, not TORCH_VERSION, so that 2.16 nightlies such as
+# 2.16.0.dev20261102, which still have #2793, are skipped too
 @pytest.mark.skipif(
-    TORCH_VERSION < version.parse("2.16.0"),
-    reason="#2793: Dynamo can't compile state_dict() with fullgraph=True on torch 2.11, 2.14, or 2.15",
+    version.parse(torch.__version__) < version.parse("2.16.0"),
+    reason="#2793: Dynamo can't compile state_dict() with fullgraph=True on torch 2.11, 2.14, 2.15, or early 2.16 nightlies",
 )
 @pytest.mark.parametrize("where", ["top", "nested", "lazy"])
 @pytest.mark.parametrize("flatten", [False, True])
