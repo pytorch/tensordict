@@ -6149,6 +6149,25 @@ def test_load_memmap_pickled_field_default_raises(route, tmp_path):
     assert (loaded["a"] == torch.arange(3)).all()
 
 
+@pytest.mark.parametrize("archive", [False, True])
+@pytest.mark.parametrize("stack", [False, True])
+def test_load_memmap_pickle_refusal_names_file(tmp_path, archive, stack):
+    # #3924: the refusal names the pickle file that it refused
+    if stack:
+        value = NonTensorStack(torch.float32, torch.int64)
+        entry = "nested/value/pickle.pkl"
+    else:
+        value = NonTensorData(torch.float32, batch_size=[2])
+        entry = "nested/value/other.pickle"
+    td = TensorDict(nested=TensorDict(value=value, batch_size=[2]), batch_size=[2])
+    path = tmp_path / ("saved.tdz" if archive else "saved")
+    td.memmap(path)
+    expected = f"{path}::{entry}" if archive else str(path / entry)
+    with pytest.raises(RuntimeError, match="Refusing to load pickled") as err:
+        load_memmap(path, allow_pickle=False)
+    assert str(err.value).endswith(f"Refused file: {expected}")
+
+
 def test_load_memmap_json_values_default_loads(tmp_path):
     # #2223: tensors and JSON values load with the default, with no warning
     td = TensorDict(a=torch.arange(3), batch_size=[3])
