@@ -18,10 +18,12 @@ import random
 import re
 import subprocess
 import sys
+import threading
 import time
 import types
 import warnings
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -31,7 +33,7 @@ import tensordict
 import tensordict._td
 import tensordict.tensordict
 import torch
-from _utils_internal import get_available_devices
+from _utils_internal import get_available_devices, LockContention
 from tensordict import (
     _deprecation,
     assert_close,
@@ -62,7 +64,56 @@ from tensordict.utils import (
     isin,
     parse_tensor_dict_string,
     remove_duplicates,
+    timeit,
 )
+
+
+def test_timeit_preserves_both_updates(monkeypatch):
+    race = LockContention(monkeypatch, timeit, "_lock")
+
+    class Count(int):
+        def __add__(self, other):
+            race.pause()
+            return super().__add__(other)
+
+    monkeypatch.setattr(timeit, "_REG", {"step": [0.0, 0.0, Count(0)]})
+
+    def step():
+        with timeit("step"):
+            pass
+
+    race.run(step, step)
+    assert timeit._REG["step"][2] == 2
+
+
+def test_concurrent_timeit(monkeypatch):
+    monkeypatch.setattr(timeit, "_REG", {})
+    clock = threading.local()
+    monkeypatch.setattr(
+        tensordict.utils,
+        "time",
+        types.SimpleNamespace(time=lambda: clock.now, perf_counter=lambda: clock.now),
+    )
+    start = threading.Barrier(8, timeout=10)
+
+    @timeit("step")
+    def step(nested=False):
+        if nested:
+            start.wait()
+            step()
+        clock.now += 1
+
+    def run(offset):
+        clock.now = offset * 10000
+        step(nested=True)
+        for _ in range(1000):
+            step()
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(run, range(8)))
+    assert timeit._REG["step"] == [1003 / 1002, 8 * 1003, 8 * 1002]
+    timeit.erase()
+    assert timeit._REG["step"] == [0, 0, 0]
 
 
 @pytest.mark.parametrize("tensor", [torch.rand(2, 3, 4, 5), torch.rand(2, 3, 4, 5, 6)])

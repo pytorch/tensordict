@@ -843,6 +843,8 @@ class timeit:
     """
 
     _REG = {}
+    _lock = threading.Lock()
+    _local = threading.local()
 
     def __init__(self, name) -> None:
         self.name = name
@@ -857,17 +859,17 @@ class timeit:
         return decorated_fn
 
     def __enter__(self):
-        self.t0 = time.time()
+        if not hasattr(self._local, "starts"):
+            self._local.starts = []
+        self._local.starts.append(time.perf_counter())
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        t = time.time() - self.t0
-        val = self._REG.setdefault(self.name, [0.0, 0.0, 0])
-
-        count = val[2]
-        N = count + 1
-        val[0] = val[0] * (count / N) + t / N
-        val[1] += t
-        val[2] = N
+        elapsed = time.perf_counter() - self._local.starts.pop()
+        with self._lock:
+            _, total, count = self._REG.get(self.name, (0.0, 0.0, 0))
+            total += elapsed
+            count += 1
+            self._REG[self.name] = [total / count, total, count]
 
     @staticmethod
     def print(prefix=None):  # noqa: T202
@@ -877,22 +879,21 @@ class timeit:
             prefix (str, optional): a string put before each line. Defaults
                 to ``None``.
         """
-        keys = list(timeit._REG)
-        keys.sort()
-        for name in keys:
+        with timeit._lock:
+            records = timeit._REG.copy()
+        for name, (mean, total, _) in sorted(records.items()):
             strings = []
             if prefix:
                 strings.append(prefix)
-            strings.append(
-                f"{name} took {timeit._REG[name][0] * 1000:4.4} msec (total = {timeit._REG[name][1]} sec)"
-            )
+            strings.append(f"{name} took {mean * 1000:4.4} msec (total = {total} sec)")
             logger.info(" -- ".join(strings))
 
     @staticmethod
     def erase():
         """Resets the count and the times of every name to zero."""
-        for k in timeit._REG:
-            timeit._REG[k] = [0.0, 0.0, 0]
+        with timeit._lock:
+            for k in timeit._REG:
+                timeit._REG[k] = [0.0, 0.0, 0]
 
 
 def _int_generator(seed):
