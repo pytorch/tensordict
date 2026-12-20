@@ -8077,6 +8077,184 @@ class TestTensorClass:
         with pytest.raises(TypeError, match="index argument missing"):
             a.get_at("X")
 
+    @pytest.mark.parametrize(
+        "batch_size,index",
+        [
+            ([4], [True, False, True, False]),
+            ([4], [torch.tensor(True), torch.tensor(False)] * 2),
+            ([4], [0, 2]),
+            ([4], [torch.tensor(0), torch.tensor(2)]),
+            ([4], [0, torch.tensor(2)]),
+            ([3, 4], [[0], [1]]),
+        ],
+    )
+    @pytest.mark.parametrize("stack", [False, True])
+    def test_tensorclass_get_at_list_of_tensors(self, batch_size, index, stack):
+        # #3917: get_at reads a bare list as one index, as TensorDict.get_at
+        # and obj[index] do, not as torch's deprecated tuple of indices
+        @tensorclass
+        class Data:
+            x: torch.Tensor
+
+        x = torch.arange(torch.Size(batch_size).numel() * 3).view(*batch_size, 3)
+        data = Data(x=x, batch_size=batch_size)
+        if stack:
+            data = lazy_stack(list(data.unbind(0)))
+        out = data.get_at("x", index)
+        for expected in [
+            data[index].x,
+            TensorDict(x=x, batch_size=batch_size).get_at("x", index),
+        ]:
+            assert out.shape == expected.shape
+            assert (out == expected).all()
+
+    def test_tensorclass_get_at_list_with_slice(self):
+        # #3917: a list that only torch's tuple reading can read keeps it
+        @tensorclass
+        class Data:
+            x: torch.Tensor
+
+        x = torch.arange(12).view(4, 3)
+        data = Data(x=x, batch_size=[4])
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "Using a non-tuple sequence", UserWarning)
+            out = data.get_at("x", [0, slice(None)])
+        assert (out == x[0]).all()
+
+    @pytest.mark.parametrize(
+        "field,value",
+        [
+            ("s", "abcd"),
+            ("s", b"abcd"),
+            ("s", (1, 2, 3, 4)),
+            ("s", {0: "zero", "a": 1}),
+            ("s", 5),
+            ("n", "wxyz"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "index",
+        [
+            0,
+            slice(1, 3),
+            [0, 2],
+            torch.tensor([0, 2]),
+            torch.tensor([True, False, True, False]),
+        ],
+    )
+    def test_tensorclass_get_at_non_tensor(self, field, value, index):
+        # #3918: get_at on a non-tensor field gives what obj[index].field
+        # gives, the whole value, and does not index the value itself
+        @tensorclass
+        class Nested:
+            t: str
+
+        @tensorclass(nocast=True)
+        class Data:
+            x: torch.Tensor
+            s: Any
+            n: Nested
+
+        n = Nested(t=value if field == "n" else "wxyz", batch_size=[4])
+        data = Data(x=torch.arange(4), s=value, n=n, batch_size=[4])
+        key = ("n", "t") if field == "n" else "s"
+        out = data.get_at(key, index)
+        assert type(out) is type(value)
+        assert out == value
+        assert out == data[index].get(key)
+
+    def test_tensorclass_get_at_non_tensor_lazy_stack(self):
+        # #3918: a lazy stack of different strings gives the indexed ones
+        @tensorclass
+        class Data:
+            x: torch.Tensor
+            s: str
+
+        stack = lazy_stack(
+            [Data(x=torch.zeros(()), s=s) for s in ["ab", "cd", "ef", "gh"]]
+        )
+        assert stack.get_at("s", 0) == "ab"
+        for index in [[0, 2], torch.tensor([0, 2]), slice(1, 3)]:
+            out = stack.get_at("s", index)
+            assert out == stack[index].s
+            assert type(out) is type(stack[index].s)
+        assert stack.get_at("s", [0, 2]) == ["ab", "ef"]
+
+    def test_tensorclass_get_at_non_tensor_keeps_other_results(self):
+        # #3918: what get_at gave before stays for invalid indices,
+        # properties and numpy arrays
+        @tensorclass(nocast=True)
+        class Data:
+            x: torch.Tensor
+            s: Any
+
+            @property
+            def xt(self):
+                return self.x
+
+            @property
+            def dd(self):
+                return {0: "zero"}
+
+        data = Data(x=torch.arange(4), s="abcd", batch_size=[4])
+        # an index out of the batch raises as before
+        with pytest.raises(TypeError, match="string indices must be integers"):
+            data.get_at("s", [0, 9])
+        with pytest.raises(IndexError, match="string index out of range"):
+            data.get_at("s", torch.tensor([9]))
+        with pytest.raises(TypeError, match="string indices must be integers"):
+            data.get_at("s", (0, slice(None)))
+        # properties are indexed as before
+        assert (data.get_at("xt", 1) == 1).all()
+        assert (data.get_at("xt", slice(1, 3)) == torch.tensor([1, 2])).all()
+        assert data.get_at("dd", 0) == "zero"
+        assert data.get_at("dd", 1, None) is None
+        assert data.get_at("dd", 1, "DEF") == "DEF"
+        # a numpy array is indexed as an array
+        arr = np.arange(10, 14)
+        data = Data(x=torch.arange(4), s=arr, batch_size=[4])
+        assert data.get_at("s", 0) == arr[0]
+        assert (data.get_at("s", slice(1, 3)) == arr[1:3]).all()
+        stack = lazy_stack([Data(x=torch.zeros(()), s=arr + i) for i in range(4)])
+        out = stack.get_at("s", slice(1, 3))
+        assert type(out) is list
+        assert (out[0] == arr + 1).all()
+        # NonTensorData holds one value at every index
+        assert NonTensorData("abcd", batch_size=[4]).get_at("data", 0) == "abcd"
+        # its other attributes are indexed as before
+        assert NonTensorData("abcd", batch_size=[4]).get_at("batch_size", 0) == 4
+        assert MetaData("abcd", batch_size=[4]).get_at("batch_size", 0) == 4
+        # a list that holds itself is indexed as before
+        value = []
+        value.append(value)
+        value += [1, 2, 3]
+        data = Data(x=torch.arange(4), s=value, batch_size=[4])
+        assert data.get_at("s", 1) == 1
+
+    def test_tensorclass_get_at_list_keeps_other_results(self):
+        # #3917: properties, nested keys and 0-d batches keep torch's reading
+        # of a list
+        @tensorclass
+        class Data:
+            x: torch.Tensor
+            td: TensorDict
+
+            @property
+            def xt(self):
+                return self.x
+
+        x = torch.arange(12).view(4, 3)
+        data = Data(x=x, td=TensorDict(y=x, batch_size=[4]), batch_size=[4])
+        index = [torch.tensor(0), torch.tensor(2)]
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "Using a non-tuple sequence", UserWarning)
+            assert data.get_at("xt", index).tolist() == 2
+            assert data.get_at(("td", "y"), index).tolist() == 2
+            data = Data(x=torch.arange(4), td=TensorDict(), batch_size=[])
+            with pytest.raises(IndexError, match="too many indices"):
+                data.get_at("x", index)
+            assert data.get_at("x", [[0, 2]]).shape == (2,)
+
     def test_tensorclass_set_at_(self):
         @tensorclass
         class MyDataNest:
