@@ -1106,7 +1106,8 @@ class _ZarrBackend(_PersistentBackend):
             raise RuntimeError(
                 "Refusing to load pickled non-tensor data from a zarr TensorDict. "
                 "Pickle can execute arbitrary code. Pass allow_pickle=True only "
-                "when the saved data is trusted."
+                "when the saved data is trusted. "
+                f"Refused node: {node.name!r}"
             )
         if self.allow_pickle is None:
             warnings.warn(
