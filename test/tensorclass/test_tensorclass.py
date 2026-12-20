@@ -8037,10 +8037,38 @@ class TestTensorClass:
 
         assert (data.get("X")[2:3] == data.get_at("X", slice(2, 3))).all()
         assert (data.get(("y", "X"))[2:3] == data.get_at(("y", "X"), slice(2, 3))).all()
+        for index in (0, slice(1, 3), [0, 2]):
+            assert data.get_at("v", index) == data[index].v
+            assert data.get_at(("y", "v"), index) == data[index].y.v
 
         # check default
         assert data.get_at(("y", "foo"), slice(2, 3), "working") == "working"
         assert data.get_at("foo", slice(2, 3), "working") == "working"
+
+    @pytest.mark.parametrize("value", [42, {0: "zero", "a": 1}])
+    def test_tensorclass_get_at_nocast(self, value):
+        @tensorclass(nocast=True)
+        class Data:
+            meta: Any
+
+        data = Data(meta=value, batch_size=[3])
+        assert data.get_at("meta", 0) == value
+        assert data.get_at("meta", 1, "missing") == value
+
+    def test_tensorclass_get_at_lazy_non_tensor(self):
+        @tensorclass
+        class Data:
+            x: torch.Tensor
+            name: str
+
+        stack = lazy_stack(
+            [Data(x=torch.arange(i), name=s) for i, s in enumerate(("ab", "cd", "ef"))]
+        )
+        assert stack.get_at("x", 1, as_list=True).equal(torch.arange(1))
+        assert stack.get_at("name", 1) == stack[1].name
+        names = stack.get_at("name", [0, 2])
+        assert isinstance(names, tensordict.utils.LinkedList)
+        assert names == stack[[0, 2]].name
 
     def test_tensorclass_get_at_passes_get_kwargs(self):
         # https://github.com/pytorch/tensordict/issues/2830

@@ -5946,12 +5946,23 @@ def _get_at(self, key: NestedKey, *args, **kwargs):
     try:
         # the other keywords go on to get, as TensorDictBase.get_at does
         out = self.get(key, NO_DEFAULT, **kwargs)
-        # A None field is None at every index, as obj[index].field is
-        return None if out is None else out[index]
     except (AttributeError, KeyError):
         if default is NO_DEFAULT:
             raise
         return default
+    # A None field is None at every index, as obj[index].field is
+    if out is None:
+        return None
+    if not isinstance(out, Tensor) and not _is_tensor_collection(type(out)):
+        # get unwraps non-tensor fields. Apply the batch index to the wrapper
+        # before reading its Python value, as obj[index].field does.
+        raw = self._tensordict._get_tuple(key, None, **kwargs)
+        if is_non_tensor(raw):
+            indexed = raw[index]
+            if isinstance(indexed, NonTensorStack):
+                return indexed.tolist(as_linked_list=True)
+            return indexed.data
+    return out[index]
 
 
 def _data(self):
