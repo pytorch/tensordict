@@ -1274,6 +1274,55 @@ class TestGeneric:
                 assert actual.dtype == leaf.dtype
                 assert torch.equal(actual, leaf)
 
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("use_buffer", [False, True])
+    def test_consolidate_complex128(self, num_threads, use_buffer, tmp_path):
+        # #3946: the byte view of a complex128 leaf must start at a multiple
+        # of 16, even when the leaves before it take 24 bytes.
+        a = torch.arange(3)
+        c = torch.tensor([1 + 2j, 3 + 4j], dtype=torch.complex128)
+        td = TensorDict(a=a, nested={"c": c}, d=c + 1)
+        expected = torch.cat(
+            [
+                a.view(torch.uint8),
+                torch.zeros(8, dtype=torch.uint8),
+                c.view(torch.uint8),
+                (c + 1).view(torch.uint8),
+            ]
+        )
+        path = tmp_path / "td.bin"
+        saved = td.consolidate(
+            filename=path, num_threads=num_threads, use_buffer=use_buffer
+        )
+        shared = td.consolidate(
+            share_memory=True, inplace=True, num_threads=num_threads
+        )
+        assert shared is td
+        for out in (shared, saved, TensorDict.from_consolidated(path)):
+            assert torch.equal(out._consolidated["storage"], expected)
+            assert torch.equal(out["a"], a)
+            assert torch.equal(out["nested", "c"], c)
+            assert torch.equal(out["d"], c + 1)
+
+    def test_consolidate_complex128_lazy_stack(self):
+        c = torch.tensor([1 + 2j], dtype=torch.complex128)
+        points = lazy_stack([_LazyStackPoint(x=c), _LazyStackPoint(x=c + 1)])
+        td = TensorDict(a=torch.ones(1, dtype=torch.uint8), points=points)
+        out = td.consolidate()
+        assert torch.equal(out["points"][0].x, c)
+        assert torch.equal(out["points"][1].x, c + 1)
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    def test_consolidate_complex128_njt(self, num_threads):
+        values = torch.tensor([1 + 2j, 3 + 4j, 5 + 6j], dtype=torch.complex128)
+        njt = torch.nested.nested_tensor_from_jagged(
+            values, offsets=torch.tensor([0, 1, 3])
+        )
+        td = TensorDict(a=torch.arange(3), njt=njt)
+        out = td.consolidate(num_threads=num_threads)
+        assert torch.equal(out["njt"].values(), values)
+        assert torch.equal(out["njt"].offsets(), njt.offsets())
+
     @pytest.mark.parametrize("num_threads", [0, 2, 4])
     @pytest.mark.parametrize("batch", [32, 33])
     def test_consolidate_padding_single_copy(self, batch, num_threads):
