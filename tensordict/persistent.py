@@ -598,41 +598,98 @@ class _H5Backend(_PersistentBackend):
         empty, and reads past its buffer: that crashes the process on a
         string dataset and writes garbage into the others (#3923). Other
         values and indices go to h5py as before.
-        """
-        import h5py
 
-        base = h5py.check_vlen_dtype(node.dtype)
-        if base is not None and base not in (str, bytes):
-            # an element of a ragged dataset takes an empty array
+        Such a value has all its zeros among the extra dimensions, and the
+        index keeps fewer dimensions than the value has after them. These
+        tests read nothing from the file, so they come first: most writes
+        that work, such as an empty value into an empty slice, return before
+        the dataset's shape is read.
+        """
+        shape = value.shape
+        # the extra dimensions end at the last 0, and are of size 0 or 1
+        last = len(shape) - shape[::-1].index(0)
+        if max(shape[:last]) > 1:
             return
-        if not node.shape or node.dtype.subdtype is not None:
-            # h5py checks the value against an array-dtype element itself
-            return
-        for item in idx if isinstance(idx, tuple) else (idx,):
-            if not (
-                item is Ellipsis
-                or (isinstance(item, slice) and (item.step is None or item.step > 0))
-                or (isinstance(item, (int, np.integer)) and not isinstance(item, bool))
-                or (
+        items = idx if isinstance(idx, tuple) else (idx,)
+        kept = ints = 0
+        ellipsis = False
+        try:
+            for item in items:
+                if item is Ellipsis:
+                    if ellipsis:
+                        return
+                    ellipsis = True
+                elif isinstance(item, slice):
+                    start, stop, step = item.start, item.stop, item.step
+                    if step is not None and not step > 0:
+                        return
+                    # empty whatever the size, such as [4:4], [:0] or [-2:-3]
+                    if stop is not None and (
+                        0 <= stop <= (0 if start is None else start)
+                        or (start is not None and start < 0 and stop <= start)
+                    ):
+                        return
+                    kept += 1
+                elif (
+                    isinstance(item, (int, np.integer)) and not isinstance(item, bool)
+                ) or (
                     isinstance(item, np.ndarray)
                     and item.ndim == 0
                     and item.dtype.kind in "iu"
-                )
-            ):
-                return
-        try:
-            target = np.broadcast_to(np.empty((), dtype=bool), node.shape)[idx].shape
+                ):
+                    ints += 1
+                else:
+                    return
         except Exception:
             return
-        lead = value.ndim - len(target)
+        if kept > len(shape) - last:
+            return
+        import h5py
+
+        dtype = node.dtype
+        base = h5py.check_vlen_dtype(dtype)
+        if base is not None and base not in (str, bytes):
+            # an element of a ragged dataset takes an empty array
+            return
+        if dtype.subdtype is not None:
+            # h5py checks the value against an array-dtype element itself
+            return
+        dims = node.shape
+        if (
+            not dims
+            or 0 in dims
+            or len(shape) <= len(dims) - ints
+            or len(items) - ellipsis > len(dims)
+        ):
+            return
+        # the shape of the selection, as numpy indexing gives it
+        target = []
+        dim = 0
+        try:
+            for item in items:
+                if item is Ellipsis:
+                    fill = len(dims) - len(items) + 1
+                    target.extend(dims[dim : dim + fill])
+                    dim += fill
+                elif isinstance(item, slice):
+                    target.append(len(range(*item.indices(dims[dim]))))
+                    dim += 1
+                elif -dims[dim] <= item < dims[dim]:
+                    dim += 1
+                else:
+                    return
+        except Exception:
+            return
+        target = (*target, *dims[dim:])
+        lead = len(shape) - len(target)
         if (
             lead > 0
             and 0 not in target
-            and 0 in value.shape[:lead]
-            and all(size <= 1 for size in value.shape[:lead])
+            and 0 in shape[:lead]
+            and all(size <= 1 for size in shape[:lead])
             and all(
                 size in (1, count)
-                for size, count in zip(value.shape[lead:], target, strict=True)
+                for size, count in zip(shape[lead:], target, strict=True)
             )
         ):
             raise TypeError(f"Can't broadcast {value.shape} -> {target}")
