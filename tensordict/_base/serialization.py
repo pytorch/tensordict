@@ -3293,8 +3293,13 @@ def _file_id(filename) -> tuple[int, int, int] | None:
     return stat.st_dev, stat.st_ino, stat.st_size
 
 
-# #3920: a path that reopens an open file descriptor's inode, if the platform has one
-_FD_DIR = next((d for d in ("/proc/self/fd", "/dev/fd") if os.path.isdir(d)), None)
+# #3920: a folder whose entry N opens the file of descriptor N, if the platform
+# has one. Not on Windows, where "/dev/fd" would be an ordinary folder.
+_FD_DIR = (
+    None
+    if os.name == "nt"
+    else next((d for d in ("/proc/self/fd", "/dev/fd") if os.path.isdir(d)), None)
+)
 
 
 def _consolidated_data_region(filename) -> tuple[dict, torch.Tensor] | None:
@@ -3306,13 +3311,17 @@ def _consolidated_data_region(filename) -> tuple[dict, torch.Tensor] | None:
 
     The footer is read from the open file and the data region is mapped
     through its descriptor, so both come from one file even if the path is
-    replaced meanwhile. Where the platform has no such path (Windows, where
-    the open file cannot be replaced), the path is mapped and checked again.
+    replaced meanwhile. On Windows, which has no such path but where an open
+    file cannot be replaced, the path is mapped and checked again. Elsewhere
+    without such a path, the path could name another file by the time it is
+    mapped, so ``None`` is returned at once.
 
     Returns ``None``, for the caller to map the whole file as before and
     raise its errors, if the file cannot be read, its footer is not valid, or
     the path stops naming the file that was opened.
     """
+    if _FD_DIR is None and os.name != "nt":
+        return None
     filename = str(filename)
     try:
         stat = os.stat(filename)
