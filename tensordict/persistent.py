@@ -597,7 +597,7 @@ class _H5Backend(_PersistentBackend):
         extra leading dimensions of size 0 or 1 for a selection that is not
         empty, and reads past its buffer: that crashes the process on a
         string dataset and writes garbage into the others (#3923). Other
-        values and indices go to h5py, which raises for them itself.
+        values and indices go to h5py as before.
         """
         import h5py
 
