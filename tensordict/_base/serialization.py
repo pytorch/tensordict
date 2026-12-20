@@ -1768,7 +1768,7 @@ class _Serialization:
         if size % 16:
             # #3920: consolidate() pads its files to 16 bytes; for other
             # files, such as those of older versions, map the data alone.
-            loaded = _consolidated_data_region(filename, os.stat(filename))
+            loaded = _consolidated_data_region(filename)
             if loaded is not None:
                 from tensordict._reductions import (
                     _rebuild_tensordict_files_consolidated,
@@ -3297,7 +3297,7 @@ def _file_id(filename) -> tuple[int, int, int] | None:
 _FD_DIR = next((d for d in ("/proc/self/fd", "/dev/fd") if os.path.isdir(d)), None)
 
 
-def _consolidated_data_region(filename, stat) -> tuple[dict, torch.Tensor] | None:
+def _consolidated_data_region(filename) -> tuple[dict, torch.Tensor] | None:
     """Reads the metadata of a consolidated file and maps its data region alone.
 
     torch.save stores the size of a leaf's storage as a whole number of
@@ -3311,11 +3311,12 @@ def _consolidated_data_region(filename, stat) -> tuple[dict, torch.Tensor] | Non
 
     Returns ``None``, for the caller to map the whole file as before and
     raise its errors, if the file cannot be read, its footer is not valid, or
-    the path does not name the file of ``stat``.
+    the path stops naming the file that was opened.
     """
     filename = str(filename)
-    file_id = stat.st_dev, stat.st_ino, stat.st_size
     try:
+        stat = os.stat(filename)
+        file_id = stat.st_dev, stat.st_ino, stat.st_size
         with open(filename, "rb") as f:
             fstat = os.fstat(f.fileno())
             if (fstat.st_dev, fstat.st_ino, fstat.st_size) != file_id:
