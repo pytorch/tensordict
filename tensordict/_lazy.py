@@ -5290,13 +5290,16 @@ class LazyStackedTensorDict(TensorDictBase):
             stacked = LazyStackedTensorDict.lazy_stack(
                 results, dim=self.stack_dim, stack_dim_name=self._td_dim_name
             )
-            # #3921: lazy_stack wraps members of one tensorclass in that class;
-            # keep a lazy stack of the members, as memmap_() does. The __mro__
-            # test costs no profiled call, unlike isinstance.
-            if LazyStackedTensorDict not in type(stacked).__mro__:
+            try:
+                stacked._device = torch.device("cpu")
+            except AttributeError:
+                # #3921: lazy_stack wraps members of one tensorclass in that class,
+                # whose __setattr__ refuses _device; keep a lazy stack of the
+                # members, as memmap_() does.
                 stacked = LazyStackedTensorDict(
                     *results, stack_dim=self.stack_dim, stack_dim_name=self._td_dim_name
                 )
+                stacked._device = torch.device("cpu")
             results = stacked
             if executor is not None:
                 save = _TOP_LEVEL_SAVE.get()
@@ -5307,7 +5310,7 @@ class LazyStackedTensorDict(TensorDictBase):
             results = self
             # The leaves leave the consolidated storage
             self._mark_consolidated_stale()
-        results._device = torch.device("cpu")
+            results._device = torch.device("cpu")
         return results
 
     @classmethod

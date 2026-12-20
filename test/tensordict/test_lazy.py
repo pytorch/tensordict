@@ -393,6 +393,16 @@ class _Pair(TensorClass):
     y: torch.Tensor
 
 
+class _ObjectSetattr3921(TensorClass):
+    x: torch.Tensor
+
+    def __setattr__(self, key, value):
+        if key == "x":
+            self.set(key, value)
+        else:
+            object.__setattr__(self, key, value)
+
+
 class _Leaf3822(TensorClass):
     a: torch.Tensor
 
@@ -11913,6 +11923,32 @@ class TestLazyStackedTensorDict:
         out = getattr(parent, route)(tmp_path / "p")
         assert type(out.get("m")) is LazyStackedTensorDict
         assert [td.data for td in out.get("m").tensordicts] == [cfg, cfg]
+
+    @pytest.mark.parametrize("route", ["memmap", "memmap_like", "save"])
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    def test_memmap_lazy_stack_of_tensorclass_own_setattr(
+        self, tmp_path, route, num_threads
+    ):
+        # #3921: a tensorclass whose __setattr__ accepts _device already
+        # returns that class from the out-of-place routes; it still does
+        def stack():
+            return LazyStackedTensorDict(
+                _ObjectSetattr3921(x=torch.zeros(3)),
+                _ObjectSetattr3921(x=torch.ones(3)),
+            )
+
+        def call(td, path):
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", "The method", UserWarning)
+                return getattr(td, route)(path, num_threads=num_threads)
+
+        out = call(stack(), tmp_path / "s")
+        assert type(out) is _ObjectSetattr3921
+        assert out.is_memmap() and out.is_locked
+        if route != "memmap_like":
+            assert (out.x == torch.stack([torch.zeros(3), torch.ones(3)])).all()
+        out = call(TensorDict(s=stack(), batch_size=[2]), tmp_path / "p")
+        assert type(out["s"]) is _ObjectSetattr3921
 
 
 if __name__ == "__main__":
