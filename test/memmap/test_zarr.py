@@ -939,6 +939,18 @@ class TestZarrNonTensor:
                     result.data if is_non_tensor(result) else result
                 ) == _CustomNonTensor()
 
+    def test_pickle_refusal_names_node(self, tmp_path):
+        # #3924: the refusal names the zarr node that it refused
+        path = tmp_path / "named.zarr"
+        TensorDict(
+            {("nested", "obj"): NonTensorData(_CustomNonTensor(), batch_size=[2])},
+            [2],
+        ).to_zarr(path)
+        td = PersistentTensorDict.from_zarr(path, allow_pickle=False)
+        with pytest.raises(RuntimeError, match="allow_pickle=True") as err:
+            td["nested", "obj"]
+        assert str(err.value).endswith("Refused node: '/nested/obj'")
+
     def test_pickle_policy_old_state(self, tmp_path):
         path = tmp_path / "old.zarr"
         TensorDict({"obj": _CustomNonTensor()}, []).to_zarr(path)
