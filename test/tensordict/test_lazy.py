@@ -29,6 +29,7 @@ from tensordict import (
     lazy_stack,
     LazyStackedTensorDict,
     MemoryMappedTensor,
+    MetaData,
     NonTensorData,
     NonTensorStack,
     PersistentTensorDict,
@@ -390,6 +391,16 @@ def _nested_get_outcome(stack, key, call, fast):
 class _Pair(TensorClass):
     x: torch.Tensor
     y: torch.Tensor
+
+
+class _ObjectSetattr3921(TensorClass):
+    x: torch.Tensor
+
+    def __setattr__(self, key, value):
+        if key == "x":
+            self.set(key, value)
+        else:
+            object.__setattr__(self, key, value)
 
 
 class _Leaf3822(TensorClass):
@@ -11843,6 +11854,101 @@ class TestLazyStackedTensorDict:
         named(3).memmap(tmp_path / "named")
         assert "num_members" in meta("named", "s")
         assert meta("named")["_completed_save"]["shape"] == [3]
+
+    @pytest.mark.parametrize("route", ["memmap", "memmap_like", "save"])
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    def test_memmap_lazy_stack_of_tensorclass(
+        self, tmp_path, route, num_threads, stack_dim
+    ):
+        # #3921: the out-of-place routes return a lazy stack of the members,
+        # as memmap_() does, instead of raising after the files are written
+        def stack(n=2, first=0):
+            return LazyStackedTensorDict(
+                *[
+                    _Pair(
+                        x=torch.full((2, 3), i), y=torch.full((2,), i), batch_size=[2]
+                    )
+                    for i in range(first, first + n)
+                ],
+                stack_dim=stack_dim,
+            )
+
+        def call(td, path):
+            return getattr(td, route)(path, num_threads=num_threads)
+
+        out = call(stack(), tmp_path / "s")
+        assert type(out) is LazyStackedTensorDict
+        assert out.stack_dim == stack_dim
+        assert out.is_memmap() and out.is_locked
+        assert all(type(td) is _Pair for td in out.tensordicts)
+        assert all(td.is_memmap() for td in out.tensordicts)
+        if route != "memmap_like":
+            assert (out == stack()).all()
+        loaded = TensorDict.load_memmap(tmp_path / "s")
+        assert type(loaded) is LazyStackedTensorDict
+        assert all(type(td) is _Pair for td in loaded.tensordicts)
+        assert (loaded == out).all()
+        # a TensorDict that holds the stack
+        parent = TensorDict(s=stack(), batch_size=stack().batch_size)
+        out = call(parent, tmp_path / "p")
+        assert type(out["s"]) is LazyStackedTensorDict
+        if route != "memmap_like":
+            assert (out == parent).all()
+        # a save over a longer stack: the load reads the new members only
+        stack(3).memmap_(tmp_path / "long")
+        out = call(stack(first=7), tmp_path / "long")
+        loaded = TensorDict.load_memmap(tmp_path / "long")
+        assert len(loaded.tensordicts) == 2
+        assert (loaded == out).all()
+
+    @pytest.mark.parametrize("route", ["memmap", "memmap_like", "save"])
+    def test_memmap_lazy_stack_of_same_metadata(self, tmp_path, route):
+        # #3921: lazy_stack merges equal MetaData members into one MetaData;
+        # the out-of-place routes keep the lazy stack, as memmap_() does
+        cfg = {"lr": 0.1}
+        out = getattr(LazyStackedTensorDict(MetaData(cfg), MetaData(cfg)), route)(
+            tmp_path / "s"
+        )
+        assert type(out) is LazyStackedTensorDict
+        assert out.is_memmap() and out.is_locked
+        assert [type(td) for td in out.tensordicts] == [MetaData, MetaData]
+        assert [td.data for td in out.tensordicts] == [cfg, cfg]
+        loaded = TensorDict.load_memmap(tmp_path / "s")
+        assert type(loaded) is LazyStackedTensorDict
+        assert [td.data for td in loaded.tensordicts] == [cfg, cfg]
+        parent = TensorDict(
+            m=LazyStackedTensorDict(MetaData(cfg), MetaData(cfg)), batch_size=[2]
+        )
+        out = getattr(parent, route)(tmp_path / "p")
+        assert type(out.get("m")) is LazyStackedTensorDict
+        assert [td.data for td in out.get("m").tensordicts] == [cfg, cfg]
+
+    @pytest.mark.parametrize("route", ["memmap", "memmap_like", "save"])
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    def test_memmap_lazy_stack_of_tensorclass_own_setattr(
+        self, tmp_path, route, num_threads
+    ):
+        # #3921: a tensorclass whose __setattr__ accepts _device already
+        # returns that class from the out-of-place routes; it still does
+        def stack():
+            return LazyStackedTensorDict(
+                _ObjectSetattr3921(x=torch.zeros(3)),
+                _ObjectSetattr3921(x=torch.ones(3)),
+            )
+
+        def call(td, path):
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", "The method", UserWarning)
+                return getattr(td, route)(path, num_threads=num_threads)
+
+        out = call(stack(), tmp_path / "s")
+        assert type(out) is _ObjectSetattr3921
+        assert out.is_memmap() and out.is_locked
+        if route != "memmap_like":
+            assert (out.x == torch.stack([torch.zeros(3), torch.ones(3)])).all()
+        out = call(TensorDict(s=stack(), batch_size=[2]), tmp_path / "p")
+        assert type(out["s"]) is _ObjectSetattr3921
 
 
 if __name__ == "__main__":
