@@ -9375,6 +9375,61 @@ class TestTensorDictParams:
             stack.unlock_()
         assert not stack.is_locked
 
+    @pytest.mark.parametrize("no_convert", [False, True])
+    @pytest.mark.parametrize("structure", ["ND", "DND", "NN", "PN", "FN"])
+    def test_unlock_lazy_stack_nested_tensorclass(self, structure, no_convert):
+        # #3940: nested fields list the tensorclass's backing TensorDict as
+        # their lock parent. It unlocks along with the stack.
+        @tensorclass
+        class Flat:
+            x: torch.Tensor
+
+        @tensorclass
+        class Nested:
+            inner: TensorDict
+            child: Flat
+
+        def member(kind):
+            td = TensorDict(x=torch.zeros(3))
+            if kind == "D":
+                return td
+            if kind == "N":
+                td = Nested(inner=td, child=Flat(x=torch.zeros(3)))
+            elif kind == "F":
+                td = Flat(x=torch.zeros(3))
+            return TensorDictParams(td, no_convert=no_convert)
+
+        members = [member(kind) for kind in structure]
+        stack = lazy_stack(members).lock_()
+        nodes = [stack, *members]
+        for kind, params in zip(structure, members):
+            if kind == "N":
+                tc = params._param_td
+                nodes.extend([tc, tc.inner, tc.child])
+        assert all(node.is_locked for node in nodes)
+        assert stack.unlock_() is stack
+        assert not any(node.is_locked for node in nodes)
+
+    @pytest.mark.parametrize("held", ["params", "backing", "inner"])
+    def test_unlock_lazy_stack_nested_tensorclass_held(self, held):
+        @tensorclass
+        class Nested:
+            inner: TensorDict
+
+        params = TensorDictParams(Nested(inner=TensorDict(x=torch.zeros(3))))
+        tc = params._param_td
+        other = TensorDict(x=torch.zeros(3))
+        stack = lazy_stack([params, other]).lock_()
+        shared = {"params": params, "backing": tc._tensordict, "inner": tc.inner}
+        holder = TensorDict(c=shared[held]).lock_()
+        nodes = [stack, params, other, tc, tc.inner]
+        with pytest.raises(RuntimeError, match="part of a locked graph"):
+            stack.unlock_()
+        assert holder.is_locked and all(node.is_locked for node in nodes)
+        del holder
+        stack.unlock_()
+        assert not any(node.is_locked for node in nodes)
+
     def test_unlock_lazy_stack_second_holder_raises(self):
         # #3889: a member that another locked tensordict also holds still
         # blocks unlock_() of the stack, which raises before it changes
