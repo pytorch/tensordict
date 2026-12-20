@@ -3966,6 +3966,11 @@ print("done")
             td = TensorDict.from_consolidated(old_file)
         assert td["a"].device == torch.device("cpu")
         assert td["a"].shape == (2, 0)
+        # its storage is shared, as a map of the file is
+        assert td["a"].is_shared()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert td.consolidate(share_memory=True) is td
 
     def test_consolidated_lazy_stack_names_serialized(self):
         td = lazy_stack(

@@ -1764,38 +1764,33 @@ class _Serialization:
             ...     print(loaded["b", "c"], loaded.is_consolidated())
             tensor([1., 1., 1.]) True
         """
-        size = os.path.getsize(filename)
+        stat = os.stat(filename)
+        if stat.st_size % 16:
+            # #3920: consolidate() pads its files to 16 bytes; for other
+            # files, such as those of older versions, map the data alone.
+            loaded = _consolidated_data_region(filename, stat)
+            if loaded is not None:
+                from tensordict._reductions import (
+                    _rebuild_tensordict_files_consolidated,
+                )
+
+                return _rebuild_tensordict_files_consolidated(*loaded)
         file = torch.from_file(
             str(filename),
             dtype=torch.uint8,
-            size=size,
+            size=stat.st_size,
             # needed when device ctx differs
             device=torch.device("cpu"),
         )
         metadata_size = file[-8:].clone().view(torch.int64)
         metadata = file[-metadata_size - 8 : -8]
         metadata = json.loads(bytes(metadata.tolist()))
-        data = file[: -metadata_size - 8]
-        if size % 16:
-            # #3920: torch.save stores the size of a leaf's storage as a
-            # whole number of elements. consolidate() pads its files to 16
-            # bytes, the largest element size; for other files, such as
-            # those of older versions, the leaves view a map of the data
-            # alone, whose size is a multiple of 8 (16 for complex128).
-            data = (
-                torch.from_file(
-                    str(filename),
-                    dtype=torch.uint8,
-                    size=data.numel(),
-                    device=torch.device("cpu"),
-                )
-                if data.numel()
-                else torch.empty(0, dtype=torch.uint8, device=torch.device("cpu"))
-            )
 
         from tensordict._reductions import _rebuild_tensordict_files_consolidated
 
-        return _rebuild_tensordict_files_consolidated(metadata, data)
+        return _rebuild_tensordict_files_consolidated(
+            metadata, file[: -metadata_size - 8]
+        )
 
     def is_consolidated(self):
         """Whether the leaves of the tensordict are views into one storage made by :meth:`~.consolidate`.
@@ -3294,6 +3289,62 @@ def _file_id(filename) -> tuple[int, int, int] | None:
     except OSError:
         return None
     return stat.st_dev, stat.st_ino, stat.st_size
+
+
+# #3920: a path that reopens an open file descriptor's inode, if the platform has one
+_FD_DIR = next((d for d in ("/proc/self/fd", "/dev/fd") if os.path.isdir(d)), None)
+
+
+def _consolidated_data_region(filename, stat) -> tuple[dict, torch.Tensor] | None:
+    """Reads the metadata of a consolidated file and maps its data region alone.
+
+    torch.save stores the size of a leaf's storage as a whole number of
+    elements, so the leaves of a file whose size is not a multiple of 16
+    bytes must not view a map of the whole file (#3920).
+
+    The footer is read from the open file and the data region is mapped
+    through its descriptor, so both come from one file even if the path is
+    replaced meanwhile. Where the platform has no such path (Windows, where
+    the open file cannot be replaced), the path is mapped and checked again.
+
+    Returns ``None``, for the caller to map the whole file as before and
+    raise its errors, if the file cannot be read, its footer is not valid, or
+    the path does not name the file of ``stat``.
+    """
+    filename = str(filename)
+    file_id = stat.st_dev, stat.st_ino, stat.st_size
+    try:
+        with open(filename, "rb") as f:
+            fstat = os.fstat(f.fileno())
+            if (fstat.st_dev, fstat.st_ino, fstat.st_size) != file_id:
+                return None
+            if stat.st_size < 8:
+                return None
+            f.seek(stat.st_size - 8)
+            metadata_size = int.from_bytes(f.read(8), sys.byteorder, signed=True)
+            if not 0 <= metadata_size <= stat.st_size - 8:
+                return None
+            data_size = stat.st_size - 8 - metadata_size
+            if data_size:
+                data = torch.from_file(
+                    filename if _FD_DIR is None else f"{_FD_DIR}/{f.fileno()}",
+                    dtype=torch.uint8,
+                    size=data_size,
+                    device=torch.device("cpu"),
+                )
+            else:
+                # shared, as a view of a file map is
+                data = torch.empty(
+                    0, dtype=torch.uint8, device=torch.device("cpu")
+                ).share_memory_()
+            if _FD_DIR is None and _file_id(filename) != file_id:
+                return None
+            f.seek(data_size)
+            metadata = json.loads(f.read(metadata_size))
+    except (OSError, RuntimeError, ValueError):
+        # UnicodeDecodeError and JSONDecodeError are ValueErrors
+        return None
+    return metadata, data
 
 
 def _replace_existing_file(filename) -> int:
