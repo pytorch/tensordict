@@ -605,7 +605,8 @@ class _H5Backend(_PersistentBackend):
         if base is not None and base not in (str, bytes):
             # an element of a ragged dataset takes an empty array
             return
-        if not node.shape:
+        if not node.shape or node.dtype.subdtype is not None:
+            # h5py checks the value against an array-dtype element itself
             return
         for item in idx if isinstance(idx, tuple) else (idx,):
             if not (

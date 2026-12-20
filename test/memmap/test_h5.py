@@ -3604,7 +3604,7 @@ with h5py.File(path, "r") as f:
         env={**os.environ, "PYTHONPATH": pythonpath},
         capture_output=True,
         text=True,
-        timeout=600,
+        timeout=120,
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == [
