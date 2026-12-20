@@ -600,13 +600,13 @@ class _H5Backend(_PersistentBackend):
         values and indices go to h5py as before.
 
         Such a value has all its zeros among the extra dimensions, and the
-        index keeps fewer dimensions than the value has after them. These
+        index keeps no more dimensions than the value has after them. These
         tests read nothing from the file, so they come first: most writes
         that work, such as an empty value into an empty slice, return before
         the dataset's shape is read.
         """
         shape = value.shape
-        # the extra dimensions end at the last 0, and are of size 0 or 1
+        # the extra dimensions hold the last 0, and are of size 0 or 1
         last = len(shape) - shape[::-1].index(0)
         if max(shape[:last]) > 1:
             return
