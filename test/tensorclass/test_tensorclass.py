@@ -2843,6 +2843,17 @@ class _SetattrUserSetattrType(TensorClass):
         super().__setattr__(key, value)
 
 
+@tensorclass
+class _SetattrDecoratedSuper:
+    x: torch.Tensor
+    s: str
+
+    def __setattr__(self, key, value):
+        if key == "x":
+            value = value + 1
+        super().__setattr__(key, value)
+
+
 class _SetattrUserSetattrNoSuper(TensorClass):
     x: torch.Tensor
 
@@ -12076,6 +12087,29 @@ class TestSubClassing:
         assert obj.s == "s"
         obj.s = "u"
         assert obj.s == "u"
+
+    def test_decorator_setattr_super_setattr(self, tmp_path):
+        # gh-3947: with @tensorclass, the super().__setattr__ of a custom
+        # __setattr__ is object.__setattr__. The fields still go to the
+        # tensordict, as they do for a TensorClass subclass.
+        obj = _SetattrDecoratedSuper(x=torch.zeros(3), s="a", batch_size=[3])
+        assert set(obj.keys()) == {"x", "s"}
+        assert "x" not in vars(obj)
+        assert (obj.x == 1).all()
+        assert (obj.clone().x == 1).all()
+        assert (obj[:2].x == 1).all()
+        assert obj.clone().s == "a"
+        assert (pickle.loads(pickle.dumps(obj)).x == 1).all()
+        assert obj.to_dict()["s"] == "a"
+        loaded = obj.memmap(tmp_path).load_memmap(tmp_path)
+        assert (loaded.x == 1).all()
+        assert loaded.s == "a"
+
+        obj.x = torch.ones(3)
+        obj.s = "b"
+        assert "x" not in vars(obj)
+        assert (obj._tensordict["x"] == 2).all()
+        assert obj.clone().s == "b"
 
     _OPERATORS = (
         "__repr__",

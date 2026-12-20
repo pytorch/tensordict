@@ -1738,13 +1738,26 @@ def _tensorclass(
 
     if not tensor_only and not shadow:
         params = cls.__dict__["__dataclass_params__"]
+        # With the decorator, the super().__setattr__ of a custom __setattr__
+        # is object.__setattr__, as no tensorclass __setattr__ follows it.
+        # The field then needs a setter, or the value goes to the instance
+        # __dict__ and hides the field from the tensordict.
+        getter_cls = (
+            _FieldAccessor
+            if not frozen
+            and cls.__dict__.get("__setattr__", _setattr)
+            not in (_setattr, _setattr_tensor_only)
+            and not any(
+                vars(base).get("__setattr__") in (_setattr, _setattr_tensor_only)
+                for base in cls.__mro__[1:]
+            )
+            else _FieldGetter
+        )
         for field in dataclasses.fields(cls):
             setattr(
                 cls,
                 field.name,
-                _FieldGetter(
-                    field.name, _is_non_tensor and field.name == "data", params
-                ),
+                getter_cls(field.name, _is_non_tensor and field.name == "data", params),
             )
 
     if tensor_only:
@@ -3953,6 +3966,23 @@ SET_ATTRIBUTES = (
     "names",
     "_is_initialized",
 )
+
+
+class _FieldAccessor(_FieldGetter):
+    """The field getter of a ``@tensorclass`` class with a custom ``__setattr__``.
+
+    Its ``super().__setattr__`` is ``object.__setattr__``, which this sends
+    on to the tensordict, as the ``__setattr__`` of a tensorclass does.
+    """
+
+    __slots__ = ()
+
+    def __set__(self, obj, value):
+        if "_tensordict" not in obj.__dict__:
+            # before the container exists, as object.__setattr__ would do
+            obj.__dict__[self._name] = value
+            return
+        _setattr(obj, self._name, value)
 
 
 def _setattr(self, key: str, value: Any) -> None:
