@@ -3920,6 +3920,58 @@ print("done")
         assert loaded.device == device
         assert (loaded == expected).all()
 
+    @pytest.mark.parametrize("source", ["consolidate", "from_consolidated", "old_file"])
+    def test_consolidated_file_unlocked_save_load(self, tmp_path, source):
+        # #3920: once unlocked, a tensordict that maps a consolidated file was
+        # saved leaf by leaf with the size of the file, which torch.load
+        # rejected when it is not a whole number of leaf elements.
+        expected = TensorDict(ab=torch.tensor([1.0, 2.0, 3.0]))
+        filename = tmp_path / "td.bin"
+        td = expected.consolidate(filename=filename)
+        if source == "from_consolidated":
+            td = TensorDict.from_consolidated(filename)
+        elif source == "old_file":
+            # the layout of older versions: the json is not padded
+            data = filename.read_bytes()
+            metadata_size = int.from_bytes(data[-8:], sys.byteorder)
+            metadata = data[-8 - metadata_size : -8].rstrip(b" ")
+            old_file = tmp_path / "old.bin"
+            old_file.write_bytes(
+                data[: -8 - metadata_size]
+                + metadata
+                + len(metadata).to_bytes(8, sys.byteorder)
+            )
+            assert old_file.stat().st_size % 4
+            td = TensorDict.from_consolidated(old_file)
+        td.unlock_()
+        torch.save(td, tmp_path / "td.pt")
+        assert_allclose_td(torch.load(tmp_path / "td.pt", weights_only=False), expected)
+
+    def test_consolidated_old_file_zero_numel_device(self, tmp_path):
+        # #3920: from_consolidated of an older file without tensor bytes keeps
+        # its leaves on the cpu under another default device.
+        filename = tmp_path / "td.bin"
+        TensorDict(a=torch.zeros(2, 0)).consolidate(filename=filename)
+        data = filename.read_bytes()
+        metadata_size = int.from_bytes(data[-8:], sys.byteorder)
+        metadata = data[-8 - metadata_size : -8].rstrip(b" ")
+        old_file = tmp_path / "old.bin"
+        old_file.write_bytes(
+            data[: -8 - metadata_size]
+            + metadata
+            + len(metadata).to_bytes(8, sys.byteorder)
+        )
+        assert old_file.stat().st_size % 16
+        with torch.device("meta"):
+            td = TensorDict.from_consolidated(old_file)
+        assert td["a"].device == torch.device("cpu")
+        assert td["a"].shape == (2, 0)
+        # its storage is shared, as a map of the file is
+        assert td["a"].is_shared()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert td.consolidate(share_memory=True) is td
+
     def test_consolidated_lazy_stack_names_serialized(self):
         td = lazy_stack(
             [
