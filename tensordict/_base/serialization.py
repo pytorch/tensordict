@@ -1764,21 +1764,23 @@ class _Serialization:
             ...     print(loaded["b", "c"], loaded.is_consolidated())
             tensor([1., 1., 1.]) True
         """
-        stat = os.stat(filename)
-        if stat.st_size % 16:
+        size = os.path.getsize(filename)
+        if size % 16:
             # #3920: consolidate() pads its files to 16 bytes; for other
             # files, such as those of older versions, map the data alone.
-            loaded = _consolidated_data_region(filename, stat)
+            loaded = _consolidated_data_region(filename, os.stat(filename))
             if loaded is not None:
                 from tensordict._reductions import (
                     _rebuild_tensordict_files_consolidated,
                 )
 
                 return _rebuild_tensordict_files_consolidated(*loaded)
+            # the file may have changed: map it as it is now
+            size = os.path.getsize(filename)
         file = torch.from_file(
             str(filename),
             dtype=torch.uint8,
-            size=stat.st_size,
+            size=size,
             # needed when device ctx differs
             device=torch.device("cpu"),
         )
