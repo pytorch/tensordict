@@ -3492,7 +3492,8 @@ def _load_pickle_file(path, *, allow_pickle: bool | None):
         raise RuntimeError(
             "Refusing to load pickled non-tensor data from a memory-mapped "
             "TensorDict. Pickle can execute arbitrary code. Pass "
-            "allow_pickle=True only when the saved data is trusted."
+            "allow_pickle=True only when the saved data is trusted. "
+            f"Refused file: {str(path)!r}"
         )
     with path.open("rb") as pickle_file:
         return pickle.load(pickle_file)
