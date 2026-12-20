@@ -5,7 +5,10 @@
 import argparse
 import itertools
 import json
+import os
 import pickle
+import subprocess
+import sys
 import warnings
 from collections import OrderedDict
 from pathlib import Path
@@ -3526,6 +3529,91 @@ def test_vmap_raises(tmp_path):
     with pytest.raises(RuntimeError, match="cannot be used with vmap"):
         torch.vmap(lambda x: TensorDict(h=td))(torch.zeros(2))
     td.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("value", [[], np.array([]), torch.zeros(0)])
+@pytest.mark.parametrize("call", ["set_at_", "set", "setitem", "set_"])
+@pytest.mark.parametrize("index", [0, (0,), -1])
+def test_set_empty_value_into_element_raises(tmp_path, value, call, index):
+    # #3923: h5py wrote a garbage number for an empty value into one element;
+    # it raises as for a value of another wrong size, and the file is kept
+    path = tmp_path / "file.h5"
+    with h5py.File(path, "w") as f:
+        f["x"] = np.arange(3.0)
+        f["y"] = np.arange(6.0).reshape(3, 2)
+    td = PersistentTensorDict.from_h5(path, mode="r+")
+    try:
+        for key, val in (("x", value), ("y", torch.zeros(0, 2))):
+            with pytest.raises(TypeError, match="Can't broadcast"):
+                if call == "set_at_":
+                    td.set_at_(key, val, index)
+                elif call == "set":
+                    td[index].set(key, val, inplace=True)
+                elif call == "setitem":
+                    sub = td[index]
+                    sub[key] = val
+                else:
+                    td[index].set_(key, val)
+        assert td["x"].tolist() == [0.0, 1.0, 2.0]
+        assert td["y"].tolist() == [[0.0, 1.0], [2.0, 3.0], [4.0, 5.0]]
+        # an empty value into an empty selection writes nothing, as before
+        td.set_at_("x", [], slice(0, 0))
+        td.set_at_("y", torch.zeros(0, 2), slice(1, 1))
+        assert td["x"].tolist() == [0.0, 1.0, 2.0]
+        assert td["y"].tolist() == [[0.0, 1.0], [2.0, 3.0], [4.0, 5.0]]
+    finally:
+        td.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_set_empty_value_into_string_element_raises(tmp_path):
+    # #3923: h5py crashed the process for an empty value into one element of
+    # a string dataset; the writes run in a child, so that a crash fails only
+    # this test
+    code = """
+import sys, h5py, numpy as np
+from tensordict import PersistentTensorDict
+path = sys.argv[1]
+with h5py.File(path, "w") as f:
+    f["names"] = np.array(["ann", "bob", "cy"], dtype=h5py.string_dtype())
+    f["x"] = np.zeros(3)
+td = PersistentTensorDict.from_h5(path, mode="r+")
+for call in (
+    lambda: td.set_at_("names", [], 0),
+    lambda: td.set_at_("names", [], (0,)),
+    lambda: td[0].set("names", [], inplace=True),
+    lambda: td[0].set_("names", []),
+):
+    try:
+        call()
+    except TypeError as err:
+        print(err)
+td.set_at_("names", "", 1)
+td.close()
+with h5py.File(path, "r") as f:
+    print([s.decode() for s in f["names"][()]])
+"""
+    # The child imports the tensordict that this test imports.
+    package_root = str(Path(tensordict_persistent.__file__).parents[1])
+    pythonpath = os.pathsep.join(
+        filter(None, [package_root, os.environ.get("PYTHONPATH")])
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path / "file.h5")],
+        env={**os.environ, "PYTHONPATH": pythonpath},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "Can't broadcast (0,) -> ()",
+        "Can't broadcast (0,) -> ()",
+        "Can't broadcast (0,) -> ()",
+        "Can't broadcast (0,) -> ()",
+        "['ann', '', 'cy']",
+    ]
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
