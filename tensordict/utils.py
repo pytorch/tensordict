@@ -4678,9 +4678,17 @@ class _ThreadMode(threading.local):
 _CONTEXT_MANAGERS: weakref.WeakSet[_ContextManager] = weakref.WeakSet()
 
 
-# In a worker of tensordict's own thread pools, the thread that submitted the
-# task: the worker reads that thread's modes, so no warning is due
-_POOL_CALLER = threading.local()
+class _ThreadKey(threading.local):
+    # A key per thread, which a new thread does not share with a finished one
+    # (as it can share its ident), read without a call. In a worker of
+    # tensordict's own thread pools, caller is the key of the thread that
+    # submitted the task: the worker reads that thread's modes.
+    def __init__(self):
+        self.key = object()
+        self.caller = None
+
+
+_THREAD = _ThreadKey()
 
 # Open default blocks over all managers, so that pools wrap tasks only then
 _OPEN_DEFAULT_BLOCKS = [0]
@@ -4704,21 +4712,22 @@ class _DefaultBlock:
     # mode that the thread will read in TensorDict 0.18 while the block is open
     __slots__ = ("thread", "mode", "warned")
 
-    def __init__(self, thread: threading.Thread, mode: Any) -> None:
+    def __init__(self, thread: object, mode: Any) -> None:
         self.thread = thread
         self.mode = mode
         self.warned = False
 
 
-def _run_for_caller(fn: Callable, caller: threading.Thread) -> Callable:
+def _run_for_caller(fn: Callable, caller: object) -> Callable:
     # A pool task reads the modes of the thread that submitted it
     def run(*args: Any, **kwargs: Any) -> Any:
-        prev = getattr(_POOL_CALLER, "ident", None)
-        _POOL_CALLER.ident = caller
+        local = _THREAD
+        prev = local.caller
+        local.caller = caller
         try:
             return fn(*args, **kwargs)
         finally:
-            _POOL_CALLER.ident = prev
+            local.caller = prev
 
     return run
 
@@ -4726,7 +4735,7 @@ def _run_for_caller(fn: Callable, caller: threading.Thread) -> Callable:
 def _pass_modes_to_pool(fn: Callable) -> Callable:
     # Cheap when no default block is open: the function is returned as is
     if _OPEN_DEFAULT_BLOCKS[0] and not is_dynamo_compiling():
-        return _run_for_caller(fn, threading.current_thread())
+        return _run_for_caller(fn, _THREAD.key)
     return fn
 
 
@@ -4751,9 +4760,8 @@ class _ContextManager:
         # The open default blocks, as a tuple that writers replace
         self._default_blocks: tuple[_DefaultBlock, ...] = ()
         self._base: Any = default
-        # Thread objects, not idents: a new thread can reuse a finished
-        # thread's ident
-        self._last_writer: threading.Thread | None = None
+        # The _THREAD.key of the thread that wrote the mode last
+        self._last_writer: object | None = None
         self._local = _ThreadMode()
         # Until a thread sets its own mode, reads skip the slower per-thread slot
         self._has_thread_modes = False
@@ -4797,9 +4805,7 @@ class _ContextManager:
                 return mode
         return self._mode
 
-    def _own_block(
-        self, blocks: tuple, thread: threading.Thread
-    ) -> _DefaultBlock | None:
+    def _own_block(self, blocks: tuple, thread: object) -> _DefaultBlock | None:
         for block in reversed(blocks):
             if block.thread is thread:
                 return block
@@ -4809,7 +4815,7 @@ class _ContextManager:
         # A write that is not a default block's: in 0.18 it goes to the
         # writing thread's newest default block, else to the base. Returns
         # what it replaced, so that a block's exit can put it back.
-        thread = threading.current_thread()
+        thread = _THREAD.key
         self._last_writer = thread
         target = self._own_block(self._default_blocks, thread)
         if target is not None:
@@ -4825,9 +4831,10 @@ class _ContextManager:
         blocks = self._default_blocks
         if not blocks:
             return mode
-        thread = threading.current_thread()
+        local = _THREAD
+        thread = local.key
         writer = self._last_writer
-        caller = getattr(_POOL_CALLER, "ident", None)
+        caller = local.caller
         if writer is thread or (caller is not None and writer is caller):
             return mode
         own = self._own_block(blocks, thread)
@@ -4875,7 +4882,7 @@ class _ContextManager:
                 if blocks or not _same_mode(prev, mode):
                     if not blocks:
                         self._base = prev
-                    token = _DefaultBlock(threading.current_thread(), mode)
+                    token = _DefaultBlock(_THREAD.key, mode)
                     self._default_blocks = (*blocks, token)
                     self._last_writer = token.thread
                     _OPEN_DEFAULT_BLOCKS[0] += 1
@@ -4901,7 +4908,7 @@ class _ContextManager:
                         self._base = old
                     elif target in blocks:
                         target.mode = old
-                    self._last_writer = threading.current_thread()
+                    self._last_writer = _THREAD.key
             elif token in blocks:
                 # In 0.18 the block restores its thread's mode from before
                 # it: the newer blocks of the same thread, left open, end too
@@ -4936,7 +4943,7 @@ class _ContextManager:
         if self._default_blocks:
             with self._lock:
                 self._base = mode
-                self._last_writer = threading.current_thread()
+                self._last_writer = _THREAD.key
         self._set_mode_in_block(mode)
         return prev
 
