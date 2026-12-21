@@ -3477,6 +3477,28 @@ class TestNonTensorData:
         assert results == [["Slow"], ["Slow"]]
         assert after == before
 
+    def test_stack_data_non_unique_dim1_rows(self):
+        # #3622: .data of a stack whose member is a stack_dim=1 stack checks
+        # every row of that member, and raises if a later row differs.
+        inner = NonTensorStack(
+            NonTensorStack("a", "a"), NonTensorStack("a", "b"), stack_dim=1
+        )
+        with pytest.raises(AttributeError, match="non-unique data"):
+            NonTensorStack(inner).data
+        with pytest.raises(AttributeError, match="non-unique data"):
+            NonTensorStack(inner, inner.clone()).data
+        # the same stack, from TensorDict rows with a string
+        rows = torch.stack(
+            [
+                torch.stack([TensorDict(s="a"), TensorDict(s="a")]),
+                torch.stack([TensorDict(s="a"), TensorDict(s="b")]),
+            ],
+            1,
+        )
+        stack = torch.stack([rows, rows.clone()]).get("s")
+        with pytest.raises(AttributeError, match="non-unique data"):
+            stack.data
+
     @pytest.mark.skipif(IS_FB, reason="deactivating on fbcode")
     def test_memmap_stack_setitem_threads(self, tmpdir, monkeypatch):
         # #3622: a write into a memory-mapped stack let the members of every
