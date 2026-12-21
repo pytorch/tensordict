@@ -230,16 +230,21 @@ def _propagate_lock_dense(td, lock_parents_weakrefs):
     if lock_parents_weakrefs is None:
         lock_parents_weakrefs = [weakref.ref(td)]
     else:
+        # Extend one list in place: of two threads that lock two parents of
+        # td, each keeps the parents that the other adds
         existing = td_dict.get("__lock_parents_weakrefs")
+        if existing is None:
+            existing = td_dict.setdefault("__lock_parents_weakrefs", [])
+            if existing is None:
+                # a None stored by an unpickled state, as the getter reads it
+                existing = td_dict["__lock_parents_weakrefs"] = []
         if existing:
             lock_parents_weakrefs = [
                 ref
                 for ref in lock_parents_weakrefs
                 if not any(refref is ref for refref in existing)
             ]
-            td_dict["__lock_parents_weakrefs"] = existing + lock_parents_weakrefs
-        else:
-            td_dict["__lock_parents_weakrefs"] = list(lock_parents_weakrefs)
+        existing += lock_parents_weakrefs
         lock_parents_weakrefs = lock_parents_weakrefs + [weakref.ref(td)]
     entries = td._tensordict
     td_dict["_locked_schema"] = _LockedSchema(keys=tuple(entries))
