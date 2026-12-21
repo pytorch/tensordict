@@ -844,7 +844,6 @@ class timeit:
 
     _REG = {}
     _lock = threading.Lock()
-    _local = threading.local()
 
     def __init__(self, name) -> None:
         self.name = name
@@ -852,24 +851,23 @@ class timeit:
     def __call__(self, fn):
         @wraps(fn)
         def decorated_fn(*args, **kwargs):
-            with self:
-                out = fn(*args, **kwargs)
-                return out
+            # a timer per call, so that recursive and concurrent calls do not
+            # share a start time
+            with timeit(self.name):
+                return fn(*args, **kwargs)
 
         return decorated_fn
 
     def __enter__(self):
-        if not hasattr(self._local, "starts"):
-            self._local.starts = []
-        self._local.starts.append(time.perf_counter())
+        self.t0 = time.perf_counter()
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        elapsed = time.perf_counter() - self._local.starts.pop()
+        elapsed = time.perf_counter() - self.t0
         with self._lock:
-            _, total, count = self._REG.get(self.name, (0.0, 0.0, 0))
-            total += elapsed
-            count += 1
-            self._REG[self.name] = [total / count, total, count]
+            val = self._REG.setdefault(self.name, [0.0, 0.0, 0])
+            val[1] += elapsed
+            val[2] += 1
+            val[0] = val[1] / val[2]
 
     @staticmethod
     def print(prefix=None):  # noqa: T202
@@ -894,6 +892,16 @@ class timeit:
         with timeit._lock:
             for k in timeit._REG:
                 timeit._REG[k] = [0.0, 0.0, 0]
+
+
+def _reset_timeit_lock_after_fork() -> None:
+    # A thread that held the lock at fork() does not exist in the child, which
+    # would otherwise wait for it on its next timeit exit, print or erase.
+    timeit._lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):  # not available on Windows, which cannot fork
+    os.register_at_fork(after_in_child=_reset_timeit_lock_after_fork)
 
 
 def _int_generator(seed):
