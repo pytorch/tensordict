@@ -6053,6 +6053,9 @@ def _get_at_whole_value(self, key, index):
     batch_size = self._tensordict.batch_size
     if not batch_size:
         return _UNSET
+    # an entry stored without validation may not have the holder's batch
+    if entry._tensordict.batch_size[: len(batch_size)] != batch_size:
+        return _UNSET
     if type(index) is list:
         if not index:
             return _UNSET
