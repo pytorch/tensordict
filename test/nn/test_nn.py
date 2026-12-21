@@ -299,6 +299,62 @@ class TestInteractionType:
             release.set()
             thread.join(10)
 
+    def test_sequence_default_type_threads(self):
+        # #3622: two sequences that run at the same time in two threads, with
+        # different default interaction types, each see their own, and leave
+        # the interaction type as it was.
+        def policy(default, net):
+            return ProbabilisticTensorDictSequential(
+                TensorDictModule(net, in_keys=["obs"], out_keys=["loc"]),
+                ProbabilisticTensorDictModule(
+                    ["loc", "scale"],
+                    ["action"],
+                    distribution_class=Normal,
+                    default_interaction_type=default,
+                ),
+            )
+
+        def slow_net(inside, release, seen):
+            def net(obs):
+                inside.set()
+                release.wait(10)
+                seen.append(interaction_type())
+                return obs
+
+            return net
+
+        in_a, out_a, in_b, out_b = (threading.Event() for _ in range(4))
+        seen_a, seen_b = [], []
+        td = TensorDict(obs=torch.zeros(3), scale=torch.ones(3))
+        a = threading.Thread(
+            target=policy("random", slow_net(in_a, out_a, seen_a)), args=(td.copy(),)
+        )
+        b = threading.Thread(
+            target=policy("deterministic", slow_net(in_b, out_b, seen_b)),
+            args=(td.copy(),),
+        )
+        try:
+            a.start()
+            assert in_a.wait(10)
+            b.start()
+            assert in_b.wait(10)
+            out_a.set()
+            a.join(10)
+            assert not a.is_alive()
+            out_b.set()
+            b.join(10)
+            assert not b.is_alive()
+        finally:
+            out_a.set()
+            out_b.set()
+            a.join(10)
+            b.join(10)
+        assert seen_a == [InteractionType.RANDOM]
+        assert seen_b == [InteractionType.DETERMINISTIC]
+        assert interaction_type() is None
+        greedy = policy("deterministic", lambda obs: obs)
+        assert (greedy(td.copy())["action"] == 0).all()
+
     def test_str_enum(self):
         # InteractionType derives from enum.StrEnum, or from the backport
         # tensordict.nn.utils._StrEnum before Python 3.11.
@@ -458,6 +514,77 @@ class TestInteractionType:
 
 
 class TestTDModule:
+    def test_class_keys_first_instances_threads(self, monkeypatch):
+        # #3622: two threads that build the first instances of a class with
+        # class-level keys both get modules with these keys.
+        paused, release, second = (threading.Event() for _ in range(3))
+        unravel = tensordict.nn.common.unravel_key_list
+        calls = []
+
+        def slow_unravel(keys):
+            calls.append(keys)
+            if len(calls) == 1:
+                paused.set()
+                release.wait(10)
+            return unravel(keys)
+
+        class CountingLock:
+            # Tells the test when a second thread waits for the lock
+            def __init__(self):
+                self.lock, self.entries = threading.Lock(), 0
+
+            def __enter__(self):
+                self.entries += 1
+                if self.entries > 1:
+                    second.set()
+                self.lock.acquire()
+
+            def __exit__(self, *exc):
+                self.lock.release()
+
+        monkeypatch.setattr(tensordict.nn.common, "unravel_key_list", slow_unravel)
+        monkeypatch.setattr(
+            tensordict.nn.common, "_CLASS_KEYS_LOCK", CountingLock(), raising=False
+        )
+
+        class Mod(TensorDictModuleBase):
+            in_keys = ["a"]
+
+            def __init__(self):
+                super().__init__()
+                self.out_keys = ["b"]
+                second.set()
+                self.seen = list(self.in_keys)
+
+            def forward(self, tensordict):
+                return tensordict
+
+        results = [None, None]
+
+        def build(i):
+            try:
+                results[i] = Mod().seen
+            except Exception as err:
+                results[i] = err
+
+        first = threading.Thread(target=build, args=(0,))
+        other = threading.Thread(target=build, args=(1,))
+        try:
+            first.start()
+            assert paused.wait(10)
+            other.start()
+            assert second.wait(10)
+            release.set()
+            first.join(10)
+            other.join(10)
+        finally:
+            release.set()
+            first.join(10)
+            other.join(10)
+        assert not first.is_alive() and not other.is_alive()
+        assert results == [["a"], ["a"]]
+        assert Mod().in_keys == ["a"]
+
     class MyMutableSequence(MutableSequence):
         def __init__(self, initial_data=None):
             self._data = [] if initial_data is None else list(initial_data)
@@ -3932,6 +4059,46 @@ def test_method_forward():
 
 
 class TestSkipExisting:
+    def test_module_in_other_thread_threads(self):
+        # #3622: a module call that ends in another thread leaves the mode of
+        # this thread's block, and one that starts in the block and ends after
+        # it does not set the mode again.
+        inside, release = threading.Event(), threading.Event()
+
+        def net(x):
+            inside.set()
+            release.wait(10)
+            return x + 1
+
+        module = TensorDictModule(net, in_keys=["x"], out_keys=["y"])
+
+        def run(block):
+            inside.clear()
+            release.clear()
+            thread = threading.Thread(target=module, args=(TensorDict(x=0),))
+            try:
+                if block:
+                    with set_skip_existing(True):
+                        thread.start()
+                        assert inside.wait(10)
+                    assert skip_existing() is False
+                else:
+                    thread.start()
+                    assert inside.wait(10)
+                    with set_skip_existing(True):
+                        release.set()
+                        thread.join(10)
+                        assert not thread.is_alive()
+                        assert skip_existing() is True
+            finally:
+                release.set()
+                thread.join(10)
+            assert not thread.is_alive()
+            assert skip_existing() is False
+
+        run(block=False)
+        run(block=True)
+
     @pytest.mark.parametrize("mode", [True, False, None])
     def test_global(self, mode):
         assert skip_existing() is False
@@ -10492,6 +10659,70 @@ class TestTensorDictParams:
 
 
 class TestCompositeDist:
+    @pytest.mark.parametrize("aggregate", [False, True])
+    @pytest.mark.parametrize("method", ["log_prob", "forward", "joint", "dist"])
+    def test_log_prob_mode_threads(self, aggregate, method):
+        # #3622: a log-probability computed in one thread does not change
+        # composite_lp_aggregate() in another, nor undo its block.
+        inside, release = threading.Event(), threading.Event()
+
+        class SlowNormal(Normal):
+            def log_prob(self, value):
+                inside.set()
+                release.wait(10)
+                return super().log_prob(value)
+
+        td = TensorDict(
+            params=TensorDict(
+                cont=TensorDict(
+                    loc=torch.zeros(3), scale=torch.ones(3), batch_size=[3]
+                ),
+                batch_size=[3],
+            ),
+            cont=torch.zeros(3),
+            batch_size=[3],
+        )
+        errors = []
+
+        def call(module):
+            # The block below changes the mode while the call runs: the
+            # module may raise for that, as it does in one thread.
+            try:
+                if method == "dist":
+                    module.get_dist(td).log_prob(td.copy())
+                elif method == "log_prob":
+                    module.log_prob(td.copy())
+                else:
+                    module(td.copy())
+            except RuntimeError as err:
+                errors.append(err)
+
+        with set_composite_lp_aggregate(aggregate):
+            module = ProbabilisticTensorDictModule(
+                in_keys=["params"],
+                out_keys=["cont"],
+                distribution_class=CompositeDistribution,
+                distribution_kwargs={"distribution_map": {"cont": SlowNormal}},
+                return_log_prob=method in ("forward", "joint"),
+                default_interaction_type="random" if method == "joint" else "mode",
+            )
+            thread = threading.Thread(target=call, args=(module,))
+            try:
+                thread.start()
+                assert inside.wait(10)
+                assert composite_lp_aggregate() is aggregate
+                with set_composite_lp_aggregate(not aggregate):
+                    release.set()
+                    thread.join(10)
+                    assert not thread.is_alive()
+                    assert composite_lp_aggregate() is (not aggregate)
+                assert composite_lp_aggregate() is aggregate
+            finally:
+                release.set()
+                thread.join(10)
+        assert not thread.is_alive()
+        assert all("composite_lp_aggregate" in str(e) for e in errors), errors
+
     def test_const(self):
         params = TensorDict(
             {

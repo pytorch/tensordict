@@ -8,6 +8,7 @@ from __future__ import annotations
 import functools
 import inspect
 import os
+import threading
 from enum import Enum
 from typing import Any, Callable
 
@@ -36,6 +37,20 @@ __all__ = [
 ]
 
 _skip_existing = _ContextManager(default=False)
+# The thread whose block last set the process-wide skip-existing mode: a
+# module's write-back leaves a mode that another thread set (#3622)
+_skip_existing_writer: int | None = None
+_skip_existing_lock = threading.Lock()
+
+
+def _set_skip_existing_mode(mode: bool | list[NestedKey] | None) -> None:
+    global _skip_existing_writer
+    if is_compiling():
+        _skip_existing.set_mode(mode)
+        return
+    with _skip_existing_lock:
+        _skip_existing.set_mode(mode)
+        _skip_existing_writer = threading.get_ident()
 
 
 def inv_softplus(bias: float | torch.Tensor) -> float | torch.Tensor:
@@ -381,7 +396,7 @@ class set_skip_existing(_DecoratorContextManager):
             if self.thread_local:
                 _skip_existing.set_thread_mode(self.mode)
             else:
-                _skip_existing.set_mode(self.mode)
+                _set_skip_existing_mode(self.mode)
         elif not self._called:
             raise RuntimeError(
                 f"It seems you are using {type(self).__name__} as a context manager with ``None`` input. "
@@ -392,7 +407,7 @@ class set_skip_existing(_DecoratorContextManager):
         if self.thread_local:
             _skip_existing.set_thread_mode(self.prev)
         else:
-            _skip_existing.set_mode(self.prev)
+            _set_skip_existing_mode(self.prev)
 
 
 class _set_skip_existing_None(set_skip_existing):
@@ -439,7 +454,9 @@ class _set_skip_existing_None(set_skip_existing):
                 # Writing back an unchanged mode does nothing: skip that call.
                 # A mode that func changed is not restored when compiling.
                 if _skip_existing.get_mode() is not skip_mode and not is_compiling():
-                    _skip_existing.set_mode(skip_mode)
+                    with _skip_existing_lock:
+                        if _skip_existing_writer in (None, threading.get_ident()):
+                            _skip_existing.set_mode(skip_mode)
 
         return wrapper
 

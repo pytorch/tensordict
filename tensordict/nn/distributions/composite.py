@@ -12,7 +12,7 @@ import torch
 from tensordict._deprecation import warn_deprecated
 from tensordict._td import TensorDict
 from tensordict.base import TensorDictBase
-from tensordict.nn.utils import composite_lp_aggregate, set_composite_lp_aggregate
+from tensordict.nn.utils import composite_lp_aggregate
 from tensordict.utils import IndexType, NestedKey, unravel_key
 from torch import distributions as d
 
@@ -533,8 +533,7 @@ class CompositeDistribution(d.Distribution, Mapping):
         """
         aggregate_probabilities = composite_lp_aggregate()
         if not aggregate_probabilities:
-            with set_composite_lp_aggregate(False):
-                return self.log_prob_composite(sample)
+            return self.log_prob_composite(sample)
         slp = 0.0
         for name, dist in self.dists.items():
             local_sample = sample.get(name)
