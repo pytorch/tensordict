@@ -1575,6 +1575,8 @@ _TD_HANDLED_FUNCTIONS: dict[Callable, Callable] = {}
 # oldest first, of each one that was registered more than once, as a notebook
 # cell that defines a tensorclass does when it is rerun (#3900).
 _REGISTRATION_LOCK = RLock()
+_DEFINED_CLASSES: dict[tuple[str, str], type] = {}
+_REDEFINED_CLASSES: dict[tuple[str, str], list[type]] = {}
 
 
 def _reset_registration_lock_after_fork() -> None:
@@ -1586,8 +1588,6 @@ def _reset_registration_lock_after_fork() -> None:
 
 if hasattr(os, "register_at_fork"):  # not available on Windows, which cannot fork
     os.register_at_fork(after_in_child=_reset_registration_lock_after_fork)
-_DEFINED_CLASSES: dict[tuple[str, str], type] = {}
-_REDEFINED_CLASSES: dict[tuple[str, str], list[type]] = {}
 
 
 def _register_tensor_class(cls):
