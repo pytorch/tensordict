@@ -1419,13 +1419,13 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         if self._lock_content:
             return True
         param_td = self._param_td
+        if _is_tensorclass(type(param_td)):
+            # Nested fields refer to the backing TensorDict as their lock parent.
+            param_td = param_td._tensordict
         checked.append(param_td)
         if id(param_td) in unlocked:
             return True
         unlocked[id(param_td)] = param_td
-        if _is_tensorclass(type(param_td)):
-            # What the tensorclass fallback would call, without its warning.
-            return param_td._tensordict._unlock_dry_run(unlocked, checked)
         return param_td._unlock_dry_run(unlocked, checked)
 
     @property
