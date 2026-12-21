@@ -5918,6 +5918,14 @@ def _get(self, key: NestedKey, *args, **kwargs):
         return default
 
 
+# get_at tries tensordict's one-index reading of a list (#3917) only when the
+# list's first item has one of these types. Other lists, such as lists of ints
+# or bools, or lists that start with a slice, Ellipsis or None, keep torch's
+# reading at no extra cost. A dict, not a frozenset: under torch.compile, one
+# guard checks a dict's keys, where a frozenset gets a guard for each item.
+_LIST_ITEM_TYPES = dict.fromkeys((Tensor, list, tuple, range, np.ndarray))
+
+
 def _get_at(self, key: NestedKey, *args, **kwargs):
     key = _unravel_key_to_tuple(key)
     if not key:
@@ -5947,9 +5955,13 @@ def _get_at(self, key: NestedKey, *args, **kwargs):
     try:
         # the other keywords go on to get, as TensorDictBase.get_at does
         out = self.get(key, NO_DEFAULT, **kwargs)
+        if not (type(index) is list and index and type(index[0]) in _LIST_ITEM_TYPES):
+            # A None field is None at every index, as obj[index].field is.
+            # This return comes first: a warning that torch raises here costs
+            # more the further its line is from the top of the function.
+            return None if out is None else out[index]
         if (
-            type(index) is list
-            and not kwargs
+            not kwargs
             and not is_dynamo_compiling()
             and not key[1:]
             and key[0] in type(self).__dataclass_fields__
@@ -5984,7 +5996,6 @@ def _get_at(self, key: NestedKey, *args, **kwargs):
                     return out[(index,)]
                 except Exception:
                     pass
-        # A None field is None at every index, as obj[index].field is
         return None if out is None else out[index]
     except (AttributeError, KeyError):
         if default is NO_DEFAULT:

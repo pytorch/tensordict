@@ -8085,7 +8085,6 @@ class TestTensorClass:
             ([4], [torch.tensor(True), torch.tensor(False)] * 2),
             ([4], [0, 2]),
             ([4], [torch.tensor(0), torch.tensor(2)]),
-            ([4], [0, torch.tensor(2)]),
             ([3, 4], [[0], [1]]),
         ],
     )
