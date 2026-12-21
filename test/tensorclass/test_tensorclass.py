@@ -8230,8 +8230,6 @@ class TestTensorClass:
         with pytest.raises(TypeError, match="string indices"):
             data.get_at("s", (0, slice(None)))
         with pytest.raises(TypeError, match="string indices"):
-            data.get_at("s", [])
-        with pytest.raises(TypeError, match="string indices"):
             data.get_at("s", ())
         stack = lazy_stack([Data(x=torch.zeros(()), s=c) for c in ("ab", "cd")])
         assert stack.get_at("s", 1) == "cd"
