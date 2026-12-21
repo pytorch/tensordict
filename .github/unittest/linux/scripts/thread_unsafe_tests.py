@@ -428,6 +428,11 @@ _leak_guard_states = [
         torch.__future__.set_swap_module_params_on_conversion,
     ),
     (
+        "torch overwrite_module_params_on_conversion",
+        torch.__future__.get_overwrite_module_params_on_conversion,
+        torch.__future__.set_overwrite_module_params_on_conversion,
+    ),
+    (
         "torch deterministic algorithms",
         lambda: (
             torch.are_deterministic_algorithms_enabled(),
