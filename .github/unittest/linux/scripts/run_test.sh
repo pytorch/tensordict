@@ -5,6 +5,8 @@ set -e
 # Activate the environment
 if [[ "${PYTHON_VERSION}" == *t ]]; then
     source ./env/bin/activate
+    # test/conftest.py fails the run if the GIL turns on
+    export TD_CHECK_GIL=1
 else
     eval "$(./conda/bin/conda shell.bash hook)"
     conda activate ./env
