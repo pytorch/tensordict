@@ -127,6 +127,15 @@ else
   exit 1
 fi
 
+# The PyTorch index has MarkupSafe 3 only as cp314t wheels, and MarkupSafe
+# 2.1.5 as an sdist: on 3.15t, pip builds 2.1.5 for jinja2 from there, and its
+# extension module switches the GIL on when torch.compile imports jinja2.
+# MarkupSafe 3 from PyPI declares free-threading support, also when built from
+# its sdist.
+if ${free_threaded}; then
+    python -m pip install --upgrade "markupsafe>=3"
+fi
+
 printf "* Installing the test dependencies\n"
 
 if ${pip_only}; then
