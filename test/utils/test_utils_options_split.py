@@ -7,6 +7,7 @@ import importlib
 import os
 import subprocess
 import sys
+import threading
 import warnings
 
 import pytest
@@ -193,6 +194,84 @@ def test_option_set_inside_block_with_current_mode(
     assert os.environ.get(env_var) == env_value
     assert getattr(_utils_options, global_name) == env_value
     assert getattr(_utils_options, getter)() is mode
+
+
+@_OPTIONS
+@pytest.mark.parametrize("env_value", ["1", "0"])
+def test_option_getter_with_block_in_other_thread(
+    monkeypatch, context, env_var, global_name, getter, default, env_value
+):
+    # A getter that runs while another thread enters a block of the same
+    # option returns the old or the new mode: it read the global twice, saw
+    # the environment's string, then the block's bool, and raised
+    # AttributeError.
+    from tensordict import _utils_options
+
+    monkeypatch.setenv(env_var, env_value)
+    monkeypatch.setattr(_utils_options, global_name, env_value)
+    mode = env_value == "1"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        block = getattr(_utils_options, context)(not mode)
+    inside, leave = threading.Event(), threading.Event()
+
+    def enter_block():
+        with block:
+            inside.set()
+            leave.wait(30)
+
+    other = threading.Thread(target=enter_block)
+    reader = threading.get_ident()
+    real_isinstance = isinstance
+
+    def isinstance_hook(obj, cls):
+        # the reader's first isinstance check lets the other thread enter
+        if threading.get_ident() == reader and not other.is_alive():
+            other.start()
+            assert inside.wait(30)
+        return real_isinstance(obj, cls)
+
+    monkeypatch.setattr(_utils_options, "isinstance", isinstance_hook, raising=False)
+    try:
+        result = getattr(_utils_options, getter)()
+    finally:
+        leave.set()
+        if other.is_alive():
+            other.join(30)
+    assert not other.is_alive()
+    assert inside.is_set()
+    assert result is mode
+    assert getattr(_utils_options, global_name) == env_value
+    assert os.environ[env_var] == env_value
+
+
+@pytest.mark.parametrize("restore", ["_restore_env", "_restore_env_from_mode"])
+def test_option_env_restore_with_other_thread(monkeypatch, restore):
+    # Two threads that leave blocks of an option the environment did not set
+    # both delete its variable: the second delete raised KeyError when it
+    # came between the first one's read and delete in os.environ.pop.
+    from tensordict import _utils_options
+
+    env_var = "TD_TEST_OPTION_RESTORE"
+    restore = getattr(_utils_options, restore)
+    monkeypatch.setenv(env_var, "True")
+    other = threading.Thread(target=restore, args=(env_var, None))
+    reader = threading.get_ident()
+    environ_type = type(os.environ)
+    real_delitem = environ_type.__delitem__
+
+    def delitem_hook(self, key):
+        # the other thread deletes the variable just before this thread does
+        if threading.get_ident() == reader and key == env_var:
+            other.start()
+            other.join(30)
+        real_delitem(self, key)
+
+    monkeypatch.setattr(environ_type, "__delitem__", delitem_hook)
+    restore(env_var, None)
+    assert other.ident is not None
+    assert not other.is_alive()
+    assert env_var not in os.environ
 
 
 def test_option_block_changing_mode_compiles(monkeypatch):
