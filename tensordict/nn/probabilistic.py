@@ -259,6 +259,9 @@ class set_interaction_type(_DecoratorContextManager):
         self.type = type
         self.thread_local = thread_local
 
+    # The tokens of the open blocks of this instance, as a linked stack
+    _block = None
+
     def clone(self) -> set_interaction_type:
         # override this method if your children class takes __init__ parameters
         return type(self)(self.type, thread_local=self.thread_local)
@@ -267,29 +270,32 @@ class set_interaction_type(_DecoratorContextManager):
         if self.thread_local:
             self.prev = _interaction_type.get_thread_mode()
             _interaction_type.set_thread_mode(self.type)
+            return
+        if is_dynamo_compiling():
+            # Compiled code sets the process-wide mode, as before
+            self.prev = _interaction_type.get_mode()
+            _interaction_type.set_mode(self.type)
+            block = None
+        elif self.thread_local is None:
+            self.prev, block = _interaction_type.enter_default(self.type)
         else:
-            if is_dynamo_compiling():
-                # Compiled code sets the process-wide mode, as before
-                self.prev = _interaction_type.get_mode()
-                _interaction_type.set_mode(self.type)
-                block = None
-            else:
-                self.prev, block = _interaction_type.enter_block(
-                    self.type, self.thread_local is None
-                )
-            # One token per open block, so that an instance nested in itself
-            # closes both
-            self._block = (block, getattr(self, "_block", None))
+            self.prev, block = _interaction_type.enter_block(self.type)
+        # One token per open block, so that an instance nested in itself
+        # closes both
+        self._block = (block, self._block)
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
         if self.thread_local:
             _interaction_type.set_thread_mode(self.prev)
+            return
+        prev = self.prev
+        block, self._block = self._block
+        if block is None:
+            _interaction_type.set_mode(prev)
+        elif block.__class__ is tuple:
+            _interaction_type.exit_block(prev, block)
         else:
-            block, self._block = self._block
-            if block is None:
-                _interaction_type.set_mode(self.prev)
-            else:
-                _interaction_type.exit_block(self.prev, block)
+            _interaction_type.exit_default(prev, block)
 
 
 @contextlib.contextmanager

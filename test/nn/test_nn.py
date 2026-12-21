@@ -557,7 +557,7 @@ class TestInteractionType:
             if b is not None:
                 b.exit()
         assert b.warnings == 1
-        assert _dispatch_tdnn_modules._default_blocks == 0
+        assert not _dispatch_tdnn_modules._open_default
         assert _dispatch_td_nn_modules() is default
 
     @pytest.mark.parametrize("thread_local", [None, False])
@@ -613,7 +613,7 @@ class TestInteractionType:
         assert composite_lp_aggregate() is (not base)
         setter.unset()
         assert composite_lp_aggregate() is base
-        assert _composite_lp_aggregate._default_blocks == 0
+        assert not _composite_lp_aggregate._open_default
 
     def test_default_block_back_to_base_no_warning_threads(self):
         # A default block that sets the mode back to the base, while another
@@ -745,7 +745,7 @@ class TestInteractionType:
         with block:
             with block:
                 pass
-        assert not _interaction_type._default_blocks
+        assert not _interaction_type._open_default
         # The mode stays as the inner block found it, as before
         _interaction_type.set_mode(None)
         assert self._read_in_thread(interaction_type) == (None, 0)

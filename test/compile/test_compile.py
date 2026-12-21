@@ -5699,14 +5699,14 @@ class TestGuardCount:
         # A default block entered inside compiled code sets the process-wide
         # mode, as before, and is not counted for the warning of other threads.
         opened = []
-        open_default = tensordict.utils._ContextManager.open_default
+        enter_default = tensordict.utils._ContextManager.enter_default
 
-        def recorded_open_default(self, mode):
+        def recorded_enter_default(self, mode, write=True):
             opened.append(mode)
-            return open_default(self, mode)
+            return enter_default(self, mode, write)
 
         monkeypatch.setattr(
-            tensordict.utils._ContextManager, "open_default", recorded_open_default
+            tensordict.utils._ContextManager, "enter_default", recorded_enter_default
         )
 
         def fn(x):
