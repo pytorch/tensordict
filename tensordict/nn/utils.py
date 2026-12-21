@@ -250,15 +250,15 @@ class set_skip_existing(_DecoratorContextManager):
     Keyword Args:
         thread_local (bool, optional): if ``True``, the mode applies to the
             calling thread only, and blocks that other threads enter do not
-            change it. Inside the block, blocks without this flag that the
-            same thread enters stay in that thread too. Threads started inside
-            the block see the process-wide mode. If ``False``, the mode applies
-            to the whole process. If unspecified (``None``), the mode applies
-            to the whole process, as with ``False``, and a thread that reads
-            it while the block is open in another thread gets a
-            :class:`FutureWarning`. Starting with TensorDict 0.18, the default
-            will change to ``True``. See :ref:`thread-safety-modes`. Defaults
-            to ``None``.
+            change it. Inside the block, blocks without this flag that the same
+            thread enters stay in that thread too. Threads started inside the
+            block see the process-wide mode. If ``False``, the mode applies to
+            the whole process. If unspecified (``None``), the mode applies to
+            the whole process, as with ``False``, and a thread that reads it
+            while the block is open in another thread, and that will read
+            another mode in TensorDict 0.18, gets a :class:`FutureWarning`, once
+            per block. Starting with TensorDict 0.18, the default will change to
+            ``True``. See :ref:`thread-safety-modes`. Defaults to ``None``.
 
     Raises:
         RuntimeError: if a block with a mode other than ``False`` or ``None``
@@ -385,13 +385,16 @@ class set_skip_existing(_DecoratorContextManager):
         if self.thread_local:
             self.prev = _skip_existing.get_thread_mode()
         elif self.mode is not None:
-            self.prev, self._block = _skip_existing.enter_block(
+            self.prev, block = _skip_existing.enter_block(
                 self.mode, self.thread_local is None
             )
+            # One token per open block, so that an instance nested in itself
+            # closes both
+            self._block = (block, getattr(self, "_block", None))
             return
         else:
             self.prev = _skip_existing.get_mode()
-        self._block = _NO_BLOCK
+        self._block = (_NO_BLOCK, getattr(self, "_block", None))
         if self.mode is not None:
             if self.thread_local:
                 _skip_existing.set_thread_mode(self.mode)
@@ -406,10 +409,12 @@ class set_skip_existing(_DecoratorContextManager):
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
         if self.thread_local:
             _skip_existing.set_thread_mode(self.prev)
-        elif self._block is _NO_BLOCK:
-            _skip_existing.set_mode(self.prev)
         else:
-            _skip_existing.exit_block(self.prev, self._block)
+            block, self._block = self._block
+            if block is _NO_BLOCK:
+                _skip_existing.set_mode(self.prev)
+            else:
+                _skip_existing.exit_block(self.prev, block)
 
 
 class _set_skip_existing_None(set_skip_existing):
@@ -504,14 +509,15 @@ class _set_dispatch_td_nn_modules(_DecoratorContextManager):
     Keyword Args:
         thread_local (bool, optional): if ``True``, the mode applies to the
             calling thread only, and blocks that other threads enter do not
-            change it. Inside the block, blocks without this flag that the
-            same thread enters stay in that thread too. Threads started
-            inside the block see the process-wide mode. If ``False``, the
-            mode applies to the whole process. If unspecified (``None``), the
-            mode applies to the whole process, as with ``False``, and a thread
-            that reads it while the block is open in another thread gets a
-            :class:`FutureWarning`. Starting with TensorDict 0.18, the default
-            will change to ``True``. Defaults to ``None``.
+            change it. Inside the block, blocks without this flag that the same
+            thread enters stay in that thread too. Threads started inside the
+            block see the process-wide mode. If ``False``, the mode applies to
+            the whole process. If unspecified (``None``), the mode applies to
+            the whole process, as with ``False``, and a thread that reads it
+            while the block is open in another thread, and that will read
+            another mode in TensorDict 0.18, gets a :class:`FutureWarning`, once
+            per block. Starting with TensorDict 0.18, the default will change to
+            ``True``. Defaults to ``None``.
     """
 
     def __init__(self, mode, *, thread_local: bool | None = None):
@@ -534,7 +540,7 @@ class _set_dispatch_td_nn_modules(_DecoratorContextManager):
             prev = _dispatch_tdnn_modules.get_mode()
         else:
             # Reading the mode to restore it is not a read that warns
-            prev = _ContextManager.get_mode(_dispatch_tdnn_modules)
+            prev = _dispatch_tdnn_modules.peek_mode()
         if prev != self.mode:
             self._saved_modes.append(
                 _dispatch_tdnn_modules.enter_block(self.mode, self.thread_local is None)
@@ -645,15 +651,15 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
     Keyword Args:
         thread_local (bool, optional): if ``True``, the mode applies to the
             calling thread only, and blocks that other threads enter do not
-            change it. Inside the block, blocks without this flag that the
-            same thread enters stay in that thread too. Threads started inside
-            the block see the process-wide mode. If ``False``, the mode applies
-            to the whole process. If unspecified (``None``), the mode applies
-            to the whole process, as with ``False``, and a thread that reads
-            it while the block is open in another thread gets a
-            :class:`FutureWarning`. Starting with TensorDict 0.18, the default
-            will change to ``True``. See :ref:`thread-safety-modes`. Defaults
-            to ``None``.
+            change it. Inside the block, blocks without this flag that the same
+            thread enters stay in that thread too. Threads started inside the
+            block see the process-wide mode. If ``False``, the mode applies to
+            the whole process. If unspecified (``None``), the mode applies to
+            the whole process, as with ``False``, and a thread that reads it
+            while the block is open in another thread, and that will read
+            another mode in TensorDict 0.18, gets a :class:`FutureWarning`, once
+            per block. Starting with TensorDict 0.18, the default will change to
+            ``True``. See :ref:`thread-safety-modes`. Defaults to ``None``.
 
     .. note:: Threads. The mode is process-wide by default, and is meant to
         be set once for the whole process, for example with :meth:`set`
@@ -662,8 +668,9 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
         that read them must agree on. :meth:`set` sets the process-wide
         default, now and after TensorDict 0.18. A ``with`` block in one thread
         also changes the value in other threads at that time, unless it
-        passes ``thread_local=True``. A thread started inside a block reads
-        the process-wide value, not the block's.
+        passes ``thread_local=True``. A thread started inside a
+        ``thread_local=True`` block reads the process-wide value, not the
+        block's.
 
     Examples:
         >>> import torch
@@ -712,15 +719,19 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
             self.prev = _composite_lp_aggregate.get_thread_mode()
             _composite_lp_aggregate.set_thread_mode(self.mode)
         else:
-            self.prev, self._block = _composite_lp_aggregate.enter_block(
+            self.prev, block = _composite_lp_aggregate.enter_block(
                 self.mode, self.thread_local is None
             )
+            # One token per open block, so that an instance nested in itself
+            # closes both
+            self._block = (block, getattr(self, "_block", None))
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
         if self.thread_local:
             _composite_lp_aggregate.set_thread_mode(self.prev)
         else:
-            _composite_lp_aggregate.exit_block(self.prev, self._block)
+            block, self._block = self._block
+            _composite_lp_aggregate.exit_block(self.prev, block)
 
     def set(self):
         """Sets the process-wide default, until :meth:`unset` is called.
@@ -738,7 +749,7 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
         """Restores the mode that :meth:`set` replaced."""
         if self.thread_local:
             return self.__exit__(None, None, None)
-        _composite_lp_aggregate.set_mode(self.prev)
+        _composite_lp_aggregate.set_default(self.prev)
 
 
 __getattr__ = deprecated_attributes(
