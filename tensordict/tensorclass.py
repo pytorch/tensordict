@@ -115,6 +115,7 @@ from tensordict.utils import (  # @manual=//pytorch/tensordict:_C
 from torch import multiprocessing as mp, Tensor
 from torch.compiler import is_compiling, is_dynamo_compiling
 from torch.multiprocessing import Manager
+from torch.nn import Parameter
 from torch.utils._pytree import tree_is_leaf, tree_map
 from torch.utils.data._utils.collate import default_collate_fn_map
 
@@ -5917,6 +5918,15 @@ def _get(self, key: NestedKey, *args, **kwargs):
         return default
 
 
+# get_at tries tensordict's one-index reading of a list (#3917) only when the
+# list's first item has one of these types. Other lists, such as lists of ints
+# or bools, or lists that start with a slice, Ellipsis or None, keep torch's
+# reading at no extra cost. A dict, not a frozenset: under torch.compile, a
+# frozenset gets a guard for each item, a dict only for the keys a lookup
+# reads.
+_LIST_ITEM_TYPES = dict.fromkeys((Tensor, list, tuple, range, np.ndarray))
+
+
 def _get_at(self, key: NestedKey, *args, **kwargs):
     key = _unravel_key_to_tuple(key)
     if not key:
@@ -5946,7 +5956,52 @@ def _get_at(self, key: NestedKey, *args, **kwargs):
     try:
         # the other keywords go on to get, as TensorDictBase.get_at does
         out = self.get(key, NO_DEFAULT, **kwargs)
-        # A None field is None at every index, as obj[index].field is
+        if not (type(index) is list and index and type(index[0]) in _LIST_ITEM_TYPES):
+            # A None field is None at every index, as obj[index].field is.
+            # This return comes first: a warning that torch raises here costs
+            # more the further its line is from the top of the function.
+            return None if out is None else out[index]
+        if not kwargs and not is_dynamo_compiling():
+            for item in index:
+                if item is None or item is Ellipsis or type(item) is slice:
+                    # A slice, Ellipsis or None makes torch read the list as a
+                    # tuple of indices, which the one-index reading rejects:
+                    # keep torch's reading without trying it.
+                    return None if out is None else out[index]
+            if (
+                not key[1:]
+                and key[0] in type(self).__dataclass_fields__
+                and not type(self)._is_non_tensor
+                and (
+                    type(out) is Tensor
+                    or type(out) is Parameter
+                    or (isinstance(out, Tensor) and not _is_unbatched(out))
+                )
+                and out.is_cpu
+                and self._tensordict.batch_size
+            ):
+                # tensordict reads a bare list as one index, as
+                # TensorDictBase.get_at does (#1940), where torch reads a list
+                # that holds a tensor or a list as a tuple of indices
+                # (deprecated). Where that reading fails, keep torch's
+                # (#3917). Properties, nested keys, an UnbatchedTensor, a 0-d
+                # batch, which obj[index] rejects, and tensors off the CPU keep
+                # torch's reading. So do entries stored as non-tensor data
+                # (#3918): the stored entry is read without get, which would
+                # stack a lazy stack again, and stores that can't be read that
+                # way keep torch's reading too.
+                td = self._tensordict
+                if type(td) is LazyStackedTensorDict and td.tensordicts:
+                    td = td.tensordicts[0]
+                if (
+                    type(td) is TensorDict
+                    and key[0] in td._tensordict
+                    and isinstance(td._tensordict[key[0]], Tensor)
+                ):
+                    try:
+                        return out[(index,)]
+                    except Exception:
+                        pass
         return None if out is None else out[index]
     except (AttributeError, KeyError):
         if default is NO_DEFAULT:
@@ -8085,10 +8140,19 @@ class _MetaDataMeta(_TensorClassMeta):
             # Only allow type specification on the base MetaData class
             raise TypeError(f"Cannot specify type for {cls.__name__}")
 
-        # Check cache first
-        if item in cls._typed_class_cache:  # type: ignore
-            return cls._typed_class_cache[item]  # type: ignore
+        # A cached type needs no lock. A new one is built under the
+        # registration lock, which a forked child gets afresh, and the cache is
+        # read again there, so that threads share one class per type.
+        cache = cls._typed_class_cache
+        typed = cache.get(item)
+        if typed is None:
+            with _td_base._REGISTRATION_LOCK:
+                typed = cache.get(item)
+                if typed is None:
+                    typed = cache[item] = cls._make_typed_class(item)
+        return typed
 
+    def _make_typed_class(cls, item):
         # Create a new class that validates the data type
         type_name = getattr(item, "__name__", str(item))
         class_name = f"MetaData[{type_name}]"
@@ -8119,9 +8183,6 @@ class _MetaDataMeta(_TensorClassMeta):
             return (_reconstruct_typed_metadata, (item, self.data, self.__dict__))
 
         TypedMetaData.__reduce__ = __reduce__
-
-        # Cache the class
-        cls._typed_class_cache[item] = TypedMetaData  # type: ignore
 
         return TypedMetaData
 

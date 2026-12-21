@@ -89,8 +89,9 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3.15",
-    # CI runs the test suite on the free-threaded 3.14t and 3.15t, but tensordict
-    # does not document its thread safety yet: "2 - Beta" in the levels of
+    # CI runs the test suite on the free-threaded 3.14t and 3.15t, and
+    # docs/source/thread_safety.rst documents thread safety, but multithreaded
+    # use is not tested yet: "2 - Beta" in the levels of
     # https://py-free-threading.github.io/porting/
     "Programming Language :: Python :: Free Threading :: 2 - Beta",
     "Typing :: Typed",

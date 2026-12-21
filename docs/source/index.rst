@@ -160,6 +160,7 @@ Where to go
 
    overview
    pitfalls
+   thread_safety
    concepts/batch_size
    concepts/keys
    concepts/stacking
