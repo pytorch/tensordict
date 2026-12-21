@@ -3186,6 +3186,23 @@ class TestZarrInterop:
         reload = TensorDict.from_zarr(tmp_path / "clone.zarr")
         assert reload.batch_size == torch.Size([3, 4])
 
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_clone_without_newfile(self, tmp_path, nested):
+        # #3933: clone() with no destination copies to a temporary store
+        td = TensorDict(
+            {"a": torch.randn(3), "nested": {"b": torch.ones(3)}}, batch_size=[3]
+        )
+        ztd = td.to_zarr(tmp_path / "s.zarr")
+        src = ztd["nested"] if nested else ztd
+        with pytest.warns(UserWarning, match="A destination should be provided"):
+            clone = src.clone()
+        assert isinstance(clone, PersistentTensorDict)
+        assert clone.filename != src.filename
+        assert (clone == src.to_tensordict()).all()
+        # the copy is independent of the source
+        clone.set_("a" if not nested else "b", torch.full((3,), 7.0))
+        assert not (src["a" if not nested else "b"] == 7).any()
+
     @pytest.mark.parametrize("read_nested_key", [False, True])
     def test_clone_keeps_nested_batch_sizes(self, tmp_path, read_nested_key):
         # #3263: clone(newfile=) of a store opened with from_zarr stores the

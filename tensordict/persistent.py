@@ -182,6 +182,12 @@ class _PersistentBackend:
     def open_new_file(self, filename, metadata: dict | None = None):
         raise NotImplementedError
 
+    def new_temp_filename(self) -> str:
+        """A new path for a clone that was given no destination."""
+        tmpfile = tempfile.NamedTemporaryFile(delete=False)
+        tmpfile.close()  # Close file handle before the backend opens it
+        return tmpfile.name
+
     def close(self, file) -> None:
         raise NotImplementedError
 
@@ -1034,6 +1040,11 @@ class _ZarrBackend(_PersistentBackend):
                 return zarr.open_group(filename, mode=mode)
             # writable: consolidated metadata would go stale on mutation
             return zarr.open_group(filename, mode=mode, use_consolidated=False)
+
+    def new_temp_filename(self) -> str:
+        # A zarr store is a directory: it can't be made where
+        # NamedTemporaryFile has already created a regular file.
+        return os.path.join(tempfile.mkdtemp(), "clone.zarr")
 
     def open_new_file(self, filename, metadata=None):
         self.check_available()
@@ -3370,9 +3381,7 @@ class PersistentTensorDict(
                     "instead. Use `recurse=False` to keep track of the original data "
                     "with a new PersistentTensorDict instance."
                 )
-                tmpfile = tempfile.NamedTemporaryFile(delete=False)
-                newfile = tmpfile.name
-                tmpfile.close()  # Close file handle before the backend opens it
+                newfile = self._backend.new_temp_filename()
             f_dest = self._backend.open_new_file(newfile)
             f_src = self.file
             # is_leaf=_is_leaf_nontensor ensures non-tensor entries are copied too
