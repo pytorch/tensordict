@@ -23,12 +23,14 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 import types
 import warnings
 import weakref
 import zipfile
 from collections import UserDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import field
 from multiprocessing import Pool
 from pathlib import Path
@@ -51,7 +53,7 @@ import pytest
 import tensordict.base as tensordict_base
 import tensordict.utils
 import torch
-from _utils_internal import is_npu_available
+from _utils_internal import is_npu_available, LockContention
 from tensordict import (
     assert_allclose_td,
     is_tensorclass,
@@ -8656,6 +8658,92 @@ for run in range(4):
             assert (value.x == 1).all(), (count, name)
 print("ok")
 """
+
+
+class TestClassRegistration:
+    @pytest.fixture(autouse=True)
+    def class_registry(self, monkeypatch):
+        monkeypatch.setattr(tensordict_base, "_DEFINED_CLASSES", {})
+        monkeypatch.setattr(tensordict_base, "_REDEFINED_CLASSES", {})
+        monkeypatch.setattr(tensordict_base, "_ACCEPTED_CLASSES", (torch.Tensor,))
+
+    def test_registration_keeps_registry_readable(self):
+        snapshots = []
+
+        class ObserveRegistry(type):
+            def __eq__(cls, other):
+                snapshots.append(tensordict_base._ACCEPTED_CLASSES)
+                return cls is other
+
+            def __hash__(cls):
+                snapshots.append(tensordict_base._ACCEPTED_CLASSES)
+                return type.__hash__(cls)
+
+        class Record(metaclass=ObserveRegistry):
+            pass
+
+        tensordict_base._register_tensor_class(Record)
+        assert snapshots
+        for snapshot in snapshots:
+            assert issubclass(torch.Tensor, snapshot)
+        assert issubclass(Record, tensordict_base._ACCEPTED_CLASSES)
+
+    def test_registration_preserves_both_definitions(self, monkeypatch):
+        race = LockContention(monkeypatch, tensordict_base, "_REGISTRATION_LOCK")
+
+        class Registry(tuple):
+            def __iter__(self):
+                race.pause()
+                return super().__iter__()
+
+        monkeypatch.setattr(
+            tensordict_base, "_ACCEPTED_CLASSES", Registry((torch.Tensor,))
+        )
+        first = type("Record", (), {})
+        second = type("Record", (), {})
+        race.run(
+            lambda: tensordict_base._register_tensor_class(first),
+            lambda: tensordict_base._register_tensor_class(second),
+        )
+        name = (__name__, "Record")
+        assert tensordict_base._DEFINED_CLASSES[name] is first
+        assert tensordict_base._REDEFINED_CLASSES[name] == [first, second]
+        assert tensordict_base._ACCEPTED_CLASSES == (torch.Tensor, first, second)
+
+    def test_registration_records_redefinition_once(self, monkeypatch):
+        race = LockContention(monkeypatch, tensordict_base, "_REGISTRATION_LOCK")
+
+        class Definitions(list):
+            def __contains__(self, cls):
+                found = super().__contains__(cls)
+                race.pause()
+                return found
+
+        first, second, third = (type("Record", (), {}) for _ in range(3))
+        register = tensordict_base._register_tensor_class
+        register(first)
+        register(second)
+        name = (__name__, "Record")
+        definitions = tensordict_base._REDEFINED_CLASSES
+        definitions[name] = Definitions(definitions[name])
+        race.run(lambda: register(third), lambda: register(third))
+        assert definitions[name] == [first, second, third]
+
+    def test_concurrent_class_registration(self):
+        start = threading.Barrier(8, timeout=10)
+
+        def register(classes):
+            start.wait()
+            for cls in classes:
+                tensordict_base._register_tensor_class(cls)
+                assert isinstance(tensordict_base._ACCEPTED_CLASSES, tuple)
+
+        groups = [[type("Record", (), {}) for _ in range(32)] for _ in range(8)]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(register, groups))
+        expected = {cls for group in groups for cls in group}
+        assert set(tensordict_base._ACCEPTED_CLASSES) == expected | {torch.Tensor}
+        assert set(tensordict_base._REDEFINED_CLASSES[(__name__, "Record")]) == expected
 
 
 class TestMemmap:
