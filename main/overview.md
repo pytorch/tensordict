@@ -208,6 +208,8 @@ typed fields. [Which container should I use?](choosing_a_container.html#choosing
 - [Modules: TensorDictModule and tensordict.nn](modules.html#modules-guide): [`TensorDictModule`](reference/generated/tensordict.nn.TensorDictModule.html#tensordict.nn.TensorDictModule) and the other
 modules that read and write tensordicts.
 - [Common surprises](pitfalls.html#pitfalls): the behaviors that surprise new users most often.
+- [Thread safety and free-threaded Python](thread_safety.html#thread-safety): what is safe from several threads, and free-threaded
+Python.
 
 For saving, storage, data loading, distributed training, and
 [`torch.compile()`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile), see [Save and load tensordicts](saving.html#saving), [Large datasets and storage backends](storage.html#storage), [Load data and share it between processes](data_loading.html#data-loading),

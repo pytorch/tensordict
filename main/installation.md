@@ -18,6 +18,7 @@ python -c "import tensordict; print(tensordict.__version__)"
 tensordict is pure Python: it has no compiled extension. Each change is
 tested with PyTorch 2.11, the latest PyTorch release, and PyTorch nightly, on
 Python 3.10 to 3.15 and the free-threaded 3.14t and 3.15t.
+[Thread safety and free-threaded Python](thread_safety.html#thread-safety) says what is safe from several threads.
 
 If PyTorch is not installed, `pip` installs the default build from PyPI
 with tensordict. If you need a specific build, for example for CUDA or for a
