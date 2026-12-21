@@ -4,13 +4,29 @@
 pytest-run-parallel runs each test in several threads at once, but a test
 marked ``thread_unsafe`` in one thread. Each entry below is a function-level
 node ID, which matches every parametrization, or an ``fnmatch`` pattern.
+
+The plugin also guards against leaks: a test whose threads interleave the save
+and restore of a process-wide state can leave it changed, and fail the tests
+that run after it in the same process. After each test, it restores the states
+of ``_leak_guard_states`` that changed, and records the change in the junit
+file as the test's ``leaked_state`` property.
 """
 
 from __future__ import annotations
 
 import fnmatch
+import importlib
+import os
 
 import pytest
+import tensordict._utils_options
+import tensordict.base
+import tensordict.nn.probabilistic
+import tensordict.nn.utils
+import torch
+import torch.__future__
+import torch._tensor_str
+import torch.nn.modules.module
 
 # (reason, node IDs or patterns), grouped by what the threads would share.
 THREAD_UNSAFE_TESTS = (
@@ -321,3 +337,120 @@ def pytest_collection_modifyitems(config, items):
             )
         if reason is not None:
             item.add_marker(pytest.mark.thread_unsafe(reason=reason))
+
+
+def _global(module, name, label=None):
+    return (
+        label or f"{module.__name__}.{name}",
+        lambda: getattr(module, name),
+        lambda value: setattr(module, name, value),
+    )
+
+
+def _dict(name, d):
+    def restore(value):
+        d.clear()
+        d.update(value)
+
+    return name, lambda: dict(d), restore
+
+
+def _mode(name, manager):
+    # the process-wide mode, not this thread's view of it
+    return name, lambda: manager._mode, lambda value: setattr(manager, "_mode", value)
+
+
+def _env(name):
+    def restore(value):
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+
+    return f"os.environ[{name!r}]", lambda: os.environ.get(name), restore
+
+
+_torch_module = torch.nn.modules.module
+# tensordict.tensorclass is the decorator, which hides the module
+_tensorclass_module = importlib.import_module("tensordict.tensorclass")
+
+# (name, get, restore) of each process-wide state that a test can leave changed
+_leak_guard_states = [
+    _global(tensordict._utils_options, "_LAZY_OP"),
+    _global(tensordict._utils_options, "_LIST_TO_STACK"),
+    _global(tensordict._utils_options, "_CAPTURE_NONTENSOR_STACK"),
+    _dict("tensordict print options", tensordict._utils_options._REPR_OPTIONS),
+    _env("LAZY_LEGACY_OP"),
+    _env("LIST_TO_STACK"),
+    _env("CAPTURE_NONTENSOR_STACK"),
+    _global(tensordict.base, "_GET_DEFAULTS_TO_NONE"),
+    _global(_tensorclass_module, "_BREAK_ON_MEMMAP"),
+    _mode("interaction type", tensordict.nn.probabilistic._interaction_type),
+    _mode("skip existing", tensordict.nn.utils._skip_existing),
+    _mode("composite_lp_aggregate", tensordict.nn.utils._composite_lp_aggregate),
+    _mode("dispatch of nn modules", tensordict.nn.utils._dispatch_tdnn_modules),
+    ("torch default dtype", torch.get_default_dtype, torch.set_default_dtype),
+    (
+        "torch swap_module_params_on_conversion",
+        torch.__future__.get_swap_module_params_on_conversion,
+        torch.__future__.set_swap_module_params_on_conversion,
+    ),
+    (
+        "torch deterministic algorithms",
+        lambda: (
+            torch.are_deterministic_algorithms_enabled(),
+            torch.is_deterministic_algorithms_warn_only_enabled(),
+        ),
+        lambda value: torch.use_deterministic_algorithms(value[0], warn_only=value[1]),
+    ),
+    (
+        "torch print options",
+        lambda: dict(vars(torch._tensor_str.PRINT_OPTS)),
+        lambda value: vars(torch._tensor_str.PRINT_OPTS).update(value),
+    ),
+    # torch.fx tracing patches these for the whole process
+    _global(torch.nn.Module, "__call__", "torch.nn.Module.__call__"),
+    _global(torch.nn.Module, "__getattr__", "torch.nn.Module.__getattr__"),
+    *(
+        _dict(f"torch.nn.modules.module.{name}", getattr(_torch_module, name))
+        for name in (
+            "_global_module_registration_hooks",
+            "_global_parameter_registration_hooks",
+            "_global_buffer_registration_hooks",
+            "_global_forward_pre_hooks",
+            "_global_forward_hooks",
+            "_global_backward_pre_hooks",
+            "_global_backward_hooks",
+        )
+    ),
+]
+_leak_guard_before = []
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item):
+    """Snapshot the process-wide states before the test and its fixtures."""
+    _leak_guard_before[:] = [get() for _, get, _ in _leak_guard_states]
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_teardown(item, nextitem):
+    """Restore the states that the test changed, and record each change."""
+    try:
+        return (yield)
+    finally:
+        for (name, get, restore), before in zip(_leak_guard_states, _leak_guard_before):
+            after = get()
+            if after != before:
+                restore(before)
+                if isinstance(before, dict):
+                    changed = [
+                        k
+                        for k in before.keys() | after.keys()
+                        if before.get(k) != after.get(k)
+                    ]
+                    before = {k: before.get(k) for k in changed}
+                    after = {k: after.get(k) for k in changed}
+                item.user_properties.append(
+                    ("leaked_state", f"{name}: {before!r} -> {after!r}")
+                )
