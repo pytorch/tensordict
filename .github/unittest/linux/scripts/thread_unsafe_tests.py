@@ -95,16 +95,8 @@ THREAD_UNSAFE_TESTS = (
     (
         "R1: sampling with generator= swaps the process-wide RNG, a known issue in docs/source/thread_safety.rst",
         (
-            "test/nn/test_nn.py::TestProbabilisticTensorDictModule::test_generator_advances_in_place",
-            "test/nn/test_nn.py::TestProbabilisticTensorDictModule::test_generator_independent_streams",
-            "test/nn/test_nn.py::TestProbabilisticTensorDictModule::test_generator_td_key_int_seed_writeback",
+            "test/nn/test_nn.py::TestProbabilisticTensorDictModule::test_generator_*",
             "test/nn/test_nn.py::TestProbabilisticTensorDictModule::test_torch_dist_sample_then_log_prob",
-            "test/nn/test_nn.py::TestProbabilisticTensorDictModule::test_generator_categorical_uses_sample_path",
-            "test/nn/test_nn.py::TestProbabilisticTensorDictModule::test_generator_in_sequential",
-            "test/nn/test_nn.py::TestProbabilisticTensorDictModule::test_generator_int_seed_equivalent_to_generator",
-            "test/nn/test_nn.py::TestProbabilisticTensorDictModule::test_generator_module_level_generator",
-            "test/nn/test_nn.py::TestProbabilisticTensorDictModule::test_generator_no_overhead_when_unset",
-            "test/nn/test_nn.py::TestProbabilisticTensorDictModule::test_generator_td_key_generator_form",
         ),
     ),
     (
@@ -147,6 +139,7 @@ THREAD_UNSAFE_TESTS = (
     (
         "mutates a fixture or parameter object that every thread shares",
         (
+            "test/memmap/test_h5.py::TestH5Indexing::test_h5_setitem_key_in_place",
             "test/memmap/test_h5.py::TestH5Indexing::test_popitem",
             "test/memmap/test_h5.py::TestH5Indexing::test_subtd_rename_on_locked_h5",
             "test/memmap/test_h5.py::TestH5Serialization::test_nested_out_key_returns_root",
