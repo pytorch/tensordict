@@ -1575,6 +1575,17 @@ _TD_HANDLED_FUNCTIONS: dict[Callable, Callable] = {}
 # oldest first, of each one that was registered more than once, as a notebook
 # cell that defines a tensorclass does when it is rerun (#3900).
 _REGISTRATION_LOCK = RLock()
+
+
+def _reset_registration_lock_after_fork() -> None:
+    # A thread that held the lock at fork() does not exist in the child, which
+    # would otherwise wait for it on its next registration.
+    global _REGISTRATION_LOCK
+    _REGISTRATION_LOCK = RLock()
+
+
+if hasattr(os, "register_at_fork"):  # not available on Windows, which cannot fork
+    os.register_at_fork(after_in_child=_reset_registration_lock_after_fork)
 _DEFINED_CLASSES: dict[tuple[str, str], type] = {}
 _REDEFINED_CLASSES: dict[tuple[str, str], list[type]] = {}
 
@@ -1597,8 +1608,8 @@ def _current_definition(cls: type, keys: Iterable[Any]) -> type:
 
     ``cls`` is the class that a loader found by a saved name, whose
     ``(module, qualname)`` is in ``_REDEFINED_CLASSES``. The loaders take the
-    first match in ``_ACCEPTED_CLASSES``, so ``cls`` can be any definition
-    (#3900). The name is resolved as
+    first match in ``_ACCEPTED_CLASSES``, which keeps registration order, so
+    ``cls`` is the oldest definition (#3900). The name is resolved as
     ``pickle`` resolves it, but through the ``__dict__`` of the module and of
     each enclosing class, so that no user code runs. If it refers to another
     registered definition, both being tensorclasses, and ``keys`` are fields
