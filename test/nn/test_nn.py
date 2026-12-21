@@ -86,6 +86,7 @@ from tensordict.nn.utils import (
     skip_existing,
 )
 from tensordict.tensorclass import TensorClass
+from tensordict.utils import _ContextManager, _OwnModeBlock
 from torch import distributions, nn, vmap
 from torch.distributions import Categorical, Normal
 from torch.nn.parameter import Buffer
@@ -354,6 +355,118 @@ class TestInteractionType:
         assert interaction_type() is None
         greedy = policy("deterministic", lambda obs: obs)
         assert (greedy(td.copy())["action"] == 0).all()
+
+    @pytest.mark.parametrize(
+        "default, expected",
+        [
+            ("random", InteractionType.RANDOM),
+            ("deterministic", InteractionType.DETERMINISTIC),
+            ("MODE", InteractionType.MODE),
+            (5, None),
+        ],
+    )
+    def test_sequence_default_type_str(self, default, expected):
+        # #3622: get_dist_params converts a default that is a string into an
+        # InteractionType for the modules it runs, and rejects other values.
+        seen = []
+
+        def net(obs):
+            seen.append(interaction_type())
+            return obs
+
+        prob = ProbabilisticTensorDictModule(
+            ["loc", "scale"], ["action"], distribution_class=Normal
+        )
+        prob.default_interaction_type = default
+        seq = ProbabilisticTensorDictSequential(
+            TensorDictModule(net, in_keys=["obs"], out_keys=["loc"]), prob
+        )
+        td = TensorDict(obs=torch.zeros(3), scale=torch.ones(3))
+        if expected is None:
+            with pytest.raises(ValueError, match="5 is not a valid InteractionType"):
+                seq.get_dist_params(td)
+            assert seen == []
+        else:
+            seq.get_dist_params(td)
+            assert len(seen) == 1 and seen[0] is expected
+        assert interaction_type() is None
+
+    def test_own_block_exit_first_thread_mode_threads(self):
+        # #3622: a thread that sets its own mode for the first time while an
+        # internal block of another thread exits reads its own mode.
+        a_checked, a_after, d_progress = (threading.Event() for _ in range(3))
+        go_a, go_a2, go_d = (threading.Event() for _ in range(3))
+        events = (a_checked, a_after, d_progress, go_a, go_a2, go_d)
+        reads = []
+
+        class Lock:
+            def __init__(self):
+                self.lock = threading.Lock()
+
+            def __enter__(self):
+                if threading.current_thread().name == "d":
+                    d_progress.set()
+                self.lock.acquire()
+
+            def __exit__(self, *exc):
+                self.lock.release()
+
+        class Manager(_ContextManager):
+            @property
+            def _thread_modes_set(self):
+                value = self.__dict__["thread_modes_set"]
+                if threading.current_thread().name == "a":
+                    # Pause on the first and second reads of the exit
+                    reads.append(value)
+                    done, go = (
+                        (a_checked, go_a) if len(reads) == 1 else (a_after, go_a2)
+                    )
+                    done.set()
+                    go.wait(10)
+                return value
+
+            @_thread_modes_set.setter
+            def _thread_modes_set(self, value):
+                self.__dict__["thread_modes_set"] = value
+
+        cm = Manager()
+        cm._lock = Lock()
+        seen = []
+
+        def block():
+            with _OwnModeBlock(cm, "own"):
+                pass
+            a_after.set()
+
+        def first_thread_mode():
+            cm.set_thread_mode("mine")
+            d_progress.set()
+            go_d.wait(10)
+            seen.append(cm.get_mode())
+
+        a = threading.Thread(target=block, name="a")
+        d = threading.Thread(target=first_thread_mode, name="d")
+        try:
+            a.start()
+            assert a_checked.wait(10)
+            d.start()
+            # d set its mode, or waits for the lock that a holds
+            assert d_progress.wait(10)
+            go_a.set()
+            assert a_after.wait(10)
+            go_d.set()
+            d.join(10)
+            assert not d.is_alive()
+            go_a2.set()
+            a.join(10)
+            assert not a.is_alive()
+        finally:
+            for event in events:
+                event.set()
+            a.join(10)
+            d.join(10)
+        assert seen == ["mine"]
+        assert cm.get_mode() is None
 
     def test_str_enum(self):
         # InteractionType derives from enum.StrEnum, or from the backport

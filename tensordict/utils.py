@@ -4703,6 +4703,12 @@ class _ContextManager:
         return self._local.mode
 
     def set_thread_mode(self, type: Any) -> None:
+        if not is_dynamo_compiling() and not self._thread_modes_set:
+            # Under the lock, so that an _OwnModeBlock exit cannot clear the
+            # slot between the two writes and the read of this thread's mode
+            with self._lock:
+                self._thread_modes_set = True
+                self._has_thread_modes = True
         self._thread_modes_set = True
         self._has_thread_modes = True
         self._local.mode = type
@@ -4737,10 +4743,8 @@ class _OwnModeBlock:
         with manager._lock:
             manager._own_blocks -= 1
             if not manager._own_blocks and not manager._thread_modes_set:
-                # Reads skip the slot again, unless set_thread_mode ran since
+                # Reads skip the slot again, unless set_thread_mode ran
                 manager._has_thread_modes = False
-                if manager._thread_modes_set:
-                    manager._has_thread_modes = True
 
 
 def _maybe_correct_neg_dim(

@@ -1827,6 +1827,9 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
                     break
             else:
                 raise ValueError("Could not find a default interaction in the modules.")
+            if not isinstance(type, InteractionType):
+                # Convert a string, or raise, as set_interaction_type does
+                type = set_interaction_type(type).type
             # The modules see the default in this thread only (#3622)
             mode = _OwnModeBlock(_interaction_type, type)
         elif is_dynamo_compiling():
