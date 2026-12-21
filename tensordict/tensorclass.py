@@ -5953,6 +5953,7 @@ def _get_at(self, key: NestedKey, *args, **kwargs):
             and key[0] in type(self).__dataclass_fields__
             and (
                 type(out) is Tensor
+                or type(out) is torch.nn.Parameter
                 or (isinstance(out, Tensor) and not _is_unbatched(out))
             )
             and self._tensordict.batch_size
