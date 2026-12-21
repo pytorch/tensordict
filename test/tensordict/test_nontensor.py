@@ -15,10 +15,12 @@ import operator
 import os
 import pickle
 import re
+import signal
 import sys
 import threading
 import warnings
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from copy import copy as shallow_copy, deepcopy
 from dataclasses import dataclass
 from multiprocessing.managers import BaseProxy
@@ -67,6 +69,7 @@ if os.getenv("PYTORCH_TEST_FBCODE"):
         get_available_devices,
         is_npu_available,
         legacy_lazy_mode,
+        LockContention,
     )
 else:
     IS_FB = False
@@ -75,6 +78,7 @@ else:
         get_available_devices,
         is_npu_available,
         legacy_lazy_mode,
+        LockContention,
     )
 
 
@@ -4686,6 +4690,96 @@ class TestNonTensorData:
 
 
 class TestMetaData:
+    def test_typed_metadata_cache_miss(self, monkeypatch):
+        race = LockContention(
+            monkeypatch, sys.modules["tensordict.base"], "_REGISTRATION_LOCK"
+        )
+
+        class Payload:
+            pass
+
+        misses = []
+
+        class Cache(dict):
+            # Pause the first lookup where it reads the cache a second time,
+            # inside the lock, or where a lookup without a lock reads it.
+            def __contains__(self, key):
+                found = super().__contains__(key)
+                if not found:
+                    race.pause()
+                return found
+
+            def get(self, key, default=None):
+                value = super().get(key, default)
+                if value is None:
+                    misses.append(key)
+                    if len(misses) == 2:
+                        race.pause()
+                return value
+
+        monkeypatch.setattr(MetaData, "_typed_class_cache", Cache())
+        first, second = race.run(lambda: MetaData[Payload], lambda: MetaData[Payload])
+        assert first is second is MetaData[Payload]
+
+    @pytest.mark.skipif(
+        sys.platform != "linux", reason="forks a process that runs other threads"
+    )
+    def test_typed_metadata_after_fork(self):
+        # After a fork while another thread holds the registration lock, the
+        # child's next MetaData[T], cached or new, must not wait for that
+        # thread, which does not exist in the child.
+        base = sys.modules["tensordict.base"]
+
+        class Payload:
+            pass
+
+        MetaData[int](0)  # caches MetaData[int] before the fork
+        held, release = threading.Event(), threading.Event()
+
+        def hold():
+            with base._REGISTRATION_LOCK:
+                held.set()
+                release.wait(30)
+
+        thread = threading.Thread(target=hold)
+        thread.start()
+        try:
+            assert held.wait(30)
+            with warnings.catch_warnings():
+                # Python 3.12+ warns that fork() in a process with threads may
+                # deadlock in the child: the case this test checks
+                warnings.simplefilter("ignore", DeprecationWarning)
+                pid = os.fork()
+            if pid == 0:
+                code = 1
+                try:
+                    # the child is killed, instead of hanging, if it waits
+                    signal.alarm(10)
+                    MetaData[int](0)
+                    MetaData[Payload](Payload())
+                    code = 0
+                finally:
+                    os._exit(code)
+        finally:
+            release.set()
+            thread.join()
+        _, status = os.waitpid(pid, 0)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+
+    def test_concurrent_typed_metadata(self):
+        class Payload:
+            pass
+
+        start = threading.Barrier(8, timeout=10)
+
+        def create(_):
+            start.wait()
+            return MetaData[Payload](Payload())
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            instances = list(pool.map(create, range(8)))
+        assert all(type(obj) is MetaData[Payload] for obj in instances)
+
     def test_typed_metadata(self):
         d = MetaData[int](0, batch_size=(3,))
         assert d.data == 0
