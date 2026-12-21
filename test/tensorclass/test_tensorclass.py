@@ -8163,6 +8163,28 @@ class TestTensorClass:
                 data.get_at("x", index)
             assert data.get_at("x", [[0, 2]]).shape == (2,)
 
+    def test_tensorclass_get_at_list_keeps_non_tensor_results(self):
+        # #3917: entries stored as non-tensor data (#3918) and tensors off
+        # the CPU keep torch's reading of a list
+        @tensorclass
+        class Data:
+            x: torch.Tensor
+            nd: Any = None
+
+        x = torch.arange(12).view(4, 3)
+        index = [torch.tensor(0), torch.tensor(2)]
+        with_set = Data(x=x, batch_size=[4])
+        with_set.set_non_tensor("nd", x)
+        wrapped = Data(x=x, nd=NonTensorData(x, batch_size=[4]), batch_size=[4])
+        meta = Data(x=torch.empty(4, 3, device="meta"), batch_size=[4])
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "Using a non-tuple sequence", UserWarning)
+            assert with_set.get_at("nd", index).tolist() == 2
+            assert wrapped.get_at("nd", index).tolist() == 2
+            for cls in (NonTensorData, MetaData):
+                assert cls(data=x, batch_size=[4]).get_at("data", index).tolist() == 2
+            assert meta.get_at("x", index).shape == ()
+
     def test_tensorclass_set_at_(self):
         @tensorclass
         class MyDataNest:

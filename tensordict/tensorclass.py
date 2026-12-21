@@ -5949,14 +5949,17 @@ def _get_at(self, key: NestedKey, *args, **kwargs):
         out = self.get(key, NO_DEFAULT, **kwargs)
         if (
             type(index) is list
+            and not kwargs
             and not is_dynamo_compiling()
             and not key[1:]
             and key[0] in type(self).__dataclass_fields__
+            and not type(self)._is_non_tensor
             and (
                 type(out) is Tensor
                 or type(out) is Parameter
                 or (isinstance(out, Tensor) and not _is_unbatched(out))
             )
+            and out.is_cpu
             and self._tensordict.batch_size
         ):
             # tensordict reads a bare list as one index, as
@@ -5964,12 +5967,23 @@ def _get_at(self, key: NestedKey, *args, **kwargs):
             # that holds a tensor or a list as a tuple of indices
             # (deprecated). Where that reading fails, as for a list with a
             # slice, keep torch's (#3917). Properties, nested keys, an
-            # UnbatchedTensor and a 0-d batch, which obj[index] rejects,
-            # keep torch's reading.
-            try:
-                return out[(index,)]
-            except Exception:
-                pass
+            # UnbatchedTensor, a 0-d batch, which obj[index] rejects, and
+            # tensors off the CPU keep torch's reading. So do entries stored
+            # as non-tensor data (#3918): the stored entry is read without
+            # get, which would stack a lazy stack again, and stores that
+            # can't be read that way keep torch's reading too.
+            td = self._tensordict
+            if type(td) is LazyStackedTensorDict and td.tensordicts:
+                td = td.tensordicts[0]
+            if (
+                type(td) is TensorDict
+                and key[0] in td._tensordict
+                and isinstance(td._tensordict[key[0]], Tensor)
+            ):
+                try:
+                    return out[(index,)]
+                except Exception:
+                    pass
         # A None field is None at every index, as obj[index].field is
         return None if out is None else out[index]
     except (AttributeError, KeyError):
