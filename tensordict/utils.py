@@ -4697,7 +4697,7 @@ _OPEN_DEFAULT_BLOCKS = [0]
 # because of another thread's blocks. The text names no thread, so that Python
 # shows it once per call site.
 _THREAD_LOCAL_WARNING = (
-    "This thread read a {what} that another thread set, and that differs from "
+    "This thread read the {what} that another thread set, and that differs from "
     "the one this thread will read with the same code in TensorDict 0.18. A "
     "{setter} block with thread_local unspecified applies to the whole process "
     "today. Starting with TensorDict 0.18, the default will change to "
@@ -4854,7 +4854,7 @@ class _ContextManager:
             culprit = own if own is not None else blocks[-1]
         if not culprit.warned:
             culprit.warned = True
-            warnings.warn(self._warning_what, FutureWarning, stacklevel=3)
+            warnings.warn(self._warning_what, FutureWarning, stacklevel=4)
         return mode
 
     def enter_block(self, mode: Any, default: bool) -> tuple[Any, Any]:
