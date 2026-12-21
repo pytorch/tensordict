@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import fnmatch
 import importlib
+import inspect
 import os
+import re
 
 import pytest
 import tensordict._utils_options
@@ -384,6 +386,43 @@ THREAD_UNSAFE_PARAMETERS = (
     ),
 )
 
+# A test whose source (decorators included) calls one of these is marked: they
+# set process-wide state, unless called with thread_local=True. The td builders
+# enter the lazy legacy mode.
+_SETTER_CALL = re.compile(
+    r"\b(set_lazy_legacy|legacy_lazy_mode|set_printoptions|_?set_list_to_stack"
+    r"|_?set_capture_non_tensor_stack|_?set_get_defaults_to_none"
+    r"|set_interaction_type|set_exploration_type|set_composite_lp_aggregate"
+    r"|set_skip_existing|_set_skip_existing_None|_set_dispatch_td_nn_modules"
+    r"|set_default_dtype|set_swap_module_params_on_conversion"
+    r"|set_overwrite_module_params_on_conversion|use_deterministic_algorithms"
+    r"|set_json_backend|_exclude_td_from_pytree|register_module_\w*hook"
+    r"|squeezed_td|unsqueezed_td|permute_td)\(([^)]*)"
+)
+_TD_BUILDERS = ("squeezed_td", "unsqueezed_td", "permute_td")
+_setter_reasons = {}
+
+
+def _setter_reason(function):
+    """The reason to mark a test whose source calls a process-wide setter, or None."""
+    if function not in _setter_reasons:
+        try:
+            source = inspect.getsource(function)
+        except (OSError, TypeError):
+            source = ""
+        reason = None
+        for match in _SETTER_CALL.finditer(source):
+            name, args = match.groups()
+            if "thread_local=True" in args:
+                continue
+            if name in _TD_BUILDERS:
+                reason = f"calls {name}, a td builder that enters the lazy legacy mode, which is process-wide"
+            else:
+                reason = f"calls {name}, which sets a process-wide mode"
+            break
+        _setter_reasons[function] = reason
+    return _setter_reasons[function]
+
 
 def pytest_collection_modifyitems(config, items):
     """Mark each listed test ``thread_unsafe``, with the reason of its group."""
@@ -402,6 +441,8 @@ def pytest_collection_modifyitems(config, items):
             reason = next(
                 (r for p, r in patterns if fnmatch.fnmatchcase(function_id, p)), None
             )
+        if reason is None and getattr(item, "function", None) is not None:
+            reason = _setter_reason(item.function)
         if reason is None and hasattr(item, "callspec"):
             reason = next(
                 (
