@@ -488,6 +488,27 @@ The first release that requires `torch>=2.11.0a0` instead of `torch>=2.13.0a0`
 changes such a bound: open a PR on the feedstock that changes the run
 requirement `pytorch >=2.13` to `pytorch >=2.11`.
 
+The merge of the bot's PR is not the last step. The feedstock's `main` branch
+then builds the package again and uploads it, and anaconda.org lists it a few
+minutes later. Check that build too: for 0.16.0, it failed on a download error
+while it set up its environment, before it built the recipe, and no
+notification reached anyone outside the feedstock. Re-running it needs write
+access to the feedstock, which its maintainers have. Ask them in a comment on
+the bot's PR that links the failed job and names each maintainer listed in the
+feedstock's `README.md`: a mention of the feedstock's team may notify no one
+when you are not in the conda-forge organization.
+
+```bash
+gh pr list -R conda-forge/tensordict-feedstock --state all --limit 3
+gh api repos/conda-forge/tensordict-feedstock/commits/main/check-runs \
+  --jq '.check_runs[] | "\(.name) \(.status)/\(.conclusion) \(.html_url)"'
+curl -fsS https://api.anaconda.org/package/conda-forge/tensordict |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["latest_version"])'
+```
+
+The build should read `completed/success`, and the last command should
+print the new version.
+
 0.15.0 needs a recipe change. The feedstock still has the C++ recipe of the
 0.14 line, with `pytorch` in its host requirements, so every build requires
 the pytorch minor version it was built with: all 0.14.x builds need
