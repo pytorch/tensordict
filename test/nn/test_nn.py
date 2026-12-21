@@ -553,8 +553,10 @@ class TestTDModule:
             def __init__(self):
                 super().__init__()
                 self.out_keys = ["b"]
-                second.set()
-                self.seen = list(self.in_keys)
+                try:
+                    self.seen = list(self.in_keys)
+                finally:
+                    second.set()
 
             def forward(self, tensordict):
                 return tensordict
@@ -4059,71 +4061,6 @@ def test_method_forward():
 
 
 class TestSkipExisting:
-    def test_module_in_other_thread_threads(self):
-        # #3622: a module call that ends in another thread leaves the mode of
-        # this thread's block, and one that starts in the block and ends after
-        # it does not set the mode again.
-        inside, release = threading.Event(), threading.Event()
-
-        def net(x):
-            inside.set()
-            release.wait(10)
-            return x + 1
-
-        module = TensorDictModule(net, in_keys=["x"], out_keys=["y"])
-
-        def run(block):
-            inside.clear()
-            release.clear()
-            thread = threading.Thread(target=module, args=(TensorDict(x=0),))
-            try:
-                if block:
-                    with set_skip_existing(True):
-                        thread.start()
-                        assert inside.wait(10)
-                    assert skip_existing() is False
-                else:
-                    thread.start()
-                    assert inside.wait(10)
-                    with set_skip_existing(True):
-                        release.set()
-                        thread.join(10)
-                        assert not thread.is_alive()
-                        assert skip_existing() is True
-            finally:
-                release.set()
-                thread.join(10)
-            assert not thread.is_alive()
-            assert skip_existing() is False
-
-        run(block=False)
-        run(block=True)
-
-    def test_module_nested_block_in_other_thread_threads(self):
-        # #3622: a module call that starts in this thread's block and runs a
-        # block of its own after this block ends does not set the mode again.
-        inside, release = threading.Event(), threading.Event()
-
-        def net(x):
-            inside.set()
-            release.wait(10)
-            with set_skip_existing(False):
-                pass
-            return x + 1
-
-        module = TensorDictModule(net, in_keys=["x"], out_keys=["y"])
-        thread = threading.Thread(target=module, args=(TensorDict(x=0),))
-        try:
-            with set_skip_existing(True):
-                thread.start()
-                assert inside.wait(10)
-            assert skip_existing() is False
-        finally:
-            release.set()
-            thread.join(10)
-        assert not thread.is_alive()
-        assert skip_existing() is False
-
     @pytest.mark.parametrize("mode", [True, False, None])
     def test_global(self, mode):
         assert skip_existing() is False

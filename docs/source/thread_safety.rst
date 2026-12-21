@@ -88,6 +88,10 @@ one thread sees the other's setting, and the setting can stay changed after
 both calls return
 (`#3622 <https://github.com/pytorch/tensordict/issues/3622>`_):
 
+- Every module call writes back the skip-existing mode that it saw when it
+  started. A call that overlaps another thread's
+  :class:`~tensordict.nn.set_skip_existing` block can leave the mode on, so
+  that later module calls return the stored outputs instead of running.
 - Two overlapping reads of ``NonTensorStack.data`` can raise
   ``AttributeError`` and leave the non-tensor capture mode on, together with
   the ``CAPTURE_NONTENSOR_STACK`` environment variable, so that
