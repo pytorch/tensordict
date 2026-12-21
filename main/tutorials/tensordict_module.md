@@ -244,12 +244,12 @@ for name, module in [
 
 ```
 Eager
- Regular: 136.4 us
- TDM: 150.0 us
- Sequential: 201.6 us
+ Regular: 135.4 us
+ TDM: 148.7 us
+ Sequential: 194.7 us
 Compiled
- Regular: 137.2 us
- TDM: 151.4 us
+ Regular: 138.4 us
+ TDM: 151.1 us
  Sequential: 162.3 us
 ```
 
@@ -393,7 +393,7 @@ graph that takes and returns plain tensors.
 and runs ensembles with [`torch.vmap()`](https://docs.pytorch.org/docs/stable/generated/torch.vmap.html#torch.vmap).
 - [tensordict.nn](../reference/nn.html#api-nn) lists all the classes of `tensordict.nn`.
 
-**Total running time of the script:** (0 minutes 16.880 seconds)
+**Total running time of the script:** (0 minutes 16.265 seconds)
 
 [`Download Jupyter notebook: tensordict_module.ipynb`](../_downloads/ba42555713e16dc342a5f3e550dec192/tensordict_module.ipynb)
 
