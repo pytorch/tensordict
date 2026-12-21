@@ -115,6 +115,7 @@ from tensordict.utils import (  # @manual=//pytorch/tensordict:_C
 from torch import multiprocessing as mp, Tensor
 from torch.compiler import is_compiling, is_dynamo_compiling
 from torch.multiprocessing import Manager
+from torch.nn import Parameter
 from torch.utils._pytree import tree_is_leaf, tree_map
 from torch.utils.data._utils.collate import default_collate_fn_map
 
@@ -5953,7 +5954,7 @@ def _get_at(self, key: NestedKey, *args, **kwargs):
             and key[0] in type(self).__dataclass_fields__
             and (
                 type(out) is Tensor
-                or type(out) is torch.nn.Parameter
+                or type(out) is Parameter
                 or (isinstance(out, Tensor) and not _is_unbatched(out))
             )
             and self._tensordict.batch_size
