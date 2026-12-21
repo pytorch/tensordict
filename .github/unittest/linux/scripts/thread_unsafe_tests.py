@@ -139,9 +139,10 @@ THREAD_UNSAFE_TESTS = (
     (
         "mutates a fixture or parameter object that every thread shares",
         (
-            "test/memmap/test_h5.py::TestH5Indexing::test_h5_setitem_key_in_place",
-            "test/memmap/test_h5.py::TestH5Indexing::test_popitem",
-            "test/memmap/test_h5.py::TestH5Indexing::test_subtd_rename_on_locked_h5",
+            # every test of these classes gets the same fixture object in all
+            # threads, and many of them write to it
+            "test/memmap/test_h5.py::TestH5Indexing::*",
+            "test/tensorclass/test_typedtensordict.py::TestTensorDictOps::*",
             "test/memmap/test_h5.py::TestH5Serialization::test_nested_out_key_returns_root",
             "test/memmap/test_h5.py::TestH5Serialization::test_nested_set_params",
             "test/memmap/test_h5.py::TestH5Serialization::test_nested_set_tensorclass",
@@ -156,8 +157,6 @@ THREAD_UNSAFE_TESTS = (
             "test/tensorclass/test_typedtensordict.py::TestBackends::test_ops_lazy_source",
             "test/tensorclass/test_typedtensordict.py::TestBackends::test_pad_inplace",
             "test/tensorclass/test_typedtensordict.py::TestBackends::test_setitem",
-            "test/tensorclass/test_typedtensordict.py::TestTensorDictOps::test_is_locked_setter_erases_cache",
-            "test/tensorclass/test_typedtensordict.py::TestTensorDictOps::test_shape_op_inplace_returns_self",
             "test/tensorclass/test_compatibility.py::TestTensorClassCompat::test_attr_write",
         ),
     ),
