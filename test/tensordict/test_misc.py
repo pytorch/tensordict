@@ -10,6 +10,7 @@ import gc
 import json
 import os
 import sysconfig
+import threading
 import warnings
 
 import pytest
@@ -2305,6 +2306,25 @@ class TestMemmap:
         assert not [w for w in caught if "UnbatchedTensor leaves" in str(w.message)]
 
 
+class _TensorDictSubclass(TensorDict):
+    """A TensorDict subclass: it locks through TensorDictBase._propagate_lock."""
+
+
+class _PausingDict(dict):
+    """An instance ``__dict__`` whose first read of the lock parents in ``thread`` pauses."""
+
+    def get(self, key, default=None):
+        value = super().get(key, default)
+        if (
+            key == "__lock_parents_weakrefs"
+            and threading.current_thread() is self.thread
+            and not self.paused.is_set()
+        ):
+            self.paused.set()
+            assert self.resume.wait(30)
+        return value
+
+
 class TestFreeThreading:
     """Tests for free-threading (GIL-less Python) compatibility."""
 
@@ -2348,6 +2368,62 @@ class TestFreeThreading:
             t.start()
         for t in threads:
             t.join()
+
+    @pytest.mark.parametrize("sub_cls", [TensorDict, _TensorDictSubclass])
+    @pytest.mark.parametrize("held", [False, True])
+    def test_lock_shared_sub_keeps_both_parents_threads(self, sub_cls, held):
+        # Two threads that lock two roots sharing a sub-tensordict keep both
+        # roots as lock parents of the sub. Thread A pauses right after it
+        # reads the parents of the sub, and thread B locks the other root then.
+        sub = sub_cls(x=torch.zeros(()))
+        other = TensorDict(s=sub).lock_() if held else None
+        roots = [TensorDict(s=sub), TensorDict(s=sub)]
+        hook = _PausingDict(sub.__dict__)
+        hook.paused = threading.Event()
+        hook.resume = threading.Event()
+        errors = []
+
+        def lock_a():
+            try:
+                roots[0].lock_()
+            except Exception as err:
+                errors.append(err)
+            finally:
+                # also when the hook did not pause
+                hook.paused.set()
+
+        def lock_b():
+            try:
+                roots[1].lock_()
+            except Exception as err:
+                errors.append(err)
+
+        thread_a = threading.Thread(target=lock_a)
+        thread_b = threading.Thread(target=lock_b)
+        hook.thread = thread_a
+        sub.__dict__ = hook
+        thread_a.start()
+        try:
+            assert hook.paused.wait(30)
+            thread_b.start()
+            thread_b.join(30)
+            assert not thread_b.is_alive()
+        finally:
+            hook.resume.set()
+            thread_a.join(30)
+        assert not thread_a.is_alive()
+        assert not errors
+        parents = [ref() for ref in sub._lock_parents_weakrefs]
+        assert any(parent is roots[0] for parent in parents)
+        assert any(parent is roots[1] for parent in parents)
+        # neither root unlocks the sub while the other root holds it
+        for root in roots:
+            with pytest.raises(RuntimeError, match="Cannot unlock a tensordict"):
+                root.unlock_()
+            assert root.is_locked
+            assert sub.is_locked
+        # the root that held the sub before stays locked too
+        assert other is None or other.is_locked
 
 
 class TestFromSchema:
