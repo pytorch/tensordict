@@ -1,0 +1,318 @@
+"""Mark the tests that cannot run in several threads at once ``thread_unsafe``.
+
+``run_test_threads.sh`` loads this pytest plugin (``-p thread_unsafe_tests``).
+pytest-run-parallel runs each test in several threads at once, but a test
+marked ``thread_unsafe`` in one thread. Each entry below is a function-level
+node ID, which matches every parametrization, or an ``fnmatch`` pattern.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+
+import pytest
+
+# (reason, node IDs or patterns), grouped by what the threads would share.
+THREAD_UNSAFE_TESTS = (
+    (
+        "torch.compile and torch.export keep process-wide state (dynamo guards and caches, the proxy mode stack)",
+        (
+            "test/compile/test_compile.py::*",
+            "test/tensordict/test_nontensor.py::TestNonTensorData::test_export_load_list_input",
+        ),
+    ),
+    (
+        "torch.fx tracing patches nn.Module.__call__ for the whole process",
+        ("test/nn/test_fx.py::*",),
+    ),
+    (
+        "forward-mode AD levels (jacfwd, hessian, dual_level) are process-wide",
+        (
+            "test/tensordict/test_generic.py::TestGeneric::test_update__forward_ad",
+            "test/tensordict/test_misc.py::TestJacobians::test_hessian",
+            "test/tensordict/test_misc.py::TestJacobians::test_jacfwd",
+        ),
+    ),
+    (
+        "the FakeTensor dispatch cache under symbolic shapes is process-wide",
+        (
+            "test/tensordict/test_generic.py::TestGeneric::test_shared_expansion_symbolic_shapes",
+        ),
+    ),
+    (
+        "sets the lazy legacy mode, which is process-wide",
+        (
+            "test/tensordict/test_generic.py::TestGeneric::test_inferred_view_size_zero_size_dim",
+            "test/tensordict/test_generic.py::TestGeneric::test_permute_exceptions",
+            "test/tensordict/test_generic.py::TestGeneric::test_stack_lazy_views",
+            "test/tensordict/test_methods.py::TestTensorDicts::test_movedim_decorator",
+            "test/tensordict/test_methods.py::TestTensorDicts::test_permute_decorator",
+            "test/tensordict/test_methods.py::TestTensorDicts::test_set_lazy_legacy",
+            "test/tensordict/test_methods.py::TestTensorDicts::test_squeeze",
+            "test/tensordict/test_methods.py::TestTensorDicts::test_squeeze_decorator",
+            "test/tensordict/test_methods.py::TestTensorDicts::test_squeeze_with_none",
+            "test/tensordict/test_methods.py::TestTensorDicts::test_swapaxes",
+            "test/tensordict/test_methods.py::TestTensorDicts::test_transpose",
+            "test/tensordict/test_methods.py::TestTensorDicts::test_transpose_decorator",
+            "test/tensordict/test_methods.py::TestTensorDicts::test_transpose_decorator_keywords",
+            "test/tensordict/test_methods.py::TestTensorDicts::test_transpose_legacy",
+            "test/tensordict/test_methods.py::TestTensorDicts::test_unsqueeze",
+            "test/tensordict/test_methods.py::TestTensorDicts::test_unsqueeze_decorator",
+            "test/tensordict/test_methods.py::TestTensorDicts::test_view",
+            "test/tensordict/test_methods.py::TestTensorDicts::test_view_decorator",
+            "test/tensordict/test_misc.py::TestTensorDictsRequiresGrad::test_view",
+            "test/utils/test_utils_options_split.py::test_set_lazy_legacy_is_deprecated",
+        ),
+    ),
+    (
+        "sets a tensordict mode that is process-wide (interaction type, composite_lp_aggregate, ...)",
+        (
+            "test/nn/test_nn.py::TestCompositeDist::test_entropy_aggregate_probabilities_deprecated",
+            "test/nn/test_nn.py::TestCompositeDist::test_prob_module_joint_sample_and_log_prob",
+            "test/nn/test_nn.py::TestCompositeDist::test_prob_module_legacy",
+            "test/nn/test_nn.py::TestCompositeDist::test_prob_module_log_prob_key_clashes_with_sample",
+            "test/nn/test_nn.py::TestCompositeDist::test_prob_module_log_prob_keys_next_to_samples",
+            "test/nn/test_nn.py::TestCompositeDist::test_prob_module_nested_legacy",
+            "test/nn/test_nn.py::TestCompositeDist::test_prob_module_seq_legacy",
+            "test/nn/test_nn.py::TestCompositeDist::test_prob_module_seq_nested_legacy",
+            "test/nn/test_nn.py::TestCompositeDist::test_prob_module_seq_scores_preset_samples",
+            "test/nn/test_nn.py::TestCompositeDist::test_sample_and_log_prob",
+            "test/nn/test_nn.py::TestCompositeDist::test_set_composite_lp_aggregate_build_and_get",
+            "test/nn/test_nn.py::TestInteractionType::test_base",
+            "test/nn/test_nn.py::TestInteractionType::test_process_wide_default",
+            "test/nn/test_nn.py::TestSIM::test_dec",
+            "test/nn/test_nn.py::TestSkipExisting::test_global",
+            "test/nn/test_nn.py::TestTDSequence::test_probtdseq_log_prob_key_composite",
+            "test/tensorclass/test_tensorclass.py::TestTensorClass::test_indexing",
+            "test/tensorclass/test_tensorclass.py::TestTensorClass::test_pickle_consolidate",
+            "test/tensorclass/test_tensorclass.py::TestTensorClass::test_weakref_attr",
+            "test/tensordict/test_errors.py::TestErrors::test_error_get",
+            "test/tensordict/test_errors.py::TestErrors::test_set_get_defaults_to_none_is_deprecated",
+            "test/tensordict/test_nontensor.py::TestNonTensorData::test_nontensorstack_advanced_index_fast_path_taken",
+            "test/tensordict/test_nontensor.py::TestNonTensorData::test_stack",
+            "test/utils/test_utils_options_split.py::test_set_capture_non_tensor_stack_true_is_deprecated",
+        ),
+    ),
+    (
+        "sets list_to_stack, which is process-wide, and the option getters race with that change",
+        (
+            "test/tensordict/test_generic.py::TestGeneric::test_save_load_memmap_stacked_td",
+            "test/tensordict/test_lazy.py::TestLazyStackedTensorDict::test_stacked_td_nested_keys",
+        ),
+    ),
+    (
+        "sets print options, which are process-wide",
+        (
+            "test/tensorclass/test_tensorclass.py::TestTensorClass::test_field_repr_false",
+            "test/tensordict/test_generic.py::TestGeneric::test_tensordict_prealloc_nested",
+            "test/tensordict/test_repr.py::TestCompactRepr::test_compact_default_containers",
+            "test/tensordict/test_repr.py::TestCompactRepr::test_compact_default_on",
+            "test/tensordict/test_repr.py::TestCompactRepr::test_compact_detailed_only_option_turns_compact_off",
+            "test/tensordict/test_repr.py::TestCompactRepr::test_compact_show_grad_shows_requires_grad",
+            "test/tensordict/test_repr.py::TestCompactRepr::test_compact_sort_keys",
+            "test/tensordict/test_repr.py::TestCompactRepr::test_mixed_lazy_stack_every_display",
+            "test/tensordict/test_repr.py::TestHtmlRepr::test_html_compact_ignores_detailed_options",
+            "test/tensordict/test_repr.py::TestHtmlRepr::test_html_option",
+            "test/tensordict/test_repr.py::TestPrintEveryContainer::test_print_h5_enum_as_non_tensor",
+            "test/tensordict/test_repr.py::TestPrintEveryContainer::test_print_h5_uint64_element_view",
+            "test/tensordict/test_repr.py::TestSetPrintoptions::test_decorator_usage",
+            "test/tensordict/test_repr.py::TestSetPrintoptions::test_global_set",
+            "test/tensordict/test_repr.py::TestSetPrintoptions::test_hide_batch_size",
+            "test/tensordict/test_repr.py::TestSetPrintoptions::test_hide_device",
+            "test/tensordict/test_repr.py::TestSetPrintoptions::test_hide_field_is_shared",
+            "test/tensordict/test_repr.py::TestSetPrintoptions::test_hide_is_shared",
+            "test/tensordict/test_repr.py::TestSetPrintoptions::test_hide_multiple",
+            "test/tensordict/test_repr.py::TestSetPrintoptions::test_lazy_stacked_respects_options",
+            "test/tensordict/test_repr.py::TestSetPrintoptions::test_show_grad",
+            "test/tensordict/test_repr.py::TestSetPrintoptions::test_show_is_contiguous",
+            "test/tensordict/test_repr.py::TestSetPrintoptions::test_show_is_view",
+            "test/tensordict/test_repr.py::TestSetPrintoptions::test_show_storage_size",
+            "test/tensordict/test_repr.py::TestSetPrintoptions::test_sort_keys_callable",
+            "test/tensordict/test_repr.py::TestSetPrintoptions::test_sort_keys_restores",
+            "test/tensordict/test_repr.py::TestSetPrintoptions::test_verbose_false",
+            "test/tensordict/test_repr.py::TestSetPrintoptions::test_verbose_false_explicit_override",
+            "test/tensordict/test_repr.py::TestSetPrintoptions::test_verbose_false_restores",
+            "test/utils/test_utils.py::test_parse_tensor_dict_string_lazy_exclusive_keys",
+            "test/utils/test_utils.py::test_parse_tensor_dict_string_round_trip",
+        ),
+    ),
+    (
+        "sets the default dtype, which is process-wide",
+        (
+            "test/tensordict/test_generic.py::TestGeneric::test_set_tuple_no_warning",
+            "test/tensordict/test_generic.py::TestGeneric::test_set_tuple_of_numbers_dtype",
+        ),
+    ),
+    (
+        "sets swap_module_params_on_conversion, which is process-wide",
+        (
+            "test/nn/test_nn.py::TestTensorDictParams::test_apply_keeps_leaves",
+            "test/nn/test_nn.py::TestTensorDictParams::test_load_state_dict_assign_locked",
+            "test/nn/test_nn.py::TestTensorDictParams::test_load_state_dict_assign_raises_swap",
+            "test/nn/test_nn.py::TestTensorDictParams::test_load_state_dict_not_a_leaf_swap",
+            "test/nn/test_nn.py::TestTensorDictParams::test_load_state_dict_swap_alias",
+            "test/nn/test_nn.py::TestTensorDictParams::test_load_state_dict_swap_leaf_holder",
+            "test/nn/test_nn.py::TestTensorDictParams::test_load_state_dict_swap_loads_refused_again",
+            "test/nn/test_nn.py::TestTensorDictParams::test_load_state_dict_swap_locked",
+            "test/nn/test_nn.py::TestTensorDictParams::test_load_state_dict_swap_locked_hook_reports",
+            "test/nn/test_nn.py::TestTensorDictParams::test_load_state_dict_swap_locked_pre_hooks",
+            "test/nn/test_nn.py::TestTensorDictParams::test_load_state_dict_swap_locked_raises",
+            "test/nn/test_nn.py::TestTensorDictParams::test_load_state_dict_swap_nested_locked_raises",
+            "test/nn/test_nn.py::TestTensorDictParams::test_load_state_dict_swap_param_method",
+            "test/nn/test_nn.py::TestTensorDictParams::test_load_state_dict_swap_quoted_name",
+            "test/nn/test_nn.py::TestTensorDictParams::test_load_state_dict_swap_subclass",
+            "test/nn/test_nn.py::TestTensorDictParams::test_load_state_dict_vmap",
+        ),
+    ),
+    (
+        "registers a global module or parameter registration hook",
+        (
+            "test/nn/test_nn.py::TestToModule::test_partial_swap_registration_order",
+            "test/nn/test_nn.py::TestToModule::test_to_module_plain_tensor_matches_general_path",
+        ),
+    ),
+    (
+        "seeds the process-wide RNG and expects fixed values",
+        (
+            "test/nn/test_nn.py::TestCompositeDist::test_sample_list_shape",
+            "test/nn/test_nn.py::TestTDModule::test_reset_functional_float_leaves_unchanged",
+            "test/tensordict/test_lazy.py::TestLazyStackedTensorDict::test_to_tensordict_same_as_general_path",
+        ),
+    ),
+    (
+        "R1: sampling with generator= swaps the process-wide RNG, a known issue in docs/source/thread_safety.rst",
+        (
+            "test/nn/test_nn.py::TestProbabilisticTensorDictModule::test_generator_advances_in_place",
+            "test/nn/test_nn.py::TestProbabilisticTensorDictModule::test_generator_independent_streams",
+            "test/nn/test_nn.py::TestProbabilisticTensorDictModule::test_generator_td_key_int_seed_writeback",
+            "test/nn/test_nn.py::TestProbabilisticTensorDictModule::test_torch_dist_sample_then_log_prob",
+        ),
+    ),
+    (
+        "counts calls through a mock or spy that every thread shares",
+        (
+            "test/nn/test_nn.py::TestTDModule::test_dispatch_deactivate_function",
+            "test/nn/test_nn.py::TestTDModule::test_dispatch_tensordict_unbound_none_self",
+            "test/tensorclass/test_tensorclass.py::TestMemmap::test_save_archive_validating_post_init",
+            "test/tensorclass/test_tensorclass.py::TestShadow::test_save_archive_calls_method_over_field",
+            "test/tensorclass/test_tensorclass.py::TestShadow::test_save_archive_calls_overridden_method",
+            "test/tensorclass/test_tensorclass.py::TestTensorClass::test_consolidate_nested_post_init",
+            "test/tensorclass/test_tensorclass.py::TestTensorClass::test_post_init_empty_shell",
+            "test/tensorclass/test_tensorclass.py::TestTensorClass::test_post_init_lazy_stack",
+            "test/tensorclass/test_tensorclass.py::TestTensorClass::test_skip_post_init_on_rebuild",
+            "test/tensorclass/test_tensorclass.py::TestTensorClass::test_skip_post_init_on_rebuild_new_data",
+            "test/tensordict/test_generic.py::TestGeneric::test_mask_expanded_once_per_leaf_shape",
+            "test/tensordict/test_generic.py::TestGeneric::test_operand_with_grad_expanded_per_leaf",
+            "test/tensordict/test_repr.py::TestPrintEveryContainer::test_print",
+            "test/tensordict/test_repr.py::TestPrintEveryContainer::test_print_from_metadata",
+            "test/tensordict/test_repr.py::TestPrintEveryContainer::test_print_reads_non_tensor_values",
+            "test/tensordict/test_repr.py::TestPrintEveryContainer::test_print_view_from_metadata",
+        ),
+    ),
+    (
+        "expects a warning that is raised once per process or call site",
+        (
+            "test/nn/test_functorch.py::TestPyTree::test_pytree_non_tensor_stack_equal_warns",
+            "test/nn/test_nn.py::TestTDSequence::test_tdseq_inplace_false_keeps_input",
+            "test/nn/test_nn.py::TestTensorClassModuleForward::test_td_forward_extra_args_warn_once",
+            "test/tensordict/test_lazy.py::TestLazyStackedTensorDict::test_split_stack_dim_bad_sizes_warn_once",
+            "test/tensordict/test_misc.py::TestMemmap::test_save_unbatched_warns",
+            "test/tensordict/test_nontensor.py::TestNonTensorData::test_expand_rejected_shape_warns_once",
+            "test/tensordict/test_tabular.py::test_tabular_module_is_deprecated",
+            "test/utils/test_utils.py::test_C_module_is_deprecated",
+            "test/utils/test_utils.py::test_future_warning_once_per_call_site",
+            "test/utils/test_utils.py::test_warning_once_per_call_site",
+        ),
+    ),
+    (
+        "mutates a fixture or parameter object that every thread shares",
+        (
+            "test/memmap/test_h5.py::TestH5Indexing::test_popitem",
+            "test/memmap/test_h5.py::TestH5Indexing::test_subtd_rename_on_locked_h5",
+            "test/memmap/test_h5.py::TestH5Serialization::test_nested_out_key_returns_root",
+            "test/memmap/test_h5.py::TestH5Serialization::test_nested_set_params",
+            "test/memmap/test_h5.py::TestH5Serialization::test_nested_set_tensorclass",
+            "test/nn/test_nn.py::TestEnsembleModule::test_chained_ensembles",
+            "test/nn/test_nn.py::TestEnsembleModule::test_siso_forward",
+            "test/nn/test_nn.py::TestFunctionalVmap::test_errors",
+            "test/nn/test_nn.py::TestTDModule::test_reset_functional",
+            "test/tensorclass/test_compatibility.py::TestTensorClassCompat::test_update",
+            "test/tensorclass/test_compatibility.py::TestTypedTensorDictWrapping::test_update",
+            "test/tensorclass/test_typedtensordict.py::TestBackends::test_del_",
+            "test/tensorclass/test_typedtensordict.py::TestBackends::test_inplace_shape_ops",
+            "test/tensorclass/test_typedtensordict.py::TestBackends::test_ops_lazy_source",
+            "test/tensorclass/test_typedtensordict.py::TestBackends::test_pad_inplace",
+            "test/tensorclass/test_typedtensordict.py::TestBackends::test_setitem",
+            "test/tensorclass/test_typedtensordict.py::TestTensorDictOps::test_is_locked_setter_erases_cache",
+            "test/tensorclass/test_typedtensordict.py::TestTensorDictOps::test_shape_op_inplace_returns_self",
+        ),
+    ),
+    (
+        "mutates a store that the fixture built once in the shared tmp_path",
+        (
+            "test/memmap/test_zarr.py::TestZarrWriteOps::test_create_nested",
+            "test/memmap/test_zarr.py::TestZarrWriteOps::test_create_nested_existing",
+            "test/memmap/test_zarr.py::TestZarrWriteOps::test_create_nested_read_only",
+            "test/memmap/test_zarr.py::TestZarrWriteOps::test_del",
+            "test/memmap/test_zarr.py::TestZarrWriteOps::test_del_existing_key_does_not_warn",
+            "test/memmap/test_zarr.py::TestZarrWriteOps::test_inplace_methods_write",
+            "test/memmap/test_zarr.py::TestZarrWriteOps::test_inplace_methods_write_lazy_stack",
+            "test/memmap/test_zarr.py::TestZarrWriteOps::test_inplace_methods_write_nested_lazy_stack",
+            "test/memmap/test_zarr.py::TestZarrWriteOps::test_inplace_read_only_warns",
+            "test/memmap/test_zarr.py::TestZarrWriteOps::test_nested_out_key_returns_root",
+            "test/memmap/test_zarr.py::TestZarrWriteOps::test_nested_set_tensorclass",
+            "test/memmap/test_zarr.py::TestZarrWriteOps::test_pop_nested",
+            "test/memmap/test_zarr.py::TestZarrWriteOps::test_rename_key",
+            "test/memmap/test_zarr.py::TestZarrWriteOps::test_rename_key_inside_old_key",
+            "test/memmap/test_zarr.py::TestZarrWriteOps::test_rename_key_locked_warns",
+            "test/memmap/test_zarr.py::TestZarrWriteOps::test_rename_nested_group",
+            "test/memmap/test_zarr.py::TestZarrWriteOps::test_set_replace_warns",
+        ),
+    ),
+    (
+        "loading resolves a locally defined class by name to the first thread's definition",
+        (
+            "test/tensorclass/test_tensorclass.py::TestMemmap::test_load_scenarios",
+            "test/tensorclass/test_tensorclass.py::TestMemmap::test_memmap_nested_tensorclass_roundtrip",
+            "test/tensorclass/test_tensorclass.py::TestMemmap::test_memmap_tensorclass_subclass_roundtrip",
+            "test/tensorclass/test_tensorclass.py::TestMemmap::test_save_archive_memmapped_tensorclass_nested_tensor",
+            "test/tensordict/test_generic.py::TestGeneric::test_append_memmap_tensorclass",
+            "test/tensordict/test_generic.py::TestGeneric::test_safetensors_nested_lazy_stack",
+            "test/tensordict/test_generic.py::TestGeneric::test_safetensors_round_trip",
+            "test/tensordict/test_nameddims.py::TestNamedDims::test_memmap_load_keeps_tensorclass_names",
+        ),
+    ),
+    (
+        "runs mypy, whose cache every thread shares",
+        (
+            "test/tensorclass/test_typedtensordict.py::TestConstruction::test_static_field_contract",
+        ),
+    ),
+    (
+        "fills every worker of the process-wide shared executor",
+        (
+            "test/tensordict/test_generic.py::TestGeneric::test_consolidate_return_early_source_reuse",
+        ),
+    ),
+)
+
+
+def pytest_collection_modifyitems(config, items):
+    """Mark each listed test ``thread_unsafe``, with the reason of its group."""
+    reasons = {}
+    patterns = []
+    for reason, node_ids in THREAD_UNSAFE_TESTS:
+        for node_id in node_ids:
+            if "*" in node_id:
+                patterns.append((node_id, reason))
+            else:
+                reasons[node_id] = reason
+    for item in items:
+        function_id = item.nodeid.split("[", 1)[0]
+        reason = reasons.get(function_id)
+        if reason is None:
+            reason = next(
+                (r for p, r in patterns if fnmatch.fnmatchcase(function_id, p)), None
+            )
+        if reason is not None:
+            item.add_marker(pytest.mark.thread_unsafe(reason=reason))
