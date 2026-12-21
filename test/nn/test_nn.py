@@ -8785,6 +8785,42 @@ class TestTensorDictParams:
                 if not leaf.is_meta:
                     assert got.data_ptr() == leaf.data_ptr(), key
 
+    @pytest.mark.parametrize("lock", ["lock_", "content", "parent"])
+    @pytest.mark.parametrize(
+        "op",
+        [
+            "double",
+            "to_dtype",
+            "to_device_dtype",
+            "half",
+            "float",
+            "cpu",
+            "swap",
+            "overwrite",
+        ],
+    )
+    def test_apply_keeps_lock(self, op, lock):
+        # #3932: after a conversion, the content of a locked TensorDictParams
+        # is still locked: a nested tensordict takes no new key, and an
+        # in-place write to an existing key still works.
+        params = TensorDictParams(
+            TensorDict(w=torch.zeros(3), n={"b": torch.zeros(2)}),
+            lock=lock == "content",
+        )
+        if lock == "lock_":
+            params.lock_()
+        elif lock == "parent":
+            TensorDict(p=params).lock_()
+        self._convert(self._parent(params), op)
+        assert params._param_td.is_locked
+        assert params["n"].is_locked
+        with pytest.raises(RuntimeError, match="locked"):
+            params["n"]["new"] = torch.ones(2)
+        assert "new" not in params["n"].keys()
+        with torch.no_grad():
+            params.set(("n", "b"), torch.ones(2), inplace=True)
+        assert (params["n", "b"] == 1).all()
+
     def _apply_params_with_none(self, none, nested, op):
         # _apply_params with a None buffer ("buffer"), a non-persistent None
         # buffer ("non_persistent"), a None parameter ("parameter") or neither
