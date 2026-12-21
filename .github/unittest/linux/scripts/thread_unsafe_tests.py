@@ -348,6 +348,23 @@ THREAD_UNSAFE_TESTS = (
     ),
 )
 
+# (reason, node ID pattern, parameter, values): the parametrizations of the
+# matching tests that take one of these values
+THREAD_UNSAFE_PARAMETERS = (
+    (
+        "the td builder enters the lazy legacy mode, which is process-wide",
+        "*",
+        "td_name",
+        ("permute_td", "unsqueezed_td", "squeezed_td"),
+    ),
+    (
+        "converts with a torch.__future__ flag set, which is process-wide",
+        "test/nn/test_nn.py::TestTensorDictParams::*",
+        "op",
+        ("swap", "overwrite"),
+    ),
+)
+
 
 def pytest_collection_modifyitems(config, items):
     """Mark each listed test ``thread_unsafe``, with the reason of its group."""
@@ -365,6 +382,17 @@ def pytest_collection_modifyitems(config, items):
         if reason is None:
             reason = next(
                 (r for p, r in patterns if fnmatch.fnmatchcase(function_id, p)), None
+            )
+        if reason is None and hasattr(item, "callspec"):
+            reason = next(
+                (
+                    r
+                    for r, p, name, values in THREAD_UNSAFE_PARAMETERS
+                    if name in item.callspec.params
+                    and item.callspec.params[name] in values
+                    and fnmatch.fnmatchcase(function_id, p)
+                ),
+                None,
             )
         if reason is not None:
             item.add_marker(pytest.mark.thread_unsafe(reason=reason))
