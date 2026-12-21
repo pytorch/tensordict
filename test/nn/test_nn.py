@@ -307,8 +307,9 @@ class TestInteractionType:
 
         with switch(first[0]):
             thread = threading.Thread(target=other_thread)
-            thread.start()
-            thread.join(10)
+            with pytest.warns(FutureWarning, match="Starting with TensorDict 0.18"):
+                thread.start()
+                thread.join(10)
         assert seen == {"thread": first[1]}
         assert read() == base
 
@@ -11157,7 +11158,7 @@ class TestCompositeDist:
             except RuntimeError as err:
                 errors.append(err)
 
-        with set_composite_lp_aggregate(aggregate):
+        with set_composite_lp_aggregate(aggregate, thread_local=False):
             module = ProbabilisticTensorDictModule(
                 in_keys=["params"],
                 out_keys=["cont"],
@@ -11171,7 +11172,7 @@ class TestCompositeDist:
                 thread.start()
                 assert inside.wait(10)
                 assert composite_lp_aggregate() is aggregate
-                with set_composite_lp_aggregate(not aggregate):
+                with set_composite_lp_aggregate(not aggregate, thread_local=False):
                     release.set()
                     thread.join(10)
                     assert not thread.is_alive()
