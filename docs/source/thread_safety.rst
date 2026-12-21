@@ -109,7 +109,8 @@ the modules. Each takes a ``thread_local`` argument:
 So two threads that hold blocks with the same mode, or a thread that reads
 the mode it will read in 0.18 anyway, get no warning. A thread does get one
 when it reads a mode that blocks exiting out of order across threads left
-behind, if 0.18 gives it another one. The blocks that tensordict enters
+behind, if 0.18 gives it another one, while a block with ``thread_local``
+unspecified is open in any thread. The blocks that tensordict enters
 inside its own calls apply to the calling thread only, and do not warn.
 
 :meth:`set_composite_lp_aggregate.set() <tensordict.nn.set_composite_lp_aggregate.set>`
