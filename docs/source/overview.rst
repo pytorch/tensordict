@@ -194,6 +194,8 @@ The user guide explains one concept on each page:
 - :ref:`modules-guide`: :class:`~tensordict.nn.TensorDictModule` and the other
   modules that read and write tensordicts.
 - :ref:`pitfalls`: the behaviors that surprise new users most often.
+- :ref:`thread-safety`: what is safe from several threads, and free-threaded
+  Python.
 
 For saving, storage, data loading, distributed training, and
 :func:`torch.compile`, see :ref:`saving`, :ref:`storage`, :ref:`data-loading`,
