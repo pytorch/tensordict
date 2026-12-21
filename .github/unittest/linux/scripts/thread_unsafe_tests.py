@@ -225,6 +225,7 @@ THREAD_UNSAFE_TESTS = (
             "test/nn/test_nn.py::TestTensorDictParams::test_load_state_dict_swap_subclass",
             "test/nn/test_nn.py::TestTensorDictParams::test_load_state_dict_vmap",
             "test/nn/test_nn.py::TestTensorDictParams::test_apply_none_buffer",
+            "test/nn/test_nn.py::TestTensorDictParams::test_apply_none_buffer_and_other_overwrite_buffers",
         ),
     ),
     (
@@ -293,6 +294,7 @@ THREAD_UNSAFE_TESTS = (
             "test/utils/test_utils.py::test_C_module_is_deprecated",
             "test/utils/test_utils.py::test_future_warning_once_per_call_site",
             "test/utils/test_utils.py::test_warning_once_per_call_site",
+            "test/nn/test_functorch.py::TestPyTree::test_pytree_non_tensor_stack_equal_warning_points_to_caller",
         ),
     ),
     (
