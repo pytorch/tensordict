@@ -843,17 +843,29 @@ class timeit:
     """
 
     _REG = {}
-    _lock = threading.Lock()
+    # An RLock: a signal handler or a finalizer that uses timeit can run in
+    # the thread that holds it
+    _lock = threading.RLock()
 
     def __init__(self, name) -> None:
         self.name = name
 
     def __call__(self, fn):
+        if type(self) is not timeit:
+            # A subclass keeps its single timer: its __init__ may take other
+            # arguments, and its instance may hold state
+            @wraps(fn)
+            def decorated_fn(*args, **kwargs):
+                with self:
+                    return fn(*args, **kwargs)
+
+            return decorated_fn
+
         @wraps(fn)
         def decorated_fn(*args, **kwargs):
             # a timer per call, so that recursive and concurrent calls do not
             # share a start time
-            with type(self)(self.name):
+            with timeit(self.name):
                 return fn(*args, **kwargs)
 
         return decorated_fn
@@ -897,7 +909,7 @@ class timeit:
 def _reset_timeit_lock_after_fork() -> None:
     # A thread that held the lock at fork() does not exist in the child, which
     # would otherwise wait for it on its next timeit exit, print or erase.
-    timeit._lock = threading.Lock()
+    timeit._lock = threading.RLock()
 
 
 if hasattr(os, "register_at_fork"):  # not available on Windows, which cannot fork

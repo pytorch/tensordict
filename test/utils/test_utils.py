@@ -144,6 +144,31 @@ def test_timeit_interleaved_generators(monkeypatch):
     assert timeit._REG == {"x": [3.0, 3.0, 1], "y": [6.0, 6.0, 1]}
 
 
+def test_timeit_subclass_decorator_keeps_its_instance(monkeypatch):
+    # A subclass used as a decorator times each call with the instance it was
+    # given: its __init__ may take other arguments, and its instance may hold
+    # state.
+    monkeypatch.setattr(timeit, "_REG", {})
+    seen = []
+
+    class Scaled(timeit):
+        def __init__(self, name, scale):
+            super().__init__(name)
+            self.scale = scale
+
+        def __exit__(self, *exc):
+            seen.append(self.scale)
+            return super().__exit__(*exc)
+
+    @Scaled("scaled", 2.0)
+    def f(x):
+        return x + 1
+
+    assert [f(1), f(2)] == [2, 3]
+    assert seen == [2.0, 2.0]
+    assert timeit._REG["scaled"][2] == 2
+
+
 @pytest.mark.skipif(
     sys.platform != "linux", reason="forks a process that runs other threads"
 )
@@ -183,6 +208,47 @@ def test_timeit_lock_reset_after_fork(monkeypatch):
     finally:
         release.set()
         thread.join()
+    _, status = os.waitpid(pid, 0)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="forks a process to catch a hang")
+def test_timeit_reentry_from_signal_handler(monkeypatch):
+    # A signal handler that uses timeit can run in the thread that holds the
+    # timeit lock, here while timeit records the outer block: it must not
+    # wait for itself.
+    class HookedReg(dict):
+        hook = None
+
+        def setdefault(self, *args):
+            hook, HookedReg.hook = HookedReg.hook, None
+            if hook is not None:
+                hook()
+            return super().setdefault(*args)
+
+    monkeypatch.setattr(timeit, "_REG", HookedReg())
+    with warnings.catch_warnings():
+        # Python 3.12+ warns about fork() in a process with threads
+        warnings.simplefilter("ignore", DeprecationWarning)
+        pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            # the child is killed, instead of hanging, if it waits
+            signal.alarm(10)
+
+            def handler(signum, frame):
+                with timeit("handler"):
+                    pass
+
+            signal.signal(signal.SIGUSR1, handler)
+            HookedReg.hook = lambda: signal.raise_signal(signal.SIGUSR1)
+            with timeit("outer"):
+                pass
+            if timeit._REG["outer"][2] == 1 and timeit._REG["handler"][2] == 1:
+                code = 0
+        finally:
+            os._exit(code)
     _, status = os.waitpid(pid, 0)
     assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
 
