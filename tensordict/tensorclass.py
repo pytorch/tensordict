@@ -54,7 +54,6 @@ import torch
 from tensordict import base as _td_base
 from tensordict._base.serialization import _check_flat_state_dict_keys
 from tensordict._deprecation import deprecated, warn_deprecated
-from tensordict._indexing import _entry_index
 from tensordict._lazy import _GATHER, _where_selects_whole, LazyStackedTensorDict
 from tensordict._nestedkey import NestedKey
 from tensordict._pytree import _register_td_node
@@ -5947,82 +5946,34 @@ def _get_at(self, key: NestedKey, *args, **kwargs):
     try:
         # the other keywords go on to get, as TensorDictBase.get_at does
         out = self.get(key, NO_DEFAULT, **kwargs)
-        if type(out) is Tensor and type(index) is not list:
-            return out[index]
-        if out is None:
-            # A None field is None at every index, as obj[index].field is
-            return None
-        if is_dynamo_compiling():
-            # compiled code keeps indexing the value with index
-            return out[index]
-        if not (kwargs or isinstance(out, Tensor) or _is_tensor_collection(type(out))):
-            return _get_at_non_tensor(self, key, index, out)
         if (
             type(index) is list
+            and not is_dynamo_compiling()
             and not key[1:]
             and key[0] in type(self).__dataclass_fields__
+            and (
+                type(out) is Tensor
+                or (isinstance(out, Tensor) and not _is_unbatched(out))
+            )
             and self._tensordict.batch_size
         ):
             # tensordict reads a bare list as one index, as
             # TensorDictBase.get_at does (#1940), where torch reads a list
             # that holds a tensor or a list as a tuple of indices
             # (deprecated). Where that reading fails, as for a list with a
-            # slice, keep torch's (#3917). Properties and nested keys keep
-            # torch's reading, and so does a 0-d batch, which obj[index]
-            # rejects.
+            # slice, keep torch's (#3917). Properties, nested keys, an
+            # UnbatchedTensor and a 0-d batch, which obj[index] rejects,
+            # keep torch's reading.
             try:
                 return out[(index,)]
             except Exception:
                 pass
-        return out[index]
+        # A None field is None at every index, as obj[index].field is
+        return None if out is None else out[index]
     except (AttributeError, KeyError):
         if default is NO_DEFAULT:
             raise
         return default
-
-
-def _holds_ndarray(value, depth):
-    # a numpy array, or a list of them, as get gives for a stack of depth
-    # dims: look at the first item of each level only
-    for _ in range(depth):
-        if not isinstance(value, list) or not value:
-            break
-        value = value[0]
-    return isinstance(value, np.ndarray)
-
-
-def _get_at_non_tensor(self, key, index, out):
-    # get gave the value of a non-tensor field, which obj[index].field keeps
-    # whole: read the entry at index as obj[index] does, and unwrap it as get
-    # does (#3918)
-    if _holds_ndarray(out, self.batch_dims) or (isinstance(index, tuple) and not index):
-        # a numpy array field is indexed as an array, as before, and so is
-        # the index (), which obj[index] rejects
-        return out[index]
-    try:
-        # a NonTensorData does not check every index against its batch size
-        batch_index = _entry_index(index)
-        torch.empty((), dtype=torch.bool).expand(self.batch_size)[
-            batch_index if isinstance(batch_index, tuple) else (batch_index,)
-        ]
-        entry = self._tensordict.get_at(key, index, _UNSET)
-    except Exception:
-        entry = out
-    if entry is out:
-        # keep the result or the error that indexing the value gave before,
-        # outside the except block so that an error has no added context
-        return out[index]
-    if entry is _UNSET:
-        if key == ("data",) and is_non_tensor(self):
-            # the data of a NonTensorData is the same at every index
-            return out
-        # not a field, such as a property: index it as before
-        return out[index]
-    if isinstance(entry, NonTensorStack):
-        return entry.tolist(as_linked_list=True)
-    if is_non_tensor(entry):
-        return entry.data
-    return entry
 
 
 def _data(self):
