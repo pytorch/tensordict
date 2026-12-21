@@ -3270,7 +3270,7 @@ class TensorDictFuture:
             if not self._result.done():
                 try:
                     self._result.set_result(self._finish())
-                except BaseException as error:
+                except Exception as error:
                     self._result.set_exception(error)
         return self._result.result()
 

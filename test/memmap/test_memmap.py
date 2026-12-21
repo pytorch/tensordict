@@ -1263,6 +1263,30 @@ def test_memmap_concurrent_result_error(monkeypatch, tmp_path):
     assert len(calls) == 1
 
 
+def test_memmap_result_after_interrupt(monkeypatch, tmp_path):
+    # An interrupt while result() waits leaves the future unset: the next
+    # result() waits again and returns the tensordict.
+    td = _key_order_td()
+    future = td.memmap(tmp_path, num_threads=2, return_early=True)
+    real_wait = concurrent.futures.wait
+
+    def interrupt(*args, **kwargs):
+        monkeypatch.setattr(concurrent.futures, "wait", real_wait)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(concurrent.futures, "wait", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        future.result()
+    try:
+        result = future.result()
+    except KeyboardInterrupt:
+        # Fail this test only, instead of stopping the session.
+        pytest.fail("the second result() raised the first one's KeyboardInterrupt")
+    assert result.is_memmap()
+    assert (result == td).all()
+    assert (TensorDict.load_memmap(tmp_path) == td).all()
+
+
 # #3909: with num_threads > 1, memmap() and memmap_like() returned the keys in
 # the order in which the threads had written the leaves
 @pytest.mark.parametrize("method", ["memmap", "memmap_like"])
