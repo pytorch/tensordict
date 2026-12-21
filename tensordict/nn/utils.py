@@ -343,6 +343,8 @@ class set_skip_existing(_DecoratorContextManager):
         self.in_key_attr = in_key_attr
         self.out_key_attr = out_key_attr
         self.thread_local = thread_local
+        # Set here, so that compiled code reads no class attribute
+        self._block = None
         self._called = False
 
     # The tokens of the open blocks of this instance, as a linked stack
@@ -753,6 +755,8 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
         super().__init__()
         self.mode = mode
         self.thread_local = thread_local
+        # Set here, so that compiled code reads no class attribute
+        self._block = None
 
     # The tokens of the open blocks of this instance, as a linked stack
     _block = None

@@ -258,6 +258,8 @@ class set_interaction_type(_DecoratorContextManager):
                 raise ValueError(f"{type} is not a valid InteractionType")
         self.type = type
         self.thread_local = thread_local
+        # Set here, so that compiled code reads no class attribute
+        self._block = None
 
     # The tokens of the open blocks of this instance, as a linked stack
     _block = None
