@@ -8121,6 +8121,19 @@ class TestTensorClass:
             out = data.get_at("x", [0, slice(None)])
         assert (out == x[0]).all()
 
+    def test_tensorclass_get_at_list_of_tensors_parameter(self):
+        # #3917: a Parameter field reads a bare list as one index too
+        @tensorclass
+        class Data:
+            p: torch.Tensor
+
+        p = torch.nn.Parameter(torch.arange(12.0).view(4, 3))
+        data = Data(p=p, batch_size=[4])
+        index = [torch.tensor(0), torch.tensor(2)]
+        out = data.get_at("p", index)
+        assert out.shape == (2, 3)
+        assert (out == data[index].p).all()
+
     def test_tensorclass_get_at_list_keeps_other_results(self):
         # #3917: properties, nested keys, UnbatchedTensor fields and 0-d
         # batches keep torch's reading of a list
