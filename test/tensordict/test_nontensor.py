@@ -29,6 +29,7 @@ import pytest
 import torch
 from tensordict import (
     _utils_key_json,
+    _utils_options,
     capture_non_tensor_stack,
     is_leaf_nontensor,
     lazy_stack,
@@ -42,7 +43,12 @@ from tensordict import (
     UnbatchedTensor,
 )
 from tensordict._utils_options import _set_capture_non_tensor_stack
-from tensordict.tensorclass import MetaData, NonTensorData, NonTensorStack
+from tensordict.tensorclass import (
+    MetaData,
+    NonTensorData,
+    NonTensorDataBase,
+    NonTensorStack,
+)
 from tensordict.utils import (
     _check_recursive_properties,
     _is_non_tensor,
@@ -3405,6 +3411,124 @@ class TestNonTensorData:
         assert data.data == "d"
 
     @pytest.mark.skipif(IS_FB, reason="deactivating on fbcode")
+    def test_stack_data_reads_threads(self):
+        # #3622: NonTensorStack.data turned the capture mode on for the whole
+        # process while it ran: another thread's read of equal values raised
+        # AttributeError, and the mode and CAPTURE_NONTENSOR_STACK stayed on.
+        class Slow:
+            # a value whose comparison waits, so that two reads overlap
+            def __init__(self, inside, release):
+                self.inside, self.release = inside, release
+
+            def __eq__(self, other):
+                self.inside.set()
+                assert self.release.wait(timeout=30)
+                return True
+
+        def read(inside, release, out):
+            values = [NonTensorData(Slow(inside, release)) for _ in range(2)]
+            try:
+                out.append(type(NonTensorStack(*values).data).__name__)
+            except Exception as err:
+                out.append(f"{type(err).__name__}: {err}")
+
+        def state():
+            stack = torch.stack([NonTensorData("y"), NonTensorData("y")])
+            env = os.environ.get("CAPTURE_NONTENSOR_STACK")
+            return capture_non_tensor_stack(), env, type(stack).__name__
+
+        saved = _utils_options._CAPTURE_NONTENSOR_STACK
+        saved_env = os.environ.get("CAPTURE_NONTENSOR_STACK")
+        before = state()
+        in_1, out_1, in_2, out_2 = (threading.Event() for _ in range(4))
+        results = [[], []]
+        threads = [
+            threading.Thread(target=read, args=(in_1, out_1, results[0])),
+            threading.Thread(target=read, args=(in_2, out_2, results[1])),
+        ]
+        try:
+            threads[0].start()
+            assert in_1.wait(timeout=30)
+            # the first read is in progress
+            during = state()
+            threads[1].start()
+            assert in_2.wait(timeout=30)
+            out_1.set()
+            threads[0].join(timeout=30)
+            out_2.set()
+            threads[1].join(timeout=30)
+        finally:
+            out_1.set()
+            out_2.set()
+            for thread in threads:
+                if thread.is_alive():
+                    thread.join(timeout=30)
+            after = state()
+            _utils_options._CAPTURE_NONTENSOR_STACK = saved
+            if saved_env is None:
+                os.environ.pop("CAPTURE_NONTENSOR_STACK", None)
+            else:
+                os.environ["CAPTURE_NONTENSOR_STACK"] = saved_env
+        assert not any(thread.is_alive() for thread in threads)
+        assert during == before
+        assert results == [["Slow"], ["Slow"]]
+        assert after == before
+
+    def test_memmap_stack_setitem_threads(self, tmpdir, monkeypatch):
+        # #3622: a write into a memory-mapped stack let the members of every
+        # other stack be written while it ran, and the end of a write into
+        # another stack made a write in progress in another thread raise.
+        first = NonTensorStack("a", "b").memmap_(os.path.join(tmpdir, "first"))
+        second = NonTensorStack("a", "b").memmap_(os.path.join(tmpdir, "second"))
+        inside, release = threading.Event(), threading.Event()
+        update = NonTensorDataBase._update
+        calls = []
+
+        def paused_update(self, *args, **kwargs):
+            calls.append(None)
+            if len(calls) == 1:
+                # the member write of the thread waits for the other writes
+                inside.set()
+                assert release.wait(timeout=30)
+            return update(self, *args, **kwargs)
+
+        monkeypatch.setattr(NonTensorDataBase, "_update", paused_update)
+        errors = []
+
+        def write():
+            try:
+                first[0] = "z"
+            except Exception as err:
+                errors.append(err)
+
+        thread = threading.Thread(target=write)
+        thread.start()
+        try:
+            assert inside.wait(timeout=30)
+            # a member of another stack still refuses a write of its own
+            with pytest.raises(RuntimeError, match="Cannot update a leaf"):
+                second[0].update(NonTensorData("q"), inplace=True)
+            # a write through the other stack works
+            second[1] = "w"
+        finally:
+            release.set()
+            thread.join(timeout=30)
+        assert not thread.is_alive()
+        assert errors == []
+        assert first.tolist() == ["z", "b"]
+        assert second.tolist() == ["a", "w"]
+        assert TensorDict.load_memmap(os.path.join(tmpdir, "first")).tolist() == [
+            "z",
+            "b",
+        ]
+        assert TensorDict.load_memmap(os.path.join(tmpdir, "second")).tolist() == [
+            "a",
+            "w",
+        ]
+        # once the writes are done, a member refuses a write of its own
+        with pytest.raises(RuntimeError, match="Cannot update a leaf"):
+            first[1].update(NonTensorData("q"), inplace=True)
+
     def test_memmap_stack_updates(self, tmpdir):
         data = torch.stack([NonTensorData(data=0), NonTensorData(data=1)], 0)
         assert is_non_tensor(data)
