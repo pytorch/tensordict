@@ -376,17 +376,15 @@ class TestTensorDictsBase:
     for device in get_available_devices():
         TYPES_DEVICES += [["sub_td2", device]]
 
-    # One directory per thread, so that tests running in several threads at
-    # once don't empty each other's; it goes when its thread ends.
-    temp_path_memmap = threading.local()
+    temp_path_memmap = tempfile.TemporaryDirectory()
 
     @classmethod
     def memmap_td(cls, device):
-        temp_dir = getattr(cls.temp_path_memmap, "dir", None)
-        if temp_dir is None:
-            temp_dir = cls.temp_path_memmap.dir = tempfile.TemporaryDirectory()
-        path = pathlib.Path(temp_dir.name)
-        shutil.rmtree(path)
+        # One subdirectory per thread, so that tests running in several threads
+        # at once don't empty each other's
+        path = pathlib.Path(cls.temp_path_memmap.name) / str(threading.get_ident())
+        if path.exists():
+            shutil.rmtree(path)
         path.mkdir()
         return cls.td(device).memmap_(path)
 
