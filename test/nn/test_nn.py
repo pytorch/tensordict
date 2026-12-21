@@ -14,6 +14,7 @@ import os
 import pathlib
 import pickle
 import re
+import signal
 import sys
 import threading
 import typing
@@ -86,7 +87,7 @@ from tensordict.nn.utils import (
     skip_existing,
 )
 from tensordict.tensorclass import TensorClass
-from tensordict.utils import _ContextManager, _OwnModeBlock
+from tensordict.utils import _CONTEXT_MANAGERS, _ContextManager, _OwnModeBlock
 from torch import distributions, nn, vmap
 from torch.distributions import Categorical, Normal
 from torch.nn.parameter import Buffer
@@ -133,6 +134,42 @@ def get_device():
     elif torch.mps.is_available():
         device = torch.device("mps:0")
     return device
+
+
+def _run_in_fork_while_held(lock, action):
+    # Forks while another thread holds lock, and runs action in the child under
+    # a time limit: the child exits 0 if action returns, and is killed if it
+    # waits for the thread that holds the lock, which the child does not have.
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with lock:
+            held.set()
+            release.wait(30)
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    try:
+        assert held.wait(30)
+        with warnings.catch_warnings():
+            # Python 3.12+ warns that fork() in a process with threads may
+            # deadlock in the child: the case this checks
+            warnings.simplefilter("ignore", DeprecationWarning)
+            pid = os.fork()
+        if pid == 0:
+            code = 1
+            try:
+                signal.alarm(10)
+                action()
+                code = 0
+            finally:
+                os._exit(code)
+    finally:
+        release.set()
+        thread.join(30)
+    assert not thread.is_alive()
+    _, status = os.waitpid(pid, 0)
+    return status
 
 
 class TestInteractionType:
@@ -391,6 +428,20 @@ class TestInteractionType:
             assert len(seen) == 1 and seen[0] is expected
         assert interaction_type() is None
 
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+    def test_own_block_after_fork_threads(self):
+        # #3622: a child forked while another thread holds the lock of a mode
+        # enters an internal block of that mode without waiting.
+        cm = _ContextManager()
+        assert cm in _CONTEXT_MANAGERS
+
+        def enter():
+            with _OwnModeBlock(cm, "own"):
+                assert cm.get_mode() == "own"
+
+        status = _run_in_fork_while_held(cm._lock, enter)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+
     def test_own_block_exit_first_thread_mode_threads(self):
         # #3622: a thread that sets its own mode for the first time while an
         # internal block of another thread exits reads its own mode.
@@ -627,6 +678,26 @@ class TestInteractionType:
 
 
 class TestTDModule:
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+    def test_class_keys_after_fork_threads(self):
+        # #3622: a child forked while another thread holds the lock of the
+        # class-level keys makes the first instance of such a class without
+        # waiting.
+        from tensordict.nn import common
+
+        def first_instance():
+            class Mod(TensorDictModuleBase):
+                in_keys = ["a"]
+                out_keys = ["b"]
+
+                def forward(self, td):
+                    return td
+
+            assert Mod().in_keys == ["a"]
+
+        status = _run_in_fork_while_held(common._CLASS_KEYS_LOCK, first_instance)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+
     def test_class_keys_first_instances_threads(self, monkeypatch):
         # #3622: two threads that build the first instances of a class with
         # class-level keys both get modules with these keys.

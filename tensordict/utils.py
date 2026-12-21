@@ -4672,6 +4672,10 @@ class _ThreadMode(threading.local):
         self.mode = _UNSET_MODE
 
 
+# The _ContextManager instances, whose locks a forked child replaces
+_CONTEXT_MANAGERS: weakref.WeakSet[_ContextManager] = weakref.WeakSet()
+
+
 class _ContextManager:
     # Reading or writing one attribute is atomic, so no lock is needed: the
     # mode is read on every call of a tensordict.nn module.
@@ -4684,6 +4688,7 @@ class _ContextManager:
         self._thread_modes_set = False
         self._own_blocks = 0
         self._lock = threading.Lock()
+        _CONTEXT_MANAGERS.add(self)
 
     def get_mode(self) -> Any | None:
         if self._has_thread_modes:
@@ -4712,6 +4717,17 @@ class _ContextManager:
         self._thread_modes_set = True
         self._has_thread_modes = True
         self._local.mode = type
+
+
+def _reset_context_manager_locks_after_fork() -> None:
+    # A thread that held one of these locks at fork() does not exist in the
+    # child, which would otherwise wait for it at its next internal block.
+    for manager in list(_CONTEXT_MANAGERS):
+        manager._lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):  # not available on Windows, which cannot fork
+    os.register_at_fork(after_in_child=_reset_context_manager_locks_after_fork)
 
 
 class _OwnModeBlock:

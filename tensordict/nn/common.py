@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import inspect
+import os
 import threading
 import warnings
 from functools import wraps
@@ -509,6 +510,17 @@ class _OutKeysSelect:
 # Taken by the first instantiation of a class with class-level in_keys or
 # out_keys, which turns them into properties
 _CLASS_KEYS_LOCK = threading.Lock()
+
+
+def _reset_class_keys_lock_after_fork() -> None:
+    # A thread that held the lock at fork() does not exist in the child, which
+    # would otherwise wait for it at its next first instantiation.
+    global _CLASS_KEYS_LOCK
+    _CLASS_KEYS_LOCK = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):  # not available on Windows, which cannot fork
+    os.register_at_fork(after_in_child=_reset_class_keys_lock_after_fork)
 
 
 class TensorDictModuleBase(nn.Module):
