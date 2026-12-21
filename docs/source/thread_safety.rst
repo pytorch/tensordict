@@ -12,9 +12,9 @@ Running on free-threaded Python
 -------------------------------
 
 tensordict runs on the free-threaded builds of CPython 3.14 and 3.15 (3.14t
-and 3.15t), with PyTorch's free-threaded wheels. PyTorch calls its support
-for these builds experimental, and it does not support :func:`torch.compile`
-from several threads
+and 3.15t), with PyTorch's free-threaded wheels. PyTorch marks its 3.15t
+support as experimental, and :func:`torch.compile` from several threads does
+not work yet
 (`pytorch/pytorch#168042 <https://github.com/pytorch/pytorch/issues/168042>`_).
 
 tensordict is pure Python, and importing it keeps the GIL off. So do numpy,
