@@ -8078,6 +8078,113 @@ class TestTensorClass:
         with pytest.raises(TypeError, match="index argument missing"):
             a.get_at("X")
 
+    @pytest.mark.parametrize(
+        "batch_size,index",
+        [
+            ([4], [True, False, True, False]),
+            ([4], [torch.tensor(True), torch.tensor(False)] * 2),
+            ([4], [0, 2]),
+            ([4], [torch.tensor(0), torch.tensor(2)]),
+            ([3, 4], [[0], [1]]),
+        ],
+    )
+    @pytest.mark.parametrize("stack", [False, True])
+    def test_tensorclass_get_at_list_of_tensors(self, batch_size, index, stack):
+        # #3917: get_at reads a bare list as one index, as TensorDict.get_at
+        # and obj[index] do, not as torch's deprecated tuple of indices
+        @tensorclass
+        class Data:
+            x: torch.Tensor
+
+        x = torch.arange(torch.Size(batch_size).numel() * 3).view(*batch_size, 3)
+        data = Data(x=x, batch_size=batch_size)
+        if stack:
+            data = lazy_stack(list(data.unbind(0)))
+        out = data.get_at("x", index)
+        for expected in [
+            data[index].x,
+            TensorDict(x=x, batch_size=batch_size).get_at("x", index),
+        ]:
+            assert out.shape == expected.shape
+            assert (out == expected).all()
+
+    def test_tensorclass_get_at_list_with_slice(self):
+        # #3917: a list that only torch's tuple reading can read keeps it
+        @tensorclass
+        class Data:
+            x: torch.Tensor
+
+        x = torch.arange(12).view(4, 3)
+        data = Data(x=x, batch_size=[4])
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "Using a non-tuple sequence", UserWarning)
+            out = data.get_at("x", [0, slice(None)])
+        assert (out == x[0]).all()
+
+    def test_tensorclass_get_at_list_of_tensors_parameter(self):
+        # #3917: a Parameter field reads a bare list as one index too
+        @tensorclass
+        class Data:
+            p: torch.Tensor
+
+        p = torch.nn.Parameter(torch.arange(12.0).view(4, 3))
+        data = Data(p=p, batch_size=[4])
+        index = [torch.tensor(0), torch.tensor(2)]
+        out = data.get_at("p", index)
+        assert out.shape == (2, 3)
+        assert (out == data[index].p).all()
+
+    def test_tensorclass_get_at_list_keeps_other_results(self):
+        # #3917: properties, nested keys, UnbatchedTensor fields and 0-d
+        # batches keep torch's reading of a list
+        @tensorclass
+        class Data:
+            x: torch.Tensor
+            td: TensorDict
+            u: Any = None
+
+            @property
+            def xt(self):
+                return self.x
+
+        x = torch.arange(12).view(4, 3)
+        data = Data(x=x, td=TensorDict(y=x, batch_size=[4]), batch_size=[4])
+        index = [torch.tensor(0), torch.tensor(2)]
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "Using a non-tuple sequence", UserWarning)
+            assert data.get_at("xt", index).tolist() == 2
+            assert data.get_at(("td", "y"), index).tolist() == 2
+            data.u = UnbatchedTensor(torch.arange(5))
+            assert data.get_at("u", [[0, 2]]).tolist() == [0, 2]
+            with pytest.raises(IndexError):
+                data.get_at("u", index)
+            data = Data(x=torch.arange(4), td=TensorDict(), batch_size=[])
+            with pytest.raises(IndexError, match="too many indices"):
+                data.get_at("x", index)
+            assert data.get_at("x", [[0, 2]]).shape == (2,)
+
+    def test_tensorclass_get_at_list_keeps_non_tensor_results(self):
+        # #3917: entries stored as non-tensor data (#3918) and tensors off
+        # the CPU keep torch's reading of a list
+        @tensorclass
+        class Data:
+            x: torch.Tensor
+            nd: Any = None
+
+        x = torch.arange(12).view(4, 3)
+        index = [torch.tensor(0), torch.tensor(2)]
+        with_set = Data(x=x, batch_size=[4])
+        with_set.set_non_tensor("nd", x)
+        wrapped = Data(x=x, nd=NonTensorData(x, batch_size=[4]), batch_size=[4])
+        meta = Data(x=torch.empty(4, 3, device="meta"), batch_size=[4])
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "Using a non-tuple sequence", UserWarning)
+            assert with_set.get_at("nd", index).tolist() == 2
+            assert wrapped.get_at("nd", index).tolist() == 2
+            for cls in (NonTensorData, MetaData):
+                assert cls(data=x, batch_size=[4]).get_at("data", index).tolist() == 2
+            assert meta.get_at("x", index).shape == ()
+
     def test_tensorclass_set_at_(self):
         @tensorclass
         class MyDataNest:
