@@ -136,7 +136,9 @@ class InteractionType(StrEnum):
         return None  # Default behavior if not found
 
 
-_interaction_type = _ContextManager()
+_interaction_type = _ContextManager(
+    what="interaction type", setter="set_interaction_type"
+)
 
 
 def _torch_deterministic_register() -> dict[type, InteractionType]:
@@ -189,7 +191,8 @@ class set_interaction_type(_DecoratorContextManager):
     returns ``type``, and every :class:`ProbabilisticTensorDictModule` uses it
     instead of its ``default_interaction_type``. When the block ends, the
     previous value comes back. By default the interaction type applies to
-    the whole process (see ``thread_local``).
+    the whole process (see ``thread_local``); starting with TensorDict 0.18,
+    it will apply to the calling thread only.
 
     Args:
         type (InteractionType or str, optional): the interaction type, for
@@ -204,7 +207,11 @@ class set_interaction_type(_DecoratorContextManager):
             that the same thread enters stay in that thread too. Threads
             started inside the block see the process-wide interaction type.
             If ``False``, the interaction type applies to the whole process.
-            Defaults to ``False``.
+            If unspecified (``None``), it applies to the whole process, as
+            with ``False``, and a thread that reads it while the block is open
+            in another thread gets a :class:`FutureWarning`. Starting with
+            TensorDict 0.18, the default will change to ``True``. See
+            :ref:`thread-safety-modes`. Defaults to ``None``.
 
     Examples:
         >>> import torch
@@ -240,7 +247,7 @@ class set_interaction_type(_DecoratorContextManager):
         self,
         type: InteractionType | str | None = InteractionType.DETERMINISTIC,
         *,
-        thread_local: bool = False,
+        thread_local: bool | None = None,
     ) -> None:
         super().__init__()
         if not isinstance(type, InteractionType) and type is not None:
@@ -260,14 +267,15 @@ class set_interaction_type(_DecoratorContextManager):
             self.prev = _interaction_type.get_thread_mode()
             _interaction_type.set_thread_mode(self.type)
         else:
-            self.prev = _interaction_type.get_mode()
-            _interaction_type.set_mode(self.type)
+            self.prev, self._block = _interaction_type.enter_block(
+                self.type, self.thread_local is None
+            )
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
         if self.thread_local:
             _interaction_type.set_thread_mode(self.prev)
         else:
-            _interaction_type.set_mode(self.prev)
+            _interaction_type.exit_block(self.prev, self._block)
 
 
 @contextlib.contextmanager

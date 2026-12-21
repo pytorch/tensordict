@@ -105,6 +105,7 @@ from tensordict.utils import (
     _lock_warn,
     _maybe_correct_neg_dim,
     _mismatch_keys,
+    _pass_modes_to_pool,
     _pass_through,
     _pass_through_cls,
     _proc_init,
@@ -10318,7 +10319,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         local_futures = []
         executor = ThreadPoolExecutor(max_workers=num_threads)
         self._multithread_apply_flat(
-            fn,
+            _pass_modes_to_pool(fn),
             *others,
             call_on_nested=call_on_nested,
             default=default,

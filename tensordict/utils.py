@@ -4676,11 +4676,71 @@ class _ThreadMode(threading.local):
 _CONTEXT_MANAGERS: weakref.WeakSet[_ContextManager] = weakref.WeakSet()
 
 
+# In a worker of tensordict's own thread pools, the thread that submitted the
+# task: the worker reads that thread's modes, so no warning is due
+_POOL_CALLER = threading.local()
+
+# Open default blocks over all managers, so that pools wrap tasks only then
+_OPEN_DEFAULT_BLOCKS = [0]
+
+# The warning of a read in one thread of a mode that a still-open block of
+# another thread set, without thread_local. The text names no thread, so
+# that Python shows it once per call site.
+_THREAD_LOCAL_WARNING = (
+    "This thread read the {what} that a {setter} block of another thread set, "
+    "with thread_local unspecified. Such a block applies to the whole process "
+    "today. Starting with TensorDict 0.18, the default will change to "
+    "thread_local=True, and the block will apply to its own thread only. Pass "
+    "thread_local=False to keep today's behavior, or thread_local=True to get "
+    "the new one now."
+)
+
+
+class _DefaultBlock:
+    # An open block of a thread that left thread_local unspecified, and that
+    # changed the process-wide mode
+    __slots__ = ("thread", "mode", "open", "warned", "prev")
+
+    def __init__(self, thread: int, mode: Any, prev: _DefaultBlock | None) -> None:
+        self.thread = thread
+        self.mode = mode
+        self.open = True
+        self.warned = False
+        self.prev = prev
+
+
+def _run_for_caller(fn: Callable, caller: int) -> Callable:
+    # A pool task reads the modes of the thread that submitted it
+    def run(*args: Any, **kwargs: Any) -> Any:
+        prev = getattr(_POOL_CALLER, "ident", None)
+        _POOL_CALLER.ident = caller
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _POOL_CALLER.ident = prev
+
+    return run
+
+
+def _pass_modes_to_pool(fn: Callable) -> Callable:
+    # Cheap when no default block is open: the function is returned as is
+    if _OPEN_DEFAULT_BLOCKS[0] and not is_dynamo_compiling():
+        return _run_for_caller(fn, threading.get_ident())
+    return fn
+
+
 class _ContextManager:
     # Reading or writing one attribute is atomic, so no lock is needed: the
     # mode is read on every call of a tensordict.nn module.
-    def __init__(self, default=None):
+    def __init__(self, default=None, *, what: str = "mode", setter: str = ""):
         self._mode: Any | None = default
+        self._warning_what = _THREAD_LOCAL_WARNING.format(what=what, setter=setter)
+        # The newest open _DefaultBlock that wrote _mode, and their count
+        self._setter: _DefaultBlock | None = None
+        self._default_blocks = 0
+        # While a default block is open, reads go through this method, which
+        # an instance attribute named get_mode makes them find first
+        self._watched_get_mode = self._get_mode_watched
         self._local = _ThreadMode()
         # Until a thread sets its own mode, reads skip the slower per-thread slot
         self._has_thread_modes = False
@@ -4703,6 +4763,108 @@ class _ContextManager:
             self._local.mode = type
         else:
             self._mode = type
+
+    def _get_mode_watched(self) -> Any | None:
+        # get_mode, plus the check of who set the mode, which compiled code
+        # skips: it reads what get_mode reads
+        if self._has_thread_modes:
+            mode = self._local.mode
+            if mode is not _UNSET_MODE:
+                return mode
+        if is_dynamo_compiling():
+            return self._mode
+        mode = self._mode
+        token = self._setter
+        # Only the mode that the block wrote, and that nothing wrote over
+        # since (a module that restores the mode after a block that its
+        # forward left open, say), comes from the block
+        if token is not None and not token.warned and token.open and token.mode is mode:
+            owner = token.thread
+            if owner != threading.get_ident() and owner != getattr(
+                _POOL_CALLER, "ident", None
+            ):
+                token.warned = True
+                warnings.warn(self._warning_what, FutureWarning, stacklevel=3)
+        return mode
+
+    def enter_block(self, mode: Any, default: bool) -> tuple[Any, Any]:
+        """Enters a process-wide block: thread_local unspecified (default) or False.
+
+        Returns what :meth:`exit_block` needs: the previous mode and a token.
+        """
+        if is_dynamo_compiling():
+            # Compiled code sets the process-wide mode, as before. No token:
+            # a new global read would add a guard
+            prev = self.get_mode()
+            self.set_mode(mode)
+            return prev, None
+        prev = _ContextManager.get_mode(self)
+        if self._has_thread_modes and self._local.mode is not _UNSET_MODE:
+            # Inside a thread_local block, the block stays in the thread
+            self._local.mode = mode
+            return prev, None
+        token = self._setter
+        if default:
+            # A block that keeps the mode that no other block set changes
+            # nothing that other threads read
+            if token is not None or (prev is not mode and prev != mode):
+                with self._lock:
+                    token = self._setter = _DefaultBlock(
+                        threading.get_ident(), mode, self._setter
+                    )
+                    self._default_blocks += 1
+                    _OPEN_DEFAULT_BLOCKS[0] += 1
+                    if self._default_blocks == 1:
+                        self.__dict__["get_mode"] = self._watched_get_mode
+            else:
+                token = None
+        elif token is not None:
+            # The mode is no longer the one that a default block set
+            with self._lock:
+                token = self._setter
+                self._setter = None
+            token = (token,)
+        self.set_mode(mode)
+        return prev, token
+
+    def exit_block(self, prev: Any, token: Any) -> None:
+        """Exits a block that :meth:`enter_block` entered."""
+        self.set_mode(prev)
+        if token is None:
+            return
+        with self._lock:
+            if type(token) is tuple:
+                # A thread_local=False block: the default block's mode is back,
+                # unless a default block entered since
+                if self._setter is None:
+                    self._setter = token[0]
+                return
+            token.open = False
+            if self._setter is token:
+                setter = token.prev
+                while setter is not None and not setter.open:
+                    setter = setter.prev
+                self._setter = setter
+            self._default_blocks -= 1
+            _OPEN_DEFAULT_BLOCKS[0] -= 1
+            if not self._default_blocks:
+                self.__dict__.pop("get_mode", None)
+
+    def set_default(self, mode: Any) -> Any:
+        """Sets the process-wide default, which other threads are meant to read.
+
+        Returns the previous mode.
+        """
+        if is_dynamo_compiling():
+            prev = self.get_mode()
+            self.set_mode(mode)
+            return prev
+        prev = _ContextManager.get_mode(self)
+        if self._setter is not None:
+            with self._lock:
+                self._setter = None
+        self.set_mode(mode)
+        return prev
 
     def get_thread_mode(self) -> Any:
         return self._local.mode

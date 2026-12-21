@@ -12,6 +12,7 @@ import platform
 import re
 import sys
 import textwrap
+import threading
 import warnings
 import weakref
 from pathlib import Path
@@ -20,6 +21,7 @@ from typing import Any, Callable
 import numpy as np
 import pytest
 import tensordict.base
+import tensordict.utils
 import torch
 from _utils_internal import is_npu_available, legacy_lazy_mode
 from packaging import version
@@ -5655,6 +5657,69 @@ def _count_compiles(fn, *args):
 
 
 class TestGuardCount:
+    def test_default_blocks_frames_threads(self):
+        # A compiled module called inside many default blocks, a new block
+        # each time, between calls outside of any block, and while another
+        # thread holds a default block, compiles once per mode, as before.
+        prob_mod = Prob(
+            in_keys=["loc", "scale"],
+            out_keys=["sample"],
+            distribution_class=torch.distributions.Normal,
+        )
+        td = TensorDict(loc=torch.zeros(3), scale=torch.ones(3))
+        counter = CompileCounterWithBackend("eager")
+        prob_c = torch.compile(prob_mod, backend=counter, fullgraph=True)
+        prob_c(td.copy())
+        for _ in range(4):
+            with set_interaction_type("random"):
+                prob_c(td.copy())
+            prob_c(td.copy())
+        assert counter.frame_count == 2
+        for _ in range(4):
+            held, release = threading.Event(), threading.Event()
+
+            def hold(held, release):
+                with set_interaction_type("random"):
+                    held.set()
+                    release.wait(10)
+
+            thread = threading.Thread(target=hold, args=(held, release))
+            thread.start()
+            try:
+                assert held.wait(10)
+                prob_c(td.copy())
+            finally:
+                release.set()
+                thread.join(10)
+            assert not thread.is_alive()
+            prob_c(td.copy())
+        assert counter.frame_count == 2
+
+    def test_block_inside_compiled_no_thread_token(self, monkeypatch):
+        # A default block entered inside compiled code sets the process-wide
+        # mode, as before, and opens no block for the warning of other threads.
+        created = []
+
+        class RecordedBlock(tensordict.utils._DefaultBlock):
+            __slots__ = ()
+
+            def __init__(self, *args):
+                created.append(None)
+                super().__init__(*args)
+
+        monkeypatch.setattr(tensordict.utils, "_DefaultBlock", RecordedBlock)
+
+        def fn(x):
+            with set_interaction_type("random"):
+                return x + 1
+
+        counter = CompileCounterWithBackend("eager")
+        torch.compile(fn, backend=counter, fullgraph=True)(torch.zeros(3))
+        assert counter.frame_count == 1
+        assert created == []
+        fn(torch.zeros(3))
+        assert len(created) == 1
+
     @pytest.mark.parametrize("tensor_only", [False, True])
     def test_tc_construction_eager_and_compiled(self, tensor_only):
         @tensorclass(tensor_only=tensor_only)
