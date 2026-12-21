@@ -8785,6 +8785,57 @@ class TestTensorDictParams:
                 if not leaf.is_meta:
                     assert got.data_ptr() == leaf.data_ptr(), key
 
+    @pytest.mark.parametrize("lock", ["lock_", "parent"])
+    @pytest.mark.parametrize("op", ["double", "to_dtype"])
+    def test_apply_locked_reads_threads(self, op, lock, monkeypatch):
+        # A thread that reads a locked TensorDictParams while another thread
+        # converts its module does not leave the old parameters cached: the
+        # conversion pauses inside nn.Module._apply, before it swaps any
+        # parameter, while this thread reads.
+        params = TensorDictParams(
+            TensorDict(
+                w=torch.zeros(3),
+                n={"b": torch.zeros(2)},
+                sub=TensorDictParams(TensorDict(v=torch.zeros(2))),
+            )
+        )
+        if lock == "lock_":
+            params.lock_()
+        parent = TensorDict(p=params).lock_()
+        module = self._parent(params)
+        paused, resume = threading.Event(), threading.Event()
+        get_swap = torch.__future__.get_swap_module_params_on_conversion
+
+        def pause_once():
+            if threading.current_thread() is thread and not paused.is_set():
+                paused.set()
+                resume.wait(10)
+            return get_swap()
+
+        monkeypatch.setattr(
+            torch.__future__, "get_swap_module_params_on_conversion", pause_once
+        )
+        thread = threading.Thread(target=self._convert, args=(module, op))
+        thread.start()
+        try:
+            assert paused.wait(10)
+            assert params.detach()["w"].dtype == torch.float32
+            assert params.dtype == torch.float32
+            assert parent.detach()["p", "w"].dtype == torch.float32
+        finally:
+            resume.set()
+            thread.join(10)
+        assert not thread.is_alive()
+        assert params["w"].dtype == torch.float64
+        assert params.dtype == torch.float64
+        for td, prefix in ((params, ()), (parent, ("p",))):
+            detached = td.detach()
+            for key in (("w",), ("n", "b"), ("sub", "v")):
+                leaf = params[key]
+                got = detached[prefix + key]
+                assert got.dtype == leaf.dtype == torch.float64, key
+                assert got.data_ptr() == leaf.data_ptr(), key
+
     @pytest.mark.parametrize("lock", ["lock_", "content", "parent"])
     @pytest.mark.parametrize(
         "op",
