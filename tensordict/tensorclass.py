@@ -5921,8 +5921,9 @@ def _get(self, key: NestedKey, *args, **kwargs):
 # get_at tries tensordict's one-index reading of a list (#3917) only when the
 # list's first item has one of these types. Other lists, such as lists of ints
 # or bools, or lists that start with a slice, Ellipsis or None, keep torch's
-# reading at no extra cost. A dict, not a frozenset: under torch.compile, one
-# guard checks a dict's keys, where a frozenset gets a guard for each item.
+# reading at no extra cost. A dict, not a frozenset: under torch.compile, a
+# frozenset gets a guard for each item, a dict only for the keys a lookup
+# reads.
 _LIST_ITEM_TYPES = dict.fromkeys((Tensor, list, tuple, range, np.ndarray))
 
 
@@ -5992,10 +5993,17 @@ def _get_at(self, key: NestedKey, *args, **kwargs):
                 and key[0] in td._tensordict
                 and isinstance(td._tensordict[key[0]], Tensor)
             ):
-                try:
-                    return out[(index,)]
-                except Exception:
-                    pass
+                # A slice, Ellipsis or None makes torch read the list as a
+                # tuple of indices, which the one-index reading rejects: keep
+                # torch's reading without trying it.
+                for item in index:
+                    if item is None or item is Ellipsis or type(item) is slice:
+                        break
+                else:
+                    try:
+                        return out[(index,)]
+                    except Exception:
+                        pass
         return None if out is None else out[index]
     except (AttributeError, KeyError):
         if default is NO_DEFAULT:
