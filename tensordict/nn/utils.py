@@ -551,6 +551,12 @@ class _set_dispatch_td_nn_modules(_DecoratorContextManager):
             self._saved_modes.append(
                 _dispatch_tdnn_modules.enter_block(self.mode, self.thread_local is None)
             )
+        elif self.thread_local is None:
+            # The mode stays as it is, but in TensorDict 0.18 the block sets
+            # it for this thread whatever other threads do: count the block
+            self._saved_modes.append(
+                (_NO_RESTORE, _dispatch_tdnn_modules.open_default(self.mode))
+            )
         else:
             self._saved_modes.append(_NO_RESTORE)
 
@@ -560,7 +566,9 @@ class _set_dispatch_td_nn_modules(_DecoratorContextManager):
             _dispatch_tdnn_modules.set_thread_mode(prev)
         elif prev is not _NO_RESTORE:
             prev, block = prev
-            if block is None:
+            if prev is _NO_RESTORE:
+                _dispatch_tdnn_modules.close_default(block)
+            elif block is None:
                 _dispatch_tdnn_modules.set_mode(prev)
             else:
                 _dispatch_tdnn_modules.exit_block(prev, block)
@@ -755,20 +763,21 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
     def set(self):
         """Sets the process-wide default, until :meth:`unset` is called.
 
-        Other threads read this value, also with ``thread_local`` unspecified,
-        and they get no warning. With ``thread_local=True``, the value is set
-        for the calling thread only.
+        Threads outside their own blocks with ``thread_local`` unspecified
+        read this value without a warning, now and in TensorDict 0.18. With
+        ``thread_local=True``, the value is set for the calling thread only.
         """
         if self.thread_local:
             self.__enter__()
         else:
-            self.prev = _composite_lp_aggregate.set_default(self.mode)
+            # As a thread_local=False block that stays open: __exit__ and
+            # unset() restore the mode, as after __enter__
+            self.prev, block = _composite_lp_aggregate.enter_block(self.mode, False)
+            self._block = (block, getattr(self, "_block", None))
 
     def unset(self):
         """Restores the mode that :meth:`set` replaced."""
-        if self.thread_local:
-            return self.__exit__(None, None, None)
-        _composite_lp_aggregate.set_default(self.prev)
+        return self.__exit__(None, None, None)
 
 
 __getattr__ = deprecated_attributes(

@@ -80,7 +80,9 @@ from tensordict.nn.probabilistic import (
 )
 from tensordict.nn.tensorclass_module import InputClass, OutputClass
 from tensordict.nn.utils import (
+    _composite_lp_aggregate,
     _dispatch_td_nn_modules,
+    _dispatch_tdnn_modules,
     _set_dispatch_td_nn_modules,
     composite_lp_aggregate,
     set_composite_lp_aggregate,
@@ -317,17 +319,36 @@ class TestInteractionType:
         (_set_dispatch_td_nn_modules, _dispatch_td_nn_modules, (False, False))
     ]
 
+    class _Seen(list):
+        # The modes that a thread read, and the warnings that it got
+        warnings = 0
+
+    @staticmethod
+    def _counted_read(read, seen):
+        # One read, which records its warnings. Without free threading,
+        # catch_warnings changes the warning state of all threads: the test
+        # holds the other threads still while a thread reads.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            value = read()
+        seen.warnings += sum(
+            issubclass(w.category, FutureWarning)
+            and "TensorDict 0.18" in str(w.message)
+            for w in caught
+        )
+        return value
+
     def _hold_block_in_thread(self, block, read):
         # Opens the block in another thread and keeps it open until released
         in_block, release = threading.Event(), threading.Event()
-        seen = []
+        seen = self._Seen()
 
         def other():
             with block:
-                seen.append(read())
+                seen.append(self._counted_read(read, seen))
                 in_block.set()
                 release.wait(10)
-                seen.append(read())
+                seen.append(self._counted_read(read, seen))
 
         thread = threading.Thread(target=other, name="owner")
         thread.start()
@@ -335,15 +356,16 @@ class TestInteractionType:
         return thread, release, seen
 
     @staticmethod
-    def _read_in_thread(read):
+    def _read_in_thread(read, times=1):
         # Reads the mode in a new thread, which opened no block, and counts
-        # the warnings of the change in TensorDict 0.18 that the read gives
+        # the warnings of the change in TensorDict 0.18 that the reads give
         seen = {}
 
         def reader():
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
-                seen["value"] = read()
+                for _ in range(times):
+                    seen["value"] = read()
             seen["warnings"] = sum(
                 issubclass(w.category, FutureWarning)
                 and "TensorDict 0.18" in str(w.message)
@@ -359,18 +381,19 @@ class TestInteractionType:
     @pytest.mark.parametrize("switch, read, first", _ALL_SWITCHES)
     def test_default_block_read_warns_threads(self, switch, read, first):
         # A thread that reads a mode which another thread's still-open block
-        # set, with thread_local unspecified, gets one FutureWarning per
-        # block; the block's own thread gets none.
+        # set, with thread_local unspecified, gets one FutureWarning however
+        # often it reads; the block's own thread gets none.
         base = read()
         thread, release, seen = self._hold_block_in_thread(switch(first[0]), read)
         try:
+            assert self._read_in_thread(read, times=3) == (first[1], 1)
             assert self._read_in_thread(read) == (first[1], 1)
-            assert self._read_in_thread(read) == (first[1], 0)
         finally:
             release.set()
             thread.join(10)
         assert not thread.is_alive()
         assert seen == [first[1], first[1]]
+        assert seen.warnings == 0
         assert self._read_in_thread(read) == (base, 0)
 
     @pytest.mark.parametrize("thread_local", [False, True])
@@ -479,6 +502,119 @@ class TestInteractionType:
         # process-wide blocks did before: put the default back
         _interaction_type.set_mode(None)
 
+    class _Holder:
+        # A thread that holds a block open and reads the mode when asked, and
+        # counts the warnings of the change in TensorDict 0.18 that it gets
+        def __init__(self, block, read):
+            self.block, self.read = block, read
+            self.ask, self.answered = threading.Event(), threading.Event()
+            self.entered, self.leave = threading.Event(), threading.Event()
+            self.value, self.warnings = None, 0
+            self.thread = threading.Thread(target=self._run)
+            self.thread.start()
+            assert self.entered.wait(10)
+
+        def _run(self):
+            with self.block:
+                self.entered.set()
+                while True:
+                    self.ask.wait(10)
+                    self.ask.clear()
+                    if self.leave.is_set():
+                        break
+                    self.value = TestInteractionType._counted_read(self.read, self)
+                    self.answered.set()
+
+        def read_now(self):
+            self.answered.clear()
+            self.ask.set()
+            assert self.answered.wait(10)
+            return self.value
+
+        def exit(self):
+            self.leave.set()
+            self.ask.set()
+            self.thread.join(10)
+            assert not self.thread.is_alive()
+
+    def test_dispatch_default_blocks_same_mode_threads(self):
+        # Two threads hold _set_dispatch_td_nn_modules(False) blocks, the
+        # second of which keeps the mode: the second reads its own mode
+        # without a warning. Once the first exits, the second reads the
+        # restored mode, which differs from its own: a warning.
+        default = _dispatch_td_nn_modules()
+        a = self._Holder(_set_dispatch_td_nn_modules(not default), lambda: None)
+        b = None
+        try:
+            b = self._Holder(
+                _set_dispatch_td_nn_modules(not default), _dispatch_td_nn_modules
+            )
+            assert b.read_now() is (not default)
+            a.exit()
+            assert b.read_now() is default
+        finally:
+            a.exit()
+            if b is not None:
+                b.exit()
+        assert b.warnings == 1
+        assert _dispatch_tdnn_modules._default_blocks == 0
+        assert _dispatch_td_nn_modules() is default
+
+    @pytest.mark.parametrize("thread_local", [None, False])
+    def test_own_block_exit_back_to_other_thread_mode_threads(self, thread_local):
+        # A thread enters and exits a block of its own while another thread's
+        # default block is open, then reads the other thread's mode, which it
+        # will not read in TensorDict 0.18: a warning.
+        a = self._Holder(set_interaction_type("random"), lambda: None)
+        try:
+
+            def read_after_block():
+                with set_interaction_type("mean", thread_local=thread_local):
+                    pass
+                return interaction_type()
+
+            assert self._read_in_thread(read_after_block) == (
+                InteractionType.RANDOM,
+                1,
+            )
+        finally:
+            a.exit()
+        assert interaction_type() is None
+
+    def test_set_while_default_block_open_threads(self):
+        # .set() while another thread holds a default block: a thread outside
+        # of any block reads the set mode without a warning, the block's thread
+        # reads it with one, since in TensorDict 0.18 it reads its block's.
+        base = composite_lp_aggregate()
+        a = self._Holder(set_composite_lp_aggregate(base), composite_lp_aggregate)
+        setter = set_composite_lp_aggregate(not base)
+        try:
+            setter.set()
+            try:
+                assert self._read_in_thread(composite_lp_aggregate) == (not base, 0)
+                assert a.read_now() is (not base)
+            finally:
+                setter.unset()
+        finally:
+            a.exit()
+        assert a.warnings == 1
+        assert composite_lp_aggregate() is base
+
+    def test_set_and_block_methods_mixed(self):
+        # .set() then __exit__ restores the mode, and __enter__ then unset()
+        # ends the block, as each pair did before.
+        base = composite_lp_aggregate()
+        setter = set_composite_lp_aggregate(not base)
+        setter.set()
+        assert composite_lp_aggregate() is (not base)
+        setter.__exit__(None, None, None)
+        assert composite_lp_aggregate() is base
+        setter.__enter__()
+        assert composite_lp_aggregate() is (not base)
+        setter.unset()
+        assert composite_lp_aggregate() is base
+        assert _composite_lp_aggregate._default_blocks == 0
+
     def test_default_block_back_to_base_no_warning_threads(self):
         # A default block that sets the mode back to the base, while another
         # thread's default block is open: a thread in no block reads the base,
@@ -511,7 +647,7 @@ class TestInteractionType:
         )
         b = None
         try:
-            b, release_b, _ = self._hold_block_in_thread(
+            b, release_b, seen_b = self._hold_block_in_thread(
                 set_interaction_type("mean"), interaction_type
             )
             assert self._read_in_thread(interaction_type) == (
@@ -533,6 +669,10 @@ class TestInteractionType:
             # process-wide blocks did before: put the default back
             _interaction_type.set_mode(None)
         assert interaction_type() is None
+        # The second thread read None after the first thread's exit, while in
+        # TensorDict 0.18 it reads its own block's mode: it was warned
+        assert seen_b == [InteractionType.MEAN, None]
+        assert seen_b.warnings == 1
 
     def test_explicit_block_inside_default_block_threads(self):
         # A thread_local=False block, entered while another thread's default

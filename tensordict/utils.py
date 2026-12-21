@@ -4670,7 +4670,12 @@ class _ThreadMode(threading.local):
     # reads never miss the attribute (a miss costs an AttributeError)
     def __init__(self):
         self.mode = _UNSET_MODE
-        # True while a _ContextManager block writes the mode
+        # The modes of this thread's open blocks with thread_local
+        # unspecified, newest last: what the thread reads in TensorDict 0.18
+        self.stack = []
+        # Whether this thread was warned about this manager
+        self.warned = False
+        # True while a block method writes the mode through set_mode
         self.in_block = False
 
 
@@ -4678,24 +4683,12 @@ class _ThreadMode(threading.local):
 _CONTEXT_MANAGERS: weakref.WeakSet[_ContextManager] = weakref.WeakSet()
 
 
-class _ThreadKey(threading.local):
-    # A key per thread, which a new thread does not share with a finished one
-    # (as it can share its ident), read without a call. In a worker of
-    # tensordict's own thread pools, caller is the key of the thread that
-    # submitted the task: the worker reads that thread's modes.
-    def __init__(self):
-        self.key = object()
-        self.caller = None
+# The managers of the tensordict.nn modes, which tensordict's thread pools
+# pass on to their workers
+_MODE_MANAGERS: list[_ContextManager] = []
 
-
-_THREAD = _ThreadKey()
-
-# Open default blocks over all managers, so that pools wrap tasks only then
-_OPEN_DEFAULT_BLOCKS = [0]
-
-# The warning of a read whose value will differ starting with TensorDict 0.18,
-# because of another thread's blocks. The text names no thread, so that Python
-# shows it once per call site.
+# The warning of a read whose value will differ starting with TensorDict 0.18.
+# The text names no thread, so that Python shows it once per call site.
 _THREAD_LOCAL_WARNING = (
     "This thread read the {what} that another thread set, and that differs from "
     "the one this thread will read with the same code in TensorDict 0.18. A "
@@ -4707,61 +4700,53 @@ _THREAD_LOCAL_WARNING = (
 )
 
 
-class _DefaultBlock:
-    # An open block that left thread_local unspecified: its thread, and the
-    # mode that the thread will read in TensorDict 0.18 while the block is open
-    __slots__ = ("thread", "mode", "warned")
+def _pass_modes_to_pool(fn: Callable) -> Callable:
+    # A pool task reads the modes of the thread that submitted it, as it will
+    # in TensorDict 0.18: the worker gets a copy of the caller's stacks.
+    # Cheap when no block is open: the function is returned as is.
+    for manager in _MODE_MANAGERS:
+        if manager._default_blocks:
+            break
+    else:
+        return fn
+    if is_dynamo_compiling():
+        return fn
+    stacks = [(manager, list(manager._local.stack)) for manager in _MODE_MANAGERS]
 
-    def __init__(self, thread: object, mode: Any) -> None:
-        self.thread = thread
-        self.mode = mode
-        self.warned = False
-
-
-def _run_for_caller(fn: Callable, caller: object) -> Callable:
-    # A pool task reads the modes of the thread that submitted it
     def run(*args: Any, **kwargs: Any) -> Any:
-        local = _THREAD
-        prev = local.caller
-        local.caller = caller
+        saved = []
+        for manager, stack in stacks:
+            local = manager._local
+            saved.append(local.stack)
+            local.stack = list(stack)
         try:
             return fn(*args, **kwargs)
         finally:
-            local.caller = prev
+            for (manager, _), stack in zip(stacks, saved):
+                manager._local.stack = stack
 
     return run
-
-
-def _pass_modes_to_pool(fn: Callable) -> Callable:
-    # Cheap when no default block is open: the function is returned as is
-    if _OPEN_DEFAULT_BLOCKS[0] and not is_dynamo_compiling():
-        return _run_for_caller(fn, _THREAD.key)
-    return fn
-
-
-def _same_mode(a: Any, b: Any) -> bool:
-    return a is b or a == b
 
 
 class _ContextManager:
     # Reading or writing one attribute is atomic, so no lock is needed: the
     # mode is read on every call of a tensordict.nn module.
     #
-    # While blocks with thread_local unspecified ("default blocks") are open,
-    # eager reads and writes also keep the model of TensorDict 0.18, where
-    # such blocks apply to their own thread: the open blocks, newest last,
-    # each with the mode its thread will read; the base, which is the mode
-    # that explicit blocks, .set() and writes outside default blocks give;
-    # and the thread that wrote the mode last. A read warns when it gets a
-    # mode that another thread wrote and that differs from the model's.
+    # Blocks with thread_local unspecified ("default blocks") apply to the
+    # whole process, and will apply to their own thread in TensorDict 0.18.
+    # To warn about reads that 0.18 will change, the manager also keeps, in
+    # eager code, the mode of 0.18: _base_mode, the process-wide mode that all
+    # writes but default blocks give, and each thread's stack of its own
+    # default blocks' modes. A thread reads in 0.18 the top of its stack, else
+    # _base_mode. A write that is not a default block's goes, as set_mode will
+    # do in 0.18, to the top of the writing thread's stack if it has one, else
+    # to _base_mode.
     def __init__(self, default=None, *, what: str = "mode", setter: str = ""):
         self._mode: Any | None = default
+        self._base_mode: Any | None = default
+        # The open default blocks of all threads, counted under the lock
+        self._default_blocks = 0
         self._warning_what = _THREAD_LOCAL_WARNING.format(what=what, setter=setter)
-        # The open default blocks, as a tuple that writers replace
-        self._default_blocks: tuple[_DefaultBlock, ...] = ()
-        self._base: Any = default
-        # The _THREAD.key of the thread that wrote the mode last
-        self._last_writer: object | None = None
         self._local = _ThreadMode()
         # Until a thread sets its own mode, reads skip the slower per-thread slot
         self._has_thread_modes = False
@@ -4770,6 +4755,8 @@ class _ContextManager:
         self._own_blocks = 0
         self._lock = threading.Lock()
         _CONTEXT_MANAGERS.add(self)
+        if setter:
+            _MODE_MANAGERS.append(self)
 
     def get_mode(self) -> Any | None:
         if self._has_thread_modes:
@@ -4786,76 +4773,77 @@ class _ContextManager:
         # In a thread that set its own mode, a change stays in that thread
         if self._has_thread_modes and self._local.mode is not _UNSET_MODE:
             self._local.mode = type
-        else:
-            self._mode = type
-            if (
-                not is_dynamo_compiling()
-                and self._default_blocks
-                and not self._local.in_block
-            ):
-                # A write outside the methods below, a module that restores
-                # the mode, say
-                self._model_write(type)
+            return
+        self._mode = type
+        if not is_dynamo_compiling() and not self._local.in_block:
+            self._write_base(type)
 
     def peek_mode(self) -> Any | None:
-        """Returns the mode as :meth:`get_mode` does, without the check of who set it."""
+        """Returns the mode as :meth:`get_mode` does, without the check against TensorDict 0.18."""
         if self._has_thread_modes:
             mode = self._local.mode
             if mode is not _UNSET_MODE:
                 return mode
         return self._mode
 
-    def _own_block(self, blocks: tuple, thread: object) -> _DefaultBlock | None:
-        for block in reversed(blocks):
-            if block.thread is thread:
-                return block
-        return None
+    def _write(self, mode: Any) -> None:
+        # set_mode, without the change to the mode of 0.18, which the block
+        # methods below make themselves
+        local = self._local
+        local.in_block = True
+        try:
+            self.set_mode(mode)
+        finally:
+            local.in_block = False
 
-    def _model_write(self, mode: Any) -> tuple[_DefaultBlock | None, Any]:
-        # A write that is not a default block's: in 0.18 it goes to the
-        # writing thread's newest default block, else to the base. Returns
-        # what it replaced, so that a block's exit can put it back.
-        thread = _THREAD.key
-        self._last_writer = thread
-        target = self._own_block(self._default_blocks, thread)
-        if target is not None:
-            old = target.mode
-            target.mode = mode
+    def _write_base(self, mode: Any) -> Any:
+        # A write in this thread that is not a default block's, as it will be
+        # in 0.18. Returns the mode of 0.18 that this thread read before.
+        stack = self._local.stack
+        if stack:
+            prev = stack[-1]
+            stack[-1] = mode
         else:
-            old = self._base
-            self._base = mode
-        return target, old
+            prev = self._base_mode
+            self._base_mode = mode
+        return prev
 
     def _get_mode_watched(self) -> Any | None:
         mode = self._mode
-        blocks = self._default_blocks
-        if not blocks:
-            return mode
-        local = _THREAD
-        thread = local.key
-        writer = self._last_writer
-        caller = local.caller
-        if writer is thread or (caller is not None and writer is caller):
-            return mode
-        own = self._own_block(blocks, thread)
-        if own is None and caller is not None:
-            own = self._own_block(blocks, caller)
-        expected = own.mode if own is not None else self._base
-        if _same_mode(mode, expected):
-            return mode
-        # Once per block: the other thread's block that set this mode, else
-        # the reader's own block, else the newest one
-        culprit = None
-        for block in reversed(blocks):
-            if block.thread is not thread and _same_mode(block.mode, mode):
-                culprit = block
-                break
-        if culprit is None:
-            culprit = own if own is not None else blocks[-1]
-        if not culprit.warned:
-            culprit.warned = True
+        local = self._local
+        stack = local.stack
+        expected = stack[-1] if stack else self._base_mode
+        if mode is not expected and mode != expected and not local.warned:
+            local.warned = True
             warnings.warn(self._warning_what, FutureWarning, stacklevel=4)
         return mode
+
+    def open_default(self, mode: Any) -> int | None:
+        """Counts a default block of this thread that sets ``mode``, without writing it.
+
+        Returns the token that :meth:`close_default` takes.
+        """
+        if self._has_thread_modes and self._local.mode is not _UNSET_MODE:
+            # Inside a thread_local block, the block stays in the thread
+            return None
+        stack = self._local.stack
+        with self._lock:
+            self._default_blocks += 1
+        stack.append(mode)
+        return len(stack)
+
+    def close_default(self, token: int | None) -> None:
+        """Ends the default block that :meth:`open_default` counted, without writing the mode."""
+        if token is None:
+            return
+        stack = self._local.stack
+        # The blocks that this one left open end with it, as they will in 0.18
+        closed = len(stack) - token + 1
+        if closed <= 0:
+            return
+        del stack[token - 1 :]
+        with self._lock:
+            self._default_blocks -= closed
 
     def enter_block(self, mode: Any, default: bool) -> tuple[Any, Any]:
         """Enters a process-wide block: thread_local unspecified (default) or False.
@@ -4870,27 +4858,14 @@ class _ContextManager:
         if self._has_thread_modes and self._local.mode is not _UNSET_MODE:
             # Inside a thread_local block, the block stays in the thread
             prev = self._local.mode
-            self._local.mode = mode
+            self.set_mode(mode)
             return prev, None
         prev = self._mode
-        token = None
-        with self._lock:
-            blocks = self._default_blocks
-            if default:
-                # A block that keeps the mode while no other default block is
-                # open changes nothing that other threads read
-                if blocks or not _same_mode(prev, mode):
-                    if not blocks:
-                        self._base = prev
-                    token = _DefaultBlock(_THREAD.key, mode)
-                    self._default_blocks = (*blocks, token)
-                    self._last_writer = token.thread
-                    _OPEN_DEFAULT_BLOCKS[0] += 1
-            elif blocks:
-                token = self._model_write(mode)
-            else:
-                token = (None, prev)
-        self._set_mode_in_block(mode)
+        if default:
+            token = self.open_default(mode)
+        else:
+            token = (self._write_base(mode),)
+        self._write(mode)
         return prev, token
 
     def exit_block(self, prev: Any, token: Any) -> None:
@@ -4898,54 +4873,11 @@ class _ContextManager:
         if token is None:
             self.set_mode(prev)
             return
-        with self._lock:
-            blocks = self._default_blocks
-            if type(token) is tuple:
-                # A thread_local=False block: what it wrote goes back
-                if blocks:
-                    target, old = token
-                    if target is None:
-                        self._base = old
-                    elif target in blocks:
-                        target.mode = old
-                    self._last_writer = _THREAD.key
-            elif token in blocks:
-                # In 0.18 the block restores its thread's mode from before
-                # it: the newer blocks of the same thread, left open, end too
-                i = blocks.index(token)
-                kept = blocks[:i] + tuple(
-                    b for b in blocks[i + 1 :] if b.thread is not token.thread
-                )
-                _OPEN_DEFAULT_BLOCKS[0] -= len(blocks) - len(kept)
-                self._default_blocks = kept
-                self._last_writer = token.thread
-        self._set_mode_in_block(prev)
-
-    def _set_mode_in_block(self, mode: Any) -> None:
-        # set_mode, which the methods above have modeled already
-        local = self._local
-        local.in_block = True
-        try:
-            self.set_mode(mode)
-        finally:
-            local.in_block = False
-
-    def set_default(self, mode: Any) -> Any:
-        """Sets the process-wide default, which other threads are meant to read.
-
-        Returns the previous mode.
-        """
-        if is_dynamo_compiling():
-            prev = self.get_mode()
-            self.set_mode(mode)
-            return prev
-        prev = self.peek_mode()
-        if self._default_blocks:
-            with self._lock:
-                self._base = mode
-                self._last_writer = _THREAD.key
-        self._set_mode_in_block(mode)
-        return prev
+        if type(token) is tuple:
+            self._write_base(token[0])
+        else:
+            self.close_default(token)
+        self._write(prev)
 
     def get_thread_mode(self) -> Any:
         return self._local.mode
@@ -4967,6 +4899,8 @@ def _reset_context_manager_locks_after_fork() -> None:
     # child, which would otherwise wait for it at its next internal block.
     for manager in list(_CONTEXT_MANAGERS):
         manager._lock = threading.Lock()
+        # Only the forking thread's default blocks are open in the child
+        manager._default_blocks = len(manager._local.stack)
 
 
 if hasattr(os, "register_at_fork"):  # not available on Windows, which cannot fork

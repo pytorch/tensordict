@@ -5697,17 +5697,17 @@ class TestGuardCount:
 
     def test_block_inside_compiled_no_thread_token(self, monkeypatch):
         # A default block entered inside compiled code sets the process-wide
-        # mode, as before, and opens no block for the warning of other threads.
-        created = []
+        # mode, as before, and is not counted for the warning of other threads.
+        opened = []
+        open_default = tensordict.utils._ContextManager.open_default
 
-        class RecordedBlock(tensordict.utils._DefaultBlock):
-            __slots__ = ()
+        def recorded_open_default(self, mode):
+            opened.append(mode)
+            return open_default(self, mode)
 
-            def __init__(self, *args):
-                created.append(None)
-                super().__init__(*args)
-
-        monkeypatch.setattr(tensordict.utils, "_DefaultBlock", RecordedBlock)
+        monkeypatch.setattr(
+            tensordict.utils._ContextManager, "open_default", recorded_open_default
+        )
 
         def fn(x):
             with set_interaction_type("random"):
@@ -5716,9 +5716,9 @@ class TestGuardCount:
         counter = CompileCounterWithBackend("eager")
         torch.compile(fn, backend=counter, fullgraph=True)(torch.zeros(3))
         assert counter.frame_count == 1
-        assert created == []
+        assert opened == []
         fn(torch.zeros(3))
-        assert len(created) == 1
+        assert len(opened) == 1
 
     @pytest.mark.parametrize("tensor_only", [False, True])
     def test_tc_construction_eager_and_compiled(self, tensor_only):
