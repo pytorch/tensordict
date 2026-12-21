@@ -6,6 +6,7 @@
 import multiprocessing
 import os
 import sys
+import sysconfig
 
 import pytest
 import torch
@@ -19,41 +20,44 @@ except Exception:
 # declared free-threading support switches the GIL on, and every later test of
 # the process then runs with the GIL. The free-threaded CI jobs set
 # TD_CHECK_GIL=1 to fail the run when that happens.
-_check_gil = os.environ.get("TD_CHECK_GIL") == "1"
-if _check_gil:
-    # Imported here, so that a run without the check imports nothing more.
-    import sysconfig
-
-    _check_gil = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
-_gil_checked_at_start = False
-
-
-def _fail_if_gil_on(message):
-    global _check_gil
-    if _check_gil and sys._is_gil_enabled():
-        # The GIL stays on: report it once per process.
-        _check_gil = False
-        pytest.fail(message, pytrace=False)
+_check_gil = os.environ.get("TD_CHECK_GIL") == "1" and bool(
+    sysconfig.get_config_var("Py_GIL_DISABLED")
+)
+# Whether the GIL was on before the first test ran, and the test that is failed
+# for it: once, and again when that test is run again (pytest-rerunfailures),
+# so that a rerun cannot hide it.
+_gil_on_at_start = None
+_gil_blamed = None
 
 
 def pytest_runtest_setup(item):
-    global _gil_checked_at_start
-    if not _gil_checked_at_start:
-        _gil_checked_at_start = True
-        _fail_if_gil_on(
-            "The GIL was on before the first test of this process: PYTHON_GIL=1 "
-            "is set, or a module imported at startup or while collecting the "
-            "tests switched it on."
-        )
+    global _gil_on_at_start
+    if _check_gil and _gil_on_at_start is None:
+        _gil_on_at_start = sys._is_gil_enabled()
 
 
 @pytest.hookimpl(trylast=True)
 def pytest_runtest_teardown(item, nextitem):
-    _fail_if_gil_on(
-        f"The GIL switched on during {item.nodeid}: a module it imported has "
-        "not declared free-threading support, and the later tests of this "
-        "process run with the GIL."
-    )
+    global _gil_blamed
+    if not _check_gil or not sys._is_gil_enabled():
+        return
+    if _gil_blamed is None:
+        _gil_blamed = item.nodeid
+    if _gil_blamed != item.nodeid:
+        return
+    if _gil_on_at_start:
+        message = (
+            "The GIL was on before the first test of this process: PYTHON_GIL=1 "
+            "is set, or a module imported at startup or while collecting the "
+            "tests switched it on."
+        )
+    else:
+        message = (
+            f"The GIL switched on during {item.nodeid}: a module it imported has "
+            "not declared free-threading support, and the later tests of this "
+            "process run with the GIL."
+        )
+    pytest.fail(message, pytrace=False)
 
 
 def pytest_addoption(parser):
