@@ -5961,45 +5961,43 @@ def _get_at(self, key: NestedKey, *args, **kwargs):
             # This return comes first: a warning that torch raises here costs
             # more the further its line is from the top of the function.
             return None if out is None else out[index]
-        if (
-            not kwargs
-            and not is_dynamo_compiling()
-            and not key[1:]
-            and key[0] in type(self).__dataclass_fields__
-            and not type(self)._is_non_tensor
-            and (
-                type(out) is Tensor
-                or type(out) is Parameter
-                or (isinstance(out, Tensor) and not _is_unbatched(out))
-            )
-            and out.is_cpu
-            and self._tensordict.batch_size
-        ):
-            # tensordict reads a bare list as one index, as
-            # TensorDictBase.get_at does (#1940), where torch reads a list
-            # that holds a tensor or a list as a tuple of indices
-            # (deprecated). Where that reading fails, as for a list with a
-            # slice, keep torch's (#3917). Properties, nested keys, an
-            # UnbatchedTensor, a 0-d batch, which obj[index] rejects, and
-            # tensors off the CPU keep torch's reading. So do entries stored
-            # as non-tensor data (#3918): the stored entry is read without
-            # get, which would stack a lazy stack again, and stores that
-            # can't be read that way keep torch's reading too.
-            td = self._tensordict
-            if type(td) is LazyStackedTensorDict and td.tensordicts:
-                td = td.tensordicts[0]
+        if not kwargs and not is_dynamo_compiling():
+            for item in index:
+                if item is None or item is Ellipsis or type(item) is slice:
+                    # A slice, Ellipsis or None makes torch read the list as a
+                    # tuple of indices, which the one-index reading rejects:
+                    # keep torch's reading without trying it.
+                    return None if out is None else out[index]
             if (
-                type(td) is TensorDict
-                and key[0] in td._tensordict
-                and isinstance(td._tensordict[key[0]], Tensor)
+                not key[1:]
+                and key[0] in type(self).__dataclass_fields__
+                and not type(self)._is_non_tensor
+                and (
+                    type(out) is Tensor
+                    or type(out) is Parameter
+                    or (isinstance(out, Tensor) and not _is_unbatched(out))
+                )
+                and out.is_cpu
+                and self._tensordict.batch_size
             ):
-                # A slice, Ellipsis or None makes torch read the list as a
-                # tuple of indices, which the one-index reading rejects: keep
-                # torch's reading without trying it.
-                for item in index:
-                    if item is None or item is Ellipsis or type(item) is slice:
-                        break
-                else:
+                # tensordict reads a bare list as one index, as
+                # TensorDictBase.get_at does (#1940), where torch reads a list
+                # that holds a tensor or a list as a tuple of indices
+                # (deprecated). Where that reading fails, keep torch's
+                # (#3917). Properties, nested keys, an UnbatchedTensor, a 0-d
+                # batch, which obj[index] rejects, and tensors off the CPU keep
+                # torch's reading. So do entries stored as non-tensor data
+                # (#3918): the stored entry is read without get, which would
+                # stack a lazy stack again, and stores that can't be read that
+                # way keep torch's reading too.
+                td = self._tensordict
+                if type(td) is LazyStackedTensorDict and td.tensordicts:
+                    td = td.tensordicts[0]
+                if (
+                    type(td) is TensorDict
+                    and key[0] in td._tensordict
+                    and isinstance(td._tensordict[key[0]], Tensor)
+                ):
                     try:
                         return out[(index,)]
                     except Exception:
