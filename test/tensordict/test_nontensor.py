@@ -15,6 +15,7 @@ import operator
 import os
 import pickle
 import re
+import signal
 import sys
 import threading
 import warnings
@@ -4565,18 +4566,80 @@ class TestNonTensorData:
 
 class TestMetaData:
     def test_typed_metadata_cache_miss(self, monkeypatch):
-        module = sys.modules[MetaData.__module__]
-        race = LockContention(monkeypatch, module, "_TYPED_METADATA_LOCK")
+        race = LockContention(
+            monkeypatch, sys.modules["tensordict.base"], "_REGISTRATION_LOCK"
+        )
+
+        class Payload:
+            pass
+
+        misses = []
 
         class Cache(dict):
+            # Pause the first lookup where it reads the cache a second time,
+            # inside the lock, or where a lookup without a lock reads it.
             def __contains__(self, key):
                 found = super().__contains__(key)
-                race.pause()
+                if not found:
+                    race.pause()
                 return found
 
+            def get(self, key, default=None):
+                value = super().get(key, default)
+                if value is None:
+                    misses.append(key)
+                    if len(misses) == 2:
+                        race.pause()
+                return value
+
         monkeypatch.setattr(MetaData, "_typed_class_cache", Cache())
-        first, second = race.run(lambda: MetaData[int], lambda: MetaData[int])
-        assert first is second is MetaData[int]
+        first, second = race.run(lambda: MetaData[Payload], lambda: MetaData[Payload])
+        assert first is second is MetaData[Payload]
+
+    @pytest.mark.skipif(
+        sys.platform != "linux", reason="forks a process that runs other threads"
+    )
+    def test_typed_metadata_after_fork(self):
+        # After a fork while another thread holds the registration lock, the
+        # child's next MetaData[T], cached or new, must not wait for that
+        # thread, which does not exist in the child.
+        base = sys.modules["tensordict.base"]
+
+        class Payload:
+            pass
+
+        MetaData[int](0)  # caches MetaData[int] before the fork
+        held, release = threading.Event(), threading.Event()
+
+        def hold():
+            with base._REGISTRATION_LOCK:
+                held.set()
+                release.wait(30)
+
+        thread = threading.Thread(target=hold)
+        thread.start()
+        try:
+            assert held.wait(30)
+            with warnings.catch_warnings():
+                # Python 3.12+ warns that fork() in a process with threads may
+                # deadlock in the child: the case this test checks
+                warnings.simplefilter("ignore", DeprecationWarning)
+                pid = os.fork()
+            if pid == 0:
+                code = 1
+                try:
+                    # the child is killed, instead of hanging, if it waits
+                    signal.alarm(10)
+                    MetaData[int](0)
+                    MetaData[Payload](Payload())
+                    code = 0
+                finally:
+                    os._exit(code)
+        finally:
+            release.set()
+            thread.join()
+        _, status = os.waitpid(pid, 0)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
 
     def test_concurrent_typed_metadata(self):
         class Payload:

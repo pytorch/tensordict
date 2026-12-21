@@ -24,7 +24,6 @@ import os
 import pickle
 import shutil
 import sys
-import threading
 import warnings
 import weakref
 from collections.abc import Iterable, Iterator, Mapping
@@ -8059,9 +8058,6 @@ def _reconstruct_typed_metadata(item, data, state):
     return instance
 
 
-_TYPED_METADATA_LOCK = threading.RLock()
-
-
 class _MetaDataMeta(_TensorClassMeta):
     def __new__(
         mcs,
@@ -8089,10 +8085,17 @@ class _MetaDataMeta(_TensorClassMeta):
             # Only allow type specification on the base MetaData class
             raise TypeError(f"Cannot specify type for {cls.__name__}")
 
-        with _TYPED_METADATA_LOCK:
-            if item not in cls._typed_class_cache:
-                cls._typed_class_cache[item] = cls._make_typed_class(item)
-            return cls._typed_class_cache[item]
+        # A cached type needs no lock. A new one is built under the
+        # registration lock, which a forked child gets afresh, and the cache is
+        # read again there, so that threads share one class per type.
+        cache = cls._typed_class_cache
+        typed = cache.get(item)
+        if typed is None:
+            with _td_base._REGISTRATION_LOCK:
+                typed = cache.get(item)
+                if typed is None:
+                    typed = cache[item] = cls._make_typed_class(item)
+        return typed
 
     def _make_typed_class(cls, item):
         # Create a new class that validates the data type
