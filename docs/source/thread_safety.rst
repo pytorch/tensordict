@@ -97,23 +97,25 @@ the modules. Each takes a ``thread_local`` argument:
 - ``thread_local=False``: the block applies to all threads while it lasts.
 - Unspecified (the default): the block applies to all threads, as with
   ``False``. Starting with TensorDict 0.18, the default will change to
-  ``thread_local=True``. Until then, a thread that reads a mode which another
-  thread set, and which differs from the mode it will read with the same code
-  in TensorDict 0.18, gets a :class:`FutureWarning`, once per block. In 0.18, a
-  thread reads the mode of its own newest open block, else the mode that
-  ``thread_local=False`` blocks and ``.set()`` give. To keep a block
-  process-wide, pass ``thread_local=False``; to get the new behavior now,
-  pass ``thread_local=True``.
+  ``thread_local=True``. Until then, a thread that reads a mode which differs
+  from the mode it will read with the same code in TensorDict 0.18 gets a
+  :class:`FutureWarning`, once per thread and mode. In 0.18, a thread reads
+  the mode of its own newest open block, else the process-wide mode that
+  ``thread_local=False`` blocks and ``.set()`` give; inside its own block,
+  such a write changes its own mode, as in a ``thread_local=True`` block
+  today. To keep a block process-wide, pass ``thread_local=False``; to get the
+  new behavior now, pass ``thread_local=True``.
 
 So two threads that hold blocks with the same mode, or a thread that reads
-the mode it will read in 0.18 anyway, get no warning. Neither do the blocks
-that tensordict enters inside its own calls, which apply to the calling
-thread only.
+the mode it will read in 0.18 anyway, get no warning. A thread does get one
+when it reads a mode that blocks exiting out of order across threads left
+behind, if 0.18 gives it another one. The blocks that tensordict enters
+inside its own calls apply to the calling thread only, and do not warn.
 
 :meth:`set_composite_lp_aggregate.set() <tensordict.nn.set_composite_lp_aggregate.set>`
-sets the process-wide default, which all threads read without a warning, now
-and after TensorDict 0.18. Call it once, before you start threads, for
-example right after the imports.
+sets the process-wide default, which threads outside their own default blocks
+read without a warning, now and after TensorDict 0.18. Call it once, before
+you start threads, for example right after the imports.
 
 A thread started inside a ``thread_local=True`` block reads the process-wide
 mode, not the block's; a thread started inside any other block reads the

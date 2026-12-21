@@ -262,7 +262,7 @@ class set_skip_existing(_DecoratorContextManager):
             the whole process, as with ``False``, and a thread that reads it
             while the block is open in another thread, and that will read
             another mode in TensorDict 0.18, gets a :class:`FutureWarning`, once
-            per block. Starting with TensorDict 0.18, the default will change to
+            per thread. Starting with TensorDict 0.18, the default will change to
             ``True``. See :ref:`thread-safety-modes`. Defaults to ``None``.
 
     Raises:
@@ -535,7 +535,7 @@ class _set_dispatch_td_nn_modules(_DecoratorContextManager):
             the whole process, as with ``False``, and a thread that reads it
             while the block is open in another thread, and that will read
             another mode in TensorDict 0.18, gets a :class:`FutureWarning`, once
-            per block. Starting with TensorDict 0.18, the default will change to
+            per thread. Starting with TensorDict 0.18, the default will change to
             ``True``. Defaults to ``None``.
     """
 
@@ -704,7 +704,7 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
             the whole process, as with ``False``, and a thread that reads it
             while the block is open in another thread, and that will read
             another mode in TensorDict 0.18, gets a :class:`FutureWarning`, once
-            per block. Starting with TensorDict 0.18, the default will change to
+            per thread. Starting with TensorDict 0.18, the default will change to
             ``True``. See :ref:`thread-safety-modes`. Defaults to ``None``.
 
     .. note:: Threads. The mode is process-wide by default, and is meant to
