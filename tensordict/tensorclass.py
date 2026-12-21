@@ -1743,13 +1743,28 @@ def _tensorclass(
 
     if not tensor_only and not shadow:
         params = cls.__dict__["__dataclass_params__"]
+        # Through super(), the class's own __setattr__ reaches
+        # object.__setattr__ when no tensorclass __setattr__ follows it in the
+        # MRO, as in a @tensorclass, and the fields miss the TensorDict (#3947).
+        # Only a __setattr__ that calls super().__setattr__ gets _FieldSetter,
+        # which makes field reads slower.
+        setattr_code = getattr(cls.__dict__.get("__setattr__"), "__code__", None)
+        getter_cls = (
+            _FieldSetter
+            if not frozen
+            and setattr_code is not None
+            and {"super", "__setattr__"} <= set(setattr_code.co_names)
+            and not any(
+                vars(base).get("__setattr__") in (_setattr, _setattr_tensor_only)
+                for base in cls.__mro__[1:]
+            )
+            else _FieldGetter
+        )
         for field in dataclasses.fields(cls):
             setattr(
                 cls,
                 field.name,
-                _FieldGetter(
-                    field.name, _is_non_tensor and field.name == "data", params
-                ),
+                getter_cls(field.name, _is_non_tensor and field.name == "data", params),
             )
 
     if tensor_only:
@@ -3949,6 +3964,65 @@ class _FieldGetter:
                 else out.tolist(as_linked_list=True)
             )
         return out
+
+
+# The field descriptor of a class whose own __setattr__ ends at
+# object.__setattr__, as a super().__setattr__ in a @tensorclass does (#3947).
+# It sends that write to the TensorDict, as _setattr does. A value in the
+# instance __dict__ (written there directly, or before the TensorDict exists)
+# still comes first, as with _FieldGetter.
+class _FieldSetter(_FieldGetter):
+    __slots__ = ()
+
+    def __get__(self, obj, objtype=None):
+        # _FieldGetter.__get__ after the instance __dict__, inlined: a field
+        # read costs no more frames than with _FieldGetter
+        if obj is None:
+            return _FieldGetter.__get__(self, obj, objtype)
+        name = self._name
+        __dict__ = obj.__dict__
+        if name in __dict__:
+            return __dict__[name]
+        _non_tensordict = obj._non_tensordict
+        td = obj._tensordict
+        if _non_tensordict and name in _non_tensordict and name not in td.keys():
+            out = _non_tensordict[name]
+            if self._check_shared and (td._is_shared or td._is_memmap):
+                return _from_shared_nontensor(out)
+            return out
+        if type(td) is TensorDict:
+            out = td._tensordict.get(name, _UNSET)
+        else:
+            out = td._get_str(name, _UNSET)
+            if out is _UNSET and is_compiling() and name in td.keys():
+                out = td._get_str(name, None)
+            if out is _UNSET:
+                out = _partial_field(td, name)
+        if out is _UNSET:
+            return None
+        if is_non_tensor(out):
+            return (
+                out.data
+                if not isinstance(out, NonTensorStack)
+                else out.tolist(as_linked_list=True)
+            )
+        return out
+
+    def __set__(self, obj, value):
+        __dict__ = obj.__dict__
+        if "_tensordict" not in __dict__ or "_non_tensordict" not in __dict__:
+            # as object.__setattr__ would
+            __dict__[self._name] = value
+        else:
+            _setattr(obj, self._name, value)
+
+    def __delete__(self, obj):
+        __dict__ = obj.__dict__
+        if self._name in __dict__:
+            # as object.__delattr__ would
+            del __dict__[self._name]
+        else:
+            _delattr(obj, self._name)
 
 
 SET_ATTRIBUTES = (

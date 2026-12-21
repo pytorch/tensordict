@@ -2870,6 +2870,35 @@ class _SetattrProperty(_SetattrPropertyBase):
         self.set("x", value * 2)
 
 
+# The classes of TestSubClassing.test_decorator_setattr_super_setattr (#3947),
+# at module level so that they pickle
+@tensorclass
+class _DecoratedSetattrSuper:
+    x: torch.Tensor
+    s: str = "a"
+
+    def __setattr__(self, key, value):
+        super().__setattr__(key, value)
+
+
+@tensorclass
+class _DecoratedSetattrTransform:
+    x: torch.Tensor
+
+    def __setattr__(self, key, value):
+        if key == "x":
+            value = value + 1
+        super().__setattr__(key, value)
+
+
+@tensorclass
+class _DecoratedSetattrDict:
+    x: torch.Tensor
+
+    def __setattr__(self, key, value):
+        self.__dict__[key] = value
+
+
 @pytest.mark.parametrize("form", ["subclass", "decorator"])
 def test_tensorclass_keeps_its_docstring(form):
     # A tensorclass keeps its own docstring (help(), IDEs and the API docs
@@ -12310,6 +12339,69 @@ class TestSubClassing:
         assert obj.s == "s"
         obj.s = "u"
         assert obj.s == "u"
+
+    def test_decorator_setattr_super_setattr(self, tmp_path):
+        # #3947: in a @tensorclass, super().__setattr__ is object.__setattr__,
+        # which stored the fields in the instance __dict__ and not in the
+        # tensordict, so keys() was empty and clone(), memmap() and pickle
+        # lost them.
+        x = torch.arange(3.0)
+        obj = _DecoratedSetattrSuper(x=x, batch_size=[3])
+        assert set(obj.keys()) == {"x", "s"}
+        assert not {"x", "s"} & set(vars(obj))
+        obj.x = x + 1
+        obj.s = "b"
+        assert set(obj.keys()) == {"x", "s"}
+        assert not {"x", "s"} & set(vars(obj))
+        assert (obj._tensordict["x"] == x + 1).all()
+        for other in (
+            obj.clone(),
+            obj[:2],
+            pickle.loads(pickle.dumps(obj)),
+            copy.deepcopy(obj),
+        ):
+            assert type(other) is _DecoratedSetattrSuper
+            assert (other.x == (x + 1)[: other.batch_size[0]]).all()
+            assert other.s == "b"
+        memmapped = obj.memmap(tmp_path)
+        loaded = TensorDict.load_memmap(tmp_path)
+        for other in (memmapped, loaded):
+            assert type(other) is _DecoratedSetattrSuper
+            assert (other.x == x + 1).all()
+            assert other.s == "b"
+
+        # a __setattr__ that changes the value first
+        transformed = _DecoratedSetattrTransform(x=x, batch_size=[3])
+        assert (transformed.clone().x == x + 1).all()
+        transformed.x = x + 1
+        assert (transformed.clone().x == x + 2).all()
+        assert "x" not in vars(transformed)
+
+        # A __setattr__ that writes the instance __dict__ keeps the field
+        # there, where it is read from, as before.
+        written = _DecoratedSetattrDict(x=x, batch_size=[3])
+        assert written.x is x
+        assert vars(written)["x"] is x
+        assert list(written.keys()) == []
+
+        # Before the tensordict exists, a field goes to the instance __dict__.
+        new = _DecoratedSetattrSuper.__new__(_DecoratedSetattrSuper)
+        new.x = x
+        assert new.x is x
+        assert vars(new)["x"] is x
+
+        # object.__setattr__ is the call that super().__setattr__ makes: it
+        # honours the lock.
+        locked = _DecoratedSetattrSuper(x=x, batch_size=[3]).lock_()
+        with pytest.raises(RuntimeError, match="Cannot modify locked TensorDict"):
+            object.__setattr__(locked, "x", x + 1)
+        assert (locked.x == x).all()
+
+        # object.__delattr__, as super().__delattr__ calls it, deletes the field
+        deleted = _DecoratedSetattrSuper(x=x, batch_size=[3])
+        object.__delattr__(deleted, "x")
+        assert deleted.x is None
+        assert set(deleted.keys()) == {"s"}
 
     _OPERATORS = (
         "__repr__",

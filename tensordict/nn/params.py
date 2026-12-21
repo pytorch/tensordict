@@ -2110,7 +2110,7 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
     @_apply_on_data
     def apply_(self, fn: Callable, *others, **kwargs) -> Self: ...
 
-    def _apply(self, fn, recurse=True):
+    def _erase_apply_caches(self):
         self._param_td._erase_cache()
         # A locked tensordict caches reads such as detach() and dtype: erase
         # them here and in the locked tensordicts that hold self (#3591).
@@ -2121,6 +2121,9 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
                 holder = ref()
                 if holder is not None and holder._cache is not None:
                     holder._erase_cache()
+
+    def _apply(self, fn, recurse=True):
+        self._erase_apply_caches()
         param_td = self._param_td
         self._param_td = param_td.copy()
         # Keep a list of buffers to update .data only
@@ -2211,6 +2214,9 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
             # copy() above does not carry the lock: without it, module.to(...)
             # or .double() would let the nested tensordicts take new keys.
             self._param_td.lock_()
+        # A read in another thread while the parameters were swapped may have
+        # cached the old ones: erase the caches again.
+        self._erase_apply_caches()
         return out
 
 
