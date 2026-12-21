@@ -20,6 +20,7 @@ import pickle
 import re
 import runpy
 import shutil
+import signal
 import subprocess
 import sys
 import textwrap
@@ -8852,6 +8853,44 @@ class TestClassRegistration:
         expected = {cls for group in groups for cls in group}
         assert set(tensordict_base._ACCEPTED_CLASSES) == expected | {torch.Tensor}
         assert set(tensordict_base._REDEFINED_CLASSES[(__name__, "Record")]) == expected
+
+    @pytest.mark.skipif(
+        sys.platform != "linux", reason="forks a process that runs other threads"
+    )
+    def test_registration_lock_reset_after_fork(self):
+        # #3957: after a fork while another thread holds the registration
+        # lock, the child's next registration must not wait for that thread,
+        # which does not exist in the child.
+        held, release = threading.Event(), threading.Event()
+
+        def hold():
+            with tensordict_base._REGISTRATION_LOCK:
+                held.set()
+                release.wait(30)
+
+        thread = threading.Thread(target=hold)
+        thread.start()
+        try:
+            assert held.wait(30)
+            with warnings.catch_warnings():
+                # Python 3.12+ warns that fork() in a process with threads may
+                # deadlock in the child: the case this test checks
+                warnings.simplefilter("ignore", DeprecationWarning)
+                pid = os.fork()
+            if pid == 0:
+                code = 1
+                try:
+                    # the child is killed, instead of hanging, if it waits
+                    signal.alarm(10)
+                    tensordict_base._register_tensor_class(type("Record", (), {}))
+                    code = 0
+                finally:
+                    os._exit(code)
+        finally:
+            release.set()
+            thread.join()
+        _, status = os.waitpid(pid, 0)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
 
 
 class TestMemmap:
