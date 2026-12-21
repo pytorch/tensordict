@@ -51,7 +51,7 @@ from tensordict.utils import (
     unravel_key,
 )
 from torch import distributions as D, Tensor
-from torch.compiler import is_compiling
+from torch.compiler import is_compiling, is_dynamo_compiling
 from torch.utils._contextlib import _DecoratorContextManager
 
 # A version check, not try/except ImportError, so that type checkers see an
@@ -1829,7 +1829,7 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
                 raise ValueError("Could not find a default interaction in the modules.")
             # The modules see the default in this thread only (#3622)
             mode = _OwnModeBlock(_interaction_type, type)
-        elif is_compiling():
+        elif is_dynamo_compiling():
             mode = set_interaction_type(type)
         else:
             # The type is set already: other threads' blocks are left alone

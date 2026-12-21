@@ -556,37 +556,58 @@ class TensorDictModuleBase(nn.Module):
         # check the out_keys and in_keys in the dict
         if (
             "in_keys" in cls.__dict__
-            and not isinstance(cls.__dict__["in_keys"], property)
+            and not isinstance(cls.__dict__.get("in_keys"), property)
         ) or (
             "out_keys" in cls.__dict__
-            and not isinstance(cls.__dict__["out_keys"], property)
+            and not isinstance(cls.__dict__.get("out_keys"), property)
         ):
-            # One thread at a time, and the hidden keys are set before the
-            # class-level keys go, so that a thread that finds no in_keys or
-            # out_keys in the class finds them in the properties (#3622)
-            with _CLASS_KEYS_LOCK:
+            if is_compiling():
+                # Compiled code converts the keys without the lock, as before
                 if "in_keys" in cls.__dict__ and not isinstance(
                     cls.__dict__.get("in_keys"), property
                 ):
                     in_keys = cls.__dict__.get("in_keys")
-                    try:
-                        cls._in_keys = unravel_key_list(in_keys)
-                    finally:
-                        # now let's remove it
-                        delattr(cls, "in_keys")
+                    # now let's remove it
+                    delattr(cls, "in_keys")
+                    cls._in_keys = unravel_key_list(in_keys)
                     cls.in_keys = TensorDictModuleBase.in_keys
                 if "out_keys" in cls.__dict__ and not isinstance(
                     cls.__dict__.get("out_keys"), property
                 ):
                     out_keys = cls.__dict__.get("out_keys")
-                    try:
-                        out_keys = unravel_key_list(out_keys)
-                        cls._out_keys = out_keys
-                        cls._out_keys_apparent = out_keys
-                    finally:
-                        # now let's remove it
-                        delattr(cls, "out_keys")
+                    # now let's remove it
+                    delattr(cls, "out_keys")
+                    out_keys = unravel_key_list(out_keys)
+                    cls._out_keys = out_keys
+                    cls._out_keys_apparent = out_keys
                     cls.out_keys = TensorDictModuleBase.out_keys
+            else:
+                # One thread at a time, and the hidden keys are set before the
+                # class-level keys go, so that a thread that finds no in_keys or
+                # out_keys in the class finds them in the properties (#3622)
+                with _CLASS_KEYS_LOCK:
+                    if "in_keys" in cls.__dict__ and not isinstance(
+                        cls.__dict__.get("in_keys"), property
+                    ):
+                        in_keys = cls.__dict__.get("in_keys")
+                        try:
+                            cls._in_keys = unravel_key_list(in_keys)  # ty: ignore[invalid-attribute-access]  # as for compiled code above
+                        finally:
+                            # now let's remove it
+                            delattr(cls, "in_keys")
+                        cls.in_keys = TensorDictModuleBase.in_keys
+                    if "out_keys" in cls.__dict__ and not isinstance(
+                        cls.__dict__.get("out_keys"), property
+                    ):
+                        out_keys = cls.__dict__.get("out_keys")
+                        try:
+                            out_keys = unravel_key_list(out_keys)
+                            cls._out_keys = out_keys  # ty: ignore[invalid-attribute-access]  # as for compiled code above
+                            cls._out_keys_apparent = out_keys  # ty: ignore[invalid-attribute-access]  # as for compiled code above
+                        finally:
+                            # now let's remove it
+                            delattr(cls, "out_keys")
+                        cls.out_keys = TensorDictModuleBase.out_keys
         out = super().__new__(cls)
         # Give each instance its own copy of the class-level keys, so that an
         # in-place change on one instance does not show on the others (#3804).

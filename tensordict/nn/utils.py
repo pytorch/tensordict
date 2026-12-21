@@ -17,7 +17,7 @@ from tensordict._deprecation import deprecated_attributes
 from tensordict._nestedkey import NestedKey
 from tensordict.utils import _ContextManager, _strtobool, unravel_key_list
 from torch import nn
-from torch.compiler import is_compiling
+from torch.compiler import is_compiling, is_dynamo_compiling
 from torch.utils._contextlib import _DecoratorContextManager
 
 _dispatch_tdnn_modules = _ContextManager(
@@ -37,20 +37,29 @@ __all__ = [
 ]
 
 _skip_existing = _ContextManager(default=False)
-# The thread whose block last set the process-wide skip-existing mode: a
-# module's write-back leaves a mode that another thread set (#3622)
-_skip_existing_writer: int | None = None
+# Process-wide writes of the skip-existing mode, in all threads and in this
+# thread: a module's write-back leaves a mode that another thread set during
+# the call (#3622)
+_skip_existing_writes = 0
 _skip_existing_lock = threading.Lock()
 
 
+class _OwnWrites(threading.local):
+    count = 0
+
+
+_skip_existing_own_writes = _OwnWrites()
+
+
 def _set_skip_existing_mode(mode: bool | list[NestedKey] | None) -> None:
-    global _skip_existing_writer
-    if is_compiling():
+    global _skip_existing_writes
+    if is_dynamo_compiling():
         _skip_existing.set_mode(mode)
         return
     with _skip_existing_lock:
         _skip_existing.set_mode(mode)
-        _skip_existing_writer = threading.get_ident()
+        _skip_existing_writes += 1
+    _skip_existing_own_writes.count += 1
 
 
 def inv_softplus(bias: float | torch.Tensor) -> float | torch.Tensor:
@@ -433,6 +442,10 @@ class _set_skip_existing_None(set_skip_existing):
 
         @functools.wraps(func)
         def wrapper(_self, tensordict, *args: Any, **kwargs: Any) -> Any:
+            global _skip_existing_writes
+            if not is_dynamo_compiling():
+                writes = _skip_existing_writes
+                own_writes = _skip_existing_own_writes.count
             # we use skip_existing to allow users to override the mode internally
             skip_mode = _skip_existing.get_mode()
             if skip_mode:
@@ -453,10 +466,16 @@ class _set_skip_existing_None(set_skip_existing):
             finally:
                 # Writing back an unchanged mode does nothing: skip that call.
                 # A mode that func changed is not restored when compiling.
+                # A mode that another thread wrote during the call is left.
                 if _skip_existing.get_mode() is not skip_mode and not is_compiling():
                     with _skip_existing_lock:
-                        if _skip_existing_writer in (None, threading.get_ident()):
+                        if (
+                            _skip_existing_writes - writes
+                            == _skip_existing_own_writes.count - own_writes
+                        ):
                             _skip_existing.set_mode(skip_mode)
+                            _skip_existing_writes += 1
+                            _skip_existing_own_writes.count += 1
 
         return wrapper
 

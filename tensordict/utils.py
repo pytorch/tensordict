@@ -53,7 +53,12 @@ from torch import Tensor
 from torch._C._functorch import (  # noqa: F401  # @manual=fbcode//caffe2:torch
     is_batchedtensor,
 )
-from torch.compiler import allow_in_graph, assume_constant_result, is_compiling
+from torch.compiler import (
+    allow_in_graph,
+    assume_constant_result,
+    is_compiling,
+    is_dynamo_compiling,
+)
 from torch.nn.parameter import (
     Buffer,
     UninitializedBuffer,
@@ -4713,7 +4718,7 @@ class _OwnModeBlock:
 
     def __enter__(self) -> None:
         manager = self.manager
-        if is_compiling():
+        if is_dynamo_compiling():
             self.prev = manager.get_mode()
             manager.set_mode(self.mode)
             return
@@ -4725,7 +4730,7 @@ class _OwnModeBlock:
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
         manager = self.manager
-        if is_compiling():
+        if is_dynamo_compiling():
             manager.set_mode(self.prev)
             return
         manager._local.mode = self.prev
