@@ -100,10 +100,6 @@ both calls return
   :class:`~tensordict.nn.distributions.CompositeDistribution` turns it off
   in all threads for the call: probabilistic modules in other threads raise
   ``RuntimeError``, and the mode can stay off.
-- :func:`torch.cat` of non-tensor data into ``out=`` a ``NonTensorData``
-  turns the non-tensor capture mode on for all threads during the call, so
-  that :func:`torch.stack` of rows with equal strings in another thread
-  returns one string.
 - While a probabilistic module samples with ``generator=``, other threads
   that draw random numbers draw from that generator instead of the global
   one.

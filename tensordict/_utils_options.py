@@ -378,7 +378,8 @@ class _CaptureInThread(threading.local):
 
 
 # Turns the capture mode on in this thread only, in eager: NonTensorStack.data
-# sets it, so that its reads do not change what other threads stack
+# and torch.cat(..., out=NonTensorData) set it, so that they do not change what
+# other threads stack
 _CAPTURE_IN_THREAD = _CaptureInThread()
 
 

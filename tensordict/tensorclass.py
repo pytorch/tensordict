@@ -7984,8 +7984,17 @@ class NonTensorData(NonTensorDataBase):
             if out.batch_size != result.batch_size:
                 raise RuntimeError("out.batch_size and cat batch size must match.")
             if isinstance(out, NonTensorData) and isinstance(result, NonTensorStack):
-                with _set_capture_non_tensor_stack(True):
-                    result = cls._stack_non_tensor(values, dim=dim)
+                if is_compiling():
+                    with _set_capture_non_tensor_stack(True):
+                        result = cls._stack_non_tensor(values, dim=dim)
+                else:
+                    # In eager, the capture mode is on in this thread only
+                    old = _CAPTURE_IN_THREAD.value
+                    _CAPTURE_IN_THREAD.value = True
+                    try:
+                        result = cls._stack_non_tensor(values, dim=dim)
+                    finally:
+                        _CAPTURE_IN_THREAD.value = old
             out.update_(result)
             return out
         return result

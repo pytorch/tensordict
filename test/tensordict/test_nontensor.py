@@ -3477,6 +3477,49 @@ class TestNonTensorData:
         assert results == [["Slow"], ["Slow"]]
         assert after == before
 
+    def test_cat_out_non_tensor_data_threads(self):
+        # #3622: torch.cat(..., out=NonTensorData) turned the capture mode on
+        # for the whole process while it ran: torch.stack of equal values in
+        # another thread returned one value instead of a stack.
+        inside, release = threading.Event(), threading.Event()
+
+        class Slow:
+            # a value whose comparison waits, so that the cat pauses in the
+            # stack that it makes with the capture mode on
+            def __eq__(self, other):
+                inside.set()
+                assert release.wait(timeout=30)
+                return True
+
+        value = Slow()
+        out = NonTensorData("z", batch_size=[4])
+        errors = []
+
+        def cat():
+            try:
+                stacks = [NonTensorStack(value, Slow()) for _ in range(2)]
+                torch.cat(stacks, 0, out=out)
+            except Exception as err:
+                errors.append(err)
+
+        thread = threading.Thread(target=cat)
+        thread.start()
+        try:
+            assert inside.wait(timeout=30)
+            # the cat is in progress
+            stack = torch.stack([NonTensorData("y"), NonTensorData("y")])
+            mode = capture_non_tensor_stack()
+        finally:
+            release.set()
+            thread.join(timeout=30)
+        assert not thread.is_alive()
+        assert errors == []
+        assert isinstance(stack, NonTensorStack)
+        assert stack.tolist() == ["y", "y"]
+        assert mode is False
+        assert out.data is value
+        assert not capture_non_tensor_stack()
+
     def test_stack_data_non_unique_dim1_rows(self):
         # #3622: .data of a stack whose member is a stack_dim=1 stack checks
         # every row of that member, and raises if a later row differs.
