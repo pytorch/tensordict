@@ -13013,6 +13013,11 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         """
         self._is_locked = True
         if lock_parents_weakrefs is not None:
+            if not is_compiling:
+                # One list that the getter returns and += extends in place:
+                # of two threads that lock two parents of self, each keeps
+                # the parent that the other adds
+                self.__dict__.setdefault("__lock_parents_weakrefs", [])
             existing = self._lock_parents_weakrefs
             # Most tensordicts have no lock parent yet: skip the filter then.
             if existing:
@@ -13026,9 +13031,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             if is_root:
                 lock_parents_weakrefs = []
             else:
-                self._lock_parents_weakrefs = (
-                    self._lock_parents_weakrefs + lock_parents_weakrefs
-                )
+                self._lock_parents_weakrefs += lock_parents_weakrefs
             lock_parents_weakrefs = list(lock_parents_weakrefs)
             lock_parents_weakrefs.append(weakref.ref(self))
             # Build a per-TD locked schema so locked-fast-paths can walk
