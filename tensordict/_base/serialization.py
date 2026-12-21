@@ -839,8 +839,17 @@ class _Serialization:
             value, key, metadata_dict, dtype, shape, flat_size, ragged_idx=None
         ):
             nonlocal start
-            n = value.element_size() * value.numel()
+            element_size = value.element_size()
+            n = element_size * value.numel()
             if need_padding:
+                # #3946: view(dtype) needs the byte offset to be a multiple
+                # of the element size, which is 16 for complex128. Zero-fill
+                # the gap as part of the preceding leaf's copy.
+                if element_size > 8:
+                    gap = -start % element_size
+                    if gap:
+                        flat_size[-1] += gap
+                        start += gap
                 pad = n % 8
                 if pad != 0:
                     pad = 8 - pad
@@ -946,7 +955,6 @@ class _Serialization:
                     # (since python 3.7). Later, we will read the NJT then the NJT offset in that order
                     # to do the allocation.
                     flat_key_values[_prefix_last_key(total_key, "<NJT>")] = value
-                    flat_size.append(0)
                     flat_key_values[_prefix_last_key(total_key, "<NJT_VALUES>")] = (
                         values
                     )
@@ -958,6 +966,9 @@ class _Serialization:
                         shape,
                         flat_size,
                     )
+                    # Insert the empty NJT entry only after the values have
+                    # aligned their start against the preceding leaf.
+                    flat_size.insert(-1, 0)
                     # Lengths
                     if lengths is not None:
                         flat_key_values[
@@ -1556,26 +1567,21 @@ class _Serialization:
                     self._sync_all()
         else:
 
-            def _view_and_pad(tensor):
+            def _view_and_pad(tensor, size):
                 result = tensor.reshape(-1).view(torch.uint8)
-                # each leaf must take a multiple of 8 bytes of the storage
-                pad = 0
-                if need_padding:
-                    pad = result.numel() % 8
-                    if pad != 0:
-                        pad = 8 - pad
-                        if filename is not None or is_compiling():
-                            # A leaf can be a view of the file that is being
-                            # written. If that file could not be replaced, it
-                            # changes during the final copy: this copy of the
-                            # leaf is made before. Compiled calls keep their
-                            # graph.
-                            result = torch.cat([result, result.new_zeros(pad)])
-                            pad = 0
+                pad = size - result.numel() if need_padding else 0
+                if pad and (filename is not None or is_compiling()):
+                    # A leaf can be a view of the file that is being
+                    # written. If that file could not be replaced, it
+                    # changes during the final copy: this copy of the
+                    # leaf is made before. Compiled calls keep their
+                    # graph.
+                    result = torch.cat([result, result.new_zeros(pad)])
+                    pad = 0
                 return result, pad
 
             items = []
-            for v in flat_dict.values():
+            for v, size in _zip_strict(flat_dict.values(), flat_size):
                 if v.is_nested:
                     continue
                 if v.device != storage.device:
@@ -1598,12 +1604,12 @@ class _Serialization:
                 ):
                     v = v.clone(memory_format=torch.contiguous_format)
                 try:
-                    v, pad = _view_and_pad(v)
+                    v, pad = _view_and_pad(v, size)
                 except RuntimeError:
                     # a conjugate or negative view cannot be viewed as bytes
                     if not (v.is_conj() or v.is_neg()):
                         raise
-                    v, pad = _view_and_pad(v.resolve_conj().resolve_neg())
+                    v, pad = _view_and_pad(v.resolve_conj().resolve_neg(), size)
                 items.append(v)
                 if pad:
                     # the padding is its own item: concatenating it to the
