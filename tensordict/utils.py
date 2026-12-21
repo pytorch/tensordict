@@ -853,7 +853,7 @@ class timeit:
         def decorated_fn(*args, **kwargs):
             # a timer per call, so that recursive and concurrent calls do not
             # share a start time
-            with timeit(self.name):
+            with type(self)(self.name):
                 return fn(*args, **kwargs)
 
         return decorated_fn
