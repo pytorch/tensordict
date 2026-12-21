@@ -337,6 +337,7 @@ def pytest_collection_modifyitems(config, items):
             )
         if reason is not None:
             item.add_marker(pytest.mark.thread_unsafe(reason=reason))
+            item.user_properties.append(("thread_unsafe", reason))
 
 
 def _global(module, name, label=None):
