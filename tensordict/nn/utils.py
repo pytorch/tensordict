@@ -384,7 +384,7 @@ class set_skip_existing(_DecoratorContextManager):
             raise RuntimeError("skip_existing is not compatible with TorchDynamo.")
         if self.thread_local:
             self.prev = _skip_existing.get_thread_mode()
-        elif self.mode is not None:
+        elif self.mode is not None and not is_compiling():
             self.prev, block = _skip_existing.enter_block(
                 self.mode, self.thread_local is None
             )
@@ -394,7 +394,7 @@ class set_skip_existing(_DecoratorContextManager):
             return
         else:
             self.prev = _skip_existing.get_mode()
-        self._block = (_NO_BLOCK, getattr(self, "_block", None))
+            self._block = (_NO_BLOCK, getattr(self, "_block", None))
         if self.mode is not None:
             if self.thread_local:
                 _skip_existing.set_thread_mode(self.mode)
@@ -537,10 +537,16 @@ class _set_dispatch_td_nn_modules(_DecoratorContextManager):
             return
         # We want to avoid changing global variables because compile puts guards on them
         if is_compiling():
+            # Compiled code sets the process-wide mode, as before
             prev = _dispatch_tdnn_modules.get_mode()
-        else:
-            # Reading the mode to restore it is not a read that warns
-            prev = _dispatch_tdnn_modules.peek_mode()
+            if prev != self.mode:
+                self._saved_modes.append((prev, None))
+                _dispatch_tdnn_modules.set_mode(self.mode)
+            else:
+                self._saved_modes.append(_NO_RESTORE)
+            return
+        # Reading the mode to restore it is not a read that warns
+        prev = _dispatch_tdnn_modules.peek_mode()
         if prev != self.mode:
             self._saved_modes.append(
                 _dispatch_tdnn_modules.enter_block(self.mode, self.thread_local is None)
@@ -553,7 +559,11 @@ class _set_dispatch_td_nn_modules(_DecoratorContextManager):
         if self.thread_local:
             _dispatch_tdnn_modules.set_thread_mode(prev)
         elif prev is not _NO_RESTORE:
-            _dispatch_tdnn_modules.exit_block(*prev)
+            prev, block = prev
+            if block is None:
+                _dispatch_tdnn_modules.set_mode(prev)
+            else:
+                _dispatch_tdnn_modules.exit_block(prev, block)
 
 
 # Reproduce StrEnum for python<3.11
@@ -719,9 +729,15 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
             self.prev = _composite_lp_aggregate.get_thread_mode()
             _composite_lp_aggregate.set_thread_mode(self.mode)
         else:
-            self.prev, block = _composite_lp_aggregate.enter_block(
-                self.mode, self.thread_local is None
-            )
+            if is_compiling():
+                # Compiled code sets the process-wide mode, as before
+                self.prev = _composite_lp_aggregate.get_mode()
+                _composite_lp_aggregate.set_mode(self.mode)
+                block = None
+            else:
+                self.prev, block = _composite_lp_aggregate.enter_block(
+                    self.mode, self.thread_local is None
+                )
             # One token per open block, so that an instance nested in itself
             # closes both
             self._block = (block, getattr(self, "_block", None))
@@ -731,7 +747,10 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
             _composite_lp_aggregate.set_thread_mode(self.prev)
         else:
             block, self._block = self._block
-            _composite_lp_aggregate.exit_block(self.prev, block)
+            if block is None:
+                _composite_lp_aggregate.set_mode(self.prev)
+            else:
+                _composite_lp_aggregate.exit_block(self.prev, block)
 
     def set(self):
         """Sets the process-wide default, until :meth:`unset` is called.
