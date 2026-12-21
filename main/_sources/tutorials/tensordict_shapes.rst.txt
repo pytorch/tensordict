@@ -63,7 +63,7 @@ other dimensions.
  .. code-block:: none
 
 
-    <torch._C.Generator object at 0x7fba13ad2790>
+    <torch._C.Generator object at 0x7f07dcad2790>
 
 
 
