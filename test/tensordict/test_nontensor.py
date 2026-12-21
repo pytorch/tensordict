@@ -3410,7 +3410,6 @@ class TestNonTensorData:
         assert record[0].filename == __file__
         assert data.data == "d"
 
-    @pytest.mark.skipif(IS_FB, reason="deactivating on fbcode")
     def test_stack_data_reads_threads(self):
         # #3622: NonTensorStack.data turned the capture mode on for the whole
         # process while it ran: another thread's read of equal values raised
@@ -3474,6 +3473,7 @@ class TestNonTensorData:
         assert results == [["Slow"], ["Slow"]]
         assert after == before
 
+    @pytest.mark.skipif(IS_FB, reason="deactivating on fbcode")
     def test_memmap_stack_setitem_threads(self, tmpdir, monkeypatch):
         # #3622: a write into a memory-mapped stack let the members of every
         # other stack be written while it ran, and the end of a write into
@@ -3529,6 +3529,7 @@ class TestNonTensorData:
         with pytest.raises(RuntimeError, match="Cannot update a leaf"):
             first[1].update(NonTensorData("q"), inplace=True)
 
+    @pytest.mark.skipif(IS_FB, reason="deactivating on fbcode")
     def test_memmap_stack_updates(self, tmpdir):
         data = torch.stack([NonTensorData(data=0), NonTensorData(data=1)], 0)
         assert is_non_tensor(data)
