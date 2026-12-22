@@ -62,7 +62,10 @@ from tensordict._td import is_tensor_collection, NO_DEFAULT, TensorDict, TensorD
 from tensordict._td_memmap import _format_metadata
 from tensordict._tensorcollection import TensorCollection
 from tensordict._torch_func import _POINTWISE_FUNCTIONS, TD_HANDLED_FUNCTIONS
-from tensordict._utils_options import _set_capture_non_tensor_stack
+from tensordict._utils_options import (
+    _CAPTURE_IN_THREAD,
+    _set_capture_non_tensor_stack,
+)
 from tensordict.base import (
     _current_definition,
     _is_accepted_class,
@@ -7392,8 +7395,7 @@ class NonTensorDataBase(TensorClass):
             elif inplace and self._is_memmap:
                 _is_memmaped_from_above = self._is_memmaped_from_above()
                 if break_on_memmap is None:
-                    global _BREAK_ON_MEMMAP
-                    break_on_memmap = _BREAK_ON_MEMMAP
+                    break_on_memmap = _BREAK_ON_MEMMAP.value
                 if _is_memmaped_from_above and break_on_memmap:
                     raise RuntimeError(
                         "Cannot update a leaf NonTensorDataBase from a memmaped parent NonTensorStack. "
@@ -8072,8 +8074,17 @@ class NonTensorData(NonTensorDataBase):
             if out.batch_size != result.batch_size:
                 raise RuntimeError("out.batch_size and cat batch size must match.")
             if isinstance(out, NonTensorData) and isinstance(result, NonTensorStack):
-                with _set_capture_non_tensor_stack(True):
-                    result = cls._stack_non_tensor(values, dim=dim)
+                if is_compiling():
+                    with _set_capture_non_tensor_stack(True):
+                        result = cls._stack_non_tensor(values, dim=dim)
+                else:
+                    # In eager, the capture mode is on in this thread only
+                    old = _CAPTURE_IN_THREAD.value
+                    _CAPTURE_IN_THREAD.value = True
+                    try:
+                        result = cls._stack_non_tensor(values, dim=dim)
+                    finally:
+                        _CAPTURE_IN_THREAD.value = old
             out.update_(result)
             return out
         return result
@@ -8540,8 +8551,14 @@ def _non_tensor_value_differs(dest: NonTensorData, value: Any) -> bool | None:
         return None
 
 
-# For __setitem__ and _update_at_ we don't pass a kwarg but use a global variable instead
-_BREAK_ON_MEMMAP = True
+class _BreakOnMemmap(threading.local):
+    value = True
+
+
+# For __setitem__ and _update_at_ we don't pass a kwarg but use a flag instead.
+# It is per thread: a write into a stack in one thread must not change which
+# writes another thread may make
+_BREAK_ON_MEMMAP = _BreakOnMemmap()
 
 
 class NonTensorStack(LazyStackedTensorDict):
@@ -9109,8 +9126,7 @@ class NonTensorStack(LazyStackedTensorDict):
         memmap = False
         if self._is_memmap and hasattr(self, "_path_to_memmap"):
             if break_on_memmap is None:
-                global _BREAK_ON_MEMMAP
-                break_on_memmap = _BREAK_ON_MEMMAP
+                break_on_memmap = _BREAK_ON_MEMMAP.value
             if not break_on_memmap:
                 raise RuntimeError(
                     "Calling _update with break_on_memmap=False is not permitted if the stack has a path."
@@ -9251,8 +9267,7 @@ class NonTensorStack(LazyStackedTensorDict):
     def __setitem__(self, index: IndexType, value: Any):
         memmap = False
         if self._is_memmap and hasattr(self, "_path_to_memmap"):
-            global _BREAK_ON_MEMMAP
-            _BREAK_ON_MEMMAP = False
+            _BREAK_ON_MEMMAP.value = False
             memmap = True
         try:
             if not is_tensor_collection(value):
@@ -9266,7 +9281,7 @@ class NonTensorStack(LazyStackedTensorDict):
                     prefix=self._path_to_memmap, inplace=True, robust_key=True
                 )
         finally:
-            _BREAK_ON_MEMMAP = True
+            _BREAK_ON_MEMMAP.value = True
 
     def _setitem_member(self, member: int, member_index: IndexType, piece) -> None:
         td = self.tensordicts[member]
@@ -9284,10 +9299,9 @@ class NonTensorStack(LazyStackedTensorDict):
     @contextlib.contextmanager
     def _rewrite_memmap(self):
         """Lets the members of a memory-mapped stack be written, and writes the stack to its path again at the end."""
-        global _BREAK_ON_MEMMAP
         memmap = self._is_memmap and hasattr(self, "_path_to_memmap")
         if memmap:
-            _BREAK_ON_MEMMAP = False
+            _BREAK_ON_MEMMAP.value = False
         try:
             yield
             if memmap:
@@ -9295,7 +9309,7 @@ class NonTensorStack(LazyStackedTensorDict):
                     prefix=self._path_to_memmap, inplace=True, robust_key=True
                 )
         finally:
-            _BREAK_ON_MEMMAP = True
+            _BREAK_ON_MEMMAP.value = True
 
     # Override: a memory-mapped stack is written again after its members.
     def _update_at_(
@@ -9333,13 +9347,26 @@ class NonTensorStack(LazyStackedTensorDict):
             'x'
         """
         try:
-            with _set_capture_non_tensor_stack(True):
+            if is_compiling():
+                with _set_capture_non_tensor_stack(True):
+                    nt = NonTensorData._stack_non_tensor(
+                        self.tensordicts, raise_if_non_unique=True
+                    )
+                    if not isinstance(nt, NonTensorData):
+                        raise ValueError
+                    return nt.data
+            # In eager, the capture mode is on in this thread only
+            old = _CAPTURE_IN_THREAD.value
+            _CAPTURE_IN_THREAD.value = True
+            try:
                 nt = NonTensorData._stack_non_tensor(
                     self.tensordicts, raise_if_non_unique=True
                 )
                 if not isinstance(nt, NonTensorData):
                     raise ValueError
                 return nt.data
+            finally:
+                _CAPTURE_IN_THREAD.value = old
         except ValueError:
             raise AttributeError(
                 "Cannot get the non-unique data of a NonTensorStack. Use .tolist() instead."
@@ -9671,7 +9698,7 @@ def _stored_non_tensor(dest, source, break_on_memmap: bool | None = None):
     if isinstance(source, NonTensorStack):
         return source
     if break_on_memmap is None:
-        break_on_memmap = _BREAK_ON_MEMMAP
+        break_on_memmap = _BREAK_ON_MEMMAP.value
     if dest._is_memmap and dest._is_memmaped_from_above() and break_on_memmap:
         # the write raises: only the stack writes its members
         return None
