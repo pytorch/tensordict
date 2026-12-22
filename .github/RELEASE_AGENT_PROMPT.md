@@ -493,10 +493,15 @@ then builds the package again and uploads it, and anaconda.org lists it a few
 minutes later. Check that build too: for 0.16.0, it failed on a download error
 while it set up its environment, before it built the recipe, and no
 notification reached anyone outside the feedstock. Re-running it needs write
-access to the feedstock, which its maintainers have. Ask them in a comment on
-the bot's PR that links the failed job and names each maintainer listed in the
-feedstock's `README.md`: a mention of the feedstock's team may notify no one
-when you are not in the conda-forge organization.
+access to the feedstock, which its maintainers have. Ask them with a PR from a
+fork of the feedstock that raises `number` under `build:` in
+`recipe/recipe.yaml` by one and links the failed job; the feedstock's
+`CODEOWNERS` file requests a review from each maintainer, so the PR needs no
+mentions. Merging it builds and uploads the package again, and re-running the
+job would do the same. For 0.16.0, such a PR got the job re-run within half an
+hour, where a comment on the bot's PR that named both maintainers had gone
+unanswered for 40 hours. If they re-run the job instead of merging, close your
+PR once anaconda.org lists the new version.
 
 ```bash
 gh pr list -R conda-forge/tensordict-feedstock --state all --limit 3
