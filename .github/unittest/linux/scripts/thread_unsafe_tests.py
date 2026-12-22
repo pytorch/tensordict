@@ -225,6 +225,12 @@ THREAD_UNSAFE_PARAMETERS = (
         "op",
         ("swap", "overwrite"),
     ),
+    (
+        "starts a process with fork, which is unsafe while the test's other threads run",
+        "*",
+        "start_method",
+        ("fork",),
+    ),
 )
 
 # A test whose source (decorators included) calls one of these is marked: they
