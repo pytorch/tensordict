@@ -62,7 +62,10 @@ def inv_softplus(bias: float | torch.Tensor) -> float | torch.Tensor:
     if not isinstance(bias, torch.Tensor):
         is_tensor = False
         bias = torch.tensor(bias)
-    out = bias.expm1().clamp_min(1e-6).log()
+    # exp(bias) overflows for large inputs, for which log(exp(bias) - 1) rounds to bias
+    overflow = bias.expm1().isinf()
+    out = bias.masked_fill(overflow, 0).expm1().clamp_min(1e-6).log()
+    out = torch.where(overflow, bias, out)
     if not is_tensor and out.numel() == 1:
         return out.item()
     return out

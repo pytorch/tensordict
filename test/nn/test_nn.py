@@ -53,6 +53,8 @@ from tensordict import (
 from tensordict.nn import (
     as_tensordict_module,
     dispatch,
+    inv_softplus,
+    mappings,
     ProbabilisticTensorDictModule,
     ProbabilisticTensorDictSequential,
     TensorClassModuleBase,
@@ -12761,6 +12763,35 @@ class TestAddStateIndependentNormalScale:
         module_normal = AddStateIndependentNormalScale((2, 4))
         with pytest.raises(RuntimeError, match="Last dimensions of loc"):
             module_normal(torch.randn(loc_shape))
+
+
+class TestMappings:
+    @pytest.mark.parametrize(
+        "dtype,value",
+        [
+            (torch.float16, 12.0),
+            (torch.bfloat16, 100.0),
+            (torch.float32, 100.0),
+            (torch.float64, 800.0),
+        ],
+    )
+    def test_inv_softplus_large_input(self, dtype, value):
+        x = torch.tensor([1.0, value], dtype=dtype, requires_grad=True)
+        out = inv_softplus(x)
+        torch.testing.assert_close(out, distributions.SoftplusTransform().inv(x))
+        (grad,) = torch.autograd.grad(out.sum(), x)
+        assert grad[1] == 1
+
+    @pytest.mark.parametrize("value", [-1.0, 0.0, 1e-7])
+    def test_inv_softplus_lower_bound(self, value):
+        x = torch.tensor([value], dtype=torch.float64)
+        torch.testing.assert_close(
+            inv_softplus(x), torch.tensor([1e-6], dtype=torch.float64).log()
+        )
+
+    def test_biased_softplus_large_bias(self):
+        scale = mappings("biased_softplus_100")(torch.zeros(2))
+        torch.testing.assert_close(scale, torch.full((2,), 100.0))
 
 
 class TestStateDict:
