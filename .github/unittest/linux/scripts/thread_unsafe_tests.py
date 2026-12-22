@@ -244,6 +244,8 @@ _TD_BUILDERS = ("squeezed_td", "unsqueezed_td", "permute_td")
 # A test whose source forks: a fork while the test's other threads run can
 # copy their locks held, and libraries such as filelock refuse it
 _FORK_CALL = re.compile(r"\b(os\.fork|_run_in_fork_while_held)\(")
+# A test that assigns a module-level global, which every thread shares
+_GLOBAL_STATEMENT = re.compile(r"(?m)^\s+global\s+\w")
 _setter_reasons = {}
 
 
@@ -268,6 +270,8 @@ def _setter_reason(function):
             reason = (
                 "forks the process, which is unsafe while the test's other threads run"
             )
+        if reason is None and _GLOBAL_STATEMENT.search(source):
+            reason = "assigns a module-level global, which every thread shares"
         _setter_reasons[function] = reason
     return _setter_reasons[function]
 
