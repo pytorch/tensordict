@@ -15,6 +15,6 @@ sphinx-serve==1.0.1
 git+https://github.com/vmoens/aafig@4319769eae88fff8e3464858f3cf8c277f35335d
 sphinxcontrib-htmlhelp==2.1.0
 myst-parser==4.0.1
-docutils==0.20.1
+docutils==0.23.1
 
 tqdm
