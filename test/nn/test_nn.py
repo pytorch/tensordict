@@ -80,6 +80,7 @@ from tensordict.nn.tensorclass_module import InputClass, OutputClass
 from tensordict.nn.utils import (
     _dispatch_td_nn_modules,
     _set_dispatch_td_nn_modules,
+    _set_dispatch_td_nn_modules_thread_local,
     composite_lp_aggregate,
     set_composite_lp_aggregate,
     set_skip_existing,
@@ -1364,6 +1365,76 @@ class TestTDModule:
                     raise RuntimeError("inside")
             assert _dispatch_td_nn_modules()
         assert _dispatch_td_nn_modules() == mode
+
+    def test_dispatch_thread_local_threads(self):
+        # Two threads in per-thread blocks of opposite modes each see their
+        # own mode, and leave the process-wide mode as it was.
+        base = _dispatch_td_nn_modules()
+        both_in = threading.Barrier(2, timeout=10)
+        first_out = threading.Barrier(2, timeout=10)
+        seen = {}
+
+        def worker(name, mode, exits_first):
+            with _set_dispatch_td_nn_modules_thread_local(mode):
+                both_in.wait()
+                seen[name, "inside"] = _dispatch_td_nn_modules()
+                if not exits_first:
+                    first_out.wait()
+                    seen[name, "other_out"] = _dispatch_td_nn_modules()
+            if exits_first:
+                first_out.wait()
+            seen[name, "after"] = _dispatch_td_nn_modules()
+
+        threads = [
+            threading.Thread(target=worker, args=("on", True, True)),
+            threading.Thread(target=worker, args=("off", False, False)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+            assert not thread.is_alive()
+        assert seen == {
+            ("on", "inside"): True,
+            ("on", "after"): base,
+            ("off", "inside"): False,
+            ("off", "other_out"): False,
+            ("off", "after"): base,
+        }
+        assert _dispatch_td_nn_modules() == base
+        assert (
+            type(_set_dispatch_td_nn_modules_thread_local(True).clone())
+            is _set_dispatch_td_nn_modules_thread_local
+        )
+
+    def test_dispatch_thread_local_other_thread(self):
+        # A per-thread block, and the process-wide blocks nested in it,
+        # do not change the mode that another thread reads.
+        base = _dispatch_td_nn_modules()
+        in_block, release = threading.Event(), threading.Event()
+        seen = {}
+
+        def other_thread():
+            with _set_dispatch_td_nn_modules_thread_local(not base):
+                with _set_dispatch_td_nn_modules(base):
+                    with _set_dispatch_td_nn_modules(not base):
+                        seen["nested"] = _dispatch_td_nn_modules()
+                        in_block.set()
+                        release.wait(10)
+                seen["inside"] = _dispatch_td_nn_modules()
+            seen["after"] = _dispatch_td_nn_modules()
+
+        thread = threading.Thread(target=other_thread)
+        thread.start()
+        try:
+            assert in_block.wait(10)
+            assert _dispatch_td_nn_modules() == base
+        finally:
+            release.set()
+            thread.join(10)
+        assert not thread.is_alive()
+        assert seen == {"nested": not base, "inside": not base, "after": base}
+        assert _dispatch_td_nn_modules() == base
 
     def test_dispatch_deactivate_function(self):
         @dispatch(source=["a"], dest=["b"])
