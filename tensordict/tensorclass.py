@@ -5998,6 +5998,12 @@ def _get(self, key: NestedKey, *args, **kwargs):
 # reads.
 _LIST_ITEM_TYPES = dict.fromkeys((Tensor, list, tuple, range, np.ndarray))
 
+# get_at gives the whole value of a non-tensor field, as obj[index].field does
+# (#3918), only for values of these types. Other values, such as lists, numpy
+# arrays and objects of other classes, keep the value indexed. A dict, as
+# above.
+_WHOLE_VALUE_TYPES = dict.fromkeys((str, bytes, int, float, complex, bool, tuple, dict))
+
 
 def _get_at(self, key: NestedKey, *args, **kwargs):
     key = _unravel_key_to_tuple(key)
@@ -6032,7 +6038,15 @@ def _get_at(self, key: NestedKey, *args, **kwargs):
             # A None field is None at every index, as obj[index].field is.
             # This return comes first: a warning that torch raises here costs
             # more the further its line is from the top of the function.
-            return None if out is None else out[index]
+            if (
+                type(out) is Tensor
+                or type(out) not in _WHOLE_VALUE_TYPES
+                or kwargs
+                or type(self._tensordict) is not TensorDict
+            ):
+                return None if out is None else out[index]
+            value = _get_at_whole_value(self, key, index)
+            return out[index] if value is _UNSET else value
         if not kwargs and not is_dynamo_compiling():
             for item in index:
                 if item is None or item is Ellipsis or type(item) is slice:
@@ -6079,6 +6093,68 @@ def _get_at(self, key: NestedKey, *args, **kwargs):
         if default is NO_DEFAULT:
             raise
         return default
+
+
+def _get_at_whole_value(self, key, index):
+    # The whole value of the field, which obj[index].<key> gives (#3918), or
+    # _UNSET to keep the value indexed. Only for a top-level field stored in
+    # the dense tensordict as an entry of type NonTensorData or MetaData (a
+    # NonTensorStack gives a list) that holds a value of a type in
+    # _WHOLE_VALUE_TYPES, read with an int, a slice, a tuple of these or a
+    # list of ints, each int within the batch (#3955). The value comes from the entry, not from
+    # getattr: an entry of the instance __dict__ can shadow the field, and
+    # obj[index] does not copy it. No compile check here, so that compiled
+    # code gives the eager result.
+    if (
+        key[1:]
+        or key[0] not in type(self).__dataclass_fields__
+        or type(self)._is_non_tensor
+        or key[0] not in self._tensordict._tensordict
+    ):
+        return _UNSET
+    entry = self._tensordict._tensordict[key[0]]
+    # Exact types only: a MetaData[T] or a subclass may check or transform
+    # its value when indexed, and set_ can store a value of the wrong type in
+    # a MetaData[T], which obj[index] then rejects.
+    if type(entry) is not NonTensorData and type(entry) is not MetaData:
+        return _UNSET
+    value = entry._non_tensordict["data"]
+    # a value in shared memory is stored in another type
+    if type(value) not in _WHOLE_VALUE_TYPES:
+        return _UNSET
+    batch_size = self._tensordict.batch_size
+    if not batch_size:
+        return _UNSET
+    # an entry stored without validation may not have the holder's batch
+    if entry._tensordict.batch_size[: len(batch_size)] != batch_size:
+        return _UNSET
+    if type(index) is list:
+        if not index:
+            return _UNSET
+        n = batch_size[0]
+        for i in index:
+            if type(i) is not int or not -n <= i < n:
+                return _UNSET
+        return value
+    if type(index) is not tuple:
+        index = (index,)
+    if not index or len(index) > len(batch_size):
+        # obj[()] raises
+        return _UNSET
+    for i, n in zip(index, batch_size):
+        if type(i) is int:
+            if not -n <= i < n:
+                return _UNSET
+        elif type(i) is slice:
+            if not (
+                (i.start is None or type(i.start) is int)
+                and (i.stop is None or type(i.stop) is int)
+                and (i.step is None or (type(i.step) is int and i.step > 0))
+            ):
+                return _UNSET
+        else:
+            return _UNSET
+    return value
 
 
 def _data(self):

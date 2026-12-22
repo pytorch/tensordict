@@ -8223,6 +8223,61 @@ class TestTensorClass:
                 assert cls(data=x, batch_size=[4]).get_at("data", index).tolist() == 2
             assert meta.get_at("x", index).shape == ()
 
+    @pytest.mark.parametrize(
+        "index",
+        [0, -1, slice(1, 3), slice(5, 9), [0, 2], [0], (0,), (-1, slice(None))],
+    )
+    def test_tensorclass_get_at_non_tensor(self, index):
+        # #3918: get_at gives what obj[index].field gives for a non-tensor
+        # field, the whole value, not the value indexed with the batch index
+        @tensorclass(nocast=True)
+        class Data:
+            x: torch.Tensor
+            s: Any = None
+
+        values = ["abcd", b"abcd", (1, 2, 3, 4), 5, 1.5, 1 + 2j, True]
+        values += [{0: "a", 1: "b"}]
+        values += [NonTensorData("abcd", batch_size=[3, 4])]
+        values += [MetaData("abcd", batch_size=[3, 4])]
+        for value in values:
+            data = Data(x=torch.zeros(3, 4), s=value, batch_size=[3, 4])
+            result = data.get_at("s", index)
+            assert result is data.s
+            assert result == data[index].s
+        # an entry of the instance __dict__ shadows the field: obj[index]
+        # doesn't copy it, so the value comes from the tensordict
+        data = Data(x=torch.zeros(3, 4), s="abcd", batch_size=[3, 4])
+        object.__setattr__(data, "s", "zzzz")
+        assert data.get_at("s", index) == data[index].s == "abcd"
+
+    def test_tensorclass_get_at_non_tensor_keeps_other_results(self):
+        # #3918: indices that don't fit the batch (#3955) keep main's error;
+        # numpy arrays and stacks keep their results
+        @tensorclass(nocast=True)
+        class Data:
+            x: torch.Tensor
+            s: Any = None
+
+        data = Data(x=torch.arange(4), s="abcd", batch_size=[4])
+        with pytest.raises(TypeError, match="string indices"):
+            data.get_at("s", [0, 9])
+        with pytest.raises(IndexError, match="string index out of range"):
+            data.get_at("s", 9)
+        with pytest.raises(IndexError, match="string index out of range"):
+            data.get_at("s", torch.tensor([9]))
+        with pytest.raises(TypeError, match="string indices"):
+            data.get_at("s", (0, slice(None)))
+        with pytest.raises(TypeError, match="string indices"):
+            data.get_at("s", ())
+        stack = lazy_stack([Data(x=torch.zeros(()), s=c) for c in ("ab", "cd")])
+        assert stack.get_at("s", 1) == "cd"
+        stack = torch.stack([Data(x=torch.zeros(()), s=c) for c in ("ab", "cd")])
+        assert stack.get_at("s", 1) == "cd"
+        arr = np.arange(4)
+        data = Data(x=torch.arange(4), s=arr, batch_size=[4])
+        assert data.get_at("s", 1) == 1
+        assert (data.get_at("s", [0, 2]) == arr[[0, 2]]).all()
+
     def test_tensorclass_set_at_(self):
         @tensorclass
         class MyDataNest:
