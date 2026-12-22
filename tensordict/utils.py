@@ -3257,12 +3257,24 @@ class TensorDictFuture:
     def __init__(self, futures, resulting_td):
         self.futures = futures
         self.resulting_td = resulting_td
+        self._result_lock = threading.Lock()
+        self._result = concurrent.futures.Future()
 
     def result(self):
         """Waits for the writes to finish and returns the tensordict.
 
-        If a write failed, raises the first error of the writes.
+        All callers receive the same result or the same error, including
+        errors while finalizing the save.
         """
+        with self._result_lock:
+            if not self._result.done():
+                try:
+                    self._result.set_result(self._finish())
+                except Exception as error:
+                    self._result.set_exception(error)
+        return self._result.result()
+
+    def _finish(self):
         concurrent.futures.wait(self.futures)
         for future in self.futures:
             future.result()
