@@ -14,6 +14,7 @@ import os
 import pathlib
 import pickle
 import re
+import signal
 import sys
 import threading
 import typing
@@ -87,6 +88,7 @@ from tensordict.nn.utils import (
     skip_existing,
 )
 from tensordict.tensorclass import TensorClass
+from tensordict.utils import _CONTEXT_MANAGERS, _ContextManager, _OwnModeBlock
 from torch import distributions, nn, vmap
 from torch.distributions import Categorical, Normal
 from torch.nn.parameter import Buffer
@@ -133,6 +135,42 @@ def get_device():
     elif torch.mps.is_available():
         device = torch.device("mps:0")
     return device
+
+
+def _run_in_fork_while_held(lock, action):
+    # Forks while another thread holds lock, and runs action in the child under
+    # a time limit: the child exits 0 if action returns, and is killed if it
+    # waits for the thread that holds the lock, which the child does not have.
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with lock:
+            held.set()
+            release.wait(30)
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    try:
+        assert held.wait(30)
+        with warnings.catch_warnings():
+            # Python 3.12+ warns that fork() in a process with threads may
+            # deadlock in the child: the case this checks
+            warnings.simplefilter("ignore", DeprecationWarning)
+            pid = os.fork()
+        if pid == 0:
+            code = 1
+            try:
+                signal.alarm(10)
+                action()
+                code = 0
+            finally:
+                os._exit(code)
+    finally:
+        release.set()
+        thread.join(30)
+    assert not thread.is_alive()
+    _, status = os.waitpid(pid, 0)
+    return status
 
 
 class TestInteractionType:
@@ -300,6 +338,188 @@ class TestInteractionType:
             release.set()
             thread.join(10)
 
+    def test_sequence_default_type_threads(self):
+        # #3622: two sequences that run at the same time in two threads, with
+        # different default interaction types, each see their own, and leave
+        # the interaction type as it was.
+        def policy(default, net):
+            return ProbabilisticTensorDictSequential(
+                TensorDictModule(net, in_keys=["obs"], out_keys=["loc"]),
+                ProbabilisticTensorDictModule(
+                    ["loc", "scale"],
+                    ["action"],
+                    distribution_class=Normal,
+                    default_interaction_type=default,
+                ),
+            )
+
+        def slow_net(inside, release, seen):
+            def net(obs):
+                inside.set()
+                release.wait(10)
+                seen.append(interaction_type())
+                return obs
+
+            return net
+
+        in_a, out_a, in_b, out_b = (threading.Event() for _ in range(4))
+        seen_a, seen_b = [], []
+        td = TensorDict(obs=torch.zeros(3), scale=torch.ones(3))
+        a = threading.Thread(
+            target=policy("random", slow_net(in_a, out_a, seen_a)), args=(td.copy(),)
+        )
+        b = threading.Thread(
+            target=policy("deterministic", slow_net(in_b, out_b, seen_b)),
+            args=(td.copy(),),
+        )
+        try:
+            a.start()
+            assert in_a.wait(10)
+            b.start()
+            assert in_b.wait(10)
+            out_a.set()
+            a.join(10)
+            assert not a.is_alive()
+            out_b.set()
+            b.join(10)
+            assert not b.is_alive()
+        finally:
+            out_a.set()
+            out_b.set()
+            a.join(10)
+            b.join(10)
+        assert seen_a == [InteractionType.RANDOM]
+        assert seen_b == [InteractionType.DETERMINISTIC]
+        assert interaction_type() is None
+        greedy = policy("deterministic", lambda obs: obs)
+        assert (greedy(td.copy())["action"] == 0).all()
+
+    @pytest.mark.parametrize(
+        "default, expected",
+        [
+            ("random", InteractionType.RANDOM),
+            ("deterministic", InteractionType.DETERMINISTIC),
+            ("MODE", InteractionType.MODE),
+            (5, None),
+        ],
+    )
+    def test_sequence_default_type_str(self, default, expected):
+        # #3622: get_dist_params converts a default that is a string into an
+        # InteractionType for the modules it runs, and rejects other values.
+        seen = []
+
+        def net(obs):
+            seen.append(interaction_type())
+            return obs
+
+        prob = ProbabilisticTensorDictModule(
+            ["loc", "scale"], ["action"], distribution_class=Normal
+        )
+        prob.default_interaction_type = default
+        seq = ProbabilisticTensorDictSequential(
+            TensorDictModule(net, in_keys=["obs"], out_keys=["loc"]), prob
+        )
+        td = TensorDict(obs=torch.zeros(3), scale=torch.ones(3))
+        if expected is None:
+            with pytest.raises(ValueError, match="5 is not a valid InteractionType"):
+                seq.get_dist_params(td)
+            assert seen == []
+        else:
+            seq.get_dist_params(td)
+            assert len(seen) == 1 and seen[0] is expected
+        assert interaction_type() is None
+
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+    def test_own_block_after_fork_threads(self):
+        # #3622: a child forked while another thread holds the lock of a mode
+        # enters an internal block of that mode without waiting.
+        cm = _ContextManager()
+        assert cm in _CONTEXT_MANAGERS
+
+        def enter():
+            with _OwnModeBlock(cm, "own"):
+                assert cm.get_mode() == "own"
+
+        status = _run_in_fork_while_held(cm._lock, enter)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+
+    def test_own_block_exit_first_thread_mode_threads(self):
+        # #3622: a thread that sets its own mode for the first time while an
+        # internal block of another thread exits reads its own mode.
+        a_checked, a_after, d_progress = (threading.Event() for _ in range(3))
+        go_a, go_a2, go_d = (threading.Event() for _ in range(3))
+        events = (a_checked, a_after, d_progress, go_a, go_a2, go_d)
+        reads = []
+
+        class Lock:
+            def __init__(self):
+                self.lock = threading.Lock()
+
+            def __enter__(self):
+                if threading.current_thread().name == "d":
+                    d_progress.set()
+                self.lock.acquire()
+
+            def __exit__(self, *exc):
+                self.lock.release()
+
+        class Manager(_ContextManager):
+            @property
+            def _thread_modes_set(self):
+                value = self.__dict__["thread_modes_set"]
+                if threading.current_thread().name == "a":
+                    # Pause on the first and second reads of the exit
+                    reads.append(value)
+                    done, go = (
+                        (a_checked, go_a) if len(reads) == 1 else (a_after, go_a2)
+                    )
+                    done.set()
+                    go.wait(10)
+                return value
+
+            @_thread_modes_set.setter
+            def _thread_modes_set(self, value):
+                self.__dict__["thread_modes_set"] = value
+
+        cm = Manager()
+        cm._lock = Lock()
+        seen = []
+
+        def block():
+            with _OwnModeBlock(cm, "own"):
+                pass
+            a_after.set()
+
+        def first_thread_mode():
+            cm.set_thread_mode("mine")
+            d_progress.set()
+            go_d.wait(10)
+            seen.append(cm.get_mode())
+
+        a = threading.Thread(target=block, name="a")
+        d = threading.Thread(target=first_thread_mode, name="d")
+        try:
+            a.start()
+            assert a_checked.wait(10)
+            d.start()
+            # d set its mode, or waits for the lock that a holds
+            assert d_progress.wait(10)
+            go_a.set()
+            assert a_after.wait(10)
+            go_d.set()
+            d.join(10)
+            assert not d.is_alive()
+            go_a2.set()
+            a.join(10)
+            assert not a.is_alive()
+        finally:
+            for event in events:
+                event.set()
+            a.join(10)
+            d.join(10)
+        assert seen == ["mine"]
+        assert cm.get_mode() is None
+
     def test_str_enum(self):
         # InteractionType derives from enum.StrEnum, or from the backport
         # tensordict.nn.utils._StrEnum before Python 3.11.
@@ -459,6 +679,99 @@ class TestInteractionType:
 
 
 class TestTDModule:
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+    def test_class_keys_after_fork_threads(self):
+        # #3622: a child forked while another thread holds the lock of the
+        # class-level keys makes the first instance of such a class without
+        # waiting.
+        from tensordict.nn import common
+
+        def first_instance():
+            class Mod(TensorDictModuleBase):
+                in_keys = ["a"]
+                out_keys = ["b"]
+
+                def forward(self, td):
+                    return td
+
+            assert Mod().in_keys == ["a"]
+
+        status = _run_in_fork_while_held(common._CLASS_KEYS_LOCK, first_instance)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+
+    def test_class_keys_first_instances_threads(self, monkeypatch):
+        # #3622: two threads that build the first instances of a class with
+        # class-level keys both get modules with these keys.
+        paused, release, second = (threading.Event() for _ in range(3))
+        unravel = tensordict.nn.common.unravel_key_list
+        calls = []
+
+        def slow_unravel(keys):
+            calls.append(keys)
+            if len(calls) == 1:
+                paused.set()
+                release.wait(10)
+            return unravel(keys)
+
+        class CountingLock:
+            # Tells the test when a second thread waits for the lock
+            def __init__(self):
+                self.lock, self.entries = threading.Lock(), 0
+
+            def __enter__(self):
+                self.entries += 1
+                if self.entries > 1:
+                    second.set()
+                self.lock.acquire()
+
+            def __exit__(self, *exc):
+                self.lock.release()
+
+        monkeypatch.setattr(tensordict.nn.common, "unravel_key_list", slow_unravel)
+        monkeypatch.setattr(
+            tensordict.nn.common, "_CLASS_KEYS_LOCK", CountingLock(), raising=False
+        )
+
+        class Mod(TensorDictModuleBase):
+            in_keys = ["a"]
+
+            def __init__(self):
+                super().__init__()
+                self.out_keys = ["b"]
+                try:
+                    self.seen = list(self.in_keys)
+                finally:
+                    second.set()
+
+            def forward(self, tensordict):
+                return tensordict
+
+        results = [None, None]
+
+        def build(i):
+            try:
+                results[i] = Mod().seen
+            except Exception as err:
+                results[i] = err
+
+        first = threading.Thread(target=build, args=(0,))
+        other = threading.Thread(target=build, args=(1,))
+        try:
+            first.start()
+            assert paused.wait(10)
+            other.start()
+            assert second.wait(10)
+            release.set()
+            first.join(10)
+            other.join(10)
+        finally:
+            release.set()
+            first.join(10)
+            other.join(10)
+        assert not first.is_alive() and not other.is_alive()
+        assert results == [["a"], ["a"]]
+        assert Mod().in_keys == ["a"]
+
     class MyMutableSequence(MutableSequence):
         def __init__(self, initial_data=None):
             self._data = [] if initial_data is None else list(initial_data)
@@ -10669,6 +10982,70 @@ class TestTensorDictParams:
 
 
 class TestCompositeDist:
+    @pytest.mark.parametrize("aggregate", [False, True])
+    @pytest.mark.parametrize("method", ["log_prob", "forward", "joint", "dist"])
+    def test_log_prob_mode_threads(self, aggregate, method):
+        # #3622: a log-probability computed in one thread does not change
+        # composite_lp_aggregate() in another, nor undo its block.
+        inside, release = threading.Event(), threading.Event()
+
+        class SlowNormal(Normal):
+            def log_prob(self, value):
+                inside.set()
+                release.wait(10)
+                return super().log_prob(value)
+
+        td = TensorDict(
+            params=TensorDict(
+                cont=TensorDict(
+                    loc=torch.zeros(3), scale=torch.ones(3), batch_size=[3]
+                ),
+                batch_size=[3],
+            ),
+            cont=torch.zeros(3),
+            batch_size=[3],
+        )
+        errors = []
+
+        def call(module):
+            # The block below changes the mode while the call runs: the
+            # module may raise for that, as it does in one thread.
+            try:
+                if method == "dist":
+                    module.get_dist(td).log_prob(td.copy())
+                elif method == "log_prob":
+                    module.log_prob(td.copy())
+                else:
+                    module(td.copy())
+            except RuntimeError as err:
+                errors.append(err)
+
+        with set_composite_lp_aggregate(aggregate):
+            module = ProbabilisticTensorDictModule(
+                in_keys=["params"],
+                out_keys=["cont"],
+                distribution_class=CompositeDistribution,
+                distribution_kwargs={"distribution_map": {"cont": SlowNormal}},
+                return_log_prob=method in ("forward", "joint"),
+                default_interaction_type="random" if method == "joint" else "mode",
+            )
+            thread = threading.Thread(target=call, args=(module,))
+            try:
+                thread.start()
+                assert inside.wait(10)
+                assert composite_lp_aggregate() is aggregate
+                with set_composite_lp_aggregate(not aggregate):
+                    release.set()
+                    thread.join(10)
+                    assert not thread.is_alive()
+                    assert composite_lp_aggregate() is (not aggregate)
+                assert composite_lp_aggregate() is aggregate
+            finally:
+                release.set()
+                thread.join(10)
+        assert not thread.is_alive()
+        assert all("composite_lp_aggregate" in str(e) for e in errors), errors
+
     def test_const(self):
         params = TensorDict(
             {

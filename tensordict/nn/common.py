@@ -8,6 +8,8 @@ from __future__ import annotations
 import contextlib
 import functools
 import inspect
+import os
+import threading
 import warnings
 from functools import wraps
 from textwrap import indent
@@ -505,6 +507,22 @@ class _OutKeysSelect:
         self.remove()
 
 
+# Taken by the first instantiation of a class with class-level in_keys or
+# out_keys, which turns them into properties
+_CLASS_KEYS_LOCK = threading.Lock()
+
+
+def _reset_class_keys_lock_after_fork() -> None:
+    # A thread that held the lock at fork() does not exist in the child, which
+    # would otherwise wait for it at its next first instantiation.
+    global _CLASS_KEYS_LOCK
+    _CLASS_KEYS_LOCK = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):  # not available on Windows, which cannot fork
+    os.register_at_fork(after_in_child=_reset_class_keys_lock_after_fork)
+
+
 class TensorDictModuleBase(nn.Module):
     """Base class of the tensordict modules, which read ``in_keys`` from a tensordict and write ``out_keys``.
 
@@ -548,24 +566,60 @@ class TensorDictModuleBase(nn.Module):
 
     def __new__(cls, *args, **kwargs):
         # check the out_keys and in_keys in the dict
-        if "in_keys" in cls.__dict__ and not isinstance(
-            cls.__dict__.get("in_keys"), property
+        if (
+            "in_keys" in cls.__dict__
+            and not isinstance(cls.__dict__.get("in_keys"), property)
+        ) or (
+            "out_keys" in cls.__dict__
+            and not isinstance(cls.__dict__.get("out_keys"), property)
         ):
-            in_keys = cls.__dict__.get("in_keys")
-            # now let's remove it
-            delattr(cls, "in_keys")
-            cls._in_keys = unravel_key_list(in_keys)
-            cls.in_keys = TensorDictModuleBase.in_keys
-        if "out_keys" in cls.__dict__ and not isinstance(
-            cls.__dict__.get("out_keys"), property
-        ):
-            out_keys = cls.__dict__.get("out_keys")
-            # now let's remove it
-            delattr(cls, "out_keys")
-            out_keys = unravel_key_list(out_keys)
-            cls._out_keys = out_keys
-            cls._out_keys_apparent = out_keys
-            cls.out_keys = TensorDictModuleBase.out_keys
+            if is_compiling():
+                # Compiled code converts the keys without the lock, as before
+                if "in_keys" in cls.__dict__ and not isinstance(
+                    cls.__dict__.get("in_keys"), property
+                ):
+                    in_keys = cls.__dict__.get("in_keys")
+                    # now let's remove it
+                    delattr(cls, "in_keys")
+                    cls._in_keys = unravel_key_list(in_keys)
+                    cls.in_keys = TensorDictModuleBase.in_keys
+                if "out_keys" in cls.__dict__ and not isinstance(
+                    cls.__dict__.get("out_keys"), property
+                ):
+                    out_keys = cls.__dict__.get("out_keys")
+                    # now let's remove it
+                    delattr(cls, "out_keys")
+                    out_keys = unravel_key_list(out_keys)
+                    cls._out_keys = out_keys
+                    cls._out_keys_apparent = out_keys
+                    cls.out_keys = TensorDictModuleBase.out_keys
+            else:
+                # One thread at a time, and the hidden keys are set before the
+                # class-level keys go, so that a thread that finds no in_keys or
+                # out_keys in the class finds them in the properties (#3622)
+                with _CLASS_KEYS_LOCK:
+                    if "in_keys" in cls.__dict__ and not isinstance(
+                        cls.__dict__.get("in_keys"), property
+                    ):
+                        in_keys = cls.__dict__.get("in_keys")
+                        try:
+                            cls._in_keys = unravel_key_list(in_keys)  # ty: ignore[invalid-attribute-access]  # as for compiled code above
+                        finally:
+                            # now let's remove it
+                            delattr(cls, "in_keys")
+                        cls.in_keys = TensorDictModuleBase.in_keys
+                    if "out_keys" in cls.__dict__ and not isinstance(
+                        cls.__dict__.get("out_keys"), property
+                    ):
+                        out_keys = cls.__dict__.get("out_keys")
+                        try:
+                            out_keys = unravel_key_list(out_keys)
+                            cls._out_keys = out_keys  # ty: ignore[invalid-attribute-access]  # as for compiled code above
+                            cls._out_keys_apparent = out_keys  # ty: ignore[invalid-attribute-access]  # as for compiled code above
+                        finally:
+                            # now let's remove it
+                            delattr(cls, "out_keys")
+                        cls.out_keys = TensorDictModuleBase.out_keys
         out = super().__new__(cls)
         # Give each instance its own copy of the class-level keys, so that an
         # in-place change on one instance does not show on the others (#3804).

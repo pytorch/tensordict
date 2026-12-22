@@ -53,7 +53,12 @@ from torch import Tensor
 from torch._C._functorch import (  # noqa: F401  # @manual=fbcode//caffe2:torch
     is_batchedtensor,
 )
-from torch.compiler import allow_in_graph, assume_constant_result, is_compiling
+from torch.compiler import (
+    allow_in_graph,
+    assume_constant_result,
+    is_compiling,
+    is_dynamo_compiling,
+)
 from torch.nn.parameter import (
     Buffer,
     UninitializedBuffer,
@@ -4700,6 +4705,10 @@ class _ThreadMode(threading.local):
         self.mode = _UNSET_MODE
 
 
+# The _ContextManager instances, whose locks a forked child replaces
+_CONTEXT_MANAGERS: weakref.WeakSet[_ContextManager] = weakref.WeakSet()
+
+
 class _ContextManager:
     # Reading or writing one attribute is atomic, so no lock is needed: the
     # mode is read on every call of a tensordict.nn module.
@@ -4708,6 +4717,11 @@ class _ContextManager:
         self._local = _ThreadMode()
         # Until a thread sets its own mode, reads skip the slower per-thread slot
         self._has_thread_modes = False
+        # set_thread_mode turns the slot on for good, _OwnModeBlock while open
+        self._thread_modes_set = False
+        self._own_blocks = 0
+        self._lock = threading.Lock()
+        _CONTEXT_MANAGERS.add(self)
 
     def get_mode(self) -> Any | None:
         if self._has_thread_modes:
@@ -4727,8 +4741,59 @@ class _ContextManager:
         return self._local.mode
 
     def set_thread_mode(self, type: Any) -> None:
+        if not is_dynamo_compiling() and not self._thread_modes_set:
+            # Under the lock, so that an _OwnModeBlock exit cannot clear the
+            # slot between the two writes and the read of this thread's mode
+            with self._lock:
+                self._thread_modes_set = True
+                self._has_thread_modes = True
+        self._thread_modes_set = True
         self._has_thread_modes = True
         self._local.mode = type
+
+
+def _reset_context_manager_locks_after_fork() -> None:
+    # A thread that held one of these locks at fork() does not exist in the
+    # child, which would otherwise wait for it at its next internal block.
+    for manager in list(_CONTEXT_MANAGERS):
+        manager._lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):  # not available on Windows, which cannot fork
+    os.register_at_fork(after_in_child=_reset_context_manager_locks_after_fork)
+
+
+class _OwnModeBlock:
+    # A block that tensordict enters by itself, inside a call: the mode changes
+    # for the calling thread only, so that blocks that other threads enter are
+    # left alone (#3622). Compiled code sets the process-wide mode, as before.
+    def __init__(self, manager: _ContextManager, mode: Any) -> None:
+        self.manager = manager
+        self.mode = mode
+
+    def __enter__(self) -> None:
+        manager = self.manager
+        if is_dynamo_compiling():
+            self.prev = manager.get_mode()
+            manager.set_mode(self.mode)
+            return
+        with manager._lock:
+            manager._own_blocks += 1
+            manager._has_thread_modes = True
+        self.prev = manager._local.mode
+        manager._local.mode = self.mode
+
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        manager = self.manager
+        if is_dynamo_compiling():
+            manager.set_mode(self.prev)
+            return
+        manager._local.mode = self.prev
+        with manager._lock:
+            manager._own_blocks -= 1
+            if not manager._own_blocks and not manager._thread_modes_set:
+                # Reads skip the slot again, unless set_thread_mode ran
+                manager._has_thread_modes = False
 
 
 def _maybe_correct_neg_dim(
