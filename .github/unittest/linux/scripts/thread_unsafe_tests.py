@@ -91,10 +91,13 @@ THREAD_UNSAFE_TESTS = (
             "test/nn/test_nn.py::TestInteractionType::test_extra_exit_after_thread_local_block_stops_warnings_threads",
             "test/nn/test_nn.py::TestInteractionType::test_extra_exit_other_thread_threads",
             "test/nn/test_nn.py::TestInteractionType::test_extra_exit_returns",
+            "test/nn/test_nn.py::TestInteractionType::test_extra_thread_local_exit_in_default_block_threads",
             "test/nn/test_nn.py::TestInteractionType::test_first_block_ends_first_stops_warnings_threads",
             "test/nn/test_nn.py::TestInteractionType::test_generator_blocks_in_one_thread_do_not_warn",
             "test/nn/test_nn.py::TestInteractionType::test_out_of_order_exits_in_one_thread_do_not_warn",
             "test/nn/test_nn.py::TestInteractionType::test_reentry_stops_warnings_threads",
+            "test/nn/test_nn.py::TestInteractionType::test_thread_local_block_in_generator_resumed_in_other_thread_threads",
+            "test/nn/test_nn.py::TestInteractionType::test_thread_local_block_inside_default_block_keeps_warnings_threads",
         ),
     ),
     (
