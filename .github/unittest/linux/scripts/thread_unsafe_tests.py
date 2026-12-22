@@ -137,6 +137,14 @@ THREAD_UNSAFE_TESTS = (
         ),
     ),
     (
+        "builds its data in a helper that enters the capture mode, which is process-wide",
+        (
+            # get_nested enters _set_capture_non_tensor_stack(True), which the
+            # source scan of the test function does not see
+            "test/tensorclass/test_tensorclass.py::TestNesting::*",
+        ),
+    ),
+    (
         "mutates a fixture or parameter object that every thread shares",
         (
             # every test of these classes gets the same fixture object in all
