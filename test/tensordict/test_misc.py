@@ -11,6 +11,7 @@ import json
 import os
 import sysconfig
 import threading
+import types
 import warnings
 
 import pytest
@@ -2325,6 +2326,31 @@ class _PausingDict(dict):
         return value
 
 
+class _PauseOnConsolidated:
+    """Pauses the first check for the consolidated record in the thread of ``_pause_hook``."""
+
+    def __getattribute__(self, name):
+        value = super().__getattribute__(name)
+        if name == "_consolidated":
+            hook = object.__getattribute__(self, "__dict__").get("_pause_hook")
+            if (
+                hook is not None
+                and threading.current_thread() is hook.thread
+                and not hook.paused.is_set()
+            ):
+                hook.paused.set()
+                assert hook.resume.wait(30)
+        return value
+
+
+class _PausingConsolidatedTD(_PauseOnConsolidated, TensorDict):
+    pass
+
+
+class _PausingConsolidatedLazyTD(_PauseOnConsolidated, LazyStackedTensorDict):
+    pass
+
+
 class TestFreeThreading:
     """Tests for free-threading (GIL-less Python) compatibility."""
 
@@ -2424,6 +2450,53 @@ class TestFreeThreading:
             assert sub.is_locked
         # the root that held the sub before stays locked too
         assert other is None or other.is_locked
+
+    @pytest.mark.parametrize("lazy", [False, True])
+    def test_unlock_shared_consolidated_sub_threads(self, lazy):
+        # Two threads that unlock two roots sharing a consolidated
+        # sub-tensordict, or lazy stack, both unlock it. Thread A pauses right
+        # after it finds the consolidated record of the sub, and thread B
+        # unlocks the other root, which removes the record, then.
+        if lazy:
+            sub = LazyStackedTensorDict(
+                TensorDict(x=torch.zeros(3)), TensorDict(x=torch.ones(3))
+            ).consolidate()
+            sub.__class__ = _PausingConsolidatedLazyTD
+        else:
+            sub = TensorDict(x=torch.zeros(3), y={"z": torch.ones(2)}).consolidate()
+            sub.__class__ = _PausingConsolidatedTD
+        roots = [TensorDict(s=sub).lock_(), TensorDict(s=sub).lock_()]
+        hook = types.SimpleNamespace(paused=threading.Event(), resume=threading.Event())
+        errors = []
+
+        def unlock(root):
+            try:
+                root.unlock_()
+            except Exception as err:
+                errors.append(err)
+            finally:
+                # also when the hook did not pause
+                hook.paused.set()
+
+        thread_a = threading.Thread(target=unlock, args=(roots[0],))
+        thread_b = threading.Thread(target=unlock, args=(roots[1],))
+        hook.thread = thread_a
+        sub.__dict__["_pause_hook"] = hook
+        thread_a.start()
+        try:
+            assert hook.paused.wait(30)
+            thread_b.start()
+            thread_b.join(30)
+            assert not thread_b.is_alive()
+        finally:
+            hook.resume.set()
+            thread_a.join(30)
+        assert not thread_a.is_alive()
+        assert not errors
+        assert not any(root.is_locked for root in roots)
+        assert not sub.is_locked
+        assert "_consolidated" not in sub.__dict__
+        sub["w"] = torch.zeros(sub.batch_size)
 
 
 class TestFromSchema:

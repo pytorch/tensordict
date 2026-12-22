@@ -16,12 +16,15 @@ import pkgutil
 import queue
 import random
 import re
+import signal
 import subprocess
 import sys
+import threading
 import time
 import types
 import warnings
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -31,7 +34,7 @@ import tensordict
 import tensordict._td
 import tensordict.tensordict
 import torch
-from _utils_internal import get_available_devices
+from _utils_internal import get_available_devices, LockContention
 from tensordict import (
     _deprecation,
     assert_close,
@@ -62,7 +65,192 @@ from tensordict.utils import (
     isin,
     parse_tensor_dict_string,
     remove_duplicates,
+    timeit,
 )
+
+
+def test_timeit_preserves_both_updates(monkeypatch):
+    race = LockContention(monkeypatch, timeit, "_lock")
+
+    class Count(int):
+        def __add__(self, other):
+            race.pause()
+            return super().__add__(other)
+
+    monkeypatch.setattr(timeit, "_REG", {"step": [0.0, 0.0, Count(0)]})
+
+    def step():
+        with timeit("step"):
+            pass
+
+    race.run(step, step)
+    assert timeit._REG["step"][2] == 2
+
+
+def test_concurrent_timeit(monkeypatch):
+    monkeypatch.setattr(timeit, "_REG", {})
+    clock = threading.local()
+    monkeypatch.setattr(
+        tensordict.utils,
+        "time",
+        types.SimpleNamespace(time=lambda: clock.now, perf_counter=lambda: clock.now),
+    )
+    start = threading.Barrier(8, timeout=10)
+
+    @timeit("step")
+    def step(nested=False):
+        if nested:
+            start.wait()
+            clock.now += 1
+            step()
+        clock.now += 1
+
+    def run(offset):
+        clock.now = offset * 10000
+        step(nested=True)
+        for _ in range(1000):
+            step()
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(run, range(8)))
+    assert timeit._REG["step"] == [1004 / 1002, 8 * 1004, 8 * 1002]
+    timeit.erase()
+    assert timeit._REG["step"] == [0, 0, 0]
+
+
+def test_timeit_interleaved_generators(monkeypatch):
+    # Timers held across a yield exit in another order than they entered:
+    # each must record its own duration.
+    monkeypatch.setattr(timeit, "_REG", {})
+    clock = types.SimpleNamespace(now=0.0)
+    monkeypatch.setattr(
+        tensordict.utils,
+        "time",
+        types.SimpleNamespace(time=lambda: clock.now, perf_counter=lambda: clock.now),
+    )
+
+    def gen(name):
+        with timeit(name):
+            yield
+
+    x, y = gen("x"), gen("y")
+    next(x)
+    clock.now = 1.0
+    next(y)
+    clock.now = 3.0
+    next(x, None)
+    clock.now = 7.0
+    next(y, None)
+    assert timeit._REG == {"x": [3.0, 3.0, 1], "y": [6.0, 6.0, 1]}
+
+
+def test_timeit_subclass_decorator_keeps_its_instance(monkeypatch):
+    # A subclass used as a decorator times each call with the instance it was
+    # given: its __init__ may take other arguments, and its instance may hold
+    # state.
+    monkeypatch.setattr(timeit, "_REG", {})
+    seen = []
+
+    class Scaled(timeit):
+        def __init__(self, name, scale):
+            super().__init__(name)
+            self.scale = scale
+
+        def __exit__(self, *exc):
+            seen.append(self.scale)
+            return super().__exit__(*exc)
+
+    @Scaled("scaled", 2.0)
+    def f(x):
+        return x + 1
+
+    assert [f(1), f(2)] == [2, 3]
+    assert seen == [2.0, 2.0]
+    assert timeit._REG["scaled"][2] == 2
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="forks a process that runs other threads"
+)
+def test_timeit_lock_reset_after_fork(monkeypatch):
+    # After a fork while another thread holds the timeit lock, the child's
+    # next timeit exit, print or erase must not wait for that thread, which
+    # does not exist in the child.
+    monkeypatch.setattr(timeit, "_REG", {})
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with timeit._lock:
+            held.set()
+            release.wait(30)
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    try:
+        assert held.wait(30)
+        with warnings.catch_warnings():
+            # Python 3.12+ warns that fork() in a process with threads may
+            # deadlock in the child: the case this test checks
+            warnings.simplefilter("ignore", DeprecationWarning)
+            pid = os.fork()
+        if pid == 0:
+            code = 1
+            try:
+                # the child is killed, instead of hanging, if it waits
+                signal.alarm(10)
+                with timeit("child"):
+                    pass
+                timeit.print()
+                timeit.erase()
+                code = 0
+            finally:
+                os._exit(code)
+    finally:
+        release.set()
+        thread.join()
+    _, status = os.waitpid(pid, 0)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="forks a process to catch a hang")
+def test_timeit_reentry_from_signal_handler(monkeypatch):
+    # A signal handler that uses timeit can run in the thread that holds the
+    # timeit lock, here while timeit records the outer block: it must not
+    # wait for itself.
+    class HookedReg(dict):
+        hook = None
+
+        def setdefault(self, *args):
+            hook, HookedReg.hook = HookedReg.hook, None
+            if hook is not None:
+                hook()
+            return super().setdefault(*args)
+
+    monkeypatch.setattr(timeit, "_REG", HookedReg())
+    with warnings.catch_warnings():
+        # Python 3.12+ warns about fork() in a process with threads
+        warnings.simplefilter("ignore", DeprecationWarning)
+        pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            # the child is killed, instead of hanging, if it waits
+            signal.alarm(10)
+
+            def handler(signum, frame):
+                with timeit("handler"):
+                    pass
+
+            signal.signal(signal.SIGUSR1, handler)
+            HookedReg.hook = lambda: signal.raise_signal(signal.SIGUSR1)
+            with timeit("outer"):
+                pass
+            if timeit._REG["outer"][2] == 1 and timeit._REG["handler"][2] == 1:
+                code = 0
+        finally:
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
 
 
 @pytest.mark.parametrize("tensor", [torch.rand(2, 3, 4, 5), torch.rand(2, 3, 4, 5, 6)])

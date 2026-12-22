@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import warnings
 from typing import Any
 
@@ -64,7 +65,12 @@ def _restore_env(name: str, old) -> None:
     if old is _ENV_UNTOUCHED:
         return
     if old is None:
-        os.environ.pop(name, None)
+        # not os.environ.pop(name, None): it reads, then deletes, and raises
+        # KeyError when another thread deletes the variable in between
+        try:
+            del os.environ[name]
+        except KeyError:
+            pass
     else:
         os.environ[name] = old
 
@@ -77,7 +83,11 @@ def _restore_env_from_mode(name: str, mode) -> None:
     if is_compiling():
         return
     if mode is None:
-        os.environ.pop(name, None)
+        # not os.environ.pop(name, None), as in _restore_env
+        try:
+            del os.environ[name]
+        except KeyError:
+            pass
     else:
         os.environ[name] = str(mode)
 
@@ -333,11 +343,14 @@ def lazy_legacy(allow_none=False):
         >>> lazy_legacy()
         False
     """
-    if _LAZY_OP is None and allow_none:
+    # read the global once: another thread's block may switch it from the
+    # environment's string to a bool between two reads
+    lazy_op = _LAZY_OP
+    if lazy_op is None and allow_none:
         return None
-    if _LAZY_OP is None:
+    if lazy_op is None:
         return _DEFAULT_LAZY_OP
-    return _strtobool(_LAZY_OP) if isinstance(_LAZY_OP, str) else _LAZY_OP
+    return _strtobool(lazy_op) if isinstance(lazy_op, str) else lazy_op
 
 
 _CAPTURE_NONTENSOR_STACK_REPLACEMENT = (
@@ -372,6 +385,16 @@ if _CAPTURE_NONTENSOR_STACK is not None and _CAPTURE_NONTENSOR_STACK.lower() in 
     )
 
 
+class _CaptureInThread(threading.local):
+    value = False
+
+
+# Turns the capture mode on in this thread only, in eager: NonTensorStack.data
+# and torch.cat(..., out=NonTensorData) set it, so that they do not change what
+# other threads stack
+_CAPTURE_IN_THREAD = _CaptureInThread()
+
+
 class _set_capture_non_tensor_stack(_DecoratorContextManager):
     # Sets the capture mode without warning: tensordict uses it internally.
 
@@ -384,6 +407,10 @@ class _set_capture_non_tensor_stack(_DecoratorContextManager):
 
     def __enter__(self) -> None:
         global _CAPTURE_NONTENSOR_STACK
+        if not is_compiling():
+            # inside NonTensorStack.data, the block gives the mode it sets
+            self._old_in_thread = _CAPTURE_IN_THREAD.value
+            _CAPTURE_IN_THREAD.value = False
         if _has_mode(capture_non_tensor_stack, self.mode):
             # the block changes nothing: leave the environment alone
             self._old_mode, self._old_env = _CAPTURE_NONTENSOR_STACK, _ENV_UNTOUCHED
@@ -409,6 +436,8 @@ class _set_capture_non_tensor_stack(_DecoratorContextManager):
             _restore_env_from_mode("CAPTURE_NONTENSOR_STACK", self._old_mode)
         _CAPTURE_NONTENSOR_STACK = self._old_mode
         _restore_env("CAPTURE_NONTENSOR_STACK", self._old_env)
+        if not is_compiling():
+            _CAPTURE_IN_THREAD.value = self._old_in_thread
 
 
 class set_capture_non_tensor_stack(_set_capture_non_tensor_stack):
@@ -472,20 +501,17 @@ def capture_non_tensor_stack(allow_none=False):
         >>> capture_non_tensor_stack()
         False
     """
-    if _CAPTURE_NONTENSOR_STACK is None and allow_none:
+    if not is_compiling() and _CAPTURE_IN_THREAD.value:
+        return True
+    # read the global once, as in lazy_legacy
+    capture = _CAPTURE_NONTENSOR_STACK
+    if capture is None and allow_none:
         return None
-    if _CAPTURE_NONTENSOR_STACK is None:
+    if capture is None:
         return _DEFAULT_CAPTURE_NONTENSOR_STACK
-    if (
-        isinstance(_CAPTURE_NONTENSOR_STACK, str)
-        and _CAPTURE_NONTENSOR_STACK.lower() == "none"
-    ):
+    if isinstance(capture, str) and capture.lower() == "none":
         return _DEFAULT_CAPTURE_NONTENSOR_STACK
-    return (
-        _strtobool(_CAPTURE_NONTENSOR_STACK)
-        if isinstance(_CAPTURE_NONTENSOR_STACK, str)
-        else _CAPTURE_NONTENSOR_STACK
-    )
+    return _strtobool(capture) if isinstance(capture, str) else capture
 
 
 _LIST_TO_STACK_REPLACEMENT = (
@@ -613,17 +639,15 @@ def list_to_stack(allow_none=False):
         >>> list_to_stack()
         True
     """
-    if _LIST_TO_STACK is None and allow_none:
+    # read the global once, as in lazy_legacy
+    to_stack = _LIST_TO_STACK
+    if to_stack is None and allow_none:
         return None
-    if _LIST_TO_STACK is None:
+    if to_stack is None:
         return _DEFAULT_LIST_TO_STACK
-    if isinstance(_LIST_TO_STACK, str) and _LIST_TO_STACK.lower() == "none":
+    if isinstance(to_stack, str) and to_stack.lower() == "none":
         return _DEFAULT_LIST_TO_STACK
-    return (
-        _strtobool(_LIST_TO_STACK)
-        if isinstance(_LIST_TO_STACK, str)
-        else _LIST_TO_STACK
-    )
+    return _strtobool(to_stack) if isinstance(to_stack, str) else to_stack
 
 
 for _name in __all__:

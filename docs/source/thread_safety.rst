@@ -144,13 +144,6 @@ both calls return
   started. A call that overlaps another thread's
   :class:`~tensordict.nn.set_skip_existing` block can leave the mode on, so
   that later module calls return the stored outputs instead of running.
-- Two overlapping reads of ``NonTensorStack.data`` can raise
-  ``AttributeError`` and leave the non-tensor capture mode on, together with
-  the ``CAPTURE_NONTENSOR_STACK`` environment variable, so that
-  :func:`torch.stack` of rows with equal strings returns one string.
-- A write of strings into a memory-mapped tensordict can raise
-  ``RuntimeError`` while another thread writes strings into another
-  memory-mapped tensordict.
 - While a probabilistic module samples with ``generator=``, other threads
   that draw random numbers draw from that generator instead of the global
   one.

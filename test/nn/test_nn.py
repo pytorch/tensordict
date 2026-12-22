@@ -83,6 +83,7 @@ from tensordict.nn.utils import (
     _composite_lp_aggregate,
     _dispatch_td_nn_modules,
     _set_dispatch_td_nn_modules,
+    _set_dispatch_td_nn_modules_thread_local,
     composite_lp_aggregate,
     set_composite_lp_aggregate,
     set_skip_existing,
@@ -2118,7 +2119,7 @@ class TestTDModule:
         assert _dispatch_td_nn_modules() == mode
 
     def test_dispatch_thread_local_threads(self):
-        # Two threads in thread_local blocks of opposite modes each see their
+        # Two threads in per-thread blocks of opposite modes each see their
         # own mode, and leave the process-wide mode as it was.
         base = _dispatch_td_nn_modules()
         both_in = threading.Barrier(2, timeout=10)
@@ -2126,7 +2127,7 @@ class TestTDModule:
         seen = {}
 
         def worker(name, mode, exits_first):
-            with _set_dispatch_td_nn_modules(mode, thread_local=True):
+            with _set_dispatch_td_nn_modules_thread_local(mode):
                 both_in.wait()
                 seen[name, "inside"] = _dispatch_td_nn_modules()
                 if not exits_first:
@@ -2153,17 +2154,20 @@ class TestTDModule:
             ("off", "after"): base,
         }
         assert _dispatch_td_nn_modules() == base
-        assert _set_dispatch_td_nn_modules(True, thread_local=True).clone().thread_local
+        assert (
+            type(_set_dispatch_td_nn_modules_thread_local(True).clone())
+            is _set_dispatch_td_nn_modules_thread_local
+        )
 
     def test_dispatch_thread_local_other_thread(self):
-        # A thread_local block, and the blocks without the flag nested in it,
+        # A per-thread block, and the process-wide blocks nested in it,
         # do not change the mode that another thread reads.
         base = _dispatch_td_nn_modules()
         in_block, release = threading.Event(), threading.Event()
         seen = {}
 
         def other_thread():
-            with _set_dispatch_td_nn_modules(not base, thread_local=True):
+            with _set_dispatch_td_nn_modules_thread_local(not base):
                 with _set_dispatch_td_nn_modules(base):
                     with _set_dispatch_td_nn_modules(not base):
                         seen["nested"] = _dispatch_td_nn_modules()
@@ -9695,6 +9699,61 @@ class TestTensorDictParams:
                 got = detached[prefix + key]
                 assert got.dtype == leaf.dtype == torch.float64, key
                 assert got.data_ptr() == leaf.data_ptr(), key
+
+    def test_lock_shared_params_keeps_both_parents_threads(self):
+        # Two threads that lock two roots sharing a TensorDictParams keep both
+        # roots as lock parents of it. Thread A pauses right after it reads
+        # the (still missing) parents of the params, and thread B locks the
+        # other root then.
+        class PausingDict(dict):
+            def get(self, key, default=None):
+                value = super().get(key, default)
+                if (
+                    key == "__lock_parents_weakrefs"
+                    and threading.current_thread() is thread_a
+                    and not paused.is_set()
+                ):
+                    paused.set()
+                    assert resume.wait(30)
+                return value
+
+        params = TensorDictParams(TensorDict(w=torch.zeros(3)))
+        roots = [TensorDict(p=params), TensorDict(p=params)]
+        paused, resume = threading.Event(), threading.Event()
+        errors = []
+
+        def lock(root):
+            try:
+                root.lock_()
+            except Exception as err:
+                errors.append(err)
+            finally:
+                # also when the hook did not pause
+                paused.set()
+
+        thread_a = threading.Thread(target=lock, args=(roots[0],))
+        thread_b = threading.Thread(target=lock, args=(roots[1],))
+        object.__setattr__(params, "__dict__", PausingDict(params.__dict__))
+        thread_a.start()
+        try:
+            assert paused.wait(30)
+            thread_b.start()
+            thread_b.join(30)
+            assert not thread_b.is_alive()
+        finally:
+            resume.set()
+            thread_a.join(30)
+        assert not thread_a.is_alive()
+        assert not errors
+        parents = [ref() for ref in params._lock_parents_weakrefs]
+        assert any(parent is roots[0] for parent in parents)
+        assert any(parent is roots[1] for parent in parents)
+        # neither root unlocks the params while the other root holds them
+        for root in roots:
+            with pytest.raises(RuntimeError, match="Cannot unlock a tensordict"):
+                root.unlock_()
+            assert root.is_locked
+            assert params.is_locked
 
     @pytest.mark.parametrize("lock", ["lock_", "content", "parent"])
     @pytest.mark.parametrize(

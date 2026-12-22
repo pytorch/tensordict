@@ -13135,7 +13135,15 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
         # Remove consolidated metadata when unlocking to prevent silent errors
         if hasattr(self, "_consolidated"):
-            delattr(self, "_consolidated")
+            try:
+                delattr(self, "_consolidated")
+            except AttributeError:
+                # another thread that unlocks another parent of self has
+                # removed it since the check, or self reads it from another
+                # tensordict, as a TypedTensorDict reads its source's (#3980).
+                # Raise only if self still holds a record of its own
+                if "_consolidated" in self.__dict__:
+                    raise
 
         sub_tds = []
         for value in self._lock_sub_tensordicts():
