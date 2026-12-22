@@ -6443,7 +6443,14 @@ class LazyStackedTensorDict(TensorDictBase):
         # Remove consolidated metadata when unlocking to prevent silent errors,
         # as TensorDictBase._propagate_unlock does
         if hasattr(self, "_consolidated"):
-            delattr(self, "_consolidated")
+            try:
+                delattr(self, "_consolidated")
+            except AttributeError:
+                # another thread that unlocks another parent of self has
+                # removed it since the check; any other AttributeError is
+                # raised as before
+                if hasattr(self, "_consolidated"):
+                    raise
         sub_tds = defaultdict()
         for child in self.tensordicts:
             # we want to make sure that if the same child is present twice in the

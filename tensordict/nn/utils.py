@@ -506,6 +506,22 @@ class _set_dispatch_td_nn_modules(_DecoratorContextManager):
             _dispatch_tdnn_modules.set_mode(prev)
 
 
+class _set_dispatch_td_nn_modules_thread_local(_set_dispatch_td_nn_modules):
+    """Like :class:`_set_dispatch_td_nn_modules`, but the mode applies to the calling thread only.
+
+    Blocks that other threads enter do not change it. Inside the block, blocks
+    of :class:`_set_dispatch_td_nn_modules` that the same thread enters stay in
+    that thread too. Threads started inside the block see the process-wide mode.
+    """
+
+    def __enter__(self):
+        self._saved_modes.append(_dispatch_tdnn_modules.get_thread_mode())
+        _dispatch_tdnn_modules.set_thread_mode(self.mode)
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        _dispatch_tdnn_modules.set_thread_mode(self._saved_modes.pop())
+
+
 # Reproduce StrEnum for python<3.11
 
 

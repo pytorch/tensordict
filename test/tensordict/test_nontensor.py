@@ -31,6 +31,7 @@ import pytest
 import torch
 from tensordict import (
     _utils_key_json,
+    _utils_options,
     capture_non_tensor_stack,
     is_leaf_nontensor,
     lazy_stack,
@@ -44,7 +45,12 @@ from tensordict import (
     UnbatchedTensor,
 )
 from tensordict._utils_options import _set_capture_non_tensor_stack
-from tensordict.tensorclass import MetaData, NonTensorData, NonTensorStack
+from tensordict.tensorclass import (
+    MetaData,
+    NonTensorData,
+    NonTensorDataBase,
+    NonTensorStack,
+)
 from tensordict.utils import (
     _check_recursive_properties,
     _is_non_tensor,
@@ -3408,6 +3414,190 @@ class TestNonTensorData:
         assert record[0].filename == __file__
         assert data.data == "d"
 
+    def test_stack_data_reads_threads(self):
+        # #3622: NonTensorStack.data turned the capture mode on for the whole
+        # process while it ran: another thread's read of equal values raised
+        # AttributeError, and the mode and CAPTURE_NONTENSOR_STACK stayed on.
+        class Slow:
+            # a value whose comparison waits, so that two reads overlap
+            def __init__(self, inside, release):
+                self.inside, self.release = inside, release
+
+            def __eq__(self, other):
+                self.inside.set()
+                assert self.release.wait(timeout=30)
+                return True
+
+        def read(inside, release, out):
+            values = [NonTensorData(Slow(inside, release)) for _ in range(2)]
+            try:
+                out.append(type(NonTensorStack(*values).data).__name__)
+            except Exception as err:
+                out.append(f"{type(err).__name__}: {err}")
+
+        def state():
+            stack = torch.stack([NonTensorData("y"), NonTensorData("y")])
+            env = os.environ.get("CAPTURE_NONTENSOR_STACK")
+            return capture_non_tensor_stack(), env, type(stack).__name__
+
+        saved = _utils_options._CAPTURE_NONTENSOR_STACK
+        saved_env = os.environ.get("CAPTURE_NONTENSOR_STACK")
+        before = state()
+        in_1, out_1, in_2, out_2 = (threading.Event() for _ in range(4))
+        results = [[], []]
+        threads = [
+            threading.Thread(target=read, args=(in_1, out_1, results[0])),
+            threading.Thread(target=read, args=(in_2, out_2, results[1])),
+        ]
+        try:
+            threads[0].start()
+            assert in_1.wait(timeout=30)
+            # the first read is in progress
+            during = state()
+            threads[1].start()
+            assert in_2.wait(timeout=30)
+            out_1.set()
+            threads[0].join(timeout=30)
+            out_2.set()
+            threads[1].join(timeout=30)
+        finally:
+            out_1.set()
+            out_2.set()
+            for thread in threads:
+                if thread.is_alive():
+                    thread.join(timeout=30)
+            after = state()
+            _utils_options._CAPTURE_NONTENSOR_STACK = saved
+            if saved_env is None:
+                os.environ.pop("CAPTURE_NONTENSOR_STACK", None)
+            else:
+                os.environ["CAPTURE_NONTENSOR_STACK"] = saved_env
+        assert not any(thread.is_alive() for thread in threads)
+        assert during == before
+        assert results == [["Slow"], ["Slow"]]
+        assert after == before
+
+    def test_cat_out_non_tensor_data_threads(self):
+        # #3622: torch.cat(..., out=NonTensorData) turned the capture mode on
+        # for the whole process while it ran: torch.stack of equal values in
+        # another thread returned one value instead of a stack.
+        inside, release = threading.Event(), threading.Event()
+
+        class Slow:
+            # a value whose comparison waits, so that the cat pauses in the
+            # stack that it makes with the capture mode on
+            def __eq__(self, other):
+                inside.set()
+                assert release.wait(timeout=30)
+                return True
+
+        value = Slow()
+        out = NonTensorData("z", batch_size=[4])
+        errors = []
+
+        def cat():
+            try:
+                stacks = [NonTensorStack(value, Slow()) for _ in range(2)]
+                torch.cat(stacks, 0, out=out)
+            except Exception as err:
+                errors.append(err)
+
+        thread = threading.Thread(target=cat)
+        thread.start()
+        try:
+            assert inside.wait(timeout=30)
+            # the cat is in progress
+            stack = torch.stack([NonTensorData("y"), NonTensorData("y")])
+            mode = capture_non_tensor_stack()
+        finally:
+            release.set()
+            thread.join(timeout=30)
+        assert not thread.is_alive()
+        assert errors == []
+        assert isinstance(stack, NonTensorStack)
+        assert stack.tolist() == ["y", "y"]
+        assert mode is False
+        assert out.data is value
+        assert not capture_non_tensor_stack()
+
+    def test_stack_data_non_unique_dim1_rows(self):
+        # #3622: .data of a stack whose member is a stack_dim=1 stack checks
+        # every row of that member, and raises if a later row differs.
+        inner = NonTensorStack(
+            NonTensorStack("a", "a"), NonTensorStack("a", "b"), stack_dim=1
+        )
+        with pytest.raises(AttributeError, match="non-unique data"):
+            NonTensorStack(inner).data
+        with pytest.raises(AttributeError, match="non-unique data"):
+            NonTensorStack(inner, inner.clone()).data
+        # the same stack, from TensorDict rows with a string
+        rows = torch.stack(
+            [
+                torch.stack([TensorDict(s="a"), TensorDict(s="a")]),
+                torch.stack([TensorDict(s="a"), TensorDict(s="b")]),
+            ],
+            1,
+        )
+        stack = torch.stack([rows, rows.clone()]).get("s")
+        with pytest.raises(AttributeError, match="non-unique data"):
+            stack.data
+
+    @pytest.mark.skipif(IS_FB, reason="deactivating on fbcode")
+    def test_memmap_stack_setitem_threads(self, tmpdir, monkeypatch):
+        # #3622: a write into a memory-mapped stack let the members of every
+        # other stack be written while it ran, and the end of a write into
+        # another stack made a write in progress in another thread raise.
+        first = NonTensorStack("a", "b").memmap_(os.path.join(tmpdir, "first"))
+        second = NonTensorStack("a", "b").memmap_(os.path.join(tmpdir, "second"))
+        inside, release = threading.Event(), threading.Event()
+        update = NonTensorDataBase._update
+        calls = []
+
+        def paused_update(self, *args, **kwargs):
+            calls.append(None)
+            if len(calls) == 1:
+                # the member write of the thread waits for the other writes
+                inside.set()
+                assert release.wait(timeout=30)
+            return update(self, *args, **kwargs)
+
+        monkeypatch.setattr(NonTensorDataBase, "_update", paused_update)
+        errors = []
+
+        def write():
+            try:
+                first[0] = "z"
+            except Exception as err:
+                errors.append(err)
+
+        thread = threading.Thread(target=write)
+        thread.start()
+        try:
+            assert inside.wait(timeout=30)
+            # a member of another stack still refuses a write of its own
+            with pytest.raises(RuntimeError, match="Cannot update a leaf"):
+                second[0].update(NonTensorData("q"), inplace=True)
+            # a write through the other stack works
+            second[1] = "w"
+        finally:
+            release.set()
+            thread.join(timeout=30)
+        assert not thread.is_alive()
+        assert errors == []
+        assert first.tolist() == ["z", "b"]
+        assert second.tolist() == ["a", "w"]
+        assert TensorDict.load_memmap(os.path.join(tmpdir, "first")).tolist() == [
+            "z",
+            "b",
+        ]
+        assert TensorDict.load_memmap(os.path.join(tmpdir, "second")).tolist() == [
+            "a",
+            "w",
+        ]
+        # once the writes are done, a member refuses a write of its own
+        with pytest.raises(RuntimeError, match="Cannot update a leaf"):
+            first[1].update(NonTensorData("q"), inplace=True)
+
     @pytest.mark.skipif(IS_FB, reason="deactivating on fbcode")
     def test_memmap_stack_updates(self, tmpdir):
         data = torch.stack([NonTensorData(data=0), NonTensorData(data=1)], 0)
@@ -4562,6 +4752,68 @@ class TestNonTensorData:
         assert per_env.weight.squeeze(-1).tolist() == [0.0, 0.0, 0.0, 1.0, 2.0]
         assert list(per_env.instruction) == ["walk", "walk", "walk", "jump", "stand"]
         assert list(library.instruction) == ["walk", "jump", "stand"]
+
+    def test_mp_manager_once_threads(self, monkeypatch):
+        # Two threads that share non-tensor data for the first time use one
+        # manager. The first pauses while it starts the manager, until the
+        # second reaches the lock, or starts a manager of its own.
+        tc = sys.modules["tensordict.tensorclass"]
+        monkeypatch.setattr(tc, "_MP_MANAGER", None)
+        race = LockContention(monkeypatch, tc, "_MP_MANAGER_LOCK")
+        started = []
+
+        def start_manager():
+            manager = object()
+            started.append(manager)
+            race.pause()
+            return manager
+
+        monkeypatch.setattr(tc, "Manager", start_manager)
+        first, second = race.run(tc._mp_manager, tc._mp_manager)
+        assert first is second is tc._MP_MANAGER
+        assert len(started) == 1
+
+    @pytest.mark.skipif(
+        sys.platform != "linux", reason="forks a process that runs other threads"
+    )
+    def test_mp_manager_after_fork_with_lock_held_by_thread(self, monkeypatch):
+        # After a fork while another thread holds the manager lock, the
+        # child's first share of non-tensor data must not wait for that
+        # thread, which does not exist in the child.
+        tc = sys.modules["tensordict.tensorclass"]
+        monkeypatch.setattr(tc, "_MP_MANAGER", None)
+        held, release = threading.Event(), threading.Event()
+
+        def hold():
+            with tc._MP_MANAGER_LOCK:
+                held.set()
+                release.wait(30)
+
+        thread = threading.Thread(target=hold)
+        thread.start()
+        try:
+            assert held.wait(30)
+            with warnings.catch_warnings():
+                # Python 3.12+ warns that fork() in a process with threads may
+                # deadlock in the child: the case this test checks
+                warnings.simplefilter("ignore", DeprecationWarning)
+                pid = os.fork()
+            if pid == 0:
+                code = 1
+                try:
+                    # the child is killed, instead of hanging, if it waits
+                    signal.alarm(10)
+                    manager = tc._mp_manager()
+                    manager.shutdown()
+                    code = 0
+                finally:
+                    os._exit(code)
+        finally:
+            release.set()
+            thread.join(30)
+        assert not thread.is_alive()
+        _, status = os.waitpid(pid, 0)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
 
 
 class TestMetaData:
