@@ -4586,7 +4586,7 @@ class TestNonTensorData:
     @pytest.mark.skipif(
         sys.platform != "linux", reason="forks a process that runs other threads"
     )
-    def test_mp_manager_after_fork(self, monkeypatch):
+    def test_mp_manager_after_fork_with_lock_held_by_thread(self, monkeypatch):
         # After a fork while another thread holds the manager lock, the
         # child's first share of non-tensor data must not wait for that
         # thread, which does not exist in the child.

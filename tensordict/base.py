@@ -13138,8 +13138,10 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 delattr(self, "_consolidated")
             except AttributeError:
                 # another thread that unlocks another parent of self has
-                # removed it since the check
-                pass
+                # removed it since the check; any other AttributeError is
+                # raised as before
+                if hasattr(self, "_consolidated"):
+                    raise
 
         sub_tds = []
         for value in self._lock_sub_tensordicts():
