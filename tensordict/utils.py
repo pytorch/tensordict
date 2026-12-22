@@ -4927,17 +4927,20 @@ class _ModeManager(_ContextManager):
                 del stack[-1]
                 del self._open_default[-1]
             else:
-                self._close_left_open(stack, cell)
+                self._close_left_open(stack, cell, prev)
         if write:
             if self._has_thread_modes and local.mode is not _UNSET_MODE:
+                if cell is not None:
+                    # Out of order with a later thread_local block: no warning
+                    # for this mode in this thread from now on
+                    local.warned = True
                 local.mode = prev
             else:
                 self._mode = prev
 
-    def _close_left_open(self, stack: list, cell: list) -> None:
+    def _close_left_open(self, stack: list, cell: list, prev: Any) -> None:
         # The block ends after blocks that it left open: they end with it, as
-        # the thread's mode goes back to the one from before it in 0.18. A
-        # block that such an exit ended already ends with nothing to do.
+        # the thread's mode goes back to the one from before it in 0.18.
         for i in range(len(stack) - 1, -1, -1):
             if stack[i] is cell:
                 closed = len(stack) - i
@@ -4945,6 +4948,11 @@ class _ModeManager(_ContextManager):
                 for _ in range(closed):
                     self._open_default.pop()
                 return
+        # An earlier exit ended this block already. Its exit still restores
+        # prev, as in 0.18 a thread_local=True exit restores the thread's own
+        # mode: the open block below gets it too.
+        if stack:
+            stack[-1][0] = prev
 
     def _write_base(self, mode: Any) -> Any:
         # A write in this thread that is not a default block's, as it will be
@@ -4984,12 +4992,14 @@ class _ModeManager(_ContextManager):
         if token is None:
             self.set_mode(prev)
             return
-        self._write_base(token[0])
         local = self._local
         if self._has_thread_modes and local.mode is not _UNSET_MODE:
+            # Inside a later thread_local block, the exit writes that block's
+            # mode only, now and in 0.18 (as set_mode): the record is left
             local.mode = prev
-        else:
-            self._mode = prev
+            return
+        self._write_base(token[0])
+        self._mode = prev
 
 
 def _reset_context_manager_locks_after_fork() -> None:

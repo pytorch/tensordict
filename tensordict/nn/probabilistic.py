@@ -276,7 +276,13 @@ class set_interaction_type(_DecoratorContextManager):
                 # open block, and one count of an open default block
                 mode = self.type
                 self.prev = manager._mode
-                cell = [mode, self._block]
+                link = self._block
+                if link is not None:
+                    # Entered again while open: its exits restore the prev of its
+                    # last entry, which the record of 0.18 does not follow, so this
+                    # thread gets no warning for this mode from now on
+                    manager._local.warned = True
+                cell = [mode, link]
                 manager._local.stack.append(cell)
                 manager._open_default.append(None)
                 manager._mode = mode
@@ -291,10 +297,16 @@ class set_interaction_type(_DecoratorContextManager):
             self.prev = _interaction_type.get_mode()
             _interaction_type.set_mode(self.type)
             block = None
-        elif self.thread_local is None:
-            self.prev, block = _interaction_type.enter_default(self.type)
         else:
-            self.prev, block = _interaction_type.enter_block(self.type)
+            if self._block is not None:
+                # Entered again while open: its exits restore the prev of its
+                # last entry, which the record of 0.18 does not follow, so this
+                # thread gets no warning for this mode from now on
+                _interaction_type._local.warned = True
+            if self.thread_local is None:
+                self.prev, block = _interaction_type.enter_default(self.type)
+            else:
+                self.prev, block = _interaction_type.enter_block(self.type)
         # One token per open block, so that an instance nested in itself
         # closes both
         self._block = (block, self._block)
@@ -313,8 +325,11 @@ class set_interaction_type(_DecoratorContextManager):
                 del stack[-1]
                 del manager._open_default[-1]
             else:
-                manager._close_left_open(stack, block)
+                manager._close_left_open(stack, block, self.prev)
             if manager._has_thread_modes and manager._local.mode is not _UNSET_MODE:
+                # Out of order with a later thread_local block: no warning
+                # for this mode in this thread from now on
+                manager._local.warned = True
                 manager._local.mode = self.prev
             else:
                 manager._mode = self.prev
@@ -323,6 +338,10 @@ class set_interaction_type(_DecoratorContextManager):
             _interaction_type.set_thread_mode(self.prev)
             return
         prev = self.prev
+        if block is None:
+            # An exit more than the entries: as on main
+            _interaction_type.set_mode(prev)
+            return
         block, self._block = self._block
         if block is None:
             _interaction_type.set_mode(prev)

@@ -399,6 +399,11 @@ class set_skip_existing(_DecoratorContextManager):
         if self.thread_local:
             self.prev = _skip_existing.get_thread_mode()
         elif eager:
+            if self._block is not None:
+                # Entered again while open: its exits restore the prev of its
+                # last entry, which the record of 0.18 does not follow, so this
+                # thread gets no warning for this mode from now on
+                _skip_existing._local.warned = True
             if self.thread_local is None:
                 manager = _skip_existing
                 if not manager._has_thread_modes or manager._local.mode is _UNSET_MODE:
@@ -449,8 +454,11 @@ class set_skip_existing(_DecoratorContextManager):
                 del stack[-1]
                 del manager._open_default[-1]
             else:
-                manager._close_left_open(stack, block)
+                manager._close_left_open(stack, block, self.prev)
             if manager._has_thread_modes and manager._local.mode is not _UNSET_MODE:
+                # Out of order with a later thread_local block: no warning
+                # for this mode in this thread from now on
+                manager._local.warned = True
                 manager._local.mode = self.prev
             else:
                 manager._mode = self.prev
@@ -459,6 +467,10 @@ class set_skip_existing(_DecoratorContextManager):
             _skip_existing.set_thread_mode(self.prev)
             return
         prev = self.prev
+        if block is None:
+            # An exit more than the entries: as on main
+            _skip_existing.set_mode(prev)
+            return
         block, self._block = self._block
         if block is None:
             _skip_existing.set_mode(prev)
@@ -767,7 +779,13 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
                 # open block, and one count of an open default block
                 mode = self.mode
                 self.prev = manager._mode
-                cell = [mode, self._block]
+                link = self._block
+                if link is not None:
+                    # Entered again while open: its exits restore the prev of its
+                    # last entry, which the record of 0.18 does not follow, so this
+                    # thread gets no warning for this mode from now on
+                    manager._local.warned = True
+                cell = [mode, link]
                 manager._local.stack.append(cell)
                 manager._open_default.append(None)
                 manager._mode = mode
@@ -782,10 +800,16 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
             self.prev = _composite_lp_aggregate.get_mode()
             _composite_lp_aggregate.set_mode(self.mode)
             block = None
-        elif self.thread_local is None:
-            self.prev, block = _composite_lp_aggregate.enter_default(self.mode)
         else:
-            self.prev, block = _composite_lp_aggregate.enter_block(self.mode)
+            if self._block is not None:
+                # Entered again while open: its exits restore the prev of its
+                # last entry, which the record of 0.18 does not follow, so this
+                # thread gets no warning for this mode from now on
+                _composite_lp_aggregate._local.warned = True
+            if self.thread_local is None:
+                self.prev, block = _composite_lp_aggregate.enter_default(self.mode)
+            else:
+                self.prev, block = _composite_lp_aggregate.enter_block(self.mode)
         # One token per open block, so that an instance nested in itself
         # closes both
         self._block = (block, self._block)
@@ -804,8 +828,11 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
                 del stack[-1]
                 del manager._open_default[-1]
             else:
-                manager._close_left_open(stack, block)
+                manager._close_left_open(stack, block, self.prev)
             if manager._has_thread_modes and manager._local.mode is not _UNSET_MODE:
+                # Out of order with a later thread_local block: no warning
+                # for this mode in this thread from now on
+                manager._local.warned = True
                 manager._local.mode = self.prev
             else:
                 manager._mode = self.prev
@@ -814,6 +841,10 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
             _composite_lp_aggregate.set_thread_mode(self.prev)
             return
         prev = self.prev
+        if block is None:
+            # An exit more than the entries: as on main
+            _composite_lp_aggregate.set_mode(prev)
+            return
         block, self._block = self._block
         if block is None:
             _composite_lp_aggregate.set_mode(prev)
@@ -834,6 +865,9 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
         else:
             # As a thread_local=False block that stays open: __exit__ and
             # unset() restore the mode, as after __enter__
+            if self._block is not None:
+                # Entered again while open, as in __enter__
+                _composite_lp_aggregate._local.warned = True
             self.prev, block = _composite_lp_aggregate.enter_block(self.mode)
             self._block = (block, self._block)
 
