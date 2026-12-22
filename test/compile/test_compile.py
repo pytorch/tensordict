@@ -6237,6 +6237,28 @@ class TestGuardCount:
                 assert td.is_locked
         assert cnt.frame_count == 1
 
+    @pytest.mark.parametrize("route", ["source", "wrapper", "other_wrapper"])
+    def test_unlock_source_with_cached_typed_wrapper(self, route):
+        # #3931: a source lists the TypedTensorDicts that cache over it, and
+        # erasing its cache erases theirs. A compiled unlock_() skips the list
+        # rather than break the graph on its weakrefs
+        def fn(td):
+            return td.unlock_()["a"] + 1
+
+        torch._dynamo.reset()
+        cnt = CompileCounterWithBackend("eager")
+        compiled = torch.compile(fn, backend=cnt, fullgraph=True)
+        for _ in range(3):
+            src = TensorDict(a=torch.zeros(3), b=torch.zeros(3), batch_size=[3])
+            m1 = _TTDState.from_tensordict(src)
+            m2 = _TTDState.from_tensordict(src)
+            src.lock_()
+            m2.detach()
+            arg = {"source": src, "wrapper": m2, "other_wrapper": m1}[route]
+            assert (compiled(arg) == 1).all()
+            assert not src.is_locked
+        assert cnt.frame_count == 1
+
     def test_getitem_str_key_guards(self):
         """``td["k"]`` guards little more than reading the entry from the dict."""
 

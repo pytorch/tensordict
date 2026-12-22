@@ -8,6 +8,7 @@ from __future__ import annotations
 import inspect
 import sys
 import warnings
+import weakref
 from collections.abc import Callable, Sequence
 from typing import Any, ClassVar
 
@@ -836,6 +837,46 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
             self[name] = value
             return
         object.__setattr__(self, name, value)
+        if name == "_cache" and value is not None:
+            # Once self is listed, this makes one call, id(): the __mro__ test
+            # is isinstance() without the two calls of the ABC check
+            source = self._source
+            while TypedTensorDict in type(source).__mro__:
+                source = source._source
+            key = id(self)
+            d = source.__dict__
+            if "_cache_views" not in d or key not in d["_cache_views"]:
+                self._register_cache(source, key)
+
+    def _register_cache(self, source: TensorDictBase, key: int) -> None:
+        """Lists self in the tensordict that holds its lock.
+
+        ``__setattr__`` calls it when ``_cache_while_locked`` first gives self
+        a lock cache. Whichever call erases the cache of that tensordict, such
+        as its ``unlock_()``, then erases the cache of self too (#3931). The
+        list maps ``key``, which is ``id(self)``, to a weakref, and the
+        weakref's callback drops that entry. ``source`` is the tensordict at
+        the bottom of the chain of wrappers.
+        """
+        d = source.__dict__
+        if "_cache_views" not in d:
+            # setdefault: of two threads, each lists its view in the same one
+            d.setdefault("_cache_views", {})
+        views = d["_cache_views"]
+        # The callback reaches the list through a weakref to the source, so
+        # that the list and its weakrefs make no reference cycle
+        source_ref = weakref.ref(source)
+
+        def drop(ref):
+            source = source_ref()
+            if source is None:
+                return
+            views = source.__dict__.get("_cache_views")
+            # Not a newer entry of the same id
+            if views is not None and views.get(key) is ref:
+                views.pop(key, None)
+
+        views[key] = weakref.ref(self, drop)
 
     # ------------------------------------------------------------------
     # Properties (delegated to _source)

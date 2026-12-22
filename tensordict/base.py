@@ -4640,6 +4640,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # weakrefs, and the copy is in no block
             "_last_op_queue",
             "_cache",
+            # weakrefs to the TypedTensorDicts over self
+            "_cache_views",
             "__lock_parents_weakrefs",
             # a TypedTensorDict decides it again for the source of the copy:
             # its _SOURCE_MAY_CHANGE sentinel would unpickle as another object
@@ -5683,6 +5685,17 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
     # Cache functionality
     def _erase_cache(self):
         self._cache = None
+        # The views over self keep a cache of their own: erase it too, also
+        # when another call than theirs unlocks self (#3931). Eager only:
+        # Dynamo cannot call the weakrefs, and compiled reads skip the cache.
+        # A literal key: a module constant adds a guard to every compiled unlock
+        if "_cache_views" in self.__dict__ and not is_dynamo_compiling():
+            # A snapshot: the weakrefs' callbacks drop entries
+            for ref in list(self.__dict__["_cache_views"].values()):
+                view = ref()
+                # As TypedTensorDict._erase_cache, without its two calls
+                if view is not None and view._cache is not None:
+                    view.__dict__["_cache"] = None
 
     def _erase_cache_and_parents(self) -> None:
         """Erases the lock cache of this tensordict and of the locked tensordicts that hold it.
