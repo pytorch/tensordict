@@ -60,6 +60,7 @@ from tensordict._deprecation import (
     warn_deprecated_env_var,
 )
 from tensordict._indexing import (
+    _check_index_values,
     _entry_index,
     _expand_batch_ellipsis,
     _getitem_batch_size,
@@ -12919,9 +12920,12 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
         source = {}
         if list_index is None:
+            # whether an entry checks the values of the index, as torch does
+            checked = False
             for key, item in self.items():
                 if eager and type(item) is Tensor:
                     source[key] = _get_item(item, index)
+                    checked = True
                 elif _is_unbatched(item):
                     source[key] = _unbatched_with_batch_size(item, batch_size)
                 elif isinstance(item, TensorDict):
@@ -12930,8 +12934,14 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     source[key] = item._index_tensordict(
                         index, new_batch_size=new_batch_size
                     )
+                    checked = True
                 else:
                     source[key] = _get_item(item, index)
+                    checked = checked or isinstance(item, Tensor)
+            if not checked:
+                # No tensor was indexed: check the values out of range, which
+                # the batch size computed above does not read.
+                _check_index_values(self.batch_size, index)
         else:
             # The plain tensors (on any device: torch moves the index, as it
             # moves the one it builds from the list), the memory-mapped tensors

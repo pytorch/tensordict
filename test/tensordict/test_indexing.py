@@ -337,6 +337,47 @@ class TestTensorDictMatchesTorch:
         assert torch.equal(td["x"], written)
         assert torch.equal(td["nested", "y"], written)
 
+    @pytest.mark.parametrize(
+        "index",
+        [[0, 9], [-5], range(0, 9), torch.tensor(9), torch.tensor([0, 9]), 1.5],
+        ids=str,
+    )
+    @pytest.mark.parametrize("batch_size", [(4,), (4, 3)], ids=str)
+    def test_getitem_out_of_range_without_tensors(self, batch_size, index):
+        # #3955: with no tensor to index, the values of the index were not
+        # read, and an index out of range gave a batch size that the data
+        # does not have. They raise the IndexError that torch raises.
+        with pytest.raises(IndexError) as expected:
+            torch.zeros(batch_size)[index]
+        message = re.escape(str(expected.value))
+        containers = {
+            "str only": TensorDict(s="a", batch_size=batch_size),
+            "empty": TensorDict(batch_size=batch_size),
+            "nested empty": TensorDict(
+                nested=TensorDict(batch_size=batch_size), batch_size=batch_size
+            ),
+            "NonTensorData": NonTensorData("a", batch_size=batch_size),
+            "tensorclass": _StrOnlyTC(s="a", batch_size=batch_size),
+        }
+        for container in containers.values():
+            with pytest.raises(IndexError, match=message):
+                container[index]
+        with_tensor = TensorDict(
+            x=torch.zeros(batch_size), s="a", batch_size=batch_size
+        )
+        with pytest.raises(IndexError, match=message):
+            with_tensor.get_at("s", index)
+        # an index in range is unchanged
+        expected_batch_size = torch.Size([2, *batch_size[1:]])
+        for container in containers.values():
+            assert container[[0, -1]].batch_size == expected_batch_size
+        assert with_tensor.get_at("s", [0, -1]).batch_size == expected_batch_size
+
+
+@tensorclass
+class _StrOnlyTC:
+    s: str
+
 
 @tensorclass
 class _ShortcutTC:
@@ -884,8 +925,10 @@ class TestContainersMatchDense:
             with pytest.raises(type(torch_err.value)) as err:
                 td[lst]
             assert str(err.value) == str(torch_err.value)
-        # an int beyond int64 raises only if a leaf reads it
-        assert TensorDict(batch_size=[4])[[2**70]].batch_size == torch.Size([1])
+        # #3955: a tensordict without a leaf to index raises the same error
+        with pytest.raises(type(torch_err.value)) as err:
+            TensorDict(batch_size=[4])[[2**70]]
+        assert str(err.value) == str(torch_err.value)
 
     def test_getitem_int_list_default_device(self):
         # #3568: the index tensor is on the CPU whatever the default device

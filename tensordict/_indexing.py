@@ -384,6 +384,20 @@ def _raise_index_error(sizes, index, message):
     raise IndexError(message)
 
 
+def _check_index_values(sizes, index):
+    """Raise the ``IndexError`` that torch raises for ``index`` on a tensor of shape ``sizes``, if any.
+
+    :func:`_getitem_batch_size` does not read the values of index tensors,
+    lists and ranges, and accepts a float. Indexing a tensor of the batch
+    shape finds them, so a tensordict that holds no tensor to index calls
+    this. Index tensors on another device than the CPU are not checked.
+    """
+    try:
+        torch.zeros(()).expand(sizes)[index]
+    except RuntimeError:
+        pass
+
+
 def _getitem_batch_size(batch_size, index):
     """Given an input shape and an index, returns the size of the resulting indexed tensor.
 
