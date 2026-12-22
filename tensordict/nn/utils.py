@@ -438,7 +438,9 @@ class set_skip_existing(_DecoratorContextManager):
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
         block = self._block
-        if block.__class__ is list:
+        # A cell of the common case is a list: compare with tuple, which compiled
+        # code reads already, so that it gets no guard on another builtin
+        if block is not None and block.__class__ is not tuple:
             # The common case of _ContextManager.exit_default, inlined
             manager = _skip_existing
             self._block = block[1]
@@ -828,7 +830,9 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
         block = self._block
-        if block.__class__ is list:
+        # A cell of the common case is a list: compare with tuple, which compiled
+        # code reads already, so that it gets no guard on another builtin
+        if block is not None and block.__class__ is not tuple:
             # The common case of _ContextManager.exit_default, inlined
             manager = _composite_lp_aggregate
             self._block = block[1]
