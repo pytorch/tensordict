@@ -4696,6 +4696,14 @@ def _is_list_tensor_compatible(t) -> Tuple[bool, tuple | None, type | None]:
 
 # The per-thread mode of a thread that set none, which reads the process-wide one
 _UNSET_MODE = object()
+# The token of a default block entered in eager code inside this thread's own
+# mode (a thread_local=True block): it writes that mode only, as in 0.18
+_IN_THREAD = object()
+# Marks the token of a set_skip_existing(None) default block entered in eager
+# code outside this thread's own mode, [_KEEPS_MODE, mode of 0.18 at entry]:
+# it writes no mode, and its exit restores prev today, and in 0.18 the
+# thread's own mode as it was at entry
+_KEEPS_MODE = object()
 
 
 class _ThreadMode(threading.local):
@@ -4843,10 +4851,17 @@ class _ModeManager(_ContextManager):
     # to _base_mode. _open_default holds one None per open default block of
     # any thread: list.append and list.pop are atomic, with or without the
     # GIL, so no lock is needed.
-    def __init__(self, default=None, *, what: str, setter: str):
+    def __init__(self, default=None, *, what: str, setter: str, normalize=None):
         super().__init__(default)
         self._local = _ModeThreadMode()
         self._base_mode: Any | None = default
+        # Maps a mode to the value that its reader returns, for modes whose
+        # reader gives two modes the same value (None and False)
+        self._normalize = normalize
+        # Set for good after an event whose effect on the mode of 0.18 the
+        # record does not follow (see _give_up's callers): reads then no
+        # longer warn, in any thread
+        self._gave_up = False
         self._open_default: list[None] = []
         self._warning_what = _THREAD_LOCAL_WARNING.format(what=what, setter=setter)
         _MODE_MANAGERS.append(self)
@@ -4893,6 +4908,12 @@ class _ModeManager(_ContextManager):
         stack = local.stack
         expected = stack[-1][0] if stack else self._base_mode
         if mode is not expected and mode != expected and not local.warned:
+            normalize = self._normalize
+            if normalize is not None and normalize(mode) == normalize(expected):
+                # The reader returns the same value now and in 0.18
+                return mode
+            if self._gave_up:
+                return mode
             local.warned = True
             warnings.warn(self._warning_what, FutureWarning, stacklevel=4)
         return mode
@@ -4909,7 +4930,7 @@ class _ModeManager(_ContextManager):
             prev = local.mode
             if write:
                 local.mode = mode
-            return prev, None
+            return prev, _IN_THREAD
         prev = self._mode
         cell = [mode]
         local.stack.append(cell)
@@ -4920,6 +4941,32 @@ class _ModeManager(_ContextManager):
 
     def exit_default(self, prev: Any, cell: Any, write: bool = True) -> None:
         """Exits a block that :meth:`enter_default` entered."""
+        if cell is _IN_THREAD:
+            if write:
+                self.exit_in_thread(prev)
+            return
+        if cell is not None and cell[0] is _KEEPS_MODE:
+            local = self._local
+            if self._has_thread_modes and local.mode is not _UNSET_MODE:
+                # A thread_local block entered since is open, whose mode 0.18
+                # overwrites here: the record cannot follow
+                local.mode = prev
+                local.warned = True
+                self._gave_up = True
+                return
+            self._mode = prev
+            stack = local.stack
+            if cell[1] is _UNSET_MODE:
+                if stack:
+                    # 0.18 unsets the thread's own mode, which holds the
+                    # blocks entered since
+                    self._gave_up = True
+            elif stack:
+                stack[-1][0] = cell[1]
+            else:
+                # 0.18 keeps cell[1] as the thread's own mode from now on
+                self._gave_up = True
+            return
         local = self._local
         if cell is not None:
             stack = local.stack
@@ -4932,11 +4979,34 @@ class _ModeManager(_ContextManager):
             if self._has_thread_modes and local.mode is not _UNSET_MODE:
                 if cell is not None:
                     # Out of order with a later thread_local block: no warning
-                    # for this mode in this thread from now on
+                    # for this mode from now on
                     local.warned = True
+                    self._gave_up = True
                 local.mode = prev
             else:
                 self._mode = prev
+
+    def exit_in_thread(self, prev: Any) -> None:
+        """Exits a default block that wrote this thread's own mode only.
+
+        That is a block entered inside a thread_local=True block, or an exit
+        more than the entries. In 0.18 such an exit restores this thread's
+        mode only: if the thread_local block ended already, the exit writes
+        the process-wide mode, as before, and leaves the mode of 0.18 to the
+        other threads; this thread gets no warning for this mode from now on.
+        """
+        if is_dynamo_compiling():
+            self.set_mode(prev)
+            return
+        local = self._local
+        if self._has_thread_modes and local.mode is not _UNSET_MODE:
+            local.mode = prev
+        else:
+            # In 0.18 the thread keeps prev as its own mode from now on, and
+            # its later writes stay in it: the record cannot follow that
+            self._mode = prev
+            local.warned = True
+            self._gave_up = True
 
     def _close_left_open(self, stack: list, cell: list, prev: Any) -> None:
         # The block ends after blocks that it left open: they end with it, as
@@ -4944,15 +5014,26 @@ class _ModeManager(_ContextManager):
         for i in range(len(stack) - 1, -1, -1):
             if stack[i] is cell:
                 closed = len(stack) - i
+                # Each block that ends with it still restores, at its own
+                # exit, the mode of 0.18 from before it: the cell below it,
+                # unchanged since its entry, as writes go to the top. Its
+                # cell keeps that mode, and the stack it was on.
+                for k in range(i + 1, len(stack)):
+                    stack[k] += [stack[k - 1][0], stack]
                 del stack[i:]
                 for _ in range(closed):
                     self._open_default.pop()
                 return
-        # An earlier exit ended this block already. Its exit still restores
-        # prev, as in 0.18 a thread_local=True exit restores the thread's own
-        # mode: the open block below gets it too.
-        if stack:
-            stack[-1][0] = prev
+        if stack and len(cell) > 3 and cell[3] is stack:
+            # An earlier exit ended this block already. Its exit still
+            # restores its prev of 0.18, as a thread_local=True exit does: the
+            # open block below gets it.
+            stack[-1][0] = cell[2]
+        else:
+            # A block entered in another thread, or one whose exit comes after
+            # its thread's first open block ended: in 0.18, the thread keeps
+            # prev as its own mode from now on, and the record cannot follow
+            self._gave_up = True
 
     def _write_base(self, mode: Any) -> Any:
         # A write in this thread that is not a default block's, as it will be
