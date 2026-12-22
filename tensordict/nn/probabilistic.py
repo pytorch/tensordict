@@ -258,10 +258,10 @@ class set_interaction_type(_DecoratorContextManager):
         self.type = type
         self.thread_local = thread_local
         # Set here, so that compiled code reads no class attribute
-        self._block = None
+        self._block: Any = None
 
     # The tokens of the open blocks of this instance, as a linked stack
-    _block = None
+    _block: Any = None
 
     def clone(self) -> set_interaction_type:
         # override this method if your children class takes __init__ parameters

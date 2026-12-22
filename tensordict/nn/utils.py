@@ -343,11 +343,11 @@ class set_skip_existing(_DecoratorContextManager):
         self.out_key_attr = out_key_attr
         self.thread_local = thread_local
         # Set here, so that compiled code reads no class attribute
-        self._block = None
+        self._block: Any = None
         self._called = False
 
     # The tokens of the open blocks of this instance, as a linked stack
-    _block = None
+    _block: Any = None
 
     def clone(self) -> set_skip_existing:
         # override this method if your children class takes __init__ parameters
@@ -749,10 +749,10 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
         self.mode = mode
         self.thread_local = thread_local
         # Set here, so that compiled code reads no class attribute
-        self._block = None
+        self._block: Any = None
 
     # The tokens of the open blocks of this instance, as a linked stack
-    _block = None
+    _block: Any = None
 
     def clone(self) -> set_composite_lp_aggregate:
         # override this method if your children class takes __init__ parameters
