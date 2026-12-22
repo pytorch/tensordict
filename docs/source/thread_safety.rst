@@ -107,7 +107,8 @@ Three blocks set a mode that :mod:`tensordict.nn` modules read on each call:
   new behavior now, pass ``thread_local=True``.
 
 So two threads that hold blocks with the same mode, or a thread that reads
-the mode it will read in 0.18 anyway, get no warning. A thread does get one
+the mode it will read in 0.18 anyway, get no warning, and neither does a
+program that runs no other thread. A thread does get one
 when it reads a mode that blocks exiting out of order across threads left
 behind, if 0.18 gives it another one, while a block with ``thread_local``
 unspecified is open in any thread. The blocks that tensordict enters

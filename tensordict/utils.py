@@ -4937,6 +4937,14 @@ class _ModeManager(_ContextManager):
                 return mode
             if self._gave_up:
                 return mode
+            if (
+                threading.active_count() == 1
+                and threading.get_ident() == threading.main_thread().ident
+            ):
+                # The program runs no other thread, which the warning blames.
+                # Compiled code, whose writes the record leaves out, or a
+                # thread that has ended left this mode set.
+                return mode
             local.warned = True
             warnings.warn(self._warning_what, FutureWarning, stacklevel=4)
         return mode
@@ -5086,9 +5094,12 @@ class _ModeManager(_ContextManager):
         Returns what :meth:`exit_block` needs: the previous mode and a token.
         """
         if is_dynamo_compiling():
-            # Compiled code sets the process-wide mode, as before
+            # Compiled code sets the process-wide mode, as before. Only .set()
+            # gets here, and the mode stays set, which the record leaves out:
+            # no thread gets a warning for this mode from now on
             prev = self.get_mode()
             self.set_mode(mode)
+            self._gave_up = True
             return prev, None
         local = self._local
         if self._has_thread_modes and local.mode is not _UNSET_MODE:

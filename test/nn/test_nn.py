@@ -16,6 +16,7 @@ import pathlib
 import pickle
 import re
 import signal
+import subprocess
 import sys
 import threading
 import typing
@@ -1642,6 +1643,80 @@ class TestInteractionType:
             release.set()
             owner.join(10)
         assert not owner.is_alive()
+
+    def test_one_thread_program_never_warns(self):
+        # The warning blames another thread, so a program that runs none gets
+        # no warning: not even when compiled code, whose writes the record of
+        # 0.18 leaves out, leaves a mode set inside an eager block of that mode.
+        # In a new process, as pytest can run other threads.
+        script = """
+import threading
+import warnings
+
+import torch
+from tensordict.nn import (
+    composite_lp_aggregate,
+    interaction_type,
+    InteractionType,
+    set_composite_lp_aggregate,
+    set_interaction_type,
+    set_skip_existing,
+    skip_existing,
+)
+
+warnings.filterwarnings("error", message="This thread read")
+
+
+def run_compiled(enter):
+    def fn(x):
+        enter()
+        return x + 1
+
+    torch.compile(fn, backend="eager", fullgraph=True)(torch.zeros(3))
+
+
+with set_interaction_type("random"):
+    run_compiled(lambda: set_interaction_type("mean").__enter__())
+    assert interaction_type() is InteractionType.MEAN
+with set_skip_existing(True):
+    run_compiled(lambda: set_skip_existing(False).__enter__())
+    assert skip_existing() is False
+with set_composite_lp_aggregate(True):
+    run_compiled(lambda: set_composite_lp_aggregate(False).__enter__())
+    assert composite_lp_aggregate() is False
+assert threading.active_count() == 1
+print("done")
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, timeout=120
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "done"
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_compiled_set_then_block_of_same_mode_threads(self):
+        # .set() makes True the process-wide mode, now and in 0.18, in compiled
+        # code too: a thread that reads True while another thread holds a True
+        # block gets no warning
+        default = set_composite_lp_aggregate(True)
+
+        def fn(x):
+            default.set()
+            return x + 1
+
+        torch.compile(fn, backend="eager", fullgraph=True)(torch.zeros(3))
+        try:
+            owner, release, _ = self._hold_block_in_thread(
+                set_composite_lp_aggregate(True), composite_lp_aggregate
+            )
+            try:
+                assert self._read_in_thread(composite_lp_aggregate) == (True, 0)
+            finally:
+                release.set()
+                owner.join(10)
+            assert not owner.is_alive()
+        finally:
+            default.unset()
 
     @pytest.mark.usefixtures("_isolated_modes")
     @pytest.mark.parametrize("leave", ["open", "close"])
