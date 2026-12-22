@@ -56,6 +56,7 @@ from tensordict.base import (
     _key_through_leaf_error,
     _load_metadata,
     _members_hold_leaf,
+    _MetaDataTypeError,
     _NESTED_TENSORS_AS_LISTS,
     _raise_if_not_a_tensordict,
     _register_tensor_class,
@@ -1784,7 +1785,7 @@ class TensorDict(TensorDictBase):
                         if hasattr(self, "_consolidated") and is_non_tensor(dest):
                             # A non-tensor value is not in the consolidated storage
                             self._mark_consolidated_stale()
-            except KeyError as err:
+            except (KeyError, _MetaDataTypeError) as err:
                 raise err
             except Exception as err:
                 msg = f"Failed to update '{key}' in tensordict {self}"
