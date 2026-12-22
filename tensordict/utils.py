@@ -53,7 +53,12 @@ from torch import Tensor
 from torch._C._functorch import (  # noqa: F401  # @manual=fbcode//caffe2:torch
     is_batchedtensor,
 )
-from torch.compiler import allow_in_graph, assume_constant_result, is_compiling
+from torch.compiler import (
+    allow_in_graph,
+    assume_constant_result,
+    is_compiling,
+    is_dynamo_compiling,
+)
 from torch.nn.parameter import (
     Buffer,
     UninitializedBuffer,
@@ -843,31 +848,43 @@ class timeit:
     """
 
     _REG = {}
+    # An RLock: a signal handler or a finalizer that uses timeit can run in
+    # the thread that holds it
+    _lock = threading.RLock()
 
     def __init__(self, name) -> None:
         self.name = name
 
     def __call__(self, fn):
+        if type(self) is not timeit:
+            # A subclass keeps its single timer: its __init__ may take other
+            # arguments, and its instance may hold state
+            @wraps(fn)
+            def decorated_fn(*args, **kwargs):
+                with self:
+                    return fn(*args, **kwargs)
+
+            return decorated_fn
+
         @wraps(fn)
         def decorated_fn(*args, **kwargs):
-            with self:
-                out = fn(*args, **kwargs)
-                return out
+            # a timer per call, so that recursive and concurrent calls do not
+            # share a start time
+            with timeit(self.name):
+                return fn(*args, **kwargs)
 
         return decorated_fn
 
     def __enter__(self):
-        self.t0 = time.time()
+        self.t0 = time.perf_counter()
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        t = time.time() - self.t0
-        val = self._REG.setdefault(self.name, [0.0, 0.0, 0])
-
-        count = val[2]
-        N = count + 1
-        val[0] = val[0] * (count / N) + t / N
-        val[1] += t
-        val[2] = N
+        elapsed = time.perf_counter() - self.t0
+        with self._lock:
+            val = self._REG.setdefault(self.name, [0.0, 0.0, 0])
+            val[1] += elapsed
+            val[2] += 1
+            val[0] = val[1] / val[2]
 
     @staticmethod
     def print(prefix=None):  # noqa: T202
@@ -877,22 +894,31 @@ class timeit:
             prefix (str, optional): a string put before each line. Defaults
                 to ``None``.
         """
-        keys = list(timeit._REG)
-        keys.sort()
-        for name in keys:
+        with timeit._lock:
+            records = timeit._REG.copy()
+        for name, (mean, total, _) in sorted(records.items()):
             strings = []
             if prefix:
                 strings.append(prefix)
-            strings.append(
-                f"{name} took {timeit._REG[name][0] * 1000:4.4} msec (total = {timeit._REG[name][1]} sec)"
-            )
+            strings.append(f"{name} took {mean * 1000:4.4} msec (total = {total} sec)")
             logger.info(" -- ".join(strings))
 
     @staticmethod
     def erase():
         """Resets the count and the times of every name to zero."""
-        for k in timeit._REG:
-            timeit._REG[k] = [0.0, 0.0, 0]
+        with timeit._lock:
+            for k in timeit._REG:
+                timeit._REG[k] = [0.0, 0.0, 0]
+
+
+def _reset_timeit_lock_after_fork() -> None:
+    # A thread that held the lock at fork() does not exist in the child, which
+    # would otherwise wait for it on its next timeit exit, print or erase.
+    timeit._lock = threading.RLock()
+
+
+if hasattr(os, "register_at_fork"):  # not available on Windows, which cannot fork
+    os.register_at_fork(after_in_child=_reset_timeit_lock_after_fork)
 
 
 def _int_generator(seed):
@@ -3257,12 +3283,24 @@ class TensorDictFuture:
     def __init__(self, futures, resulting_td):
         self.futures = futures
         self.resulting_td = resulting_td
+        self._result_lock = threading.Lock()
+        self._result = concurrent.futures.Future()
 
     def result(self):
         """Waits for the writes to finish and returns the tensordict.
 
-        If a write failed, raises the first error of the writes.
+        All callers receive the same result or the same error, including
+        errors while finalizing the save.
         """
+        with self._result_lock:
+            if not self._result.done():
+                try:
+                    self._result.set_result(self._finish())
+                except Exception as error:
+                    self._result.set_exception(error)
+        return self._result.result()
+
+    def _finish(self):
         concurrent.futures.wait(self.futures)
         for future in self.futures:
             future.result()
@@ -4667,6 +4705,10 @@ class _ThreadMode(threading.local):
         self.mode = _UNSET_MODE
 
 
+# The _ContextManager instances, whose locks a forked child replaces
+_CONTEXT_MANAGERS: weakref.WeakSet[_ContextManager] = weakref.WeakSet()
+
+
 class _ContextManager:
     # Reading or writing one attribute is atomic, so no lock is needed: the
     # mode is read on every call of a tensordict.nn module.
@@ -4675,6 +4717,11 @@ class _ContextManager:
         self._local = _ThreadMode()
         # Until a thread sets its own mode, reads skip the slower per-thread slot
         self._has_thread_modes = False
+        # set_thread_mode turns the slot on for good, _OwnModeBlock while open
+        self._thread_modes_set = False
+        self._own_blocks = 0
+        self._lock = threading.Lock()
+        _CONTEXT_MANAGERS.add(self)
 
     def get_mode(self) -> Any | None:
         if self._has_thread_modes:
@@ -4694,8 +4741,59 @@ class _ContextManager:
         return self._local.mode
 
     def set_thread_mode(self, type: Any) -> None:
+        if not is_dynamo_compiling() and not self._thread_modes_set:
+            # Under the lock, so that an _OwnModeBlock exit cannot clear the
+            # slot between the two writes and the read of this thread's mode
+            with self._lock:
+                self._thread_modes_set = True
+                self._has_thread_modes = True
+        self._thread_modes_set = True
         self._has_thread_modes = True
         self._local.mode = type
+
+
+def _reset_context_manager_locks_after_fork() -> None:
+    # A thread that held one of these locks at fork() does not exist in the
+    # child, which would otherwise wait for it at its next internal block.
+    for manager in list(_CONTEXT_MANAGERS):
+        manager._lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):  # not available on Windows, which cannot fork
+    os.register_at_fork(after_in_child=_reset_context_manager_locks_after_fork)
+
+
+class _OwnModeBlock:
+    # A block that tensordict enters by itself, inside a call: the mode changes
+    # for the calling thread only, so that blocks that other threads enter are
+    # left alone (#3622). Compiled code sets the process-wide mode, as before.
+    def __init__(self, manager: _ContextManager, mode: Any) -> None:
+        self.manager = manager
+        self.mode = mode
+
+    def __enter__(self) -> None:
+        manager = self.manager
+        if is_dynamo_compiling():
+            self.prev = manager.get_mode()
+            manager.set_mode(self.mode)
+            return
+        with manager._lock:
+            manager._own_blocks += 1
+            manager._has_thread_modes = True
+        self.prev = manager._local.mode
+        manager._local.mode = self.mode
+
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        manager = self.manager
+        if is_dynamo_compiling():
+            manager.set_mode(self.prev)
+            return
+        manager._local.mode = self.prev
+        with manager._lock:
+            manager._own_blocks -= 1
+            if not manager._own_blocks and not manager._thread_modes_set:
+                # Reads skip the slot again, unless set_thread_mode ran
+                manager._has_thread_modes = False
 
 
 def _maybe_correct_neg_dim(

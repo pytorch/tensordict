@@ -37,20 +37,21 @@ from tensordict.nn.distributions.truncated_normal import (
 )
 from tensordict.nn.sequence import TensorDictSequential
 from tensordict.nn.utils import (
+    _composite_lp_aggregate,
     _set_skip_existing_None,
     composite_lp_aggregate,
-    set_composite_lp_aggregate,
 )
 from tensordict.tensorclass import is_non_tensor
 from tensordict.tensordict import TensorDictBase
 from tensordict.utils import (
     _ContextManager,
+    _OwnModeBlock,
     _user_stacklevel,
     _zip_strict,
     unravel_key,
 )
 from torch import distributions as D, Tensor
-from torch.compiler import is_compiling
+from torch.compiler import is_compiling, is_dynamo_compiling
 from torch.utils._contextlib import _DecoratorContextManager
 
 # A version check, not try/except ImportError, so that type checkers see an
@@ -1011,7 +1012,7 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
                 )
             if clpa:
                 # Old behaviour - discouraged
-                with set_composite_lp_aggregate(False):
+                with _OwnModeBlock(_composite_lp_aggregate, False):
                     td = dist.log_prob(tensordict)
                     tensordict.update(td)
                 lp = sum(td.sum(dim="feature").values(True, True))
@@ -1079,8 +1080,9 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
                 # Score the draw the distribution sampled, not a value recovered
                 # from the sample (e.g. atanh of a saturated tanh)
                 lp_context = (
-                    set_composite_lp_aggregate(False)
+                    _OwnModeBlock(_composite_lp_aggregate, False)
                     if isinstance(dist, CompositeDistribution)
+                    and composite_lp_aggregate()
                     else contextlib.nullcontext()
                 )
                 with _use_generator(generator), lp_context:
@@ -1111,7 +1113,7 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
                         )
                     if clpa:
                         if log_prob is None:
-                            with set_composite_lp_aggregate(False):
+                            with _OwnModeBlock(_composite_lp_aggregate, False):
                                 # We want the tensordict to do the sum and such
                                 log_prob = dist.log_prob(out_tensors)
                         if log_prob is not out_tensors:
@@ -1825,7 +1827,17 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
                     break
             else:
                 raise ValueError("Could not find a default interaction in the modules.")
-        with set_interaction_type(type):
+            if not isinstance(type, InteractionType):
+                # Convert a string, or raise, as set_interaction_type does
+                type = set_interaction_type(type).type
+            # The modules see the default in this thread only (#3622)
+            mode = _OwnModeBlock(_interaction_type, type)
+        elif is_dynamo_compiling():
+            mode = set_interaction_type(type)
+        else:
+            # The type is set already: other threads' blocks are left alone
+            mode = contextlib.nullcontext()
+        with mode:
             if not kwargs:
                 return tds(tensordict, tensordict_out)
             # TensorDictSequential.forward raises for keyword arguments, so run
