@@ -487,8 +487,10 @@ class _set_dispatch_td_nn_modules(_DecoratorContextManager):
             calling thread only, and blocks that other threads enter do not
             change it. Inside the block, blocks without this flag that the
             same thread enters stay in that thread too. Threads started
-            inside the block see the process-wide mode. If ``False``, the
-            mode applies to the whole process. Defaults to ``False``.
+            inside the block see the process-wide mode. Build such a block
+            outside compiled code: building one inside a compiled function
+            breaks the graph. If ``False``, the mode applies to the whole
+            process. Defaults to ``False``.
     """
 
     def __init__(self, mode, *, thread_local: bool = False):
