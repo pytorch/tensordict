@@ -74,6 +74,30 @@ THREAD_UNSAFE_TESTS = (
         ),
     ),
     (
+        "sets the process-wide tensordict.nn modes through a parameter or a helper, which the source scan cannot see",
+        (
+            # They call the setters through a parametrized switch or a helper
+            # of TestInteractionType, and check the warnings of the modes
+            "test/nn/test_nn.py::TestInteractionType::test_block_nested_in_itself_in_one_thread_does_not_warn",
+            "test/nn/test_nn.py::TestInteractionType::test_default_block_ends_after_thread_local_block_stops_warnings_threads",
+            "test/nn/test_nn.py::TestInteractionType::test_default_block_ends_after_thread_local_block_threads",
+            "test/nn/test_nn.py::TestInteractionType::test_default_block_ends_inside_thread_local_block_stops_warnings_threads",
+            "test/nn/test_nn.py::TestInteractionType::test_default_block_keeps_mode_no_warning_threads",
+            "test/nn/test_nn.py::TestInteractionType::test_default_block_read_warns_threads",
+            "test/nn/test_nn.py::TestInteractionType::test_default_exit_in_thread_local_block_in_one_thread_does_not_warn",
+            "test/nn/test_nn.py::TestInteractionType::test_explicit_block_nested_in_itself_other_thread_threads",
+            "test/nn/test_nn.py::TestInteractionType::test_explicit_block_read_no_warning_threads",
+            "test/nn/test_nn.py::TestInteractionType::test_explicit_exit_in_thread_local_block_in_one_thread_does_not_warn",
+            "test/nn/test_nn.py::TestInteractionType::test_extra_exit_after_thread_local_block_stops_warnings_threads",
+            "test/nn/test_nn.py::TestInteractionType::test_extra_exit_other_thread_threads",
+            "test/nn/test_nn.py::TestInteractionType::test_extra_exit_returns",
+            "test/nn/test_nn.py::TestInteractionType::test_first_block_ends_first_stops_warnings_threads",
+            "test/nn/test_nn.py::TestInteractionType::test_generator_blocks_in_one_thread_do_not_warn",
+            "test/nn/test_nn.py::TestInteractionType::test_out_of_order_exits_in_one_thread_do_not_warn",
+            "test/nn/test_nn.py::TestInteractionType::test_reentry_stops_warnings_threads",
+        ),
+    ),
+    (
         "sets list_to_stack, which is process-wide, and the option getters race with that change",
         (
             "test/tensordict/test_generic.py::TestGeneric::test_save_load_memmap_stacked_td",
