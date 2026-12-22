@@ -469,6 +469,16 @@ class set_skip_existing(_DecoratorContextManager):
                 f"It seems you are using {type(self).__name__} as a context manager with ``None`` input. "
                 f"This behaviour is not allowed."
             )
+        elif self.thread_local and not is_compiling():
+            manager = _skip_existing
+            if self.prev is _UNSET_MODE and manager._local.stack:
+                # A thread_local block that writes no mode, entered while this
+                # thread's default blocks are open: in 0.18 it saves their
+                # mode, which its exit restores as the thread's own, also when
+                # they end inside it. The record cannot follow: no thread gets
+                # a warning for this mode from now on
+                manager._local.warned = True
+                manager._gave_up = True
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
         block = self._block

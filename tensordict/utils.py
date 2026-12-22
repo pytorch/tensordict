@@ -4859,7 +4859,7 @@ class _ModeManager(_ContextManager):
         # reader gives two modes the same value (None and False)
         self._normalize = normalize
         # Set for good after an event whose effect on the mode of 0.18 the
-        # record does not follow (see _give_up's callers): reads then no
+        # record does not follow (see where _gave_up is set): reads then no
         # longer warn, in any thread
         self._gave_up = False
         self._open_default: list[None] = []
@@ -4901,6 +4901,28 @@ class _ModeManager(_ContextManager):
                     stack[-1][0] = type
                     return
             self._base_mode = type
+
+    def set_thread_mode(self, type: Any) -> None:
+        # _ContextManager.set_thread_mode, with no call more, and one check
+        if not is_dynamo_compiling():
+            if not self._thread_modes_set:
+                # Under the lock, so that an _OwnModeBlock exit cannot clear
+                # the slot between the two writes and the read of this thread's
+                # mode
+                with self._lock:
+                    self._thread_modes_set = True
+                    self._has_thread_modes = True
+            if type is _UNSET_MODE and self._open_default:
+                local = self._local
+                if local.mode is _UNSET_MODE and local.stack:
+                    # The slot is already unset: this exit doesn't end an open
+                    # thread_local=True block of this thread (an extra exit, or
+                    # one that another thread entered, as a generator can), and
+                    # in 0.18 it would end this thread's default block: give up
+                    self._gave_up = True
+        self._thread_modes_set = True
+        self._has_thread_modes = True
+        self._local.mode = type
 
     def _get_mode_watched(self) -> Any | None:
         mode = self._mode
@@ -4966,6 +4988,15 @@ class _ModeManager(_ContextManager):
             else:
                 # 0.18 keeps cell[1] as the thread's own mode from now on
                 self._gave_up = True
+            # Today the exit restores prev, and 0.18 leaves the thread's mode
+            # as it was: when the two differ (the block's function wrote the
+            # mode), _mode and the record part in this thread, so give up
+            expected = stack[-1][0] if stack else self._base_mode
+            if prev is not expected and prev != expected:
+                # Compared as _get_mode_watched compares
+                normalize = self._normalize
+                if normalize is None or normalize(prev) != normalize(expected):
+                    self._gave_up = True
             return
         local = self._local
         if cell is not None:

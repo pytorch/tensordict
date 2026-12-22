@@ -1477,6 +1477,178 @@ class TestInteractionType:
             a.join(10)
         assert not a.is_alive()
 
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_extra_thread_local_exit_in_default_block_threads(
+        self, switch, read, first, second
+    ):
+        # An extra exit of a thread_local=True block object, while a default
+        # block is open: in 0.18 it ends that block, so the thread's next
+        # thread_local=False block writes the mode of all threads, as today.
+        # Another thread reads it without a warning.
+        def run():
+            tl = switch(second[0], thread_local=True)
+            tl.__enter__()
+            tl.__exit__(None, None, None)
+            with switch(second[0]):
+                tl.__exit__(None, None, None)
+                with switch(first[0], thread_local=False):
+                    return self._read_in_thread(read)
+
+        assert self._in_one_thread(switch, run) == ((first[1], 0), 0)
+        assert self._MANAGERS[switch]._gave_up
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_thread_local_block_in_generator_resumed_in_other_thread_threads(
+        self, switch, read, first, second
+    ):
+        # A generator that holds a thread_local=True block, started in thread A
+        # and finished in thread B, which holds a default block: in 0.18 the
+        # block's exit ends B's default block, so B's thread_local=False block
+        # then writes the mode of all threads, as today. Thread C reads it
+        # without a warning.
+        def gen():
+            with switch(second[0], thread_local=True):
+                yield
+
+        g = gen()
+        out = {}
+
+        def thread_a():
+            next(g)
+
+        def thread_b():
+            with switch(second[0]):
+                next(g, None)
+                with switch(first[0], thread_local=False):
+                    out["read"] = self._read_in_thread(read)
+
+        manager = self._MANAGERS[switch]
+        before = manager._mode
+        for target in (thread_a, thread_b):
+            thread = threading.Thread(target=target)
+            thread.start()
+            thread.join(10)
+        manager.set_mode(before)
+        assert out["read"] == (first[1], 0)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_thread_local_block_inside_default_block_keeps_warnings_threads(
+        self, switch, read, first, second
+    ):
+        # A thread_local=True block inside a default block, in order, does not
+        # stop the warnings: another thread's default block still warns a
+        # reader whose value 0.18 changes.
+        def run():
+            with switch(second[0]):
+                with switch(first[0], thread_local=True):
+                    pass
+
+        self._in_one_thread(switch, run)
+        assert not self._MANAGERS[switch]._gave_up
+        a, release, _ = self._hold_block_in_thread(switch(first[0]), read)
+        try:
+            assert self._read_in_thread(read) == (first[1], 1)
+        finally:
+            release.set()
+            a.join(10)
+        assert not a.is_alive()
+
+    class _Keys:
+        in_keys = ["in"]
+        out_keys = ["zz"]
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_skip_existing_none_function_leaves_blocks_open_in_one_thread_does_not_warn(
+        self,
+    ):
+        # Two calls of a set_skip_existing(None) function, each leaving a
+        # thread_local=False block open, then a default block and an exit of the
+        # second block: the thread reads main's value, without a warning
+        td = TensorDict({"in": torch.zeros(())}, [])
+        f0 = set_skip_existing(True, thread_local=False)
+        f1 = set_skip_existing(["out"], thread_local=False)
+
+        def call(block):
+            @set_skip_existing(None)
+            def forward(self, tensordict):
+                block.__enter__()
+
+            forward(self._Keys(), td)
+
+        def run():
+            call(f0)
+            call(f1)
+            with set_skip_existing(False):
+                f1.__exit__(None, None, None)
+                inside = skip_existing()
+            f0.__exit__(None, None, None)
+            return inside
+
+        assert self._in_one_thread(set_skip_existing, run) == (False, 0)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("thread_local", [None, True])
+    def test_skip_existing_none_function_keeps_warnings_threads(self, thread_local):
+        # A set_skip_existing(None) function that changes no mode, called
+        # outside any default block, does not stop the warnings
+        td = TensorDict({"in": torch.zeros(())}, [])
+
+        @set_skip_existing(None, thread_local=thread_local)
+        def forward(self, tensordict):
+            return tensordict
+
+        def run():
+            forward(self._Keys(), td)
+            with set_skip_existing(True):
+                forward(self._Keys(), td)
+
+        self._in_one_thread(set_skip_existing, run)
+        assert _skip_existing._gave_up is (thread_local is True)
+        _skip_existing._gave_up = False
+        a, release, _ = self._hold_block_in_thread(
+            set_skip_existing(True), skip_existing
+        )
+        try:
+            assert self._read_in_thread(skip_existing) == (True, 1)
+        finally:
+            release.set()
+            a.join(10)
+        assert not a.is_alive()
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("leave", ["open", "close"])
+    def test_thread_local_skip_existing_none_function_in_default_block_threads(
+        self, leave
+    ):
+        # A set_skip_existing(None, thread_local=True) function whose body
+        # leaves a default block open, or ends the one open at its call, then
+        # a thread_local=False block: another thread reads main's value,
+        # without a warning
+        td = TensorDict({"in": torch.zeros(())}, [])
+        b = set_skip_existing(True)
+
+        @set_skip_existing(None, thread_local=True)
+        def forward(self, tensordict):
+            if leave == "open":
+                b.__enter__()
+            else:
+                b.__exit__(None, None, None)
+
+        def run():
+            if leave == "close":
+                b.__enter__()
+            forward(self._Keys(), td)
+            with set_skip_existing(["out"], thread_local=False):
+                read = self._read_in_thread(skip_existing)
+            if leave == "open":
+                b.__exit__(None, None, None)
+            return read
+
+        assert self._in_one_thread(set_skip_existing, run) == ((["out"], 0), 0)
+
     def test_thread_local_module(self):
         # The policy of a thread outside the block returns the mean while
         # another thread samples.
