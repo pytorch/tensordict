@@ -434,6 +434,14 @@ class _KeyThroughLeafError(ValueError):
     """
 
 
+class _MetaDataTypeError(TypeError):
+    """The TypeError raised for a write of the wrong type to ``MetaData[T]``.
+
+    :meth:`~TensorDictBase.set_` passes this error through without wrapping
+    it in ``_InplaceWriteError``.
+    """
+
+
 class _InplaceWriteError(ValueError, RuntimeError):
     """The error raised when an in-place write of an entry fails.
 

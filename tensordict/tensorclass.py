@@ -69,6 +69,7 @@ from tensordict.base import (
     _is_leaf_nontensor,
     _is_tensor_collection,
     _key_through_leaf_error,
+    _MetaDataTypeError,
     _register_tensor_class,
     _rename_keys_pairs,
     _SELF_NESTING_ERROR,
@@ -5540,6 +5541,13 @@ def _device_setter(self, value: DeviceType) -> None:
     )
 
 
+def _validate_metadata(self, key, value):
+    if key == "data" and isinstance(self, MetaData):
+        validate = getattr(type(self), "_validate_metadata_value", None)
+        if validate is not None:
+            validate(value)
+
+
 def _set(
     self, key: NestedKey, value: Any, inplace: bool = False, non_blocking: bool = False
 ):
@@ -5612,6 +5620,7 @@ def _set(
             if self_is_non_tensor:
                 while is_non_tensor(value):
                     value = value.data
+                _validate_metadata(self, key, value)
                 self._non_tensordict[key] = value
                 if "_consolidated_holder" in __dict__ and not is_dynamo_compiling():
                     _mark_consolidated_holder_stale(__dict__)
@@ -5728,6 +5737,7 @@ def _set(
             ):
                 _del_partial_field(self._tensordict, key)
             if self_is_non_tensor:
+                _validate_metadata(self, key, value)
                 self._non_tensordict[key] = value
                 if "_consolidated_holder" in __dict__ and not is_dynamo_compiling():
                     _mark_consolidated_holder_stale(__dict__)
@@ -5790,6 +5800,7 @@ def _set_str(
             raise KeyError(f"only 'data' keys are supported for {type(self).__name__}.")
         while isinstance(value, (NonTensorData, NonTensorStack)):
             value = value.data
+        _validate_metadata(self, key, value)
         self._non_tensordict[key] = value
         __dict__ = self.__dict__
         if "_consolidated_holder" in __dict__ and not is_dynamo_compiling():
@@ -5824,6 +5835,7 @@ def _set_at_str(
             raise KeyError(f"only 'data' keys are supported for {type(self).__name__}.")
         while isinstance(value, (NonTensorData, NonTensorStack)):
             value = value.data
+        _validate_metadata(self, key, value)
         self._non_tensordict[key] = value
         __dict__ = self.__dict__
         if "_consolidated_holder" in __dict__ and not is_dynamo_compiling():
@@ -6287,6 +6299,8 @@ def _load_state_dict(
     """
     # Legacy format detection
     if "_tensordict" in state_dict and "_non_tensordict" in state_dict:
+        if "data" in state_dict["_non_tensordict"]:
+            _validate_metadata(self, "data", state_dict["_non_tensordict"]["data"])
         return _load_state_dict_legacy(
             self, state_dict, strict=strict, assign=assign, from_flatten=from_flatten
         )
@@ -6315,6 +6329,9 @@ def _load_state_dict(
     if _metadata is not None:
         local_metadata = _metadata.get("", {})
         non_tensor = local_metadata.get("_non_tensor", {})
+        # Check data first so a bad value leaves the other fields unchanged.
+        if "data" in non_tensor:
+            _validate_metadata(self, "data", non_tensor["data"])
         _non_tensordict = super(type(self), self).__getattribute__("_non_tensordict")
         td = super(type(self), self).__getattribute__("_tensordict")
         for key, value in non_tensor.items():
@@ -7387,6 +7404,7 @@ class NonTensorDataBase(TensorClass):
         if isinstance(input_dict_or_td, NonTensorDataBase):
             data = input_dict_or_td.data
             if inplace and self._tensordict._is_shared:
+                _validate_metadata(self, "data", data)
                 _update_shared_nontensor(self._non_tensordict["data"], data)
                 return self
             elif inplace and self._is_memmap:
@@ -7399,6 +7417,7 @@ class NonTensorDataBase(TensorClass):
                         "Cannot update a leaf NonTensorDataBase from a memmaped parent NonTensorStack. "
                         "To update this leaf node, please update the NonTensorStack with the proper index."
                     )
+                _validate_metadata(self, "data", data)
                 share_non_tensor = self._metadata["_share_non_tensor"]
                 if share_non_tensor:
                     _update_shared_nontensor(self._non_tensordict["data"], data)
@@ -7426,6 +7445,7 @@ class NonTensorDataBase(TensorClass):
                 # Like an in-place tensor write, this keeps the keys of the
                 # locked tensordicts. The consolidated metadata of a parent
                 # holds the old value.
+                _validate_metadata(self, "data", data)
                 self._non_tensordict["data"] = data
                 self._tensordict._mark_consolidated_stale()
                 return self
@@ -8329,15 +8349,16 @@ class _MetaDataMeta(_TensorClassMeta):
             _from_tensordict = classmethod(_from_tensordict)
             __repr__ = NonTensorDataBase.__repr__
 
+            @staticmethod
+            def _validate_metadata_value(value, error_type=_MetaDataTypeError):
+                if not isinstance(value, item):
+                    raise error_type(
+                        f"Expected data of type {type_name}, got {type(value).__name__}"
+                    )
+
             def __post_init__(self):
                 super().__post_init__()
-                # Validate the data type
-                if not isinstance(self.data, item):
-                    expected_name = getattr(item, "__name__", str(item))
-                    actual_name = type(self.data).__name__
-                    raise TypeError(
-                        f"Expected data of type {expected_name}, got {actual_name}"
-                    )
+                self._validate_metadata_value(self.data, TypeError)
 
         TypedMetaData.__name__ = class_name
         TypedMetaData.__qualname__ = class_name

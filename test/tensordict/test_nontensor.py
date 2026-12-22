@@ -4730,6 +4730,59 @@ class TestMetaData:
         # Test caching
         assert isinstance(d, MetaData[int])
 
+    @pytest.mark.parametrize("storage", ["plain", "locked", "memmap"])
+    def test_typed_metadata_inplace(self, storage, tmp_path):
+        td = TensorDict(s=MetaData[bytes](b"old"), batch_size=[])
+        if storage == "locked":
+            td.lock_()
+        elif storage == "memmap":
+            td = td.memmap(tmp_path)
+        entry = td.get("s")
+        with pytest.raises(TypeError, match="Expected data of type bytes, got str"):
+            td.set_("s", "bad")
+        assert td.get("s") is entry and entry.data == b"old"
+        if storage == "memmap":
+            assert TensorDict.load_memmap(tmp_path, allow_pickle=True)["s"] == b"old"
+        td.set_("s", b"new")
+        assert td.get("s") is entry and entry.data == b"new"
+        if storage == "memmap":
+            assert TensorDict.load_memmap(tmp_path, allow_pickle=True)["s"] == b"new"
+
+    def test_typed_metadata_tensorclass(self):
+        class Sample(TensorClass):
+            s: bytes
+
+        obj = Sample(s=MetaData[bytes](b"old"), batch_size=[])
+        with pytest.raises(TypeError, match="Expected data of type bytes, got str"):
+            obj.update_({"s": "bad"})
+        assert obj.clone().s == b"old"
+
+    def test_typed_metadata_set_data(self):
+        entry = MetaData[int](1)
+        with pytest.raises(TypeError, match="Expected data of type int, got str"):
+            entry.data = "bad"
+        assert entry.data == 1
+        entry.set("data", NonTensorData(2))
+        assert entry.data == 2
+
+    def test_typed_metadata_shared_write(self):
+        # A shared bool slot would otherwise coerce 0 to False.
+        entry = MetaData[bool](True).share_memory_()
+        with pytest.raises(TypeError, match="Expected data of type bool, got int"):
+            entry.copy_(MetaData(0))
+        assert entry.data is True
+        entry.copy_(MetaData(False))
+        assert entry.data is False
+
+    def test_typed_metadata_load_state_dict(self):
+        entry = MetaData[int](1)
+        state = MetaData("bad").state_dict()
+        state._metadata[""]["_non_tensor"] = {"_metadata": {}, "data": "bad"}
+        with pytest.raises(TypeError, match="Expected data of type int, got str"):
+            entry.load_state_dict(state)
+        assert entry._metadata is None
+        assert entry.data == 1
+
     def test_expand(self):
         d = MetaData(0, batch_size=(3,))
         d_expand = d.expand((2, 3))
