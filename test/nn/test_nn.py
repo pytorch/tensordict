@@ -82,7 +82,6 @@ from tensordict.nn.tensorclass_module import InputClass, OutputClass
 from tensordict.nn.utils import (
     _composite_lp_aggregate,
     _dispatch_td_nn_modules,
-    _dispatch_tdnn_modules,
     _set_dispatch_td_nn_modules,
     composite_lp_aggregate,
     set_composite_lp_aggregate,
@@ -315,9 +314,7 @@ class TestInteractionType:
         assert seen == {"thread": first[1]}
         assert read() == base
 
-    _ALL_SWITCHES = [s[:3] for s in _SWITCHES] + [
-        (_set_dispatch_td_nn_modules, _dispatch_td_nn_modules, (False, False))
-    ]
+    _ALL_SWITCHES = [s[:3] for s in _SWITCHES]
 
     class _Seen(list):
         # The modes that a thread read, and the warnings that it got
@@ -536,29 +533,6 @@ class TestInteractionType:
             self.ask.set()
             self.thread.join(10)
             assert not self.thread.is_alive()
-
-    def test_dispatch_default_blocks_same_mode_threads(self):
-        # Two threads hold _set_dispatch_td_nn_modules(False) blocks, the
-        # second of which keeps the mode: the second reads its own mode
-        # without a warning. Once the first exits, the second reads the
-        # restored mode, which differs from its own: a warning.
-        default = _dispatch_td_nn_modules()
-        a = self._Holder(_set_dispatch_td_nn_modules(not default), lambda: None)
-        b = None
-        try:
-            b = self._Holder(
-                _set_dispatch_td_nn_modules(not default), _dispatch_td_nn_modules
-            )
-            assert b.read_now() is (not default)
-            a.exit()
-            assert b.read_now() is default
-        finally:
-            a.exit()
-            if b is not None:
-                b.exit()
-        assert b.warnings == 1
-        assert not _dispatch_tdnn_modules._open_default
-        assert _dispatch_td_nn_modules() is default
 
     @pytest.mark.parametrize("thread_local", [None, False])
     def test_own_block_exit_back_to_other_thread_mode_threads(self, thread_local):

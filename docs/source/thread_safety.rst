@@ -84,11 +84,11 @@ object:
 Mode blocks
 -----------
 
-Four blocks set a mode that :mod:`tensordict.nn` modules read on each call:
+Three blocks set a mode that :mod:`tensordict.nn` modules read on each call:
 :class:`~tensordict.nn.set_interaction_type`,
-:class:`~tensordict.nn.set_skip_existing`,
-:class:`~tensordict.nn.set_composite_lp_aggregate`, and the dispatch mode of
-the modules. Each takes a ``thread_local`` argument:
+:class:`~tensordict.nn.set_skip_existing`, and
+:class:`~tensordict.nn.set_composite_lp_aggregate`. Each takes a
+``thread_local`` argument:
 
 - ``thread_local=True``: the block applies to the calling thread only.
   Blocks that other threads enter do not change the mode it sets, and blocks

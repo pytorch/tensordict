@@ -4670,9 +4670,15 @@ class _ThreadMode(threading.local):
     # reads never miss the attribute (a miss costs an AttributeError)
     def __init__(self):
         self.mode = _UNSET_MODE
+
+
+class _ModeThreadMode(_ThreadMode):
+    # The per-thread state of a _ModeManager
+    def __init__(self):
+        super().__init__()
         # This thread's open blocks with thread_local unspecified, newest
-        # last, each a one-item list (one per block, compared by identity)
-        # with the mode the thread reads in TensorDict 0.18
+        # last, each a list (one per block, compared by identity) whose first
+        # item is the mode the thread reads in TensorDict 0.18
         self.stack = []
         # Whether this thread was warned about this manager
         self.warned = False
@@ -4684,7 +4690,7 @@ _CONTEXT_MANAGERS: weakref.WeakSet[_ContextManager] = weakref.WeakSet()
 
 # The managers of the tensordict.nn modes, which tensordict's thread pools
 # pass on to their workers
-_MODE_MANAGERS: list[_ContextManager] = []
+_MODE_MANAGERS: list[_ModeManager] = []
 
 # The warning of a read whose value will differ starting with TensorDict 0.18.
 # The text names no thread, so that Python shows it once per call site.
@@ -4733,6 +4739,48 @@ def _pass_modes_to_pool(fn: Callable) -> Callable:
 class _ContextManager:
     # Reading or writing one attribute is atomic, so no lock is needed: the
     # mode is read on every call of a tensordict.nn module.
+    def __init__(self, default=None):
+        self._mode: Any | None = default
+        self._local = _ThreadMode()
+        # Until a thread sets its own mode, reads skip the slower per-thread slot
+        self._has_thread_modes = False
+        # set_thread_mode turns the slot on for good, _OwnModeBlock while open
+        self._thread_modes_set = False
+        self._own_blocks = 0
+        self._lock = threading.Lock()
+        _CONTEXT_MANAGERS.add(self)
+
+    def get_mode(self) -> Any | None:
+        if self._has_thread_modes:
+            mode = self._local.mode
+            if mode is not _UNSET_MODE:
+                return mode
+        return self._mode
+
+    def set_mode(self, type: Any | None) -> None:
+        # In a thread that set its own mode, a change stays in that thread
+        if self._has_thread_modes and self._local.mode is not _UNSET_MODE:
+            self._local.mode = type
+        else:
+            self._mode = type
+
+    def get_thread_mode(self) -> Any:
+        return self._local.mode
+
+    def set_thread_mode(self, type: Any) -> None:
+        if not is_dynamo_compiling() and not self._thread_modes_set:
+            # Under the lock, so that an _OwnModeBlock exit cannot clear the
+            # slot between the two writes and the read of this thread's mode
+            with self._lock:
+                self._thread_modes_set = True
+                self._has_thread_modes = True
+        self._thread_modes_set = True
+        self._has_thread_modes = True
+        self._local.mode = type
+
+
+class _ModeManager(_ContextManager):
+    # A mode of tensordict.nn whose blocks take thread_local.
     #
     # Blocks with thread_local unspecified ("default blocks") apply to the
     # whole process, and will apply to their own thread in TensorDict 0.18.
@@ -4745,21 +4793,13 @@ class _ContextManager:
     # to _base_mode. _open_default holds one None per open default block of
     # any thread: list.append and list.pop are atomic, with or without the
     # GIL, so no lock is needed.
-    def __init__(self, default=None, *, what: str = "mode", setter: str = ""):
-        self._mode: Any | None = default
+    def __init__(self, default=None, *, what: str, setter: str):
+        super().__init__(default)
+        self._local = _ModeThreadMode()
         self._base_mode: Any | None = default
         self._open_default: list[None] = []
         self._warning_what = _THREAD_LOCAL_WARNING.format(what=what, setter=setter)
-        self._local = _ThreadMode()
-        # Until a thread sets its own mode, reads skip the slower per-thread slot
-        self._has_thread_modes = False
-        # set_thread_mode turns the slot on for good, _OwnModeBlock while open
-        self._thread_modes_set = False
-        self._own_blocks = 0
-        self._lock = threading.Lock()
-        _CONTEXT_MANAGERS.add(self)
-        if setter:
-            _MODE_MANAGERS.append(self)
+        _MODE_MANAGERS.append(self)
 
     def get_mode(self) -> Any | None:
         if self._has_thread_modes:
@@ -4780,18 +4820,22 @@ class _ContextManager:
 
     def set_mode(self, type: Any | None) -> None:
         # In a thread that set its own mode, a change stays in that thread
-        local = self._local
-        if self._has_thread_modes and local.mode is not _UNSET_MODE:
-            local.mode = type
-            return
+        if self._has_thread_modes:
+            local = self._local
+            if local.mode is not _UNSET_MODE:
+                local.mode = type
+                return
         self._mode = type
         if not is_dynamo_compiling():
-            # The mode of 0.18, which set_mode will write in the same place
-            stack = local.stack
-            if stack:
-                stack[-1][0] = type
-            else:
-                self._base_mode = type
+            # The mode of 0.18, which set_mode will write in the same place:
+            # the top of this thread's stack, which only exists while a
+            # default block of this mode is open somewhere
+            if self._open_default:
+                stack = self._local.stack
+                if stack:
+                    stack[-1][0] = type
+                    return
+            self._base_mode = type
 
     def peek_mode(self) -> Any | None:
         """Returns the mode as :meth:`get_mode` does, without the check against TensorDict 0.18."""
@@ -4905,28 +4949,15 @@ class _ContextManager:
         else:
             self._mode = prev
 
-    def get_thread_mode(self) -> Any:
-        return self._local.mode
-
-    def set_thread_mode(self, type: Any) -> None:
-        if not is_dynamo_compiling() and not self._thread_modes_set:
-            # Under the lock, so that an _OwnModeBlock exit cannot clear the
-            # slot between the two writes and the read of this thread's mode
-            with self._lock:
-                self._thread_modes_set = True
-                self._has_thread_modes = True
-        self._thread_modes_set = True
-        self._has_thread_modes = True
-        self._local.mode = type
-
 
 def _reset_context_manager_locks_after_fork() -> None:
     # A thread that held one of these locks at fork() does not exist in the
     # child, which would otherwise wait for it at its next internal block.
     for manager in list(_CONTEXT_MANAGERS):
         manager._lock = threading.Lock()
-        # Only the forking thread's default blocks are open in the child
-        manager._open_default = [None] * len(manager._local.stack)
+        if isinstance(manager, _ModeManager):
+            # Only the forking thread's default blocks are open in the child
+            manager._open_default = [None] * len(manager._local.stack)
 
 
 if hasattr(os, "register_at_fork"):  # not available on Windows, which cannot fork

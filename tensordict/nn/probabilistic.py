@@ -44,7 +44,7 @@ from tensordict.nn.utils import (
 from tensordict.tensorclass import is_non_tensor
 from tensordict.tensordict import TensorDictBase
 from tensordict.utils import (
-    _ContextManager,
+    _ModeManager,
     _OwnModeBlock,
     _UNSET_MODE,
     _user_stacklevel,
@@ -137,9 +137,7 @@ class InteractionType(StrEnum):
         return None  # Default behavior if not found
 
 
-_interaction_type = _ContextManager(
-    what="interaction type", setter="set_interaction_type"
-)
+_interaction_type = _ModeManager(what="interaction type", setter="set_interaction_type")
 
 
 def _torch_deterministic_register() -> dict[type, InteractionType]:
@@ -273,7 +271,7 @@ class set_interaction_type(_DecoratorContextManager):
         if self.thread_local is None and not is_dynamo_compiling():
             manager = _interaction_type
             if not manager._has_thread_modes or manager._local.mode is _UNSET_MODE:
-                # The common case of _ContextManager.enter_default, inlined:
+                # The common case of _ModeManager.enter_default, inlined:
                 # this thread's cell, which links to the instance's previous
                 # open block, and one count of an open default block
                 mode = self.type
@@ -306,7 +304,7 @@ class set_interaction_type(_DecoratorContextManager):
         # A cell of the common case is a list: compare with tuple, which compiled
         # code reads already, so that it gets no guard on another builtin
         if block is not None and block.__class__ is not tuple:
-            # The common case of _ContextManager.exit_default, inlined
+            # The common case of _ModeManager.exit_default, inlined
             manager = _interaction_type
             self._block = block[1]
             stack = manager._local.stack

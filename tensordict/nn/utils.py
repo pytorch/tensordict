@@ -16,6 +16,7 @@ from tensordict._deprecation import deprecated_attributes
 from tensordict._nestedkey import NestedKey
 from tensordict.utils import (
     _ContextManager,
+    _ModeManager,
     _strtobool,
     _UNSET_MODE,
     unravel_key_list,
@@ -25,9 +26,7 @@ from torch.compiler import is_compiling, is_dynamo_compiling
 from torch.utils._contextlib import _DecoratorContextManager
 
 _dispatch_tdnn_modules = _ContextManager(
-    default=_strtobool(os.environ.get("DISPATCH_TDNN_MODULES", "True")),
-    what="dispatch mode",
-    setter="_set_dispatch_td_nn_modules",
+    default=_strtobool(os.environ.get("DISPATCH_TDNN_MODULES", "True"))
 )
 
 __all__ = [
@@ -42,7 +41,7 @@ __all__ = [
     "set_composite_lp_aggregate",
 ]
 
-_skip_existing = _ContextManager(
+_skip_existing = _ModeManager(
     default=False, what="skip-existing mode", setter="set_skip_existing"
 )
 
@@ -403,7 +402,7 @@ class set_skip_existing(_DecoratorContextManager):
             if self.thread_local is None:
                 manager = _skip_existing
                 if not manager._has_thread_modes or manager._local.mode is _UNSET_MODE:
-                    # The common case of _ContextManager.enter_default,
+                    # The common case of _ModeManager.enter_default,
                     # inlined, as in set_interaction_type
                     self.prev = manager._mode
                     cell = [mode, self._block]
@@ -441,7 +440,7 @@ class set_skip_existing(_DecoratorContextManager):
         # A cell of the common case is a list: compare with tuple, which compiled
         # code reads already, so that it gets no guard on another builtin
         if block is not None and block.__class__ is not tuple:
-            # The common case of _ContextManager.exit_default, inlined
+            # The common case of _ModeManager.exit_default, inlined
             manager = _skip_existing
             self._block = block[1]
             stack = manager._local.stack
@@ -559,18 +558,13 @@ class _set_dispatch_td_nn_modules(_DecoratorContextManager):
     Keyword Args:
         thread_local (bool, optional): if ``True``, the mode applies to the
             calling thread only, and blocks that other threads enter do not
-            change it. Inside the block, blocks without this flag that the same
-            thread enters stay in that thread too. Threads started inside the
-            block see the process-wide mode. If ``False``, the mode applies to
-            the whole process. If unspecified (``None``), the mode applies to
-            the whole process, as with ``False``, and a thread that reads it
-            while the block is open in another thread, and that will read
-            another mode in TensorDict 0.18, gets a :class:`FutureWarning`, once
-            per thread. Starting with TensorDict 0.18, the default will change to
-            ``True``. Defaults to ``None``.
+            change it. Inside the block, blocks without this flag that the
+            same thread enters stay in that thread too. Threads started
+            inside the block see the process-wide mode. If ``False``, the
+            mode applies to the whole process. Defaults to ``False``.
     """
 
-    def __init__(self, mode, *, thread_local: bool | None = None):
+    def __init__(self, mode, *, thread_local: bool = False):
         self.mode = mode
         self.thread_local = thread_local
         # One saved mode per open block, so that an instance can be reused
@@ -586,33 +580,10 @@ class _set_dispatch_td_nn_modules(_DecoratorContextManager):
             _dispatch_tdnn_modules.set_thread_mode(self.mode)
             return
         # We want to avoid changing global variables because compile puts guards on them
-        if is_dynamo_compiling():
-            # Compiled code sets the process-wide mode, as before
-            prev = _dispatch_tdnn_modules.get_mode()
-            if prev != self.mode:
-                self._saved_modes.append((prev, None))
-                _dispatch_tdnn_modules.set_mode(self.mode)
-            else:
-                self._saved_modes.append(_NO_RESTORE)
-            return
-        # Reading the mode to restore it is not a read that warns
-        manager = _dispatch_tdnn_modules
-        prev = manager._mode
-        if manager._has_thread_modes:
-            mode = manager._local.mode
-            if mode is not _UNSET_MODE:
-                prev = mode
-        if self.thread_local is None:
-            # A block that keeps the mode leaves it as it is, but in
-            # TensorDict 0.18 it sets it for this thread whatever other
-            # threads do: it is counted too
-            keep = prev == self.mode
-            prev, block = _dispatch_tdnn_modules.enter_default(
-                self.mode, write=not keep
-            )
-            self._saved_modes.append((_NO_RESTORE if keep else prev, block))
-        elif prev != self.mode:
-            self._saved_modes.append(_dispatch_tdnn_modules.enter_block(self.mode))
+        prev = _dispatch_tdnn_modules.get_mode()
+        if prev != self.mode:
+            self._saved_modes.append(prev)
+            _dispatch_tdnn_modules.set_mode(self.mode)
         else:
             self._saved_modes.append(_NO_RESTORE)
 
@@ -621,16 +592,7 @@ class _set_dispatch_td_nn_modules(_DecoratorContextManager):
         if self.thread_local:
             _dispatch_tdnn_modules.set_thread_mode(prev)
         elif prev is not _NO_RESTORE:
-            prev, block = prev
-            if block is None:
-                if prev is not _NO_RESTORE:
-                    _dispatch_tdnn_modules.set_mode(prev)
-            elif block.__class__ is tuple:
-                _dispatch_tdnn_modules.exit_block(prev, block)
-            else:
-                _dispatch_tdnn_modules.exit_default(
-                    prev, block, write=prev is not _NO_RESTORE
-                )
+            _dispatch_tdnn_modules.set_mode(prev)
 
 
 # Reproduce StrEnum for python<3.11
@@ -665,7 +627,7 @@ class _StrEnum(str, Enum):
         return name.lower()
 
 
-_composite_lp_aggregate = _ContextManager(
+_composite_lp_aggregate = _ModeManager(
     default=(
         _strtobool(os.getenv("COMPOSITE_LP_AGGREGATE"))
         if os.getenv("COMPOSITE_LP_AGGREGATE") is not None
@@ -800,7 +762,7 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
         if self.thread_local is None and not is_dynamo_compiling():
             manager = _composite_lp_aggregate
             if not manager._has_thread_modes or manager._local.mode is _UNSET_MODE:
-                # The common case of _ContextManager.enter_default, inlined:
+                # The common case of _ModeManager.enter_default, inlined:
                 # this thread's cell, which links to the instance's previous
                 # open block, and one count of an open default block
                 mode = self.mode
@@ -833,7 +795,7 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
         # A cell of the common case is a list: compare with tuple, which compiled
         # code reads already, so that it gets no guard on another builtin
         if block is not None and block.__class__ is not tuple:
-            # The common case of _ContextManager.exit_default, inlined
+            # The common case of _ModeManager.exit_default, inlined
             manager = _composite_lp_aggregate
             self._block = block[1]
             stack = manager._local.stack
