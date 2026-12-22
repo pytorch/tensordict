@@ -8,8 +8,10 @@ import os
 import pathlib
 import shutil
 import tempfile
+import threading
 import types
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 from unittest import mock
 
@@ -29,6 +31,48 @@ from tensordict.base import is_tensor_collection
 from tensordict.nn.params import TensorDictParams
 from tensordict.persistent import _has_h5 as _has_h5py
 from tensordict.utils import _check_recursive_properties, set_lazy_legacy
+
+
+class LockContention:
+    """Pause the first operation until the second blocks on the lock or finishes.
+
+    Wrap the real lock so a failed nonblocking acquire signals contention.
+    If the second operation bypasses the lock, it finishes while the first
+    is paused, exposing a stale read or a lost write without a timed join.
+    """
+
+    def __init__(self, monkeypatch, owner, name):
+        self._paused = threading.Event()
+        self._resume = threading.Event()
+        self._lock = getattr(owner, name, None)
+        if self._lock is not None:
+            monkeypatch.setattr(owner, name, self)
+
+    def __enter__(self):
+        if not self._lock.acquire(blocking=False):
+            self._resume.set()
+            self._lock.acquire()
+
+    def __exit__(self, *exc):
+        self._lock.release()
+
+    def pause(self):
+        if not self._paused.is_set():
+            self._paused.set()
+            if not self._resume.wait(timeout=10):
+                raise TimeoutError("Second operation did not reach the lock or finish")
+
+    def run(self, first, second):
+        with ThreadPoolExecutor(1) as pool:
+            worker = pool.submit(first)
+            try:
+                if not self._paused.wait(timeout=10):
+                    raise TimeoutError("First operation did not pause")
+                second_result = second()
+            finally:
+                self._resume.set()
+                first_result = worker.result(timeout=10)
+            return first_result, second_result
 
 
 def legacy_lazy_mode():
