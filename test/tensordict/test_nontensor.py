@@ -5060,6 +5060,63 @@ class TestMetaData:
         assert td.clone()["s"] == expected
         assert TensorDict.load_memmap(tmpdir, allow_pickle=True)["s"] == expected
 
+    @staticmethod
+    def _nested_source(source, value):
+        # A NonTensorData whose data is itself a non-tensor wrapper
+        if source == "from_dict":
+            return NonTensorData.from_dict({"data": MetaData(value)})
+        return NonTensorData.from_tensordict(
+            TensorDict(), non_tensordict={"data": NonTensorData(value)}
+        )
+
+    @pytest.mark.parametrize("source", ["from_dict", "from_tensordict"])
+    @pytest.mark.parametrize("mode", ["plain", "locked", "memmap"])
+    @pytest.mark.parametrize(
+        "write",
+        [
+            lambda td, x: td.set_("s", x),
+            lambda td, x: td.update_({"s": x}),
+            lambda td, x: td.get("s").update_(x),
+            lambda td, x: td.get("s").copy_(x),
+        ],
+        ids=["set_", "update_", "entry-update_", "entry-copy_"],
+    )
+    def test_typed_metadata_write_nested_source(self, source, mode, write, tmpdir):
+        # #3968: a source whose data is a non-tensor wrapper of a value of the
+        # type is written as before
+        td = TensorDict(s=MetaData[bytes](b"old"))
+        if mode == "locked":
+            td.lock_()
+        elif mode == "memmap":
+            td.memmap_(tmpdir)
+        entry = td.get("s")
+        source_value = self._nested_source(source, b"y")
+        wrapper_type = type(source_value._non_tensordict["data"])
+        write(td, source_value)
+        stored = entry._non_tensordict["data"]
+        if mode == "plain":
+            assert stored == b"y"
+        else:
+            assert type(stored) is wrapper_type
+            assert stored.data == b"y"
+        assert td.get("s") is entry
+        assert type(entry) is MetaData[bytes]
+        assert td.clone()["s"] == b"y"
+
+    @pytest.mark.parametrize("source", ["from_dict", "from_tensordict"])
+    @pytest.mark.parametrize("mode", ["plain", "locked", "memmap"])
+    def test_typed_metadata_write_nested_source_wrong_type(self, source, mode, tmpdir):
+        # #3968: a value of another type inside a wrapper is rejected
+        td = TensorDict(s=MetaData[bytes](b"old"))
+        if mode == "locked":
+            td.lock_()
+        elif mode == "memmap":
+            td.memmap_(tmpdir)
+        with pytest.raises(TypeError, match="Expected data of type bytes, got str"):
+            td.set_("s", self._nested_source(source, "bad"))
+        assert td.get("s")._non_tensordict["data"] == b"old"
+        assert td.clone()["s"] == b"old"
+
     @pytest.mark.parametrize("shared", ["share_memory", "memmap"])
     def test_typed_metadata_write_shared_converts(self, shared, tmpdir):
         # #3968: a shared slot converts the value to its own type, as before:

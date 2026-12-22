@@ -8311,6 +8311,9 @@ def _typed_metadata_set(self, key, value, inplace=False, non_blocking=False):
     return _set(self, key, value, inplace=inplace, non_blocking=non_blocking)
 
 
+_typed_metadata_set.__doc__ = _set.__doc__
+
+
 class _MetaDataMeta(_TensorClassMeta):
     def __new__(
         mcs,
@@ -8336,9 +8339,10 @@ class _MetaDataMeta(_TensorClassMeta):
         and so do writes into an entry of this class, such as
         :meth:`~tensordict.TensorDictBase.set_` and
         :meth:`~tensordict.TensorDictBase.update_`, which then leave the
-        entry as it was. A write of ``None`` is not checked, and a write into
-        a shared entry (see :meth:`~tensordict.TensorDictBase.share_memory_`)
-        converts the value to the type of the shared value instead.
+        entry as it was. A write of ``None`` is not checked, and a write
+        through ``set_``, ``update_`` or ``copy_`` into a shared entry (see
+        :meth:`~tensordict.TensorDictBase.share_memory_`) converts the value
+        to the type of the shared value instead.
         """
         if cls.__name__ != "MetaData":
             # Only allow type specification on the base MetaData class
@@ -8388,8 +8392,9 @@ class _MetaDataMeta(_TensorClassMeta):
 
             # The writes below check the value before they store it, at the
             # point where the untyped class would store it, so that every
-            # error it raises first is kept. A write into a shared slot is not
-            # checked: the slot converts the value to its own type.
+            # error it raises first is kept. The in-place _update and
+            # load_state_dict don't check a write into a shared slot: the slot
+            # converts the value to its own type.
             _check_value = staticmethod(check)
             _data_type = item
             set = _typed_metadata_set
@@ -8428,8 +8433,10 @@ class _MetaDataMeta(_TensorClassMeta):
                     if td._is_shared:
                         pass
                     elif not td._is_memmap:
-                        data = input_dict_or_td.data
-                        check(data)
+                        data = checked = input_dict_or_td.data
+                        while getattr(type(checked), "_is_non_tensor", False) is True:
+                            checked = checked.data
+                        check(checked)
                         # A subclass may override set or __setattr__: it
                         # takes the base path.
                         if type(self) is TypedMetaData and not clone:
@@ -8446,7 +8453,12 @@ class _MetaDataMeta(_TensorClassMeta):
                         if break_on_memmap is None:
                             break_on_memmap = _BREAK_ON_MEMMAP.value
                         if not (break_on_memmap and self._is_memmaped_from_above()):
-                            check(input_dict_or_td.data)
+                            checked = input_dict_or_td.data
+                            while (
+                                getattr(type(checked), "_is_non_tensor", False) is True
+                            ):
+                                checked = checked.data
+                            check(checked)
                 return super()._update(
                     input_dict_or_td,
                     clone=clone,
