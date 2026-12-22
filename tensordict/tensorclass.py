@@ -24,6 +24,7 @@ import os
 import pickle
 import shutil
 import sys
+import threading
 import warnings
 import weakref
 from collections.abc import Iterable, Iterator, Mapping
@@ -6658,12 +6659,28 @@ def _empty(self, *args, **kwargs):
 # --------------
 
 _MP_MANAGER = None
+# Of two threads that share non-tensor data for the first time, only one
+# starts the manager process
+_MP_MANAGER_LOCK = threading.Lock()
+
+
+def _reset_mp_manager_lock_after_fork() -> None:
+    # A thread that held the lock at fork() does not exist in the child, which
+    # would otherwise wait for it when it first shares non-tensor data.
+    global _MP_MANAGER_LOCK
+    _MP_MANAGER_LOCK = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):  # not available on Windows, which cannot fork
+    os.register_at_fork(after_in_child=_reset_mp_manager_lock_after_fork)
 
 
 def _mp_manager():
     global _MP_MANAGER
     if _MP_MANAGER is None:
-        _MP_MANAGER = Manager()
+        with _MP_MANAGER_LOCK:
+            if _MP_MANAGER is None:
+                _MP_MANAGER = Manager()
     return _MP_MANAGER
 
 

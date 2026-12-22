@@ -8836,6 +8836,61 @@ class TestTensorDictParams:
                 assert got.dtype == leaf.dtype == torch.float64, key
                 assert got.data_ptr() == leaf.data_ptr(), key
 
+    def test_lock_shared_params_keeps_both_parents_threads(self):
+        # Two threads that lock two roots sharing a TensorDictParams keep both
+        # roots as lock parents of it. Thread A pauses right after it reads
+        # the (still missing) parents of the params, and thread B locks the
+        # other root then.
+        class PausingDict(dict):
+            def get(self, key, default=None):
+                value = super().get(key, default)
+                if (
+                    key == "__lock_parents_weakrefs"
+                    and threading.current_thread() is thread_a
+                    and not paused.is_set()
+                ):
+                    paused.set()
+                    assert resume.wait(30)
+                return value
+
+        params = TensorDictParams(TensorDict(w=torch.zeros(3)))
+        roots = [TensorDict(p=params), TensorDict(p=params)]
+        paused, resume = threading.Event(), threading.Event()
+        errors = []
+
+        def lock(root):
+            try:
+                root.lock_()
+            except Exception as err:
+                errors.append(err)
+            finally:
+                # also when the hook did not pause
+                paused.set()
+
+        thread_a = threading.Thread(target=lock, args=(roots[0],))
+        thread_b = threading.Thread(target=lock, args=(roots[1],))
+        object.__setattr__(params, "__dict__", PausingDict(params.__dict__))
+        thread_a.start()
+        try:
+            assert paused.wait(30)
+            thread_b.start()
+            thread_b.join(30)
+            assert not thread_b.is_alive()
+        finally:
+            resume.set()
+            thread_a.join(30)
+        assert not thread_a.is_alive()
+        assert not errors
+        parents = [ref() for ref in params._lock_parents_weakrefs]
+        assert any(parent is roots[0] for parent in parents)
+        assert any(parent is roots[1] for parent in parents)
+        # neither root unlocks the params while the other root holds them
+        for root in roots:
+            with pytest.raises(RuntimeError, match="Cannot unlock a tensordict"):
+                root.unlock_()
+            assert root.is_locked
+            assert params.is_locked
+
     @pytest.mark.parametrize("lock", ["lock_", "content", "parent"])
     @pytest.mark.parametrize(
         "op",
