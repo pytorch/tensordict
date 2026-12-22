@@ -493,19 +493,16 @@ class _set_dispatch_td_nn_modules(_DecoratorContextManager):
 
     def __init__(self, mode, *, thread_local: bool = False):
         self.mode = mode
-        self.thread_local = thread_local
         # One saved mode per open block, so that an instance can be reused
         # in sequence or nested in itself.
         self._saved_modes = []
+        if thread_local:
+            self.__class__ = _set_dispatch_td_nn_modules_thread_local  # ty: ignore[invalid-assignment]  # a subclass
 
     def clone(self):
-        return type(self)(self.mode, thread_local=self.thread_local)
+        return type(self)(self.mode)
 
     def __enter__(self):
-        if self.thread_local:
-            self._saved_modes.append(_dispatch_tdnn_modules.get_thread_mode())
-            _dispatch_tdnn_modules.set_thread_mode(self.mode)
-            return
         # We want to avoid changing global variables because compile puts guards on them
         prev = _dispatch_tdnn_modules.get_mode()
         if prev != self.mode:
@@ -516,10 +513,24 @@ class _set_dispatch_td_nn_modules(_DecoratorContextManager):
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         prev = self._saved_modes.pop()
-        if self.thread_local:
-            _dispatch_tdnn_modules.set_thread_mode(prev)
-        elif prev is not _NO_RESTORE:
+        if prev is not _NO_RESTORE:
             _dispatch_tdnn_modules.set_mode(prev)
+
+
+class _set_dispatch_td_nn_modules_thread_local(_set_dispatch_td_nn_modules):
+    # _set_dispatch_td_nn_modules(mode, thread_local=True). A subclass, so that
+    # the default keeps its code path.
+    thread_local = True
+
+    def clone(self):
+        return type(self)(self.mode, thread_local=True)
+
+    def __enter__(self):
+        self._saved_modes.append(_dispatch_tdnn_modules.get_thread_mode())
+        _dispatch_tdnn_modules.set_thread_mode(self.mode)
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        _dispatch_tdnn_modules.set_thread_mode(self._saved_modes.pop())
 
 
 # Reproduce StrEnum for python<3.11
