@@ -95,13 +95,6 @@ computes the log-probability of a
 [`CompositeDistribution`](reference/generated/tensordict.nn.distributions.CompositeDistribution.html#tensordict.nn.distributions.CompositeDistribution) turns it off
 in all threads for the call: probabilistic modules in other threads raise
 `RuntimeError`, and the mode can stay off.
-- Two overlapping reads of `NonTensorStack.data` can raise
-`AttributeError` and leave the non-tensor capture mode on, together with
-the `CAPTURE_NONTENSOR_STACK` environment variable, so that
-[`torch.stack()`](https://docs.pytorch.org/docs/stable/generated/torch.stack.html#torch.stack) of rows with equal strings returns one string.
-- A write of strings into a memory-mapped tensordict can raise
-`RuntimeError` while another thread writes strings into another
-memory-mapped tensordict.
 - While a probabilistic module samples with `generator=`, other threads
 that draw random numbers draw from that generator instead of the global
 one.
