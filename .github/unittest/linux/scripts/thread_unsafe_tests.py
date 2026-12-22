@@ -171,24 +171,10 @@ THREAD_UNSAFE_TESTS = (
     (
         "mutates a store that the fixture built once in the shared tmp_path",
         (
-            "test/memmap/test_zarr.py::TestZarrWriteOps::test_create_nested",
-            "test/memmap/test_zarr.py::TestZarrWriteOps::test_create_nested_existing",
-            "test/memmap/test_zarr.py::TestZarrWriteOps::test_create_nested_read_only",
-            "test/memmap/test_zarr.py::TestZarrWriteOps::test_del",
-            "test/memmap/test_zarr.py::TestZarrWriteOps::test_del_existing_key_does_not_warn",
-            "test/memmap/test_zarr.py::TestZarrWriteOps::test_inplace_methods_write",
-            "test/memmap/test_zarr.py::TestZarrWriteOps::test_inplace_methods_write_lazy_stack",
-            "test/memmap/test_zarr.py::TestZarrWriteOps::test_inplace_methods_write_nested_lazy_stack",
-            "test/memmap/test_zarr.py::TestZarrWriteOps::test_inplace_read_only_warns",
-            "test/memmap/test_zarr.py::TestZarrWriteOps::test_nested_out_key_returns_root",
-            "test/memmap/test_zarr.py::TestZarrWriteOps::test_nested_set_tensorclass",
-            "test/memmap/test_zarr.py::TestZarrWriteOps::test_pop_nested",
-            "test/memmap/test_zarr.py::TestZarrWriteOps::test_rename_key",
-            "test/memmap/test_zarr.py::TestZarrWriteOps::test_rename_key_inside_old_key",
-            "test/memmap/test_zarr.py::TestZarrWriteOps::test_rename_key_locked_warns",
-            "test/memmap/test_zarr.py::TestZarrWriteOps::test_rename_nested_group",
-            "test/memmap/test_zarr.py::TestZarrWriteOps::test_set_replace_warns",
-            "test/memmap/test_zarr.py::TestZarrWriteOps::test_nested_set_params",
+            # the fixtures of these classes build one store, which every
+            # thread then writes to
+            "test/memmap/test_zarr.py::TestZarrWriteOps::*",
+            "test/memmap/test_zarr.py::TestZarrIndexing::*",
         ),
     ),
     (
