@@ -6240,8 +6240,8 @@ class TestGuardCount:
     @pytest.mark.parametrize("route", ["source", "wrapper", "other_wrapper"])
     def test_unlock_source_with_cached_typed_wrapper(self, route):
         # #3931: a source lists the TypedTensorDicts that cache over it, and
-        # erasing its cache erases theirs. A compiled unlock_() skips the list
-        # rather than break the graph on its weakrefs
+        # erasing its cache erases theirs. A compiled unlock_() skips the list,
+        # which would recompile for every source
         def fn(td):
             return td.unlock_()["a"] + 1
 

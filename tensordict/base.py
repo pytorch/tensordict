@@ -5687,7 +5687,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         self._cache = None
         # The views over self keep a cache of their own: erase it too, also
         # when another call than theirs unlocks self (#3931). Eager only:
-        # Dynamo cannot call the weakrefs, and compiled reads skip the cache.
+        # Dynamo would guard on each weakref and view, and recompile for
+        # every source; compiled reads skip the cache.
         # A literal key: a module constant adds a guard to every compiled unlock
         if "_cache_views" in self.__dict__ and not is_dynamo_compiling():
             # A snapshot: the weakrefs' callbacks drop entries

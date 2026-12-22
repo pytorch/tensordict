@@ -849,14 +849,13 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
                 self._register_cache(source, key)
 
     def _register_cache(self, source: TensorDictBase, key: int) -> None:
-        """Lists self in the tensordict that holds its lock.
+        """Lists self on ``source``, the tensordict at the bottom of its chain of wrappers.
 
         ``__setattr__`` calls it when ``_cache_while_locked`` first gives self
-        a lock cache. Whichever call erases the cache of that tensordict, such
-        as its ``unlock_()``, then erases the cache of self too (#3931). The
-        list maps ``key``, which is ``id(self)``, to a weakref, and the
-        weakref's callback drops that entry. ``source`` is the tensordict at
-        the bottom of the chain of wrappers.
+        a lock cache. Whichever call erases the cache of ``source``, such as
+        its ``unlock_()``, then erases the cache of self too (#3931). The list
+        maps ``key``, which is ``id(self)``, to a weakref, and the weakref's
+        callback drops that entry.
         """
         d = source.__dict__
         if "_cache_views" not in d:
