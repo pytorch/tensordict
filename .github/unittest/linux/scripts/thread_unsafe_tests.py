@@ -308,6 +308,11 @@ def _global(module, name, label=None):
     )
 
 
+def _value(label, holder):
+    # a threading.local flag: its value in the thread that runs the hooks
+    return label, lambda: holder.value, lambda value: setattr(holder, "value", value)
+
+
 def _dict(name, d):
     def restore(value):
         d.clear()
@@ -345,7 +350,13 @@ _leak_guard_states = [
     _env("LIST_TO_STACK"),
     _env("CAPTURE_NONTENSOR_STACK"),
     _global(tensordict.base, "_GET_DEFAULTS_TO_NONE"),
-    _global(_tensorclass_module, "_BREAK_ON_MEMMAP"),
+    _value(
+        "tensordict.tensorclass._BREAK_ON_MEMMAP", _tensorclass_module._BREAK_ON_MEMMAP
+    ),
+    _value(
+        "tensordict._utils_options._CAPTURE_IN_THREAD",
+        tensordict._utils_options._CAPTURE_IN_THREAD,
+    ),
     _mode("interaction type", tensordict.nn.probabilistic._interaction_type),
     _mode("skip existing", tensordict.nn.utils._skip_existing),
     _mode("composite_lp_aggregate", tensordict.nn.utils._composite_lp_aggregate),
