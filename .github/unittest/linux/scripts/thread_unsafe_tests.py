@@ -66,7 +66,12 @@ THREAD_UNSAFE_TESTS = (
     ),
     (
         "sets a tensordict mode that is process-wide (interaction type, composite_lp_aggregate, ...)",
-        ("test/nn/test_nn.py::TestInteractionType::test_process_wide_default",),
+        (
+            "test/nn/test_nn.py::TestInteractionType::test_process_wide_default",
+            # runs a script whose source enters set_interaction_type, which the
+            # source scan of the test function does not see
+            "test/tensorclass/test_tensorclass.py::test_issue_3305_source_runs",
+        ),
     ),
     (
         "sets list_to_stack, which is process-wide, and the option getters race with that change",
