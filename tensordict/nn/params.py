@@ -1389,7 +1389,17 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         if not is_compiling:
             if _lock_parents_weakrefs is None:
                 _lock_parents_weakrefs = []
-            self._lock_parents_weakrefs += _lock_parents_weakrefs
+            # Extend one list in place, as _propagate_lock_dense does: of two
+            # threads that lock two parents of self, each keeps the parents
+            # that the other adds
+            d = self.__dict__
+            existing = d.get("__lock_parents_weakrefs")
+            if existing is None:
+                existing = d.setdefault("__lock_parents_weakrefs", [])
+                if existing is None:
+                    # a None stored by an unpickled state, as the getter reads it
+                    existing = d["__lock_parents_weakrefs"] = []
+            existing += _lock_parents_weakrefs
             _lock_parents_weakrefs.append(weakref.ref(self))
         # we don't want to double-lock the _param_td attrbute which is locked by default
         if not self._param_td.is_locked:

@@ -4563,6 +4563,68 @@ class TestNonTensorData:
         assert list(per_env.instruction) == ["walk", "walk", "walk", "jump", "stand"]
         assert list(library.instruction) == ["walk", "jump", "stand"]
 
+    def test_mp_manager_once_threads(self, monkeypatch):
+        # Two threads that share non-tensor data for the first time use one
+        # manager. The first pauses while it starts the manager, until the
+        # second reaches the lock, or starts a manager of its own.
+        tc = sys.modules["tensordict.tensorclass"]
+        monkeypatch.setattr(tc, "_MP_MANAGER", None)
+        race = LockContention(monkeypatch, tc, "_MP_MANAGER_LOCK")
+        started = []
+
+        def start_manager():
+            manager = object()
+            started.append(manager)
+            race.pause()
+            return manager
+
+        monkeypatch.setattr(tc, "Manager", start_manager)
+        first, second = race.run(tc._mp_manager, tc._mp_manager)
+        assert first is second is tc._MP_MANAGER
+        assert len(started) == 1
+
+    @pytest.mark.skipif(
+        sys.platform != "linux", reason="forks a process that runs other threads"
+    )
+    def test_mp_manager_after_fork_with_lock_held_by_thread(self, monkeypatch):
+        # After a fork while another thread holds the manager lock, the
+        # child's first share of non-tensor data must not wait for that
+        # thread, which does not exist in the child.
+        tc = sys.modules["tensordict.tensorclass"]
+        monkeypatch.setattr(tc, "_MP_MANAGER", None)
+        held, release = threading.Event(), threading.Event()
+
+        def hold():
+            with tc._MP_MANAGER_LOCK:
+                held.set()
+                release.wait(30)
+
+        thread = threading.Thread(target=hold)
+        thread.start()
+        try:
+            assert held.wait(30)
+            with warnings.catch_warnings():
+                # Python 3.12+ warns that fork() in a process with threads may
+                # deadlock in the child: the case this test checks
+                warnings.simplefilter("ignore", DeprecationWarning)
+                pid = os.fork()
+            if pid == 0:
+                code = 1
+                try:
+                    # the child is killed, instead of hanging, if it waits
+                    signal.alarm(10)
+                    manager = tc._mp_manager()
+                    manager.shutdown()
+                    code = 0
+                finally:
+                    os._exit(code)
+        finally:
+            release.set()
+            thread.join(30)
+        assert not thread.is_alive()
+        _, status = os.waitpid(pid, 0)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+
 
 class TestMetaData:
     def test_typed_metadata_cache_miss(self, monkeypatch):
