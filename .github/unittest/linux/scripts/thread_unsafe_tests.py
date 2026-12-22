@@ -88,6 +88,15 @@ THREAD_UNSAFE_TESTS = (
         ),
     ),
     (
+        "seeds the process-wide RNG, so that a seed in another thread can repeat the draws that the test expects to differ",
+        (
+            # EnsembleModule resets its copies one after another from the
+            # global RNG, and the tests check that the copies differ
+            "test/nn/test_nn.py::TestEnsembleModule::test_init",
+            "test/nn/test_nn.py::TestEnsembleModule::test_integer_buffer",
+        ),
+    ),
+    (
         "seeds the process-wide RNG and expects fixed values",
         (
             "test/nn/test_nn.py::TestCompositeDist::test_sample_list_shape",
