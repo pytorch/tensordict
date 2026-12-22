@@ -25,6 +25,7 @@ from copy import copy as shallow_copy, deepcopy
 from dataclasses import dataclass
 from multiprocessing.managers import BaseProxy
 from multiprocessing.sharedctypes import SynchronizedBase
+from typing import Any
 
 import numpy as np
 import pytest
@@ -4816,6 +4817,14 @@ class TestNonTensorData:
         assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
 
 
+class _ClampedMetaData(MetaData[int]):
+    # A user subclass of MetaData[T] that overrides set()
+    def set(self, key, value, *args, **kwargs):
+        if key == "data" and isinstance(value, int):
+            value = min(value, 5)
+        return super().set(key, value, *args, **kwargs)
+
+
 class TestMetaData:
     def test_typed_metadata_cache_miss(self, monkeypatch):
         race = LockContention(
@@ -4919,6 +4928,239 @@ class TestMetaData:
         assert isinstance(d, MetaData)
         # Test caching
         assert isinstance(d, MetaData[int])
+
+    @pytest.mark.parametrize(
+        "write",
+        [
+            lambda td: td.set_("s", "bad"),
+            lambda td: td.set("s", "bad", inplace=True),
+            lambda td: td.update_({"s": "bad"}),
+            lambda td: td.update_({"s": NonTensorData("bad")}),
+            lambda td: td.get("s").update_(NonTensorData("bad")),
+            lambda td: td.get("s").copy_(NonTensorData("bad")),
+            lambda td: td.get("s").update(NonTensorData("bad")),
+            lambda td: setattr(td.get("s"), "data", "bad"),
+            lambda td: td.get("s").set("data", "bad"),
+        ],
+        ids=[
+            "set_",
+            "set-inplace",
+            "update_",
+            "update_-nontensor",
+            "entry-update_",
+            "entry-copy_",
+            "entry-update",
+            "entry-data",
+            "entry-set",
+        ],
+    )
+    @pytest.mark.parametrize("locked", [False, True])
+    def test_typed_metadata_write_wrong_type(self, write, locked):
+        # #3968: a write raises the TypeError of the constructor and keeps the
+        # old value, instead of storing a value that clone() then rejects
+        td = TensorDict(s=MetaData[bytes](b"old", batch_size=[4]), batch_size=[4])
+        if locked:
+            td.lock_()
+        entry = td.get("s")
+        with pytest.raises((TypeError, RuntimeError)) as err:
+            write(td)
+        if locked and isinstance(err.value, RuntimeError):
+            # a locked entry refuses entry.data = ... before any type check
+            assert "locked" in str(err.value)
+        else:
+            assert not isinstance(err.value, RuntimeError)
+            assert str(err.value) == "Expected data of type bytes, got str"
+        assert td.get("s") is entry
+        assert type(entry) is MetaData[bytes]
+        assert entry.data == b"old"
+        assert td.clone()["s"] == b"old"
+
+    def test_typed_metadata_write_right_type(self):
+        # #3968: a value of the right type is still written
+        td = TensorDict(s=MetaData[bytes](b"old"))
+        td.set_("s", b"new")
+        assert td["s"] == b"new"
+        td.update_({"s": b"new2"})
+        assert td["s"] == b"new2"
+        td.get("s").data = b"new3"
+        assert type(td.get("s")) is MetaData[bytes]
+        assert td.clone()["s"] == b"new3"
+
+    @pytest.mark.parametrize("write", ["set_", "entry_update_"])
+    def test_typed_metadata_write_right_type_locked(self, write):
+        # #3968: a right-typed write into a locked, consolidated tensordict
+        td = TensorDict(
+            s=MetaData[bytes](b"old", batch_size=[2]),
+            a=torch.zeros(2),
+            batch_size=[2],
+        ).consolidate()
+        td.lock_()
+        if write == "set_":
+            td.set_("s", b"new")
+        else:
+            td.get("s").update_(NonTensorData(b"new", batch_size=[2]))
+        assert type(td.get("s")) is MetaData[bytes]
+        assert td.is_locked
+        assert td["s"] == b"new"
+        assert td.clone()["s"] == b"new"
+        assert td[0]["s"] == b"new"
+        assert td.consolidate()["s"] == b"new"
+        # The write marks the consolidated record stale, so pickle sees it
+        assert pickle.loads(pickle.dumps(td))["s"] == b"new"
+
+    @pytest.mark.parametrize("write", ["set_", "update_"])
+    def test_typed_metadata_write_tensorclass(self, write):
+        # #3968: the routes of the issue, through a tensorclass field
+        @tensorclass
+        class Sample:
+            x: torch.Tensor
+            s: Any = None
+
+        obj = Sample(
+            x=torch.zeros(4), s=MetaData[bytes](b"abcd", batch_size=[4]), batch_size=[4]
+        )
+        with pytest.raises(TypeError, match="Expected data of type bytes, got str"):
+            if write == "set_":
+                obj.set_("s", "wxyz")
+            else:
+                obj.update_({"s": "wxyz"})
+        assert obj.s == b"abcd"
+        assert obj.clone().s == b"abcd"
+        assert torch.stack([obj, obj]).s == b"abcd"
+
+    def test_typed_metadata_write_memmap(self, tmpdir):
+        # #3968: a rejected write leaves the value on disk as it was
+        td = TensorDict(s=MetaData[bytes](b"old", batch_size=[4]), batch_size=[4])
+        td.memmap_(tmpdir)
+        with pytest.raises(TypeError, match="Expected data of type bytes, got str"):
+            td.set_("s", "bad")
+        assert TensorDict.load_memmap(tmpdir, allow_pickle=True)["s"] == b"old"
+        td.set_("s", b"new")
+        assert TensorDict.load_memmap(tmpdir, allow_pickle=True)["s"] == b"new"
+
+    @pytest.mark.parametrize("right_type", [True, False])
+    def test_typed_metadata_write_memmap_stack(self, right_type, tmpdir):
+        # #3968: an index write into a memory-mapped stack of MetaData[T]
+        # writes a value of the type, and rejects another one
+        td = TensorDict(
+            s=torch.stack([MetaData[bytes](b"a"), MetaData[bytes](b"b")]),
+            batch_size=[2],
+        ).memmap_(tmpdir)
+        stack = td.get("s")
+        if right_type:
+            stack[0] = b"x"
+            expected = [b"x", b"b"]
+        else:
+            with pytest.raises(TypeError, match="Expected data of type bytes, got str"):
+                stack[0] = "bad"
+            expected = [b"a", b"b"]
+        assert type(stack[0]) is MetaData[bytes]
+        assert stack[0].data == expected[0]
+        assert td["s"] == expected
+        assert td.clone()["s"] == expected
+        assert TensorDict.load_memmap(tmpdir, allow_pickle=True)["s"] == expected
+
+    @pytest.mark.parametrize("shared", ["share_memory", "memmap"])
+    def test_typed_metadata_write_shared_converts(self, shared, tmpdir):
+        # #3968: a shared slot converts the value to its own type, as before:
+        # MetaData[float] given 2 holds 2.0
+        td = TensorDict(s=MetaData[float](1.0))
+        if shared == "share_memory":
+            td.share_memory_()
+        else:
+            td.memmap_(tmpdir, share_non_tensor=True)
+        td.get("s").copy_(NonTensorData(2))
+        assert td["s"] == 2.0
+        assert type(td["s"]) is float
+        assert td.clone()["s"] == 2.0
+        if shared == "memmap":
+            assert TensorDict.load_memmap(tmpdir)["s"] == 2.0
+
+    @pytest.mark.parametrize("write", ["set_", "update_"])
+    def test_typed_metadata_write_lazy_stack(self, write):
+        # #3968: no member of the stack takes the value
+        tds = [TensorDict(s=MetaData[bytes](b"old")) for _ in range(2)]
+        stack = lazy_stack(tds)
+        with pytest.raises(TypeError, match="Expected data of type bytes, got str"):
+            if write == "set_":
+                stack.set_("s", "bad")
+            else:
+                stack.update_({"s": "bad"})
+        assert [td["s"] for td in tds] == [b"old", b"old"]
+        assert stack["s"] == b"old"
+
+    @pytest.mark.parametrize("legacy", [False, True])
+    def test_typed_metadata_load_state_dict(self, legacy):
+        # #3968: loading a state dict checks the value as the constructor does
+        entry = MetaData[bytes](b"old")
+        if legacy:
+            bad = {"_tensordict": {}, "_non_tensordict": {"data": "bad"}}
+            good = {"_tensordict": {}, "_non_tensordict": {"data": b"new"}}
+        else:
+            bad = MetaData("bad").state_dict()
+            good = MetaData(b"new").state_dict()
+        with pytest.raises(TypeError, match="Expected data of type bytes, got str"):
+            entry.load_state_dict(bad)
+        assert entry.data == b"old"
+        entry.load_state_dict(good)
+        assert entry.data == b"new"
+
+    def test_typed_metadata_load_state_dict_shared(self):
+        # #3968: a shared entry is not checked, and raises as before
+        td = TensorDict(s=MetaData[float](1.0, batch_size=[2]), batch_size=[2])
+        td.share_memory_()
+        sd = TensorDict(s=MetaData("bad", batch_size=[2]), batch_size=[2]).state_dict()
+        with pytest.raises(RuntimeError, match="Failed to update 's'") as err:
+            td.load_state_dict(sd)
+        assert not isinstance(err.value, TypeError)
+
+    @pytest.mark.parametrize("holder", ["tensorclass", "stack", "lazy_stack"])
+    @pytest.mark.parametrize("keys_to_update", [None, ["s"]])
+    def test_typed_metadata_update_inplace_none(self, holder, keys_to_update):
+        # #3968: update(inplace=True) still clears a field set to None
+        @tensorclass
+        class Sample:
+            x: torch.Tensor
+            s: Any = None
+
+        def make():
+            return Sample(
+                x=torch.zeros(2),
+                s=MetaData[bytes](b"old", batch_size=[2]),
+                batch_size=[2],
+            )
+
+        obj = make()
+        if holder == "stack":
+            obj = torch.stack([obj, make()])
+        elif holder == "lazy_stack":
+            obj = lazy_stack([obj, make()])
+        obj.update({"s": None}, inplace=True, keys_to_update=keys_to_update)
+        assert obj.s is None
+        assert obj.clone().s is None
+        assert obj[0].s is None
+
+    @pytest.mark.parametrize(
+        "write",
+        [
+            lambda td: td.get("s").update_(NonTensorData(9, batch_size=[2])),
+            lambda td: td.get("s").copy_(NonTensorData(9, batch_size=[2])),
+            lambda td: td.get("s").update(
+                NonTensorData(9, batch_size=[2]), inplace=True
+            ),
+            lambda td: td.set_("s", NonTensorData(9, batch_size=[2])),
+            lambda td: td.update_(
+                TensorDict(s=NonTensorData(9, batch_size=[2]), batch_size=[2])
+            ),
+        ],
+        ids=["entry-update_", "entry-copy_", "entry-update", "set_", "update_"],
+    )
+    def test_typed_metadata_subclass_set(self, write):
+        # #3968: an in-place write into a subclass of MetaData[T] still goes
+        # through the subclass's set()
+        td = TensorDict(s=_ClampedMetaData(1, batch_size=[2]), batch_size=[2])
+        write(td)
+        assert td["s"] == 5
 
     def test_expand(self):
         d = MetaData(0, batch_size=(3,))

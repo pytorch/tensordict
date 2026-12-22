@@ -72,6 +72,7 @@ from tensordict.base import (
     _is_leaf_nontensor,
     _is_tensor_collection,
     _key_through_leaf_error,
+    _MetaDataTypeError,
     _register_tensor_class,
     _rename_keys_pairs,
     _SELF_NESTING_ERROR,
@@ -2652,7 +2653,8 @@ def _init_wrapper(
                 can_init_non_tensor
                 and type(self) is cls
                 and not cls._autocast
-                and cls.set is _set
+                # __post_init__ checks the value of a MetaData[T]
+                and (cls.set is _set or cls.set is _typed_metadata_set)
                 and kwargs.keys() <= required_fields
                 and non_tensor_required <= kwargs.keys()
             ):
@@ -8289,6 +8291,26 @@ def _reconstruct_typed_metadata(item, data, state):
     return instance
 
 
+def _typed_metadata_set(self, key, value, inplace=False, non_blocking=False):
+    # The set() of a MetaData[T] class, which checks the value first. The
+    # constructor calls set() too: raise its TypeError. A value of the type
+    # passes without a Python call (is_non_tensor inlined).
+    if key == "data":
+        data_type = type(self)._data_type
+        value_type = type(value)
+        if (
+            not (
+                (value_type is data_type or isinstance(value, data_type))
+                and getattr(value_type, "_is_non_tensor", False) is not True
+            )
+            and not self._tensordict.is_locked
+        ):
+            while is_non_tensor(value):
+                value = value.data
+            type(self)._check_value(value, TypeError)
+    return _set(self, key, value, inplace=inplace, non_blocking=non_blocking)
+
+
 class _MetaDataMeta(_TensorClassMeta):
     def __new__(
         mcs,
@@ -8310,7 +8332,13 @@ class _MetaDataMeta(_TensorClassMeta):
     def __getitem__(cls, item):
         """Returns a subclass of ``MetaData`` that only accepts values of type ``item``.
 
-        Its constructor raises a ``TypeError`` for a value of another type.
+        Its constructor raises a ``TypeError`` for a value of another type,
+        and so do writes into an entry of this class, such as
+        :meth:`~tensordict.TensorDictBase.set_` and
+        :meth:`~tensordict.TensorDictBase.update_`, which then leave the
+        entry as it was. A write of ``None`` is not checked, and a write into
+        a shared entry (see :meth:`~tensordict.TensorDictBase.share_memory_`)
+        converts the value to the type of the shared value instead.
         """
         if cls.__name__ != "MetaData":
             # Only allow type specification on the base MetaData class
@@ -8333,6 +8361,14 @@ class _MetaDataMeta(_TensorClassMeta):
         type_name = getattr(item, "__name__", str(item))
         class_name = f"MetaData[{type_name}]"
 
+        def check(value, error_type=_MetaDataTypeError):
+            # A write of None is not checked: a tensorclass clears a field by
+            # writing None through these methods. __post_init__ checks it.
+            if value is not None and not isinstance(value, item):
+                raise error_type(
+                    f"Expected data of type {type_name}, got {type(value).__name__}"
+                )
+
         class TypedMetaData(cls):
             # Define all the classes defined by MetaData
             _load_memmap = classmethod(_load_memmap)
@@ -8349,6 +8385,98 @@ class _MetaDataMeta(_TensorClassMeta):
                     raise TypeError(
                         f"Expected data of type {expected_name}, got {actual_name}"
                     )
+
+            # The writes below check the value before they store it, at the
+            # point where the untyped class would store it, so that every
+            # error it raises first is kept. A write into a shared slot is not
+            # checked: the slot converts the value to its own type.
+            _check_value = staticmethod(check)
+            _data_type = item
+            set = _typed_metadata_set
+
+            def _set_str(self, key, value, **kwargs):
+                if key == "data":
+                    data = value
+                    while is_non_tensor(data):
+                        data = data.data
+                    check(data)
+                return super()._set_str(key, value, **kwargs)
+
+            def _set_at_str(self, key, value, idx, **kwargs):
+                if key == "data":
+                    data = value
+                    while is_non_tensor(data):
+                        data = data.data
+                    check(data)
+                return super()._set_at_str(key, value, idx, **kwargs)
+
+            def _update(
+                self,
+                input_dict_or_td,
+                clone=False,
+                inplace=False,
+                *,
+                break_on_memmap=None,
+                **kwargs,
+            ):
+                # Not in place, the write goes through set(), which checks
+                if inplace and (
+                    type(input_dict_or_td) is NonTensorData
+                    or isinstance(input_dict_or_td, NonTensorDataBase)
+                ):
+                    td = self._tensordict
+                    if td._is_shared:
+                        pass
+                    elif not td._is_memmap:
+                        data = input_dict_or_td.data
+                        check(data)
+                        # A subclass may override set or __setattr__: it
+                        # takes the base path.
+                        if type(self) is TypedMetaData and not clone:
+                            if td.is_locked:
+                                # What the base class does for a locked entry
+                                self._non_tensordict["data"] = data
+                                td._mark_consolidated_stale()
+                                return self
+                            if getattr(type(data), "_is_non_tensor", False) is not True:
+                                # The base class would run self.data = data,
+                                # which checks again: store it as set() does
+                                return _set(self, "data", data)
+                    elif not self._metadata["_share_non_tensor"]:
+                        if break_on_memmap is None:
+                            break_on_memmap = _BREAK_ON_MEMMAP.value
+                        if not (break_on_memmap and self._is_memmaped_from_above()):
+                            check(input_dict_or_td.data)
+                return super()._update(
+                    input_dict_or_td,
+                    clone=clone,
+                    inplace=inplace,
+                    break_on_memmap=break_on_memmap,
+                    **kwargs,
+                )
+
+            def load_state_dict(self, state_dict, *args, **kwargs):
+                if "_tensordict" in state_dict and "_non_tensordict" in state_dict:
+                    non_tensor = state_dict["_non_tensordict"]
+                else:
+                    metadata = getattr(state_dict, "_metadata", None)
+                    non_tensor = (
+                        metadata.get("", {}).get("_non_tensor", {})
+                        if metadata is not None
+                        else {}
+                    )
+                td = self._tensordict
+                if "data" in non_tensor and not (
+                    td._is_shared
+                    or (td._is_memmap and self._metadata["_share_non_tensor"])
+                ):
+                    value = non_tensor["data"]
+                    while is_non_tensor(value):
+                        value = value.data
+                    if not (isinstance(value, dict) and "_non_tensordict" in value):
+                        # No set_() wraps this error: raise the constructor's
+                        check(value, TypeError)
+                return super().load_state_dict(state_dict, *args, **kwargs)
 
         TypedMetaData.__name__ = class_name
         TypedMetaData.__qualname__ = class_name
