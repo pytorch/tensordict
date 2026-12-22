@@ -1619,6 +1619,31 @@ class TestInteractionType:
         assert not a.is_alive()
 
     @pytest.mark.usefixtures("_isolated_modes")
+    def test_skip_existing_none_function_while_other_thread_holds_block_threads(
+        self,
+    ):
+        # A set_skip_existing(None) function that changes no mode, called while
+        # another thread holds a default block, does not stop the warnings: a
+        # thread that reads the other thread's mode still gets its warning
+        td = TensorDict({"in": torch.zeros(())}, [])
+
+        @set_skip_existing(None)
+        def forward(self, tensordict):
+            return tensordict
+
+        owner, release, _ = self._hold_block_in_thread(
+            set_skip_existing(True), skip_existing
+        )
+        try:
+            self._read_in_thread(lambda: forward(self._Keys(), td))
+            assert not _skip_existing._gave_up
+            assert self._read_in_thread(skip_existing) == (True, 1)
+        finally:
+            release.set()
+            owner.join(10)
+        assert not owner.is_alive()
+
+    @pytest.mark.usefixtures("_isolated_modes")
     @pytest.mark.parametrize("leave", ["open", "close"])
     def test_thread_local_skip_existing_none_function_in_default_block_threads(
         self, leave

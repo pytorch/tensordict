@@ -453,7 +453,15 @@ class set_skip_existing(_DecoratorContextManager):
                 else:
                     # It writes no mode; see _KEEPS_MODE
                     stack = manager._local.stack
-                    block = [_KEEPS_MODE, stack[-1][0] if stack else _UNSET_MODE]
+                    view = stack[-1][0] if stack else manager._base_mode
+                    block = [
+                        _KEEPS_MODE,
+                        stack[-1][0] if stack else _UNSET_MODE,
+                        # Whether prev is the mode of 0.18 at entry: if not
+                        # (another thread's block), a prev that differs from
+                        # it at the exit says nothing about the function
+                        self.prev is view or self.prev == view,
+                    ]
             self._block = (block, self._block)
         if mode is not None:
             if self.thread_local:

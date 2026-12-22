@@ -4700,7 +4700,8 @@ _UNSET_MODE = object()
 # mode (a thread_local=True block): it writes that mode only, as in 0.18
 _IN_THREAD = object()
 # Marks the token of a set_skip_existing(None) default block entered in eager
-# code outside this thread's own mode, [_KEEPS_MODE, mode of 0.18 at entry]:
+# code outside this thread's own mode, [_KEEPS_MODE, mode of 0.18 at entry,
+# whether prev was that mode]:
 # it writes no mode, and its exit restores prev today, and in 0.18 the
 # thread's own mode as it was at entry
 _KEEPS_MODE = object()
@@ -4989,10 +4990,11 @@ class _ModeManager(_ContextManager):
                 # 0.18 keeps cell[1] as the thread's own mode from now on
                 self._gave_up = True
             # Today the exit restores prev, and 0.18 leaves the thread's mode
-            # as it was: when the two differ (the block's function wrote the
-            # mode), _mode and the record part in this thread, so give up
+            # as it was: when the two agreed at entry and differ now (the
+            # block's function wrote the mode), _mode and the record part in
+            # this thread, so give up
             expected = stack[-1][0] if stack else self._base_mode
-            if prev is not expected and prev != expected:
+            if cell[2] and prev is not expected and prev != expected:
                 # Compared as _get_mode_watched compares
                 normalize = self._normalize
                 if normalize is None or normalize(prev) != normalize(expected):
