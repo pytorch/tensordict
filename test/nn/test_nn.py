@@ -441,6 +441,32 @@ class TestInteractionType:
         assert (out == 1).all()
         assert caught == []
 
+    def test_default_blocks_two_modes_pool_worker_no_warning_threads(self):
+        # A caller in default blocks of two modes: the workers of tensordict's
+        # thread pool read both of the caller's modes, without a warning, and
+        # end each task with no block of their own.
+        td = TensorDict(a=torch.zeros(()), b=torch.zeros(()), c=torch.zeros(()))
+        caught, stacks = [], []
+        aggregate = not composite_lp_aggregate()
+
+        def fn(x):
+            with warnings.catch_warnings(record=True) as w:
+                warnings.simplefilter("always")
+                ok = interaction_type() is InteractionType.RANDOM and (
+                    composite_lp_aggregate() is aggregate
+                )
+            caught.extend(w)
+            stacks.append(len(_interaction_type._local.stack))
+            return x + ok
+
+        with set_interaction_type("random"), set_composite_lp_aggregate(aggregate):
+            out = td._fast_apply(fn, num_threads=2)
+        assert (out == 1).all()
+        assert caught == []
+        assert stacks == [1, 1, 1]
+        assert not _interaction_type._open_default
+        assert not _composite_lp_aggregate._open_default
+
     # set_composite_lp_aggregate is left out: its default mode, None, reads
     # as False, so no block keeps it
     @pytest.mark.parametrize(

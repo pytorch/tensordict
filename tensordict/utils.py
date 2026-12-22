@@ -4708,7 +4708,9 @@ _THREAD_LOCAL_WARNING = (
 def _pass_modes_to_pool(fn: Callable) -> Callable:
     # A pool task reads the modes of the thread that submitted it, as it will
     # in TensorDict 0.18: the worker gets a copy of the caller's stacks.
-    # Cheap when no block is open: the function is returned as is.
+    # Cheap when no block is open: the function is returned as is. Workers
+    # start each task with empty stacks, so only the modes with blocks open
+    # in the caller need one.
     for manager in _MODE_MANAGERS:
         if manager._open_default:
             break
@@ -4717,21 +4719,36 @@ def _pass_modes_to_pool(fn: Callable) -> Callable:
     if is_dynamo_compiling():
         return fn
     stacks = [
-        (manager, [cell[0] for cell in manager._local.stack])
+        (manager._local, [cell[0] for cell in manager._local.stack])
         for manager in _MODE_MANAGERS
+        if manager._local.stack
     ]
+    if not stacks:
+        return fn
+    if len(stacks) == 1:
+        # The usual case: one mode with blocks open in the caller
+        ((local, modes),) = stacks
+
+        def run(*args: Any, **kwargs: Any) -> Any:
+            saved = local.stack
+            local.stack = [[mode] for mode in modes]
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                local.stack = saved
+
+        return run
 
     def run(*args: Any, **kwargs: Any) -> Any:
         saved = []
-        for manager, modes in stacks:
-            local = manager._local
+        for local, modes in stacks:
             saved.append(local.stack)
             local.stack = [[mode] for mode in modes]
         try:
             return fn(*args, **kwargs)
         finally:
-            for (manager, _), stack in zip(stacks, saved):
-                manager._local.stack = stack
+            for (local, _), stack in zip(stacks, saved):
+                local.stack = stack
 
     return run
 
