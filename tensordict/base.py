@@ -444,6 +444,15 @@ class _InplaceWriteError(ValueError, RuntimeError):
     """
 
 
+class _MetaDataTypeError(TypeError):
+    """The error raised when a write would store a value of another type in a ``MetaData[T]`` entry.
+
+    It has the message of the ``TypeError`` that the constructor of
+    ``MetaData[T]`` raises. :meth:`~TensorDictBase.set_` raises it as it is,
+    instead of wrapping it in an ``_InplaceWriteError``.
+    """
+
+
 class _SetMissingEntryError(KeyError, RuntimeError):
     """The error raised when :meth:`~TensorDictBase.set_` gets a nested key with a missing entry.
 
