@@ -24,6 +24,7 @@ import os
 import pickle
 import shutil
 import sys
+import threading
 import warnings
 import weakref
 from collections.abc import Iterable, Iterator, Mapping
@@ -61,7 +62,10 @@ from tensordict._td import is_tensor_collection, NO_DEFAULT, TensorDict, TensorD
 from tensordict._td_memmap import _format_metadata
 from tensordict._tensorcollection import TensorCollection
 from tensordict._torch_func import _POINTWISE_FUNCTIONS, TD_HANDLED_FUNCTIONS
-from tensordict._utils_options import _set_capture_non_tensor_stack
+from tensordict._utils_options import (
+    _CAPTURE_IN_THREAD,
+    _set_capture_non_tensor_stack,
+)
 from tensordict.base import (
     _current_definition,
     _is_accepted_class,
@@ -4278,13 +4282,11 @@ class _TensorClassFuture(TensorDictFuture):
 
     def __init__(self, future: TensorDictFuture, wrap: Callable) -> None:
         super().__init__(future.futures, future.resulting_td)
+        self._future = future
         self._wrap = wrap
-        self._wrapped = None
 
-    def result(self):
-        if self._wrapped is None:
-            self._wrapped = self._wrap(super().result())
-        return self._wrapped
+    def _finish(self):
+        return self._wrap(self._future.result())
 
 
 def _wrap_td_method(
@@ -6000,6 +6002,12 @@ def _get(self, key: NestedKey, *args, **kwargs):
 # reads.
 _LIST_ITEM_TYPES = dict.fromkeys((Tensor, list, tuple, range, np.ndarray))
 
+# get_at gives the whole value of a non-tensor field, as obj[index].field does
+# (#3918), only for values of these types. Other values, such as lists, numpy
+# arrays and objects of other classes, keep the value indexed. A dict, as
+# above.
+_WHOLE_VALUE_TYPES = dict.fromkeys((str, bytes, int, float, complex, bool, tuple, dict))
+
 
 def _get_at(self, key: NestedKey, *args, **kwargs):
     key = _unravel_key_to_tuple(key)
@@ -6034,7 +6042,15 @@ def _get_at(self, key: NestedKey, *args, **kwargs):
             # A None field is None at every index, as obj[index].field is.
             # This return comes first: a warning that torch raises here costs
             # more the further its line is from the top of the function.
-            return None if out is None else out[index]
+            if (
+                type(out) is Tensor
+                or type(out) not in _WHOLE_VALUE_TYPES
+                or kwargs
+                or type(self._tensordict) is not TensorDict
+            ):
+                return None if out is None else out[index]
+            value = _get_at_whole_value(self, key, index)
+            return out[index] if value is _UNSET else value
         if not kwargs and not is_dynamo_compiling():
             for item in index:
                 if item is None or item is Ellipsis or type(item) is slice:
@@ -6081,6 +6097,68 @@ def _get_at(self, key: NestedKey, *args, **kwargs):
         if default is NO_DEFAULT:
             raise
         return default
+
+
+def _get_at_whole_value(self, key, index):
+    # The whole value of the field, which obj[index].<key> gives (#3918), or
+    # _UNSET to keep the value indexed. Only for a top-level field stored in
+    # the dense tensordict as an entry of type NonTensorData or MetaData (a
+    # NonTensorStack gives a list) that holds a value of a type in
+    # _WHOLE_VALUE_TYPES, read with an int, a slice, a tuple of these or a
+    # list of ints, each int within the batch (#3955). The value comes from the entry, not from
+    # getattr: an entry of the instance __dict__ can shadow the field, and
+    # obj[index] does not copy it. No compile check here, so that compiled
+    # code gives the eager result.
+    if (
+        key[1:]
+        or key[0] not in type(self).__dataclass_fields__
+        or type(self)._is_non_tensor
+        or key[0] not in self._tensordict._tensordict
+    ):
+        return _UNSET
+    entry = self._tensordict._tensordict[key[0]]
+    # Exact types only: a MetaData[T] or a subclass may check or transform
+    # its value when indexed, and set_ can store a value of the wrong type in
+    # a MetaData[T], which obj[index] then rejects.
+    if type(entry) is not NonTensorData and type(entry) is not MetaData:
+        return _UNSET
+    value = entry._non_tensordict["data"]
+    # a value in shared memory is stored in another type
+    if type(value) not in _WHOLE_VALUE_TYPES:
+        return _UNSET
+    batch_size = self._tensordict.batch_size
+    if not batch_size:
+        return _UNSET
+    # an entry stored without validation may not have the holder's batch
+    if entry._tensordict.batch_size[: len(batch_size)] != batch_size:
+        return _UNSET
+    if type(index) is list:
+        if not index:
+            return _UNSET
+        n = batch_size[0]
+        for i in index:
+            if type(i) is not int or not -n <= i < n:
+                return _UNSET
+        return value
+    if type(index) is not tuple:
+        index = (index,)
+    if not index or len(index) > len(batch_size):
+        # obj[()] raises
+        return _UNSET
+    for i, n in zip(index, batch_size):
+        if type(i) is int:
+            if not -n <= i < n:
+                return _UNSET
+        elif type(i) is slice:
+            if not (
+                (i.start is None or type(i.start) is int)
+                and (i.stop is None or type(i.stop) is int)
+                and (i.step is None or (type(i.step) is int and i.step > 0))
+            ):
+                return _UNSET
+        else:
+            return _UNSET
+    return value
 
 
 def _data(self):
@@ -6584,12 +6662,28 @@ def _empty(self, *args, **kwargs):
 # --------------
 
 _MP_MANAGER = None
+# Of two threads that share non-tensor data for the first time, only one
+# starts the manager process
+_MP_MANAGER_LOCK = threading.Lock()
+
+
+def _reset_mp_manager_lock_after_fork() -> None:
+    # A thread that held the lock at fork() does not exist in the child, which
+    # would otherwise wait for it when it first shares non-tensor data.
+    global _MP_MANAGER_LOCK
+    _MP_MANAGER_LOCK = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):  # not available on Windows, which cannot fork
+    os.register_at_fork(after_in_child=_reset_mp_manager_lock_after_fork)
 
 
 def _mp_manager():
     global _MP_MANAGER
     if _MP_MANAGER is None:
-        _MP_MANAGER = Manager()
+        with _MP_MANAGER_LOCK:
+            if _MP_MANAGER is None:
+                _MP_MANAGER = Manager()
     return _MP_MANAGER
 
 
@@ -7301,8 +7395,7 @@ class NonTensorDataBase(TensorClass):
             elif inplace and self._is_memmap:
                 _is_memmaped_from_above = self._is_memmaped_from_above()
                 if break_on_memmap is None:
-                    global _BREAK_ON_MEMMAP
-                    break_on_memmap = _BREAK_ON_MEMMAP
+                    break_on_memmap = _BREAK_ON_MEMMAP.value
                 if _is_memmaped_from_above and break_on_memmap:
                     raise RuntimeError(
                         "Cannot update a leaf NonTensorDataBase from a memmaped parent NonTensorStack. "
@@ -7981,8 +8074,17 @@ class NonTensorData(NonTensorDataBase):
             if out.batch_size != result.batch_size:
                 raise RuntimeError("out.batch_size and cat batch size must match.")
             if isinstance(out, NonTensorData) and isinstance(result, NonTensorStack):
-                with _set_capture_non_tensor_stack(True):
-                    result = cls._stack_non_tensor(values, dim=dim)
+                if is_compiling():
+                    with _set_capture_non_tensor_stack(True):
+                        result = cls._stack_non_tensor(values, dim=dim)
+                else:
+                    # In eager, the capture mode is on in this thread only
+                    old = _CAPTURE_IN_THREAD.value
+                    _CAPTURE_IN_THREAD.value = True
+                    try:
+                        result = cls._stack_non_tensor(values, dim=dim)
+                    finally:
+                        _CAPTURE_IN_THREAD.value = old
             out.update_(result)
             return out
         return result
@@ -8449,8 +8551,14 @@ def _non_tensor_value_differs(dest: NonTensorData, value: Any) -> bool | None:
         return None
 
 
-# For __setitem__ and _update_at_ we don't pass a kwarg but use a global variable instead
-_BREAK_ON_MEMMAP = True
+class _BreakOnMemmap(threading.local):
+    value = True
+
+
+# For __setitem__ and _update_at_ we don't pass a kwarg but use a flag instead.
+# It is per thread: a write into a stack in one thread must not change which
+# writes another thread may make
+_BREAK_ON_MEMMAP = _BreakOnMemmap()
 
 
 class NonTensorStack(LazyStackedTensorDict):
@@ -9018,8 +9126,7 @@ class NonTensorStack(LazyStackedTensorDict):
         memmap = False
         if self._is_memmap and hasattr(self, "_path_to_memmap"):
             if break_on_memmap is None:
-                global _BREAK_ON_MEMMAP
-                break_on_memmap = _BREAK_ON_MEMMAP
+                break_on_memmap = _BREAK_ON_MEMMAP.value
             if not break_on_memmap:
                 raise RuntimeError(
                     "Calling _update with break_on_memmap=False is not permitted if the stack has a path."
@@ -9160,8 +9267,7 @@ class NonTensorStack(LazyStackedTensorDict):
     def __setitem__(self, index: IndexType, value: Any):
         memmap = False
         if self._is_memmap and hasattr(self, "_path_to_memmap"):
-            global _BREAK_ON_MEMMAP
-            _BREAK_ON_MEMMAP = False
+            _BREAK_ON_MEMMAP.value = False
             memmap = True
         try:
             if not is_tensor_collection(value):
@@ -9175,7 +9281,7 @@ class NonTensorStack(LazyStackedTensorDict):
                     prefix=self._path_to_memmap, inplace=True, robust_key=True
                 )
         finally:
-            _BREAK_ON_MEMMAP = True
+            _BREAK_ON_MEMMAP.value = True
 
     def _setitem_member(self, member: int, member_index: IndexType, piece) -> None:
         td = self.tensordicts[member]
@@ -9193,10 +9299,9 @@ class NonTensorStack(LazyStackedTensorDict):
     @contextlib.contextmanager
     def _rewrite_memmap(self):
         """Lets the members of a memory-mapped stack be written, and writes the stack to its path again at the end."""
-        global _BREAK_ON_MEMMAP
         memmap = self._is_memmap and hasattr(self, "_path_to_memmap")
         if memmap:
-            _BREAK_ON_MEMMAP = False
+            _BREAK_ON_MEMMAP.value = False
         try:
             yield
             if memmap:
@@ -9204,7 +9309,7 @@ class NonTensorStack(LazyStackedTensorDict):
                     prefix=self._path_to_memmap, inplace=True, robust_key=True
                 )
         finally:
-            _BREAK_ON_MEMMAP = True
+            _BREAK_ON_MEMMAP.value = True
 
     # Override: a memory-mapped stack is written again after its members.
     def _update_at_(
@@ -9242,13 +9347,26 @@ class NonTensorStack(LazyStackedTensorDict):
             'x'
         """
         try:
-            with _set_capture_non_tensor_stack(True):
+            if is_compiling():
+                with _set_capture_non_tensor_stack(True):
+                    nt = NonTensorData._stack_non_tensor(
+                        self.tensordicts, raise_if_non_unique=True
+                    )
+                    if not isinstance(nt, NonTensorData):
+                        raise ValueError
+                    return nt.data
+            # In eager, the capture mode is on in this thread only
+            old = _CAPTURE_IN_THREAD.value
+            _CAPTURE_IN_THREAD.value = True
+            try:
                 nt = NonTensorData._stack_non_tensor(
                     self.tensordicts, raise_if_non_unique=True
                 )
                 if not isinstance(nt, NonTensorData):
                     raise ValueError
                 return nt.data
+            finally:
+                _CAPTURE_IN_THREAD.value = old
         except ValueError:
             raise AttributeError(
                 "Cannot get the non-unique data of a NonTensorStack. Use .tolist() instead."
@@ -9580,7 +9698,7 @@ def _stored_non_tensor(dest, source, break_on_memmap: bool | None = None):
     if isinstance(source, NonTensorStack):
         return source
     if break_on_memmap is None:
-        break_on_memmap = _BREAK_ON_MEMMAP
+        break_on_memmap = _BREAK_ON_MEMMAP.value
     if dest._is_memmap and dest._is_memmaped_from_above() and break_on_memmap:
         # the write raises: only the stack writes its members
         return None

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import warnings
 from typing import Any
 
@@ -384,6 +385,16 @@ if _CAPTURE_NONTENSOR_STACK is not None and _CAPTURE_NONTENSOR_STACK.lower() in 
     )
 
 
+class _CaptureInThread(threading.local):
+    value = False
+
+
+# Turns the capture mode on in this thread only, in eager: NonTensorStack.data
+# and torch.cat(..., out=NonTensorData) set it, so that they do not change what
+# other threads stack
+_CAPTURE_IN_THREAD = _CaptureInThread()
+
+
 class _set_capture_non_tensor_stack(_DecoratorContextManager):
     # Sets the capture mode without warning: tensordict uses it internally.
 
@@ -396,6 +407,10 @@ class _set_capture_non_tensor_stack(_DecoratorContextManager):
 
     def __enter__(self) -> None:
         global _CAPTURE_NONTENSOR_STACK
+        if not is_compiling():
+            # inside NonTensorStack.data, the block gives the mode it sets
+            self._old_in_thread = _CAPTURE_IN_THREAD.value
+            _CAPTURE_IN_THREAD.value = False
         if _has_mode(capture_non_tensor_stack, self.mode):
             # the block changes nothing: leave the environment alone
             self._old_mode, self._old_env = _CAPTURE_NONTENSOR_STACK, _ENV_UNTOUCHED
@@ -421,6 +436,8 @@ class _set_capture_non_tensor_stack(_DecoratorContextManager):
             _restore_env_from_mode("CAPTURE_NONTENSOR_STACK", self._old_mode)
         _CAPTURE_NONTENSOR_STACK = self._old_mode
         _restore_env("CAPTURE_NONTENSOR_STACK", self._old_env)
+        if not is_compiling():
+            _CAPTURE_IN_THREAD.value = self._old_in_thread
 
 
 class set_capture_non_tensor_stack(_set_capture_non_tensor_stack):
@@ -484,6 +501,8 @@ def capture_non_tensor_stack(allow_none=False):
         >>> capture_non_tensor_stack()
         False
     """
+    if not is_compiling() and _CAPTURE_IN_THREAD.value:
+        return True
     # read the global once, as in lazy_legacy
     capture = _CAPTURE_NONTENSOR_STACK
     if capture is None and allow_none:

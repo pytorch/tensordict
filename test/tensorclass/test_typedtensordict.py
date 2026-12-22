@@ -672,6 +672,10 @@ class _LockHolder:
     m: TensorDictBase
 
 
+class _LockSubTD(TensorDict):
+    pass
+
+
 def _held_by_stack(member, consolidate=False):
     stack = lazy_stack([member, member.clone()])
     stack = stack.consolidate() if consolidate else stack.lock_()
@@ -1116,6 +1120,59 @@ class TestTensorDictOps:
                 warnings.simplefilter("error")
                 m.rename_key_("x", "z")
             assert list(h5.keys()) == ["z"]
+
+    @pytest.mark.parametrize("consolidated", [True, False])
+    def test_parent_unlock_typed_over_consolidated_subclass(self, consolidated):
+        # #3980: a parent's unlock_() raised AttributeError when it held a
+        # TypedTensorDict over a consolidated TensorDict subclass, and left the
+        # tensordicts after it locked. The source keeps its own lock and its
+        # consolidated record, as a locked subclass source does
+        source = _LockSubTD(x=torch.zeros(3), batch_size=[3])
+        source = source.consolidate() if consolidated else source.lock_()
+        m = _LockMember.from_tensordict(source)
+        td = TensorDict(m=m, other=TensorDict(y=torch.zeros(3)), batch_size=[3])
+        td.unlock_()
+        td.lock_()
+        for _ in range(2):
+            td.unlock_()
+            assert not td.is_locked
+            assert not td["other"].is_locked
+            assert source.is_locked
+            assert source.is_consolidated() is consolidated
+        td.set(("other", "z"), torch.ones(3))
+        td.lock_()
+        with td.unlock_():
+            td.set("z", torch.ones(3))
+        assert td.is_locked
+        assert td["other"].is_locked
+
+    @pytest.mark.parametrize("entry", ["td", "non_tensor"])
+    @pytest.mark.parametrize("root_locked", [True, False])
+    @pytest.mark.parametrize("consolidated", [True, False])
+    def test_parent_unlock_typed_over_consolidated_subclass_nested(
+        self, consolidated, root_locked, entry
+    ):
+        # #3980: with a nested tensordict or a non-tensor entry in the source,
+        # the parent's unlock_() raises RuntimeError, as for a locked subclass
+        # source, and a locked parent stays locked
+        if entry == "td":
+            extra = {"n": TensorDict(y=torch.zeros(3), batch_size=[3])}
+        else:
+            extra = {"s": "hi"}
+        source = _LockSubTD(x=torch.zeros(3), **extra, batch_size=[3])
+        source = source.consolidate() if consolidated else source.lock_()
+        m = _LockMember.from_tensordict(source)
+        td = TensorDict(m=m, other=TensorDict(y=torch.zeros(3)), batch_size=[3])
+        if root_locked:
+            td.lock_()
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="part of a locked graph"):
+                td.unlock_()
+            if root_locked:
+                assert td.is_locked
+                assert td["other"].is_locked
+            assert source.is_locked
+            assert source.is_consolidated() is consolidated
 
 
 # ---------------------------------------------------------------------------
