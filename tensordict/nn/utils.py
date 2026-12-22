@@ -480,26 +480,13 @@ _NO_RESTORE = object()
 
 
 class _set_dispatch_td_nn_modules(_DecoratorContextManager):
-    """Controls whether @dispatch should be used. Not using dispatch is faster and also better compatible with torch.compile.
+    """Controls whether @dispatch should be used. Not using dispatch is faster and also better compatible with torch.compile."""
 
-    Keyword Args:
-        thread_local (bool, optional): if ``True``, the mode applies to the
-            calling thread only, and blocks that other threads enter do not
-            change it. Inside the block, blocks without this flag that the
-            same thread enters stay in that thread too. Threads started
-            inside the block see the process-wide mode. Build such a block
-            outside compiled code: building one inside a compiled function
-            breaks the graph. If ``False``, the mode applies to the whole
-            process. Defaults to ``False``.
-    """
-
-    def __init__(self, mode, *, thread_local: bool = False):
+    def __init__(self, mode):
         self.mode = mode
         # One saved mode per open block, so that an instance can be reused
         # in sequence or nested in itself.
         self._saved_modes = []
-        if thread_local:
-            self.__class__ = _set_dispatch_td_nn_modules_thread_local  # ty: ignore[invalid-assignment]  # a subclass
 
     def clone(self):
         return type(self)(self.mode)
@@ -520,12 +507,12 @@ class _set_dispatch_td_nn_modules(_DecoratorContextManager):
 
 
 class _set_dispatch_td_nn_modules_thread_local(_set_dispatch_td_nn_modules):
-    # _set_dispatch_td_nn_modules(mode, thread_local=True). A subclass, so that
-    # the default keeps its code path.
-    thread_local = True
+    """Like :class:`_set_dispatch_td_nn_modules`, but the mode applies to the calling thread only.
 
-    def clone(self):
-        return type(self)(self.mode, thread_local=True)
+    Blocks that other threads enter do not change it. Inside the block, blocks
+    of :class:`_set_dispatch_td_nn_modules` that the same thread enters stay in
+    that thread too. Threads started inside the block see the process-wide mode.
+    """
 
     def __enter__(self):
         self._saved_modes.append(_dispatch_tdnn_modules.get_thread_mode())

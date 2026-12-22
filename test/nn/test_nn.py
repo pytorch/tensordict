@@ -80,6 +80,7 @@ from tensordict.nn.tensorclass_module import InputClass, OutputClass
 from tensordict.nn.utils import (
     _dispatch_td_nn_modules,
     _set_dispatch_td_nn_modules,
+    _set_dispatch_td_nn_modules_thread_local,
     composite_lp_aggregate,
     set_composite_lp_aggregate,
     set_skip_existing,
@@ -1366,7 +1367,7 @@ class TestTDModule:
         assert _dispatch_td_nn_modules() == mode
 
     def test_dispatch_thread_local_threads(self):
-        # Two threads in thread_local blocks of opposite modes each see their
+        # Two threads in per-thread blocks of opposite modes each see their
         # own mode, and leave the process-wide mode as it was.
         base = _dispatch_td_nn_modules()
         both_in = threading.Barrier(2, timeout=10)
@@ -1374,7 +1375,7 @@ class TestTDModule:
         seen = {}
 
         def worker(name, mode, exits_first):
-            with _set_dispatch_td_nn_modules(mode, thread_local=True):
+            with _set_dispatch_td_nn_modules_thread_local(mode):
                 both_in.wait()
                 seen[name, "inside"] = _dispatch_td_nn_modules()
                 if not exits_first:
@@ -1401,17 +1402,20 @@ class TestTDModule:
             ("off", "after"): base,
         }
         assert _dispatch_td_nn_modules() == base
-        assert _set_dispatch_td_nn_modules(True, thread_local=True).clone().thread_local
+        assert (
+            type(_set_dispatch_td_nn_modules_thread_local(True).clone())
+            is _set_dispatch_td_nn_modules_thread_local
+        )
 
     def test_dispatch_thread_local_other_thread(self):
-        # A thread_local block, and the blocks without the flag nested in it,
+        # A per-thread block, and the process-wide blocks nested in it,
         # do not change the mode that another thread reads.
         base = _dispatch_td_nn_modules()
         in_block, release = threading.Event(), threading.Event()
         seen = {}
 
         def other_thread():
-            with _set_dispatch_td_nn_modules(not base, thread_local=True):
+            with _set_dispatch_td_nn_modules_thread_local(not base):
                 with _set_dispatch_td_nn_modules(base):
                     with _set_dispatch_td_nn_modules(not base):
                         seen["nested"] = _dispatch_td_nn_modules()
