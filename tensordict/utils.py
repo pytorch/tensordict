@@ -4769,6 +4769,12 @@ class _ContextManager:
         # is_dynamo_compiling() first, so that compiled code reads no more
         # than before
         if not is_dynamo_compiling() and self._open_default:
+            # Inside this thread's own default block, with the block's mode:
+            # the mode of 0.18, so no warning
+            mode = self._mode
+            stack = self._local.stack
+            if stack and stack[-1][0] is mode:
+                return mode
             return self._get_mode_watched()
         return self._mode
 
@@ -4832,8 +4838,8 @@ class _ContextManager:
         if cell is not None:
             stack = local.stack
             if stack and stack[-1] is cell:
-                stack.pop()
-                self._open_default.pop()
+                del stack[-1]
+                del self._open_default[-1]
             else:
                 self._close_left_open(stack, cell)
         if write:

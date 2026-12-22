@@ -46,6 +46,7 @@ from tensordict.tensordict import TensorDictBase
 from tensordict.utils import (
     _ContextManager,
     _OwnModeBlock,
+    _UNSET_MODE,
     _user_stacklevel,
     _zip_strict,
     unravel_key,
@@ -269,6 +270,20 @@ class set_interaction_type(_DecoratorContextManager):
         return type(self)(self.type, thread_local=self.thread_local)
 
     def __enter__(self) -> None:
+        if self.thread_local is None and not is_dynamo_compiling():
+            manager = _interaction_type
+            if not manager._has_thread_modes or manager._local.mode is _UNSET_MODE:
+                # The common case of _ContextManager.enter_default, inlined:
+                # this thread's cell, which links to the instance's previous
+                # open block, and one count of an open default block
+                mode = self.type
+                self.prev = manager._mode
+                cell = [mode, self._block]
+                manager._local.stack.append(cell)
+                manager._open_default.append(None)
+                manager._mode = mode
+                self._block = cell
+                return
         if self.thread_local:
             self.prev = _interaction_type.get_thread_mode()
             _interaction_type.set_thread_mode(self.type)
@@ -287,6 +302,23 @@ class set_interaction_type(_DecoratorContextManager):
         self._block = (block, self._block)
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        block = self._block
+        if block.__class__ is list:
+            # The common case of _ContextManager.exit_default, inlined
+            manager = _interaction_type
+            self._block = block[1]
+            stack = manager._local.stack
+            if stack and stack[-1] is block:
+                # del, not pop(): no method lookup and no call
+                del stack[-1]
+                del manager._open_default[-1]
+            else:
+                manager._close_left_open(stack, block)
+            if manager._has_thread_modes and manager._local.mode is not _UNSET_MODE:
+                manager._local.mode = self.prev
+            else:
+                manager._mode = self.prev
+            return
         if self.thread_local:
             _interaction_type.set_thread_mode(self.prev)
             return

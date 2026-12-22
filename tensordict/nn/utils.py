@@ -401,9 +401,21 @@ class set_skip_existing(_DecoratorContextManager):
             self.prev = _skip_existing.get_thread_mode()
         elif eager:
             if self.thread_local is None:
-                self.prev, block = _skip_existing.enter_default(mode, write=False)
+                manager = _skip_existing
+                if not manager._has_thread_modes or manager._local.mode is _UNSET_MODE:
+                    # The common case of _ContextManager.enter_default,
+                    # inlined, as in set_interaction_type
+                    self.prev = manager._mode
+                    cell = [mode, self._block]
+                    manager._local.stack.append(cell)
+                    manager._open_default.append(None)
+                    self._block = cell
+                    # Written through set_mode, as before
+                    manager.set_mode(mode)
+                    return
+                self.prev, block = manager.enter_default(mode, write=False)
                 # Written through set_mode, as before
-                _skip_existing.set_mode(mode)
+                manager.set_mode(mode)
             else:
                 self.prev, block = _skip_existing.enter_block(mode)
             # One token per open block, so that an instance nested in itself
@@ -425,6 +437,23 @@ class set_skip_existing(_DecoratorContextManager):
             )
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        block = self._block
+        if block.__class__ is list:
+            # The common case of _ContextManager.exit_default, inlined
+            manager = _skip_existing
+            self._block = block[1]
+            stack = manager._local.stack
+            if stack and stack[-1] is block:
+                # del, not pop(): no method lookup and no call
+                del stack[-1]
+                del manager._open_default[-1]
+            else:
+                manager._close_left_open(stack, block)
+            if manager._has_thread_modes and manager._local.mode is not _UNSET_MODE:
+                manager._local.mode = self.prev
+            else:
+                manager._mode = self.prev
+            return
         if self.thread_local:
             _skip_existing.set_thread_mode(self.prev)
             return
@@ -766,6 +795,20 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
         return type(self)(self.mode, thread_local=self.thread_local)
 
     def __enter__(self) -> None:
+        if self.thread_local is None and not is_dynamo_compiling():
+            manager = _composite_lp_aggregate
+            if not manager._has_thread_modes or manager._local.mode is _UNSET_MODE:
+                # The common case of _ContextManager.enter_default, inlined:
+                # this thread's cell, which links to the instance's previous
+                # open block, and one count of an open default block
+                mode = self.mode
+                self.prev = manager._mode
+                cell = [mode, self._block]
+                manager._local.stack.append(cell)
+                manager._open_default.append(None)
+                manager._mode = mode
+                self._block = cell
+                return
         if self.thread_local:
             self.prev = _composite_lp_aggregate.get_thread_mode()
             _composite_lp_aggregate.set_thread_mode(self.mode)
@@ -784,6 +827,23 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
         self._block = (block, self._block)
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        block = self._block
+        if block.__class__ is list:
+            # The common case of _ContextManager.exit_default, inlined
+            manager = _composite_lp_aggregate
+            self._block = block[1]
+            stack = manager._local.stack
+            if stack and stack[-1] is block:
+                # del, not pop(): no method lookup and no call
+                del stack[-1]
+                del manager._open_default[-1]
+            else:
+                manager._close_left_open(stack, block)
+            if manager._has_thread_modes and manager._local.mode is not _UNSET_MODE:
+                manager._local.mode = self.prev
+            else:
+                manager._mode = self.prev
+            return
         if self.thread_local:
             _composite_lp_aggregate.set_thread_mode(self.prev)
             return

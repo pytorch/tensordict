@@ -62,6 +62,7 @@ from tensordict.nn.functional_modules import (
     PYTREE_REGISTERED_LAZY_TDS,
     PYTREE_REGISTERED_TDS,
 )
+from tensordict.nn.probabilistic import _interaction_type
 from tensordict.store._utils import _prepare_indexed_value
 from tensordict.tensorclass import TensorClass
 from tensordict.utils import (
@@ -5699,15 +5700,13 @@ class TestGuardCount:
         # A default block entered inside compiled code sets the process-wide
         # mode, as before, and is not counted for the warning of other threads.
         opened = []
-        enter_default = tensordict.utils._ContextManager.enter_default
 
-        def recorded_enter_default(self, mode, write=True):
-            opened.append(mode)
-            return enter_default(self, mode, write)
+        class RecordedOpenBlocks(list):
+            def append(self, item):
+                opened.append(item)
+                super().append(item)
 
-        monkeypatch.setattr(
-            tensordict.utils._ContextManager, "enter_default", recorded_enter_default
-        )
+        monkeypatch.setattr(_interaction_type, "_open_default", RecordedOpenBlocks())
 
         def fn(x):
             with set_interaction_type("random"):
