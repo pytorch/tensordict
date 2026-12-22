@@ -380,8 +380,11 @@ class TestTensorDictsBase:
 
     @classmethod
     def memmap_td(cls, device):
-        path = pathlib.Path(cls.temp_path_memmap.name)
-        shutil.rmtree(path)
+        # One subdirectory per thread, so that tests running in several threads
+        # at once don't empty each other's
+        path = pathlib.Path(cls.temp_path_memmap.name) / str(threading.get_ident())
+        if path.exists():
+            shutil.rmtree(path)
         path.mkdir()
         return cls.td(device).memmap_(path)
 
