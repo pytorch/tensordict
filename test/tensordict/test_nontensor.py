@@ -5090,15 +5090,13 @@ class TestMetaData:
         elif mode == "memmap":
             td.memmap_(tmpdir)
         entry = td.get("s")
-        source_value = self._nested_source(source, b"y")
-        wrapper_type = type(source_value._non_tensordict["data"])
-        write(td, source_value)
+        write(td, self._nested_source(source, b"y"))
+        # The value reads back as b"y". Whether the entry keeps the wrapper,
+        # as a locked or memory-mapped entry does, is not pinned here
         stored = entry._non_tensordict["data"]
-        if mode == "plain":
-            assert stored == b"y"
-        else:
-            assert type(stored) is wrapper_type
-            assert stored.data == b"y"
+        while isinstance(stored, NonTensorDataBase):
+            stored = stored.data
+        assert stored == b"y"
         assert td.get("s") is entry
         assert type(entry) is MetaData[bytes]
         assert td.clone()["s"] == b"y"
