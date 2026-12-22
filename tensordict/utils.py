@@ -843,31 +843,43 @@ class timeit:
     """
 
     _REG = {}
+    # An RLock: a signal handler or a finalizer that uses timeit can run in
+    # the thread that holds it
+    _lock = threading.RLock()
 
     def __init__(self, name) -> None:
         self.name = name
 
     def __call__(self, fn):
+        if type(self) is not timeit:
+            # A subclass keeps its single timer: its __init__ may take other
+            # arguments, and its instance may hold state
+            @wraps(fn)
+            def decorated_fn(*args, **kwargs):
+                with self:
+                    return fn(*args, **kwargs)
+
+            return decorated_fn
+
         @wraps(fn)
         def decorated_fn(*args, **kwargs):
-            with self:
-                out = fn(*args, **kwargs)
-                return out
+            # a timer per call, so that recursive and concurrent calls do not
+            # share a start time
+            with timeit(self.name):
+                return fn(*args, **kwargs)
 
         return decorated_fn
 
     def __enter__(self):
-        self.t0 = time.time()
+        self.t0 = time.perf_counter()
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        t = time.time() - self.t0
-        val = self._REG.setdefault(self.name, [0.0, 0.0, 0])
-
-        count = val[2]
-        N = count + 1
-        val[0] = val[0] * (count / N) + t / N
-        val[1] += t
-        val[2] = N
+        elapsed = time.perf_counter() - self.t0
+        with self._lock:
+            val = self._REG.setdefault(self.name, [0.0, 0.0, 0])
+            val[1] += elapsed
+            val[2] += 1
+            val[0] = val[1] / val[2]
 
     @staticmethod
     def print(prefix=None):  # noqa: T202
@@ -877,22 +889,31 @@ class timeit:
             prefix (str, optional): a string put before each line. Defaults
                 to ``None``.
         """
-        keys = list(timeit._REG)
-        keys.sort()
-        for name in keys:
+        with timeit._lock:
+            records = timeit._REG.copy()
+        for name, (mean, total, _) in sorted(records.items()):
             strings = []
             if prefix:
                 strings.append(prefix)
-            strings.append(
-                f"{name} took {timeit._REG[name][0] * 1000:4.4} msec (total = {timeit._REG[name][1]} sec)"
-            )
+            strings.append(f"{name} took {mean * 1000:4.4} msec (total = {total} sec)")
             logger.info(" -- ".join(strings))
 
     @staticmethod
     def erase():
         """Resets the count and the times of every name to zero."""
-        for k in timeit._REG:
-            timeit._REG[k] = [0.0, 0.0, 0]
+        with timeit._lock:
+            for k in timeit._REG:
+                timeit._REG[k] = [0.0, 0.0, 0]
+
+
+def _reset_timeit_lock_after_fork() -> None:
+    # A thread that held the lock at fork() does not exist in the child, which
+    # would otherwise wait for it on its next timeit exit, print or erase.
+    timeit._lock = threading.RLock()
+
+
+if hasattr(os, "register_at_fork"):  # not available on Windows, which cannot fork
+    os.register_at_fork(after_in_child=_reset_timeit_lock_after_fork)
 
 
 def _int_generator(seed):
@@ -3257,12 +3278,24 @@ class TensorDictFuture:
     def __init__(self, futures, resulting_td):
         self.futures = futures
         self.resulting_td = resulting_td
+        self._result_lock = threading.Lock()
+        self._result = concurrent.futures.Future()
 
     def result(self):
         """Waits for the writes to finish and returns the tensordict.
 
-        If a write failed, raises the first error of the writes.
+        All callers receive the same result or the same error, including
+        errors while finalizing the save.
         """
+        with self._result_lock:
+            if not self._result.done():
+                try:
+                    self._result.set_result(self._finish())
+                except Exception as error:
+                    self._result.set_exception(error)
+        return self._result.result()
+
+    def _finish(self):
         concurrent.futures.wait(self.futures)
         for future in self.futures:
             future.result()
