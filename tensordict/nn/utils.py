@@ -461,9 +461,10 @@ class set_skip_existing(_DecoratorContextManager):
             else:
                 _skip_existing.set_mode(mode)
         elif not self._called:
-            # The exit can still be called and restores prev, now and in 0.18,
-            # into modes that differ between the two: no warning from now on
-            _skip_existing._gave_up = True
+            if not self.thread_local:
+                # A failed entry leaves no block open, as on main (prev stays
+                # set): take back the token that it pushed above
+                self._block = self._block[1]
             raise RuntimeError(
                 f"It seems you are using {type(self).__name__} as a context manager with ``None`` input. "
                 f"This behaviour is not allowed."

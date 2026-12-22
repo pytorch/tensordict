@@ -1405,6 +1405,25 @@ class TestInteractionType:
 
         assert self._in_one_thread(set_skip_existing, run) == (True, 0)
 
+    def test_failed_skip_existing_none_entry_leaves_no_trace_threads(self):
+        # set_skip_existing(None) entered as a context manager raises, as on
+        # main, and leaves no block open: the warnings keep firing
+        block = set_skip_existing(None)
+        with pytest.raises(RuntimeError, match="It seems"):
+            with block:
+                pass
+        assert block._block is None
+        assert not _skip_existing._gave_up
+        a, release, _ = self._hold_block_in_thread(
+            set_skip_existing(True), skip_existing
+        )
+        try:
+            assert self._read_in_thread(skip_existing) == (True, 1)
+        finally:
+            release.set()
+            a.join(10)
+        assert not a.is_alive()
+
     def test_thread_local_module(self):
         # The policy of a thread outside the block returns the mean while
         # another thread samples.
