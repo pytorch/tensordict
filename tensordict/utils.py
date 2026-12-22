@@ -4837,14 +4837,6 @@ class _ModeManager(_ContextManager):
                     return
             self._base_mode = type
 
-    def peek_mode(self) -> Any | None:
-        """Returns the mode as :meth:`get_mode` does, without the check against TensorDict 0.18."""
-        if self._has_thread_modes:
-            mode = self._local.mode
-            if mode is not _UNSET_MODE:
-                return mode
-        return self._mode
-
     def _get_mode_watched(self) -> Any | None:
         mode = self._mode
         local = self._local
