@@ -741,6 +741,7 @@ class TestInteractionType:
         assert seen == [InteractionType.MEAN, InteractionType.RANDOM, 0]
         assert self._read_in_thread(interaction_type) == (None, 0)
 
+    @pytest.mark.usefixtures("_warnings_back_on")
     def test_default_block_nested_in_itself_threads(self):
         # One default block instance nested in itself closes both of its
         # blocks: afterwards, no block is open for the warning.
@@ -759,7 +760,7 @@ class TestInteractionType:
         set_composite_lp_aggregate: _composite_lp_aggregate,
     }
 
-    @pytest.fixture(autouse=True)
+    @pytest.fixture
     def _warnings_back_on(self):
         # A test after which a mode stops warning for good (_ModeManager's
         # _gave_up) must not silence the warnings of the next tests
@@ -887,6 +888,7 @@ class TestInteractionType:
         )
         assert read() == base
 
+    @pytest.mark.usefixtures("_warnings_back_on")
     @pytest.mark.parametrize("thread_local", [None, False])
     @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
     def test_block_nested_in_itself_in_one_thread_does_not_warn(
@@ -910,6 +912,7 @@ class TestInteractionType:
             0,
         )
 
+    @pytest.mark.usefixtures("_warnings_back_on")
     @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
     def test_default_exit_in_thread_local_block_in_one_thread_does_not_warn(
         self, switch, read, first, second
@@ -1047,6 +1050,7 @@ class TestInteractionType:
         assert seen == [InteractionType.MODE, InteractionType.MEAN]
         assert seen.warnings == 0
 
+    @pytest.mark.usefixtures("_warnings_back_on")
     @pytest.mark.parametrize("thread_local", [None, False])
     @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
     def test_extra_exit_returns(self, switch, read, first, second, thread_local):
@@ -1062,6 +1066,7 @@ class TestInteractionType:
 
         assert self._in_one_thread(switch, run) == (second[1], 0)
 
+    @pytest.mark.usefixtures("_warnings_back_on")
     @pytest.mark.parametrize("thread_local", [None, False])
     def test_extra_unset_returns(self, thread_local):
         # .set(), .unset(), .unset(): the second unset() returns, as before
@@ -1128,6 +1133,7 @@ class TestInteractionType:
         assert keys == ["action", "action_log_prob", "loc", "scale"]
         assert n_warnings == 0
 
+    @pytest.mark.usefixtures("_warnings_back_on")
     @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
     def test_default_block_ends_after_thread_local_block_threads(
         self, switch, read, first, second
@@ -1156,6 +1162,7 @@ class TestInteractionType:
             0,
         )
 
+    @pytest.mark.usefixtures("_warnings_back_on")
     @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
     def test_extra_exit_other_thread_threads(self, switch, read, first, second):
         # An extra exit of a default block restores, as before, the mode from
@@ -1180,6 +1187,7 @@ class TestInteractionType:
             0,
         )
 
+    @pytest.mark.usefixtures("_warnings_back_on")
     @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
     def test_explicit_block_nested_in_itself_other_thread_threads(
         self, switch, read, first, second
@@ -1216,6 +1224,7 @@ class TestInteractionType:
         assert self._in_one_thread(switch, run) == ((base_read, 0), 0)
         assert manager._gave_up
 
+    @pytest.mark.usefixtures("_warnings_back_on")
     @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
     def test_reentry_stops_warnings_threads(self, switch, read, first, second):
         # A default block object entered again while it is open
@@ -1227,6 +1236,7 @@ class TestInteractionType:
 
         self._other_thread_after(switch, read, first, trigger)
 
+    @pytest.mark.usefixtures("_warnings_back_on")
     @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
     def test_default_block_ends_after_thread_local_block_stops_warnings_threads(
         self, switch, read, first, second
@@ -1243,6 +1253,7 @@ class TestInteractionType:
 
         self._other_thread_after(switch, read, first, trigger)
 
+    @pytest.mark.usefixtures("_warnings_back_on")
     @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
     def test_default_block_ends_inside_thread_local_block_stops_warnings_threads(
         self, switch, read, first, second
@@ -1256,6 +1267,7 @@ class TestInteractionType:
 
         self._other_thread_after(switch, read, first, trigger)
 
+    @pytest.mark.usefixtures("_warnings_back_on")
     @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
     def test_extra_exit_after_thread_local_block_stops_warnings_threads(
         self, switch, read, first, second
@@ -1271,6 +1283,7 @@ class TestInteractionType:
 
         self._other_thread_after(switch, read, first, trigger)
 
+    @pytest.mark.usefixtures("_warnings_back_on")
     @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
     def test_first_block_ends_first_stops_warnings_threads(
         self, switch, read, first, second
@@ -1287,6 +1300,7 @@ class TestInteractionType:
 
         self._other_thread_after(switch, read, first, trigger)
 
+    @pytest.mark.usefixtures("_warnings_back_on")
     def test_skip_existing_none_block_ends_after_thread_local_block_threads(self):
         # A set_skip_existing(None) block, which keeps the mode, entered inside
         # a thread_local=True block, which ends first
@@ -1341,6 +1355,7 @@ class TestInteractionType:
         assert seen.warnings == 0
         assert not _interaction_type._open_default
 
+    @pytest.mark.usefixtures("_warnings_back_on")
     def test_default_block_exited_in_other_thread_threads(self):
         # A default block entered in one thread and exited in another returns
         # as on main. Its cell stays on the stack of the thread that entered
@@ -1370,6 +1385,7 @@ class TestInteractionType:
             assert len(_interaction_type._open_default) == 1
             _interaction_type._open_default.clear()
 
+    @pytest.mark.usefixtures("_warnings_back_on")
     def test_skip_existing_none_block_outlives_default_block_threads(self):
         # A set_skip_existing(None) block, which keeps the mode, entered inside
         # a default block that ends first
@@ -1386,6 +1402,7 @@ class TestInteractionType:
             set_skip_existing, skip_existing, (["out"], ["out"]), trigger
         )
 
+    @pytest.mark.usefixtures("_warnings_back_on")
     def test_skip_existing_none_block_nested_in_itself_in_one_thread_does_not_warn(
         self,
     ):
@@ -1405,6 +1422,7 @@ class TestInteractionType:
 
         assert self._in_one_thread(set_skip_existing, run) == (True, 0)
 
+    @pytest.mark.usefixtures("_warnings_back_on")
     def test_failed_skip_existing_none_entry_leaves_no_trace_threads(self):
         # set_skip_existing(None) entered as a context manager raises, as on
         # main, and leaves no block open: the warnings keep firing
