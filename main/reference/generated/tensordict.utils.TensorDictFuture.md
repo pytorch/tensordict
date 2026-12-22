@@ -39,4 +39,5 @@ result()
 
 Waits for the writes to finish and returns the tensordict.
 
-If a write failed, raises the first error of the writes.
+All callers receive the same result or the same error, including
+errors while finalizing the save.
