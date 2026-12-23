@@ -3473,7 +3473,10 @@ print("done")
             # the leaves at the start and the metadata at the end
             assert len(written) == old_size > len(fresh)
             assert written[:72] == fresh[:72]
-            assert written[72 - len(fresh) :] == fresh[72:]
+            # without the spaces that round the size of a new file
+            metadata = fresh[72:-8].rstrip(b" ")
+            footer = metadata + len(metadata).to_bytes(8, sys.byteorder)
+            assert written[-len(footer) :] == footer
         else:
             assert (len(fresh) == old_size) == (old_file == "same_size")
             assert written == fresh
@@ -3946,6 +3949,67 @@ print("done")
         td.unlock_()
         torch.save(td, tmp_path / "td.pt")
         assert_allclose_td(torch.load(tmp_path / "td.pt", weights_only=False), expected)
+
+    @pytest.mark.skipif(
+        _IS_WINDOWS, reason="simulates the in-place write of Windows with a mock"
+    )
+    @pytest.mark.parametrize("extra", range(1, 17))
+    def test_consolidated_file_inplace_unlocked_save_load(self, tmp_path, extra):
+        # #4003: a file that was written in place over a larger one has a gap
+        # of any size after its leaves. Read back and unlocked, the tensordict
+        # was saved with the size of this gap, which torch.load rejected.
+        expected = TensorDict(ab=torch.tensor([1.0, 2.0, 3.0]))
+        filename = tmp_path / "td.bin"
+        expected.consolidate(filename=filename)
+        size = filename.stat().st_size + extra
+        filename.write_bytes(b"\xff" * size)
+        with mock.patch("os.replace", side_effect=PermissionError):
+            expected.consolidate(filename=filename)
+        assert filename.stat().st_size == size
+        td = TensorDict.from_consolidated(filename).unlock_()
+        torch.save(td, tmp_path / "td.pt")
+        assert_allclose_td(torch.load(tmp_path / "td.pt", weights_only=False), expected)
+
+    @pytest.mark.skipif(
+        _IS_WINDOWS, reason="simulates the in-place write of Windows with a mock"
+    )
+    @pytest.mark.parametrize("new", ["row", "copy", "longer_key"])
+    def test_consolidated_file_inplace_keeps_source(self, tmp_path, new):
+        # #4003: the first row of a tensordict, a copy of it, or the row with a
+        # longer key is saved over the file that the tensordict maps, which
+        # cannot be replaced. The padding of the new metadata lay over the last
+        # rows if that file has no padding, as in older versions
+        filename = tmp_path / "td.bin"
+        for key in ("k" * n for n in range(1, 17)):
+            # 17 bytes, saved as 24. The row is saved as 8 zeros
+            x = (torch.arange(17) - 7).clamp(min=0).to(torch.uint8)
+            expected = TensorDict({key: x}, batch_size=[17])
+            expected.consolidate(filename=filename)
+            data = filename.read_bytes()
+            metadata_size = int.from_bytes(data[-8:], sys.byteorder)
+            metadata = data[-8 - metadata_size : -8].rstrip(b" ")
+            filename.unlink()
+            filename.write_bytes(
+                data[: -8 - metadata_size]
+                + metadata
+                + len(metadata).to_bytes(8, sys.byteorder)
+            )
+            source = TensorDict.from_consolidated(filename)
+            row = source[:1]
+            if new == "copy":
+                row = row.clone()
+            elif new == "longer_key":
+                row = TensorDict({key + 8 * "k": row[key]}, batch_size=[1])
+            expected_row = row.clone()
+            with mock.patch("os.replace", side_effect=PermissionError):
+                saved = row.consolidate(filename=filename)
+            assert_allclose_td(source, expected)
+            for result in (saved, TensorDict.from_consolidated(filename)):
+                assert_allclose_td(result, expected_row)
+                torch.save(result.unlock_(), tmp_path / "td.pt")
+                loaded = torch.load(tmp_path / "td.pt", weights_only=False)
+                assert_allclose_td(loaded, expected_row)
+            filename.unlink()
 
     def test_consolidated_old_file_zero_numel_device(self, tmp_path):
         # #3920: from_consolidated of an older file without tensor bytes keeps
