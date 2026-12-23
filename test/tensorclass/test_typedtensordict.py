@@ -1251,6 +1251,41 @@ class TestTensorDictOps:
         gc.collect()
         assert m_leaf() is None
 
+    @pytest.mark.parametrize("route", ["tensorclass", "load_state_dict"])
+    def test_cache_registered_once(self, route):
+        # #3931: a wrapper registers with its source each time it caches again.
+        # Here only its own cache is erased in between, and the source must not
+        # collect one more weakref to it per round
+        if route == "tensorclass":
+
+            @tensorclass
+            class Source:
+                x: Tensor
+
+            m = _LockMember.from_tensordict(Source(x=torch.zeros(3), batch_size=[3]))
+
+            def step():
+                m.lock_()
+                m.detach()
+                m.unlock_()
+
+        else:
+            m = _LockMember(x=torch.nn.Parameter(torch.zeros(3)), batch_size=[3])
+            module = torch.nn.Module()
+            module.params = TensorDictParams(TensorDict(m=m, batch_size=[3]), lock=True)
+            state = {k: v.clone() for k, v in module.state_dict().items()}
+            assert module.params["m"] is m and m.is_locked
+
+            def step():
+                m.detach()
+                module.load_state_dict(state, assign=True)
+
+        counts = []
+        for _ in range(6):
+            step()
+            counts.append(weakref.getweakrefcount(m))
+        assert counts[-1] == counts[1]
+
     def test_cache_kept_apart_from_source(self):
         # #3931: a wrapper keeps its own cache, apart from its source's and
         # from another wrapper's, and returns the same result while locked

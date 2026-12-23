@@ -616,7 +616,7 @@ _SOURCE_MAY_CHANGE = object()
 
 
 class _ViewRef(weakref.ref):
-    """A weakref to a tensordict, which has no hash: it hashes and compares by its own identity."""
+    """A weakref to a tensordict, which has no hash: its own hash and ``==`` go by identity."""
 
     __slots__ = ()
     __hash__ = object.__hash__
@@ -917,6 +917,8 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
     # Override: self reads its lock from its source, so whatever unlocks the
     # source must erase the lock cache of self (#3931).
     _registers_cache = True
+    # The weakref by which the source lists self, once self had a lock cache
+    _cache_view_ref: _ViewRef | None = None
 
     def _register_cache(self) -> None:
         """Registers self with the tensordict at the bottom of its chain of wrappers.
@@ -924,8 +926,7 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
         ``_cache_while_locked`` calls it when it gives self a lock cache.
         Whichever call erases the cache of that tensordict, such as its
         ``unlock_()``, then erases the cache of self too, and takes self off its
-        ``_cache_views``. Until then, a wrapper whose cache alone is erased is
-        there once more each time that it caches again.
+        ``_cache_views``.
         """
         source = self._source
         while type(source) is not TensorDict and isinstance(source, TypedTensorDict):
@@ -934,7 +935,14 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
         if views is None:
             # setdefault: two threads register their views with the same object
             views = source.__dict__.setdefault("_cache_views", _CacheViews())
-        views.refs.add(_ViewRef(self, views.discard))
+        ref = self._cache_view_ref
+        if ref is None:
+            # One for all registrations, so that the set lists self once, also
+            # where only the cache of self is erased in between
+            ref = _ViewRef(self, views.discard)
+            object.__setattr__(self, "_cache_view_ref", ref)
+        # An old one too: each erase of the source takes it off
+        views.refs.add(ref)
 
     def _decide_holds_lock(self) -> bool:
         """Returns :func:`_source_holds_lock` of the source, and keeps it where it cannot change.
