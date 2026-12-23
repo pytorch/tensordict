@@ -297,6 +297,25 @@ def test_tree_leaves_nontensor_stack(values):
     assert (out == 1).all()
 
 
+def test_nontensor_stack_data_other_values():
+    # #4017: the data of a stack of tuples compiles for other values too. Dynamo
+    # can't decide `is` for two reads of a tuple once it has seen another one.
+    def fn(td):
+        return td.get("s").data, td["a"] + 1
+
+    counter = CompileCounterWithBackend("eager")
+    compiled = torch.compile(fn, backend=counter)
+    graphs = []
+    for value in ((1, 1), (1, 2)):
+        stack = NonTensorStack(NonTensorData(value), NonTensorData(value))
+        td = TensorDict(a=torch.zeros(2), s=stack, batch_size=[2])
+        data, out = compiled(td)
+        assert data == value
+        assert (out == 1).all()
+        graphs.append(counter.frame_count)
+    assert graphs[1] == 2 * graphs[0]
+
+
 def test_where_non_tensor_data():
     # With equal values, NonTensorData.where does not read the condition, and
     # compiles without a graph break. With differing values, it reads the
