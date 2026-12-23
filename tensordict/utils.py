@@ -4883,7 +4883,7 @@ class _ModeManager(_ContextManager):
         # reader gives two modes the same value (None and False)
         self._normalize = normalize
         self._gave_up = False
-        self._open_default: list[None] | _NotCounted = []
+        self._open_default: Any = []  # _NotCounted() after give_up()
         self._warning_what = _THREAD_LOCAL_WARNING.format(what=what, setter=setter)
         _MODE_MANAGERS.append(self)
 
