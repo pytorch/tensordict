@@ -14513,6 +14513,48 @@ class TestInvSoftplus:
         finally:
             torch.set_default_dtype(default_dtype)
 
+    @pytest.mark.parametrize(
+        "dtype, last_finite, first_overflow",
+        [
+            (torch.float16, 11.0859375, 11.09375),
+            (torch.bfloat16, 88.5, 89.0),
+            (torch.float32, 88.72283172607422, 88.72283935546875),
+            (torch.float64, 709.782712893384, 709.7827128933841),
+        ],
+    )
+    def test_large_tensor(self, dtype, last_finite, first_overflow):
+        # #3992: the entries of a tensor whose exp overflows gave inf, with a
+        # nan gradient
+        large = [first_overflow, 1e3, 6e4]
+        values = [-1.0, 0.0, 0.5, 3.0, last_finite, *large, math.inf, math.nan]
+        x = torch.tensor(values, dtype=dtype, requires_grad=True)
+        out = inv_softplus(x)
+        (grad,) = torch.autograd.grad(out.sum(), x)
+        # the other entries are computed as if alone, clamped ones included
+        y = x.detach()[:5].requires_grad_()
+        expected = y.expm1().clamp_min(1e-6).log()
+        (expected_grad,) = torch.autograd.grad(expected.sum(), y)
+        assert torch.equal(out[:5], expected)
+        assert torch.equal(grad[:5], expected_grad)
+        assert torch.equal(out[5:9], x[5:9])
+        assert (grad[5:9] == 1).all()
+        assert out[9].isnan() and grad[9].isnan()
+
+    def test_large_numpy_scalar(self):
+        # #3992: each keeps the precision of its own dtype
+        assert inv_softplus(np.float64(1000.1)) == 1000.1
+        assert inv_softplus(np.float32(100.1)) == np.float32(100.1)
+        assert inv_softplus(np.int64(100)) == 100.0
+
+    @pytest.mark.parametrize("dtype", [torch.bool, torch.int64, torch.uint16])
+    def test_integer_tensor(self, dtype):
+        x = torch.tensor([1, 100], dtype=dtype)
+        expected = inv_softplus(x.to(torch.get_default_dtype()))
+        out = inv_softplus(x)
+        assert out.dtype == torch.get_default_dtype()
+        assert torch.equal(out, expected)
+        assert out.isfinite().all()
+
     @pytest.mark.parametrize("bias", ["100", "1e30"])
     def test_large_scale_mapping(self, bias):
         # #3992: a biased softplus with a large bias returned inf for any input

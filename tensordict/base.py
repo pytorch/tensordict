@@ -4054,7 +4054,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
     # As for torch.Tensor: a NumPy scalar or array on the left of an operator
     # returns NotImplemented instead of converting the tensordict to an array,
     # so that Python calls the reflected operator (gh-3583).
-    __array_priority__ = 1000
+    __array_priority__: Any = 1000
 
     _lazy: bool = False
     _is_locked: bool = False
@@ -11721,7 +11721,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         _last_op_queue.append(_last_op)
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(self, exc_type, exc_val, exc_tb) -> Any:
         # During exit, updates mustn't be made in-place as the source and dest
         # storage location can be identical, resulting in a RuntimeError
         if is_compiling():

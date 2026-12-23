@@ -90,7 +90,14 @@ def inv_softplus(bias: float | torch.Tensor) -> float | torch.Tensor:
             if number >= _EXP_LIMIT[dtype]:
                 # exp(bias) can overflow, and log(exp(bias) - 1) rounds to bias (#3992)
                 return bias.to(dtype).item()
-    out = bias.expm1().clamp_min(1e-6).log()
+            return bias.expm1().clamp_min(1e-6).log().item()
+    if not (bias.is_floating_point() or bias.is_complex()):
+        bias = bias.to(torch.get_default_dtype())
+    # The same for the entries of a tensor. The 0 in their place gives them a
+    # finite log, whose gradient torch.where drops: it would be nan
+    large = bias.expm1().isinf()
+    small = bias.masked_fill(large, 0)
+    out = torch.where(large, bias, small.expm1().clamp_min(1e-6).log())
     if not is_tensor and out.numel() == 1:
         return out.item()
     return out
