@@ -35,7 +35,7 @@ torch.manual_seed(0)
 ```
 
 ```
-<torch._C.Generator object at 0x7f6c86b866d0>
+<torch._C.Generator object at 0x7fea843766f0>
 ```
 
 ## Indexing

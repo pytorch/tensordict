@@ -1797,7 +1797,8 @@ returns.</p></li>
 <dt class="sig sig-object py" id="tensordict.utils.TensorDictFuture.result">
 <span class="sig-name descname"><span class="pre">result</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="headerlink" href="#tensordict.utils.TensorDictFuture.result" title="Link to this definition">#</a></dt>
 <dd><p>Waits for the writes to finish and returns the tensordict.</p>
-<p>If a write failed, raises the first error of the writes.</p>
+<p>All callers receive the same result or the same error, including
+errors while finalizing the save.</p>
 </dd></dl>
 
 </dd></dl>
@@ -2161,7 +2162,7 @@ returns.</p></li>
        "headline": "TensorDictFuture",
        "description": "A dict[str, torch.Tensor] that behaves like one tensor. - TensorDictFuture",
        "url": "/reference/generated/tensordict.utils.TensorDictFuture.html",
-       "articleBody": "TensorDictFuture# class tensordict.utils.TensorDictFuture(futures, resulting_td)# Bases: object A tensordict that is still being written by background threads. memmap(), memmap_(), memmap_like(), save() and consolidate() return one when called with return_early=True and num_threads \u003e 1. Call result() to wait for the writes and get the tensordict. You do not build one yourself. Parameters: futures (list of Future) \u2013 the writes to wait for. resulting_td (TensorDictBase) \u2013 the tensordict that result() returns. Examples \u003e\u003e\u003e import tempfile \u003e\u003e\u003e import torch \u003e\u003e\u003e from tensordict import TensorDict \u003e\u003e\u003e td = TensorDict(a=torch.zeros(3), b=torch.ones(3), batch_size=[3]) \u003e\u003e\u003e with tempfile.TemporaryDirectory() as path: ... future = td.memmap(path, num_threads=2, return_early=True) ... result = future.result() ... print(result.is_memmap(), result[\"b\"].tolist()) True [1.0, 1.0, 1.0] result()# Waits for the writes to finish and returns the tensordict. If a write failed, raises the first error of the writes.",
+       "articleBody": "TensorDictFuture# class tensordict.utils.TensorDictFuture(futures, resulting_td)# Bases: object A tensordict that is still being written by background threads. memmap(), memmap_(), memmap_like(), save() and consolidate() return one when called with return_early=True and num_threads \u003e 1. Call result() to wait for the writes and get the tensordict. You do not build one yourself. Parameters: futures (list of Future) \u2013 the writes to wait for. resulting_td (TensorDictBase) \u2013 the tensordict that result() returns. Examples \u003e\u003e\u003e import tempfile \u003e\u003e\u003e import torch \u003e\u003e\u003e from tensordict import TensorDict \u003e\u003e\u003e td = TensorDict(a=torch.zeros(3), b=torch.ones(3), batch_size=[3]) \u003e\u003e\u003e with tempfile.TemporaryDirectory() as path: ... future = td.memmap(path, num_threads=2, return_early=True) ... result = future.result() ... print(result.is_memmap(), result[\"b\"].tolist()) True [1.0, 1.0, 1.0] result()# Waits for the writes to finish and returns the tensordict. All callers receive the same result or the same error, including errors while finalizing the save.",
        "author": {
          "@type": "Organization",
          "name": "PyTorch Contributors",
