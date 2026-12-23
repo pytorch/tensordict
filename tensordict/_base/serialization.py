@@ -2057,10 +2057,10 @@ class _Serialization:
                 # re-raise the first error of the workers
                 for future in futures:
                     future.result()
-                _complete_save(self, prefix, save)
+                _complete_save(save)
                 return result
             future = TensorDictFuture(futures, result)
-            future._on_result = lambda: _complete_save(self, prefix, save)
+            future._on_result = lambda: _complete_save(save)
             return future
         result, save = _memmap_top_level(
             self,
@@ -2074,7 +2074,7 @@ class _Serialization:
             existsok=existsok,
             robust_key=robust_key,
         )
-        _complete_save(self, prefix, save)
+        _complete_save(save)
         return _td_method(result, "lock_")()
 
     def save(
@@ -2411,10 +2411,10 @@ class _Serialization:
                 # re-raise the first error of the workers
                 for future in futures:
                     future.result()
-                _complete_save(self, prefix, save)
+                _complete_save(save)
                 return result
             future = TensorDictFuture(futures, result)
-            future._on_result = lambda: _complete_save(self, prefix, save)
+            future._on_result = lambda: _complete_save(save)
             return future
 
         result, save = _memmap_top_level(
@@ -2429,7 +2429,7 @@ class _Serialization:
             existsok=existsok,
             robust_key=robust_key,
         )
-        _complete_save(self, prefix, save)
+        _complete_save(save)
         return _td_method(result, "lock_")()
 
     def memmap_like(
@@ -2597,10 +2597,10 @@ class _Serialization:
                 # re-raise the first error of the workers
                 for future in futures:
                     future.result()
-                _complete_save(input, prefix, save)
+                _complete_save(save)
                 return result
             future = TensorDictFuture(futures, result)
-            future._on_result = lambda: _complete_save(input, prefix, save)
+            future._on_result = lambda: _complete_save(save)
             return future
 
         input = _td_method(self, "apply")(
@@ -2618,7 +2618,7 @@ class _Serialization:
             existsok=existsok,
             robust_key=robust_key,
         )
-        _complete_save(input, prefix, save)
+        _complete_save(save)
         return _td_method(result, "lock_")()
 
     def _wrap_archive_result(self, result: TensorDictBase) -> TensorDictBase:

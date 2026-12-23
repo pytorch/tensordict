@@ -941,6 +941,23 @@ class TestTensorDictOps:
         assert set(_collection_types(loaded).values()) == {TensorDict}
         assert type(loaded) is TensorDict
 
+    def test_memmap_tensorclass_source_over_longer_lazy_stack(self, tmp_path):
+        # #4002: a save over a longer lazy stack wrote its id among the fields
+        # of the tensorclass that the wrapper is over, and did not load back
+        @tensorclass
+        class Source:
+            x: object
+
+        class Wrapper(TypedTensorDict):
+            x: object
+
+        for n in (3, 2):
+            stack = lazy_stack([TensorDict(a=torch.tensor(i)) for i in range(n)])
+            source = Source(x=stack, batch_size=[])
+            Wrapper.from_tensordict(source, check=False).memmap(tmp_path)
+        loaded = TensorDict.load_memmap(tmp_path)
+        assert loaded.x["a"].tolist() == [0, 1]
+
     def test_lock_reaches_nested_typed_issue(self):
         # #3858: a parent's lock_() left a nested TypedTensorDict writable,
         # so a pickle after consolidate() returned the old values
