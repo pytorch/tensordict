@@ -114,6 +114,11 @@ atoms gives one vector for each molecule:
   >>> embed(batch["pos"]).mean(dim=1).shape
   torch.Size([4, 8])
 
+You can't train through this mean: in PyTorch 2.11 to 2.16, the backward pass
+of a ``sum`` or ``mean`` with a ``dim`` raises for a jagged nested tensor. To
+train a model that pools over the atoms, pack them instead, as in
+:ref:`cookbook-packed-samples`.
+
 A function that reads such a TensorDict compiles with :func:`torch.compile`.
 After the first call, a batch with other lengths recompiles once with a
 dynamic ragged dimension, and the next ones reuse that graph:
@@ -303,8 +308,8 @@ Which layout to use
        ``consolidate``, pickle, :func:`torch.compile`, and the PyTorch ops
        that support nested tensors. Not ``torch.stack``, ``memmap`` or
        ``save``.
-     - The default for a model that reads per-sample sets or sequences,
-       such as attention over atoms or tokens.
+     - Attention and layers that act on each atom or token, and inference.
+       A ``sum`` or ``mean`` over the atoms has no backward pass.
    * - Lazy stack
      - The samples as they are
      - Different keys and shapes in one batch, writes into each sample.
@@ -320,8 +325,8 @@ Which layout to use
      - The values and the offsets
      - Plain tensors: every op, ``memmap`` and ``save``; segment
        operations with ``index_add_`` or ``scatter_reduce``.
-     - Variable-length attention kernels, scatter-style pooling, and
-       saving.
+     - The default for a model that pools over the atoms or passes values
+       between them. Also variable-length attention kernels, and saving.
    * - PyG's ``Batch``
      - The values, plus ``batch`` and ``ptr``
      - PyG's message-passing layers. ``Batch.from_data_list`` shifts the
@@ -336,6 +341,9 @@ Limits of jagged nested tensors
   holds jagged nested tensors has one batch dimension: ``reshape`` and
   ``view`` of the batch raise.
 - :func:`torch.stack` raises. Use :func:`~tensordict.lazy_stack`.
+- The backward pass of a ``sum`` or ``mean`` with a ``dim`` raises (PyTorch
+  2.11 to 2.16). That of attention, ``amax``, softmax, and elementwise
+  operations works.
 - ``memmap`` and ``save`` raise. Save the packed values and offsets, as
   above, or convert to the ``torch.strided`` layout.
 - Writing a sample of another length in place, as in

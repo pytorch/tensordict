@@ -247,8 +247,8 @@ and padding):
   >>> atoms.batch_size, atoms.molecule
   (torch.Size([10]), tensor([0, 0, 0, 1, 1, 1, 1, 1, 2, 2]))
 
-``index_add`` sums over the atoms of each molecule. To give a result of each
-molecule back to its atoms, index it with ``atoms.molecule``:
+``index_add`` sums over the atoms of each molecule, and ``index_select`` gives
+a result of each molecule back to its atoms. Both have a backward pass:
 
   >>> def center_of_mass(atoms, n_molecules):
   ...     mass = atoms.mass.new_zeros(n_molecules).index_add(0, atoms.molecule, atoms.mass)
@@ -258,7 +258,7 @@ molecule back to its atoms, index it with ``atoms.molecule``:
   >>> center = center_of_mass(atoms, len(molecules))
   >>> center.shape
   torch.Size([3, 3])
-  >>> atoms.pos = atoms.pos - center[atoms.molecule]
+  >>> atoms.pos = atoms.pos - center.index_select(0, atoms.molecule)
 
 Keep what a molecule has once, such as its energy or its box, in a second
 tensorclass with one row per molecule. A mask over the molecules then also
