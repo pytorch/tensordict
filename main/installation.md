@@ -15,10 +15,12 @@ python -c "import tensordict; print(tensordict.__version__)"
 
 ## Requirements
 
-tensordict is pure Python: it has no compiled extension. Each change is
-tested with PyTorch 2.11, the latest PyTorch release, and PyTorch nightly, on
-Python 3.10 to 3.15 and the free-threaded 3.14t and 3.15t.
-[Thread safety and free-threaded Python](thread_safety.html#thread-safety) says what is safe from several threads.
+tensordict is pure Python: it has no compiled extension. A release is not tied
+to one PyTorch version: use the latest tensordict with PyTorch 2.11 or later.
+(Releases 0.2 to 0.14 had compiled code, and some of them needed the newest
+PyTorch.) Each change is tested with PyTorch 2.11, the latest PyTorch release,
+and PyTorch nightly, on Python 3.10 to 3.15 and the free-threaded 3.14t and
+3.15t. [Thread safety and free-threaded Python](thread_safety.html#thread-safety) says what is safe from several threads.
 
 If PyTorch is not installed, `pip` installs the default build from PyPI
 with tensordict. If you need a specific build, for example for CUDA or for a
@@ -135,10 +137,10 @@ uv pip install -e . --prerelease=allow -f "https://download.pytorch.org/whl/nigh
 
 ## tensordict and TorchRL versions
 
-Each [TorchRL](https://github.com/pytorch/rl) release requires the
-tensordict release with the same minor version. For example, TorchRL 0.14
-requires tensordict 0.14, and does not accept 0.15. The nightly package
-`torchrl-nightly` requires `tensordict-nightly`.
+This section is only for users of TorchRL. Each [TorchRL](https://github.com/pytorch/rl) release requires the tensordict release with
+the same minor version. For example, TorchRL 0.15 requires tensordict 0.15, and
+does not accept 0.16. The nightly package `torchrl-nightly` requires
+`tensordict-nightly`.
 
 To get a matching pair, install TorchRL and let `pip` choose tensordict:
 
