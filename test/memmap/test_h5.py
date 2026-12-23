@@ -4255,6 +4255,18 @@ class TestH5Indexing:
         assert h5td["n", "s"] == b"text"
         h5td.close()
 
+    @pytest.mark.parametrize(
+        "values", [("row 0", "row 1", "row 2"), (0.5, 1.5, 2.5)], ids=["str", "float"]
+    )
+    def test_to_h5_shared_non_tensor_stack(self, tmp_path, values):
+        # #4017: the first value was written into every row
+        td = TensorDict(s=NonTensorStack(*values), batch_size=[3]).share_memory_()
+        for i in range(10):
+            td.to_h5(tmp_path / f"{i}.h5").close()
+            saved = PersistentTensorDict.from_h5(tmp_path / f"{i}.h5")
+            assert saved["s"] == list(values)
+            saved.close()
+
     def test_set_requires_grad_raises(self, data):
         # #3731: a value whose leaves require gradients is still refused
         _, h5td = data

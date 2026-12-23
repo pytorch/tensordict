@@ -75,6 +75,7 @@ from tensordict.memmap import MemoryMappedTensor
 from tensordict.nn import TensorDictParams
 from tensordict.tensorclass import MetaData, NonTensorData, NonTensorStack
 from tensordict.utils import (
+    _cast_scalar,
     _getitem_batch_size,
     _LOCK_ERROR,
     _NUMPY_TO_TORCH_DTYPE_DICT,
@@ -9045,6 +9046,109 @@ print("done")
         td.set_at_("c", 7.5, index)
         expected_c[index] = 7.5
         assert (td["c"] == expected_c).all()
+
+    @pytest.mark.parametrize("value", [2, 1.5, True])
+    @pytest.mark.parametrize("tracing", [False, True])
+    def test_python_scalar_cast_cuda_leaf_no_copy(self, value, tracing, monkeypatch):
+        # #3637: a number for a CUDA entry is cast on the CPU and filled on the
+        # device: a copy to the device waits for the GPU. The entry is a fake
+        # tensor, so that this runs without a GPU. torch.jit.trace records the
+        # same graph as before (the newest torch has none: patch the test for it)
+        monkeypatch.setattr(tensordict._indexing, "_is_jit_tracing", lambda: tracing)
+        ops = []
+
+        class RecordOps(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                ops.append(str(func))
+                return func(*args, **(kwargs or {}))
+
+        with FakeTensorMode():
+            leaf = torch.empty(3, 2, dtype=torch.long, device="cuda")
+            with RecordOps():
+                cast = _cast_scalar(value, leaf)
+        assert cast.device.type == "cuda"
+        assert cast.dtype == torch.long
+        assert cast.shape == ()
+        assert ("aten.full.default" in ops) is not tracing
+        # with a GPU, the copy that torch.tensor makes is not recorded
+        assert tracing or not any("copy" in op for op in ops)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.parametrize("write", ["setitem", "set_at_"])
+    @pytest.mark.parametrize("index", [1, slice(0, 2), torch.tensor([0, 2])])
+    def test_setitem_python_scalar_cuda_no_sync(self, index, write):
+        # #3637: the number was copied to the device once per entry, and each
+        # copy waited for the GPU
+        if isinstance(index, torch.Tensor):
+            index = index.cuda()
+        td = TensorDict(
+            a=torch.ones(3, 2),
+            b=torch.ones(3, dtype=torch.long),
+            n={"c": torch.ones(3, 1, dtype=torch.bool)},
+            batch_size=[3],
+            device="cuda",
+        )
+        torch.cuda.synchronize()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            torch.cuda.set_sync_debug_mode("warn")
+            try:
+                if write == "setitem":
+                    td[index] = 0
+                else:
+                    for key in ("a", "b", ("n", "c")):
+                        td.set_at_(key, 0, index)
+            finally:
+                torch.cuda.set_sync_debug_mode(0)
+        assert not [w for w in caught if "called a synchronizing" in str(w.message)]
+        for leaf in td.values(True, True):
+            expected = torch.ones_like(leaf, device="cpu")
+            expected[index.cpu() if isinstance(index, torch.Tensor) else index] = 0
+            assert torch.equal(leaf.cpu(), expected)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.parametrize(
+        "dtype",
+        [
+            torch.bool,
+            torch.uint8,
+            torch.int64,
+            torch.uint64,
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.float64,
+            torch.complex64,
+            torch.float8_e4m3fn,
+        ],
+    )
+    def test_python_scalar_cast_cuda_matches_torch(self, dtype):
+        # #3637: the same bits, or the same error, as torch.tensor on the device
+        def cast(fn, value):
+            try:
+                result = fn(value)
+            except (RuntimeError, ValueError, OverflowError, TypeError) as err:
+                return type(err), str(err)
+            assert result.device == leaf.device
+            assert result.dtype == dtype
+            return bytes(result.cpu()[None].view(torch.uint8).tolist())
+
+        leaf = torch.zeros(3, 2, dtype=dtype, device="cuda")
+        values = [0, -1, 300, 2**63 - 1, 2**64 - 1, 2**70, True, 1 + 2j]
+        values += [-0.0, 0.1, 1.5, 65520.0, 1e39, float("nan"), -float("inf")]
+        for value in values:
+            assert cast(lambda v: _cast_scalar(v, leaf), value) == cast(
+                lambda v: torch.tensor(v, dtype=dtype, device="cuda"), value
+            ), value
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_setitem_python_scalar_cuda_expanded_entry(self):
+        # #3637: the write stays the write of a 0-dim tensor, which torch
+        # refuses where the elements of the entry share memory
+        td = TensorDict(a=torch.ones(3, 1, device="cuda").expand(3, 2), batch_size=[3])
+        with pytest.raises(RuntimeError, match="more than one element"):
+            td[1] = 0
+        assert (td["a"] == 1).all()
 
     @pytest.mark.parametrize("write", ["setitem", "sub_setitem", "mask"])
     def test_setitem_tensorclass_value(self, write):

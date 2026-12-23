@@ -765,6 +765,13 @@ def _jagged_cat(tensors: Sequence[Tensor]) -> Tensor | None:
 def _cast_scalar(value, tensor):
     """Return a Python scalar ``value`` as torch writes it into ``tensor``: in its dtype and on its device."""
     if isinstance(value, Number) and isinstance(tensor, Tensor):
+        # is_cuda first: a compiled write to another device then reads no new
+        # global, and gets no new guard
+        if tensor.is_cuda and not is_compiling() and not _indexing._is_jit_tracing():
+            # Cast on the CPU and fill the result on the device: the copy that
+            # torch.tensor makes to a CUDA device waits for the GPU (#3637)
+            value = torch.tensor(value, dtype=tensor.dtype, device="cpu").item()
+            return torch.full((), value, dtype=tensor.dtype, device=tensor.device)
         return torch.tensor(value, dtype=tensor.dtype, device=tensor.device)
     return value
 
