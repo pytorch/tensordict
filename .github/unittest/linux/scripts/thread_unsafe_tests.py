@@ -79,6 +79,7 @@ THREAD_UNSAFE_TESTS = (
             # They call the setters through a parametrized switch or a helper
             # of TestInteractionType, and check the warnings of the modes
             "test/nn/test_nn.py::TestInteractionType::test_block_nested_in_itself_in_one_thread_does_not_warn",
+            "test/nn/test_nn.py::TestInteractionType::test_block_shared_by_threads_leaves_nothing_open_threads",
             "test/nn/test_nn.py::TestInteractionType::test_default_block_ends_after_thread_local_block_stops_warnings_threads",
             "test/nn/test_nn.py::TestInteractionType::test_default_block_ends_after_thread_local_block_threads",
             "test/nn/test_nn.py::TestInteractionType::test_default_block_ends_inside_thread_local_block_stops_warnings_threads",
