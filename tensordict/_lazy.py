@@ -103,12 +103,14 @@ from tensordict.persistent import PersistentTensorDict
 from tensordict.utils import (
     _add_batch_dim,
     _as_context_manager,
+    _assume_constant_result,
     _cache_while_locked,
     _canonicalize_tensor,
     _cast_scalar,
     _check_is_flatten,
     _check_is_unflatten,
     _convert_list_to_stack,
+    _disable_compile,
     _erase_cache_first,
     _GENERIC_NESTED_ERR,
     _infer_size_impl,
@@ -142,7 +144,7 @@ from tensordict.utils import (
     NestedKey,
 )
 from torch import Tensor
-from torch.compiler import assume_constant_result, is_compiling, is_dynamo_compiling
+from torch.compiler import is_compiling, is_dynamo_compiling
 from torch.nn.utils.rnn import pad_sequence
 
 if TYPE_CHECKING:
@@ -397,7 +399,7 @@ class _LazyStackedTensorDictKeysView(_TensorDictKeysView):
             yield key if prefix is None else full_key
 
 
-@assume_constant_result
+@_assume_constant_result
 def _promote_dtypes(dtypes: tuple[torch.dtype, ...]) -> torch.dtype | None:
     # torch.compile takes the result as a constant and does not trace the try
     try:
@@ -6431,7 +6433,7 @@ class LazyStackedTensorDict(TensorDictBase):
         ]
         return _lock_parents_weakrefs
 
-    @torch.compiler.disable
+    @_disable_compile
     def _lock_parents_weakrefs_eager(self):
         """Returns ``_lock_parents_weakrefs`` outside of ``torch.compile``."""
         return self._lock_parents_weakrefs
