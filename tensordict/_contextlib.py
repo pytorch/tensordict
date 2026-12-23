@@ -533,6 +533,7 @@ def _reverse_to(self, args, kwargs, out):
     """
     if out is None:
         return self
+    from tensordict._archive import _td_method
     from tensordict.base import _is_tensor_collection, _warn_read_only
     from tensordict.tensorclass import TensorAttrs
 
@@ -562,7 +563,7 @@ def _reverse_to(self, args, kwargs, out):
     if args and _is_tensor_collection(type(args[0])):
         restore_dtype = any(
             attrs.tgt_dtype is not None
-            for attrs in args[0].values(
+            for attrs in _td_method(args[0], "values")(
                 True, True, is_leaf=lambda cls: issubclass(cls, TensorAttrs)
             )
         )

@@ -1978,7 +1978,8 @@ def _nested_nodes(td: TensorDictBase) -> Iterator[TensorCollection]:
     ``values`` walk above, which goes below lazy stacks.
     """
     if type(td) is not _TENSORDICT_TYPE:
-        yield from td.values(True, True, is_leaf=_is_tensor_collection)  # ty: ignore[invalid-yield]  # this is_leaf yields collections only
+        values = _td_method(td, "values")
+        yield from values(True, True, is_leaf=_is_tensor_collection)  # ty: ignore[invalid-yield]  # this is_leaf yields collections only
         return
     for value in td._tensordict.values():
         if not _is_tensor_collection(type(value)):
@@ -2458,7 +2459,8 @@ def _set_at_casts(td: TensorDictBase, value: Any) -> bool:
 def _members_hold_leaf(members: list[TensorDictBase]) -> bool:
     """Whether a member of a lazy stack holds a leaf, counting non-tensor data and the members of the lazy stacks it holds (#2807)."""
     for member in members:
-        for _ in member.values(True, True, is_leaf=_NESTED_TENSORS_AS_LISTS_NONTENSOR):
+        values = _td_method(member, "values")
+        for _ in values(True, True, is_leaf=_NESTED_TENSORS_AS_LISTS_NONTENSOR):
             return True
     return False
 
@@ -3373,7 +3375,7 @@ def _reads_copies_under(td: TensorDictBase, keys: list) -> bool:
                 return True
             if copies is None:
                 continue
-        for value in node.values():
+        for value in _td_method(node, "values")():
             if type(value) is not Tensor:
                 named.append(value)
     return False

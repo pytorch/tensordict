@@ -605,10 +605,18 @@ The flags are:
 
 ``shadow``
   Allows field names that are members of a tensorclass, for example
-  ``batch_size``, ``device``, ``names``, ``sum``, ``keys``, ``get``, or
-  ``to_dict``. Without this flag, such a name raises ``AttributeError`` when
-  the class is defined. A field named ``data`` or ``fields`` is allowed
-  without the flag, and it replaces the member of that name.
+  ``batch_size``, ``device``, ``names``, ``keys``, ``get``, or ``to_dict``.
+  Without this flag, such a name raises ``AttributeError`` when the class is
+  defined. These names need no flag:
+
+  - ``data`` and ``fields``, which replace the member of that name;
+  - the methods that are likely field names: ``ceil``, ``chunk``, ``exp``,
+    ``floor``, ``frac``, ``gather``, ``load``, ``log``, ``max``, ``maximum``,
+    ``mean``, ``min``, ``minimum``, ``mod``, ``norm``, ``pack``, ``pad``,
+    ``reciprocal``, ``round``, ``scatter``, ``sign``, ``size``, ``std``,
+    ``sum``, ``type``, ``values``, ``var``, and ``view``. The field hides the
+    method: ``x.mean`` is the field, and ``TensorClass.mean(x)`` calls the
+    method.
 
 ``skip_post_init_on_rebuild``
   ``__post_init__`` runs only on the data that comes in (the generated

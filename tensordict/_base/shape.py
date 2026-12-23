@@ -22,6 +22,7 @@ from typing import Callable, List, overload, Sequence, TYPE_CHECKING
 
 import numpy as np
 import torch
+from tensordict._archive import _td_method
 from tensordict._nestedkey import NestedKey
 from tensordict._tensorcollection import TensorCollection
 from tensordict._unbatched import _unbatched_with_batch_size
@@ -1973,7 +1974,7 @@ class _ShapeOps:
                 return torch.gather(leaf, dim_corrected, expand_index(leaf.shape))
 
             def nested_fn(nested):
-                nested.gather(
+                _td_method(nested, "gather")(
                     dim_corrected, expand_index(nested.batch_size), inplace=True
                 )
 

@@ -38,6 +38,7 @@ from typing import (
 
 import numpy as np
 import torch
+from tensordict._archive import _td_method
 from tensordict._deprecation import deprecated, warn_deprecated
 from tensordict._indexing import (
     _advanced_ndim,
@@ -906,7 +907,7 @@ def _where_split_differs(td: TensorDictBase, ndim: int) -> bool:
             if _where_split_differs(member, ndim - 1):
                 return True
         return False
-    for value in td.values():
+    for value in _td_method(td, "values")():
         if isinstance(value, Tensor):
             if value.ndim != ndim:
                 return True

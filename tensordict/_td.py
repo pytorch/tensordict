@@ -1129,7 +1129,12 @@ class TensorDict(TensorDictBase):
         batch_dims = self.batch_dims
 
         def _view(tensor):
-            return tensor.view((*shape, *tensor.shape[batch_dims:]))
+            view = (
+                tensor.view
+                if isinstance(tensor, Tensor)
+                else _td_method(tensor, "view")
+            )
+            return view((*shape, *tensor.shape[batch_dims:]))
 
         result = self._fast_apply(
             _view, batch_size=shape, call_on_nested=True, propagate_lock=True
@@ -1227,7 +1232,7 @@ class TensorDict(TensorDictBase):
                     return tensor.tensordicts[0]
                 shape = (*batch_size, *tensor.shape[batch_dims:])
                 if shape or not isinstance(tensor, Tensor):
-                    return tensor.view(*shape)
+                    return _td_method(tensor, "view")(*shape)
                 # tensor.view() raises for an empty shape (#3647). Unless every
                 # entry is a strided, non-nested tensor or a TensorDict, the
                 # call keeps raising: the lazy stack shortcut above can leave

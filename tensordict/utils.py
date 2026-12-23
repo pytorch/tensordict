@@ -3006,11 +3006,12 @@ def _set_max_batch_size(
     source: T, batch_dims: int | None = None, keep_compliant_size: bool = False
 ):
     """Updates a tensordict with its maximum batch size."""
+    from tensordict._archive import _td_method
     from tensordict.base import _is_tensor_collection
 
     tensor_data = [
         val
-        for val in source.values()
+        for val in _td_method(source, "values")()
         if not _is_unbatched(val) and not (_pass_through(val) and not val.batch_size)
     ]
 

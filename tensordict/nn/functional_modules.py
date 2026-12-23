@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 import torch
 import torch.utils._pytree
+from tensordict._archive import _td_method
 from tensordict._deprecation import deprecated, warn_deprecated_env_var
 from tensordict._lazy import LazyStackedTensorDict
 from tensordict._pytree import PYTREE_REGISTERED_LAZY_TDS, PYTREE_REGISTERED_TDS
@@ -125,12 +126,12 @@ if not _strtobool(os.getenv("PYTORCH_TENSORDICT_IMPORT_VMAP", "False")):
     def _vmap_dim(arg: Any) -> int:
         if _is_unbatched(arg):
             return len(arg.batch_size)
-        return arg.dim()
+        return _td_method(arg, "dim")()
 
     def _vmap_size(arg: Any, dim: int) -> int:
         if _is_unbatched(arg):
             return arg.batch_size[dim]
-        return arg.size(dim)
+        return _td_method(arg, "size")(dim)
 
     def _validate_tensordict_vmap_batch_size(
         flat_in_dims: list[int | None], flat_args: list[Any]
@@ -203,7 +204,11 @@ please use None as the respective in_dim"""
                 # but tensors have dims). This occurs when tree_unflatten
                 # creates a TD from transformed tensors (e.g. jacrev basis).
                 # Infer batch_size from contained tensor shapes.
-                td_shapes = [v.shape for v in arg.values() if isinstance(v, Tensor)]
+                td_shapes = [
+                    v.shape
+                    for v in _td_method(arg, "values")()
+                    if isinstance(v, Tensor)
+                ]
                 needed_dims = (in_dim + 1) if in_dim >= 0 else (-in_dim)
                 if td_shapes:
                     td_min_dims = min(len(s) for s in td_shapes)
@@ -277,7 +282,7 @@ of dimensionality {_vmap_dim(arg)} so expected in_dim to satisfy
         # would stack every leaf
         if type(td) is LazyStackedTensorDict:
             return any(_batched_at(member, vmap_level) for member in td.tensordicts)
-        for value in td.values():
+        for value in _td_method(td, "values")():
             if isinstance(value, Tensor):
                 if torch._C._functorch.maybe_get_level(value) >= vmap_level:
                     return True
