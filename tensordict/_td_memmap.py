@@ -102,6 +102,10 @@ def _memmap_top_level(td, prefix, **kwargs):
 
     Pass the save to :func:`_complete_save` once the files are written.
     """
+    # Worker writes and deferred completion must use the same directory, even
+    # if the working directory changes after the caller starts the save.
+    if prefix is not None:
+        prefix = Path(prefix).absolute()
     track_inplace = bool(kwargs.get("inplace")) and kwargs.get("executor") is not None
     save = (
         _TopLevelSave(track_inplace=track_inplace)
