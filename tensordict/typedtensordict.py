@@ -623,22 +623,6 @@ class _ViewRef(weakref.ref):
     __eq__ = object.__eq__
 
 
-class _CacheViews:
-    """The views over a tensordict that hold a lock cache: ``refs``, a set of ``_ViewRef``.
-
-    An object around the set, not the set itself: torch.compile reads the
-    values in the ``__dict__`` of a tensordict, and cannot hash a ``_ViewRef``.
-    """
-
-    __slots__ = ("refs", "discard")
-
-    def __init__(self):
-        self.refs = set()
-        # The callback of each _ViewRef: it takes a freed view off the set. A
-        # method of the set, so it runs no Python code and cannot raise
-        self.discard = self.refs.discard
-
-
 class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDictMeta):
     """A :class:`~tensordict.TensorDictBase` subclass whose fields are declared as class annotations.
 
@@ -933,16 +917,17 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
             source = source._source
         views = source._cache_views
         if views is None:
-            # setdefault: two threads register their views with the same object
-            views = source.__dict__.setdefault("_cache_views", _CacheViews())
+            # setdefault: two threads register their views in the same set
+            views = source.__dict__.setdefault("_cache_views", set())
         ref = self._cache_view_ref
         if ref is None:
             # One for all registrations, so that the set lists self once, also
-            # where only the cache of self is erased in between
+            # where only the cache of self is erased in between. Its callback
+            # takes a freed self off the set, and runs no Python code
             ref = _ViewRef(self, views.discard)
             object.__setattr__(self, "_cache_view_ref", ref)
         # An old one too: each erase of the source takes it off
-        views.refs.add(ref)
+        views.add(ref)
 
     def _decide_holds_lock(self) -> bool:
         """Returns :func:`_source_holds_lock` of the source, and keeps it where it cannot change.

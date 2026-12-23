@@ -6259,6 +6259,35 @@ class TestGuardCount:
             assert not src.is_locked
         assert cnt.frame_count == 1
 
+    def test_unlock_mixed_cached_typed_wrappers(self):
+        # #3931: a compiled unlock_() must not compile again for each mix of
+        # nested tensordicts that a TypedTensorDict has cached over or not.
+        # torch 2.11 does that for their own lock caches too, so compare with those
+        def fn(td):
+            return td.unlock_()["n0", "a"] + 1
+
+        def frame_count(typed):
+            torch._dynamo.reset()
+            cnt = CompileCounterWithBackend("eager")
+            compiled = torch.compile(fn, backend=cnt, fullgraph=True)
+            for mix in ((True, True), (True, False), (False, True), (False, False)):
+                td = TensorDict(
+                    {
+                        f"n{i}": TensorDict(a=torch.zeros(3), b=torch.zeros(3))
+                        for i in range(2)
+                    }
+                ).lock_()
+                readers = [td["n0"], td["n1"]]
+                if typed:
+                    readers = [_TTDState.from_tensordict(n) for n in readers]
+                for reader, cached in zip(readers, mix):
+                    if cached:
+                        reader.detach()
+                assert (compiled(td) == 1).all()
+            return cnt.frame_count
+
+        assert frame_count(typed=True) <= frame_count(typed=False)
+
     def test_getitem_str_key_guards(self):
         """``td["k"]`` guards little more than reading the entry from the dict."""
 

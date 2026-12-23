@@ -5689,28 +5689,26 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
     # defines the method: see TypedTensorDict._register_cache
     _registers_cache = False
     _register_cache: Callable[[], None]
-    # The views over self that hold a lock cache: a _CacheViews, once one did
-    _cache_views: Any = None
+    # Weakrefs to the views over self that hold a lock cache, once one did
+    _cache_views: set[weakref.ref] | None = None
 
     def _erase_cache(self):
         self._cache = None
         # The views over self keep a cache of their own: erase it too, also
-        # when another call than theirs unlocks self (#3931). Eager only:
-        # Dynamo cannot hash the weakrefs, which would break the graph, and
-        # compiled reads skip the cache.
-        # A literal key: a module constant adds a guard to every compiled unlock
-        if "_cache_views" in self.__dict__ and not is_dynamo_compiling():
-            refs = self._cache_views.refs
-            if refs:
-                # A snapshot: other threads may register views meanwhile
-                for ref in [*refs]:
-                    # Before the erase: a view that caches again registers again
-                    refs.discard(ref)
-                    view = ref()
-                    if view is not None:
-                        # Not through view.__dict__: on CPython 3.11 and 3.12,
-                        # reading it slows down the next use of the view
-                        object.__setattr__(view, "_cache", None)
+        # when another call than theirs unlocks self (#3931). Eager only, and
+        # tested first: a compiled unlock_() would guard on _cache_views, and
+        # Dynamo cannot hash the weakrefs. Compiled reads skip the cache
+        if not is_dynamo_compiling() and self._cache_views:
+            views = self._cache_views
+            # A snapshot: other threads may register views meanwhile
+            for ref in [*views]:
+                # Before the erase: a view that caches again registers again
+                views.discard(ref)
+                view = ref()
+                if view is not None:
+                    # Not through view.__dict__: on CPython 3.11 and 3.12,
+                    # reading it slows down the next use of the view
+                    object.__setattr__(view, "_cache", None)
 
     def _erase_cache_and_parents(self) -> None:
         """Erases the lock cache of this tensordict and of the locked tensordicts that hold it.
