@@ -113,6 +113,10 @@ Choose by need
 - If you stack items of different shapes, use
   :func:`~tensordict.lazy_stack`, which returns a
   :class:`~tensordict.LazyStackedTensorDict`. See :ref:`stacking`.
+- If you compute on samples of different sizes, such as molecules, meshes, or
+  graphs, pack them into one :class:`~tensordict.TensorClass`, with a field
+  that says which sample each item belongs to (:ref:`cookbook-packed-samples`).
+  :ref:`variable-size-batches` shows the other layouts.
 - If your dataset is larger than the memory and is on a local disk, save a
   ``TensorDict`` with :meth:`~tensordict.TensorDict.memmap_` and load it with
   :meth:`~tensordict.TensorDict.load_memmap`. Its entries are then
