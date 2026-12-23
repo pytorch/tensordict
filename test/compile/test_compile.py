@@ -4610,6 +4610,71 @@ class TestExport:
         assert out.get("s").batch_size == torch.Size([4])
         assert out.get_non_tensor("s") == "a string"
 
+    @pytest.mark.parametrize(
+        "write,tensorclass_rows",
+        [
+            (lambda stack: stack.__setitem__([0, 2], stack[[2, 0]]), False),
+            (lambda stack: stack.__setitem__([0, 1, 2], stack[[2, 0, 1]]), False),
+            (lambda stack: stack.__setitem__(slice(1, None), stack[:-1]), False),
+            (lambda stack: stack.update_at_(stack[[2, 0]], [0, 2]), False),
+            (lambda stack: stack.copy_(stack[[2, 1, 0]]), True),
+        ],
+        ids=["swap", "permute", "shift", "update_at_", "copy_"],
+    )
+    def test_export_lazy_stack_write_own_rows(self, write, tensorclass_rows):
+        # #4009: the exported write read rows that it had already overwritten.
+        # Not with strict=True, which cannot trace a list index of a lazy stack
+        class Row(TensorClass):
+            a: torch.Tensor
+
+        row_cls = Row if tensorclass_rows else TensorDict
+
+        class Mod(torch.nn.Module):
+            def forward(self, x):
+                stack = lazy_stack([row_cls(a=row.clone()) for row in x.unbind(0)])
+                write(stack)
+                return stack.get("a")
+
+        x = torch.arange(3.0).view(3, 1)
+        ep = torch.export.export(Mod(), (x,), strict=False)
+        torch.testing.assert_close(ep.module()(x), Mod()(x), rtol=0, atol=0)
+
+    def test_export_lazy_stack_write_other_rows(self):
+        # #4009: a value that shares no memory with the stack is not copied, so
+        # that an entry that is new in the stack still shares memory with it
+        class Mod(torch.nn.Module):
+            def forward(self, x):
+                stack = lazy_stack([TensorDict(a=row.clone()) for row in x.unbind(0)])
+                other = TensorDict(a=x + 1, b=x + 2, batch_size=[3])
+                stack[:] = other
+                other["b"].add_(10)
+                return stack["b"]
+
+        x = torch.arange(3.0).view(3, 1)
+        ep = torch.export.export(Mod(), (x,), strict=False)
+        torch.testing.assert_close(ep.module()(x), Mod()(x), rtol=0, atol=0)
+
+    @pytest.mark.parametrize("own_rows", [False, True])
+    def test_export_lazy_stack_write_vmap(self, own_rows):
+        # #4009: in torch.vmap, the storage of a tensor is read from the tensor
+        # that it wraps. Eager code raises there, so a loop gives the result
+        def write(x):
+            stack = lazy_stack([TensorDict(a=row.clone()) for row in x.unbind(0)])
+            if own_rows:
+                stack[[0, 2]] = stack[[2, 0]]
+            else:
+                stack[[0, 2]] = TensorDict(a=x[:2] * 2, batch_size=[2])
+            return stack["a"]
+
+        class Mod(torch.nn.Module):
+            def forward(self, x):
+                return torch.vmap(lambda shift: write(x + shift))(torch.arange(2.0))
+
+        x = torch.arange(3.0).view(3, 1)
+        ep = torch.export.export(Mod(), (x,), strict=False)
+        expected = torch.stack([write(x + shift) for shift in range(2)])
+        torch.testing.assert_close(ep.module()(x), expected, rtol=0, atol=0)
+
     @pytest.mark.parametrize("strict", [False, True])
     @pytest.mark.parametrize("nested", [False, True])
     def test_export_tc_input_str_dynamic_batch_size(self, nested, strict, monkeypatch):
