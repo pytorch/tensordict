@@ -1264,6 +1264,36 @@ def test_memmap_concurrent_result_error(monkeypatch, tmp_path):
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("method", ["memmap", "memmap_", "memmap_like"])
+@pytest.mark.parametrize("other_save", [False, True])
+def test_memmap_future_keeps_relative_path(method, other_save, monkeypatch, tmp_path):
+    # A future must complete the save it started, even after chdir (#4018).
+    def stack(n):
+        return LazyStackedTensorDict(*(TensorDict(a=torch.tensor(i)) for i in range(n)))
+
+    original = tmp_path / "original"
+    other = tmp_path / "other"
+    original.mkdir()
+    other.mkdir()
+    monkeypatch.chdir(original)
+    stack(3).memmap("td")
+    if other_save:
+        stack(4).memmap(other / "td")
+        other_metadata = (other / "td" / "meta.json").read_bytes()
+
+    future = getattr(stack(2), method)("td", num_threads=2, return_early=True)
+    concurrent.futures.wait(future.futures)
+    monkeypatch.chdir(other)
+
+    assert len(future.result().tensordicts) == 2
+    assert len(TensorDict.load_memmap(original / "td").tensordicts) == 2
+    if other_save:
+        assert (other / "td" / "meta.json").read_bytes() == other_metadata
+        assert len(TensorDict.load_memmap(other / "td").tensordicts) == 4
+    else:
+        assert not (other / "td").exists()
+
+
 def test_memmap_result_after_interrupt(monkeypatch, tmp_path):
     # An interrupt while result() waits leaves the future unset: the next
     # result() waits again and returns the tensordict.
