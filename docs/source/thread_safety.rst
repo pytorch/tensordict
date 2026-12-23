@@ -23,8 +23,8 @@ On these builds, call functions compiled with :func:`torch.compile` in the
 main thread only. A call in another thread has crashed Python 3.14.0t, 3.14.6t,
 and 3.14.7t
 (`pytorch/pytorch#208768 <https://github.com/pytorch/pytorch/issues/208768>`_).
-On other patch releases, such as 3.14.10t, calls from several threads at the
-same time now and then run uncompiled, or raise an error with
+Python 3.14.10t has not crashed in tests, but there, calls from several threads
+at the same time now and then run uncompiled, or raise an error with
 ``fullgraph=True``.
 
 tensordict is pure Python, and importing it keeps the GIL off. So do numpy,
@@ -45,9 +45,9 @@ What is safe without a lock
 - Many threads that read one tensordict, locked or not, while no thread
   writes to it: indexing, ``get``, ``keys``, ``items``, ``select``,
   ``exclude``, ``clone``, ``apply``, ``unbind``, and ``to``. The tensordict can
-  be in memory, memory-mapped, or backed by an HDF5 or zarr file. For a
-  :class:`~tensordict.store.TensorDictStore`, hold a lock: tensordict's tests do
-  not read one from several threads.
+  be in memory, memory-mapped, or backed by an HDF5 or zarr file (these have no
+  ``select`` and ``exclude``). For a :class:`~tensordict.store.TensorDictStore`,
+  hold a lock: tensordict's tests do not read one from several threads.
 - Many threads that call one :mod:`tensordict.nn` module, such as a policy,
   each with its own tensordict, as long as nothing changes the module meanwhile.
   Some modules change when they are called: for example, batch normalization in
@@ -96,8 +96,8 @@ object:
 - Changes to a module that other threads call, such as ``load_state_dict``, an
   optimizer step, ``train()``, ``eval()``, or ``select_out_keys``: a call at the
   same time can use a mix of old and new weights. Hold one lock around the change
-  and the calls, or load the weights into a second module and give the threads
-  that one.
+  and the calls, or load the weights into a new module at each update, and give
+  the threads that one.
 - :meth:`~tensordict.TensorDict.to_module` on a module that other threads
   call: inside the block, the module uses the new parameters in every
   thread. An :class:`~tensordict.nn.EnsembleModule` and
