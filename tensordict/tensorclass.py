@@ -5755,8 +5755,15 @@ def _set(
     if isinstance(key, tuple) and len(key):
         key = _unravel_key_to_tuple(key)
         if len(key) > 1:
-            return self.set(key[0], getattr(self, key[0]).set(key[1:], value))
-        out = self.set(key[0], value)
+            return self.set(
+                key[0],
+                getattr(self, key[0]).set(
+                    key[1:], value, inplace=inplace, non_blocking=non_blocking
+                ),
+                inplace=inplace,
+                non_blocking=non_blocking,
+            )
+        out = self.set(key[0], value, inplace=inplace, non_blocking=non_blocking)
         return out
     raise ValueError(
         f"Supported type for key are str and tuple, got {key} of type {type(key)}"

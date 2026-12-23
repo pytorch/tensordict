@@ -6562,6 +6562,25 @@ class TestTensorClass:
         assert type(td_sel) is TensorDict
         assert set(td_sel.keys()) == {"a"}
 
+    @pytest.mark.parametrize("key", [("a",), ("n", "y")])
+    def test_set_tuple_inplace(self, key):
+        # #3752: tuple keys with inplace=True should write into existing tensors
+        @tensorclass
+        class Data:
+            a: torch.Tensor
+            n: TensorDict
+
+        tc = Data(
+            a=torch.zeros(3),
+            n=TensorDict(y=torch.zeros(3), batch_size=[3]),
+            batch_size=[3],
+        )
+        old = tc.get(key)
+        ret = tc.set(key, torch.ones(3), inplace=True)
+        assert ret is tc
+        assert tc.get(key) is old
+        assert (old == 1).all()
+
     def test_set__unexisting_nested(self):
         # #3391: set_ creates the missing entry of a nested key and warns until
         # TensorDict 0.17 raises, as it does on a TensorDict. A locked
