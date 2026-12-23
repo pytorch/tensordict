@@ -79,6 +79,10 @@ class _NestedData(TensorClass):
     n: TensorDict
 
 
+class _TypedX(TypedTensorDict):
+    x: torch.Tensor
+
+
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 class TestH5Serialization:
     @pytest.mark.parametrize("key", [("n", "y"), ("n", "m", "y")])
@@ -4029,6 +4033,38 @@ class TestH5Indexing:
         h5td.unlock_()
         with pytest.raises(KeyError, match="already present"):
             sub.rename_key_("z", "b", safe=True)
+
+    @pytest.mark.parametrize("typed", [False, True], ids=["view", "typed"])
+    @pytest.mark.parametrize(
+        "idx",
+        [slice(0, 3), 1, [0, 2], torch.tensor([True, False, True, False])],
+        ids=["slice", "int", "list", "mask"],
+    )
+    def test_view_cache_erased_when_file_unlocked(self, tmp_path, idx, typed):
+        # #3991: a view of a file kept the results it cached while the file was
+        # locked when the file was unlocked, and returned them after a write
+        # once the file was locked again
+        h5td = PersistentTensorDict.from_dict(
+            TensorDict(x=torch.zeros(4), batch_size=[4]), filename=tmp_path / "file.h5"
+        )
+        view = h5td[idx]
+        assert type(view) is _SubTensorDict
+        if typed:
+            view = _TypedX.from_tensordict(view)
+        for i in range(3):
+            h5td.lock_()
+            assert view.is_locked
+            view.detach(), view.flatten_keys(), view + 0
+            h5td.unlock_()
+            h5td.set_("x", torch.full((4,), i + 1.0))
+            h5td.set(f"y{i}", torch.ones(4))
+            for value in (i + 1.0, i + 10.0):
+                h5td.lock_()
+                for read in (view.detach(), view.flatten_keys(), view + 0):
+                    assert (read["x"] == value).all()
+                    assert set(read.keys()) == set(h5td.keys())
+                h5td.unlock_()
+                view.set_("x", torch.full(view.batch_size, i + 10.0))
 
     def test_select_exclude_unsupported(self, data):
         td, h5td = data

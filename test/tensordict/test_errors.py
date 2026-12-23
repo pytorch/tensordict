@@ -1142,6 +1142,37 @@ class TestLock:
         assert (td[key] == 2).all()
         assert (TensorDict.load_memmap(tmp_path)[key] == 2).all()
 
+    @pytest.mark.parametrize("kind", ["dense", "nested", "lazy", "view_of_view"])
+    @pytest.mark.parametrize("idx", [slice(0, 2), 1], ids=["slice", "int"])
+    def test_lock_cache_sub_tensordict(self, kind, idx):
+        # #3991: a _SubTensorDict kept the results it cached while its source
+        # was locked when the source was unlocked, and returned them after a
+        # write once the source was locked again
+        source = TensorDict(x=torch.zeros(4, 3), batch_size=[4, 3])
+        if kind == "lazy":
+            source = LazyStackedTensorDict.lazy_stack(list(source.unbind(1)), 1)
+        locker = source
+        if kind == "nested":
+            locker = TensorDict(n=source, batch_size=[4])
+        view = source
+        if kind == "view_of_view":
+            view = view._get_sub_tensordict(slice(0, 3))
+        view = view._get_sub_tensordict(idx)
+        for i in range(3):
+            locker.lock_()
+            assert view.is_locked
+            keys = view._sorted_keys()
+            assert view._sorted_keys() is keys
+            view.detach(), view.flatten_keys(), view + 0
+            locker.unlock_()
+            source.set("x", torch.full((4, 3), i + 1.0))
+            source.set(f"y{i}", torch.ones(4, 3))
+            locker.lock_()
+            for read in (view.detach(), view.flatten_keys(), view + 0):
+                assert (read["x"] == i + 1).all()
+                assert set(read.keys()) == set(source.keys())
+            locker.unlock_()
+
     def test_stack_cache_lock(self):
         td0 = TensorDict({("a", "b", "c", "d"): 1.0}, [])
         td1 = td0.clone()
