@@ -2027,8 +2027,7 @@ print("done")
                 assert (sample["action"] != sample["loc"]).any()
 
         with ThreadPoolExecutor(4) as pool:
-            for future in [pool.submit(call, thread) for thread in range(4)]:
-                future.result(60)
+            list(pool.map(call, range(4)))
         assert interaction_type() is None
 
     def test_sequence_default_type_threads(self):

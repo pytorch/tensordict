@@ -305,8 +305,7 @@ class TestH5Serialization:
 
         try:
             with ThreadPoolExecutor(4) as pool:
-                for future in [pool.submit(read, thread) for thread in range(4)]:
-                    future.result(60)
+                list(pool.map(read, range(4)))
         finally:
             td.close()
 

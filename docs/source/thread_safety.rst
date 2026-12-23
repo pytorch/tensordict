@@ -6,7 +6,9 @@ Thread safety and free-threaded Python
 This page lists which uses of tensordict are safe from several threads, which
 ones need a lock of your own, and which known issues remain. It applies with
 and without the GIL: with the GIL, threads still switch between Python
-operations, so the known issues below happen there too.
+operations, so the known issues below happen there too. In short: threads can
+share a tensordict that no thread writes to, and most modules that no thread
+changes. Writes need a lock.
 
 Running on free-threaded Python
 -------------------------------
@@ -14,10 +16,10 @@ Running on free-threaded Python
 tensordict runs on the free-threaded builds of CPython 3.14 and 3.15 (3.14t
 and 3.15t), with PyTorch's free-threaded wheels. PyTorch marks its 3.15t
 support as experimental. Each change to tensordict is tested on both builds,
-on CPU. On 3.14t, most tests also run in four threads at once; many of the
-others change a process-wide setting, which all threads share. The test suite,
-without the store and distributed tests, also passed on a GPU with 3.14t in
-December 2026; CI does not repeat that run.
+on CPU; 3.15t only with PyTorch's nightly build. On 3.14t, most tests also run
+in four threads at once; many of the others change a process-wide setting, which
+all threads share. The test suite, without the store and distributed tests, also
+passed on a GPU with 3.14t in December 2026; CI does not repeat that run.
 
 On these builds, call functions compiled with :func:`torch.compile` in the
 main thread only. A call in another thread has crashed Python 3.14.0t, 3.14.6t,
@@ -41,10 +43,16 @@ they are imported, with a ``RuntimeWarning``:
 orjson, an optional JSON backend, has no free-threaded wheels; tensordict uses
 the standard ``json`` module unless you choose orjson.
 
-To check that the GIL is off, call ``sys._is_gil_enabled()``, which returns
-``False``. The ``PYTHON_GIL=0`` environment variable (or ``-X gil=0``) keeps
-the GIL off even for modules that do not declare that they support it, at
-your own risk. A program that trains on a GPU needs it, because of Triton.
+To check that the GIL is off, call ``sys._is_gil_enabled()`` once your program is
+running, for example after its first training step: it returns ``False`` if the
+GIL is off. After the imports is too early, as PyTorch imports Triton only when
+one of the parts above is first used.
+
+The ``PYTHON_GIL=0`` environment variable (or ``-X gil=0``) keeps the GIL off even
+for modules that do not declare that they support it, at your own risk. With
+PyTorch's CUDA wheels, set it for a program that trains: otherwise its optimizer
+imports Triton, and the threads run with the GIL from then on. With PyTorch 2.16
+or later, calling a :mod:`tensordict.nn` policy does not import Triton.
 
 What is safe without a lock
 ---------------------------
@@ -111,13 +119,16 @@ object:
   :func:`~tensordict.nn.functional_vmap` enter such a block on their module in
   each call, so calls that overlap can raise an error, return wrong outputs, or
   leave the module with other parameters than its own. To give each thread its
-  own ensemble, use ``pickle.loads(pickle.dumps(ensemble))``: a deep copy still
-  runs the module of the original.
+  own ensemble, make the copies with ``pickle.loads(pickle.dumps(ensemble))``
+  while no thread calls the original. A copy keeps the weights of that moment, so
+  make new ones after an update. A deep copy is not enough: it still runs the
+  module of the original.
 - Calls of one :class:`~tensordict.nn.CudaGraphModule`: they share its input
   and output buffers, so calls that overlap can return each other's outputs. To
-  give each thread its own, build them and make their warm-up calls one after
-  the other, before you start the threads: while one thread captures a graph,
-  calls in other threads can raise a CUDA error.
+  give each thread its own, build them and call each one ``warmup`` times (2 by
+  default), one after the other, before you start the threads. The last of these
+  calls captures the graph, and while one thread captures a graph, calls in other
+  threads can raise a CUDA error.
 - Hooks that several threads register on modules, on free-threaded Python, even
   if each thread has its own modules: PyTorch numbers all hooks with one counter
   that has no lock, so a module can lose one of its hooks without an error
