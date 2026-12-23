@@ -4,6 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import argparse
+import asyncio
 import contextlib
 import copy
 import functools
@@ -14,8 +15,10 @@ import math
 import os
 import pathlib
 import pickle
+import queue
 import re
 import signal
+import subprocess
 import sys
 import threading
 import typing
@@ -77,22 +80,30 @@ from tensordict.nn.distributions.composite import CompositeDistribution
 from tensordict.nn.distributions.truncated_normal import TruncatedStandardNormal
 from tensordict.nn.ensemble import EnsembleModule, functional_vmap
 from tensordict.nn.probabilistic import (
+    _interaction_type,
     interaction_type,
     InteractionType,
     set_interaction_type,
 )
 from tensordict.nn.tensorclass_module import InputClass, OutputClass
 from tensordict.nn.utils import (
+    _composite_lp_aggregate,
     _dispatch_td_nn_modules,
     _set_dispatch_td_nn_modules,
     _set_dispatch_td_nn_modules_thread_local,
+    _skip_existing,
     composite_lp_aggregate,
     set_composite_lp_aggregate,
     set_skip_existing,
     skip_existing,
 )
 from tensordict.tensorclass import TensorClass
-from tensordict.utils import _CONTEXT_MANAGERS, _ContextManager, _OwnModeBlock
+from tensordict.utils import (
+    _CONTEXT_MANAGERS,
+    _ContextManager,
+    _MAX_OPEN_BLOCKS,
+    _OwnModeBlock,
+)
 from torch import distributions, nn, vmap
 from torch.distributions import Categorical, Normal
 from torch.nn.parameter import Buffer
@@ -175,6 +186,25 @@ def _run_in_fork_while_held(lock, action):
     assert not thread.is_alive()
     _, status = os.waitpid(pid, 0)
     return status
+
+
+@pytest.fixture
+def _isolated_modes():
+    # For the per-thread mode tests: hides the default blocks that earlier
+    # tests left open in this thread, and the warnings that an earlier test
+    # stopped for good (_ModeManager.give_up), then puts all back as it was
+    managers = (_interaction_type, _skip_existing, _composite_lp_aggregate)
+    names = ("_open_default", "_gave_up", "_base_mode")
+    saved = [[getattr(m, name) for name in names] for m in managers]
+    stacks = [m._local.stack for m in managers]
+    for m in managers:
+        m._open_default, m._gave_up, m._base_mode = [], False, m._mode
+        m._local.stack = []
+    yield
+    for m, values, stack in zip(managers, saved, stacks):
+        for name, value in zip(names, values):
+            setattr(m, name, value)
+        m._local.stack = stack
 
 
 class TestInteractionType:
@@ -311,10 +341,1631 @@ class TestInteractionType:
 
         with switch(first[0]):
             thread = threading.Thread(target=other_thread)
-            thread.start()
-            thread.join(10)
+            with pytest.warns(FutureWarning, match="Starting with TensorDict 0.18"):
+                thread.start()
+                thread.join(10)
         assert seen == {"thread": first[1]}
         assert read() == base
+
+    _ALL_SWITCHES = [s[:3] for s in _SWITCHES]
+
+    class _Seen(list):
+        # The modes that a thread read, and the warnings that it got
+        warnings = 0
+
+    @staticmethod
+    def _counted_read(read, seen):
+        # One read, which records its warnings. Without free threading,
+        # catch_warnings changes the warning state of all threads: the test
+        # holds the other threads still while a thread reads.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            value = read()
+        seen.warnings += sum(
+            issubclass(w.category, FutureWarning)
+            and "TensorDict 0.18" in str(w.message)
+            for w in caught
+        )
+        return value
+
+    def _hold_block_in_thread(self, block, read):
+        # Opens the block in another thread and keeps it open until released
+        in_block, release = threading.Event(), threading.Event()
+        seen = self._Seen()
+
+        def other():
+            with block:
+                seen.append(self._counted_read(read, seen))
+                in_block.set()
+                release.wait(10)
+                seen.append(self._counted_read(read, seen))
+
+        thread = threading.Thread(target=other, name="owner")
+        thread.start()
+        assert in_block.wait(10)
+        return thread, release, seen
+
+    @staticmethod
+    def _read_in_thread(read, times=1):
+        # Reads the mode in a new thread, which opened no block, and counts
+        # the warnings of the change in TensorDict 0.18 that the reads give
+        seen = {}
+
+        def reader():
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                for _ in range(times):
+                    seen["value"] = read()
+            seen["warnings"] = sum(
+                issubclass(w.category, FutureWarning)
+                and "TensorDict 0.18" in str(w.message)
+                for w in caught
+            )
+
+        thread = threading.Thread(target=reader)
+        thread.start()
+        thread.join(10)
+        assert not thread.is_alive()
+        return seen["value"], seen["warnings"]
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first", _ALL_SWITCHES)
+    def test_default_block_read_warns_threads(self, switch, read, first):
+        # A thread that reads a mode which another thread's still-open block
+        # set, with thread_local unspecified, gets one FutureWarning however
+        # often it reads; the block's own thread gets none.
+        base = read()
+        thread, release, seen = self._hold_block_in_thread(switch(first[0]), read)
+        try:
+            assert self._read_in_thread(read, times=3) == (first[1], 1)
+            assert self._read_in_thread(read) == (first[1], 1)
+        finally:
+            release.set()
+            thread.join(10)
+        assert not thread.is_alive()
+        assert seen == [first[1], first[1]]
+        assert seen.warnings == 0
+        assert self._read_in_thread(read) == (base, 0)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("thread_local", [False, True])
+    @pytest.mark.parametrize("switch, read, first", _ALL_SWITCHES)
+    def test_explicit_block_read_no_warning_threads(
+        self, switch, read, first, thread_local
+    ):
+        # A block that passes thread_local does not warn other threads.
+        base = read()
+        thread, release, seen = self._hold_block_in_thread(
+            switch(first[0], thread_local=thread_local), read
+        )
+        try:
+            expected = base if thread_local else first[1]
+            assert self._read_in_thread(read) == (expected, 0)
+        finally:
+            release.set()
+            thread.join(10)
+        assert not thread.is_alive()
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_set_read_no_warning_threads(self):
+        # .set() sets a process-wide default that other threads are meant to
+        # read: no warning.
+        base = composite_lp_aggregate()
+        setter = set_composite_lp_aggregate(not base)
+        setter.set()
+        try:
+            assert self._read_in_thread(composite_lp_aggregate) == (not base, 0)
+        finally:
+            setter.unset()
+        assert composite_lp_aggregate() == base
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_default_block_pool_worker_no_warning_threads(self):
+        # A worker of tensordict's own thread pool reads the mode of the
+        # thread that submitted the task, and gets no warning.
+        td = TensorDict(a=torch.zeros(()), b=torch.zeros(()))
+        caught = []
+
+        def fn(x):
+            with warnings.catch_warnings(record=True) as w:
+                warnings.simplefilter("always")
+                is_random = interaction_type() is InteractionType.RANDOM
+            caught.extend(w)
+            return x + is_random
+
+        with set_interaction_type("random"):
+            out = td._fast_apply(fn, num_threads=2)
+        assert (out == 1).all()
+        assert caught == []
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_default_blocks_two_modes_pool_worker_no_warning_threads(self):
+        # A caller in default blocks of two modes: the workers of tensordict's
+        # thread pool read both of the caller's modes, without a warning, and
+        # end each task with no block of their own.
+        td = TensorDict(a=torch.zeros(()), b=torch.zeros(()), c=torch.zeros(()))
+        caught, stacks = [], []
+        aggregate = not composite_lp_aggregate()
+
+        def fn(x):
+            with warnings.catch_warnings(record=True) as w:
+                warnings.simplefilter("always")
+                ok = interaction_type() is InteractionType.RANDOM and (
+                    composite_lp_aggregate() is aggregate
+                )
+            caught.extend(w)
+            stacks.append(len(_interaction_type._local.stack))
+            return x + ok
+
+        with set_interaction_type("random"), set_composite_lp_aggregate(aggregate):
+            out = td._fast_apply(fn, num_threads=2)
+        assert (out == 1).all()
+        assert caught == []
+        assert stacks == [1, 1, 1]
+        assert not _interaction_type._open_default
+        assert not _composite_lp_aggregate._open_default
+
+    # set_composite_lp_aggregate is left out: its default mode, None, reads
+    # as False, so no block keeps it
+    @pytest.mark.parametrize(
+        "switch, read, first",
+        [s for s in _ALL_SWITCHES if s[0] is not set_composite_lp_aggregate],
+    )
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_default_block_keeps_mode_no_warning_threads(self, switch, read, first):
+        # A default block that keeps the mode changes nothing that other
+        # threads read: no warning.
+        value = read()
+        thread, release, seen = self._hold_block_in_thread(switch(value), read)
+        try:
+            assert self._read_in_thread(read) == (value, 0)
+        finally:
+            release.set()
+            thread.join(10)
+        assert not thread.is_alive()
+        assert seen == [value, value]
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_default_blocks_same_mode_no_warning_threads(self):
+        # Two threads each hold a default block with the same mode: each reads
+        # its own block's mode, as it will in TensorDict 0.18, without a
+        # warning.
+        entered = [threading.Event(), threading.Event()]
+        go = threading.Event()
+        both_read = threading.Barrier(2, timeout=10)
+        seen = []
+
+        def holder(i):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                with set_interaction_type("random"):
+                    entered[i].set()
+                    go.wait(10)
+                    # Both blocks are open here
+                    seen.append(interaction_type())
+                    both_read.wait()
+            seen.append(len(caught))
+
+        threads = [threading.Thread(target=holder, args=(i,)) for i in range(2)]
+        threads[0].start()
+        try:
+            assert entered[0].wait(10)
+            threads[1].start()
+            assert entered[1].wait(10)
+            go.set()
+        finally:
+            go.set()
+            for thread in threads:
+                if thread.is_alive() or thread.ident is not None:
+                    thread.join(10)
+        assert not any(thread.is_alive() for thread in threads)
+        assert seen.count(InteractionType.RANDOM) == 2
+        assert seen.count(0) == 2
+        # The second block restores the mode that the first one set, as
+        # process-wide blocks did before: put the default back
+        _interaction_type.set_mode(None)
+
+    class _Holder:
+        # A thread that holds a block open and reads the mode when asked, and
+        # counts the warnings of the change in TensorDict 0.18 that it gets
+        def __init__(self, block, read):
+            self.block, self.read = block, read
+            self.ask, self.answered = threading.Event(), threading.Event()
+            self.entered, self.leave = threading.Event(), threading.Event()
+            self.value, self.warnings = None, 0
+            self.thread = threading.Thread(target=self._run)
+            self.thread.start()
+            assert self.entered.wait(10)
+
+        def _run(self):
+            with self.block:
+                self.entered.set()
+                while True:
+                    self.ask.wait(10)
+                    self.ask.clear()
+                    if self.leave.is_set():
+                        break
+                    self.value = TestInteractionType._counted_read(self.read, self)
+                    self.answered.set()
+
+        def read_now(self):
+            self.answered.clear()
+            self.ask.set()
+            assert self.answered.wait(10)
+            return self.value
+
+        def exit(self):
+            self.leave.set()
+            self.ask.set()
+            self.thread.join(10)
+            assert not self.thread.is_alive()
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("thread_local", [None, False])
+    def test_own_block_exit_back_to_other_thread_mode_threads(self, thread_local):
+        # A thread enters and exits a block of its own while another thread's
+        # default block is open, then reads the other thread's mode, which it
+        # will not read in TensorDict 0.18: a warning.
+        a = self._Holder(set_interaction_type("random"), lambda: None)
+        try:
+
+            def read_after_block():
+                with set_interaction_type("mean", thread_local=thread_local):
+                    pass
+                return interaction_type()
+
+            assert self._read_in_thread(read_after_block) == (
+                InteractionType.RANDOM,
+                1,
+            )
+        finally:
+            a.exit()
+        assert interaction_type() is None
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_set_while_default_block_open_threads(self):
+        # .set() while another thread holds a default block: a thread outside
+        # of any block reads the set mode without a warning, the block's thread
+        # reads it with one, since in TensorDict 0.18 it reads its block's.
+        base = composite_lp_aggregate()
+        a = self._Holder(set_composite_lp_aggregate(base), composite_lp_aggregate)
+        setter = set_composite_lp_aggregate(not base)
+        try:
+            setter.set()
+            try:
+                assert self._read_in_thread(composite_lp_aggregate) == (not base, 0)
+                assert a.read_now() is (not base)
+            finally:
+                setter.unset()
+        finally:
+            a.exit()
+        assert a.warnings == 1
+        assert composite_lp_aggregate() is base
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_set_and_block_methods_mixed(self):
+        # .set() then __exit__ restores the mode, and __enter__ then unset()
+        # ends the block, as each pair did before.
+        base = composite_lp_aggregate()
+        setter = set_composite_lp_aggregate(not base)
+        setter.set()
+        assert composite_lp_aggregate() is (not base)
+        setter.__exit__(None, None, None)
+        assert composite_lp_aggregate() is base
+        setter.__enter__()
+        assert composite_lp_aggregate() is (not base)
+        setter.unset()
+        assert composite_lp_aggregate() is base
+        assert not _composite_lp_aggregate._open_default
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_default_block_back_to_base_no_warning_threads(self):
+        # A default block that sets the mode back to the base, while another
+        # thread's default block is open: a thread in no block reads the base,
+        # as it will in TensorDict 0.18, without a warning.
+        a, release_a, _ = self._hold_block_in_thread(
+            set_interaction_type("random"), interaction_type
+        )
+        b = None
+        try:
+            b, release_b, _ = self._hold_block_in_thread(
+                set_interaction_type(None), interaction_type
+            )
+            assert self._read_in_thread(interaction_type) == (None, 0)
+        finally:
+            if b is not None:
+                release_b.set()
+                b.join(10)
+                assert not b.is_alive()
+            release_a.set()
+            a.join(10)
+        assert not a.is_alive()
+        assert interaction_type() is None
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_default_blocks_exit_out_of_order_threads(self):
+        # Two threads' default blocks that exit out of order: the mode that
+        # the first one restores at its exit is the base, which a thread in
+        # no block reads without a warning.
+        a, release_a, _ = self._hold_block_in_thread(
+            set_interaction_type("random"), interaction_type
+        )
+        b = None
+        try:
+            b, release_b, seen_b = self._hold_block_in_thread(
+                set_interaction_type("mean"), interaction_type
+            )
+            assert self._read_in_thread(interaction_type) == (
+                InteractionType.MEAN,
+                1,
+            )
+            release_a.set()
+            a.join(10)
+            assert not a.is_alive()
+            assert self._read_in_thread(interaction_type) == (None, 0)
+        finally:
+            release_a.set()
+            a.join(10)
+            if b is not None:
+                release_b.set()
+                b.join(10)
+                assert not b.is_alive()
+            # The second block restores the mode that the first one set, as
+            # process-wide blocks did before: put the default back
+            _interaction_type.set_mode(None)
+        assert interaction_type() is None
+        # The second thread read None after the first thread's exit, while in
+        # TensorDict 0.18 it reads its own block's mode: it was warned
+        assert seen_b == [InteractionType.MEAN, None]
+        assert seen_b.warnings == 1
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_explicit_block_inside_default_block_threads(self):
+        # A thread_local=False block, entered while another thread's default
+        # block is open, sets a mode that other threads read without a
+        # warning; once it exits, the default block's mode is back, and
+        # reading it warns.
+        a, release_a, _ = self._hold_block_in_thread(
+            set_interaction_type("random"), interaction_type
+        )
+        try:
+            b, release_b, _ = self._hold_block_in_thread(
+                set_interaction_type("mean", thread_local=False), interaction_type
+            )
+            try:
+                assert self._read_in_thread(interaction_type) == (
+                    InteractionType.MEAN,
+                    0,
+                )
+            finally:
+                release_b.set()
+                b.join(10)
+            assert not b.is_alive()
+            assert self._read_in_thread(interaction_type) == (
+                InteractionType.RANDOM,
+                1,
+            )
+        finally:
+            release_a.set()
+            a.join(10)
+        assert not a.is_alive()
+        assert interaction_type() is None
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_explicit_block_inside_own_default_block_threads(self):
+        # A thread_local=False block inside a thread's own default block: the
+        # thread reads both modes without a warning, and a thread in no block
+        # that reads the default block's mode gets one.
+        entered, release = threading.Event(), threading.Event()
+        seen = []
+
+        def owner():
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                with set_interaction_type("random"):
+                    with set_interaction_type("mean", thread_local=False):
+                        seen.append(interaction_type())
+                    seen.append(interaction_type())
+                    entered.set()
+                    release.wait(10)
+            seen.append(len(caught))
+
+        thread = threading.Thread(target=owner)
+        thread.start()
+        try:
+            assert entered.wait(10)
+            assert self._read_in_thread(interaction_type) == (
+                InteractionType.RANDOM,
+                1,
+            )
+        finally:
+            release.set()
+            thread.join(10)
+        assert not thread.is_alive()
+        assert seen == [InteractionType.MEAN, InteractionType.RANDOM, 0]
+        assert self._read_in_thread(interaction_type) == (None, 0)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_default_block_nested_in_itself_threads(self):
+        # One default block instance nested in itself closes both of its
+        # blocks: afterwards, no block is open for the warning.
+        block = set_interaction_type("random")
+        with block:
+            with block:
+                pass
+        assert not _interaction_type._open_default
+        # The mode stays as the inner block found it, as before
+        _interaction_type.set_mode(None)
+        assert self._read_in_thread(interaction_type) == (None, 0)
+
+    _MANAGERS = {
+        set_interaction_type: _interaction_type,
+        set_skip_existing: _skip_existing,
+        set_composite_lp_aggregate: _composite_lp_aggregate,
+    }
+
+    @classmethod
+    def _in_one_thread(cls, switch, fn):
+        # Runs fn in a new thread, the only one with blocks, so that the test
+        # thread keeps its warning state; returns what fn returns and the
+        # warnings of the change in TensorDict 0.18. Puts the mode back after.
+        manager = cls._MANAGERS[switch]
+        before = manager._mode
+        open_before = len(manager._open_default)
+        out = {}
+
+        def run():
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                warnings.simplefilter("error", FutureWarning)
+                try:
+                    out["value"] = fn()
+                except FutureWarning as warning:
+                    caught.append(warning)
+            out["warnings"] = sum("TensorDict 0.18" in str(w) for w in caught)
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        thread.join(10)
+        manager.set_mode(before)
+        assert len(manager._open_default) == open_before
+        return out.get("value"), out["warnings"]
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_out_of_order_exits_in_one_thread_do_not_warn(
+        self, switch, read, first, second
+    ):
+        # Three default blocks c, a, b; a exits, then b. The mode is the one
+        # that b found, as before, and that this thread reads in 0.18 too.
+        def run():
+            c, a, b = switch(first[0]), switch(second[0]), switch(first[0])
+            c.__enter__()
+            a.__enter__()
+            b.__enter__()
+            a.__exit__(None, None, None)
+            b.__exit__(None, None, None)
+            inside = read()
+            c.__exit__(None, None, None)
+            return inside, read()
+
+        base = read()
+        assert self._in_one_thread(switch, run) == ((second[1], base), 0)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_out_of_order_async_tasks_in_one_thread_do_not_warn(self):
+        # asyncio tasks of one thread hold default blocks across awaits and
+        # end in the order 2, 3, 1: they read the modes they read before.
+        async def task(mode, start, stop, log):
+            await start.wait()
+            with set_interaction_type(mode):
+                log.append((mode, "in", interaction_type()))
+                await stop.wait()
+                log.append((mode, "end", interaction_type()))
+            log.append((mode, "out", interaction_type()))
+
+        async def main():
+            log = []
+            events = {k: asyncio.Event() for k in "s1 s2 s3 e1 e2 e3".split()}
+            tasks = [
+                asyncio.create_task(task(mode, events[f"s{i}"], events[f"e{i}"], log))
+                for i, mode in [(1, "mean"), (2, "random"), (3, "mode")]
+            ]
+            for k in ["s1", "s2", "s3", "e2", "e3", "e1"]:
+                events[k].set()
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+            await asyncio.gather(*tasks)
+            return log
+
+        log, n_warnings = self._in_one_thread(
+            set_interaction_type, lambda: asyncio.run(main())
+        )
+        mean, rand, mode = (
+            InteractionType.MEAN,
+            InteractionType.RANDOM,
+            InteractionType.MODE,
+        )
+        assert log == [
+            ("mean", "in", mean),
+            ("random", "in", rand),
+            ("mode", "in", mode),
+            ("random", "end", mode),
+            ("random", "out", mean),
+            ("mode", "end", mean),
+            ("mode", "out", rand),
+            ("mean", "end", rand),
+            ("mean", "out", None),
+        ]
+        assert n_warnings == 0
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_generator_blocks_in_one_thread_do_not_warn(
+        self, switch, read, first, second
+    ):
+        # Two generators of one thread hold default blocks across yield and
+        # end out of order, inside a third block.
+        def gen(mode):
+            with switch(mode):
+                yield read()
+                yield read()
+            yield read()
+
+        def run():
+            seen = []
+            with switch(first[0]):
+                g1, g2 = gen(second[0]), gen(first[0])
+                seen += [next(g1), next(g2), next(g1), next(g1)]
+                seen += [read(), next(g2), next(g2), read()]
+            return seen
+
+        base = read()
+        assert self._in_one_thread(switch, run) == (
+            [second[1], first[1], first[1], first[1]]
+            + [first[1], first[1], second[1], second[1]],
+            0,
+        )
+        assert read() == base
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("thread_local", [None, False])
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_block_nested_in_itself_in_one_thread_does_not_warn(
+        self, switch, read, first, second, thread_local
+    ):
+        # An instance nested in itself, inside another default block: both of
+        # its exits restore the mode from before its last entry, as before.
+        def run():
+            block = switch(second[0], thread_local=thread_local)
+            with switch(first[0]):
+                with block:
+                    with block:
+                        pass
+                    inside = read()
+                after = read()
+            with switch(first[0]):
+                return inside, after, read()
+
+        assert self._in_one_thread(switch, run) == (
+            (second[1], second[1], first[1]),
+            0,
+        )
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_default_exit_in_thread_local_block_in_one_thread_does_not_warn(
+        self, switch, read, first, second
+    ):
+        # A default block that exits inside a later thread_local=True block of
+        # its thread, inside a third default block.
+        def run():
+            with switch(first[0]):
+                a = switch(second[0])
+                a.__enter__()
+                with switch(first[0], thread_local=True):
+                    a.__exit__(None, None, None)
+                    inside = read()
+                return inside, read()
+
+        assert self._in_one_thread(switch, run) == ((first[1], second[1]), 0)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("use_set", [False, True])
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_explicit_exit_in_thread_local_block_in_one_thread_does_not_warn(
+        self, switch, read, first, second, use_set
+    ):
+        # A thread_local=False block entered inside a default block, that
+        # exits inside a later thread_local=True block of its thread.
+        if use_set and switch is not set_composite_lp_aggregate:
+            pytest.skip("only set_composite_lp_aggregate has set()")
+
+        def run():
+            with switch(first[0]):
+                block = switch(second[0], thread_local=False)
+                if use_set:
+                    block.set()
+                else:
+                    block.__enter__()
+                with switch(first[0], thread_local=True):
+                    if use_set:
+                        block.unset()
+                    else:
+                        block.__exit__(None, None, None)
+                    inside = read()
+                return inside, read()
+
+        assert self._in_one_thread(switch, run) == ((first[1], second[1]), 0)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_explicit_exit_in_thread_local_block_other_thread_threads(self):
+        # The same, and another thread that reads outside any block: it reads
+        # the explicit block's mode, which it does not read in 0.18 (the base),
+        # so it is warned, and the thread with the blocks is not.
+        block = set_interaction_type("random", thread_local=False)
+
+        def run():
+            with set_interaction_type("mean"):
+                block.__enter__()
+                with set_interaction_type("mode", thread_local=True):
+                    block.__exit__(None, None, None)
+                return interaction_type(), self._read_in_thread(interaction_type)
+
+        assert self._in_one_thread(set_interaction_type, run) == (
+            (InteractionType.RANDOM, (InteractionType.RANDOM, 1)),
+            0,
+        )
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("read_between", [False, True])
+    def test_other_thread_block_open_across_exit_threads(self, read_between):
+        # T1 enters c; T2 enters e; T1 enters and exits d; T2 exits e. T1 then
+        # reads c's mode, today and in 0.18: no warning. A read of T1 between
+        # the two exits gets e's mode, which T1 does not read in 0.18: warned.
+        steps = [threading.Event() for _ in range(4)]
+        seen = self._Seen()
+
+        def t1():
+            with set_interaction_type("mean"):
+                seen.append(self._counted_read(interaction_type, seen))
+                steps[0].set()
+                assert steps[1].wait(10)
+                with set_interaction_type("mode"):
+                    seen.append(self._counted_read(interaction_type, seen))
+                if read_between:
+                    seen.append(self._counted_read(interaction_type, seen))
+                steps[2].set()
+                assert steps[3].wait(10)
+                seen.append(self._counted_read(interaction_type, seen))
+
+        def t2():
+            assert steps[0].wait(10)
+            with set_interaction_type("random"):
+                steps[1].set()
+                assert steps[2].wait(10)
+            steps[3].set()
+
+        threads = [threading.Thread(target=t1), threading.Thread(target=t2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        _interaction_type.set_mode(None)
+        mean, mode = InteractionType.MEAN, InteractionType.MODE
+        if read_between:
+            assert seen == [mean, mode, InteractionType.RANDOM, mean]
+            assert seen.warnings == 1
+        else:
+            assert seen == [mean, mode, mean]
+            assert seen.warnings == 0
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_thread_local_block_while_other_thread_block_open_threads(self):
+        # T1, inside c, enters and leaves a thread_local=True block while T2's
+        # default block is open; after T2's exit, T1 reads c's mode with no
+        # warning, as in 0.18.
+        steps = [threading.Event() for _ in range(3)]
+        seen = self._Seen()
+
+        def t1():
+            with set_interaction_type("mean"):
+                steps[0].set()
+                assert steps[1].wait(10)
+                with set_interaction_type("mode", thread_local=True):
+                    seen.append(self._counted_read(interaction_type, seen))
+                steps[2].set()
+                thread2.join(10)
+                seen.append(self._counted_read(interaction_type, seen))
+
+        def t2():
+            assert steps[0].wait(10)
+            with set_interaction_type("random"):
+                steps[1].set()
+                assert steps[2].wait(10)
+
+        thread1 = threading.Thread(target=t1)
+        thread2 = threading.Thread(target=t2)
+        thread1.start()
+        thread2.start()
+        thread1.join(10)
+        thread2.join(10)
+        _interaction_type.set_mode(None)
+        assert seen == [InteractionType.MODE, InteractionType.MEAN]
+        assert seen.warnings == 0
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("thread_local", [None, False])
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_extra_exit_returns(self, switch, read, first, second, thread_local):
+        # An exit more than the entries returns, and restores the mode from
+        # before the last entry, as before.
+        def run():
+            block = switch(first[0], thread_local=thread_local)
+            with switch(second[0]):
+                with block:
+                    pass
+                block.__exit__(None, None, None)
+                return read()
+
+        assert self._in_one_thread(switch, run) == (second[1], 0)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("thread_local", [None, False])
+    def test_extra_unset_returns(self, thread_local):
+        # .set(), .unset(), .unset(): the second unset() returns, as before
+        def run():
+            block = set_composite_lp_aggregate(True, thread_local=thread_local)
+            with set_composite_lp_aggregate(False):
+                block.set()
+                block.unset()
+                block.unset()
+                return composite_lp_aggregate()
+
+        assert self._in_one_thread(set_composite_lp_aggregate, run) == (False, 0)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("other", [False, True])
+    def test_log_prob_false_block_other_thread_threads(self, other):
+        # With the default None, a thread that reads while another thread holds
+        # set_composite_lp_aggregate(False) reads False, as in 0.18: no
+        # warning. A True block is a change of 0.18, which warns.
+        before = _composite_lp_aggregate._mode
+        _composite_lp_aggregate.set_mode(None)
+        try:
+            a, release, _ = self._hold_block_in_thread(
+                set_composite_lp_aggregate(other), composite_lp_aggregate
+            )
+            try:
+                assert self._read_in_thread(composite_lp_aggregate) == (
+                    other,
+                    int(other),
+                )
+            finally:
+                release.set()
+                a.join(10)
+            assert not a.is_alive()
+        finally:
+            _composite_lp_aggregate.set_mode(before)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_log_prob_false_block_other_thread_module_threads(self):
+        # The same through a module that writes its log-probability, while
+        # another thread holds set_composite_lp_aggregate(False), as a loss
+        # does: the module reads False and warns not.
+        policy = ProbabilisticTensorDictModule(
+            in_keys=["loc", "scale"],
+            out_keys=["action"],
+            distribution_class=Normal,
+            return_log_prob=True,
+        )
+        obs = TensorDict(loc=torch.zeros(3), scale=torch.ones(3))
+        before = _composite_lp_aggregate._mode
+        _composite_lp_aggregate.set_mode(None)
+        try:
+            a, release, _ = self._hold_block_in_thread(
+                set_composite_lp_aggregate(False), composite_lp_aggregate
+            )
+            try:
+                keys, n_warnings = self._read_in_thread(
+                    lambda: sorted(policy(obs.copy()).keys())
+                )
+            finally:
+                release.set()
+                a.join(10)
+            assert not a.is_alive()
+        finally:
+            _composite_lp_aggregate.set_mode(before)
+        assert keys == ["action", "action_log_prob", "loc", "scale"]
+        assert n_warnings == 0
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_default_block_ends_after_thread_local_block_threads(
+        self, switch, read, first, second
+    ):
+        # A default block entered inside a thread_local=True block of its
+        # thread, which ends first: its exit writes the mode of all threads, as
+        # before, but in 0.18 only its own thread's. Afterwards, the thread
+        # holds a default block with the base mode, which another thread reads
+        # without a warning, as in 0.18.
+        manager = self._MANAGERS[switch]
+        base = manager._base_mode
+
+        def run():
+            a = switch(first[0], thread_local=True)
+            b = switch(second[0])
+            a.__enter__()
+            b.__enter__()
+            a.__exit__(None, None, None)
+            b.__exit__(None, None, None)
+            leaked = read()
+            with switch(base):
+                return leaked, self._read_in_thread(read)
+
+        assert self._in_one_thread(switch, run) == (
+            (first[1], (read(), 0)),
+            0,
+        )
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_extra_exit_other_thread_threads(self, switch, read, first, second):
+        # An extra exit of a default block restores, as before, the mode from
+        # before its last entry for all threads, and in 0.18 for its own thread
+        # only. Another thread then reads the base inside the thread's default
+        # block with the base mode, without a warning, as in 0.18.
+        manager = self._MANAGERS[switch]
+        base = manager._base_mode
+
+        def run():
+            block = switch(first[0])
+            with switch(second[0], thread_local=False):
+                with block:
+                    pass
+            block.__exit__(None, None, None)
+            leaked = read()
+            with switch(base):
+                return leaked, self._read_in_thread(read)
+
+        assert self._in_one_thread(switch, run) == (
+            (second[1], (read(), 0)),
+            0,
+        )
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_explicit_block_nested_in_itself_other_thread_threads(
+        self, switch, read, first, second
+    ):
+        # A thread_local=False instance nested in itself leaves, as before and
+        # in 0.18, the mode of its last entry for all threads. Another thread
+        # reads it inside a default block of the same mode without a warning.
+        def run():
+            block = switch(second[0], thread_local=False)
+            with block:
+                with block:
+                    pass
+            with switch(second[0]):
+                return self._read_in_thread(read)
+
+        assert self._in_one_thread(switch, run) == ((second[1], 0), 0)
+
+    def _other_thread_after(self, switch, read, first, trigger):
+        # Runs trigger in a thread, then a thread_local=False block, as a
+        # module write-back or .set() would write, then a default block with
+        # the base mode: another thread reads the base there, now and in 0.18.
+        # After the trigger, in 0.18 the thread keeps a mode of its own, which
+        # the later writes change, so the record that the warning uses cannot
+        # follow: no thread gets a warning for that mode any more.
+        manager = self._MANAGERS[switch]
+        base, base_read = manager._base_mode, read()
+
+        def run():
+            trigger()
+            with switch(first[0], thread_local=False):
+                with switch(base):
+                    return self._read_in_thread(read)
+
+        assert self._in_one_thread(switch, run) == ((base_read, 0), 0)
+        assert manager._gave_up
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_reentry_stops_warnings_threads(self, switch, read, first, second):
+        # A default block object entered again while it is open
+        def trigger():
+            block = switch(second[0])
+            with block:
+                with block:
+                    pass
+
+        self._other_thread_after(switch, read, first, trigger)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_default_block_ends_after_thread_local_block_stops_warnings_threads(
+        self, switch, read, first, second
+    ):
+        # A default block entered inside a thread_local=True block, which ends
+        # first
+        def trigger():
+            a = switch(second[0], thread_local=True)
+            b = switch(second[0])
+            a.__enter__()
+            b.__enter__()
+            a.__exit__(None, None, None)
+            b.__exit__(None, None, None)
+
+        self._other_thread_after(switch, read, first, trigger)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_default_block_ends_inside_thread_local_block_stops_warnings_threads(
+        self, switch, read, first, second
+    ):
+        # A default block that ends inside a later thread_local=True block
+        def trigger():
+            a = switch(second[0])
+            a.__enter__()
+            with switch(second[0], thread_local=True):
+                a.__exit__(None, None, None)
+
+        self._other_thread_after(switch, read, first, trigger)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_extra_exit_after_thread_local_block_stops_warnings_threads(
+        self, switch, read, first, second
+    ):
+        # An exit more than the entries of a default block entered inside a
+        # thread_local=True block
+        def trigger():
+            b = switch(second[0])
+            with switch(second[0], thread_local=True):
+                with b:
+                    pass
+            b.__exit__(None, None, None)
+
+        self._other_thread_after(switch, read, first, trigger)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_first_block_ends_first_stops_warnings_threads(
+        self, switch, read, first, second
+    ):
+        # The first of a thread's open default blocks ends before a block it
+        # entered later, as asyncio tasks that finish in the order they
+        # started can
+        def trigger():
+            c, b = switch(second[0]), switch(first[0])
+            c.__enter__()
+            b.__enter__()
+            c.__exit__(None, None, None)
+            b.__exit__(None, None, None)
+
+        self._other_thread_after(switch, read, first, trigger)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_skip_existing_none_block_ends_after_thread_local_block_threads(self):
+        # A set_skip_existing(None) block, which keeps the mode, entered inside
+        # a thread_local=True block, which ends first
+        def trigger():
+            a = set_skip_existing(True, thread_local=True)
+            b = set_skip_existing(None)
+            b._called = True
+            a.__enter__()
+            b.__enter__()
+            a.__exit__(None, None, None)
+            b.__exit__(None, None, None)
+
+        self._other_thread_after(
+            set_skip_existing, skip_existing, (["out"], ["out"]), trigger
+        )
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_out_of_order_exits_other_thread_block_open_threads(self):
+        # T1 enters c and a; T2 enters e; T1 enters b, whose prev is e's mode
+        # today and a's in 0.18; a exits, ending b with it; b exits; T2 exits
+        # e. T1 then reads a's mode, now and in 0.18: no warning.
+        steps = [threading.Event() for _ in range(4)]
+        seen = self._Seen()
+
+        def t1():
+            with set_interaction_type("mean"):
+                a = set_interaction_type("mode")
+                b = set_interaction_type("deterministic")
+                a.__enter__()
+                steps[0].set()
+                assert steps[1].wait(10)
+                b.__enter__()
+                a.__exit__(None, None, None)
+                b.__exit__(None, None, None)
+                steps[2].set()
+                assert steps[3].wait(10)
+                seen.append(self._counted_read(interaction_type, seen))
+
+        def t2():
+            assert steps[0].wait(10)
+            with set_interaction_type("random"):
+                steps[1].set()
+                assert steps[2].wait(10)
+            steps[3].set()
+
+        threads = [threading.Thread(target=t1), threading.Thread(target=t2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        _interaction_type.set_mode(None)
+        assert seen == [InteractionType.MODE]
+        assert seen.warnings == 0
+        assert not _interaction_type._open_default
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_default_block_exited_in_other_thread_threads(self):
+        # A default block entered in one thread and exited in another returns
+        # as on main. tensordict stops warning about the mode, so a third
+        # thread gets no false warning, and no block counts as open.
+        block = set_interaction_type("random")
+        errors = []
+
+        def exit_block():
+            try:
+                block.__exit__(None, None, None)
+            except Exception as error:
+                errors.append(error)
+
+        for target in (block.__enter__, exit_block):
+            thread = threading.Thread(target=target)
+            thread.start()
+            thread.join(10)
+        assert errors == []
+        assert interaction_type() is None
+        assert _interaction_type._gave_up
+        assert not _interaction_type._open_default
+        with set_interaction_type(None):
+            assert self._read_in_thread(interaction_type) == (None, 0)
+
+    @staticmethod
+    def _in_threads(num_threads, steps):
+        # Runs steps, (thread number, function) pairs, one after the other, each
+        # in the thread of its number; then returns the depth of each thread's
+        # stack in each manager
+        todo = [queue.Queue() for _ in range(num_threads)]
+        done = queue.Queue()
+
+        def work(tasks):
+            while (task := tasks.get(timeout=60)) is not None:
+                try:
+                    done.put(task())
+                except Exception as error:
+                    done.put(error)
+
+        def depths():
+            managers = (_interaction_type, _skip_existing, _composite_lp_aggregate)
+            return max(len(manager._local.stack) for manager in managers)
+
+        threads = [threading.Thread(target=work, args=(tasks,)) for tasks in todo]
+        for thread in threads:
+            thread.start()
+        try:
+            for i, function in steps:
+                todo[i].put(function)
+                result = done.get(timeout=60)
+                if isinstance(result, Exception):
+                    raise result
+            for tasks in todo:
+                tasks.put(depths)
+            return [done.get(timeout=60) for _ in todo]
+        finally:
+            for tasks in todo:
+                tasks.put(None)
+            for thread in threads:
+                thread.join(60)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("thread_local", [None, False])
+    @pytest.mark.parametrize("first_out", [0, 1])
+    @pytest.mark.parametrize(
+        "switch,mode",
+        [
+            (set_interaction_type, "mean"),
+            (set_skip_existing, True),
+            (set_composite_lp_aggregate, True),
+        ],
+    )
+    def test_block_shared_by_threads_leaves_nothing_open_threads(
+        self, switch, mode, first_out, thread_local
+    ):
+        # Two threads that hold one block object at a time, over and over: no
+        # block stays counted as open, and no cell stays on a thread's stack but
+        # the last ones, which its next entry drops
+        manager = self._MANAGERS[switch]
+        before = manager._mode
+        block = switch(mode, thread_local=thread_local)
+
+        def leave():
+            block.__exit__(None, None, None)
+
+        round_ = [
+            (0, block.__enter__),
+            (1, block.__enter__),
+            (first_out, leave),
+            (1 - first_out, leave),
+        ]
+        try:
+            assert max(self._in_threads(2, round_ * 20)) <= 1
+            assert not manager._open_default
+        finally:
+            manager.set_mode(before)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_blocks_handed_to_another_thread_leave_nothing_open_threads(self):
+        # Generators that a thread pool starts in one thread and finishes in
+        # another, as a streaming server does
+        def stream():
+            with set_interaction_type("mean"):
+                yield
+
+        steps = []
+        for _ in range(20):
+            generator = stream()
+            steps += [
+                (0, functools.partial(next, generator)),
+                (1, functools.partial(next, generator, None)),
+            ]
+        assert max(self._in_threads(2, steps)) <= 1
+        assert not _interaction_type._open_default
+        assert interaction_type() is None
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_blocks_never_left_stay_bounded_threads(self):
+        # A block entered and never left on each call sets the mode, as on main,
+        # and does not fill the memory with cells
+        def enter():
+            for _ in range(2 * _MAX_OPEN_BLOCKS + 10):
+                set_interaction_type("mean").__enter__()
+            assert interaction_type() is InteractionType.MEAN
+
+        before = _interaction_type._mode
+        try:
+            (depth,) = self._in_threads(1, [(0, enter)])
+        finally:
+            _interaction_type.set_mode(before)
+        assert depth <= _MAX_OPEN_BLOCKS
+        assert len(_interaction_type._open_default) <= _MAX_OPEN_BLOCKS
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_blocks_left_open_by_ended_threads_stay_bounded(self, monkeypatch):
+        # A thread for each task, which enters a block and never leaves it
+        monkeypatch.setattr(tensordict.utils, "_MAX_OPEN_BLOCKS", 10)
+        before = _interaction_type._mode
+        try:
+            for _ in range(30):
+                thread = threading.Thread(target=set_interaction_type("mean").__enter__)
+                thread.start()
+                thread.join(10)
+            assert _interaction_type._mode is InteractionType.MEAN
+        finally:
+            _interaction_type.set_mode(before)
+        assert len(_interaction_type._open_default) <= 10
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_skip_existing_none_block_outlives_default_block_threads(self):
+        # A set_skip_existing(None) block, which keeps the mode, entered inside
+        # a default block that ends first
+        def trigger():
+            c = set_skip_existing(True)
+            b = set_skip_existing(None)
+            b._called = True
+            c.__enter__()
+            b.__enter__()
+            c.__exit__(None, None, None)
+            b.__exit__(None, None, None)
+
+        self._other_thread_after(
+            set_skip_existing, skip_existing, (["out"], ["out"]), trigger
+        )
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_skip_existing_none_block_nested_in_itself_in_one_thread_does_not_warn(
+        self,
+    ):
+        # A set_skip_existing(None) block object entered again while open,
+        # around an explicit block: both of its exits restore the mode from
+        # before its last entry, now and in 0.18
+        def run():
+            b = set_skip_existing(None)
+            b._called = True
+            with set_skip_existing(False):
+                b.__enter__()
+                with set_skip_existing(True, thread_local=False):
+                    b.__enter__()
+                    b.__exit__(None, None, None)
+                    b.__exit__(None, None, None)
+                    return skip_existing()
+
+        assert self._in_one_thread(set_skip_existing, run) == (True, 0)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_failed_skip_existing_none_entry_leaves_no_trace_threads(self):
+        # set_skip_existing(None) entered as a context manager raises, as on
+        # main, and leaves no block open: the warnings keep firing
+        block = set_skip_existing(None)
+        with pytest.raises(RuntimeError, match="It seems"):
+            with block:
+                pass
+        assert block._block is None
+        assert not _skip_existing._gave_up
+        a, release, _ = self._hold_block_in_thread(
+            set_skip_existing(True), skip_existing
+        )
+        try:
+            assert self._read_in_thread(skip_existing) == (True, 1)
+        finally:
+            release.set()
+            a.join(10)
+        assert not a.is_alive()
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_extra_thread_local_exit_in_default_block_threads(
+        self, switch, read, first, second
+    ):
+        # An extra exit of a thread_local=True block object, while a default
+        # block is open: in 0.18 it ends that block, so the thread's next
+        # thread_local=False block writes the mode of all threads, as today.
+        # Another thread reads it without a warning.
+        def run():
+            tl = switch(second[0], thread_local=True)
+            tl.__enter__()
+            tl.__exit__(None, None, None)
+            with switch(second[0]):
+                tl.__exit__(None, None, None)
+                with switch(first[0], thread_local=False):
+                    return self._read_in_thread(read)
+
+        assert self._in_one_thread(switch, run) == ((first[1], 0), 0)
+        assert self._MANAGERS[switch]._gave_up
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_thread_local_block_in_generator_resumed_in_other_thread_threads(
+        self, switch, read, first, second
+    ):
+        # A generator that holds a thread_local=True block, started in thread A
+        # and finished in thread B, which holds a default block: in 0.18 the
+        # block's exit ends B's default block, so B's thread_local=False block
+        # then writes the mode of all threads, as today. Thread C reads it
+        # without a warning.
+        def gen():
+            with switch(second[0], thread_local=True):
+                yield
+
+        g = gen()
+        out = {}
+
+        def thread_a():
+            next(g)
+
+        def thread_b():
+            with switch(second[0]):
+                next(g, None)
+                with switch(first[0], thread_local=False):
+                    out["read"] = self._read_in_thread(read)
+
+        manager = self._MANAGERS[switch]
+        before = manager._mode
+        for target in (thread_a, thread_b):
+            thread = threading.Thread(target=target)
+            thread.start()
+            thread.join(10)
+        manager.set_mode(before)
+        assert out["read"] == (first[1], 0)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_thread_local_block_inside_default_block_keeps_warnings_threads(
+        self, switch, read, first, second
+    ):
+        # A thread_local=True block inside a default block, in order, does not
+        # stop the warnings: another thread's default block still warns a
+        # reader whose value 0.18 changes.
+        def run():
+            with switch(second[0]):
+                with switch(first[0], thread_local=True):
+                    pass
+
+        self._in_one_thread(switch, run)
+        assert not self._MANAGERS[switch]._gave_up
+        a, release, _ = self._hold_block_in_thread(switch(first[0]), read)
+        try:
+            assert self._read_in_thread(read) == (first[1], 1)
+        finally:
+            release.set()
+            a.join(10)
+        assert not a.is_alive()
+
+    class _Keys:
+        in_keys = ["in"]
+        out_keys = ["zz"]
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_skip_existing_none_function_leaves_blocks_open_in_one_thread_does_not_warn(
+        self,
+    ):
+        # Two calls of a set_skip_existing(None) function, each leaving a
+        # thread_local=False block open, then a default block and an exit of the
+        # second block: the thread reads main's value, without a warning
+        td = TensorDict({"in": torch.zeros(())}, [])
+        f0 = set_skip_existing(True, thread_local=False)
+        f1 = set_skip_existing(["out"], thread_local=False)
+
+        def call(block):
+            @set_skip_existing(None)
+            def forward(self, tensordict):
+                block.__enter__()
+
+            forward(self._Keys(), td)
+
+        def run():
+            call(f0)
+            call(f1)
+            with set_skip_existing(False):
+                f1.__exit__(None, None, None)
+                inside = skip_existing()
+            f0.__exit__(None, None, None)
+            return inside
+
+        assert self._in_one_thread(set_skip_existing, run) == (False, 0)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("thread_local", [None, True])
+    def test_skip_existing_none_function_keeps_warnings_threads(self, thread_local):
+        # A set_skip_existing(None) function that changes no mode, called
+        # outside any default block, does not stop the warnings
+        td = TensorDict({"in": torch.zeros(())}, [])
+
+        @set_skip_existing(None, thread_local=thread_local)
+        def forward(self, tensordict):
+            return tensordict
+
+        def run():
+            forward(self._Keys(), td)
+            with set_skip_existing(True):
+                forward(self._Keys(), td)
+
+        self._in_one_thread(set_skip_existing, run)
+        assert _skip_existing._gave_up is (thread_local is True)
+        if thread_local:
+            return
+        a, release, _ = self._hold_block_in_thread(
+            set_skip_existing(True), skip_existing
+        )
+        try:
+            assert self._read_in_thread(skip_existing) == (True, 1)
+        finally:
+            release.set()
+            a.join(10)
+        assert not a.is_alive()
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_skip_existing_none_function_while_other_thread_holds_block_threads(
+        self,
+    ):
+        # A set_skip_existing(None) function that changes no mode, called while
+        # another thread holds a default block, does not stop the warnings: a
+        # thread that reads the other thread's mode still gets its warning
+        td = TensorDict({"in": torch.zeros(())}, [])
+
+        @set_skip_existing(None)
+        def forward(self, tensordict):
+            return tensordict
+
+        owner, release, _ = self._hold_block_in_thread(
+            set_skip_existing(True), skip_existing
+        )
+        try:
+            self._read_in_thread(lambda: forward(self._Keys(), td))
+            assert not _skip_existing._gave_up
+            assert self._read_in_thread(skip_existing) == (True, 1)
+        finally:
+            release.set()
+            owner.join(10)
+        assert not owner.is_alive()
+
+    def test_one_thread_program_never_warns(self):
+        # The warning blames another thread, so a program that runs none gets
+        # no warning: not even when compiled code, whose writes the record of
+        # 0.18 leaves out, leaves a mode set inside an eager block of that mode.
+        # In a new process, as pytest can run other threads.
+        script = """
+import threading
+import warnings
+
+import torch
+from tensordict.nn import (
+    composite_lp_aggregate,
+    interaction_type,
+    InteractionType,
+    set_composite_lp_aggregate,
+    set_interaction_type,
+    set_skip_existing,
+    skip_existing,
+)
+
+warnings.filterwarnings("error", message="This thread read")
+
+
+def run_compiled(enter):
+    def fn(x):
+        enter()
+        return x + 1
+
+    torch.compile(fn, backend="eager", fullgraph=True)(torch.zeros(3))
+
+
+with set_interaction_type("random"):
+    run_compiled(lambda: set_interaction_type("mean").__enter__())
+    assert interaction_type() is InteractionType.MEAN
+with set_skip_existing(True):
+    run_compiled(lambda: set_skip_existing(False).__enter__())
+    assert skip_existing() is False
+with set_composite_lp_aggregate(True):
+    run_compiled(lambda: set_composite_lp_aggregate(False).__enter__())
+    assert composite_lp_aggregate() is False
+assert threading.active_count() == 1
+print("done")
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, timeout=120
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "done"
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_compiled_set_then_block_of_same_mode_threads(self):
+        # .set() makes True the process-wide mode, now and in 0.18, in compiled
+        # code too: a thread that reads True while another thread holds a True
+        # block gets no warning
+        default = set_composite_lp_aggregate(True)
+
+        def fn(x):
+            default.set()
+            return x + 1
+
+        torch.compile(fn, backend="eager", fullgraph=True)(torch.zeros(3))
+        try:
+            owner, release, _ = self._hold_block_in_thread(
+                set_composite_lp_aggregate(True), composite_lp_aggregate
+            )
+            try:
+                assert self._read_in_thread(composite_lp_aggregate) == (True, 0)
+            finally:
+                release.set()
+                owner.join(10)
+            assert not owner.is_alive()
+        finally:
+            default.unset()
+
+    # switch, reader, the mode of a program without blocks, a block's mode, the
+    # value it reads, and a mode for a block that compiled code can enter
+    _COMPILED = [
+        (
+            set_interaction_type,
+            interaction_type,
+            None,
+            "random",
+            InteractionType.RANDOM,
+            "mean",
+        ),
+        (set_skip_existing, skip_existing, False, True, True, False),
+        (set_composite_lp_aggregate, composite_lp_aggregate, False, True, True, False),
+    ]
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, base, mode, value, inner", _COMPILED)
+    def test_eager_exit_of_block_that_compiled_code_entered_threads(
+        self, switch, read, base, mode, value, inner
+    ):
+        # Compiled code enters a block while another thread holds one, and eager
+        # code ends it: the other thread's mode is back, and a new thread, which
+        # reads its own mode in 0.18, gets the warning. When that block has ended
+        # too, a block with the first mode gives no warning.
+        block = switch(inner)
+
+        def fn(x):
+            block.__enter__()
+            return x + 1
+
+        for held, expected in ((mode, (value, 1)), (base, (base, 0))):
+            owner, release, _ = self._hold_block_in_thread(switch(held), read)
+            try:
+                if held is mode:
+                    torch.compile(fn, backend="eager", fullgraph=True)(torch.zeros(3))
+                    block.__exit__(None, None, None)
+                assert self._read_in_thread(read) == expected
+            finally:
+                release.set()
+                owner.join(10)
+            assert not owner.is_alive()
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("state", ["newest", "not_newest", "gave_up"])
+    @pytest.mark.parametrize("thread_local", [None, False])
+    @pytest.mark.parametrize("switch, read, base, mode, value, inner", _COMPILED)
+    def test_compiled_exit_of_block_that_eager_code_entered_threads(
+        self, monkeypatch, switch, read, base, mode, value, inner, thread_local, state
+    ):
+        # Compiled code that ends a block which eager code entered: the block is
+        # the thread's newest or not, or this mode's warnings stopped before. The
+        # record of 0.18 stays as the entry made it, so no thread gets a warning
+        # for this mode any more, and later blocks are not counted. In the test's
+        # own thread: Python without the GIL can crash where compiled code runs in
+        # another one.
+        manager = self._MANAGERS[switch]
+        monkeypatch.setattr(manager._local, "warned", False)
+        before = manager._mode
+        block = switch(mode, thread_local=thread_local)
+        other = switch(mode)
+
+        def fn(x):
+            block.__exit__(None, None, None)
+            return x + 1
+
+        if state == "gave_up":
+            with other:
+                pass
+            other.__exit__(None, None, None)
+        block.__enter__()
+        if state == "not_newest":
+            other.__enter__()
+        torch.compile(fn, backend="eager", fullgraph=True)(torch.zeros(3))
+        owner, release, _ = self._hold_block_in_thread(switch(base), read)
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                assert read() == base
+            assert not caught
+            assert self._read_in_thread(read) == (base, 0)
+        finally:
+            release.set()
+            owner.join(10)
+            manager.set_mode(before)
+        assert not owner.is_alive()
+        assert not manager._open_default
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("leave", ["open", "close"])
+    def test_thread_local_skip_existing_none_function_in_default_block_threads(
+        self, leave
+    ):
+        # A set_skip_existing(None, thread_local=True) function whose body
+        # leaves a default block open, or ends the one open at its call, then
+        # a thread_local=False block: another thread reads main's value,
+        # without a warning
+        td = TensorDict({"in": torch.zeros(())}, [])
+        b = set_skip_existing(True)
+
+        @set_skip_existing(None, thread_local=True)
+        def forward(self, tensordict):
+            if leave == "open":
+                b.__enter__()
+            else:
+                b.__exit__(None, None, None)
+
+        def run():
+            if leave == "close":
+                b.__enter__()
+            forward(self._Keys(), td)
+            with set_skip_existing(["out"], thread_local=False):
+                read = self._read_in_thread(skip_existing)
+            if leave == "open":
+                b.__exit__(None, None, None)
+            return read
+
+        assert self._in_one_thread(set_skip_existing, run) == ((["out"], 0), 0)
 
     def test_thread_local_module(self):
         # The policy of a thread outside the block returns the mean while
@@ -4515,6 +6166,48 @@ class TestSkipExisting:
 
         leaky(TensorDict({"in": torch.zeros(())}, []))
         assert calls == [True, False]
+        assert skip_existing() is False
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_leaked_block_written_back_no_warning_threads(self):
+        # A forward that leaves a block open, whose mode the module call
+        # restores: other threads read the restored mode, as they will in
+        # TensorDict 0.18, so they get no warning.
+        leaked = []
+
+        def leak(x):
+            leaked.append(set_skip_existing(True))
+            leaked[-1].__enter__()
+            return x + 1
+
+        leaky = TensorDictModule(leak, in_keys=["in"], out_keys=["out"])
+        try:
+            leaky(TensorDict({"in": torch.zeros(())}, []))
+            assert TestInteractionType._read_in_thread(skip_existing) == (False, 0)
+            # Another thread's default block that keeps the restored mode
+            # does not make this thread's read warn either
+            entered, release = threading.Event(), threading.Event()
+
+            def hold():
+                with set_skip_existing(False):
+                    entered.set()
+                    release.wait(10)
+
+            thread = threading.Thread(target=hold)
+            thread.start()
+            try:
+                assert entered.wait(10)
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    assert skip_existing() is False
+                assert caught == []
+            finally:
+                release.set()
+                thread.join(10)
+            assert not thread.is_alive()
+        finally:
+            for block in reversed(leaked):
+                block.__exit__(None, None, None)
         assert skip_existing() is False
 
 
@@ -11024,7 +12717,7 @@ class TestCompositeDist:
             except RuntimeError as err:
                 errors.append(err)
 
-        with set_composite_lp_aggregate(aggregate):
+        with set_composite_lp_aggregate(aggregate, thread_local=False):
             module = ProbabilisticTensorDictModule(
                 in_keys=["params"],
                 out_keys=["cont"],
@@ -11038,7 +12731,7 @@ class TestCompositeDist:
                 thread.start()
                 assert inside.wait(10)
                 assert composite_lp_aggregate() is aggregate
-                with set_composite_lp_aggregate(not aggregate):
+                with set_composite_lp_aggregate(not aggregate, thread_local=False):
                     release.set()
                     thread.join(10)
                     assert not thread.is_alive()

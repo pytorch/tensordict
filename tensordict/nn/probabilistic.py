@@ -45,7 +45,11 @@ from tensordict.tensorclass import is_non_tensor
 from tensordict.tensordict import TensorDictBase
 from tensordict.utils import (
     _ContextManager,
+    _IN_THREAD,
+    _MAX_OPEN_BLOCKS,
+    _ModeManager,
     _OwnModeBlock,
+    _UNSET_MODE,
     _user_stacklevel,
     _zip_strict,
     unravel_key,
@@ -136,7 +140,7 @@ class InteractionType(StrEnum):
         return None  # Default behavior if not found
 
 
-_interaction_type = _ContextManager()
+_interaction_type = _ModeManager(what="interaction type", setter="set_interaction_type")
 
 
 def _torch_deterministic_register() -> dict[type, InteractionType]:
@@ -189,7 +193,8 @@ class set_interaction_type(_DecoratorContextManager):
     returns ``type``, and every :class:`ProbabilisticTensorDictModule` uses it
     instead of its ``default_interaction_type``. When the block ends, the
     previous value comes back. By default the interaction type applies to
-    the whole process (see ``thread_local``).
+    the whole process (see ``thread_local``); starting with TensorDict 0.18,
+    it will apply to the calling thread only.
 
     Args:
         type (InteractionType or str, optional): the interaction type, for
@@ -198,13 +203,18 @@ class set_interaction_type(_DecoratorContextManager):
             Defaults to ``InteractionType.DETERMINISTIC``.
 
     Keyword Args:
-        thread_local (bool, optional): if ``True``, the interaction type
-            applies to the calling thread only, and blocks that other threads
-            enter do not change it. Inside the block, blocks without this flag
-            that the same thread enters stay in that thread too. Threads
-            started inside the block see the process-wide interaction type.
-            If ``False``, the interaction type applies to the whole process.
-            Defaults to ``False``.
+        thread_local (bool, optional): if ``True``, the interaction type applies
+            to the calling thread only, and blocks that other threads enter do
+            not change it. Inside the block, blocks without this flag that the
+            same thread enters stay in that thread too. Threads started inside
+            the block see the process-wide interaction type. If ``False``, the
+            interaction type applies to the whole process. If unspecified
+            (``None``), it applies to the whole process, as with ``False``, and
+            a thread that reads it while the block is open in another thread,
+            and that will read another mode in TensorDict 0.18, gets a
+            :class:`FutureWarning`, once per thread. Starting with TensorDict
+            0.18, the default will change to ``True``. See
+            :ref:`thread-safety-modes`. Defaults to ``None``.
 
     Examples:
         >>> import torch
@@ -240,7 +250,7 @@ class set_interaction_type(_DecoratorContextManager):
         self,
         type: InteractionType | str | None = InteractionType.DETERMINISTIC,
         *,
-        thread_local: bool = False,
+        thread_local: bool | None = None,
     ) -> None:
         super().__init__()
         if not isinstance(type, InteractionType) and type is not None:
@@ -250,24 +260,90 @@ class set_interaction_type(_DecoratorContextManager):
                 raise ValueError(f"{type} is not a valid InteractionType")
         self.type = type
         self.thread_local = thread_local
+        self._entered_compiled = False
+
+    # The default block that eager code entered last with this instance, while it is
+    # open: its cell, or a mark (see _IN_THREAD). Threads can share an instance, so
+    # read it once per call.
+    _block: Any = None
+    # What a thread_local=False entry keeps for the exits: see enter_block
+    _token: Any = None
+    # Whether compiled code entered this instance, and no exit followed. Compiled
+    # code reads neither _block nor _token: it would compile again whenever eager
+    # code opens or closes a block
+    _entered_compiled: bool = False
 
     def clone(self) -> set_interaction_type:
         # override this method if your children class takes __init__ parameters
         return type(self)(self.type, thread_local=self.thread_local)
 
     def __enter__(self) -> None:
-        if self.thread_local:
+        if self.thread_local is None and not is_dynamo_compiling():
+            manager = _interaction_type
+            if not manager._has_thread_modes or manager._local.mode is _UNSET_MODE:
+                mode = self.type
+                self.prev = manager._mode
+                stack = manager._local.stack
+                if stack and (manager._gave_up or len(stack) >= _MAX_OPEN_BLOCKS):
+                    manager.give_up()
+                    stack.clear()
+                # This thread's cell, and one count of an open default block
+                self._block = cell = [mode]
+                stack.append(cell)
+                manager._open_default.append(None)
+                manager._mode = mode
+            else:
+                # Inside this thread's own mode
+                self.prev = manager._local.mode
+                manager._local.mode = self.type
+                self._block = _IN_THREAD
+        elif self.thread_local:
             self.prev = _interaction_type.get_thread_mode()
             _interaction_type.set_thread_mode(self.type)
-        else:
+        elif is_dynamo_compiling():
+            # Compiled code sets the process-wide mode, as before
             self.prev = _interaction_type.get_mode()
             _interaction_type.set_mode(self.type)
+            self._entered_compiled = True
+        else:
+            self.prev, self._token = _interaction_type.enter_block(self.type)
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        prev = self.prev
         if self.thread_local:
-            _interaction_type.set_thread_mode(self.prev)
+            _interaction_type.set_thread_mode(prev)
+            return
+        if is_dynamo_compiling():
+            _interaction_type.exit_compiled(self, prev)
+            return
+        block = self._block
+        if block.__class__ is list:
+            manager = _interaction_type
+            self._block = None
+            stack = manager._local.stack
+            if stack and stack[-1] is block:
+                # del, not pop(): no method lookup and no call
+                del stack[-1]
+                count = manager._open_default
+                if count:
+                    del count[-1]
+            else:
+                manager.close_out_of_order(stack, block)
+            if manager._has_thread_modes and manager._local.mode is not _UNSET_MODE:
+                # Out of order with a later thread_local block
+                manager.give_up()
+                manager._local.mode = prev
+            else:
+                manager._mode = prev
+        elif block is None and self._entered_compiled:
+            # Compiled code entered the block, and kept no record of it
+            self._entered_compiled = False
+            _ContextManager.set_mode(_interaction_type, prev)
+        elif self.thread_local is None:
+            self._block = None
+            _interaction_type.exit_in_thread(prev)
         else:
-            _interaction_type.set_mode(self.prev)
+            _interaction_type.exit_block(prev, self._token)
 
 
 @contextlib.contextmanager

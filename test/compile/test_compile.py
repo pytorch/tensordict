@@ -12,6 +12,7 @@ import platform
 import re
 import sys
 import textwrap
+import threading
 import warnings
 import weakref
 from pathlib import Path
@@ -20,6 +21,7 @@ from typing import Any, Callable
 import numpy as np
 import pytest
 import tensordict.base
+import tensordict.utils
 import torch
 from _utils_internal import is_npu_available, legacy_lazy_mode
 from packaging import version
@@ -44,6 +46,7 @@ from tensordict import (
 from tensordict._unbatched import _HAS_WRAPPER_SUBCLASS_FIX, UnbatchedTensor
 from tensordict.base import _get_defaults_to_none, _set_get_defaults_to_none
 from tensordict.nn import (
+    composite_lp_aggregate,
     CompositeDistribution,
     CudaGraphModule,
     functional_vmap,
@@ -52,6 +55,7 @@ from tensordict.nn import (
     ProbabilisticTensorDictSequential as ProbSeq,
     set_composite_lp_aggregate,
     set_interaction_type,
+    set_skip_existing,
     TensorDictModule,
     TensorDictModule as Mod,
     TensorDictSequential as Seq,
@@ -60,6 +64,8 @@ from tensordict.nn.functional_modules import (
     PYTREE_REGISTERED_LAZY_TDS,
     PYTREE_REGISTERED_TDS,
 )
+from tensordict.nn.probabilistic import _interaction_type
+from tensordict.nn.utils import _composite_lp_aggregate, _skip_existing
 from tensordict.store._utils import _prepare_indexed_value
 from tensordict.tensorclass import TensorClass
 from tensordict.utils import (
@@ -5655,6 +5661,159 @@ def _count_compiles(fn, *args):
 
 
 class TestGuardCount:
+    def test_default_blocks_frames_threads(self):
+        # A compiled module called inside many default blocks, a new block
+        # each time, between calls outside of any block, and while another
+        # thread holds a default block, compiles once per mode, as before.
+        prob_mod = Prob(
+            in_keys=["loc", "scale"],
+            out_keys=["sample"],
+            distribution_class=torch.distributions.Normal,
+        )
+        td = TensorDict(loc=torch.zeros(3), scale=torch.ones(3))
+        counter = CompileCounterWithBackend("eager")
+        prob_c = torch.compile(prob_mod, backend=counter, fullgraph=True)
+        prob_c(td.copy())
+        for _ in range(4):
+            with set_interaction_type("random"):
+                prob_c(td.copy())
+            prob_c(td.copy())
+        assert counter.frame_count == 2
+        for _ in range(4):
+            held, release = threading.Event(), threading.Event()
+
+            def hold(held, release):
+                with set_interaction_type("random"):
+                    held.set()
+                    release.wait(10)
+
+            thread = threading.Thread(target=hold, args=(held, release))
+            thread.start()
+            try:
+                assert held.wait(10)
+                prob_c(td.copy())
+            finally:
+                release.set()
+                thread.join(10)
+            assert not thread.is_alive()
+            prob_c(td.copy())
+        assert counter.frame_count == 2
+
+    def test_block_inside_compiled_no_thread_token(self, monkeypatch):
+        # A default block entered inside compiled code sets the process-wide
+        # mode, as before, and is not counted for the warning of other threads.
+        opened = []
+
+        class RecordedOpenBlocks(list):
+            def append(self, item):
+                opened.append(item)
+                super().append(item)
+
+        monkeypatch.setattr(_interaction_type, "_open_default", RecordedOpenBlocks())
+
+        def fn(x):
+            with set_interaction_type("random"):
+                return x + 1
+
+        counter = CompileCounterWithBackend("eager")
+        torch.compile(fn, backend=counter, fullgraph=True)(torch.zeros(3))
+        assert counter.frame_count == 1
+        assert opened == []
+        fn(torch.zeros(3))
+        assert len(opened) == 1
+
+    def test_block_shared_with_eager_code_compiles_once(self):
+        # A compiled function that enters a block object does not depend on
+        # whether eager code holds the same object open. The mode is the block's
+        # throughout, as the function compiles for each mode that it finds.
+        before = _interaction_type._mode
+        block = set_interaction_type("mean")
+
+        def fn(x):
+            # torch 2.11 cannot trace a with statement on an outer object
+            block.__enter__()
+            out = x + 1
+            block.__exit__(None, None, None)
+            return out
+
+        counter = CompileCounterWithBackend("eager")
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        _interaction_type.set_mode(block.type)
+        try:
+            for _ in range(3):
+                compiled(torch.zeros(3))
+                with block:
+                    compiled(torch.zeros(3))
+        finally:
+            _interaction_type.set_mode(before)
+        assert counter.frame_count == 1
+
+    @pytest.mark.parametrize("enter", ["set", "__enter__"])
+    def test_block_left_open_by_compiled_code_compiles_twice(self, monkeypatch, enter):
+        # A compiled function that sets a mode through one object, call after
+        # call, compiles for the mode before the first call and for its own, not
+        # for each entry that stays open (which hit the recompile limit).
+        monkeypatch.setattr(_composite_lp_aggregate, "_gave_up", False)
+        before = _composite_lp_aggregate._mode
+        default = set_composite_lp_aggregate(True)
+
+        def fn(x):
+            getattr(default, enter)()
+            return x + 1
+
+        counter = CompileCounterWithBackend("eager")
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        try:
+            for _ in range(10):
+                compiled(torch.zeros(3))
+                assert composite_lp_aggregate()
+        finally:
+            _composite_lp_aggregate.set_mode(before)
+        assert counter.frame_count <= 2
+
+    @pytest.mark.parametrize("thread_local", [None, False])
+    @pytest.mark.parametrize(
+        "switch, manager, mode",
+        [
+            (set_interaction_type, _interaction_type, "mean"),
+            (set_skip_existing, _skip_existing, False),
+            (set_composite_lp_aggregate, _composite_lp_aggregate, True),
+        ],
+        ids=["interaction_type", "skip_existing", "composite_lp_aggregate"],
+    )
+    def test_block_ended_by_compiled_code_compiles_twice(
+        self, monkeypatch, switch, manager, mode, thread_local
+    ):
+        # A compiled function that ends a block which eager code entered compiles
+        # for the mode that the first call brings back and for the one of the
+        # blocks around it, not for each number of these blocks (which hit the
+        # recompile limit)
+        monkeypatch.setattr(manager, "_gave_up", False)
+        monkeypatch.setattr(manager, "_open_default", [])
+        monkeypatch.setattr(manager._local, "stack", [])
+        before = manager._mode
+        block = switch(mode, thread_local=thread_local)
+        around = [switch(mode) for _ in range(10)]
+
+        def fn(x):
+            block.__exit__(None, None, None)
+            return x + 1
+
+        counter = CompileCounterWithBackend("eager")
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        try:
+            for other in around:
+                block.__enter__()
+                compiled(torch.zeros(3))
+                other.__enter__()
+            for other in reversed(around):
+                other.__exit__(None, None, None)
+            assert manager._mode is before
+        finally:
+            manager.set_mode(before)
+        assert counter.frame_count <= 2
+        assert not manager._open_default
+
     @pytest.mark.parametrize("tensor_only", [False, True])
     def test_tc_construction_eager_and_compiled(self, tensor_only):
         @tensorclass(tensor_only=tensor_only)
