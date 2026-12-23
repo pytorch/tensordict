@@ -1422,7 +1422,7 @@ def _check_field_name(cls: type, name: str) -> None:
     if name in _METHOD_FIELD_NAMES:
         member = next((vars(c)[name] for c in cls.__mro__ if name in vars(c)), None)
         if all(
-            func.__module__.partition(".")[0] == "tensordict"
+            (func.__module__ or "").partition(".")[0] == "tensordict"
             for func in _attribute_functions(member)
         ):
             return
