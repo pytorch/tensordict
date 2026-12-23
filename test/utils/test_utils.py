@@ -1367,21 +1367,18 @@ def test_agent_skill(monkeypatch, tmp_path):
         load: torch.Tensor
         index: torch.Tensor
         box: torch.Tensor
-        tags: tuple
         info: object
 
     mesh = Mesh(
         load=torch.ones(2),
         index=torch.arange(2),
         box=UnbatchedTensor(torch.eye(3)),
-        tags=("a", "b"),
         info=NonTensorData([1, 2, 3]),
         batch_size=[2],
     )
     assert mesh[0].box.shape == (3, 3)
-    assert mesh[0].tags == ("a", "b")
     assert mesh[0].info == [1, 2, 3]
-    assert mesh.replace(tags=["a", "b"])[0].tags == "a"
+    assert mesh.replace(info=["a", "b"])[0].info == "a"
     assert mesh.to(torch.float64).index.dtype == torch.float64
     cast = mesh.to(torch.float64, cast_filter=tensordict.is_inexact)
     assert (cast.load.dtype, cast.index.dtype) == (torch.float64, torch.int64)

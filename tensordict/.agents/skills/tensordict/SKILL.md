@@ -101,7 +101,7 @@ for i in range(steps):
 
 - `batch_size` holds only the dimensions that every field shares. Keep a value that the whole batch shares, such as a periodic box or the connectivity of a mesh, in an object of its own. You can also wrap it, `box=UnbatchedTensor(box)`, with `from tensordict import UnbatchedTensor` (experimental), but only if all the objects that you stack or concatenate have the same value: the result keeps the first one. `memmap` does not take it.
 - A field name that `TensorClass` already uses, such as `load`, `frac`, `values`, or `names`, raises. Rename the field, or write `class Mesh(TensorClass, shadow=True)`. `batch_size` is always taken.
-- A list is split over the batch, or becomes a tensor. For one value that all items share, use a tuple of strings or `NonTensorData([...])`, with `from tensordict import NonTensorData`.
+- A list is split over the batch, or becomes a tensor. For one value that all items share, use `NonTensorData([...])`, with `from tensordict import NonTensorData`.
 - `x.to(torch.float64)` also casts integer fields, such as indices. Write `x.to(torch.float64, cast_filter=tensordict.is_inexact)`.
 - Read a field with `x.pos` or `x.get("pos")`, not `x["pos"]`: a tensorclass is indexed along its batch dimensions.
 - An in-place write to an object from `load_memmap` changes its files. Call `.clone()` first.
