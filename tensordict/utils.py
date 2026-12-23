@@ -120,10 +120,25 @@ __all__ = [
 ]
 
 
+# Before PyTorch 2.16, importing torch._functorch._aot_autograd.runtime_wrappers
+# before Dynamo makes every later torch.compile call raise (#3231). There,
+# tensordict must import Dynamo itself.
+@pyvers.implement_for("torch", None, "2.16")
+def _can_defer_dynamo() -> bool:
+    return False
+
+
+@pyvers.implement_for("torch", "2.16")
+def _can_defer_dynamo() -> bool:
+    return True
+
+
 # Importing Dynamo also imports Triton, whose native extension can enable
 # the GIL. Keep eager CUDA usable without importing either on these builds.
-_DEFER_DYNAMO = bool(sysconfig.get_config_var("Py_GIL_DISABLED")) and (
-    importlib.util.find_spec("triton") is not None
+_DEFER_DYNAMO = (
+    bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+    and importlib.util.find_spec("triton") is not None
+    and _can_defer_dynamo()
 )
 if _DEFER_DYNAMO and not TYPE_CHECKING:
     from torch._functorch.vmap import _add_batch_dim, _remove_batch_dim

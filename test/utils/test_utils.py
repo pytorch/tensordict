@@ -54,6 +54,7 @@ from tensordict._indexing import _slice_length, convert_ellipsis_to_idx
 from tensordict._tensorcollection import TensorCollection
 from tensordict.utils import (
     _cache_while_locked,
+    _can_defer_dynamo,
     _check_recursive_properties,
     _get_shared_executor,
     _getitem_batch_size,
@@ -2338,7 +2339,8 @@ def test_logging_level_env_var(level, expected_level, shows_debug):
 
 
 @pytest.mark.skipif(
-    not sysconfig.get_config_var("Py_GIL_DISABLED"), reason="free-threaded Python"
+    not (sysconfig.get_config_var("Py_GIL_DISABLED") and _can_defer_dynamo()),
+    reason="needs free-threaded Python and PyTorch 2.16 or later",
 )
 def test_eager_import_does_not_load_triton(tmp_path):
     (tmp_path / "triton.py").write_text(
