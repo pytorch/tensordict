@@ -3867,6 +3867,11 @@ def _batch_mismatch_error(
             "wrap it in NonTensorData (in a tensorclass, the nocast option stores "
             "scalars as they are)."
         )
+    else:
+        msg += (
+            " To store one value for the whole batch, wrap a tensor in "
+            "UnbatchedTensor, and a list or another object in NonTensorData."
+        )
     return RuntimeError(msg)
 
 

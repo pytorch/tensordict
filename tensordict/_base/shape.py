@@ -3047,11 +3047,12 @@ class _ShapeOps:
         if start_dim < 0:
             start_dim = self.ndim + start_dim
         if end_dim < 0:
-            end_dim = self.ndim + end_dim
-            if end_dim < 0:
+            if end_dim < -self.ndim:
                 raise ValueError(
-                    f"Incompatible end_dim {end_dim} for tensordict with shape {self.shape}."
+                    f"Incompatible end_dim {end_dim} for tensordict with batch_size {self.batch_size}. "
+                    "A negative dim counts back from the last batch dimension."
                 )
+            end_dim = self.ndim + end_dim
         if end_dim < start_dim:
             if not self._flatten_lenient:
                 raise ValueError(
