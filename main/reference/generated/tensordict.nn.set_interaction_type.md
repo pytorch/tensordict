@@ -1,6 +1,6 @@
 # set_interaction_type
 
-*class*tensordict.nn.set_interaction_type(*type: [InteractionType](tensordict.nn.InteractionType.html#tensordict.nn.InteractionType) | [str](https://docs.python.org/3/builtins/stdtypes.html#str) | [None](https://docs.python.org/3/builtins/constants.html#None) = InteractionType.DETERMINISTIC*, ***, *thread_local: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*)
+*class*tensordict.nn.set_interaction_type(*type: [InteractionType](tensordict.nn.InteractionType.html#tensordict.nn.InteractionType) | [str](https://docs.python.org/3/builtins/stdtypes.html#str) | [None](https://docs.python.org/3/builtins/constants.html#None) = InteractionType.DETERMINISTIC*, ***, *thread_local: [bool](https://docs.python.org/3/builtins/functions.html#bool) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*)
 
 Bases: `_DecoratorContextManager`
 
@@ -10,7 +10,8 @@ Inside the block, [`interaction_type()`](tensordict.nn.interaction_type.html#ten
 returns `type`, and every [`ProbabilisticTensorDictModule`](tensordict.nn.ProbabilisticTensorDictModule.html#tensordict.nn.ProbabilisticTensorDictModule) uses it
 instead of its `default_interaction_type`. When the block ends, the
 previous value comes back. By default the interaction type applies to
-the whole process (see `thread_local`).
+the whole process (see `thread_local`); starting with TensorDict 0.18,
+it will apply to the calling thread only.
 
 Parameters:
 
@@ -21,13 +22,18 @@ Defaults to `InteractionType.DETERMINISTIC`.
 
 Keyword Arguments:
 
-**thread_local** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, the interaction type
-applies to the calling thread only, and blocks that other threads
-enter do not change it. Inside the block, blocks without this flag
-that the same thread enters stay in that thread too. Threads
-started inside the block see the process-wide interaction type.
-If `False`, the interaction type applies to the whole process.
-Defaults to `False`.
+**thread_local** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, the interaction type applies
+to the calling thread only, and blocks that other threads enter do
+not change it. Inside the block, blocks without this flag that the
+same thread enters stay in that thread too. Threads started inside
+the block see the process-wide interaction type. If `False`, the
+interaction type applies to the whole process. If unspecified
+(`None`), it applies to the whole process, as with `False`, and
+a thread that reads it while the block is open in another thread,
+and that will read another mode in TensorDict 0.18, gets a
+[`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning), once per thread. Starting with TensorDict
+0.18, the default will change to `True`. See
+[Mode blocks](../../thread_safety.html#thread-safety-modes). Defaults to `None`.
 
 Examples
 

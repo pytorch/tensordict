@@ -72,12 +72,65 @@ object:
   call: inside the block, the module uses the new parameters in every
   thread.
 - A mode block entered without ``thread_local=True``: it applies to all
-  threads while it lasts. :class:`~tensordict.set_printoptions`,
+  threads while it lasts (see :ref:`thread-safety-modes`). :class:`~tensordict.set_printoptions`,
   :class:`~tensordict.set_list_to_stack`,
   :class:`~tensordict.set_capture_non_tensor_stack`, and
   :class:`~tensordict.set_lazy_legacy` have no such argument, and always
   apply to all threads.
 - :func:`torch.compile` from several threads, which PyTorch does not support.
+
+.. _thread-safety-modes:
+
+Mode blocks
+-----------
+
+Three blocks set a mode that :mod:`tensordict.nn` modules read on each call:
+:class:`~tensordict.nn.set_interaction_type`,
+:class:`~tensordict.nn.set_skip_existing`, and
+:class:`~tensordict.nn.set_composite_lp_aggregate`. Each takes a
+``thread_local`` argument:
+
+- ``thread_local=True``: the block applies to the calling thread only.
+  Blocks that other threads enter do not change the mode it sets, and blocks
+  without the flag that the same thread enters inside it stay in that thread
+  too.
+- ``thread_local=False``: the block applies to all threads while it lasts.
+- Unspecified (the default): the block applies to all threads, as with
+  ``False``. Starting with TensorDict 0.18, the default will change to
+  ``thread_local=True``. Until then, a thread that reads a mode which differs
+  from the mode it will read with the same code in TensorDict 0.18 gets a
+  :class:`FutureWarning`, once per thread and mode. In 0.18, a thread reads
+  the mode of its own newest open block, else the process-wide mode that
+  ``thread_local=False`` blocks and ``.set()`` give; inside its own block,
+  such a write changes its own mode, as in a ``thread_local=True`` block
+  today. To keep a block process-wide, pass ``thread_local=False``; to get the
+  new behavior now, pass ``thread_local=True``.
+
+So two threads that hold blocks with the same mode, or a thread that reads
+the mode it will read in 0.18 anyway, get no warning, and neither does a
+program that runs no other thread. A thread does get one
+when it reads a mode that blocks exiting out of order across threads left
+behind, if 0.18 gives it another one, while a block with ``thread_local``
+unspecified is open in any thread. The blocks that tensordict enters
+inside its own calls apply to the calling thread only, and do not warn.
+
+:meth:`set_composite_lp_aggregate.set() <tensordict.nn.set_composite_lp_aggregate.set>`
+sets the process-wide default, which threads outside their own default blocks
+read without a warning, now and after TensorDict 0.18. Call it once, before
+you start threads, for example right after the imports.
+
+A thread started inside a ``thread_local=True`` block reads the process-wide
+mode, not the block's; a thread started inside any other block reads the
+block's mode while the block is open. The workers of tensordict's own thread
+pools (the ``num_threads`` arguments) read the process-wide modes, as their
+caller does outside of a ``thread_local=True`` block, and a block of their
+caller does not make them warn.
+
+Inside a function compiled with :func:`torch.compile`, a block with
+``thread_local`` unspecified or ``False`` applies to all threads, and
+compiled code never warns. A compiled module called inside such a block in
+eager code reads the block's mode, as before. Enter ``thread_local=True``
+blocks outside of compiled functions.
 
 Known issues
 ------------

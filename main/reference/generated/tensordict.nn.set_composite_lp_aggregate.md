@@ -1,6 +1,6 @@
 # set_composite_lp_aggregate
 
-*class*tensordict.nn.set_composite_lp_aggregate(*mode: [bool](https://docs.python.org/3/builtins/functions.html#bool) = True*, ***, *thread_local: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*)
+*class*tensordict.nn.set_composite_lp_aggregate(*mode: [bool](https://docs.python.org/3/builtins/functions.html#bool) = True*, ***, *thread_local: [bool](https://docs.python.org/3/builtins/functions.html#bool) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*)
 
 Bases: `_DecoratorContextManager`
 
@@ -31,10 +31,15 @@ Keyword Arguments:
 
 **thread_local** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, the mode applies to the
 calling thread only, and blocks that other threads enter do not
-change it. Inside the block, blocks without this flag that the
-same thread enters stay in that thread too. Threads started inside
-the block see the process-wide mode. If `False`, the mode applies
-to the whole process. Defaults to `False`.
+change it. Inside the block, blocks without this flag that the same
+thread enters stay in that thread too. Threads started inside the
+block see the process-wide mode. If `False`, the mode applies to
+the whole process. If unspecified (`None`), the mode applies to
+the whole process, as with `False`, and a thread that reads it
+while the block is open in another thread, and that will read
+another mode in TensorDict 0.18, gets a [`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning), once
+per thread. Starting with TensorDict 0.18, the default will change to
+`True`. See [Mode blocks](../../thread_safety.html#thread-safety-modes). Defaults to `None`.
 
 Note
 
@@ -42,10 +47,12 @@ Threads. The mode is process-wide by default, and is meant to
 be set once for the whole process, for example with `set()`
 before you build the modules: it decides the keys of the
 log-probabilities, which the threads that write them and the threads
-that read them must agree on. A `with` block in one thread also
-changes the value in other threads at that time, unless it passes
-`thread_local=True`. A thread started inside a `thread_local`
-block reads the process-wide value, not the block's.
+that read them must agree on. `set()` sets the process-wide
+default, now and after TensorDict 0.18. A `with` block in one thread
+also changes the value in other threads at that time, unless it
+passes `thread_local=True`. A thread started inside a
+`thread_local=True` block reads the process-wide value, not the
+block's.
 
 Examples
 
@@ -79,7 +86,11 @@ tensor([[-2.0886, -1.2155, -0.0414],
 
 set()
 
-Sets the mode, as entering the block does, until `unset()` is called.
+Sets the process-wide default, until `unset()` is called.
+
+Threads outside their own blocks with `thread_local` unspecified
+read this value without a warning, now and in TensorDict 0.18. With
+`thread_local=True`, the value is set for the calling thread only.
 
 unset()
 
