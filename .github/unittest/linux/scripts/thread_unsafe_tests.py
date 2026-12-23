@@ -22,8 +22,10 @@ import fnmatch
 import functools
 import importlib
 import inspect
+import operator
 import os
 import re
+import sys
 
 import pytest
 import pytest_run_parallel.plugin
@@ -130,6 +132,7 @@ THREAD_UNSAFE_TESTS = (
             # global RNG, and the tests check that the copies differ
             "test/nn/test_nn.py::TestEnsembleModule::test_init",
             "test/nn/test_nn.py::TestEnsembleModule::test_integer_buffer",
+            "test/nn/test_nn.py::TestTDModule::test_reset",
         ),
     ),
     (
@@ -275,6 +278,12 @@ THREAD_UNSAFE_PARAMETERS = (
         "start_method",
         ("fork",),
     ),
+    (
+        "torch.serialization.safe_globals allows classes for the whole process, until the first thread leaves its block",
+        "test/tensordict/test_conformance.py::TestSaveLoadRoundTrip::test_round_trip",
+        "path",
+        ("torch_save_weights_only",),
+    ),
 )
 
 # A test whose source (decorators included) calls one of these is marked: they
@@ -383,6 +392,11 @@ def _fail_on_warning(function):
 
     return wrapper
 
+
+# The first vmap call of a process registers kernels. Two threads that make it at
+# the same time can both register them (PyTorch 2.16.0), and the warning about it
+# would fail their test, so the first call is this one.
+torch.func.vmap(torch.neg)(torch.zeros(1))
 
 _wrap_function_parallel = pytest_run_parallel.plugin.wrap_function_parallel
 pytest_run_parallel.plugin.wrap_function_parallel = lambda function, *args: (
@@ -515,6 +529,14 @@ _leak_guard_states = [
         "torch print options",
         lambda: dict(vars(torch._tensor_str.PRINT_OPTS)),
         lambda value: vars(torch._tensor_str.PRINT_OPTS).update(value),
+    ),
+    # runpy replaces it while it runs a script. A process that multiprocessing
+    # spawns first runs the file of this module: if a script that raises is left
+    # here, a Pool starts new processes forever
+    (
+        "sys.modules['__main__']",
+        lambda: sys.modules["__main__"],
+        lambda value: operator.setitem(sys.modules, "__main__", value),
     ),
     # torch.fx tracing patches these for the whole process
     _global(torch.nn.Module, "__call__", "torch.nn.Module.__call__"),
