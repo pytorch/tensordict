@@ -58,6 +58,7 @@ from tensordict.nn import (
     set_skip_existing,
     TensorDictModule,
     TensorDictModule as Mod,
+    TensorDictModuleBase,
     TensorDictSequential as Seq,
 )
 from tensordict.nn.functional_modules import (
@@ -3823,6 +3824,43 @@ class TestNN:
         module_compile = torch.compile(module, fullgraph=True, mode=mode)
         td = TensorDict({"a": torch.randn(32, 4)}, [32])
         assert_close(module(td), module_compile(td))
+
+    @pytest.mark.parametrize("graph_break", [False, True])
+    @pytest.mark.parametrize("param", [False, True])
+    @pytest.mark.parametrize("super_first", [False, True])
+    def test_build_module(self, super_first, param, graph_break, mode):
+        # #4004: a compiled function that builds a module with class-level keys
+        # raised InternalTorchDynamoError: for a parameter at every build,
+        # otherwise at the first build of the class
+        class AddOffset(TensorDictModuleBase):
+            in_keys = ["a"]
+            out_keys = ["b"]
+
+            def __init__(self):
+                if super_first:
+                    super().__init__()
+                self.offset = 1.0
+                if not super_first:
+                    super().__init__()
+                if param:
+                    self.offset = torch.nn.Parameter(torch.ones(()))
+
+            def forward(self, td):
+                return td.set("b", td["a"] + self.offset)
+
+        def fn(td):
+            if graph_break:
+                torch._dynamo.graph_break()
+            module = AddOffset()
+            module.in_keys.append("c")
+            return module(td)
+
+        fn_c = torch.compile(fn, mode=mode)
+        for _ in range(2):
+            td = TensorDict(a=torch.zeros(3), batch_size=[3])
+            assert (fn_c(td)["b"] == 1).all()
+        # each module has its own key lists
+        assert AddOffset().in_keys == ["a"]
 
     def test_seq(self, mode):
         net0 = torch.nn.Linear(4, 5)
