@@ -15,13 +15,17 @@ tensordict runs on the free-threaded builds of CPython 3.14 and 3.15 (3.14t
 and 3.15t), with PyTorch's free-threaded wheels. PyTorch marks its 3.15t
 support as experimental. Each change to tensordict is tested on both builds,
 on CPU. On 3.14t, most tests also run in four threads at once; many of the
-others change a process-wide setting, which all threads share. The tests also
-pass on a GPU with 3.14t, but not every change is tested there.
+others change a process-wide setting, which all threads share. The test suite,
+without the store and distributed tests, also passed on a GPU with 3.14t in
+December 2026; CI does not repeat that run.
 
 On these builds, call functions compiled with :func:`torch.compile` in the
 main thread only. A call in another thread has crashed Python 3.14.0t, 3.14.6t,
 and 3.14.7t
 (`pytorch/pytorch#208768 <https://github.com/pytorch/pytorch/issues/208768>`_).
+On other patch releases, such as 3.14.10t, calls from several threads at the
+same time now and then run uncompiled, or raise an error with
+``fullgraph=True``.
 
 tensordict is pure Python, and importing it keeps the GIL off. So do numpy,
 h5py, and zarr. Some optional packages turn the GIL back on when they are
@@ -41,13 +45,14 @@ What is safe without a lock
 - Many threads that read one tensordict, locked or not, while no thread
   writes to it: indexing, ``get``, ``keys``, ``items``, ``select``,
   ``exclude``, ``clone``, ``apply``, ``unbind``, and ``to``. The tensordict can
-  be in memory or memory-mapped; for one backed by an HDF5 or zarr file, or a
-  :class:`~tensordict.store.TensorDictStore`, hold a lock, as tensordict's tests
-  do not read these from several threads.
+  be in memory, memory-mapped, or backed by an HDF5 or zarr file. For a
+  :class:`~tensordict.store.TensorDictStore`, hold a lock: tensordict's tests do
+  not read one from several threads.
 - Many threads that call one :mod:`tensordict.nn` module, such as a policy,
-  each with its own tensordict, as long as the calls do not change the module.
-  A call changes a module with batch normalization in training mode, and a lazy
-  module that has no parameters yet. The next section names the tensordict
+  each with its own tensordict, as long as nothing changes the module meanwhile.
+  Some modules change when they are called: for example, batch normalization in
+  training mode, a lazy module that has no parameters yet, or a module of yours
+  that stores a value in ``forward``. The next section names the tensordict
   modules that need a lock, and `Known issues`_ describes two more cases:
   sampling with ``generator=``, and :class:`~tensordict.nn.set_skip_existing`
   blocks without ``thread_local=True``.
@@ -88,15 +93,22 @@ object:
   them at the same time, but if one may unlock while another locks, use one lock
   for both: otherwise the shared part can stay writable inside a locked
   tensordict, until you unlock and lock that tensordict again.
+- Changes to a module that other threads call, such as ``load_state_dict``, an
+  optimizer step, ``train()``, ``eval()``, or ``select_out_keys``: a call at the
+  same time can use a mix of old and new weights. Hold one lock around the change
+  and the calls, or load the weights into a second module and give the threads
+  that one.
 - :meth:`~tensordict.TensorDict.to_module` on a module that other threads
   call: inside the block, the module uses the new parameters in every
   thread. An :class:`~tensordict.nn.EnsembleModule` and
   :func:`~tensordict.nn.functional_vmap` enter such a block on their module in
-  each call, so calls that overlap can raise an error or return wrong outputs.
+  each call, so calls that overlap can raise an error, return wrong outputs, or
+  leave the module with other parameters than its own.
 - Calls of one :class:`~tensordict.nn.CudaGraphModule`: they share its input
   and output buffers, so calls that overlap can return each other's outputs.
-- A mode block entered without ``thread_local=True``: it applies to all
-  threads while it lasts (see :ref:`thread-safety-modes`).
+- A mode block entered without ``thread_local=True``, or a function decorated
+  with one: the mode applies to all threads while the block or the call lasts
+  (see :ref:`thread-safety-modes`).
   :class:`~tensordict.set_printoptions`,
   :class:`~tensordict.set_list_to_stack`,
   :class:`~tensordict.set_capture_non_tensor_stack`, and
@@ -106,7 +118,8 @@ object:
   ``MEAN = set_interaction_type("mean", thread_local=True)``: it keeps one
   previous mode, which each entry overwrites, so an exit can restore another
   thread's mode. Write the block in each thread instead:
-  ``with set_interaction_type("mean", thread_local=True):``.
+  ``with set_interaction_type("mean", thread_local=True):``. Threads can share a
+  function decorated with such an object: each call enters a block of its own.
 - :func:`torch.compile` and the functions that it returns: PyTorch does not
   support compiling in several threads
   (`pytorch/pytorch#168042 <https://github.com/pytorch/pytorch/issues/168042>`_).
@@ -145,8 +158,10 @@ the mode it will read in 0.18 anyway, get no warning, and neither does a
 program that runs no other thread. A thread does get one
 when it reads a mode that blocks exiting out of order across threads left
 behind, if 0.18 gives it another one, while a block with ``thread_local``
-unspecified is open in any thread. The blocks that tensordict enters
-inside its own calls apply to the calling thread only, and do not warn.
+unspecified is open in any thread. When tensordict enters one of these three
+blocks inside its own calls, the block applies to the calling thread only, and
+does not warn. `Known issues`_ lists the calls that still change a setting for
+all threads.
 
 :meth:`set_composite_lp_aggregate.set() <tensordict.nn.set_composite_lp_aggregate.set>`
 sets the process-wide default, which threads outside their own default blocks
@@ -175,8 +190,9 @@ one thread sees the other's setting, and the setting can stay changed after
 both calls return
 (`#3622 <https://github.com/pytorch/tensordict/issues/3622>`_):
 
-- Every module call writes back the skip-existing mode that it saw when it
-  started. A call that overlaps another thread's
+- When a call of a :class:`~tensordict.nn.TensorDictModule`, a sequence, or a
+  probabilistic module ends, it sets the skip-existing mode back to what it was
+  when the call started. A call that overlaps another thread's
   :class:`~tensordict.nn.set_skip_existing` block can leave the mode on, so
   that later module calls return the stored outputs instead of running, or turn
   it off inside the block, so that modules compute and overwrite stored
