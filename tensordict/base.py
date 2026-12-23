@@ -5689,8 +5689,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
     # defines the method: see TypedTensorDict._register_cache
     _registers_cache = False
     _register_cache: Callable[[], None]
-    # Weakrefs to the views over self that hold a lock cache, once one did
-    _cache_views: set[weakref.ref] | None = None
+    # A set of weakrefs to the views over self that hold a lock cache, once one did
+    _cache_views: Any = None
 
     def _erase_cache(self):
         self._cache = None
