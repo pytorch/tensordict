@@ -10,17 +10,23 @@ and restore of a process-wide state can leave it changed, and fail the tests
 that run after it in the same process. After each test, it restores the states
 of ``_leak_guard_states`` that changed, and records the change in the junit
 file as the test's ``leaked_state`` property.
+
+A summary at the end of the run counts the cases that ran in several threads
+and in one, with the reasons, and lists the leaks.
 """
 
 from __future__ import annotations
 
+import collections
 import fnmatch
+import functools
 import importlib
 import inspect
 import os
 import re
 
 import pytest
+import pytest_run_parallel.plugin
 import tensordict._utils_options
 import tensordict.base
 import tensordict.nn.probabilistic
@@ -359,6 +365,70 @@ def pytest_collection_modifyitems(config, items):
         if reason is not None:
             item.add_marker(pytest.mark.thread_unsafe(reason=reason))
             item.user_properties.append(("thread_unsafe", reason))
+
+
+def _fail_on_warning(function):
+    """Returns ``function`` with each ``Warning`` that it raises turned into a failure.
+
+    A filter that turns warnings into errors makes a test raise them, but
+    pytest-run-parallel ignores a ``Warning`` that a test raises in a thread.
+    """
+
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        try:
+            return function(*args, **kwargs)
+        except Warning as err:
+            raise AssertionError(f"raised {type(err).__name__}: {err}") from err
+
+    return wrapper
+
+
+_wrap_function_parallel = pytest_run_parallel.plugin.wrap_function_parallel
+pytest_run_parallel.plugin.wrap_function_parallel = lambda function, *args: (
+    _wrap_function_parallel(_fail_on_warning(function), *args)
+)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_finish(session):
+    """Record why pytest-run-parallel itself runs a test in one thread."""
+    reasons = session.config.pluginmanager.get_plugin("_run-parallel").thread_unsafe
+    for item in session.items:
+        if item.get_closest_marker("thread_unsafe") is None and item.nodeid in reasons:
+            item.user_properties.append(("thread_unsafe", reasons[item.nodeid]))
+
+
+# What the summary reports: the number of cases per one-thread reason (None: the
+# case ran in several threads), and the (node ID, change) of each leak
+_cases = collections.Counter()
+_leaks = []
+
+
+def pytest_runtest_logreport(report):
+    if report.when == "call" and not report.skipped:
+        _cases[dict(report.user_properties).get("thread_unsafe")] += 1
+    elif report.when == "teardown":
+        for name, value in report.user_properties:
+            if name == "leaked_state":
+                _leaks.append((report.nodeid, value))
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_terminal_summary(terminalreporter, config):
+    threads = config.getoption("parallel_threads")
+    terminalreporter.section("tests in threads")
+    in_threads = _cases.pop(None, 0)
+    terminalreporter.line(
+        f"{in_threads} cases ran in {threads} threads at once, {_cases.total()} in one:"
+    )
+    for reason, count in _cases.most_common():
+        terminalreporter.line(f"{count:7d}  {reason}")
+    terminalreporter.line(
+        f"{len(_leaks)} cases left a process-wide state changed, which was restored:"
+    )
+    for nodeid, change in _leaks:
+        terminalreporter.line(f"  {nodeid}  {change}")
 
 
 def _global(module, name, label=None):
