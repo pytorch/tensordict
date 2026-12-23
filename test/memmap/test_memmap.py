@@ -12,6 +12,7 @@ import stat
 import sys
 import time
 import warnings
+import weakref
 from contextlib import nullcontext
 from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
@@ -1285,6 +1286,21 @@ def test_memmap_result_after_interrupt(monkeypatch, tmp_path):
     assert result.is_memmap()
     assert (result == td).all()
     assert (TensorDict.load_memmap(tmp_path) == td).all()
+
+
+def test_memmap_future_frees_source(tmp_path):
+    # #4001: the future kept the source in memory until result() was called
+    td = _key_order_td()
+    source = weakref.ref(td)
+    future = td.memmap(tmp_path, num_threads=2, return_early=True)
+    concurrent.futures.wait(future.futures)
+    del td
+    # a worker drops its last task a moment after that task is done
+    deadline = time.monotonic() + 10
+    while source() is not None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert source() is None
+    assert (future.result() == _key_order_td()).all()
 
 
 # #3909: with num_threads > 1, memmap() and memmap_like() returned the keys in

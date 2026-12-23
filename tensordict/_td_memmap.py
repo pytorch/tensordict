@@ -57,7 +57,8 @@ _LOAD_COMPLETED_SAVE: contextvars.ContextVar[str | None] = contextvars.ContextVa
 class _TopLevelSave:
     """State shared across a top-level memmap save.
 
-    ``save_id`` is created when a lazy stack finds stale members (#3579).
+    ``save_id`` is created when a lazy stack finds stale members (#3579), and
+    ``metadata_file`` is the top-level meta.json that then records it.
     ``inplace_futures`` maps ``id(td)`` to ``(td, futures)`` for each
     :class:`~tensordict.TensorDict` whose leaf writes were queued in place, so
     a later visit to the same object waits for those writes before reading its
@@ -69,10 +70,11 @@ class _TopLevelSave:
     caches (#3909).
     """
 
-    __slots__ = ("save_id", "inplace_futures", "key_orders")
+    __slots__ = ("save_id", "metadata_file", "inplace_futures", "key_orders")
 
     def __init__(self, *, track_inplace: bool = False):
         self.save_id: str | None = None
+        self.metadata_file: Path | None = None
         self.inplace_futures: (
             dict[int, tuple[object, list[concurrent.futures.Future]]] | None
         ) = {} if track_inplace else None
@@ -113,10 +115,20 @@ def _memmap_top_level(td, prefix, **kwargs):
         _TOP_LEVEL_SAVE.reset(token)
         if save is not None:
             save.inplace_futures = None
+    if save is not None and save.save_id is not None:
+        # Found here, so that a future that completes the save does not keep td
+        from .typedtensordict import TypedTensorDict
+        from .utils import _is_tensorclass
+
+        while isinstance(td, TypedTensorDict):
+            td = td._source
+        # The meta.json of a tensorclass lists its non-tensor fields.
+        folder = "_tensordict" if _is_tensorclass(type(td)) else ""
+        save.metadata_file = Path(prefix, folder, "meta.json")
     return result, save
 
 
-def _complete_save(td, prefix, save) -> None:
+def _complete_save(save) -> None:
     """Completes a top-level save once its files are written.
 
     Puts the keys that a threaded save filled back in the order of their
@@ -136,12 +148,7 @@ def _complete_save(td, prefix, save) -> None:
             dest._erase_cache()
     if save.save_id is None:
         return
-    from .utils import _is_tensorclass
-
-    if _is_tensorclass(type(td)):
-        # The meta.json of a tensorclass lists its non-tensor fields.
-        prefix = Path(prefix) / "_tensordict"
-    with open(Path(prefix) / "meta.json", "r+b") as f:
+    with open(save.metadata_file, "r+b") as f:
         metadata = json.loads(f.read())
         if isinstance(metadata.get("_completed_save"), dict):
             # the entry of a key with this name
