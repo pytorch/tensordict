@@ -4744,7 +4744,7 @@ class _ModeThreadMode(_ThreadMode):
         self.warned = False
         for manager in _MODE_MANAGERS:
             if len(manager._open_default) >= _MAX_OPEN_BLOCKS:
-                # Left open by threads that have ended
+                # Left open by many threads, also ended ones
                 manager.give_up()
 
 
