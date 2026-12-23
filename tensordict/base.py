@@ -5683,11 +5683,13 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
     # Alias for movedim (matching torch.moveaxis)
 
     # Cache functionality
-    # Whether self registers its lock cache with the tensordict that erases it,
-    # as a view does: see TypedTensorDict._register_cache
+    # Whether _cache_while_locked calls self._register_cache() when it gives
+    # self a lock cache. A view does, which reads its lock from its source and
+    # defines the method: see TypedTensorDict._register_cache
     _registers_cache = False
+    _register_cache: Callable[[], None]
     # The views over self that hold a lock cache: a _CacheViews, once one did
-    _cache_views = None
+    _cache_views: Any = None
 
     def _erase_cache(self):
         self._cache = None
