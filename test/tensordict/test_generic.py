@@ -14575,6 +14575,45 @@ print("done")
             [True] * n + [False] * (5 - n) for n in range(1, 6)
         ]
 
+    def test_pad_sequence_ops_per_sample(self):
+        # A mask is a view of one value until it is padded, and only an entry
+        # whose pad_dim is not its first dim is transposed
+        class CountOps(TorchDispatchMode):
+            def __init__(self):
+                super().__init__()
+                self.count = defaultdict(int)
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                self.count[func.overloadpacket.__name__] += 1
+                return func(*args, **(kwargs or {}))
+
+        def count_ops(n):
+            samples = [
+                TensorDict(a=torch.ones(i, 2), b=torch.ones(i)) for i in range(n)
+            ]
+            with CountOps() as mode:
+                pad_sequence(samples, return_mask=True)
+            return mode.count["ones"], mode.count["transpose"]
+
+        assert count_ops(5) == count_ops(2)
+
+    def test_pad_sequence_traced_masks(self):
+        # Entries of equal length in the trace must not share a mask: later
+        # inputs can differ
+        def masks(*tensors):
+            pairs = zip(tensors[::2], tensors[1::2])
+            samples = [TensorDict(a=a, b=b) for a, b in pairs]
+            masks = pad_sequence(samples, return_mask=True)["masks"]
+            return masks["a"], masks["b"]
+
+        def tensors(*lengths):
+            return [torch.ones(n) for n in lengths]
+
+        traced = make_fx(masks, tracing_mode="symbolic")(*tensors(3, 3, 5, 5))
+        a, b = traced(*tensors(2, 4, 6, 5))
+        assert a.sum(-1).tolist() == [2, 6]
+        assert b.sum(-1).tolist() == [4, 5]
+
     def test_pad_sequence_padding_side(self):
         # https://github.com/pytorch/tensordict/issues/2808
         d1 = TensorDict(
