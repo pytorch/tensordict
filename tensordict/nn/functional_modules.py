@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 import torch
 import torch.utils._pytree
+from tensordict._archive import _td_method
 from tensordict._deprecation import deprecated, warn_deprecated_env_var
 from tensordict._lazy import LazyStackedTensorDict
 from tensordict._pytree import PYTREE_REGISTERED_LAZY_TDS, PYTREE_REGISTERED_TDS
@@ -277,7 +278,7 @@ of dimensionality {_vmap_dim(arg)} so expected in_dim to satisfy
         # would stack every leaf
         if type(td) is LazyStackedTensorDict:
             return any(_batched_at(member, vmap_level) for member in td.tensordicts)
-        for value in td.values():
+        for value in _td_method(td, "values")():
             if isinstance(value, Tensor):
                 if torch._C._functorch.maybe_get_level(value) >= vmap_level:
                     return True
