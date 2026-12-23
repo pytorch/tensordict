@@ -124,7 +124,9 @@ def _memmap_top_level(td, prefix, **kwargs):
             td = td._source
         # The meta.json of a tensorclass lists its non-tensor fields.
         folder = "_tensordict" if _is_tensorclass(type(td)) else ""
-        save.metadata_file = Path(prefix, folder, "meta.json")
+        # absolute: the working directory can change before a future completes
+        # the save (#4018)
+        save.metadata_file = Path(prefix, folder, "meta.json").absolute()
     return result, save
 
 
