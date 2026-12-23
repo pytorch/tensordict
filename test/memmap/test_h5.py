@@ -9,8 +9,10 @@ import os
 import pickle
 import subprocess
 import sys
+import threading
 import warnings
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -275,6 +277,34 @@ class TestH5Serialization:
         assert q2.get(timeout=TIMEOUT) == "checked"
         q1.close()
         q2.close()
+
+    def test_read_by_threads(self, tmp_path):
+        # Several threads read one tensordict, as docs/source/thread_safety.rst
+        # allows without a lock
+        source = _nested_source()
+        source.to_h5(tmp_path / "file.h5").close()
+        td = PersistentTensorDict.from_h5(
+            tmp_path / "file.h5", mode="r", batch_size=[3]
+        )
+        keys = set(source.keys(True, True))
+        start = threading.Barrier(4)
+
+        def read(thread):
+            start.wait(60)
+            for i in range(thread, thread + 6):
+                assert (td[i % 3] == source[i % 3]).all()
+                assert (td["n"]["m"]["y"] == source["n", "m", "y"]).all()
+                assert (td["n"].to_tensordict() == source["n"]).all()
+                clone = td.clone(False)
+                assert set(clone.keys(True, True)) == keys
+                clone.close()
+
+        try:
+            with ThreadPoolExecutor(4) as pool:
+                for future in [pool.submit(read, thread) for thread in range(4)]:
+                    future.result(60)
+        finally:
+            td.close()
 
     def test_h5_serialization(self, tmp_path):
         arr = np.random.randn(1000)

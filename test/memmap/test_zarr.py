@@ -5,8 +5,10 @@
 import argparse
 import pickle
 import re
+import threading
 import warnings
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -110,6 +112,32 @@ class TestZarrRoundTrip:
             torch.testing.assert_close(td[key], torch.ones(3))
             torch.testing.assert_close(td["z"], torch.full((3,), 2.0))
             assert "z" not in td["n"].keys()
+        finally:
+            td.close()
+
+    def test_read_by_threads(self, tmp_path):
+        # Several threads read one tensordict, as docs/source/thread_safety.rst
+        # allows without a lock
+        source = _nested_source()
+        source.to_zarr(tmp_path / "file.zarr").close()
+        td = from_zarr(tmp_path / "file.zarr", mode="r")
+        keys = set(source.keys(True, True))
+        start = threading.Barrier(4)
+
+        def read(thread):
+            start.wait(60)
+            for i in range(thread, thread + 6):
+                assert (td[i % 3] == source[i % 3]).all()
+                assert (td["n"]["m"]["y"] == source["n", "m", "y"]).all()
+                assert (td["n"].to_tensordict() == source["n"]).all()
+                clone = td.clone(False)
+                assert set(clone.keys(True, True)) == keys
+                clone.close()
+
+        try:
+            with ThreadPoolExecutor(4) as pool:
+                for future in [pool.submit(read, thread) for thread in range(4)]:
+                    future.result(60)
         finally:
             td.close()
 
