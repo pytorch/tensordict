@@ -42,6 +42,7 @@ from tensordict import (
     lazy_stack,
     NonTensorData,
     set_printoptions,
+    TensorClass,
     tensorclass,
     TensorDict,
     UnbatchedTensor,
@@ -1324,6 +1325,68 @@ def test_deprecation_deadlines():
         "deprecations, or make these default changes and update their docs:\n"
         + "\n".join(overdue)
     )
+
+
+def test_agent_skill(monkeypatch, tmp_path):
+    # The guide for coding agents that the package ships: its code runs, and the
+    # mistakes that it names are the ones that tensordict makes easy
+    skill = Path(tensordict.__file__).parent / ".agents/skills/tensordict/SKILL.md"
+    _, front_matter, guide = skill.read_text().split("---\n", 2)
+    fields = dict(line.split(": ", 1) for line in front_matter.splitlines())
+    # the rules of https://agentskills.io/specification
+    assert list(fields) == ["name", "description"]
+    assert fields["name"] == skill.parent.name
+    assert len(fields["description"]) <= 1024
+
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    monkeypatch.setattr(
+        torch, "compile", functools.partial(torch.compile, backend="eager")
+    )
+    scope = {"__name__": __name__}
+    exec("\n".join(re.findall(r"```python\n(.*?)```", guide, re.DOTALL)), scope)
+    assert scope["one"].batch_size == (100,)
+    assert scope["pair"].batch_size == (2, 8, 100)
+    assert scope["atoms"].system.tolist() == [0] * 5 + [1] * 3
+    torch.testing.assert_close(scope["centers"][1], scope["second"].pos.mean(0))
+    p, path, load = scope["p"], scope["path"], scope["Particles"].load_memmap
+    assert p.pos.dtype == scope["loaded"].pos.dtype == torch.float64
+    trajectory = load(path)
+    assert trajectory.batch_size == (20, 8, 100)
+    assert (trajectory[-1] == p).all()
+    trajectory.clone()[0] = p
+    assert not (load(path)[0].pos == p.pos).any()
+    trajectory[0] = p
+    assert (load(path)[0].pos == p.pos).all()
+
+    for name in ("load", "frac", "values", "names"):
+        assert f"`{name}`" in guide
+        with pytest.raises(AttributeError, match="shadow=True"):
+            exec(f"class Mesh(TensorClass):\n    {name}: torch.Tensor", scope)
+
+    class Mesh(TensorClass, shadow=True):
+        load: torch.Tensor
+        index: torch.Tensor
+        box: torch.Tensor
+        tags: tuple
+        info: object
+
+    mesh = Mesh(
+        load=torch.ones(2),
+        index=torch.arange(2),
+        box=UnbatchedTensor(torch.eye(3)),
+        tags=("a", "b"),
+        info=NonTensorData([1, 2, 3]),
+        batch_size=[2],
+    )
+    assert mesh[0].box.shape == (3, 3)
+    assert mesh[0].tags == ("a", "b")
+    assert mesh[0].info == [1, 2, 3]
+    assert mesh.replace(tags=["a", "b"])[0].tags == "a"
+    assert mesh.to(torch.float64).index.dtype == torch.float64
+    cast = mesh.to(torch.float64, cast_filter=tensordict.is_inexact)
+    assert (cast.load.dtype, cast.index.dtype) == (torch.float64, torch.int64)
+    with pytest.raises(ValueError, match="use the attribute"):
+        mesh["load"]
 
 
 # Warning hygiene (#3232). Python builds a warning's message before it

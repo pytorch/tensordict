@@ -517,6 +517,17 @@ def test_wheel_is_pure_python(isolated_venv, tmp_path):
 
 
 @pytest.mark.slow
+def test_wheel_has_agent_skill(isolated_venv, tmp_path):
+    """The wheel ships the guide for coding agents where library-skills looks."""
+    cmd = [str(isolated_venv["python"]), "-m", "pip", "wheel", "--no-deps"]
+    _run([*cmd, "--wheel-dir", str(tmp_path), str(_ROOT)], cwd=_ROOT, timeout=20 * 60)
+    (wheel,) = tmp_path.glob("tensordict-*.whl")
+    skill = "tensordict/.agents/skills/tensordict/SKILL.md"
+    with zipfile.ZipFile(wheel) as archive:
+        assert archive.read(skill) == (_ROOT / skill).read_bytes()
+
+
+@pytest.mark.slow
 def test_pyarrow_extra_wheel_metadata(isolated_venv):
     """The Parquet security floor and its CI pin must agree in wheel metadata."""
     python = isolated_venv["python"]
