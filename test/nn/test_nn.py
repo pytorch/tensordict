@@ -14,6 +14,7 @@ import inspect
 import os
 import pathlib
 import pickle
+import queue
 import re
 import signal
 import subprocess
@@ -93,7 +94,12 @@ from tensordict.nn.utils import (
     skip_existing,
 )
 from tensordict.tensorclass import TensorClass
-from tensordict.utils import _CONTEXT_MANAGERS, _ContextManager, _OwnModeBlock
+from tensordict.utils import (
+    _CONTEXT_MANAGERS,
+    _ContextManager,
+    _MAX_OPEN_BLOCKS,
+    _OwnModeBlock,
+)
 from torch import distributions, nn, vmap
 from torch.distributions import Categorical, Normal
 from torch.nn.parameter import Buffer
@@ -182,18 +188,19 @@ def _run_in_fork_while_held(lock, action):
 def _isolated_modes():
     # For the per-thread mode tests: hides the default blocks that earlier
     # tests left open in this thread, and the warnings that an earlier test
-    # stopped for good (_ModeManager._gave_up), then puts all back as it was
+    # stopped for good (_ModeManager.give_up), then puts all back as it was
     managers = (_interaction_type, _skip_existing, _composite_lp_aggregate)
-    saved = [(m._open_default[:], m._local.stack[:], m._gave_up) for m in managers]
+    names = ("_open_default", "_gave_up", "_base_mode")
+    saved = [[getattr(m, name) for name in names] for m in managers]
+    stacks = [m._local.stack for m in managers]
     for m in managers:
-        m._open_default.clear()
-        m._local.stack.clear()
-        m._gave_up = False
+        m._open_default, m._gave_up, m._base_mode = [], False, m._mode
+        m._local.stack = []
     yield
-    for m, (open_default, stack, gave_up) in zip(managers, saved):
-        m._open_default[:] = open_default
-        m._local.stack[:] = stack
-        m._gave_up = gave_up
+    for m, values, stack in zip(managers, saved, stacks):
+        for name, value in zip(names, values):
+            setattr(m, name, value)
+        m._local.stack = stack
 
 
 class TestInteractionType:
@@ -1394,9 +1401,8 @@ class TestInteractionType:
     @pytest.mark.usefixtures("_isolated_modes")
     def test_default_block_exited_in_other_thread_threads(self):
         # A default block entered in one thread and exited in another returns
-        # as on main. Its cell stays on the stack of the thread that entered
-        # it, and tensordict stops warning about the mode, so a third thread
-        # gets no false warning.
+        # as on main. tensordict stops warning about the mode, so a third
+        # thread gets no false warning, and no block counts as open.
         block = set_interaction_type("random")
         errors = []
 
@@ -1406,20 +1412,125 @@ class TestInteractionType:
             except Exception as error:
                 errors.append(error)
 
+        for target in (block.__enter__, exit_block):
+            thread = threading.Thread(target=target)
+            thread.start()
+            thread.join(10)
+        assert errors == []
+        assert interaction_type() is None
+        assert _interaction_type._gave_up
+        assert not _interaction_type._open_default
+        with set_interaction_type(None):
+            assert self._read_in_thread(interaction_type) == (None, 0)
+
+    @staticmethod
+    def _in_threads(num_threads, steps):
+        # Runs steps, (thread number, function) pairs, one after the other, each
+        # in the thread of its number; then returns the depth of each thread's
+        # stack in each manager
+        todo = [queue.Queue() for _ in range(num_threads)]
+        done = queue.Queue()
+
+        def work(tasks):
+            while (task := tasks.get(timeout=60)) is not None:
+                try:
+                    done.put(task())
+                except Exception as error:
+                    done.put(error)
+
+        def depths():
+            managers = (_interaction_type, _skip_existing, _composite_lp_aggregate)
+            return max(len(manager._local.stack) for manager in managers)
+
+        threads = [threading.Thread(target=work, args=(tasks,)) for tasks in todo]
+        for thread in threads:
+            thread.start()
         try:
-            for target in (block.__enter__, exit_block):
-                thread = threading.Thread(target=target)
-                thread.start()
-                thread.join(10)
-            assert errors == []
-            assert interaction_type() is None
-            assert _interaction_type._gave_up
-            with set_interaction_type(None):
-                assert self._read_in_thread(interaction_type) == (None, 0)
+            for i, function in steps:
+                todo[i].put(function)
+                result = done.get(timeout=60)
+                if isinstance(result, Exception):
+                    raise result
+            for tasks in todo:
+                tasks.put(depths)
+            return [done.get(timeout=60) for _ in todo]
         finally:
-            # The entering thread ended with its cell on its stack
-            assert len(_interaction_type._open_default) == 1
-            _interaction_type._open_default.clear()
+            for tasks in todo:
+                tasks.put(None)
+            for thread in threads:
+                thread.join(60)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("thread_local", [None, False])
+    @pytest.mark.parametrize("first_out", [0, 1])
+    @pytest.mark.parametrize(
+        "switch,mode",
+        [
+            (set_interaction_type, "mean"),
+            (set_skip_existing, True),
+            (set_composite_lp_aggregate, True),
+        ],
+    )
+    def test_block_shared_by_threads_leaves_nothing_open_threads(
+        self, switch, mode, first_out, thread_local
+    ):
+        # Two threads that hold one block object at a time, over and over: no
+        # block stays counted as open, and no cell stays on a thread's stack but
+        # the last ones, which its next entry drops
+        manager = self._MANAGERS[switch]
+        before = manager._mode
+        block = switch(mode, thread_local=thread_local)
+
+        def leave():
+            block.__exit__(None, None, None)
+
+        round_ = [
+            (0, block.__enter__),
+            (1, block.__enter__),
+            (first_out, leave),
+            (1 - first_out, leave),
+        ]
+        try:
+            assert max(self._in_threads(2, round_ * 20)) <= 1
+            assert not manager._open_default
+        finally:
+            manager.set_mode(before)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_blocks_handed_to_another_thread_leave_nothing_open_threads(self):
+        # Generators that a thread pool starts in one thread and finishes in
+        # another, as a streaming server does
+        def stream():
+            with set_interaction_type("mean"):
+                yield
+
+        steps = []
+        for _ in range(20):
+            generator = stream()
+            steps += [
+                (0, functools.partial(next, generator)),
+                (1, functools.partial(next, generator, None)),
+            ]
+        assert max(self._in_threads(2, steps)) <= 1
+        assert not _interaction_type._open_default
+        assert interaction_type() is None
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_blocks_never_left_stay_bounded_threads(self):
+        # A block entered and never left on each call sets the mode, as on main,
+        # and does not fill the memory with cells
+        def enter():
+            for _ in range(2 * _MAX_OPEN_BLOCKS + 10):
+                set_interaction_type("mean").__enter__()
+            assert interaction_type() is InteractionType.MEAN
+
+        before = _interaction_type._mode
+        try:
+            (depth,) = self._in_threads(1, [(0, enter)])
+        finally:
+            _interaction_type.set_mode(before)
+        assert depth <= _MAX_OPEN_BLOCKS
+        assert len(_interaction_type._open_default) <= _MAX_OPEN_BLOCKS
 
     @pytest.mark.usefixtures("_isolated_modes")
     def test_skip_existing_none_block_outlives_default_block_threads(self):
@@ -1608,7 +1719,8 @@ class TestInteractionType:
 
         self._in_one_thread(set_skip_existing, run)
         assert _skip_existing._gave_up is (thread_local is True)
-        _skip_existing._gave_up = False
+        if thread_local:
+            return
         a, release, _ = self._hold_block_in_thread(
             set_skip_existing(True), skip_existing
         )

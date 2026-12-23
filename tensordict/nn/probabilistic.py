@@ -44,6 +44,8 @@ from tensordict.nn.utils import (
 from tensordict.tensorclass import is_non_tensor
 from tensordict.tensordict import TensorDictBase
 from tensordict.utils import (
+    _IN_THREAD,
+    _MAX_OPEN_BLOCKS,
     _ModeManager,
     _OwnModeBlock,
     _UNSET_MODE,
@@ -259,13 +261,15 @@ class set_interaction_type(_DecoratorContextManager):
         self.thread_local = thread_local
         self._block: Any = None
 
-    # The tokens of the open blocks of this instance, as a linked stack
+    # The default block that eager code holds open with this instance, if any: its
+    # cell, or a mark (see _IN_THREAD). Threads can share an instance, so read it
+    # once per call.
     _block: Any = None
-    # The token of the last entry of a thread_local=False block
-    _last_token: Any = None
+    # What a thread_local=False entry keeps for the exits: see enter_block
+    _token: Any = None
     # Whether compiled code entered this instance, and no exit followed. Such an
     # entry leaves _block alone: compiled code that reads it would depend on
-    # whether the instance is open, and compile again for each entry left open
+    # whether the instance is open, and compile again when that changes
     _entered_compiled: bool = False
 
     def clone(self) -> set_interaction_type:
@@ -275,98 +279,70 @@ class set_interaction_type(_DecoratorContextManager):
     def __enter__(self) -> None:
         if self.thread_local is None and not is_dynamo_compiling():
             manager = _interaction_type
+            if self._block is not None:
+                # Open already: its exits restore the prev of its last entry,
+                # which the record of 0.18 does not follow
+                manager.give_up()
             if not manager._has_thread_modes or manager._local.mode is _UNSET_MODE:
-                # The common case of _ModeManager.enter_default, inlined:
-                # this thread's cell, which links to the instance's previous
-                # open block, and one count of an open default block
                 mode = self.type
                 self.prev = manager._mode
-                link = self._block
-                if link is not None:
-                    # Entered again while open: its exits restore the prev of its
-                    # last entry, which the record of 0.18 does not follow, so no
-                    # thread gets a warning for this mode from now on
-                    manager._local.warned = True
-                    manager._gave_up = True
-                cell = [mode, link]
-                manager._local.stack.append(cell)
+                stack = manager._local.stack
+                if stack and (manager._gave_up or len(stack) >= _MAX_OPEN_BLOCKS):
+                    manager.give_up()
+                    stack.clear()
+                # This thread's cell, and one count of an open default block
+                self._block = cell = [mode]
+                stack.append(cell)
                 manager._open_default.append(None)
                 manager._mode = mode
-                self._block = cell
-                return
-        if self.thread_local:
+            else:
+                # Inside this thread's own mode
+                self.prev = manager._local.mode
+                manager._local.mode = self.type
+                self._block = _IN_THREAD
+        elif self.thread_local:
             self.prev = _interaction_type.get_thread_mode()
             _interaction_type.set_thread_mode(self.type)
-            return
-        if is_dynamo_compiling():
+        elif is_dynamo_compiling():
             # Compiled code sets the process-wide mode, as before
             self.prev = _interaction_type.get_mode()
             _interaction_type.set_mode(self.type)
             self._entered_compiled = True
-            return
-        if self._block is not None:
-            # Entered again while open: its exits restore the prev of its
-            # last entry, which the record of 0.18 does not follow, so no
-            # thread gets a warning for this mode from now on
-            _interaction_type._local.warned = True
-            _interaction_type._gave_up = True
-        if self.thread_local is None:
-            self.prev, block = _interaction_type.enter_default(self.type)
         else:
-            self.prev, block = _interaction_type.enter_block(self.type)
-            self._last_token = block
-        # One token per open block, so that an instance nested in itself
-        # closes both
-        self._block = (block, self._block)
+            self.prev, self._token = _interaction_type.enter_block(self.type)
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
         if self._entered_compiled and (is_dynamo_compiling() or self._block is None):
             self._entered_compiled = False
             _interaction_type.set_mode(self.prev)
             return
+        prev = self.prev
         block = self._block
-        # A cell of the common case is a list; other tokens are in a tuple
-        if block is not None and block.__class__ is not tuple:
-            # The common case of _ModeManager.exit_default, inlined
+        if block.__class__ is list:
             manager = _interaction_type
-            self._block = block[1]
+            self._block = None
             stack = manager._local.stack
             if stack and stack[-1] is block:
                 # del, not pop(): no method lookup and no call
                 del stack[-1]
-                del manager._open_default[-1]
+                count = manager._open_default
+                if count:
+                    del count[-1]
             else:
-                manager._close_left_open(stack, block, self.prev)
+                manager.close_out_of_order(stack, block)
             if manager._has_thread_modes and manager._local.mode is not _UNSET_MODE:
-                # Out of order with a later thread_local block: no warning
-                # for this mode from now on, in any thread
-                manager._local.warned = True
-                manager._gave_up = True
-                manager._local.mode = self.prev
+                # Out of order with a later thread_local block
+                manager.give_up()
+                manager._local.mode = prev
             else:
-                manager._mode = self.prev
-            return
-        if self.thread_local:
-            _interaction_type.set_thread_mode(self.prev)
-            return
-        prev = self.prev
-        if block is None:
-            # An exit more than the entries: as on main, and, for a default
-            # block, as 0.18 restores this thread's mode only
-            if self.thread_local is None:
-                _interaction_type.exit_in_thread(prev)
-            else:
-                _interaction_type.set_mode(prev)
-            return
-        block, self._block = self._block
-        if block is None:
-            _interaction_type.set_mode(prev)
-        elif block.__class__ is tuple:
-            # The record of the instance's last entry, as prev is: an instance
-            # nested in itself restores it at each exit, now and in 0.18
-            _interaction_type.exit_block(prev, self._last_token)
+                manager._mode = prev
+        elif self.thread_local:
+            _interaction_type.set_thread_mode(prev)
+        elif self.thread_local is None:
+            self._block = None
+            _interaction_type.exit_in_thread(prev)
         else:
-            _interaction_type.exit_default(prev, block)
+            _interaction_type.exit_block(prev, self._token)
 
 
 @contextlib.contextmanager

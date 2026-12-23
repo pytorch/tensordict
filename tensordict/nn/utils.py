@@ -18,7 +18,9 @@ from tensordict.utils import (
     _ContextManager,
     _IN_THREAD,
     _KEEPS_MODE,
+    _MAX_OPEN_BLOCKS,
     _ModeManager,
+    _PROCESS_WIDE,
     _strtobool,
     _UNSET_MODE,
     unravel_key_list,
@@ -347,13 +349,15 @@ class set_skip_existing(_DecoratorContextManager):
         self._block: Any = None
         self._called = False
 
-    # The tokens of the open blocks of this instance, as a linked stack
+    # The default block that eager code holds open with this instance, if any: its
+    # cell, or a mark (see _IN_THREAD). Threads can share an instance, so read it
+    # once per call.
     _block: Any = None
-    # The token of the last entry of a thread_local=False block
-    _last_token: Any = None
+    # What a thread_local=False entry keeps for the exits: see enter_block
+    _token: Any = None
     # Whether compiled code entered this instance, and no exit followed. Such an
     # entry leaves _block alone: compiled code that reads it would depend on
-    # whether the instance is open, and compile again for each entry left open
+    # whether the instance is open, and compile again when that changes
     _entered_compiled: bool = False
 
     def clone(self) -> set_skip_existing:
@@ -396,6 +400,7 @@ class set_skip_existing(_DecoratorContextManager):
         return super().__call__(wrapper)
 
     def __enter__(self) -> None:
+        manager = _skip_existing
         mode = self.mode
         if mode:
             if is_compiling():
@@ -404,140 +409,106 @@ class set_skip_existing(_DecoratorContextManager):
         else:
             eager = mode is not None and not is_compiling()
         if self.thread_local:
-            self.prev = _skip_existing.get_thread_mode()
+            self.prev = manager.get_thread_mode()
         elif eager:
+            if self.thread_local is not None:
+                self.prev, self._token = manager.enter_block(mode)
+                return
+            # As in set_interaction_type
             if self._block is not None:
-                # Entered again while open: its exits restore the prev of its
-                # last entry, which the record of 0.18 does not follow, so no
-                # thread gets a warning for this mode from now on
-                _skip_existing._local.warned = True
-                _skip_existing._gave_up = True
-            if self.thread_local is None:
-                manager = _skip_existing
-                if not manager._has_thread_modes or manager._local.mode is _UNSET_MODE:
-                    # The common case of _ModeManager.enter_default,
-                    # inlined, as in set_interaction_type
-                    self.prev = manager._mode
-                    cell = [mode, self._block]
-                    manager._local.stack.append(cell)
-                    manager._open_default.append(None)
-                    self._block = cell
-                    # Written through set_mode, as before
-                    manager.set_mode(mode)
-                    return
-                self.prev, block = manager.enter_default(mode, write=False)
-                # Written through set_mode, as before
-                manager.set_mode(mode)
+                manager.give_up()
+            if not manager._has_thread_modes or manager._local.mode is _UNSET_MODE:
+                self.prev = manager._mode
+                stack = manager._local.stack
+                if stack and (manager._gave_up or len(stack) >= _MAX_OPEN_BLOCKS):
+                    manager.give_up()
+                    stack.clear()
+                self._block = cell = [mode]
+                stack.append(cell)
+                manager._open_default.append(None)
             else:
-                self.prev, block = _skip_existing.enter_block(mode)
-                self._last_token = block
-            # One token per open block, so that an instance nested in itself
-            # closes both
-            self._block = (block, self._block)
+                self.prev = manager._local.mode
+                self._block = _IN_THREAD
+            # Written through set_mode, as before
+            manager.set_mode(mode)
             return
         else:
-            self.prev = _skip_existing.get_mode()
+            self.prev = manager.get_mode()
             if mode is None and not self._called:
                 pass  # raises below, and leaves no block open, as on main
             elif is_compiling():
                 self._entered_compiled = True
-            else:
-                block = None
-                if self.thread_local is None:
-                    manager = _skip_existing
-                    if self._block is not None:
-                        # Entered again while open, as in the eager branch above
-                        manager._local.warned = True
-                        manager._gave_up = True
-                    if (
-                        manager._has_thread_modes
-                        and manager._local.mode is not _UNSET_MODE
-                    ):
-                        # Inside this thread's own mode: the exit writes that
-                        # mode only, as in 0.18 (see exit_in_thread)
-                        block = _IN_THREAD
-                    else:
-                        # It writes no mode; see _KEEPS_MODE
-                        stack = manager._local.stack
-                        view = stack[-1][0] if stack else manager._base_mode
-                        block = [
-                            _KEEPS_MODE,
-                            stack[-1][0] if stack else _UNSET_MODE,
-                            # Whether prev is the mode of 0.18 at entry: if not
-                            # (another thread's block), a prev that differs from
-                            # it at the exit says nothing about the function
-                            self.prev is view or self.prev == view,
-                        ]
-                self._block = (block, self._block)
+            elif self.thread_local is None:
+                # A function decorated with set_skip_existing(None)
+                if self._block is not None:
+                    manager.give_up()
+                if manager._has_thread_modes and manager._local.mode is not _UNSET_MODE:
+                    self._block = _IN_THREAD
+                else:
+                    # It writes no mode; see _KEEPS_MODE
+                    stack = manager._local.stack
+                    view = stack[-1][0] if stack else manager._base_mode
+                    self._block = (
+                        _KEEPS_MODE,
+                        view if stack else _UNSET_MODE,
+                        # If prev is not the mode of 0.18 at entry (another
+                        # thread's block), a prev that differs from it at the
+                        # exit says nothing about the function
+                        self.prev is view or self.prev == view,
+                    )
         if mode is not None:
             if self.thread_local:
-                _skip_existing.set_thread_mode(mode)
+                manager.set_thread_mode(mode)
             else:
-                _skip_existing.set_mode(mode)
+                manager.set_mode(mode)
         elif not self._called:
             raise RuntimeError(
                 f"It seems you are using {type(self).__name__} as a context manager with ``None`` input. "
                 f"This behaviour is not allowed."
             )
         elif self.thread_local and not is_compiling():
-            manager = _skip_existing
             if self.prev is _UNSET_MODE and manager._local.stack:
                 # A thread_local block that writes no mode, entered while this
                 # thread's default blocks are open: in 0.18 it saves their
                 # mode, which its exit restores as the thread's own, also when
-                # they end inside it. The record cannot follow: no thread gets
-                # a warning for this mode from now on
-                manager._local.warned = True
-                manager._gave_up = True
+                # they end inside it
+                manager.give_up()
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
         if self._entered_compiled and (is_compiling() or self._block is None):
             self._entered_compiled = False
             _skip_existing.set_mode(self.prev)
             return
+        prev = self.prev
         block = self._block
-        # A cell of the common case is a list; other tokens are in a tuple
-        if block is not None and block.__class__ is not tuple:
-            # The common case of _ModeManager.exit_default, inlined
+        if block.__class__ is list:
             manager = _skip_existing
-            self._block = block[1]
+            self._block = None
             stack = manager._local.stack
             if stack and stack[-1] is block:
                 # del, not pop(): no method lookup and no call
                 del stack[-1]
-                del manager._open_default[-1]
+                count = manager._open_default
+                if count:
+                    del count[-1]
             else:
-                manager._close_left_open(stack, block, self.prev)
+                manager.close_out_of_order(stack, block)
             if manager._has_thread_modes and manager._local.mode is not _UNSET_MODE:
-                # Out of order with a later thread_local block: no warning
-                # for this mode from now on, in any thread
-                manager._local.warned = True
-                manager._gave_up = True
-                manager._local.mode = self.prev
+                # Out of order with a later thread_local block
+                manager.give_up()
+                manager._local.mode = prev
             else:
-                manager._mode = self.prev
-            return
-        if self.thread_local:
-            _skip_existing.set_thread_mode(self.prev)
-            return
-        prev = self.prev
-        if block is None:
-            # An exit more than the entries: as on main, and, for a default
-            # block, as 0.18 restores this thread's mode only
-            if self.thread_local is None:
-                _skip_existing.exit_in_thread(prev)
-            else:
-                _skip_existing.set_mode(prev)
-            return
-        block, self._block = self._block
-        if block is None:
-            _skip_existing.set_mode(prev)
-        elif block.__class__ is tuple:
-            # The record of the instance's last entry, as prev is: an instance
-            # nested in itself restores it at each exit, now and in 0.18
-            _skip_existing.exit_block(prev, self._last_token)
+                manager._mode = prev
+        elif self.thread_local:
+            _skip_existing.set_thread_mode(prev)
+        elif self.thread_local is not None:
+            _skip_existing.exit_block(prev, self._token)
         else:
-            _skip_existing.exit_default(prev, block)
+            self._block = None
+            if block.__class__ is tuple:
+                _skip_existing.exit_keeps_mode(prev, block)
+            else:
+                _skip_existing.exit_in_thread(prev)
 
 
 class _set_skip_existing_None(set_skip_existing):
@@ -824,13 +795,15 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
         self.thread_local = thread_local
         self._block: Any = None
 
-    # The tokens of the open blocks of this instance, as a linked stack
+    # The default block that eager code holds open with this instance, if any: its
+    # cell, or a mark (see _IN_THREAD). Threads can share an instance, so read it
+    # once per call.
     _block: Any = None
-    # The token of the last entry of a thread_local=False block
-    _last_token: Any = None
+    # What a thread_local=False entry keeps for the exits: see enter_block
+    _token: Any = None
     # Whether compiled code entered this instance, and no exit followed. Such an
     # entry leaves _block alone: compiled code that reads it would depend on
-    # whether the instance is open, and compile again for each entry left open
+    # whether the instance is open, and compile again when that changes
     _entered_compiled: bool = False
 
     def clone(self) -> set_composite_lp_aggregate:
@@ -840,98 +813,72 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
     def __enter__(self) -> None:
         if self.thread_local is None and not is_dynamo_compiling():
             manager = _composite_lp_aggregate
+            if self._block is not None:
+                # Open already: its exits restore the prev of its last entry,
+                # which the record of 0.18 does not follow
+                manager.give_up()
             if not manager._has_thread_modes or manager._local.mode is _UNSET_MODE:
-                # The common case of _ModeManager.enter_default, inlined:
-                # this thread's cell, which links to the instance's previous
-                # open block, and one count of an open default block
                 mode = self.mode
                 self.prev = manager._mode
-                link = self._block
-                if link is not None:
-                    # Entered again while open: its exits restore the prev of its
-                    # last entry, which the record of 0.18 does not follow, so no
-                    # thread gets a warning for this mode from now on
-                    manager._local.warned = True
-                    manager._gave_up = True
-                cell = [mode, link]
-                manager._local.stack.append(cell)
+                stack = manager._local.stack
+                if stack and (manager._gave_up or len(stack) >= _MAX_OPEN_BLOCKS):
+                    manager.give_up()
+                    stack.clear()
+                # This thread's cell, and one count of an open default block
+                self._block = cell = [mode]
+                stack.append(cell)
                 manager._open_default.append(None)
                 manager._mode = mode
-                self._block = cell
-                return
-        if self.thread_local:
+            else:
+                # Inside this thread's own mode
+                self.prev = manager._local.mode
+                manager._local.mode = self.mode
+                self._block = _IN_THREAD
+        elif self.thread_local:
             self.prev = _composite_lp_aggregate.get_thread_mode()
             _composite_lp_aggregate.set_thread_mode(self.mode)
-            return
-        if is_dynamo_compiling():
+        elif is_dynamo_compiling():
             # Compiled code sets the process-wide mode, as before
             self.prev = _composite_lp_aggregate.get_mode()
             _composite_lp_aggregate.set_mode(self.mode)
             self._entered_compiled = True
-            return
-        if self._block is not None:
-            # Entered again while open: its exits restore the prev of its
-            # last entry, which the record of 0.18 does not follow, so no
-            # thread gets a warning for this mode from now on
-            _composite_lp_aggregate._local.warned = True
-            _composite_lp_aggregate._gave_up = True
-        if self.thread_local is None:
-            self.prev, block = _composite_lp_aggregate.enter_default(self.mode)
         else:
-            self.prev, block = _composite_lp_aggregate.enter_block(self.mode)
-            self._last_token = block
-        # One token per open block, so that an instance nested in itself
-        # closes both
-        self._block = (block, self._block)
+            self.prev, self._token = _composite_lp_aggregate.enter_block(self.mode)
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
         if self._entered_compiled and (is_dynamo_compiling() or self._block is None):
             self._entered_compiled = False
             _composite_lp_aggregate.set_mode(self.prev)
             return
+        prev = self.prev
         block = self._block
-        # A cell of the common case is a list; other tokens are in a tuple
-        if block is not None and block.__class__ is not tuple:
-            # The common case of _ModeManager.exit_default, inlined
+        if block.__class__ is list:
             manager = _composite_lp_aggregate
-            self._block = block[1]
+            self._block = None
             stack = manager._local.stack
             if stack and stack[-1] is block:
                 # del, not pop(): no method lookup and no call
                 del stack[-1]
-                del manager._open_default[-1]
+                count = manager._open_default
+                if count:
+                    del count[-1]
             else:
-                manager._close_left_open(stack, block, self.prev)
+                manager.close_out_of_order(stack, block)
             if manager._has_thread_modes and manager._local.mode is not _UNSET_MODE:
-                # Out of order with a later thread_local block: no warning
-                # for this mode from now on, in any thread
-                manager._local.warned = True
-                manager._gave_up = True
-                manager._local.mode = self.prev
+                # Out of order with a later thread_local block
+                manager.give_up()
+                manager._local.mode = prev
             else:
-                manager._mode = self.prev
-            return
-        if self.thread_local:
-            _composite_lp_aggregate.set_thread_mode(self.prev)
-            return
-        prev = self.prev
-        if block is None:
-            # An exit more than the entries: as on main, and, for a default
-            # block, as 0.18 restores this thread's mode only
-            if self.thread_local is None:
-                _composite_lp_aggregate.exit_in_thread(prev)
-            else:
-                _composite_lp_aggregate.set_mode(prev)
-            return
-        block, self._block = self._block
-        if block is None:
-            _composite_lp_aggregate.set_mode(prev)
-        elif block.__class__ is tuple:
-            # The record of the instance's last entry, as prev is: an instance
-            # nested in itself restores it at each exit, now and in 0.18
-            _composite_lp_aggregate.exit_block(prev, self._last_token)
+                manager._mode = prev
+        elif self.thread_local:
+            _composite_lp_aggregate.set_thread_mode(prev)
+        elif self.thread_local is None and block is not _PROCESS_WIDE:
+            self._block = None
+            _composite_lp_aggregate.exit_in_thread(prev)
         else:
-            _composite_lp_aggregate.exit_default(prev, block)
+            # thread_local=False, or set()
+            self._block = None
+            _composite_lp_aggregate.exit_block(prev, self._token)
 
     def set(self):
         """Sets the process-wide default, until :meth:`unset` is called.
@@ -950,13 +897,11 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
         else:
             # As a thread_local=False block that stays open: __exit__ and
             # unset() restore the mode, as after __enter__
-            if self._block is not None:
-                # Entered again while open, as in __enter__
-                _composite_lp_aggregate._local.warned = True
-                _composite_lp_aggregate._gave_up = True
-            self.prev, block = _composite_lp_aggregate.enter_block(self.mode)
-            self._last_token = block
-            self._block = (block, self._block)
+            if self._block is not None and self._block is not _PROCESS_WIDE:
+                # Open already, as in __enter__
+                _composite_lp_aggregate.give_up()
+            self.prev, self._token = _composite_lp_aggregate.enter_block(self.mode)
+            self._block = _PROCESS_WIDE
 
     def unset(self):
         """Restores the mode that :meth:`set` replaced."""
