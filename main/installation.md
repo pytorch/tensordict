@@ -135,6 +135,28 @@ uv pip install -e . --no-deps
 uv pip install -e . --prerelease=allow -f "https://download.pytorch.org/whl/nightly/cpu/torch_nightly.html"
 ```
 
+## Use tensordict with a coding agent
+
+The package contains an [agent skill](https://agentskills.io): a short
+guide that coding agents, such as Claude Code, Codex, and Cursor, read before
+they write code with tensordict. To add it to your project, run one of these
+commands in the project:
+
+```
+npx skills add pytorch/tensordict
+uvx library-skills --skill tensordict --claude --yes
+```
+
+The first one downloads the guide from GitHub, for the agents that you choose.
+The second one links to the guide of the tensordict release that your project
+uses, which must be 0.17 or later. It needs `tensordict` in the
+dependencies of your `pyproject.toml` and in the environment of the project.
+It adds the guide to `.agents/skills`, and with `--claude` also to
+`.claude/skills`, the folder that Claude Code reads.
+
+You can also point the agent to [llms.txt](https://docs.pytorch.org/tensordict/stable/llms.txt), the list of the pages
+of this documentation in Markdown.
+
 ## tensordict and TorchRL versions
 
 This section is only for users of TorchRL. Each [TorchRL](https://github.com/pytorch/rl) release requires the tensordict release with
