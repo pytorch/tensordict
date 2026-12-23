@@ -7823,6 +7823,47 @@ class TestEnsembleModule:
         outs = out["dork"].unbind(0)
         assert not torch.allclose(outs[0], outs[1]), "Outputs should be different"
 
+    @pytest.mark.parametrize("expand_input", [True, False])
+    def test_pickle(self, expand_input):
+        # Pickling an ensemble raised. The loaded one runs its own module: eval()
+        # on it turns off its dropout, which raises under vmap in training mode.
+        module = TensorDictModule(
+            nn.Sequential(nn.Linear(4, 3), nn.Dropout(0.5)),
+            in_keys=["a"],
+            out_keys=["b"],
+        )
+        ensemble = EnsembleModule(module, num_copies=2, expand_input=expand_input)
+        loaded = pickle.loads(pickle.dumps(ensemble)).eval()
+        assert ensemble.training
+        batch_size = [5] if expand_input else [2, 5]
+        td = TensorDict(a=torch.randn(*batch_size, 4), batch_size=batch_size)
+        out = loaded(td.copy())
+        torch.testing.assert_close(out["b"], ensemble.eval()(td.copy())["b"])
+
+    def test_deepcopy_module_that_keeps_a_function(self):
+        # The lambda still calls the layer of the original after a deep copy. The
+        # copy of the ensemble must use its own parameters all the same.
+        class Net(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = nn.Linear(4, 3)
+                self.function = lambda x: self.linear(x)
+
+            def forward(self, x):
+                return self.function(x)
+
+        ensemble = EnsembleModule(
+            TensorDictModule(Net(), in_keys=["a"], out_keys=["b"]), num_copies=2
+        )
+        copied = copy.deepcopy(ensemble)
+        td = TensorDict(a=torch.randn(5, 4), batch_size=[5])
+        torch.testing.assert_close(copied(td.copy())["b"], ensemble(td.copy())["b"])
+        with torch.no_grad():
+            for param in copied.params_td.parameters():
+                param.zero_()
+        assert (copied(td.copy())["b"] == 0).all()
+        assert (ensemble(td.copy())["b"] != 0).any()
+
     @pytest.mark.skipif(PYTORCH_TEST_FBCODE, reason="vmap now working in fbcode")
     @pytest.mark.parametrize(
         "net",

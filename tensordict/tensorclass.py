@@ -99,6 +99,7 @@ from tensordict.utils import (  # @manual=//pytorch/tensordict:_C
     _REPR_OPTIONS,
     _resolve_expand_shape,
     _SKIP_TENSORCLASS_POST_INIT,
+    _start_manager as Manager,
     _strong_ref,
     _td_fields,
     _TENSORCLASS_MEMO,
@@ -119,7 +120,6 @@ from tensordict.utils import (  # @manual=//pytorch/tensordict:_C
 )
 from torch import multiprocessing as mp, Tensor
 from torch.compiler import is_compiling, is_dynamo_compiling
-from torch.multiprocessing import Manager
 from torch.nn import Parameter
 from torch.utils._pytree import tree_is_leaf, tree_map
 from torch.utils.data._utils.collate import default_collate_fn_map
@@ -7135,9 +7135,14 @@ class TensorClass(TensorCollection, metaclass=_TensorClassMeta):
 _register_tensor_class(TensorClass)
 
 
+_SCALAR_TYPES = dict.fromkeys((str, int, float, bool))
+
+
 def _check_equal(a, b):
     # A util to check that two non-tensor data match
     #  We're replacing this by an identity match, not a value check (which will be faster and easier to handle).
+    if type(a) is type(b) and type(a) in _SCALAR_TYPES:
+        return a == b
     try:
         if _is_accepted_class(type(a)) or _is_accepted_class(type(b)):
             iseq = (a == b).all() and a.shape == b.shape
@@ -7148,6 +7153,20 @@ def _check_equal(a, b):
     except Exception:
         iseq = False
     return iseq
+
+
+def _same_shared_value(a, a_value, b, b_value) -> bool:
+    # Whether two entries in shared memory hold the same str, int, float, or bool.
+    # Each read of shared memory returns a new object, so that the identity of the
+    # values read says nothing: compare them, with NaN equal to itself.
+    cls = type(a_value)
+    return (
+        cls is type(b_value)
+        and cls in _SCALAR_TYPES
+        and a._non_tensordict.get("data", a_value) is not a_value
+        and b._non_tensordict.get("data", b_value) is not b_value
+        and (a_value == b_value or (a_value != a_value and b_value != b_value))
+    )
 
 
 def _compares_by_element(non_tensor, other) -> bool:
@@ -8243,7 +8262,6 @@ class NonTensorData(NonTensorDataBase):
         # checks have been performed previously, so we're sure the list is non-empty
         first = list_of_non_tensor[0]
 
-        ids = set()
         firstdata = NO_DEFAULT
         return_stack = not capture_non_tensor_stack()
         if return_stack:
@@ -8255,12 +8273,17 @@ class NonTensorData(NonTensorDataBase):
                 else:
                     return_stack = True
                 break
+            # Hold the values and not their ids: shared memory returns a new object
+            # at each read, and one that is freed can pass its id on (#4017)
+            value = data.data
             if firstdata is NO_DEFAULT:
-                firstdata = data.data
-            ids.add(id(data.data))
-            if len(ids) > 1:
-                if _check_equal(data.data, firstdata):
-                    continue
+                firstdata = value
+            # id() and not `is`, which Dynamo can't decide for two reads of a tuple
+            elif (
+                id(value) != id(firstdata)
+                and not _check_equal(value, firstdata)
+                and not _same_shared_value(first, firstdata, data, value)
+            ):
                 if raise_if_non_unique:
                     raise ValueError(
                         "More than one unique value has been found in the stack."
@@ -8573,7 +8596,6 @@ class MetaData(NonTensorDataBase, metaclass=_MetaDataMeta):
         # checks have been performed previously, so we're sure the list is non-empty
         first = list_of_non_tensor[0]
 
-        ids = set()
         firstdata = NO_DEFAULT
         return_stack = False
         for data in list_of_non_tensor:
@@ -8583,10 +8605,13 @@ class MetaData(NonTensorDataBase, metaclass=_MetaDataMeta):
                 else:
                     return_stack = True
                 break
+            value = data.data
             if firstdata is NO_DEFAULT:
-                firstdata = data.data
-            ids.add(id(data.data))
-            if len(ids) > 1:
+                firstdata = value
+            # id() and not `is`, which Dynamo can't decide for two reads of a tuple
+            elif id(value) != id(firstdata) and not _same_shared_value(
+                first, firstdata, data, value
+            ):
                 if raise_if_non_unique:
                     raise ValueError(
                         "More than one unique value has been found in the stack."
@@ -9665,7 +9690,7 @@ def _flat_values(stack):
     return values
 
 
-def _share_memory_nontensor(data, manager: Manager):
+def _share_memory_nontensor(data, manager: multiprocessing.managers.SyncManager):
     # bool is a subclass of int: check it first so that it stays a bool.
     if isinstance(data, bool):
         return mp.Value(ctypes.c_bool, data)
@@ -9704,12 +9729,12 @@ def _warn_if_int_wraps(val: int) -> None:
 
 
 def _from_shared_nontensor(nontensor):
+    if isinstance(nontensor, multiprocessing.sharedctypes.Synchronized):
+        return nontensor.value
     if isinstance(nontensor, multiprocessing.managers.ListProxy):
         return list(nontensor)
     if isinstance(nontensor, multiprocessing.managers.DictProxy):
         return dict(nontensor)
-    if isinstance(nontensor, multiprocessing.sharedctypes.Synchronized):
-        return nontensor.value
     if isinstance(nontensor, multiprocessing.sharedctypes.SynchronizedArray):
         byte_list = []
         for byte in nontensor:

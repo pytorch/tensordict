@@ -4,18 +4,22 @@
 # LICENSE file in the root directory of this source tree.
 from __future__ import annotations
 
+import _thread
 import collections
 import concurrent.futures
 import contextvars
 import functools
 import html
+import importlib.util
 import itertools
 import logging
 import math
+import multiprocessing.managers
 import os
 import queue
 import re
 import sys
+import sysconfig
 import threading
 import time
 import warnings
@@ -53,12 +57,7 @@ from torch import Tensor
 from torch._C._functorch import (  # noqa: F401  # @manual=fbcode//caffe2:torch
     is_batchedtensor,
 )
-from torch.compiler import (
-    allow_in_graph,
-    assume_constant_result,
-    is_compiling,
-    is_dynamo_compiling,
-)
+from torch.compiler import allow_in_graph, is_compiling, is_dynamo_compiling
 from torch.nn.parameter import (
     Buffer,
     UninitializedBuffer,
@@ -123,9 +122,41 @@ __all__ = [
 ]
 
 
-# Dynamo cannot trace these C++ functions: allow_in_graph lets torch.compile call them
-_add_batch_dim = allow_in_graph(torch._C._functorch._add_batch_dim)
-_remove_batch_dim = allow_in_graph(torch._C._functorch._remove_batch_dim)
+# Before PyTorch 2.16, importing torch._functorch._aot_autograd.runtime_wrappers
+# before Dynamo makes every later torch.compile call raise (#3231). There,
+# tensordict must import Dynamo itself.
+@pyvers.implement_for("torch", None, "2.16")
+def _can_defer_dynamo() -> bool:
+    return False
+
+
+@pyvers.implement_for("torch", "2.16")
+def _can_defer_dynamo() -> bool:
+    return True
+
+
+# Importing Dynamo also imports Triton, whose native extension can enable
+# the GIL. Keep eager CUDA usable without importing either on these builds.
+_DEFER_DYNAMO = (
+    bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+    and importlib.util.find_spec("triton") is not None
+    and _can_defer_dynamo()
+)
+if _DEFER_DYNAMO and not TYPE_CHECKING:
+    from torch._functorch.vmap import _add_batch_dim, _remove_batch_dim
+
+    _disable_compile = torch._disable_dynamo
+
+    def _assume_constant_result(fn):
+        # The marker set by torch.compiler.assume_constant_result.
+        fn._dynamo_marked_constant = True
+        return fn
+
+else:
+    _add_batch_dim = allow_in_graph(torch._C._functorch._add_batch_dim)
+    _remove_batch_dim = allow_in_graph(torch._C._functorch._remove_batch_dim)
+    _disable_compile = torch.compiler.disable
+    _assume_constant_result = torch.compiler.assume_constant_result
 
 
 if not _has_funcdim:
@@ -763,6 +794,13 @@ def _jagged_cat(tensors: Sequence[Tensor]) -> Tensor | None:
 def _cast_scalar(value, tensor):
     """Return a Python scalar ``value`` as torch writes it into ``tensor``: in its dtype and on its device."""
     if isinstance(value, Number) and isinstance(tensor, Tensor):
+        # is_cuda first: a compiled write to another device then reads no new
+        # global, and gets no new guard
+        if tensor.is_cuda and not is_compiling() and not _indexing._is_jit_tracing():
+            # Cast on the CPU and fill the result on the device: the copy that
+            # torch.tensor makes to a CUDA device waits for the GPU (#3637)
+            value = torch.tensor(value, dtype=tensor.dtype, device="cpu").item()
+            return torch.full((), value, dtype=tensor.dtype, device=tensor.device)
         return torch.tensor(value, dtype=tensor.dtype, device=tensor.device)
     return value
 
@@ -3312,6 +3350,13 @@ class TensorDictFuture:
         return self.resulting_td
 
 
+class _SerializationExecutor(concurrent.futures.ThreadPoolExecutor):
+    def submit(self, fn, /, *args, **kwargs):
+        # submit starts workers lazily. Inheriting the caller's context would
+        # keep the first save and its tensors alive for the life of the pool.
+        return contextvars.Context().run(super().submit, fn, *args, **kwargs)
+
+
 _SHARED_EXECUTORS: dict[int, concurrent.futures.ThreadPoolExecutor] = {}
 _SHARED_EXECUTORS_LOCK = threading.Lock()
 
@@ -3327,8 +3372,8 @@ def _get_shared_executor(num_threads: int) -> concurrent.futures.ThreadPoolExecu
     with _SHARED_EXECUTORS_LOCK:
         executor = _SHARED_EXECUTORS.get(num_threads)
         if executor is None:
-            executor = _SHARED_EXECUTORS[num_threads] = (
-                concurrent.futures.ThreadPoolExecutor(max_workers=num_threads)
+            executor = _SHARED_EXECUTORS[num_threads] = _SerializationExecutor(
+                max_workers=num_threads
             )
         return executor
 
@@ -3344,6 +3389,33 @@ def _reset_shared_executors_after_fork() -> None:
 
 if hasattr(os, "register_at_fork"):  # not available on Windows, which cannot fork
     os.register_at_fork(after_in_child=_reset_shared_executors_after_fork)
+
+
+# A thread of the manager process runs this. Python stops a manager in an exit handler,
+# which a killed program never runs: its manager would wait forever and, if forked, keep
+# the program's memory. A manager that holds a dict or a list stays, since another
+# process may still read it. This is a string because a spawned manager would import
+# torch to find a function of this module.
+_END_WITH_PARENT = """
+import multiprocessing
+import time
+
+multiprocessing.parent_process().join()
+process = multiprocessing.current_process()
+while (
+    not hasattr(process, "_manager_server")  # it doesn't serve yet
+    or process._manager_server.number_of_objects(None)
+):
+    time.sleep(1)
+process._manager_server.stop_event.set()
+"""
+
+
+def _start_manager() -> multiprocessing.managers.SyncManager:
+    # multiprocessing.Manager(), but one that holds nothing ends with its parent
+    manager = multiprocessing.managers.SyncManager(ctx=multiprocessing.get_context())
+    manager.start(_thread.start_new_thread, (exec, (_END_WITH_PARENT, {})))
+    return manager
 
 
 def _is_json_serializable(item):
@@ -4323,7 +4395,7 @@ def _lock_warn():
     )
 
 
-_lock_warn = assume_constant_result(_lock_warn)
+_lock_warn = _assume_constant_result(_lock_warn)
 
 
 _zip_strict = functools.partial(zip, strict=True)

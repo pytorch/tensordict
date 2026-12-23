@@ -19,10 +19,12 @@ install worked, print the version:
 Requirements
 ------------
 
-tensordict is pure Python: it has no compiled extension. Each change is
-tested with PyTorch 2.11, the latest PyTorch release, and PyTorch nightly, on
-Python 3.10 to 3.15 and the free-threaded 3.14t and 3.15t.
-:ref:`thread-safety` says what is safe from several threads.
+tensordict is pure Python: it has no compiled extension. A release is not tied
+to one PyTorch version: use the latest tensordict with PyTorch 2.11 or later.
+(Releases 0.2 to 0.14 had compiled code, and some of them needed the newest
+PyTorch.) Each change is tested with PyTorch 2.11, the latest PyTorch release,
+and PyTorch nightly, on Python 3.10 to 3.15 and the free-threaded 3.14t and
+3.15t. :ref:`thread-safety` says what is safe from several threads.
 
 If PyTorch is not installed, ``pip`` installs the default build from PyPI
 with tensordict. If you need a specific build, for example for CUDA or for a
@@ -175,13 +177,38 @@ install them first:
       # Option 2: resolve against the PyTorch nightly index
       uv pip install -e . --prerelease=allow -f "https://download.pytorch.org/whl/nightly/cpu/torch_nightly.html"
 
+Use tensordict with a coding agent
+----------------------------------
+
+The package contains an `agent skill <https://agentskills.io>`__: a short
+guide that coding agents, such as Claude Code, Codex, and Cursor, read before
+they write code with tensordict. To add it to your project, run one of these
+commands in the project:
+
+.. code-block:: bash
+
+   npx skills add pytorch/tensordict
+   uvx library-skills --skill tensordict --claude --yes
+
+The first one downloads the guide from GitHub, for the agents that you choose.
+The second one links to the guide of the tensordict release that your project
+uses, which must be 0.17 or later. It needs ``tensordict`` in the
+dependencies of your ``pyproject.toml`` and in the environment of the project.
+It adds the guide to ``.agents/skills``, and with ``--claude`` also to
+``.claude/skills``, the folder that Claude Code reads.
+
+You can also point the agent to `llms.txt
+<https://docs.pytorch.org/tensordict/stable/llms.txt>`__, the list of the pages
+of this documentation in Markdown.
+
 tensordict and TorchRL versions
 -------------------------------
 
-Each `TorchRL <https://github.com/pytorch/rl>`__ release requires the
-tensordict release with the same minor version. For example, TorchRL 0.14
-requires tensordict 0.14, and does not accept 0.15. The nightly package
-``torchrl-nightly`` requires ``tensordict-nightly``.
+This section is only for users of TorchRL. Each `TorchRL
+<https://github.com/pytorch/rl>`__ release requires the tensordict release with
+the same minor version. For example, TorchRL 0.15 requires tensordict 0.15, and
+does not accept 0.16. The nightly package ``torchrl-nightly`` requires
+``tensordict-nightly``.
 
 To get a matching pair, install TorchRL and let ``pip`` choose tensordict:
 

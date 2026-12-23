@@ -47,7 +47,7 @@ from tensordict.utils import (
     unravel_key_list,
 )
 from torch import nn, Tensor
-from torch.compiler import is_compiling
+from torch.compiler import is_compiling, is_dynamo_compiling
 
 __all__ = [
     "TensorDictModule",
@@ -624,12 +624,21 @@ class TensorDictModuleBase(nn.Module):
         # Give each instance its own copy of the class-level keys, so that an
         # in-place change on one instance does not show on the others (#3804).
         in_keys = getattr(cls, "_in_keys", None)
-        if isinstance(in_keys, list):
-            out.__dict__["_in_keys"] = list(in_keys)
         out_keys = getattr(cls, "_out_keys", None)
-        if isinstance(out_keys, list) and out_keys is getattr(
+        has_in_keys = isinstance(in_keys, list)
+        has_out_keys = isinstance(out_keys, list) and out_keys is getattr(
             cls, "_out_keys_apparent", None
-        ):
+        )
+        if (has_in_keys or has_out_keys) and is_dynamo_compiling():
+            # If the graph breaks before nn.Module.__init__ has run, Dynamo takes
+            # the module as an input. If a module has any attribute, Dynamo reads
+            # these three too. nn.Module.__init__ sets them again (#4004).
+            out.__dict__["_modules"] = {}
+            out.__dict__["_parameters"] = {}
+            out.__dict__["_buffers"] = {}
+        if has_in_keys:
+            out.__dict__["_in_keys"] = list(in_keys)
+        if has_out_keys:
             out.__dict__["_out_keys"] = out.__dict__["_out_keys_apparent"] = list(
                 out_keys
             )

@@ -6,6 +6,7 @@
 import argparse
 import ast
 import collections
+import contextvars
 import functools
 import gc
 import importlib
@@ -19,6 +20,7 @@ import re
 import signal
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 import types
@@ -42,6 +44,7 @@ from tensordict import (
     lazy_stack,
     NonTensorData,
     set_printoptions,
+    TensorClass,
     tensorclass,
     TensorDict,
     UnbatchedTensor,
@@ -53,6 +56,7 @@ from tensordict._indexing import _slice_length, convert_ellipsis_to_idx
 from tensordict._tensorcollection import TensorCollection
 from tensordict.utils import (
     _cache_while_locked,
+    _can_defer_dynamo,
     _check_recursive_properties,
     _get_shared_executor,
     _getitem_batch_size,
@@ -1326,6 +1330,64 @@ def test_deprecation_deadlines():
     )
 
 
+def test_agent_skill(monkeypatch, tmp_path):
+    # The guide for coding agents that the package ships: its code runs, and the
+    # mistakes that it names are the ones that tensordict makes easy
+    skill = Path(tensordict.__file__).parent / ".agents/skills/tensordict/SKILL.md"
+    _, front_matter, guide = skill.read_text().split("---\n", 2)
+    fields = dict(line.split(": ", 1) for line in front_matter.splitlines())
+    # the rules of https://agentskills.io/specification
+    assert list(fields) == ["name", "description"]
+    assert fields["name"] == skill.parent.name
+    assert len(fields["description"]) <= 1024
+
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    monkeypatch.setattr(
+        torch, "compile", functools.partial(torch.compile, backend="eager")
+    )
+    scope = {"__name__": __name__}
+    exec("\n".join(re.findall(r"```python\n(.*?)```", guide, re.DOTALL)), scope)
+    assert scope["one"].batch_size == (100,)
+    assert scope["pair"].batch_size == (2, 8, 100)
+    assert scope["atoms"].system.tolist() == [0] * 5 + [1] * 3
+    torch.testing.assert_close(scope["centers"][1], scope["second"].pos.mean(0))
+    p, path, load = scope["p"], scope["path"], scope["Particles"].load_memmap
+    assert p.pos.dtype == scope["loaded"].pos.dtype == torch.float64
+    trajectory = load(path)
+    assert trajectory.batch_size == (20, 8, 100)
+    assert (trajectory[-1] == p).all()
+    trajectory.clone()[0] = p
+    assert not (load(path)[0].pos == p.pos).any()
+    trajectory[0] = p
+    assert (load(path)[0].pos == p.pos).all()
+
+    assert "`names`" in guide
+    with pytest.raises(AttributeError, match="shadow=True"):
+        exec("class Mesh(TensorClass):\n    names: torch.Tensor", scope)
+
+    class Mesh(TensorClass, shadow=True):
+        load: torch.Tensor
+        index: torch.Tensor
+        box: torch.Tensor
+        info: object
+
+    mesh = Mesh(
+        load=torch.ones(2),
+        index=torch.arange(2),
+        box=UnbatchedTensor(torch.eye(3)),
+        info=NonTensorData([1, 2, 3]),
+        batch_size=[2],
+    )
+    assert mesh[0].box.shape == (3, 3)
+    assert mesh[0].info == [1, 2, 3]
+    assert mesh.replace(info=["a", "b"])[0].info == "a"
+    assert mesh.to(torch.float64).index.dtype == torch.float64
+    cast = mesh.to(torch.float64, cast_filter=tensordict.is_inexact)
+    assert (cast.load.dtype, cast.index.dtype) == (torch.float64, torch.int64)
+    with pytest.raises(ValueError, match="use the attribute"):
+        mesh["load"]
+
+
 # Warning hygiene (#3232). Python builds a warning's message before it
 # looks at the filters, and shows a warning once per call site and message
 # text. A message that holds a runtime value, such as an index, a tensor or a
@@ -2261,6 +2323,29 @@ def test_expand_as_right_shapes_and_messages():
         expand_as_right(torch.zeros(4), TensorDict(batch_size=[3, 2]))
 
 
+def test_serialization_workers_do_not_retain_the_first_save(monkeypatch):
+    monkeypatch.setattr(tensordict.utils, "_SHARED_EXECUTORS", {})
+    request = contextvars.ContextVar("request", default=None)
+    with _get_shared_executor(2) as executor:
+        token = request.set("first save")
+        try:
+            out = TensorDict(x=torch.ones(4)).memmap(num_threads=2)
+        finally:
+            request.reset(token)
+        ref = weakref.ref(out)
+        del out
+        barrier = threading.Barrier(2, timeout=10)
+
+        def worker_context():
+            barrier.wait()
+            return request.get()
+
+        tasks = [executor.submit(worker_context) for _ in range(2)]
+        assert all(task.result() is None for task in tasks)
+        gc.collect()
+        assert ref() is None
+
+
 def test_get_shared_executor():
     executor = _get_shared_executor(2)
     # repeated calls with the same thread count reuse the pool
@@ -2336,6 +2421,38 @@ def test_logging_level_env_var(level, expected_level, shows_debug):
     assert ("[tensordict][DEBUG] debug message" in result.stderr) is shows_debug
 
 
+@pytest.mark.skipif(
+    not (sysconfig.get_config_var("Py_GIL_DISABLED") and _can_defer_dynamo()),
+    reason="needs free-threaded Python and PyTorch 2.16 or later",
+)
+def test_eager_import_does_not_load_triton(tmp_path):
+    (tmp_path / "triton.py").write_text(
+        "raise AssertionError('eager import loaded Triton')"
+    )
+    code = (
+        "import sys, torch\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import tensordict, tensordict.nn\n"
+        "td = tensordict.TensorDict(x=torch.ones(4), batch_size=[4])\n"
+        "assert torch.equal((td + 1)['x'], torch.full((4,), 2.0))\n"
+        "assert 'triton' not in sys.modules\n"
+        "assert not sys._is_gil_enabled()\n"
+        "sys.path.pop(0)\n"
+        "def run(td):\n"
+        "    return torch.vmap(lambda row: row['x'] + 1)(td)\n"
+        "out = torch.compile(run, fullgraph=True, backend='eager')(td)\n"
+        "assert torch.equal(out, td['x'] + 1)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path)],
+        env={k: v for k, v in os.environ.items() if k != "PYTHON_GIL"},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize("scenario", ["import", "dynamo_first"])
 def test_import_registers_dynamo_functions(scenario):
     # tensordict registers some of its functions with Dynamo when it is
@@ -2349,7 +2466,7 @@ def test_import_registers_dynamo_functions(scenario):
         "import tensordict, tensordict.nn\n"
         "from tensordict import base\n"
         "from torch._dynamo import trace_rules\n"
-        "assert trace_rules.lookup_callable(base._foreach_copy_compiled) is not None\n"
+        "assert trace_rules.lookup(base._foreach_copy_compiled) is trace_rules.TorchInGraphFunctionVariable\n"
         "def lock(td):\n"
         "    td.lock_()\n"
         "    return td['a'] + 1\n"
@@ -2522,7 +2639,7 @@ _COMPILE_CHECKS = (
         "tensordict's Dynamo registrations",
         "from tensordict import base\n"
         "from torch._dynamo import trace_rules\n"
-        "assert trace_rules.lookup_callable(base._foreach_copy_compiled) is not None\n",
+        "assert trace_rules.lookup(base._foreach_copy_compiled) is trace_rules.TorchInGraphFunctionVariable\n",
     ),
     (
         "torch.compile of a locked TensorDict",

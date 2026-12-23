@@ -11479,18 +11479,18 @@ class TestShadow:
     # dataclass() used to take as the defaults of fields with the same name.
     @pytest.mark.parametrize("subclass", [False, True])
     def test_no_shadow_method_name(self, subclass):
-        with pytest.raises(AttributeError, match="Attribute name sum can't"):
+        with pytest.raises(AttributeError, match="Attribute name clone can't"):
             if subclass:
 
                 class MyClass(TensorClass):
-                    sum: torch.Tensor
+                    clone: torch.Tensor
                     other: torch.Tensor
 
             else:
 
                 @tensorclass
                 class MyClass:
-                    sum: torch.Tensor
+                    clone: torch.Tensor
                     other: torch.Tensor
 
     # Every member of a tensorclass is a reserved field name, except "data" and

@@ -18,6 +18,27 @@ from torch.utils._pytree import tree_map
 __all__ = ["EnsembleModule", "functional_vmap"]
 
 
+class _VmappedMethod:
+    """``torch.vmap(method, in_dims)``, which can be pickled with the object of ``method``."""
+
+    def __init__(self, method, in_dims):
+        self._args = (method, in_dims)
+        self._vmapped = torch.vmap(method, in_dims)
+
+    def __call__(self, *args, **kwargs):
+        return self._vmapped(*args, **kwargs)
+
+    def __reduce__(self):
+        return type(self), self._args
+
+    # As copy does with a function. A deep copy of an ensemble thus runs the module
+    # of the original, with its own parameters. Its own module can be wrong: a
+    # function that a module keeps, such as a lambda over self, still calls the
+    # layers of the original after a deep copy.
+    def __deepcopy__(self, memo):
+        return self
+
+
 class EnsembleModule(TensorDictModuleBase):
     """Runs ``num_copies`` copies of a module, each with its own parameters, on the same input.
 
@@ -31,6 +52,10 @@ class EnsembleModule(TensorDictModuleBase):
     ``ensemble.parameters()`` returns the stacked copies, which an optimizer
     can train. It also returns the parameters of the original ``module``,
     which the call does not use.
+
+    A deep copy of an ensemble has its own parameters, but still runs the module
+    of the original: ``eval()`` on the copy, for example, has no effect. For an
+    independent copy, use ``pickle.loads(pickle.dumps(ensemble))``.
 
     Args:
         module (TensorDictModuleBase): the module to copy. Its ``in_keys`` and
@@ -83,9 +108,9 @@ class EnsembleModule(TensorDictModuleBase):
 
         self.module = module
         if expand_input:
-            self.vmapped_forward = torch.vmap(self._func_module_call, (None, 0))
+            self.vmapped_forward = _VmappedMethod(self._func_module_call, (None, 0))
         else:
-            self.vmapped_forward = torch.vmap(self._func_module_call, 0)
+            self.vmapped_forward = _VmappedMethod(self._func_module_call, 0)
 
         self.reset_parameters_recursive(params_td)
         self.params_td = TensorDictParams(params_td)

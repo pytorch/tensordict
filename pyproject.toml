@@ -82,7 +82,25 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
+keywords = [
+    "pytorch",
+    "tensor",
+    "dataclass",
+    "tensorclass",
+    "batch",
+    "pytree",
+    "struct-of-arrays",
+    "scientific-computing",
+    "simulation",
+    "machine-learning",
+    "memory-mapped",
+]
 classifiers = [
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Libraries :: Python Modules",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -134,6 +152,10 @@ onnx = ["onnx", "onnxscript", "onnxruntime"]
 
 [tool.setuptools]
 include-package-data = false
+
+[tool.setuptools.package-data]
+# The guide for coding agents, where `uvx library-skills` looks for it
+tensordict = [".agents/skills/tensordict/SKILL.md"]
 
 [tool.setuptools.packages.find]
 # Only the tensordict package: namespace discovery would otherwise pick up any

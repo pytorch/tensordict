@@ -75,6 +75,7 @@ from tensordict.memmap import MemoryMappedTensor
 from tensordict.nn import TensorDictParams
 from tensordict.tensorclass import MetaData, NonTensorData, NonTensorStack
 from tensordict.utils import (
+    _cast_scalar,
     _getitem_batch_size,
     _LOCK_ERROR,
     _NUMPY_TO_TORCH_DTYPE_DICT,
@@ -3522,7 +3523,10 @@ print("done")
             # the leaves at the start and the metadata at the end
             assert len(written) == old_size > len(fresh)
             assert written[:72] == fresh[:72]
-            assert written[72 - len(fresh) :] == fresh[72:]
+            # without the spaces that round the size of a new file
+            metadata = fresh[72:-8].rstrip(b" ")
+            footer = metadata + len(metadata).to_bytes(8, sys.byteorder)
+            assert written[-len(footer) :] == footer
         else:
             assert (len(fresh) == old_size) == (old_file == "same_size")
             assert written == fresh
@@ -3995,6 +3999,67 @@ print("done")
         td.unlock_()
         torch.save(td, tmp_path / "td.pt")
         assert_allclose_td(torch.load(tmp_path / "td.pt", weights_only=False), expected)
+
+    @pytest.mark.skipif(
+        _IS_WINDOWS, reason="simulates the in-place write of Windows with a mock"
+    )
+    @pytest.mark.parametrize("extra", range(1, 17))
+    def test_consolidated_file_inplace_unlocked_save_load(self, tmp_path, extra):
+        # #4003: a file that was written in place over a larger one has a gap
+        # of any size after its leaves. Read back and unlocked, the tensordict
+        # was saved with the size of this gap, which torch.load rejected.
+        expected = TensorDict(ab=torch.tensor([1.0, 2.0, 3.0]))
+        filename = tmp_path / "td.bin"
+        expected.consolidate(filename=filename)
+        size = filename.stat().st_size + extra
+        filename.write_bytes(b"\xff" * size)
+        with mock.patch("os.replace", side_effect=PermissionError):
+            expected.consolidate(filename=filename)
+        assert filename.stat().st_size == size
+        td = TensorDict.from_consolidated(filename).unlock_()
+        torch.save(td, tmp_path / "td.pt")
+        assert_allclose_td(torch.load(tmp_path / "td.pt", weights_only=False), expected)
+
+    @pytest.mark.skipif(
+        _IS_WINDOWS, reason="simulates the in-place write of Windows with a mock"
+    )
+    @pytest.mark.parametrize("new", ["row", "copy", "longer_key"])
+    def test_consolidated_file_inplace_keeps_source(self, tmp_path, new):
+        # #4003: the first row of a tensordict, a copy of it, or the row with a
+        # longer key is saved over the file that the tensordict maps, which
+        # cannot be replaced. The padding of the new metadata lay over the last
+        # rows if that file has no padding, as in older versions
+        filename = tmp_path / "td.bin"
+        for key in ("k" * n for n in range(1, 17)):
+            # 17 bytes, saved as 24. The row is saved as 8 zeros
+            x = (torch.arange(17) - 7).clamp(min=0).to(torch.uint8)
+            expected = TensorDict({key: x}, batch_size=[17])
+            expected.consolidate(filename=filename)
+            data = filename.read_bytes()
+            metadata_size = int.from_bytes(data[-8:], sys.byteorder)
+            metadata = data[-8 - metadata_size : -8].rstrip(b" ")
+            filename.unlink()
+            filename.write_bytes(
+                data[: -8 - metadata_size]
+                + metadata
+                + len(metadata).to_bytes(8, sys.byteorder)
+            )
+            source = TensorDict.from_consolidated(filename)
+            row = source[:1]
+            if new == "copy":
+                row = row.clone()
+            elif new == "longer_key":
+                row = TensorDict({key + 8 * "k": row[key]}, batch_size=[1])
+            expected_row = row.clone()
+            with mock.patch("os.replace", side_effect=PermissionError):
+                saved = row.consolidate(filename=filename)
+            assert_allclose_td(source, expected)
+            for result in (saved, TensorDict.from_consolidated(filename)):
+                assert_allclose_td(result, expected_row)
+                torch.save(result.unlock_(), tmp_path / "td.pt")
+                loaded = torch.load(tmp_path / "td.pt", weights_only=False)
+                assert_allclose_td(loaded, expected_row)
+            filename.unlink()
 
     def test_consolidated_old_file_zero_numel_device(self, tmp_path):
         # #3920: from_consolidated of an older file without tensor bytes keeps
@@ -8981,6 +9046,109 @@ print("done")
         td.set_at_("c", 7.5, index)
         expected_c[index] = 7.5
         assert (td["c"] == expected_c).all()
+
+    @pytest.mark.parametrize("value", [2, 1.5, True])
+    @pytest.mark.parametrize("tracing", [False, True])
+    def test_python_scalar_cast_cuda_leaf_no_copy(self, value, tracing, monkeypatch):
+        # #3637: a number for a CUDA entry is cast on the CPU and filled on the
+        # device: a copy to the device waits for the GPU. The entry is a fake
+        # tensor, so that this runs without a GPU. torch.jit.trace records the
+        # same graph as before (the newest torch has none: patch the test for it)
+        monkeypatch.setattr(tensordict._indexing, "_is_jit_tracing", lambda: tracing)
+        ops = []
+
+        class RecordOps(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                ops.append(str(func))
+                return func(*args, **(kwargs or {}))
+
+        with FakeTensorMode():
+            leaf = torch.empty(3, 2, dtype=torch.long, device="cuda")
+            with RecordOps():
+                cast = _cast_scalar(value, leaf)
+        assert cast.device.type == "cuda"
+        assert cast.dtype == torch.long
+        assert cast.shape == ()
+        assert ("aten.full.default" in ops) is not tracing
+        # with a GPU, the copy that torch.tensor makes is not recorded
+        assert tracing or not any("copy" in op for op in ops)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.parametrize("write", ["setitem", "set_at_"])
+    @pytest.mark.parametrize("index", [1, slice(0, 2), torch.tensor([0, 2])])
+    def test_setitem_python_scalar_cuda_no_sync(self, index, write):
+        # #3637: the number was copied to the device once per entry, and each
+        # copy waited for the GPU
+        if isinstance(index, torch.Tensor):
+            index = index.cuda()
+        td = TensorDict(
+            a=torch.ones(3, 2),
+            b=torch.ones(3, dtype=torch.long),
+            n={"c": torch.ones(3, 1, dtype=torch.bool)},
+            batch_size=[3],
+            device="cuda",
+        )
+        torch.cuda.synchronize()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            torch.cuda.set_sync_debug_mode("warn")
+            try:
+                if write == "setitem":
+                    td[index] = 0
+                else:
+                    for key in ("a", "b", ("n", "c")):
+                        td.set_at_(key, 0, index)
+            finally:
+                torch.cuda.set_sync_debug_mode(0)
+        assert not [w for w in caught if "called a synchronizing" in str(w.message)]
+        for leaf in td.values(True, True):
+            expected = torch.ones_like(leaf, device="cpu")
+            expected[index.cpu() if isinstance(index, torch.Tensor) else index] = 0
+            assert torch.equal(leaf.cpu(), expected)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.parametrize(
+        "dtype",
+        [
+            torch.bool,
+            torch.uint8,
+            torch.int64,
+            torch.uint64,
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.float64,
+            torch.complex64,
+            torch.float8_e4m3fn,
+        ],
+    )
+    def test_python_scalar_cast_cuda_matches_torch(self, dtype):
+        # #3637: the same bits, or the same error, as torch.tensor on the device
+        def cast(fn, value):
+            try:
+                result = fn(value)
+            except (RuntimeError, ValueError, OverflowError, TypeError) as err:
+                return type(err), str(err)
+            assert result.device == leaf.device
+            assert result.dtype == dtype
+            return bytes(result.cpu()[None].view(torch.uint8).tolist())
+
+        leaf = torch.zeros(3, 2, dtype=dtype, device="cuda")
+        values = [0, -1, 300, 2**63 - 1, 2**64 - 1, 2**70, True, 1 + 2j]
+        values += [-0.0, 0.1, 1.5, 65520.0, 1e39, float("nan"), -float("inf")]
+        for value in values:
+            assert cast(lambda v: _cast_scalar(v, leaf), value) == cast(
+                lambda v: torch.tensor(v, dtype=dtype, device="cuda"), value
+            ), value
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_setitem_python_scalar_cuda_expanded_entry(self):
+        # #3637: the write stays the write of a 0-dim tensor, which torch
+        # refuses where the elements of the entry share memory
+        td = TensorDict(a=torch.ones(3, 1, device="cuda").expand(3, 2), batch_size=[3])
+        with pytest.raises(RuntimeError, match="more than one element"):
+            td[1] = 0
+        assert (td["a"] == 1).all()
 
     @pytest.mark.parametrize("write", ["setitem", "sub_setitem", "mask"])
     def test_setitem_tensorclass_value(self, write):
