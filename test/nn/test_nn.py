@@ -7785,6 +7785,28 @@ class TestEnsembleModule:
         outs = out["dork"].unbind(0)
         assert not torch.allclose(outs[0], outs[1]), "Outputs should be different"
 
+    @pytest.mark.parametrize("expand_input", [True, False])
+    @pytest.mark.parametrize("copy_with", ["deepcopy", "pickle"])
+    def test_copy_runs_its_own_module(self, copy_with, expand_input):
+        # A deep copy ran the module of the original, so that eval() on the copy
+        # had no effect: dropout stayed on, which raises under vmap. Pickling an
+        # ensemble raised.
+        module = TensorDictModule(
+            nn.Sequential(nn.Linear(4, 3), nn.Dropout(0.5)),
+            in_keys=["a"],
+            out_keys=["b"],
+        )
+        ensemble = EnsembleModule(module, num_copies=2, expand_input=expand_input)
+        if copy_with == "deepcopy":
+            copied = copy.deepcopy(ensemble)
+        else:
+            copied = pickle.loads(pickle.dumps(ensemble))
+        batch_size = [5] if expand_input else [2, 5]
+        td = TensorDict(a=torch.randn(*batch_size, 4), batch_size=batch_size)
+        out = copied.eval()(td.copy())
+        assert ensemble.training
+        torch.testing.assert_close(out["b"], ensemble.eval()(td.copy())["b"])
+
     @pytest.mark.skipif(PYTORCH_TEST_FBCODE, reason="vmap now working in fbcode")
     @pytest.mark.parametrize(
         "net",

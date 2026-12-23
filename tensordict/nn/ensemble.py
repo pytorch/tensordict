@@ -18,6 +18,25 @@ from torch.utils._pytree import tree_map
 __all__ = ["EnsembleModule", "functional_vmap"]
 
 
+class _VmappedMethod:
+    """``torch.vmap(method, in_dims)``, which can be copied and pickled with the object of ``method``.
+
+    The function that :func:`torch.vmap` returns holds that object: a deep copy
+    of the object would keep calling the original, and pickle refuses it.
+    """
+
+    def __init__(self, method, in_dims):
+        self._args = (method, in_dims)
+        self._vmapped = torch.vmap(method, in_dims)
+
+    def __call__(self, *args, **kwargs):
+        return self._vmapped(*args, **kwargs)
+
+    # A copy binds the method to the copy of its object
+    def __reduce__(self):
+        return type(self), self._args
+
+
 class EnsembleModule(TensorDictModuleBase):
     """Runs ``num_copies`` copies of a module, each with its own parameters, on the same input.
 
@@ -83,9 +102,9 @@ class EnsembleModule(TensorDictModuleBase):
 
         self.module = module
         if expand_input:
-            self.vmapped_forward = torch.vmap(self._func_module_call, (None, 0))
+            self.vmapped_forward = _VmappedMethod(self._func_module_call, (None, 0))
         else:
-            self.vmapped_forward = torch.vmap(self._func_module_call, 0)
+            self.vmapped_forward = _VmappedMethod(self._func_module_call, 0)
 
         self.reset_parameters_recursive(params_td)
         self.params_td = TensorDictParams(params_td)
