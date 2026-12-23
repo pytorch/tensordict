@@ -28,16 +28,22 @@ at the same time now and then run uncompiled, or raise an error with
 ``fullgraph=True``.
 
 tensordict is pure Python, and importing it keeps the GIL off. So do numpy,
-h5py, and zarr. Some optional packages turn the GIL back on when they are
-imported, with a ``RuntimeWarning``: mosaicml-streaming, which
-:meth:`~tensordict.TensorDict.to_mds` uses, imports Brotli and zstd, and both
-turn it on. orjson, an optional JSON backend, has no free-threaded wheels;
-tensordict uses the standard ``json`` module unless you choose orjson.
+h5py, and zarr. Some packages turn the GIL back on for the whole process when
+they are imported, with a ``RuntimeWarning``:
+
+- Triton, which PyTorch's CUDA wheels install. Parts of PyTorch import it:
+  optimizers, :func:`torch.compile`, :func:`torch.func.grad`, jagged nested
+  tensors, and :func:`torch.utils.checkpoint.checkpoint`.
+- Brotli and zstd, which mosaicml-streaming imports. tensordict uses it in
+  :meth:`~tensordict.TensorDict.to_mds`.
+
+orjson, an optional JSON backend, has no free-threaded wheels; tensordict uses
+the standard ``json`` module unless you choose orjson.
 
 To check that the GIL is off, call ``sys._is_gil_enabled()``, which returns
 ``False``. The ``PYTHON_GIL=0`` environment variable (or ``-X gil=0``) keeps
 the GIL off even for modules that do not declare that they support it, at
-your own risk.
+your own risk. A program that trains on a GPU needs it, because of Triton.
 
 What is safe without a lock
 ---------------------------
@@ -103,9 +109,14 @@ object:
   thread. An :class:`~tensordict.nn.EnsembleModule` and
   :func:`~tensordict.nn.functional_vmap` enter such a block on their module in
   each call, so calls that overlap can raise an error, return wrong outputs, or
-  leave the module with other parameters than its own.
+  leave the module with other parameters than its own. To give each thread its
+  own ensemble, use ``pickle.loads(pickle.dumps(ensemble))``: a deep copy still
+  runs the module of the original.
 - Calls of one :class:`~tensordict.nn.CudaGraphModule`: they share its input
-  and output buffers, so calls that overlap can return each other's outputs.
+  and output buffers, so calls that overlap can return each other's outputs. To
+  give each thread its own, build them and make their warm-up calls one after
+  the other, before you start the threads: while one thread captures a graph,
+  calls in other threads can raise a CUDA error.
 - A mode block entered without ``thread_local=True``, or a function decorated
   with one: the mode applies to all threads while the block or the call lasts
   (see :ref:`thread-safety-modes`).
