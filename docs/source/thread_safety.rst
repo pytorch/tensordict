@@ -120,7 +120,8 @@ object:
   calls in other threads can raise a CUDA error.
 - Hooks that several threads register on modules, on free-threaded Python, even
   if each thread has its own modules: PyTorch numbers all hooks with one counter
-  that has no lock, so a module can lose one of its hooks without an error.
+  that has no lock, so a module can lose one of its hooks without an error
+  (`pytorch/pytorch#210980 <https://github.com/pytorch/pytorch/issues/210980>`_).
   :meth:`~tensordict.nn.TensorDictModuleBase.select_out_keys` registers a hook,
   as do lazy modules such as :class:`torch.nn.LazyLinear`. Hold one lock, or
   build such modules before you start the threads.
