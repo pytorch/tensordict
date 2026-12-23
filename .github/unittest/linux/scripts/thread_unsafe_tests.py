@@ -10,17 +10,26 @@ and restore of a process-wide state can leave it changed, and fail the tests
 that run after it in the same process. After each test, it restores the states
 of ``_leak_guard_states`` that changed, and records the change in the junit
 file as the test's ``leaked_state`` property.
+
+A summary at the end of the run counts the cases that ran in several threads
+and in one, with the reasons, and lists the leaks.
 """
 
 from __future__ import annotations
 
+import collections
 import fnmatch
+import functools
 import importlib
 import inspect
+import operator
 import os
 import re
+import sys
+import threading
 
 import pytest
+import pytest_run_parallel.plugin
 import tensordict._utils_options
 import tensordict.base
 import tensordict.nn.probabilistic
@@ -29,6 +38,7 @@ import torch
 import torch.__future__
 import torch._tensor_str
 import torch.nn.modules.module
+import torch.utils.hooks
 
 # (reason, node IDs or patterns), grouped by what the threads would share.
 THREAD_UNSAFE_TESTS = (
@@ -124,6 +134,7 @@ THREAD_UNSAFE_TESTS = (
             # global RNG, and the tests check that the copies differ
             "test/nn/test_nn.py::TestEnsembleModule::test_init",
             "test/nn/test_nn.py::TestEnsembleModule::test_integer_buffer",
+            "test/nn/test_nn.py::TestTDModule::test_reset",
         ),
     ),
     (
@@ -269,6 +280,12 @@ THREAD_UNSAFE_PARAMETERS = (
         "start_method",
         ("fork",),
     ),
+    (
+        "torch.serialization.safe_globals allows classes for the whole process, until the first thread leaves its block",
+        "test/tensordict/test_conformance.py::TestSaveLoadRoundTrip::test_round_trip",
+        "path",
+        ("torch_save_weights_only",),
+    ),
 )
 
 # A test whose source (decorators included) calls one of these is marked: they
@@ -361,6 +378,92 @@ def pytest_collection_modifyitems(config, items):
             item.user_properties.append(("thread_unsafe", reason))
 
 
+def _fail_on_warning(function):
+    """Returns ``function`` with each ``Warning`` that it raises turned into a failure.
+
+    A filter that turns warnings into errors makes a test raise them, but
+    pytest-run-parallel ignores a ``Warning`` that a test raises in a thread.
+    """
+
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        try:
+            return function(*args, **kwargs)
+        except Warning as err:
+            # not an AssertionError, which some tests expect (xfail)
+            raise pytest.fail.Exception(f"raised {type(err).__name__}: {err}") from err
+
+    return wrapper
+
+
+# Two races in PyTorch 2.16.0 that fail tests at random:
+# - The first vmap call of a process registers kernels. Two threads that make it at
+#   the same time can both register them, with a warning, so the first call is here.
+torch.func.vmap(torch.neg)(torch.zeros(1))
+# - Without the GIL, two threads that each register a hook can get the same hook id
+#   (pytorch/pytorch#210980). If the module of one of them has a hook with this id,
+#   the new hook replaces it. A copy of a hook handle also changes the counter of the
+#   ids, without this lock, but no test copies one.
+_hook_id_lock = threading.Lock()
+_init_handle = torch.utils.hooks.RemovableHandle.__init__
+
+
+def _init_handle_locked(self, *args, **kwargs):
+    if torch.compiler.is_dynamo_compiling():
+        return _init_handle(self, *args, **kwargs)
+    with _hook_id_lock:
+        return _init_handle(self, *args, **kwargs)
+
+
+torch.utils.hooks.RemovableHandle.__init__ = _init_handle_locked
+
+_wrap_function_parallel = pytest_run_parallel.plugin.wrap_function_parallel
+pytest_run_parallel.plugin.wrap_function_parallel = lambda function, *args: (
+    _wrap_function_parallel(_fail_on_warning(function), *args)
+)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_finish(session):
+    """Record why pytest-run-parallel itself runs a test in one thread."""
+    reasons = session.config.pluginmanager.get_plugin("_run-parallel").thread_unsafe
+    for item in session.items:
+        if item.nodeid in reasons and "thread_unsafe" not in dict(item.user_properties):
+            item.user_properties.append(("thread_unsafe", reasons[item.nodeid]))
+
+
+# What the summary reports: the number of cases per one-thread reason (None: the
+# case ran in several threads), and the (node ID, change) of each leak
+_cases = collections.Counter()
+_leaks = []
+
+
+def pytest_runtest_logreport(report):
+    if report.when == "call" and not report.skipped:
+        _cases[dict(report.user_properties).get("thread_unsafe")] += 1
+    elif report.when == "teardown":
+        for name, value in report.user_properties:
+            if name == "leaked_state":
+                _leaks.append((report.nodeid, value))
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_terminal_summary(terminalreporter, config):
+    threads = config.getoption("parallel_threads")
+    terminalreporter.section("tests in threads")
+    in_threads = _cases.pop(None, 0)
+    terminalreporter.line(
+        f"{in_threads} cases ran in {threads} threads at once, {_cases.total()} in one:"
+    )
+    for reason, count in _cases.most_common():
+        terminalreporter.line(f"{count:7d}  {reason}")
+    terminalreporter.line(
+        f"{len(_leaks)} cases left a process-wide state changed, which was restored:"
+    )
+    for nodeid, change in _leaks:
+        terminalreporter.line(f"  {nodeid}  {change}")
+
+
 def _global(module, name, label=None):
     return (
         label or f"{module.__name__}.{name}",
@@ -445,6 +548,14 @@ _leak_guard_states = [
         "torch print options",
         lambda: dict(vars(torch._tensor_str.PRINT_OPTS)),
         lambda value: vars(torch._tensor_str.PRINT_OPTS).update(value),
+    ),
+    # runpy replaces it while it runs a script. A process that multiprocessing
+    # spawns first runs the file of this module: if a script that raises is left
+    # here, a Pool starts new processes forever
+    (
+        "sys.modules['__main__']",
+        lambda: sys.modules["__main__"],
+        lambda value: operator.setitem(sys.modules, "__main__", value),
     ),
     # torch.fx tracing patches these for the whole process
     _global(torch.nn.Module, "__call__", "torch.nn.Module.__call__"),
