@@ -38,6 +38,15 @@ __all__ = [
 _skip_existing = _ContextManager(default=False)
 
 
+# The largest whole number whose exp is finite in each dtype
+_EXP_LIMIT = {
+    torch.float16: 11,
+    torch.bfloat16: 88,
+    torch.float32: 88,
+    torch.float64: 709,
+}
+
+
 def inv_softplus(bias: float | torch.Tensor) -> float | torch.Tensor:
     """Returns the input of the softplus function that gives ``bias``: ``log(exp(bias) - 1)``.
 
@@ -61,7 +70,14 @@ def inv_softplus(bias: float | torch.Tensor) -> float | torch.Tensor:
     is_tensor = True
     if not isinstance(bias, torch.Tensor):
         is_tensor = False
-        bias = torch.tensor(bias)
+        number, bias = bias, torch.tensor(bias)
+        # type(), not isinstance(): an np.float64 is a float, but its tensor is
+        # float64 under any default dtype
+        if type(number) in (int, float):
+            dtype = torch.get_default_dtype()
+            if number >= _EXP_LIMIT[dtype]:
+                # exp(bias) can overflow, and log(exp(bias) - 1) rounds to bias (#3992)
+                return bias.to(dtype).item()
     out = bias.expm1().clamp_min(1e-6).log()
     if not is_tensor and out.numel() == 1:
         return out.item()
