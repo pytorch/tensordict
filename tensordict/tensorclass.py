@@ -99,6 +99,7 @@ from tensordict.utils import (  # @manual=//pytorch/tensordict:_C
     _REPR_OPTIONS,
     _resolve_expand_shape,
     _SKIP_TENSORCLASS_POST_INIT,
+    _start_manager as Manager,
     _strong_ref,
     _td_fields,
     _TENSORCLASS_MEMO,
@@ -119,7 +120,6 @@ from tensordict.utils import (  # @manual=//pytorch/tensordict:_C
 )
 from torch import multiprocessing as mp, Tensor
 from torch.compiler import is_compiling, is_dynamo_compiling
-from torch.multiprocessing import Manager
 from torch.nn import Parameter
 from torch.utils._pytree import tree_is_leaf, tree_map
 from torch.utils.data._utils.collate import default_collate_fn_map
@@ -9665,7 +9665,7 @@ def _flat_values(stack):
     return values
 
 
-def _share_memory_nontensor(data, manager: Manager):
+def _share_memory_nontensor(data, manager: multiprocessing.managers.SyncManager):
     # bool is a subclass of int: check it first so that it stays a bool.
     if isinstance(data, bool):
         return mp.Value(ctypes.c_bool, data)

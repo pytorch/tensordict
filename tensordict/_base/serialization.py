@@ -1297,6 +1297,7 @@ class _Serialization:
         else:
             # Represent the json metadata as a tensor
             metadata_json = _consolidated_metadata_json(metadata_dict)
+            json_size = len(metadata_json)
             # #3920: trailing spaces, which json reads past, make the file
             # size a multiple of 16 bytes, the largest element size. The
             # leaves view the whole file, and torch.save stores the size of
@@ -1329,6 +1330,23 @@ class _Serialization:
                     _replace_existing_file(filename)
                 else:
                     inplace_filesize = _replace_existing_file(filename)
+                    if (
+                        inplace_filesize > filesize + json_size + 8
+                        and 0
+                        < _consolidated_metadata_size(filename)
+                        < metadata_dict_json.numel()
+                    ):
+                        # The file keeps its size, with the metadata at its
+                        # end. With the padding, the metadata would start
+                        # before the old metadata did, and overwrite more of
+                        # the old leaves, which a tensordict may still map.
+                        metadata_dict_json = metadata_dict_json[:json_size]
+                        len_metadata = torch.tensor(
+                            [json_size], dtype=torch.int64
+                        ).view(torch.uint8)
+                        # the result still maps a multiple of 16 bytes
+                        if filesize + suffix > inplace_filesize:
+                            suffix -= 16
                     if _IS_LINUX and 0 < inplace_filesize < filesize + suffix:
                         # #3697: torch.from_file writes a zero at the first byte
                         # of a file that it has to grow, and the source can be a
@@ -2063,10 +2081,10 @@ class _Serialization:
                 # re-raise the first error of the workers
                 for future in futures:
                     future.result()
-                _complete_save(self, prefix, save)
+                _complete_save(save)
                 return result
             future = TensorDictFuture(futures, result)
-            future._on_result = lambda: _complete_save(self, prefix, save)
+            future._on_result = lambda: _complete_save(save)
             return future
         result, save = _memmap_top_level(
             self,
@@ -2080,7 +2098,7 @@ class _Serialization:
             existsok=existsok,
             robust_key=robust_key,
         )
-        _complete_save(self, prefix, save)
+        _complete_save(save)
         return _td_method(result, "lock_")()
 
     def save(
@@ -2417,10 +2435,10 @@ class _Serialization:
                 # re-raise the first error of the workers
                 for future in futures:
                     future.result()
-                _complete_save(self, prefix, save)
+                _complete_save(save)
                 return result
             future = TensorDictFuture(futures, result)
-            future._on_result = lambda: _complete_save(self, prefix, save)
+            future._on_result = lambda: _complete_save(save)
             return future
 
         result, save = _memmap_top_level(
@@ -2435,7 +2453,7 @@ class _Serialization:
             existsok=existsok,
             robust_key=robust_key,
         )
-        _complete_save(self, prefix, save)
+        _complete_save(save)
         return _td_method(result, "lock_")()
 
     def memmap_like(
@@ -2603,10 +2621,10 @@ class _Serialization:
                 # re-raise the first error of the workers
                 for future in futures:
                     future.result()
-                _complete_save(input, prefix, save)
+                _complete_save(save)
                 return result
             future = TensorDictFuture(futures, result)
-            future._on_result = lambda: _complete_save(input, prefix, save)
+            future._on_result = lambda: _complete_save(save)
             return future
 
         input = _td_method(self, "apply")(
@@ -2624,7 +2642,7 @@ class _Serialization:
             existsok=existsok,
             robust_key=robust_key,
         )
-        _complete_save(input, prefix, save)
+        _complete_save(save)
         return _td_method(result, "lock_")()
 
     def _wrap_archive_result(self, result: TensorDictBase) -> TensorDictBase:
@@ -3347,12 +3365,15 @@ def _consolidated_data_region(filename) -> tuple[dict, torch.Tensor] | None:
                 return None
             data_size = stat.st_size - 8 - metadata_size
             if data_size:
+                # The map ends in the footer, at a multiple of 16 bytes: a file
+                # written in place over a larger one has a gap of any size
+                # between its leaves and its footer.
                 data = torch.from_file(
                     filename if _FD_DIR is None else f"{_FD_DIR}/{f.fileno()}",
                     dtype=torch.uint8,
-                    size=data_size,
+                    size=data_size + -data_size % 16,
                     device=torch.device("cpu"),
-                )
+                )[:data_size]
             else:
                 # shared, as a view of a file map is
                 data = torch.empty(
@@ -3434,6 +3455,19 @@ def _may_map_file(
         else:
             return (stat.st_dev, stat.st_ino) == file_id[:2]
     return True
+
+
+def _consolidated_metadata_size(filename) -> int:
+    """Reads the size of the metadata from the last 8 bytes of a consolidated file.
+
+    Returns 0 if the file cannot be read, and any number for another kind of file.
+    """
+    try:
+        with open(filename, "rb", buffering=0) as f:
+            f.seek(-8, os.SEEK_END)
+            return int.from_bytes(f.read(8), sys.byteorder, signed=True)
+    except OSError:
+        return 0
 
 
 def _write_consolidated_metadata(filename, metadata: dict, data_size: int) -> None:

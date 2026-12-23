@@ -808,26 +808,35 @@ def _stack_block(items: list, shape: torch.Size, dim: int, names: list):
     return LazyStackedTensorDict.lazy_stack(items, dim, stack_dim_name=names[0])
 
 
-def _collect_memory(data, memory: set) -> None:
+def _collect_memory(data, memory: set, exporting: bool = False) -> None:
     """Add to ``memory`` the memory that the tensor collection ``data`` reads and writes.
 
     That is the storage of each strided tensor, read through the members of
     lazy stacks, and the object itself for anything else (non-tensor data,
     other layouts and backends). Empty storages are left out.
+
+    The fake tensors that ``torch.export`` traces have no address, but the views
+    of one tensor share its storage object: ``exporting`` adds that object.
     """
     if isinstance(data, TensorDict):
         for value in data._tensordict.values():
             if isinstance(value, Tensor) and value.layout is torch.strided:
-                ptr = value.untyped_storage().data_ptr()
+                if exporting:
+                    # torch.vmap and torch.func wrap the tensor that has it
+                    while torch._C._functorch.is_functorch_wrapped_tensor(value):
+                        value = torch._C._functorch.get_unwrapped(value)
+                    ptr = value.untyped_storage()._cdata
+                else:
+                    ptr = value.untyped_storage().data_ptr()
                 if ptr:
                     memory.add(ptr)
             else:
-                _collect_memory(value, memory)
+                _collect_memory(value, memory, exporting)
     elif isinstance(data, LazyStackedTensorDict):
         for td in data.tensordicts:
-            _collect_memory(td, memory)
+            _collect_memory(td, memory, exporting)
     elif is_tensorclass(data) and not is_non_tensor(data):
-        _collect_memory(data._tensordict, memory)
+        _collect_memory(data._tensordict, memory, exporting)
     else:
         memory.add(id(data))
 
@@ -2627,17 +2636,22 @@ class LazyStackedTensorDict(TensorDictBase):
         :meth:`_split_index`.
         """
         split = self._split_index(index)
-        if len(split.parts) > 1 and is_tensor_collection(value) and not is_compiling():
+        if (
+            len(split.parts) > 1
+            and is_tensor_collection(value)
+            and not is_dynamo_compiling()
+        ):
             # The pieces are written one member after another. If the value
             # shares memory with these members, as a read of this stack does,
             # a later piece would be read after an earlier one overwrote it.
             # torch.compile cannot trace the storage of a tensor, so the check
             # is left out of compiled code.
+            exporting = is_compiling()
             destination = set()
             for member, _, _ in split.parts:
-                _collect_memory(self.tensordicts[member], destination)
+                _collect_memory(self.tensordicts[member], destination, exporting)
             source = set()
-            _collect_memory(value, source)
+            _collect_memory(value, source, exporting)
             if not destination.isdisjoint(source):
                 value = value.clone()
         if split.kind == _MEMBER:
@@ -5589,12 +5603,12 @@ class LazyStackedTensorDict(TensorDictBase):
         ):
             # a read of a lazy stack of tensorclasses holds the members in its
             # tensordict: write it as update_ on the tensorclass does (#3822).
-            # Compiled code is left as is: the check of the members would
-            # guard on their identity.
+            # Code that Dynamo compiles is left as is: the check of the
+            # members would guard on their identity.
             inner = input_dict_or_td._tensordict
             if (
                 isinstance(inner, LazyStackedTensorDict)
-                and not is_compiling()
+                and not is_dynamo_compiling()
                 and _reorders_members(inner.tensordicts, self.tensordicts)
             ):
                 input_dict_or_td = inner
