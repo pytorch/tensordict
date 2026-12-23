@@ -15,7 +15,8 @@ tensordict runs on the free-threaded builds of CPython 3.14 and 3.15 (3.14t
 and 3.15t), with PyTorch's free-threaded wheels. PyTorch marks its 3.15t
 support as experimental. Each change to tensordict is tested on both builds,
 on CPU. On 3.14t, most tests also run in four threads at once; many of the
-others change a process-wide setting, which all threads share.
+others change a process-wide setting, which all threads share. The tests also
+pass on a GPU with 3.14t, but not every change is tested there.
 
 On these builds, call functions compiled with :func:`torch.compile` in the
 main thread only. A call in another thread has crashed Python 3.14.0t, 3.14.6t,
@@ -44,11 +45,12 @@ What is safe without a lock
   :class:`~tensordict.store.TensorDictStore`, hold a lock, as tensordict's tests
   do not read these from several threads.
 - Many threads that call one :mod:`tensordict.nn` module, such as a policy,
-  each with its own tensordict, while nothing changes the module: neither a
-  thread nor its own ``forward``, as batch normalization does in training. The
-  exceptions are under `Known issues`_: sampling with ``generator=``, and
-  :class:`~tensordict.nn.set_skip_existing` blocks without
-  ``thread_local=True``.
+  each with its own tensordict, as long as the calls do not change the module.
+  A call changes a module with batch normalization in training mode, and a lazy
+  module that has no parameters yet. The next section names the tensordict
+  modules that need a lock, and `Known issues`_ describes two more cases:
+  sampling with ``generator=``, and :class:`~tensordict.nn.set_skip_existing`
+  blocks without ``thread_local=True``.
 - tensordict's own thread pools: :meth:`~tensordict.TensorDict.memmap` and
   :meth:`~tensordict.TensorDict.consolidate` with ``num_threads``.
 - One tensordict or tensorclass per thread, which no other thread uses.
@@ -88,7 +90,11 @@ object:
   tensordict, until you unlock and lock that tensordict again.
 - :meth:`~tensordict.TensorDict.to_module` on a module that other threads
   call: inside the block, the module uses the new parameters in every
-  thread.
+  thread. An :class:`~tensordict.nn.EnsembleModule` and
+  :func:`~tensordict.nn.functional_vmap` enter such a block on their module in
+  each call, so calls that overlap can raise an error or return wrong outputs.
+- Calls of one :class:`~tensordict.nn.CudaGraphModule`: they share its input
+  and output buffers, so calls that overlap can return each other's outputs.
 - A mode block entered without ``thread_local=True``: it applies to all
   threads while it lasts (see :ref:`thread-safety-modes`).
   :class:`~tensordict.set_printoptions`,
