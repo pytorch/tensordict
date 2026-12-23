@@ -6,6 +6,7 @@
 import argparse
 import ast
 import collections
+import contextvars
 import functools
 import gc
 import importlib
@@ -18,6 +19,7 @@ import random
 import re
 import subprocess
 import sys
+import threading
 import time
 import types
 import warnings
@@ -2071,6 +2073,29 @@ def test_expand_as_right_shapes_and_messages():
         ),
     ):
         expand_as_right(torch.zeros(4), TensorDict(batch_size=[3, 2]))
+
+
+def test_serialization_workers_do_not_retain_the_first_save(monkeypatch):
+    monkeypatch.setattr(tensordict.utils, "_SHARED_EXECUTORS", {})
+    request = contextvars.ContextVar("request", default=None)
+    with _get_shared_executor(2) as executor:
+        token = request.set("first save")
+        try:
+            out = TensorDict(x=torch.ones(4)).memmap(num_threads=2)
+        finally:
+            request.reset(token)
+        ref = weakref.ref(out)
+        del out
+        barrier = threading.Barrier(2, timeout=10)
+
+        def worker_context():
+            barrier.wait()
+            return request.get()
+
+        tasks = [executor.submit(worker_context) for _ in range(2)]
+        assert all(task.result() is None for task in tasks)
+        gc.collect()
+        assert ref() is None
 
 
 def test_get_shared_executor():

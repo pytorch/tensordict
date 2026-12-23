@@ -3286,6 +3286,13 @@ class TensorDictFuture:
         return self.resulting_td
 
 
+class _SerializationExecutor(concurrent.futures.ThreadPoolExecutor):
+    def submit(self, fn, /, *args, **kwargs):
+        # submit starts workers lazily. Inheriting the caller's context would
+        # keep the first save and its tensors alive for the life of the pool.
+        return contextvars.Context().run(super().submit, fn, *args, **kwargs)
+
+
 _SHARED_EXECUTORS: dict[int, concurrent.futures.ThreadPoolExecutor] = {}
 _SHARED_EXECUTORS_LOCK = threading.Lock()
 
@@ -3301,8 +3308,8 @@ def _get_shared_executor(num_threads: int) -> concurrent.futures.ThreadPoolExecu
     with _SHARED_EXECUTORS_LOCK:
         executor = _SHARED_EXECUTORS.get(num_threads)
         if executor is None:
-            executor = _SHARED_EXECUTORS[num_threads] = (
-                concurrent.futures.ThreadPoolExecutor(max_workers=num_threads)
+            executor = _SHARED_EXECUTORS[num_threads] = _SerializationExecutor(
+                max_workers=num_threads
             )
         return executor
 
