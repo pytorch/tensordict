@@ -179,6 +179,11 @@ def _wrap_like(tensor, orig):
 # _param_td, so that results keep their nn.Parameters.
 class _unlock_and_set:
     # temporarily unlocks the nested tensordict to execute a function
+    if TYPE_CHECKING:
+        # __new__ returns the wrapped method. Type checkers read an instance of
+        # this class instead, and would reject every call of the method.
+        def __get__(self, instance: Any, owner: Any = None) -> Any: ...
+
     def __new__(cls, *args, **kwargs):
         if len(args) and callable(args[0]):
             return cls(**kwargs)(args[0])
@@ -889,7 +894,7 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
 
     # Not @_lock_blocked: _unlock_and_set makes its check.
     @_unlock_and_set
-    def set(  # ty: ignore[invalid-attribute-override]  # _unlock_and_set returns the wrapped method
+    def set(
         self,
         key: NestedKey,
         item: CompatibleType,
