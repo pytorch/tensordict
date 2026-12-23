@@ -8695,6 +8695,42 @@ class TestTensorDictParams:
         assert inner._parameters["w"] is inner["w"]
         assert set(dict(module.named_parameters())) == {"params.a", "params.sub.w"}
 
+    @pytest.mark.parametrize("locked", [True, False])
+    @pytest.mark.parametrize("nested_sd", [False, True])
+    def test_load_state_dict_assign_direct(self, locked, nested_sd):
+        # #3651: calling params.load_state_dict(..., assign=True) directly on
+        # TensorDictParams should update parameters/buffers even when locked.
+        inner = TensorDictParams(TensorDict(w=torch.zeros(2)))
+        params = TensorDictParams(
+            TensorDict(a=nn.Parameter(torch.zeros(3)), sub=inner, buf=torch.zeros(2)),
+            no_convert=True,
+        )
+        if locked:
+            params.lock_()
+        else:
+            params.unlock_()
+
+        a_new = torch.ones(3, dtype=torch.float64)
+        w_new = torch.ones(2)
+        buf_new = torch.full((2,), 2.0)
+        if nested_sd:
+            sd = {"a": a_new, "sub": {"w": w_new}, "buf": buf_new}
+        else:
+            sd = {"a": a_new, "sub.w": w_new, "buf": buf_new}
+
+        ret = params.load_state_dict(sd, assign=True)
+        assert ret is params
+        assert params["a"].data_ptr() == a_new.data_ptr()
+        assert params["sub", "w"].data_ptr() == w_new.data_ptr()
+        assert params["buf"].data_ptr() == buf_new.data_ptr()
+        assert isinstance(params["a"], nn.Parameter)
+        assert params["a"].requires_grad and params["a"].dtype == torch.float64
+        assert not isinstance(params["buf"], nn.Parameter)
+        assert params.is_locked is locked
+        assert params._parameters["a"] is params["a"]
+        assert params._parameters["sub.w"] is inner["w"]
+        assert inner._parameters["w"] is inner["w"]
+
     @pytest.mark.parametrize(
         "device",
         [

@@ -1656,6 +1656,27 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
     ):
         _metadata = getattr(state_dict, "_metadata", None)
 
+        if assign:
+            flat_state_dict = collections.OrderedDict()
+
+            def _flatten(mapping, prefix=""):
+                for k, v in mapping.items():
+                    if k in ("__batch_size", "__device"):
+                        continue
+                    key = f"{prefix}.{k}" if prefix else str(k)
+                    if isinstance(v, (dict, TensorDictBase)):
+                        _flatten(v, key)
+                    else:
+                        flat_state_dict[key] = v
+
+            _flatten(state_dict)
+            if _metadata is not None:
+                flat_state_dict._metadata = _metadata
+            nn.Module.load_state_dict(
+                self, flat_state_dict, strict=strict, assign=assign
+            )
+            return self
+
         state_dict_tensors = {}
         state_dict = dict(state_dict)
         for k, v in list(state_dict.items()):
