@@ -10,6 +10,7 @@ import functools
 import gc
 import importlib
 import inspect
+import math
 import os
 import pathlib
 import pickle
@@ -24,6 +25,7 @@ from collections import OrderedDict
 from collections.abc import MutableSequence
 
 import functorch
+import numpy as np
 import pytest
 import tensordict.nn.common
 import tensordict.nn.distributions
@@ -52,6 +54,8 @@ from tensordict import (
 from tensordict.nn import (
     as_tensordict_module,
     dispatch,
+    inv_softplus,
+    mappings,
     ProbabilisticTensorDictModule,
     ProbabilisticTensorDictSequential,
     TensorClassModuleBase,
@@ -12171,6 +12175,50 @@ class TestAddStateIndependentNormalScale:
         module_normal = AddStateIndependentNormalScale((2, 4))
         with pytest.raises(RuntimeError, match="Last dimensions of loc"):
             module_normal(torch.randn(loc_shape))
+
+
+class TestInvSoftplus:
+    @pytest.mark.parametrize(
+        "dtype, last_finite",
+        [
+            (torch.float16, 11.0859375),
+            (torch.bfloat16, 88.5),
+            (torch.float32, 88.72283172607422),
+            (torch.float64, 709.782712893384),
+        ],
+    )
+    def test_large_number(self, dtype, last_finite):
+        # #3992: inv_softplus of a number returned inf where exp overflows in
+        # the default dtype. The result rounds to the number there.
+        default_dtype = torch.get_default_dtype()
+        torch.set_default_dtype(dtype)
+        try:
+            for bias in (last_finite, last_finite * 1.01, 1e3, 1000, 6e4):
+                out = inv_softplus(bias)
+                assert type(out) is float
+                assert out == torch.tensor(bias, dtype=dtype).item()
+            # below, the result is that of a tensor
+            for bias in (-1.0, 0, 1, 5.5, 10.9, 0.99 * last_finite):
+                x = torch.tensor(bias, dtype=dtype)
+                assert inv_softplus(bias) == inv_softplus(x).item()
+            assert inv_softplus(math.inf) == math.inf
+            assert math.isnan(inv_softplus(math.nan))
+            # the tensor of an np.float64 is float64 under any default dtype
+            assert inv_softplus(np.float64(100.1)) == 100.1
+        finally:
+            torch.set_default_dtype(default_dtype)
+
+    @pytest.mark.parametrize("bias", ["100", "1e30"])
+    def test_large_scale_mapping(self, bias):
+        # #3992: a biased softplus with a large bias returned inf for any input
+        key = f"biased_softplus_{bias}"
+        expected = torch.full((4,), float(bias))
+        torch.testing.assert_close(mappings(key)(torch.zeros(4)), expected)
+        _, scale = NormalParamExtractor(scale_mapping=key)(torch.zeros(8))
+        torch.testing.assert_close(scale, expected)
+        module = AddStateIndependentNormalScale(4, scale_mapping=key)
+        _, scale = module(torch.zeros(4))
+        torch.testing.assert_close(scale, expected)
 
 
 class TestStateDict:
