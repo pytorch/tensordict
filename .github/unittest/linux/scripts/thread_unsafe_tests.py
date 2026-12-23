@@ -390,7 +390,8 @@ def _fail_on_warning(function):
         try:
             return function(*args, **kwargs)
         except Warning as err:
-            raise AssertionError(f"raised {type(err).__name__}: {err}") from err
+            # not an AssertionError, which some tests expect (xfail)
+            raise pytest.fail.Exception(f"raised {type(err).__name__}: {err}") from err
 
     return wrapper
 
@@ -399,8 +400,10 @@ def _fail_on_warning(function):
 # - The first vmap call of a process registers kernels. Two threads that make it at
 #   the same time can both register them, with a warning, so the first call is here.
 torch.func.vmap(torch.neg)(torch.zeros(1))
-# - Without the GIL, two threads that each register a hook can get the same hook id.
-#   If the module of one of them has a hook with this id, the new hook replaces it.
+# - Without the GIL, two threads that each register a hook can get the same hook id
+#   (pytorch/pytorch#210980). If the module of one of them has a hook with this id,
+#   the new hook replaces it. A copy of a hook handle also changes the counter of the
+#   ids, without this lock, but no test copies one.
 _hook_id_lock = threading.Lock()
 _init_handle = torch.utils.hooks.RemovableHandle.__init__
 
@@ -425,7 +428,7 @@ def pytest_collection_finish(session):
     """Record why pytest-run-parallel itself runs a test in one thread."""
     reasons = session.config.pluginmanager.get_plugin("_run-parallel").thread_unsafe
     for item in session.items:
-        if item.get_closest_marker("thread_unsafe") is None and item.nodeid in reasons:
+        if item.nodeid in reasons and "thread_unsafe" not in dict(item.user_properties):
             item.user_properties.append(("thread_unsafe", reasons[item.nodeid]))
 
 

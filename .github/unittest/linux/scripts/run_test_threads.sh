@@ -30,14 +30,10 @@ mkdir -p "$JUNIT_DIR"
 
 # The store tests need a server, test_distributed.py starts process groups on
 # fixed ports, and test_setup.py reinstalls tensordict: none of them runs here.
-# A test whose threads wait for one another forever cannot end, nor can its
-# process. After 600 s, pytest prints the stacks of all threads and ends the
-# process, and pytest-xdist reports the test as failed and starts another one.
 python -m pytest test -n "${TD_TEST_WORKERS:-4}" --dist worksteal \
     --parallel-threads="${TD_PARALLEL_THREADS:-4}" -p thread_unsafe_tests \
     --ignore test/store \
     --ignore test/distributed/test_distributed.py \
     --ignore test/utils/test_setup.py \
-    -v --durations 20 \
-    -o faulthandler_timeout=600 -o faulthandler_exit_on_timeout=true \
+    -v --durations 20 --timeout 600 \
     --junitxml="$JUNIT_DIR/junit-tests-threads.xml"
