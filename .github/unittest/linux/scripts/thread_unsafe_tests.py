@@ -26,6 +26,7 @@ import operator
 import os
 import re
 import sys
+import threading
 
 import pytest
 import pytest_run_parallel.plugin
@@ -37,6 +38,7 @@ import torch
 import torch.__future__
 import torch._tensor_str
 import torch.nn.modules.module
+import torch.utils.hooks
 
 # (reason, node IDs or patterns), grouped by what the threads would share.
 THREAD_UNSAFE_TESTS = (
@@ -393,10 +395,24 @@ def _fail_on_warning(function):
     return wrapper
 
 
-# The first vmap call of a process registers kernels. Two threads that make it at
-# the same time can both register them (PyTorch 2.16.0), and the warning about it
-# would fail their test, so the first call is this one.
+# Two races in PyTorch 2.16.0 that fail tests at random:
+# - The first vmap call of a process registers kernels. Two threads that make it at
+#   the same time can both register them, with a warning, so the first call is here.
 torch.func.vmap(torch.neg)(torch.zeros(1))
+# - Without the GIL, two threads that each register a hook can get the same hook id.
+#   If the module of one of them has a hook with this id, the new hook replaces it.
+_hook_id_lock = threading.Lock()
+_init_handle = torch.utils.hooks.RemovableHandle.__init__
+
+
+def _init_handle_locked(self, *args, **kwargs):
+    if torch.compiler.is_dynamo_compiling():
+        return _init_handle(self, *args, **kwargs)
+    with _hook_id_lock:
+        return _init_handle(self, *args, **kwargs)
+
+
+torch.utils.hooks.RemovableHandle.__init__ = _init_handle_locked
 
 _wrap_function_parallel = pytest_run_parallel.plugin.wrap_function_parallel
 pytest_run_parallel.plugin.wrap_function_parallel = lambda function, *args: (
