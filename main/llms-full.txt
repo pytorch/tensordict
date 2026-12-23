@@ -67,6 +67,10 @@ a [`TypedTensorDict`](reference/generated/tensordict.TypedTensorDict.html#tensor
 - If you stack items of different shapes, use
 [`lazy_stack()`](reference/generated/tensordict.lazy_stack.html#tensordict.lazy_stack), which returns a
 [`LazyStackedTensorDict`](reference/generated/tensordict.LazyStackedTensorDict.html#tensordict.LazyStackedTensorDict). See [Stacking and variable-size data](concepts/stacking.html#stacking).
+- If you compute on samples of different sizes, such as molecules, meshes, or
+graphs, pack them into one [`TensorClass`](reference/generated/tensordict.TensorClass.html#tensordict.TensorClass), with a field
+that says which sample each item belongs to ([Compute on molecules, meshes, or graphs of different sizes](cookbook.html#cookbook-packed-samples)).
+[Batch samples of different sizes without padding](variable_size_batches.html#variable-size-batches) shows the other layouts.
 - If your dataset is larger than the memory and is on a local disk, save a
 `TensorDict` with [`memmap_()`](reference/generated/tensordict.TensorDictBase.memmap_.html#tensordict.TensorDictBase.memmap_) and load it with
 [`load_memmap()`](reference/generated/tensordict.TensorDictBase.load_memmap.html#tensordict.TensorDictBase.load_memmap). Its entries are then
@@ -4008,6 +4012,11 @@ Some data does not have the same shape for each element: sequences of
 different lengths, graphs with different numbers of nodes, strings. A dense
 TensorDict cannot hold it, because each entry is one tensor.
 
+A lazy stack keeps the samples apart, so a computation on it runs once per
+sample. To compute on all the samples in one call, pack them
+([Compute on molecules, meshes, or graphs of different sizes](../cookbook.html#cookbook-packed-samples)). [Batch samples of different sizes without padding](../variable_size_batches.html#variable-size-batches) compares the
+packed layout with nested tensors and padding.
+
 ### Lazy stacks
 
 A lazy stack holds tensordicts whose entries have different shapes. The shape
@@ -4278,7 +4287,8 @@ Variable-length attention kernels, such as FlashAttention's
 tokens of all the sequences one after the other in one dimension, the offsets
 where each sequence starts (`cu_seqlens`, which ends with the total number
 of tokens), and the longest length. Point clouds and graphs use the same
-packed layout, for example the `ptr` and `batch` tensors of PyG.
+packed layout, for example the `ptr` and `batch` tensors of PyG:
+Compute on molecules, meshes, or graphs of different sizes shows how to compute on them.
 
 ### From a list of samples
 
@@ -4427,6 +4437,92 @@ costly to the least, to the rank with the lowest total so far:
 With many sequences on each rank, this greedy is usually within a fraction
 of a percent of the best balance. For a tighter one, use the Karmarkar-Karp
 heuristic (the largest differencing method).
+
+## Compute on molecules, meshes, or graphs of different sizes
+
+A computation on a lazy stack runs once per sample. To run it once for the
+whole batch, pack the samples: one [`TensorClass`](reference/generated/tensordict.TensorClass.html#tensordict.TensorClass) holds the
+atoms of all the molecules, one molecule after the other, with a field that
+says which molecule each atom belongs to. The same layout holds the nodes of
+meshes and graphs, and it is the one that PyG uses for a batch
+([Batch samples of different sizes without padding](variable_size_batches.html#variable-size-batches) compares it with nested tensors, lazy stacks,
+and padding):
+
+```
+>>> from tensordict import TensorClass
+>>> class Atoms(TensorClass):
+... pos: torch.Tensor # [atoms, 3]
+... mass: torch.Tensor # [atoms]
+... molecule: torch.Tensor # [atoms], the index of the atom's molecule
+>>> def pack(samples):
+... packed = torch.cat(samples)
+... sizes = torch.tensor([len(s) for s in samples], device=packed.molecule.device)
+... packed.molecule = torch.repeat_interleave(sizes)
+... return packed, sizes
+>>> molecules = [
+... Atoms(torch.rand(n, 3), torch.ones(n), torch.zeros(n, dtype=torch.long), batch_size=[n])
+... for n in (3, 5, 2)
+... ]
+>>> atoms, n_atoms = pack(molecules)
+>>> atoms.batch_size, atoms.molecule
+(torch.Size([10]), tensor([0, 0, 0, 1, 1, 1, 1, 1, 2, 2]))
+```
+
+`index_add` sums over the atoms of each molecule, and `index_select` gives
+a result of each molecule back to its atoms. Both have a backward pass:
+
+```
+>>> def center_of_mass(atoms, n_molecules):
+... mass = atoms.mass.new_zeros(n_molecules).index_add(0, atoms.molecule, atoms.mass)
+... moment = atoms.pos.new_zeros(n_molecules, 3)
+... moment = moment.index_add(0, atoms.molecule, atoms.pos * atoms.mass.unsqueeze(-1))
+... return moment / mass.unsqueeze(-1)
+>>> center = center_of_mass(atoms, len(molecules))
+>>> center.shape
+torch.Size([3, 3])
+>>> atoms.pos = atoms.pos - center.index_select(0, atoms.molecule)
+```
+
+Keep what a molecule has once, such as its energy or its box, in a second
+tensorclass with one row per molecule. A mask over the molecules then also
+selects their atoms. Number the molecules that are left again:
+
+```
+>>> class Molecules(TensorClass):
+... energy: torch.Tensor # [molecules]
+>>> systems = Molecules(energy=torch.tensor([-1.0, 2.0, -3.0]), batch_size=[3])
+>>> keep = systems.energy < 0
+>>> low, low_atoms = systems[keep], atoms[keep[atoms.molecule]]
+>>> low_atoms.molecule = (keep.cumsum(0) - 1)[low_atoms.molecule]
+>>> low.batch_size, low_atoms.molecule, n_atoms[keep]
+(torch.Size([2]), tensor([0, 0, 0, 1, 1]), tensor([3, 2]))
+```
+
+Bonds, edges, and mesh elements hold the numbers of their nodes, which start
+at zero in each sample. Pack them in the same way, and add the number of the
+first node of their sample:
+
+```
+>>> class Bonds(TensorClass):
+... ends: torch.Tensor # [bonds, 2], the two atoms
+... molecule: torch.Tensor # [bonds]
+>>> ends = [torch.tensor([[0, 1], [1, 2]]), torch.tensor([[3, 4]]), torch.tensor([[0, 1]])]
+>>> bonds, _ = pack(
+... [Bonds(e, torch.zeros(len(e), dtype=torch.long), batch_size=[len(e)]) for e in ends]
+... )
+>>> first = n_atoms.cumsum(0) - n_atoms
+>>> bonds.ends = bonds.ends + first[bonds.molecule].unsqueeze(-1)
+>>> bonds.ends.tolist()
+[[0, 1], [1, 2], [6, 7], [8, 9]]
+>>> vector = atoms.pos[bonds.ends[:, 0]] - atoms.pos[bonds.ends[:, 1]]
+```
+
+`split` gives back the separate molecules:
+
+```
+>>> [m.batch_size for m in atoms.split(n_atoms.tolist())]
+[torch.Size([3]), torch.Size([5]), torch.Size([2])]
+```
 
 ## Load a memory-mapped dataset with a DataLoader
 
@@ -42308,19 +42404,19 @@ have a different layout that this page does not specify.
 
 # Computation times
 
-**01:17.222** total execution time for 15 files **from all galleries**:
+**01:20.487** total execution time for 15 files **from all galleries**:
 
 | Example | Time | Mem (MB) |
 | --- | --- | --- |
-| [Benchmarking TensorDict serialization speed](tutorials/serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`reference/generated/tutorials/serialization_speed.py`) | 00:31.773 | 0.0 |
-| [Building models with TensorDictModule](tutorials/tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`reference/generated/tutorials/tensordict_module.py`) | 00:16.689 | 0.0 |
-| [Using TensorDict for datasets](tutorials/data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`reference/generated/tutorials/data_fashion.py`) | 00:16.185 | 0.0 |
-| [Building tensordicts from streams](tutorials/streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`reference/generated/tutorials/streamed_tensordict.py`) | 00:06.017 | 0.0 |
-| [Using tensorclasses for datasets](tutorials/tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`reference/generated/tutorials/tensorclass_fashion.py`) | 00:03.950 | 0.0 |
-| [Batched data loading with tensorclasses](tutorials/tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`reference/generated/tutorials/tensorclass_imagenet.py`) | 00:01.481 | 0.0 |
-| [Simulating particles with a tensorclass](tutorials/tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`reference/generated/tutorials/tensorclass_particles.py`) | 00:00.842 | 0.0 |
-| [Exporting tensordict modules](tutorials/export.html#sphx-glr-tutorials-export-py) (`reference/generated/tutorials/export.py`) | 00:00.127 | 0.0 |
-| [Storing TensorDicts in zarr](tutorials/zarr_storage.html#sphx-glr-tutorials-zarr-storage-py) (`reference/generated/tutorials/zarr_storage.py`) | 00:00.120 | 0.0 |
+| [Benchmarking TensorDict serialization speed](tutorials/serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`reference/generated/tutorials/serialization_speed.py`) | 00:35.951 | 0.0 |
+| [Building models with TensorDictModule](tutorials/tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`reference/generated/tutorials/tensordict_module.py`) | 00:17.204 | 0.0 |
+| [Using TensorDict for datasets](tutorials/data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`reference/generated/tutorials/data_fashion.py`) | 00:14.563 | 0.0 |
+| [Building tensordicts from streams](tutorials/streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`reference/generated/tutorials/streamed_tensordict.py`) | 00:06.019 | 0.0 |
+| [Using tensorclasses for datasets](tutorials/tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`reference/generated/tutorials/tensorclass_fashion.py`) | 00:04.076 | 0.0 |
+| [Batched data loading with tensorclasses](tutorials/tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`reference/generated/tutorials/tensorclass_imagenet.py`) | 00:01.516 | 0.0 |
+| [Simulating particles with a tensorclass](tutorials/tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`reference/generated/tutorials/tensorclass_particles.py`) | 00:00.857 | 0.0 |
+| [Storing TensorDicts in zarr](tutorials/zarr_storage.html#sphx-glr-tutorials-zarr-storage-py) (`reference/generated/tutorials/zarr_storage.py`) | 00:00.135 | 0.0 |
+| [Exporting tensordict modules](tutorials/export.html#sphx-glr-tutorials-export-py) (`reference/generated/tutorials/export.py`) | 00:00.128 | 0.0 |
 | [Changing the shape of a TensorDict](tutorials/tensordict_shapes.html#sphx-glr-tutorials-tensordict-shapes-py) (`reference/generated/tutorials/tensordict_shapes.py`) | 00:00.009 | 0.0 |
 | [Functional calls and ensembles with TensorDict](tutorials/functional.html#sphx-glr-tutorials-functional-py) (`reference/generated/tutorials/functional.py`) | 00:00.009 | 0.0 |
 | [Getting, setting, and nesting keys](tutorials/tensordict_keys.html#sphx-glr-tutorials-tensordict-keys-py) (`reference/generated/tutorials/tensordict_keys.py`) | 00:00.008 | 0.0 |
@@ -44494,39 +44590,31 @@ test_data = datasets.FashionMNIST(
 
 ```
 0%| | 0.00/26.4M [00:00<?, ?B/s]
- 0%| | 32.8k/26.4M [00:00<01:53, 232kB/s]
- 0%| | 65.5k/26.4M [00:00<01:53, 231kB/s]
- 0%| | 131k/26.4M [00:00<01:18, 337kB/s]
- 1%| | 197k/26.4M [00:00<01:07, 386kB/s]
- 1%|▏ | 393k/26.4M [00:00<00:34, 747kB/s]
- 3%|▎ | 819k/26.4M [00:00<00:16, 1.51MB/s]
- 6%|▌ | 1.64M/26.4M [00:00<00:08, 2.91MB/s]
- 12%|█▏ | 3.28M/26.4M [00:01<00:04, 5.66MB/s]
- 25%|██▍ | 6.52M/26.4M [00:01<00:01, 11.0MB/s]
- 40%|████ | 10.6M/26.4M [00:01<00:00, 16.4MB/s]
- 56%|█████▌ | 14.8M/26.4M [00:01<00:00, 20.1MB/s]
- 72%|███████▏ | 18.9M/26.4M [00:01<00:00, 22.6MB/s]
- 87%|████████▋ | 23.0M/26.4M [00:01<00:00, 24.4MB/s]
-100%|██████████| 26.4M/26.4M [00:01<00:00, 13.8MB/s]
+ 0%| | 65.5k/26.4M [00:00<01:18, 337kB/s]
+ 1%| | 197k/26.4M [00:00<00:49, 534kB/s]
+ 2%|▏ | 426k/26.4M [00:00<00:31, 827kB/s]
+ 5%|▍ | 1.21M/26.4M [00:00<00:09, 2.59MB/s]
+ 9%|▉ | 2.49M/26.4M [00:00<00:05, 4.24MB/s]
+ 21%|██ | 5.60M/26.4M [00:00<00:01, 10.5MB/s]
+ 34%|███▍ | 8.98M/26.4M [00:01<00:01, 16.3MB/s]
+ 48%|████▊ | 12.6M/26.4M [00:01<00:00, 21.5MB/s]
+ 62%|██████▏ | 16.3M/26.4M [00:01<00:00, 25.7MB/s]
+ 76%|███████▋ | 20.2M/26.4M [00:01<00:00, 29.2MB/s]
+ 91%|█████████ | 24.1M/26.4M [00:01<00:00, 31.8MB/s]
+100%|██████████| 26.4M/26.4M [00:01<00:00, 17.6MB/s]
 
  0%| | 0.00/29.5k [00:00<?, ?B/s]
-100%|██████████| 29.5k/29.5k [00:00<00:00, 209kB/s]
-100%|██████████| 29.5k/29.5k [00:00<00:00, 209kB/s]
+100%|██████████| 29.5k/29.5k [00:00<00:00, 308kB/s]
 
  0%| | 0.00/4.42M [00:00<?, ?B/s]
- 1%| | 32.8k/4.42M [00:00<00:18, 232kB/s]
- 1%|▏ | 65.5k/4.42M [00:00<00:18, 231kB/s]
- 3%|▎ | 131k/4.42M [00:00<00:12, 337kB/s]
- 4%|▍ | 197k/4.42M [00:00<00:10, 386kB/s]
- 6%|▌ | 262k/4.42M [00:00<00:10, 414kB/s]
- 10%|▉ | 426k/4.42M [00:00<00:06, 666kB/s]
- 18%|█▊ | 786k/4.42M [00:00<00:02, 1.28MB/s]
- 34%|███▍ | 1.51M/4.42M [00:01<00:01, 2.49MB/s]
- 66%|██████▌ | 2.92M/4.42M [00:01<00:00, 4.82MB/s]
-100%|██████████| 4.42M/4.42M [00:01<00:00, 3.45MB/s]
+ 1%|▏ | 65.5k/4.42M [00:00<00:12, 341kB/s]
+ 4%|▍ | 197k/4.42M [00:00<00:07, 542kB/s]
+ 16%|█▌ | 688k/4.42M [00:00<00:02, 1.46MB/s]
+ 59%|█████▉ | 2.62M/4.42M [00:00<00:00, 5.40MB/s]
+100%|██████████| 4.42M/4.42M [00:00<00:00, 5.72MB/s]
 
  0%| | 0.00/5.15k [00:00<?, ?B/s]
-100%|██████████| 5.15k/5.15k [00:00<00:00, 49.0MB/s]
+100%|██████████| 5.15k/5.15k [00:00<00:00, 41.0MB/s]
 ```
 
 Create two tensordicts, one for the training data and one for the test
@@ -44797,7 +44885,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-TensorDict training done! time: 1.5699 s
+TensorDict training done! time: 1.6729 s
 Epoch 1
 -------------------------
 loss: 2.305311 [ 0/60000]
@@ -44807,7 +44895,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-Training done! time: 3.9654 s
+Training done! time: 3.9728 s
 ```
 
 ## Conclusion
@@ -44836,7 +44924,7 @@ transforms to whole batches, for a larger image dataset.
 - [Save and load tensordicts](../saving.html#saving) explains how to save the memory-mapped tensordict to disk
 and load it again.
 
-**Total running time of the script:** (0 minutes 16.185 seconds)
+**Total running time of the script:** (0 minutes 14.563 seconds)
 
 [`Download Jupyter notebook: data_fashion.ipynb`](../_downloads/e330622d5b746a093c669dc804b45baf/data_fashion.ipynb)
 
@@ -45195,7 +45283,7 @@ built on `torch.export`.
 [AOTInductor](https://pytorch.org/docs/main/torch.compiler_aot_inductor.html)
 documentation.
 
-**Total running time of the script:** (0 minutes 0.127 seconds)
+**Total running time of the script:** (0 minutes 0.128 seconds)
 
 [`Download Jupyter notebook: export.ipynb`](../_downloads/4e8ac58ef63f1e596d49d1b7366ef9bc/export.ipynb)
 
@@ -46042,7 +46130,7 @@ tracks these operations with `pytest-benchmark`.
 offline version of the format comparison, with larger payloads, more
 layouts, and read timings.
 
-**Total running time of the script:** (0 minutes 31.773 seconds)
+**Total running time of the script:** (0 minutes 35.951 seconds)
 
 [`Download Jupyter notebook: serialization_speed.ipynb`](../_downloads/7587cc1b855a09e68c4f61c6c20f4220/serialization_speed.ipynb)
 
@@ -46056,19 +46144,19 @@ layouts, and read timings.
 
 # Computation times
 
-**01:17.222** total execution time for 15 files **from tutorials**:
+**01:20.487** total execution time for 15 files **from tutorials**:
 
 | Example | Time | Mem (MB) |
 | --- | --- | --- |
-| [Benchmarking TensorDict serialization speed](serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`serialization_speed.py`) | 00:31.773 | 0.0 |
-| [Building models with TensorDictModule](tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`tensordict_module.py`) | 00:16.689 | 0.0 |
-| [Using TensorDict for datasets](data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`data_fashion.py`) | 00:16.185 | 0.0 |
-| [Building tensordicts from streams](streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`streamed_tensordict.py`) | 00:06.017 | 0.0 |
-| [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`tensorclass_fashion.py`) | 00:03.950 | 0.0 |
-| [Batched data loading with tensorclasses](tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`tensorclass_imagenet.py`) | 00:01.481 | 0.0 |
-| [Simulating particles with a tensorclass](tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`tensorclass_particles.py`) | 00:00.842 | 0.0 |
-| [Exporting tensordict modules](export.html#sphx-glr-tutorials-export-py) (`export.py`) | 00:00.127 | 0.0 |
-| [Storing TensorDicts in zarr](zarr_storage.html#sphx-glr-tutorials-zarr-storage-py) (`zarr_storage.py`) | 00:00.120 | 0.0 |
+| [Benchmarking TensorDict serialization speed](serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`serialization_speed.py`) | 00:35.951 | 0.0 |
+| [Building models with TensorDictModule](tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`tensordict_module.py`) | 00:17.204 | 0.0 |
+| [Using TensorDict for datasets](data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`data_fashion.py`) | 00:14.563 | 0.0 |
+| [Building tensordicts from streams](streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`streamed_tensordict.py`) | 00:06.019 | 0.0 |
+| [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`tensorclass_fashion.py`) | 00:04.076 | 0.0 |
+| [Batched data loading with tensorclasses](tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`tensorclass_imagenet.py`) | 00:01.516 | 0.0 |
+| [Simulating particles with a tensorclass](tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`tensorclass_particles.py`) | 00:00.857 | 0.0 |
+| [Storing TensorDicts in zarr](zarr_storage.html#sphx-glr-tutorials-zarr-storage-py) (`zarr_storage.py`) | 00:00.135 | 0.0 |
+| [Exporting tensordict modules](export.html#sphx-glr-tutorials-export-py) (`export.py`) | 00:00.128 | 0.0 |
 | [Changing the shape of a TensorDict](tensordict_shapes.html#sphx-glr-tutorials-tensordict-shapes-py) (`tensordict_shapes.py`) | 00:00.009 | 0.0 |
 | [Functional calls and ensembles with TensorDict](functional.html#sphx-glr-tutorials-functional-py) (`functional.py`) | 00:00.009 | 0.0 |
 | [Getting, setting, and nesting keys](tensordict_keys.html#sphx-glr-tutorials-tensordict-keys-py) (`tensordict_keys.py`) | 00:00.008 | 0.0 |
@@ -46169,7 +46257,7 @@ print("lengths of stream0:", data_cont["stream0"].offsets().diff())
 ```
 
 ```
-TensorDict(batch_size=[2], fields={stream0: f32[j2], stream1: f32[j1]})
+TensorDict(batch_size=[2], fields={stream0: f32[j1], stream1: f32[j2]})
 lengths of stream0: tensor([5, 4])
 ```
 
@@ -46346,7 +46434,7 @@ operations of a lazy stack.
 - The [torch.nested documentation](https://pytorch.org/docs/stable/nested.html)
 explains the jagged layout of nested tensors.
 
-**Total running time of the script:** (0 minutes 6.017 seconds)
+**Total running time of the script:** (0 minutes 6.019 seconds)
 
 [`Download Jupyter notebook: streamed_tensordict.ipynb`](../_downloads/ea350b8ef859f0797dd9ceffacb742e6/streamed_tensordict.ipynb)
 
@@ -46612,7 +46700,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-Tensorclass training done! time: 1.5738 s
+Tensorclass training done! time: 1.7038 s
 ```
 
 ## Conclusion
@@ -46633,7 +46721,7 @@ share it between processes.
 - [Batched data loading with tensorclasses](tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) applies random
 transforms to whole batches, for a larger image dataset.
 
-**Total running time of the script:** (0 minutes 3.950 seconds)
+**Total running time of the script:** (0 minutes 4.076 seconds)
 
 [`Download Jupyter notebook: tensorclass_fashion.ipynb`](../_downloads/5a8f2d6b38b250cbfadc2a295255dde6/tensorclass_fashion.ipynb)
 
@@ -46996,8 +47084,8 @@ measure(train_dataloader_tc, "train, tensorclass DataLoader")
 ```
 
 ```
-train, regular DataLoader: 982 images per second, 0.22 s
-train, tensorclass DataLoader: 2380 images per second, 0.09 s
+train, regular DataLoader: 959 images per second, 0.23 s
+train, tensorclass DataLoader: 3119 images per second, 0.07 s
 ```
 
 The tensorclass data loader reads `uint8` batches from the memory-mapped
@@ -47014,8 +47102,8 @@ measure(val_dataloader_tc, "val, tensorclass DataLoader")
 ```
 
 ```
-val, regular DataLoader: 580 images per second, 0.22 s
-val, tensorclass DataLoader: 19377 images per second, 0.01 s
+val, regular DataLoader: 574 images per second, 0.22 s
+val, tensorclass DataLoader: 18435 images per second, 0.01 s
 ```
 
 The rates above come from the machine that built this page. They depend on
@@ -47062,7 +47150,7 @@ again.
 - [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) applies the same idea to
 a smaller dataset and trains a model on it.
 
-**Total running time of the script:** (0 minutes 1.481 seconds)
+**Total running time of the script:** (0 minutes 1.516 seconds)
 
 [`Download Jupyter notebook: tensorclass_imagenet.ipynb`](../_downloads/a4db2295c156dd86b1f4437d354c9744/tensorclass_imagenet.ipynb)
 
@@ -47109,7 +47197,7 @@ torch.manual_seed(0)
 ```
 
 ```
-<torch._C.Generator object at 0x7f7ae118a750>
+<torch._C.Generator object at 0x7f9d4a18a750>
 ```
 
 ## The state of a system
@@ -47342,7 +47430,7 @@ step by step.
 - [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) uses a tensorclass to
 load a dataset.
 
-**Total running time of the script:** (0 minutes 0.842 seconds)
+**Total running time of the script:** (0 minutes 0.857 seconds)
 
 [`Download Jupyter notebook: tensorclass_particles.ipynb`](../_downloads/5e4a1de83fdd13c95fcfa6bf4edda621/tensorclass_particles.ipynb)
 
@@ -48249,13 +48337,13 @@ for name, module in [
 
 ```
 Eager
- Regular: 136.8 us
+ Regular: 137.4 us
  TDM: 149.6 us
- Sequential: 196.5 us
+ Sequential: 198.5 us
 Compiled
- Regular: 140.2 us
- TDM: 152.3 us
- Sequential: 164.1 us
+ Regular: 140.4 us
+ TDM: 154.1 us
+ Sequential: 164.5 us
 ```
 
 The numbers above come from the machine that built this page, which runs on
@@ -48398,7 +48486,7 @@ graph that takes and returns plain tensors.
 and runs ensembles with [`torch.vmap()`](https://docs.pytorch.org/docs/stable/generated/torch.vmap.html#torch.vmap).
 - [tensordict.nn](../reference/nn.html#api-nn) lists all the classes of `tensordict.nn`.
 
-**Total running time of the script:** (0 minutes 16.689 seconds)
+**Total running time of the script:** (0 minutes 17.204 seconds)
 
 [`Download Jupyter notebook: tensordict_module.ipynb`](../_downloads/ba42555713e16dc342a5f3e550dec192/tensordict_module.ipynb)
 
@@ -48583,7 +48671,7 @@ torch.manual_seed(0)
 ```
 
 ```
-<torch._C.Generator object at 0x7f7ae118a750>
+<torch._C.Generator object at 0x7f9d4a18a750>
 ```
 
 ## Indexing
@@ -49339,7 +49427,7 @@ the other on-disk formats.
 - The [zarr documentation](https://zarr.readthedocs.io) covers stores,
 codecs, and the v3 format in depth.
 
-**Total running time of the script:** (0 minutes 0.120 seconds)
+**Total running time of the script:** (0 minutes 0.135 seconds)
 
 [`Download Jupyter notebook: zarr_storage.ipynb`](../_downloads/299d79c6946d13f056a08f21d56a241b/zarr_storage.ipynb)
 
@@ -49815,6 +49903,11 @@ atoms gives one vector for each molecule:
 torch.Size([4, 8])
 ```
 
+You can't train through this mean: in PyTorch 2.11 to 2.16, the backward pass
+of a `sum` or `mean` over the ragged dimension raises. To train a model
+that pools over the atoms, pack them instead, as in
+[Compute on molecules, meshes, or graphs of different sizes](cookbook.html#cookbook-packed-samples).
+
 A function that reads such a TensorDict compiles with [`torch.compile()`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile).
 After the first call, a batch with other lengths recompiles once with a
 dynamic ragged dimension, and the next ones reuse that graph:
@@ -49976,6 +50069,9 @@ torch.Size([4])
 
 [Pack variable-length sequences](cookbook.html#cookbook-packing) shows how to pack from a list of samples, from
 nested tensors and from a padded batch, and how to go back.
+[Compute on molecules, meshes, or graphs of different sizes](cookbook.html#cookbook-packed-samples) packs a list of samples into one
+[`TensorClass`](reference/generated/tensordict.TensorClass.html#tensordict.TensorClass), selects molecules, and shifts the atom
+numbers of bonds.
 
 The packed form is also how you save such a batch, because
 [`memmap()`](reference/generated/tensordict.TensorDictBase.memmap.html#tensordict.TensorDictBase.memmap) and
@@ -50002,10 +50098,10 @@ torch.Size([5, 3])
 
 | Layout | Memory | What works | Use it for |
 | --- | --- | --- | --- |
-| Jagged nested tensors in a TensorDict or TensorClass | The values and one offsets tensor | Indexing, `split` and `cat` along the batch, `to`, `consolidate`, pickle, [`torch.compile()`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile), and the PyTorch ops that support nested tensors. Not `torch.stack`, `memmap` or `save`. | The default for a model that reads per-sample sets or sequences, such as attention over atoms or tokens. |
+| Jagged nested tensors in a TensorDict or TensorClass | The values and one offsets tensor | Indexing, `split` and `cat` along the batch, `to`, `consolidate`, pickle, [`torch.compile()`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile), and the PyTorch ops that support nested tensors. Not `torch.stack`, `memmap` or `save`. | Attention and layers that act on each atom or token, and inference. A `sum` or `mean` over the atoms has no backward pass. |
 | Lazy stack | The samples as they are | Different keys and shapes in one batch, writes into each sample. Each operation loops over the samples. | Gathering, routing and editing samples before the model. |
 | Padded tensors with a mask | The longest sample times the batch size | Every PyTorch op, static shapes for [`torch.compile()`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile) and CUDA graphs if you pad to a fixed length. | Models and kernels that need dense input, or batches whose sizes are close. |
-| Packed values with offsets | The values and the offsets | Plain tensors: every op, `memmap` and `save`; segment operations with `index_add_` or `scatter_reduce`. | Variable-length attention kernels, scatter-style pooling, and saving. |
+| Packed values with offsets | The values and the offsets | Plain tensors: every op, `memmap` and `save`; segment operations with `index_add_` or `scatter_reduce`. | The default for a model that pools over the atoms or passes values between them. Also variable-length attention kernels, and saving. |
 | PyG's `Batch` | The values, plus `batch` and `ptr` | PyG's message-passing layers. `Batch.from_data_list` shifts the `edge_index` of each graph by the number of nodes before it. | Graph neural networks built on PyG layers. `torch.cat` on a tensordict does not shift edge indices. |
 
 ## Limits of jagged nested tensors
@@ -50014,6 +50110,9 @@ torch.Size([5, 3])
 holds jagged nested tensors has one batch dimension: `reshape` and
 `view` of the batch raise.
 - [`torch.stack()`](https://docs.pytorch.org/docs/stable/generated/torch.stack.html#torch.stack) raises. Use [`lazy_stack()`](reference/generated/tensordict.lazy_stack.html#tensordict.lazy_stack).
+- The backward pass of a `sum` or `mean` over the ragged dimension raises
+(PyTorch 2.11 to 2.16). That of attention, `amax`, softmax, and
+elementwise operations works.
 - `memmap` and `save` raise. Save the packed values and offsets, as
 above, or convert to the `torch.strided` layout.
 - Writing a sample of another length in place, as in

@@ -60,6 +60,10 @@ a [`TypedTensorDict`](reference/generated/tensordict.TypedTensorDict.html#tensor
 - If you stack items of different shapes, use
 [`lazy_stack()`](reference/generated/tensordict.lazy_stack.html#tensordict.lazy_stack), which returns a
 [`LazyStackedTensorDict`](reference/generated/tensordict.LazyStackedTensorDict.html#tensordict.LazyStackedTensorDict). See [Stacking and variable-size data](concepts/stacking.html#stacking).
+- If you compute on samples of different sizes, such as molecules, meshes, or
+graphs, pack them into one [`TensorClass`](reference/generated/tensordict.TensorClass.html#tensordict.TensorClass), with a field
+that says which sample each item belongs to ([Compute on molecules, meshes, or graphs of different sizes](cookbook.html#cookbook-packed-samples)).
+[Batch samples of different sizes without padding](variable_size_batches.html#variable-size-batches) shows the other layouts.
 - If your dataset is larger than the memory and is on a local disk, save a
 `TensorDict` with [`memmap_()`](reference/generated/tensordict.TensorDictBase.memmap_.html#tensordict.TensorDictBase.memmap_) and load it with
 [`load_memmap()`](reference/generated/tensordict.TensorDictBase.load_memmap.html#tensordict.TensorDictBase.load_memmap). Its entries are then

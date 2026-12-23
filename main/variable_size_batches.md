@@ -112,6 +112,11 @@ atoms gives one vector for each molecule:
 torch.Size([4, 8])
 ```
 
+You can't train through this mean: in PyTorch 2.11 to 2.16, the backward pass
+of a `sum` or `mean` over the ragged dimension raises. To train a model
+that pools over the atoms, pack them instead, as in
+[Compute on molecules, meshes, or graphs of different sizes](cookbook.html#cookbook-packed-samples).
+
 A function that reads such a TensorDict compiles with [`torch.compile()`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile).
 After the first call, a batch with other lengths recompiles once with a
 dynamic ragged dimension, and the next ones reuse that graph:
@@ -273,6 +278,9 @@ torch.Size([4])
 
 [Pack variable-length sequences](cookbook.html#cookbook-packing) shows how to pack from a list of samples, from
 nested tensors and from a padded batch, and how to go back.
+[Compute on molecules, meshes, or graphs of different sizes](cookbook.html#cookbook-packed-samples) packs a list of samples into one
+[`TensorClass`](reference/generated/tensordict.TensorClass.html#tensordict.TensorClass), selects molecules, and shifts the atom
+numbers of bonds.
 
 The packed form is also how you save such a batch, because
 [`memmap()`](reference/generated/tensordict.TensorDictBase.memmap.html#tensordict.TensorDictBase.memmap) and
@@ -299,10 +307,10 @@ torch.Size([5, 3])
 
 | Layout | Memory | What works | Use it for |
 | --- | --- | --- | --- |
-| Jagged nested tensors in a TensorDict or TensorClass | The values and one offsets tensor | Indexing, `split` and `cat` along the batch, `to`, `consolidate`, pickle, [`torch.compile()`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile), and the PyTorch ops that support nested tensors. Not `torch.stack`, `memmap` or `save`. | The default for a model that reads per-sample sets or sequences, such as attention over atoms or tokens. |
+| Jagged nested tensors in a TensorDict or TensorClass | The values and one offsets tensor | Indexing, `split` and `cat` along the batch, `to`, `consolidate`, pickle, [`torch.compile()`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile), and the PyTorch ops that support nested tensors. Not `torch.stack`, `memmap` or `save`. | Attention and layers that act on each atom or token, and inference. A `sum` or `mean` over the atoms has no backward pass. |
 | Lazy stack | The samples as they are | Different keys and shapes in one batch, writes into each sample. Each operation loops over the samples. | Gathering, routing and editing samples before the model. |
 | Padded tensors with a mask | The longest sample times the batch size | Every PyTorch op, static shapes for [`torch.compile()`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile) and CUDA graphs if you pad to a fixed length. | Models and kernels that need dense input, or batches whose sizes are close. |
-| Packed values with offsets | The values and the offsets | Plain tensors: every op, `memmap` and `save`; segment operations with `index_add_` or `scatter_reduce`. | Variable-length attention kernels, scatter-style pooling, and saving. |
+| Packed values with offsets | The values and the offsets | Plain tensors: every op, `memmap` and `save`; segment operations with `index_add_` or `scatter_reduce`. | The default for a model that pools over the atoms or passes values between them. Also variable-length attention kernels, and saving. |
 | PyG's `Batch` | The values, plus `batch` and `ptr` | PyG's message-passing layers. `Batch.from_data_list` shifts the `edge_index` of each graph by the number of nodes before it. | Graph neural networks built on PyG layers. `torch.cat` on a tensordict does not shift edge indices. |
 
 ## Limits of jagged nested tensors
@@ -311,6 +319,9 @@ torch.Size([5, 3])
 holds jagged nested tensors has one batch dimension: `reshape` and
 `view` of the batch raise.
 - [`torch.stack()`](https://docs.pytorch.org/docs/stable/generated/torch.stack.html#torch.stack) raises. Use [`lazy_stack()`](reference/generated/tensordict.lazy_stack.html#tensordict.lazy_stack).
+- The backward pass of a `sum` or `mean` over the ragged dimension raises
+(PyTorch 2.11 to 2.16). That of attention, `amax`, softmax, and
+elementwise operations works.
 - `memmap` and `save` raise. Save the packed values and offsets, as
 above, or convert to the `torch.strided` layout.
 - Writing a sample of another length in place, as in

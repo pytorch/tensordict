@@ -262,6 +262,11 @@ Some data does not have the same shape for each element: sequences of
 different lengths, graphs with different numbers of nodes, strings. A dense
 TensorDict cannot hold it, because each entry is one tensor.
 
+A lazy stack keeps the samples apart, so a computation on it runs once per
+sample. To compute on all the samples in one call, pack them
+([Compute on molecules, meshes, or graphs of different sizes](../cookbook.html#cookbook-packed-samples)). [Batch samples of different sizes without padding](../variable_size_batches.html#variable-size-batches) compares the
+packed layout with nested tensors and padding.
+
 ### Lazy stacks
 
 A lazy stack holds tensordicts whose entries have different shapes. The shape
