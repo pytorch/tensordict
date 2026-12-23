@@ -1924,6 +1924,37 @@ class TestLikeConstructors:
 
 
 class TestMemmap:
+    @pytest.mark.parametrize("holder", ["td", "nested", "lazy", "tensorclass"])
+    def test_memmap_inplace_tensor_subclass(self, tmp_path, holder):
+        # #3995: the first memmap_() that met two entries of the same tensor
+        # subclass raised an AttributeError. The class is new in each run.
+        class SubTensor(torch.Tensor):
+            pass
+
+        x = torch.arange(3.0).as_subclass(SubTensor)
+        y = torch.ones(3).as_subclass(SubTensor)
+        if holder == "td":
+            td = TensorDict(x=x, y=y)
+        elif holder == "nested":
+            td = TensorDict(a=TensorDict(x=x), b=TensorDict(x=y))
+        elif holder == "lazy":
+            td = TensorDict.lazy_stack([TensorDict(x=x), TensorDict(x=y)])
+        else:
+
+            @tensorclass
+            class Pair:
+                x: torch.Tensor
+                y: torch.Tensor
+
+            td = TensorDict(p=Pair(x=x, y=y))
+        expected = [torch.arange(3.0), torch.ones(3)]
+        assert td.memmap_(tmp_path) is td
+        assert td.is_memmap()
+        for out in (td, TensorDict.load_memmap(tmp_path)):
+            leaves = out.tensordicts if holder == "lazy" else [out]
+            values = [v for t in leaves for v in t.values(True, True)]
+            assert [v.tolist() for v in values] == [v.tolist() for v in expected]
+
     @pytest.mark.parametrize("archive", [False, True])
     @pytest.mark.parametrize("device", ["cpu", "meta"])
     @pytest.mark.parametrize(

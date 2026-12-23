@@ -198,7 +198,7 @@ def _rebase_memmap_paths(data, old: Path, new: Path) -> None:
 # _memmap_ it was computed from, so that a class whose _memmap_ changes is
 # looked at again (#3896). The kinds from _WALK_ENTRIES on are containers.
 # The types of kind _WALK_STOP that have no _memmap_ or are tensors, whose
-# kind cannot change, are also kept in a set, so the walk skips these
+# kind cannot change, are kept in a set instead, so the walk skips these
 # entries at once.
 _MEMMAP_WALK_KIND: dict[type, tuple[int, object]] = {}
 _MEMMAP_WALK_LEAVES: set[type] = set()
@@ -253,9 +253,12 @@ def _memmap_walk_kind(cls: type) -> int:
         memmap_impl = cls._memmap_
     except AttributeError:  # a tensor, or another type with no _memmap_
         memmap_impl = None
-    _MEMMAP_WALK_KIND[cls] = (kind, memmap_impl)
+    # Not in both: the walk can have queued more entries of this type before it
+    # was in the set, and reads the _memmap_ of a type that is in the dict
     if kind == _WALK_STOP and (memmap_impl is None or issubclass(cls, torch.Tensor)):
         _MEMMAP_WALK_LEAVES.add(cls)
+    else:
+        _MEMMAP_WALK_KIND[cls] = (kind, memmap_impl)
     return kind
 
 
