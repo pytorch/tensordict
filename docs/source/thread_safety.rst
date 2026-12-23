@@ -33,7 +33,8 @@ they are imported, with a ``RuntimeWarning``:
 
 - Triton, which PyTorch's CUDA wheels install. Parts of PyTorch import it:
   optimizers, :func:`torch.compile`, :func:`torch.func.grad`, jagged nested
-  tensors, and :func:`torch.utils.checkpoint.checkpoint`.
+  tensors, and :func:`torch.utils.checkpoint.checkpoint`. Before PyTorch 2.16,
+  importing tensordict imports it too.
 - Brotli and zstd, which mosaicml-streaming imports. tensordict uses it in
   :meth:`~tensordict.TensorDict.to_mds`.
 
@@ -117,6 +118,12 @@ object:
   give each thread its own, build them and make their warm-up calls one after
   the other, before you start the threads: while one thread captures a graph,
   calls in other threads can raise a CUDA error.
+- Hooks that several threads register on modules, on free-threaded Python, even
+  if each thread has its own modules: PyTorch numbers all hooks with one counter
+  that has no lock, so a module can lose one of its hooks without an error.
+  :meth:`~tensordict.nn.TensorDictModuleBase.select_out_keys` registers a hook,
+  as do lazy modules such as :class:`torch.nn.LazyLinear`. Hold one lock, or
+  build such modules before you start the threads.
 - A mode block entered without ``thread_local=True``, or a function decorated
   with one: the mode applies to all threads while the block or the call lasts
   (see :ref:`thread-safety-modes`).
