@@ -12367,6 +12367,25 @@ class TestTensorDictParams:
             params.memmap_(tmp_path, False, 2)
         assert not any(tmp_path.iterdir())
 
+    def test_tensordictparams_memmap_entries(self, tmp_path):
+        # #3807: TensorDictParams should wrap MemoryMappedTensor float leaves as
+        # nn.Parameters sharing the underlying storage.
+        from tensordict import MemoryMappedTensor
+
+        td = TensorDict(i=torch.arange(3), w=torch.zeros(3)).memmap(tmp_path)
+        w_ptr = td["w"].data_ptr()
+        p = TensorDictParams(td)
+        assert [name for name, _ in p.named_parameters()] == ["w"]
+        assert [name for name, _ in p.named_buffers()] == ["i"]
+        assert isinstance(p["w"], nn.Parameter)
+        assert p["w"].data_ptr() == w_ptr
+
+        b_mm = MemoryMappedTensor.from_tensor(torch.ones(2))
+        b_ptr = b_mm.data_ptr()
+        p["b"] = b_mm
+        assert isinstance(p["b"], nn.Parameter)
+        assert p["b"].data_ptr() == b_ptr
+
     def test_override_signatures_match_base(self):
         # #3323: every public override declares the parameters of
         # TensorDictBase, with the same names, kinds and defaults, unless it

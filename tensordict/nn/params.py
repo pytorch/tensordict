@@ -41,6 +41,7 @@ from tensordict.base import (
     _is_tensor_collection,
     _NESTED_TENSORS_AS_LISTS,
     _NESTED_TENSORS_AS_LISTS_NONTENSOR,
+    _new_parameter,
     _register_tensor_class,
     _SELF_NESTING_ERROR,
     _SetMissingEntryError,
@@ -133,7 +134,7 @@ def _maybe_make_param(tensor):
         tensor, (nn.Parameter, Buffer, _BufferLegacy)
     ):
         if tensor.dtype in (torch.float, torch.double, torch.half):
-            tensor = nn.Parameter(tensor)
+            tensor = _new_parameter(tensor, requires_grad=True)
         elif not is_batchedtensor(tensor):
             # convert all non-parameters to buffers
             # dataptr = tensor.data.data_ptr()
