@@ -19,9 +19,8 @@ export LIST_TO_STACK=1
 export TD_CHECK_INVARIANTS=1
 # test/conftest.py fails the run if the GIL turns on
 export TD_CHECK_GIL=1
-# list the tests that ran in one thread only, and why
-export PYTEST_RUN_PARALLEL_VERBOSE=1
-# thread_unsafe_tests.py, the plugin that marks the tests to run in one thread
+# thread_unsafe_tests.py, the plugin that marks the tests to run in one thread,
+# and reports them at the end
 export PYTHONPATH="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )${PYTHONPATH:+:$PYTHONPATH}"
 
 python -m pip install "pytest-run-parallel==0.10.0"
