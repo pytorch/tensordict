@@ -7901,6 +7901,124 @@ class TestEnsembleModule:
         out["y"].sum().backward()
         assert weight.grad is not None
 
+    @pytest.mark.skipif(PYTORCH_TEST_FBCODE, reason="vmap now working in fbcode")
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_float_buffer(self, nested):
+        # #4013: a float buffer of the module became a parameter of the ensemble,
+        # so an optimizer changed it.
+        class Rescale(nn.Module):
+            def __init__(self):
+                super().__init__()
+                weight, scale = nn.Parameter(torch.ones(2)), torch.full((2,), 10.0)
+                if nested:
+                    self.state = TensorDictParams(
+                        TensorDict(weight=weight, scale=nn.Buffer(scale))
+                    )
+                else:
+                    self.weight = weight
+                    self.register_buffer("scale", scale)
+
+            def forward(self, x):
+                if nested:
+                    return x * self.state["weight"] / self.state["scale"]
+                return x * self.weight / self.scale
+
+        module = TensorDictModule(Rescale(), in_keys=["x"], out_keys=["y"])
+        ens = EnsembleModule(module, num_copies=2)
+        params = ens.params_td
+        prefix = "module.state." if nested else "module."
+        assert [name for name, _ in params.named_parameters()] == [prefix + "weight"]
+        assert [name for name, _ in params.named_buffers()] == [prefix + "scale"]
+        assert not any("scale" in name for name, _ in ens.named_parameters())
+        assert f"params_td.{prefix}scale" in ens.state_dict()
+
+        optim = torch.optim.SGD(ens.parameters(), lr=1.0)
+        ens(TensorDict(x=torch.ones(5, 2), batch_size=[5]))["y"].sum().backward()
+        optim.step()
+        assert (params.get_buffer(prefix + "scale") == 10).all()
+        assert (params.get_parameter(prefix + "weight") != 1).all()
+
+        # The buffer stays one through a pickle and a cast
+        for other in (pickle.loads(pickle.dumps(params)), params.to(torch.double)):
+            assert [name for name, _ in other.named_buffers()] == [prefix + "scale"]
+
+    @pytest.mark.parametrize("requires_grad", [False, True])
+    @pytest.mark.parametrize("swap", ["to_module", "functional_call"])
+    def test_plain_tensor_parameters(self, swap, requires_grad):
+        # #4013: a tensor that the module registers as a parameter is one in the
+        # ensemble, also if it is a plain tensor, or tied to a buffer.
+        class Net(nn.Linear):
+            def __init__(self):
+                super().__init__(2, 2)
+                self.register_buffer("scale", torch.ones(2))
+                self.register_buffer("scale_too", self.scale)
+                self.register_buffer("row", self.weight[0])
+                self.register_buffer("tied", self.bias)
+
+            def forward(self):
+                module = TensorDictModule(self, in_keys=["x"], out_keys=["y"])
+                return EnsembleModule(module, num_copies=2).params_td
+
+        net = Net()
+        if swap == "to_module":
+            values = TensorDict.from_module(net).data.clone()
+            values.requires_grad_(requires_grad)
+            with values.to_module(net):
+                params = net()
+        else:
+            values = {
+                name: param.detach().clone().requires_grad_(requires_grad)
+                for name, param in net.named_parameters()
+            }
+            params = torch.func.functional_call(net, values)
+        names = {name for name, _ in params.named_parameters()}
+        assert {"module.weight", "module.bias"} <= names
+        names = {name for name, _ in params.named_buffers()}
+        assert {"module.scale", "module.scale_too", "module.row"} <= names
+
+    def test_float_buffer_load_parameter(self):
+        # #4013: a state dict of an ensemble whose buffers were parameters loads
+        module = TensorDictModule(nn.BatchNorm1d(2), in_keys=["x"], out_keys=["y"])
+        ens = EnsembleModule(module, num_copies=2)
+        state_dict = {
+            key: nn.Parameter(torch.full_like(value, 3.0))
+            if value.is_floating_point()
+            else value
+            for key, value in ens.state_dict().items()
+        }
+        ens.load_state_dict(state_dict, strict=True)
+        assert (ens.params_td["module", "running_mean"] == 3).all()
+        names = [name for name, _ in ens.params_td.named_parameters()]
+        assert names == ["module.weight", "module.bias"]
+
+    @pytest.mark.skipif(PYTORCH_TEST_FBCODE, reason="vmap now working in fbcode")
+    @pytest.mark.parametrize("expand_input", [True, False])
+    def test_batch_norm(self, expand_input):
+        # #4013: the running statistics required gradients, so the call raised
+        module = TensorDictModule(nn.BatchNorm1d(2), in_keys=["x"], out_keys=["y"])
+        ens = EnsembleModule(module, num_copies=3, expand_input=expand_input)
+        norms = [nn.BatchNorm1d(2) for _ in range(3)]
+        x = torch.randn(4, 2) if expand_input else torch.randn(3, 4, 2)
+        data = TensorDict(x=x, batch_size=x.shape[:-1])
+        xs = [x] * 3 if expand_input else x
+        # train() updates the statistics of each copy, and eval() reads them
+        for training in (True, False):
+            ens.train(training)
+            expected = torch.stack([m.train(training)(x) for m, x in zip(norms, xs)])
+            torch.testing.assert_close(ens(data.copy())["y"], expected)
+            stats = torch.stack([m.running_mean for m in norms])
+            torch.testing.assert_close(ens.params_td["module", "running_mean"], stats)
+        assert (module.module.running_mean == 0).all()
+
+    def test_same_parameters_and_buffers_as_module(self):
+        # #4013: also in the same order, which the state of an optimizer relies on
+        net = nn.Sequential(nn.Linear(2, 3), nn.BatchNorm1d(3), nn.Linear(3, 1))
+        module = TensorDictModule(net, in_keys=["x"], out_keys=["y"])
+        params = EnsembleModule(module, num_copies=2).params_td
+        for method in ("named_parameters", "named_buffers"):
+            names = [name for name, _ in getattr(params, method)()]
+            assert names == [name for name, _ in getattr(module, method)()]
+
     def test_reset_parameters_recursive_warning(self):
         """Ensure we warn about child modules other than self.module, but not about params_td"""
         module = TensorDictModule(nn.Linear(2, 3), in_keys=["a"], out_keys=["b"])
