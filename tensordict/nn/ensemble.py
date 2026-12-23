@@ -19,11 +19,7 @@ __all__ = ["EnsembleModule", "functional_vmap"]
 
 
 class _VmappedMethod:
-    """``torch.vmap(method, in_dims)``, which can be copied and pickled with the object of ``method``.
-
-    The function that :func:`torch.vmap` returns holds that object: a deep copy
-    of the object would keep calling the original, and pickle refuses it.
-    """
+    """``torch.vmap(method, in_dims)``, which can be pickled with the object of ``method``."""
 
     def __init__(self, method, in_dims):
         self._args = (method, in_dims)
@@ -32,9 +28,15 @@ class _VmappedMethod:
     def __call__(self, *args, **kwargs):
         return self._vmapped(*args, **kwargs)
 
-    # A copy binds the method to the copy of its object
     def __reduce__(self):
         return type(self), self._args
+
+    # As copy does with a function. A deep copy of an ensemble thus runs the module
+    # of the original, with its own parameters. Its own module can be wrong: a
+    # function that a module keeps, such as a lambda over self, still calls the
+    # layers of the original after a deep copy.
+    def __deepcopy__(self, memo):
+        return self
 
 
 class EnsembleModule(TensorDictModuleBase):
@@ -50,6 +52,10 @@ class EnsembleModule(TensorDictModuleBase):
     ``ensemble.parameters()`` returns the stacked copies, which an optimizer
     can train. It also returns the parameters of the original ``module``,
     which the call does not use.
+
+    A deep copy of an ensemble has its own parameters, but still runs the module
+    of the original: ``eval()`` on the copy, for example, has no effect. For an
+    independent copy, use ``pickle.loads(pickle.dumps(ensemble))``.
 
     Args:
         module (TensorDictModuleBase): the module to copy. Its ``in_keys`` and
