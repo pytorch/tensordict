@@ -115,8 +115,8 @@ atoms gives one vector for each molecule:
   torch.Size([4, 8])
 
 You can't train through this mean: in PyTorch 2.11 to 2.16, the backward pass
-of a ``sum`` or ``mean`` with a ``dim`` raises for a jagged nested tensor. To
-train a model that pools over the atoms, pack them instead, as in
+of a ``sum`` or ``mean`` over the ragged dimension raises. To train a model
+that pools over the atoms, pack them instead, as in
 :ref:`cookbook-packed-samples`.
 
 A function that reads such a TensorDict compiles with :func:`torch.compile`.
@@ -341,9 +341,9 @@ Limits of jagged nested tensors
   holds jagged nested tensors has one batch dimension: ``reshape`` and
   ``view`` of the batch raise.
 - :func:`torch.stack` raises. Use :func:`~tensordict.lazy_stack`.
-- The backward pass of a ``sum`` or ``mean`` with a ``dim`` raises (PyTorch
-  2.11 to 2.16). That of attention, ``amax``, softmax, and elementwise
-  operations works.
+- The backward pass of a ``sum`` or ``mean`` over the ragged dimension raises
+  (PyTorch 2.11 to 2.16). That of attention, ``amax``, softmax, and
+  elementwise operations works.
 - ``memmap`` and ``save`` raise. Save the packed values and offsets, as
   above, or convert to the ``torch.strided`` layout.
 - Writing a sample of another length in place, as in
