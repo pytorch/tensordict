@@ -263,6 +263,9 @@ the atoms of each molecule is then one ``index_add_``:
 
 :ref:`cookbook-packing` shows how to pack from a list of samples, from
 nested tensors and from a padded batch, and how to go back.
+:ref:`cookbook-packed-samples` packs a list of samples into one
+:class:`~tensordict.TensorClass`, selects molecules, and shifts the atom
+numbers of bonds.
 
 The packed form is also how you save such a batch, because
 :meth:`~tensordict.TensorDictBase.memmap` and
