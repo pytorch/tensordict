@@ -6447,6 +6447,35 @@ class TestGuardCount:
 
         assert frame_count(typed=True) <= frame_count(typed=False)
 
+    def test_unlock_mixed_cached_views(self):
+        # #3991: as test_unlock_mixed_cached_typed_wrappers, for the views that
+        # _get_sub_tensordict returns
+        def fn(td):
+            return td.unlock_()["n0", "a"] + 1
+
+        def frame_count(view):
+            torch._dynamo.reset()
+            cnt = CompileCounterWithBackend("eager")
+            compiled = torch.compile(fn, backend=cnt, fullgraph=True)
+            for mix in ((True, True), (True, False), (False, True), (False, False)):
+                td = TensorDict(
+                    {
+                        f"n{i}": TensorDict(a=torch.zeros(3), batch_size=[3])
+                        for i in range(2)
+                    }
+                ).lock_()
+                readers = [td["n0"], td["n1"]]
+                if view:
+                    readers = [n._get_sub_tensordict(slice(0, 2)) for n in readers]
+                for reader, cached in zip(readers, mix):
+                    if cached:
+                        reader.detach()
+                assert (compiled(td) == 1).all()
+                assert not td.is_locked
+            return cnt.frame_count
+
+        assert frame_count(view=True) <= frame_count(view=False)
+
     def test_getitem_str_key_guards(self):
         """``td["k"]`` guards little more than reading the entry from the dict."""
 

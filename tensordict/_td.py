@@ -3418,6 +3418,14 @@ class TensorDict(TensorDictBase):
             )
 
 
+class _ViewRef(weakref.ref):
+    """A weakref to a tensordict, which has no hash: its own hash and ``==`` go by identity."""
+
+    __slots__ = ()
+    __hash__ = object.__hash__
+    __eq__ = object.__eq__
+
+
 class _StateFromSource:
     """State of a view that reads another tensordict, ``self._source``.
 
@@ -3467,6 +3475,37 @@ class _StateFromSource:
     @property
     def _has_non_tensor(self):
         return self._source._has_non_tensor
+
+    # Override: self reads its lock from its source, so whatever unlocks the
+    # source must erase the lock cache of self (#3931, #3991).
+    _registers_cache = True
+    # The weakref by which the source lists self, once self had a lock cache
+    _cache_view_ref: _ViewRef | None = None
+
+    def _register_cache(self) -> None:
+        """Registers self with the tensordict at the bottom of its chain of views.
+
+        ``_cache_while_locked`` calls it when it gives self a lock cache.
+        Whichever call erases the cache of that tensordict, such as its
+        ``unlock_()``, then erases the cache of self too, and takes self off its
+        ``_cache_views``.
+        """
+        source = self._source
+        while type(source) is not TensorDict and isinstance(source, _StateFromSource):
+            source = source._source
+        views = source._cache_views
+        if views is None:
+            # setdefault: two threads register their views in the same set
+            views = source.__dict__.setdefault("_cache_views", set())
+        ref = self._cache_view_ref
+        if ref is None:
+            # One for all registrations, so that the set lists self once, also
+            # where only the cache of self is erased in between. Its callback
+            # takes a freed self off the set, and runs no Python code
+            ref = _ViewRef(self, views.discard)
+            object.__setattr__(self, "_cache_view_ref", ref)
+        # An old one too: each erase of the source takes it off
+        views.add(ref)
 
 
 def _memmap_entry_parent(
