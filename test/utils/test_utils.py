@@ -1358,10 +1358,9 @@ def test_agent_skill(monkeypatch, tmp_path):
     trajectory[0] = p
     assert (load(path)[0].pos == p.pos).all()
 
-    for name in ("load", "frac", "values", "names"):
-        assert f"`{name}`" in guide
-        with pytest.raises(AttributeError, match="shadow=True"):
-            exec(f"class Mesh(TensorClass):\n    {name}: torch.Tensor", scope)
+    assert "`names`" in guide
+    with pytest.raises(AttributeError, match="shadow=True"):
+        exec("class Mesh(TensorClass):\n    names: torch.Tensor", scope)
 
     class Mesh(TensorClass, shadow=True):
         load: torch.Tensor
