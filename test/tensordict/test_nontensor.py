@@ -3769,6 +3769,51 @@ class TestNonTensorData:
         assert td[key] == value
         assert td.get(key)._tensordict._is_shared
 
+    @pytest.mark.parametrize(
+        "values",
+        [
+            ("row 0", "row 1", "row 2"),
+            ("a" * 200, "b" * 200),
+            (0.5, 1.5),
+            ("same", "same", "other"),
+        ],
+        ids=["str", "long_str", "float", "last_differs"],
+    )
+    def test_share_memory_stack_different_values(self, values):
+        # #4017: the elements were compared by the id() of what a read returns.
+        # Shared memory returns a new object at each read, and two of them can
+        # get the same id, so that the stack read as its first value
+        td = TensorDict(s=NonTensorStack(*values), batch_size=[len(values)])
+        td.share_memory_()
+        metadata = [TensorDict(s=MetaData(value)).share_memory_() for value in values]
+        for _ in range(20):
+            with pytest.raises(AttributeError, match="non-unique"):
+                td.get("s").data
+            stack = torch.stack(metadata).get("s")
+            assert type(stack) is NonTensorStack
+            assert stack.tolist() == list(values)
+
+    @pytest.mark.parametrize("value", ["text", 0.5, float("nan"), 1000, True, (1, 2)])
+    def test_share_memory_stack_equal_values(self, value):
+        # #4017: equal values from shared memory are still one value
+        td = TensorDict(s=NonTensorStack(*[value] * 3), batch_size=[3]).share_memory_()
+        assert repr(td.get("s").data) == repr(value)
+        metadata = [TensorDict(s=MetaData(value)).share_memory_() for _ in range(3)]
+        stack = torch.stack(metadata).get("s")
+        assert type(stack) is MetaData
+        assert repr(stack.data) == repr(value)
+        assert stack.batch_size == (3,)
+
+    @pytest.mark.parametrize(
+        "values", [(0, False), (1, 1.0), ({"k": 1}, {"k": True})], ids=str
+    )
+    def test_share_memory_stack_metadata_types(self, values):
+        # #4017: a stack of MetaData keeps values that are equal but differ in type
+        metadata = [TensorDict(s=MetaData(value)).share_memory_() for value in values]
+        stack = torch.stack(metadata).get("s")
+        assert type(stack) is NonTensorStack
+        assert repr(stack.tolist()) == repr(list(values))
+
     def test_share_memory_consolidated(self):
         # #3505: consolidate() returns a locked tensordict, so sharing it raised too
         td = TensorDict(x=torch.arange(3.0), batch_size=[3])
