@@ -16,8 +16,10 @@ import os
 import pickle
 import re
 import signal
+import subprocess
 import sys
 import threading
+import time
 import warnings
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -4815,6 +4817,57 @@ class TestNonTensorData:
         assert not thread.is_alive()
         _, status = os.waitpid(pid, 0)
         assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="forks a process")
+    @pytest.mark.parametrize("method", ["fork", "spawn", "forkserver"])
+    def test_mp_manager_ends_with_killed_program(self, method):
+        # #4005: the manager process of a killed program waited forever, and
+        # kept the memory of the program if it was forked. It holds the output
+        # of the program open: run() returns once no process is left.
+        program = f"""
+import os, signal
+import torch
+from tensordict import TensorDict
+from torch import multiprocessing as mp
+
+mp.set_start_method({method!r})
+td = TensorDict(a=torch.zeros(2), name="text").share_memory_()
+print(mp.active_children()[0].pid, flush=True)
+os.kill(os.getpid(), signal.SIGKILL)
+"""
+        try:
+            result = subprocess.run(
+                [sys.executable, "-c", program], stdout=subprocess.PIPE, timeout=60
+            )
+        except subprocess.TimeoutExpired as err:
+            if err.stdout:
+                os.kill(int(err.stdout), signal.SIGKILL)
+            pytest.fail("the manager process outlives the killed program")
+        assert result.returncode == -signal.SIGKILL
+        assert result.stdout
+
+    @staticmethod
+    def _share_dict_and_wait(queue):
+        td = TensorDict(a=torch.zeros(2)).set_non_tensor("info", {"k": 1})
+        td.share_memory_()
+        queue.put((mp.active_children()[0].pid, td))
+        time.sleep(60)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no SIGKILL")
+    def test_shared_dict_of_killed_worker(self):
+        # #4005: a manager that holds a dict or a list doesn't end with its
+        # parent, since the process that got it may still read it
+        queue = mp.Queue()
+        worker = mp.Process(target=self._share_dict_and_wait, args=(queue,))
+        worker.start()
+        manager_pid, td = queue.get(timeout=60)
+        try:
+            worker.kill()
+            worker.join()
+            time.sleep(1)
+            assert td["info"] == {"k": 1}
+        finally:
+            os.kill(manager_pid, signal.SIGKILL)
 
 
 class _ClampedMetaData(MetaData[int]):
