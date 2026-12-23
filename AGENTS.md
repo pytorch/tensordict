@@ -78,6 +78,9 @@ when an existing `test/<area>/test_*.py` covers the area — extend it.
   `Returns:` / `Examples:`), following "Writing docstrings" in
   [`CONTRIBUTING.md`](CONTRIBUTING.md), with a runnable `>>>` example for
   every new public class. Cite paper + arXiv link if applicable.
+- `tensordict/.agents/skills/tensordict/SKILL.md` is the guide that users' coding
+  agents read, shipped in the wheel. Update it with any change that makes it
+  untrue; `test_agent_skill` runs its code.
 - No emojis anywhere (code, docs, commits, PRs).
 
 ## Tutorials

@@ -153,6 +153,10 @@ onnx = ["onnx", "onnxscript", "onnxruntime"]
 [tool.setuptools]
 include-package-data = false
 
+[tool.setuptools.package-data]
+# The guide for coding agents, where `uvx library-skills` looks for it
+tensordict = [".agents/skills/tensordict/SKILL.md"]
+
 [tool.setuptools.packages.find]
 # Only the tensordict package: namespace discovery would otherwise pick up any
 # directory in the source root, such as scripts/ or a previous build's build/.
