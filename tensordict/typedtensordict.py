@@ -924,8 +924,8 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
         ``_cache_while_locked`` calls it when it gives self a lock cache.
         Whichever call erases the cache of that tensordict, such as its
         ``unlock_()``, then erases the cache of self too, and takes self off its
-        ``_cache_views``. A wrapper that caches again after its cache alone was
-        erased is there twice until then.
+        ``_cache_views``. Until then, a wrapper whose cache alone is erased is
+        there once more each time that it caches again.
         """
         source = self._source
         while type(source) is not TensorDict and isinstance(source, TypedTensorDict):

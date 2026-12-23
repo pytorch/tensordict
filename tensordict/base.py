@@ -5707,8 +5707,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     refs.discard(ref)
                     view = ref()
                     if view is not None:
-                        # Not through view.__dict__: on CPython 3.12, reading it
-                        # slows down the next use of the view
+                        # Not through view.__dict__: on CPython 3.11 and 3.12,
+                        # reading it slows down the next use of the view
                         object.__setattr__(view, "_cache", None)
 
     def _erase_cache_and_parents(self) -> None:
