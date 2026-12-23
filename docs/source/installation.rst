@@ -190,7 +190,7 @@ commands in the project:
 
 The first one downloads the guide from GitHub, for the agents that you choose.
 The second one links to the guide of the tensordict release that your project
-uses, which must be later than 0.16.0. It needs ``tensordict`` in the
+uses, which must be 0.17 or later. It needs ``tensordict`` in the
 dependencies of your ``pyproject.toml`` and in the environment of the project.
 It adds the guide to ``.agents/skills``, and with ``--claude`` also to
 ``.claude/skills``, the folder that Claude Code reads.
