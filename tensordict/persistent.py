@@ -3494,7 +3494,10 @@ class PersistentTensorDict(
             state["file"] = file
             for name, td in cached:
                 td.file = file.file[name]
-        state.pop("group_name", None)
+        if state.pop("group_name", "/") != "/":
+            # As before pickling: clone(False) opens a filename at the root of the
+            # file, and uses the open group if there is none (#4012)
+            state["filename"] = None
         # Pickles made with TensorDict 0.14 and earlier store the dataset
         # options under "kwargs".
         if "kwargs" in state:

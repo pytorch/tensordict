@@ -3517,6 +3517,45 @@ def test_pickle_nested_missing_group_fails_as_before(tmp_path):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize(
+    "shallow_copy",
+    [
+        lambda td: td.to("cpu"),
+        lambda td: td.copy(),
+        lambda td: td.clone(recurse=False),
+    ],
+    ids=["to", "copy", "clone"],
+)
+def test_pickle_nested_shallow_copy(tmp_path, shallow_copy):
+    # #4012: a shallow copy of an unpickled tensordict read and wrote its nested
+    # tensordicts at the root of the file
+    path = tmp_path / "x.h5"
+    source = TensorDict(
+        a=torch.zeros(3),
+        n=TensorDict(a=torch.ones(3), m=TensorDict(a=torch.full((3,), 2.0))),
+    )
+    td = PersistentTensorDict.from_dict(source, filename=path)
+    td["n"]["m"]  # the nested tensordicts that were read are pickled too
+    for copy in (
+        shallow_copy(pickle.loads(pickle.dumps(td))),
+        shallow_copy(shallow_copy(pickle.loads(pickle.dumps(td)))),
+    ):
+        assert copy["a"].tolist() == [0.0] * 3
+        assert copy["n"]["a"].tolist() == copy["n", "a"].tolist() == [1.0] * 3
+        assert copy["n"]["m"]["a"].tolist() == [2.0] * 3
+    # a nested tensordict that is pickled on its own
+    nested = shallow_copy(pickle.loads(pickle.dumps(td["n"])))
+    assert nested["a"].tolist() == [1.0] * 3
+    assert nested["m"]["a"].tolist() == [2.0] * 3
+    # writes reach the group of the nested tensordict
+    copy["n"].set_("a", torch.full((3,), 3.0))
+    nested["m"].set_("a", torch.full((3,), 4.0))
+    assert td["a"].tolist() == [0.0] * 3
+    assert td["n", "a"].tolist() == [3.0] * 3
+    assert td["n", "m", "a"].tolist() == [4.0] * 3
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_vmap_raises(tmp_path):
     td = PersistentTensorDict.from_dict(
         TensorDict(a=torch.zeros(3, 4), batch_size=[3]), filename=tmp_path / "x.h5"
