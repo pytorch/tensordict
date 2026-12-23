@@ -5603,12 +5603,12 @@ class LazyStackedTensorDict(TensorDictBase):
         ):
             # a read of a lazy stack of tensorclasses holds the members in its
             # tensordict: write it as update_ on the tensorclass does (#3822).
-            # Compiled code is left as is: the check of the members would
-            # guard on their identity.
+            # Code that Dynamo compiles is left as is: the check of the
+            # members would guard on their identity.
             inner = input_dict_or_td._tensordict
             if (
                 isinstance(inner, LazyStackedTensorDict)
-                and not is_compiling()
+                and not is_dynamo_compiling()
                 and _reorders_members(inner.tensordicts, self.tensordicts)
             ):
                 input_dict_or_td = inner

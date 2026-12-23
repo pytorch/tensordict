@@ -4617,23 +4617,29 @@ class TestExport:
         assert out.get_non_tensor("s") == "a string"
 
     @pytest.mark.parametrize(
-        "write",
+        "write,tensorclass_rows",
         [
-            lambda stack: stack.__setitem__([0, 2], stack[[2, 0]]),
-            lambda stack: stack.__setitem__([0, 1, 2], stack[[2, 0, 1]]),
-            lambda stack: stack.__setitem__(slice(1, None), stack[:-1]),
-            lambda stack: stack.update_at_(stack[[2, 0]], [0, 2]),
+            (lambda stack: stack.__setitem__([0, 2], stack[[2, 0]]), False),
+            (lambda stack: stack.__setitem__([0, 1, 2], stack[[2, 0, 1]]), False),
+            (lambda stack: stack.__setitem__(slice(1, None), stack[:-1]), False),
+            (lambda stack: stack.update_at_(stack[[2, 0]], [0, 2]), False),
+            (lambda stack: stack.copy_(stack[[2, 1, 0]]), True),
         ],
-        ids=["swap", "permute", "shift", "update_at_"],
+        ids=["swap", "permute", "shift", "update_at_", "copy_"],
     )
-    def test_export_lazy_stack_write_own_rows(self, write):
+    def test_export_lazy_stack_write_own_rows(self, write, tensorclass_rows):
         # #4009: the exported write read rows that it had already overwritten.
         # Not with strict=True, which cannot trace a list index of a lazy stack
+        class Row(TensorClass):
+            a: torch.Tensor
+
+        row_cls = Row if tensorclass_rows else TensorDict
+
         class Mod(torch.nn.Module):
             def forward(self, x):
-                stack = lazy_stack([TensorDict(a=row.clone()) for row in x.unbind(0)])
+                stack = lazy_stack([row_cls(a=row.clone()) for row in x.unbind(0)])
                 write(stack)
-                return stack["a"]
+                return stack.get("a")
 
         x = torch.arange(3.0).view(3, 1)
         ep = torch.export.export(Mod(), (x,), strict=False)
