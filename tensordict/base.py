@@ -4641,7 +4641,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # weakrefs, and the copy is in no block
             "_last_op_queue",
             "_cache",
-            # weakrefs to the TypedTensorDicts over self, and to self if it is one
+            # weakrefs to the views over self, and to self if it is one
             "_cache_views",
             "_cache_view_ref",
             "__lock_parents_weakrefs",
@@ -5687,7 +5687,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
     # Cache functionality
     # Whether _cache_while_locked calls self._register_cache() when it gives
     # self a lock cache. A view does, which reads its lock from its source and
-    # defines the method: see TypedTensorDict._register_cache
+    # defines the method: see _StateFromSource._register_cache
     _registers_cache = False
     _register_cache: Callable[[], None]
     # A set of weakrefs to the views over self that hold a lock cache, once one did
