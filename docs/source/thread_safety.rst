@@ -13,8 +13,15 @@ Running on free-threaded Python
 
 tensordict runs on the free-threaded builds of CPython 3.14 and 3.15 (3.14t
 and 3.15t), with PyTorch's free-threaded wheels. PyTorch marks its 3.15t
-support as experimental, and :func:`torch.compile` from several threads does
-not work yet
+support as experimental. Each change to tensordict is tested on both builds.
+On 3.14t, most tests also run in four threads at once; most of the others
+change a process-wide setting, which all threads share.
+
+On these builds, call functions compiled with :func:`torch.compile` in the
+main thread only. In another thread, they can crash Python on some of its
+patch releases
+(`pytorch/pytorch#208768 <https://github.com/pytorch/pytorch/issues/208768>`_),
+and PyTorch does not support calls from several threads at the same time
 (`pytorch/pytorch#168042 <https://github.com/pytorch/pytorch/issues/168042>`_).
 
 tensordict is pure Python, and importing it keeps the GIL off. So do numpy,
@@ -68,15 +75,23 @@ object:
   use, and :meth:`~tensordict.TensorDict.share_memory_`,
   :meth:`~tensordict.TensorDict.memmap_`, or
   :meth:`~tensordict.TensorDict.consolidate` while other threads read it.
+  This includes tensordicts that share a sub-tensordict: several threads may
+  lock such tensordicts at the same time, but a lock and an unlock at the same
+  time can leave the shared sub-tensordict writable inside a locked tensordict.
 - :meth:`~tensordict.TensorDict.to_module` on a module that other threads
   call: inside the block, the module uses the new parameters in every
   thread.
 - A mode block entered without ``thread_local=True``: it applies to all
-  threads while it lasts (see :ref:`thread-safety-modes`). :class:`~tensordict.set_printoptions`,
+  threads while it lasts (see :ref:`thread-safety-modes`).
+  :class:`~tensordict.set_printoptions`,
   :class:`~tensordict.set_list_to_stack`,
   :class:`~tensordict.set_capture_non_tensor_stack`, and
   :class:`~tensordict.set_lazy_legacy` have no such argument, and always
   apply to all threads.
+- One mode block object that several threads enter, such as a module-level
+  ``MEAN = set_interaction_type("mean")``: it keeps one previous mode, which
+  each entry overwrites, so an exit can restore the wrong one. Create the block
+  in each thread instead: ``with set_interaction_type("mean"):``.
 - :func:`torch.compile` from several threads, which PyTorch does not support.
 
 .. _thread-safety-modes:
@@ -146,8 +161,17 @@ both calls return
   :class:`~tensordict.nn.set_skip_existing` block can leave the mode on, so
   that later module calls return the stored outputs instead of running.
 - While a probabilistic module samples with ``generator=``, other threads
-  that draw random numbers draw from that generator instead of the global
-  one.
+  that draw random numbers draw from that generator, and advance it, instead
+  of the global one. Two threads that sample with ``generator=`` at the same
+  time can draw from each other's generator or from the global one, and can
+  leave each generator, and the global one, in another's state.
+- :meth:`~tensordict.TensorDict.from_modules` turns the deprecated lazy legacy
+  mode off during the call, and :meth:`~tensordict.TensorDict.map` with
+  ``chunksize=0`` turns off the deprecated capture of non-tensor stacks. If you
+  turned one of these modes on, other threads read it as off during the call,
+  calls that overlap can leave it off, and two
+  :meth:`~tensordict.TensorDict.from_modules` calls at the same time can raise
+  an ``IndexError``.
 - :meth:`~tensordict.TensorDict.from_zarr` and
   :meth:`~tensordict.TensorDict.to_zarr` turn off all warnings in all
   threads for part of the call, except on free-threaded Python, where
