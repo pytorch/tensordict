@@ -32,7 +32,7 @@ from tensordict.utils import (
     _unravel_key_to_tuple,
     _user_stacklevel,
 )
-from torch.compiler import is_compiling
+from torch.compiler import is_compiling, is_dynamo_compiling
 
 try:
     # Python 3.11+ (PEP 655)
@@ -615,6 +615,30 @@ _HOLDS_LOCK = "_source_holds_lock"
 _SOURCE_MAY_CHANGE = object()
 
 
+class _ViewRef(weakref.ref):
+    """A weakref to a tensordict, which has no hash: it hashes and compares by its own identity."""
+
+    __slots__ = ()
+    __hash__ = object.__hash__
+    __eq__ = object.__eq__
+
+
+class _CacheViews:
+    """The views over a tensordict that hold a lock cache: ``refs``, a set of ``_ViewRef``.
+
+    An object around the set, not the set itself: torch.compile reads the
+    values in the ``__dict__`` of a tensordict, and cannot hash a ``_ViewRef``.
+    """
+
+    __slots__ = ("refs", "discard")
+
+    def __init__(self):
+        self.refs = set()
+        # The callback of each _ViewRef: it takes a freed view off the set. A
+        # method of the set, so it runs no Python code and cannot raise
+        self.discard = self.refs.discard
+
+
 class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDictMeta):
     """A :class:`~tensordict.TensorDictBase` subclass whose fields are declared as class annotations.
 
@@ -837,45 +861,6 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
             self[name] = value
             return
         object.__setattr__(self, name, value)
-        if name == "_cache" and value is not None:
-            # Once self is listed, this makes one call, id(): the __mro__ test
-            # is isinstance() without the two calls of the ABC check
-            source = self._source
-            while TypedTensorDict in type(source).__mro__:
-                source = source._source
-            key = id(self)
-            d = source.__dict__
-            if "_cache_views" not in d or key not in d["_cache_views"]:
-                self._register_cache(source, key)
-
-    def _register_cache(self, source: TensorDictBase, key: int) -> None:
-        """Lists self on ``source``, the tensordict at the bottom of its chain of wrappers.
-
-        ``__setattr__`` calls it when ``_cache_while_locked`` first gives self
-        a lock cache. Whichever call erases the cache of ``source``, such as
-        its ``unlock_()``, then erases the cache of self too (#3931). The list
-        maps ``key``, which is ``id(self)``, to a weakref, and the weakref's
-        callback drops that entry.
-        """
-        d = source.__dict__
-        if "_cache_views" not in d:
-            # setdefault: of two threads, each lists its view in the same one
-            d.setdefault("_cache_views", {})
-        views = d["_cache_views"]
-        # The callback reaches the list through a weakref to the source, so
-        # that the list and its weakrefs make no reference cycle
-        source_ref = weakref.ref(source)
-
-        def drop(ref):
-            source = source_ref()
-            if source is None:
-                return
-            views = source.__dict__.get("_cache_views")
-            # Not a newer entry of the same id
-            if views is not None and views.get(key) is ref:
-                views.pop(key, None)
-
-        views[key] = weakref.ref(self, drop)
 
     # ------------------------------------------------------------------
     # Properties (delegated to _source)
@@ -920,11 +905,36 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
     @_as_context_manager("is_locked")
     def unlock_(self, *args, **kwargs):
         self._source.unlock_(*args, **kwargs)
-        self._erase_cache()
+        # The source's unlock_ erased the cache of self too, except in compiled
+        # code, which would guard on the cache here
+        if is_dynamo_compiling() or self._cache is not None:
+            self._erase_cache()
         return self
 
     def _erase_cache(self):
         self._cache = None
+
+    # Override: self reads its lock from its source, so whatever unlocks the
+    # source must erase the lock cache of self (#3931).
+    _registers_cache = True
+
+    def _register_cache(self) -> None:
+        """Registers self with the tensordict at the bottom of its chain of wrappers.
+
+        ``_cache_while_locked`` calls it when it gives self a lock cache.
+        Whichever call erases the cache of that tensordict, such as its
+        ``unlock_()``, then erases the cache of self too, and takes self off its
+        ``_cache_views``. A wrapper that caches again after its cache alone was
+        erased is there twice until then.
+        """
+        source = self._source
+        while type(source) is not TensorDict and isinstance(source, TypedTensorDict):
+            source = source._source
+        views = source._cache_views
+        if views is None:
+            # setdefault: two threads register their views with the same object
+            views = source.__dict__.setdefault("_cache_views", _CacheViews())
+        views.refs.add(_ViewRef(self, views.discard))
 
     def _decide_holds_lock(self) -> bool:
         """Returns :func:`_source_holds_lock` of the source, and keeps it where it cannot change.

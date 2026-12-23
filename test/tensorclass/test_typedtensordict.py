@@ -1210,6 +1210,24 @@ class TestTensorDictOps:
             assert (m2.flatten_keys()["x"] == value).all()
             locker.unlock_()
 
+    def test_cache_erased_for_each_wrapper(self):
+        # #3931: the unlock of a source erases the cache of every wrapper over
+        # it, also when some were freed and others built while it was locked
+        src = TensorDict(x=torch.zeros(3), batch_size=[3])
+        wrappers = [_LockMember.from_tensordict(src) for _ in range(3)]
+        for value in (1.0, 2.0):
+            src.lock_()
+            for m in wrappers:
+                m.detach()
+            del m, wrappers[0]
+            wrappers.append(_LockMember.from_tensordict(src))
+            wrappers[-1].detach()
+            src.unlock_()
+            src.set("x", torch.full((3,), value))
+            src.lock_()
+            assert all((m.detach()["x"] == value).all() for m in wrappers)
+            src.unlock_()
+
     def test_cache_erase_frees_results(self):
         # #3931: the unlock of the source erases the cache of a wrapper over
         # it; neither keeps the results of the other alive

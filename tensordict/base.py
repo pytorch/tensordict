@@ -5683,20 +5683,31 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
     # Alias for movedim (matching torch.moveaxis)
 
     # Cache functionality
+    # Whether self registers its lock cache with the tensordict that erases it,
+    # as a view does: see TypedTensorDict._register_cache
+    _registers_cache = False
+    # The views over self that hold a lock cache: a _CacheViews, once one did
+    _cache_views = None
+
     def _erase_cache(self):
         self._cache = None
         # The views over self keep a cache of their own: erase it too, also
         # when another call than theirs unlocks self (#3931). Eager only:
-        # Dynamo would guard on each weakref and view, and recompile for
-        # every source; compiled reads skip the cache.
+        # Dynamo cannot hash the weakrefs, which would break the graph, and
+        # compiled reads skip the cache.
         # A literal key: a module constant adds a guard to every compiled unlock
         if "_cache_views" in self.__dict__ and not is_dynamo_compiling():
-            # A snapshot: the weakrefs' callbacks drop entries
-            for ref in list(self.__dict__["_cache_views"].values()):
-                view = ref()
-                # As TypedTensorDict._erase_cache, without its two calls
-                if view is not None and view._cache is not None:
-                    view.__dict__["_cache"] = None
+            refs = self._cache_views.refs
+            if refs:
+                # A snapshot: other threads may register views meanwhile
+                for ref in [*refs]:
+                    # Before the erase: a view that caches again registers again
+                    refs.discard(ref)
+                    view = ref()
+                    if view is not None:
+                        # Not through view.__dict__: on CPython 3.12, reading it
+                        # slows down the next use of the view
+                        object.__setattr__(view, "_cache", None)
 
     def _erase_cache_and_parents(self) -> None:
         """Erases the lock cache of this tensordict and of the locked tensordicts that hold it.
