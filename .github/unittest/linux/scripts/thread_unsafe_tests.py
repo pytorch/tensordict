@@ -260,6 +260,10 @@ _TD_BUILDERS = ("squeezed_td", "unsqueezed_td", "permute_td")
 _FORK_CALL = re.compile(r"\b(os\.fork|_run_in_fork_while_held)\(")
 # A test that assigns a module-level global, which every thread shares
 _GLOBAL_STATEMENT = re.compile(r"(?m)^\s+global\s+\w")
+# A test that compiles: Dynamo hooks frame evaluation for the whole process, and
+# without the GIL, a compiled call that ends in one thread can remove the hook
+# while a call that starts in another thread needs it
+_COMPILE_CALL = re.compile(r"\btorch\.compile\(")
 _setter_reasons = {}
 
 
@@ -286,6 +290,8 @@ def _setter_reason(function):
             )
         if reason is None and _GLOBAL_STATEMENT.search(source):
             reason = "assigns a module-level global, which every thread shares"
+        if reason is None and _COMPILE_CALL.search(source):
+            reason = "calls torch.compile, which is not thread-safe without the GIL"
         _setter_reasons[function] = reason
     return _setter_reasons[function]
 
