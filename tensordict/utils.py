@@ -1053,6 +1053,8 @@ def _cache_while_locked(fun):
         cache = _self._cache
         if cache is None:
             cache = _self._cache = defaultdict(dict)
+            if _self._registers_cache:
+                _self._register_cache()
         cache = cache[fun.__name__]
         key = _make_cache_key(args, kwargs)
         if key not in cache:

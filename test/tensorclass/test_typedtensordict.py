@@ -15,9 +15,11 @@ try:
 except ImportError:
     from typing_extensions import NotRequired
 
+import gc
 import pickle
 import tempfile
 import warnings
+import weakref
 
 import pytest
 import torch
@@ -1116,6 +1118,134 @@ class TestTensorDictOps:
                 warnings.simplefilter("error")
                 m.rename_key_("x", "z")
             assert list(h5.keys()) == ["z"]
+
+    @pytest.mark.parametrize(
+        "route", ["src", "m1", "parent", "nested", "chain", "lazy"]
+    )
+    def test_cache_erased_when_source_unlocked_elsewhere(self, route):
+        # #3931: a wrapper kept the results it cached while its source was
+        # locked when another call unlocked the source, and returned them
+        # after a write once the source was locked again
+        def member():
+            return TensorDict(x=torch.zeros(3), batch_size=[3])
+
+        if route == "lazy":
+            src = lazy_stack(list(member().unbind(0)))
+        else:
+            src = member()
+        m1 = _LockMember.from_tensordict(src)
+        m2 = _LockMember.from_tensordict(src)
+        locker = {"m1": m1, "parent": TensorDict(m=m1, batch_size=[3])}.get(route, src)
+        if route == "nested":
+            locker = TensorDict(n=src, batch_size=[3])
+            m2 = _LockMember.from_tensordict(locker["n"])
+        elif route == "chain":
+            m2 = _LockMember.from_tensordict(_LockMember.from_tensordict(src))
+        for value in (1.0, 2.0):
+            locker.lock_()
+            assert m2.is_locked
+            m2.detach()
+            m2.flatten_keys()
+            locker.unlock_()
+            m2.set("x", torch.full((3,), value))
+            locker.lock_()
+            assert (m2.detach()["x"] == value).all()
+            assert (m2.flatten_keys()["x"] == value).all()
+            locker.unlock_()
+
+    def test_cache_erased_for_each_wrapper(self):
+        # #3931: the unlock of a source erases the cache of every wrapper over
+        # it, also when some were freed and others built while it was locked
+        src = TensorDict(x=torch.zeros(3), batch_size=[3])
+        wrappers = [_LockMember.from_tensordict(src) for _ in range(3)]
+        for value in (1.0, 2.0):
+            src.lock_()
+            for m in wrappers:
+                m.detach()
+            del m, wrappers[0]
+            wrappers.append(_LockMember.from_tensordict(src))
+            wrappers[-1].detach()
+            src.unlock_()
+            src.set("x", torch.full((3,), value))
+            src.lock_()
+            assert all((m.detach()["x"] == value).all() for m in wrappers)
+            src.unlock_()
+
+    def test_cache_erase_frees_results(self):
+        # #3931: the unlock of the source erases the cache of a wrapper over
+        # it; neither keeps the results of the other alive
+        src = TensorDict(x=torch.zeros(3), batch_size=[3]).lock_()
+        m = _LockMember.from_tensordict(src)
+        src_leaf = weakref.ref(src.detach()["x"])
+        m_leaf = weakref.ref(m.detach()["x"])
+        assert src.detach()["x"] is src_leaf()
+        assert m.detach()["x"] is m_leaf()
+        src.unlock_()
+        src.set("x", torch.ones(3))
+        gc.collect()
+        assert src_leaf() is None
+        assert m_leaf() is None
+
+        src.lock_()
+        m = _LockMember.from_tensordict(src)
+        m_leaf = weakref.ref(m.detach()["x"])
+        assert m.detach()["x"] is m_leaf()
+        del m
+        gc.collect()
+        assert m_leaf() is None
+
+    @pytest.mark.parametrize("route", ["tensorclass", "load_state_dict"])
+    def test_cache_registered_once(self, route):
+        # #3931: a wrapper registers with its source each time it caches again.
+        # Here only its own cache is erased in between, and the source must not
+        # collect one more weakref to it per round
+        if route == "tensorclass":
+
+            @tensorclass
+            class Source:
+                x: Tensor
+
+            m = _LockMember.from_tensordict(Source(x=torch.zeros(3), batch_size=[3]))
+
+            def step():
+                m.lock_()
+                m.detach()
+                m.unlock_()
+
+        else:
+            m = _LockMember(x=torch.nn.Parameter(torch.zeros(3)), batch_size=[3])
+            module = torch.nn.Module()
+            module.params = TensorDictParams(TensorDict(m=m, batch_size=[3]), lock=True)
+            state = {k: v.clone() for k, v in module.state_dict().items()}
+            assert module.params["m"] is m and m.is_locked
+
+            def step():
+                m.detach()
+                module.load_state_dict(state, assign=True)
+
+        counts = []
+        for _ in range(6):
+            step()
+            counts.append(weakref.getweakrefcount(m))
+        assert counts[-1] == counts[1]
+
+    def test_cache_kept_apart_from_source(self):
+        # #3931: a wrapper keeps its own cache, apart from its source's and
+        # from another wrapper's, and returns the same result while locked
+        src = TensorDict(x=torch.zeros(3), batch_size=[3]).lock_()
+        m1 = _LockMember.from_tensordict(src)
+        m2 = _LockMember.from_tensordict(src)
+        keys = src._sorted_keys()
+        keys1 = m1._sorted_keys()
+        keys2 = m2._sorted_keys()
+        assert keys1 is not keys and keys2 is not keys and keys1 is not keys2
+        assert src._sorted_keys() is keys
+        assert m1._sorted_keys() is keys1
+        assert m2._sorted_keys() is keys2
+        assert type(m1.detach()) is _LockMember
+        assert type(src.detach()) is TensorDict
+        pickle.loads(pickle.dumps(src))
+        pickle.loads(pickle.dumps(m1))
 
 
 # ---------------------------------------------------------------------------

@@ -6237,6 +6237,57 @@ class TestGuardCount:
                 assert td.is_locked
         assert cnt.frame_count == 1
 
+    @pytest.mark.parametrize("route", ["source", "wrapper", "other_wrapper"])
+    def test_unlock_source_with_cached_typed_wrapper(self, route):
+        # #3931: a source lists the TypedTensorDicts that cache over it, and
+        # erasing its cache erases theirs. A compiled unlock_() skips the list,
+        # whose weakrefs would break the graph
+        def fn(td):
+            return td.unlock_()["a"] + 1
+
+        torch._dynamo.reset()
+        cnt = CompileCounterWithBackend("eager")
+        compiled = torch.compile(fn, backend=cnt, fullgraph=True)
+        for _ in range(3):
+            src = TensorDict(a=torch.zeros(3), b=torch.zeros(3), batch_size=[3])
+            m1 = _TTDState.from_tensordict(src)
+            m2 = _TTDState.from_tensordict(src)
+            src.lock_()
+            m2.detach()
+            arg = {"source": src, "wrapper": m2, "other_wrapper": m1}[route]
+            assert (compiled(arg) == 1).all()
+            assert not src.is_locked
+        assert cnt.frame_count == 1
+
+    def test_unlock_mixed_cached_typed_wrappers(self):
+        # #3931: a compiled unlock_() must not compile again for each mix of
+        # nested tensordicts that a TypedTensorDict has cached over or not.
+        # torch 2.11 does that for their own lock caches too, so compare with those
+        def fn(td):
+            return td.unlock_()["n0", "a"] + 1
+
+        def frame_count(typed):
+            torch._dynamo.reset()
+            cnt = CompileCounterWithBackend("eager")
+            compiled = torch.compile(fn, backend=cnt, fullgraph=True)
+            for mix in ((True, True), (True, False), (False, True), (False, False)):
+                td = TensorDict(
+                    {
+                        f"n{i}": TensorDict(a=torch.zeros(3), b=torch.zeros(3))
+                        for i in range(2)
+                    }
+                ).lock_()
+                readers = [td["n0"], td["n1"]]
+                if typed:
+                    readers = [_TTDState.from_tensordict(n) for n in readers]
+                for reader, cached in zip(readers, mix):
+                    if cached:
+                        reader.detach()
+                assert (compiled(td) == 1).all()
+            return cnt.frame_count
+
+        assert frame_count(typed=True) <= frame_count(typed=False)
+
     def test_getitem_str_key_guards(self):
         """``td["k"]`` guards little more than reading the entry from the dict."""
 
