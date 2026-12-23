@@ -1303,6 +1303,26 @@ def test_memmap_future_frees_source(tmp_path):
     assert (future.result() == _key_order_td()).all()
 
 
+@pytest.mark.parametrize("method", ["memmap", "memmap_", "memmap_like"])
+def test_memmap_future_result_after_chdir(method, monkeypatch, tmp_path):
+    # #4018: after a change of the working directory, result() raised, or marked
+    # the save at the same relative path there as complete, and not its own
+    def stack(n):
+        return LazyStackedTensorDict(*[TensorDict(a=torch.tensor(i)) for i in range(n)])
+
+    here, there = tmp_path / "here", tmp_path / "there"
+    for folder in (here, there):
+        stack(3).memmap(folder / "td")
+    metadata = (there / "td" / "meta.json").read_bytes()
+    monkeypatch.chdir(here)
+    future = getattr(stack(2), method)("td", num_threads=2, return_early=True)
+    concurrent.futures.wait(future.futures)
+    monkeypatch.chdir(there)
+    assert len(future.result().tensordicts) == 2
+    assert len(TensorDict.load_memmap(here / "td").tensordicts) == 2
+    assert (there / "td" / "meta.json").read_bytes() == metadata
+
+
 # #3909: with num_threads > 1, memmap() and memmap_like() returned the keys in
 # the order in which the threads had written the leaves
 @pytest.mark.parametrize("method", ["memmap", "memmap_like"])
