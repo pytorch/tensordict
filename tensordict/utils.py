@@ -5093,14 +5093,6 @@ class _ModeManager(_ContextManager):
 
         Returns what :meth:`exit_block` needs: the previous mode and a token.
         """
-        if is_dynamo_compiling():
-            # Compiled code sets the process-wide mode, as before. Only .set()
-            # gets here, and the mode stays set, which the record leaves out:
-            # no thread gets a warning for this mode from now on
-            prev = self.get_mode()
-            self.set_mode(mode)
-            self._gave_up = True
-            return prev, None
         local = self._local
         if self._has_thread_modes and local.mode is not _UNSET_MODE:
             # Inside a thread_local block, the block stays in the thread

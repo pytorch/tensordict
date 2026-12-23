@@ -257,13 +257,16 @@ class set_interaction_type(_DecoratorContextManager):
                 raise ValueError(f"{type} is not a valid InteractionType")
         self.type = type
         self.thread_local = thread_local
-        # Set here, so that compiled code reads no class attribute
         self._block: Any = None
 
     # The tokens of the open blocks of this instance, as a linked stack
     _block: Any = None
     # The token of the last entry of a thread_local=False block
     _last_token: Any = None
+    # Whether compiled code entered this instance, and no exit followed. Such an
+    # entry leaves _block alone: compiled code that reads it would depend on
+    # whether the instance is open, and compile again for each entry left open
+    _entered_compiled: bool = False
 
     def clone(self) -> set_interaction_type:
         # override this method if your children class takes __init__ parameters
@@ -299,27 +302,30 @@ class set_interaction_type(_DecoratorContextManager):
             # Compiled code sets the process-wide mode, as before
             self.prev = _interaction_type.get_mode()
             _interaction_type.set_mode(self.type)
-            block = None
+            self._entered_compiled = True
+            return
+        if self._block is not None:
+            # Entered again while open: its exits restore the prev of its
+            # last entry, which the record of 0.18 does not follow, so no
+            # thread gets a warning for this mode from now on
+            _interaction_type._local.warned = True
+            _interaction_type._gave_up = True
+        if self.thread_local is None:
+            self.prev, block = _interaction_type.enter_default(self.type)
         else:
-            if self._block is not None:
-                # Entered again while open: its exits restore the prev of its
-                # last entry, which the record of 0.18 does not follow, so no
-                # thread gets a warning for this mode from now on
-                _interaction_type._local.warned = True
-                _interaction_type._gave_up = True
-            if self.thread_local is None:
-                self.prev, block = _interaction_type.enter_default(self.type)
-            else:
-                self.prev, block = _interaction_type.enter_block(self.type)
-                self._last_token = block
+            self.prev, block = _interaction_type.enter_block(self.type)
+            self._last_token = block
         # One token per open block, so that an instance nested in itself
         # closes both
         self._block = (block, self._block)
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        if self._entered_compiled and (is_dynamo_compiling() or self._block is None):
+            self._entered_compiled = False
+            _interaction_type.set_mode(self.prev)
+            return
         block = self._block
-        # A cell of the common case is a list: compare with tuple, which compiled
-        # code reads already, so that it gets no guard on another builtin
+        # A cell of the common case is a list; other tokens are in a tuple
         if block is not None and block.__class__ is not tuple:
             # The common case of _ModeManager.exit_default, inlined
             manager = _interaction_type
