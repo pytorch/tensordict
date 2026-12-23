@@ -55,6 +55,7 @@ from tensordict.nn import (
     ProbabilisticTensorDictSequential as ProbSeq,
     set_composite_lp_aggregate,
     set_interaction_type,
+    set_skip_existing,
     TensorDictModule,
     TensorDictModule as Mod,
     TensorDictSequential as Seq,
@@ -64,7 +65,7 @@ from tensordict.nn.functional_modules import (
     PYTREE_REGISTERED_TDS,
 )
 from tensordict.nn.probabilistic import _interaction_type
-from tensordict.nn.utils import _composite_lp_aggregate
+from tensordict.nn.utils import _composite_lp_aggregate, _skip_existing
 from tensordict.store._utils import _prepare_indexed_value
 from tensordict.tensorclass import TensorClass
 from tensordict.utils import (
@@ -5769,6 +5770,49 @@ class TestGuardCount:
         finally:
             _composite_lp_aggregate.set_mode(before)
         assert counter.frame_count <= 2
+
+    @pytest.mark.parametrize("thread_local", [None, False])
+    @pytest.mark.parametrize(
+        "switch, manager, mode",
+        [
+            (set_interaction_type, _interaction_type, "mean"),
+            (set_skip_existing, _skip_existing, False),
+            (set_composite_lp_aggregate, _composite_lp_aggregate, True),
+        ],
+        ids=["interaction_type", "skip_existing", "composite_lp_aggregate"],
+    )
+    def test_block_ended_by_compiled_code_compiles_twice(
+        self, monkeypatch, switch, manager, mode, thread_local
+    ):
+        # A compiled function that ends a block which eager code entered compiles
+        # for the mode that the first call brings back and for the one of the
+        # blocks around it, not for each number of these blocks (which hit the
+        # recompile limit)
+        monkeypatch.setattr(manager, "_gave_up", False)
+        monkeypatch.setattr(manager, "_open_default", [])
+        monkeypatch.setattr(manager._local, "stack", [])
+        before = manager._mode
+        block = switch(mode, thread_local=thread_local)
+        around = [switch(mode) for _ in range(10)]
+
+        def fn(x):
+            block.__exit__(None, None, None)
+            return x + 1
+
+        counter = CompileCounterWithBackend("eager")
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        try:
+            for other in around:
+                block.__enter__()
+                compiled(torch.zeros(3))
+                other.__enter__()
+            for other in reversed(around):
+                other.__exit__(None, None, None)
+            assert manager._mode is before
+        finally:
+            manager.set_mode(before)
+        assert counter.frame_count <= 2
+        assert not manager._open_default
 
     @pytest.mark.parametrize("tensor_only", [False, True])
     def test_tc_construction_eager_and_compiled(self, tensor_only):

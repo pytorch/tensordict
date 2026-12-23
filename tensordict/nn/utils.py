@@ -346,18 +346,18 @@ class set_skip_existing(_DecoratorContextManager):
         self.in_key_attr = in_key_attr
         self.out_key_attr = out_key_attr
         self.thread_local = thread_local
-        self._block: Any = None
+        self._entered_compiled = False
         self._called = False
 
-    # The default block that eager code holds open with this instance, if any: its
-    # cell, or a mark (see _IN_THREAD). Threads can share an instance, so read it
-    # once per call.
+    # The default block that eager code entered last with this instance, while it is
+    # open: its cell, or a mark (see _IN_THREAD). Threads can share an instance, so
+    # read it once per call.
     _block: Any = None
     # What a thread_local=False entry keeps for the exits: see enter_block
     _token: Any = None
-    # Whether compiled code entered this instance, and no exit followed. Such an
-    # entry leaves _block alone: compiled code that reads it would depend on
-    # whether the instance is open, and compile again when that changes
+    # Whether compiled code entered this instance, and no exit followed. Compiled
+    # code reads neither _block nor _token: it would compile again whenever eager
+    # code opens or closes a block
     _entered_compiled: bool = False
 
     def clone(self) -> set_skip_existing:
@@ -407,7 +407,7 @@ class set_skip_existing(_DecoratorContextManager):
                 raise RuntimeError("skip_existing is not compatible with TorchDynamo.")
             eager = True
         else:
-            eager = mode is not None and not is_compiling()
+            eager = mode is not None and not is_dynamo_compiling()
         if self.thread_local:
             self.prev = manager.get_thread_mode()
         elif eager:
@@ -415,8 +415,6 @@ class set_skip_existing(_DecoratorContextManager):
                 self.prev, self._token = manager.enter_block(mode)
                 return
             # As in set_interaction_type
-            if self._block is not None:
-                manager.give_up()
             if not manager._has_thread_modes or manager._local.mode is _UNSET_MODE:
                 self.prev = manager._mode
                 stack = manager._local.stack
@@ -436,12 +434,10 @@ class set_skip_existing(_DecoratorContextManager):
             self.prev = manager.get_mode()
             if mode is None and not self._called:
                 pass  # raises below, and leaves no block open, as on main
-            elif is_compiling():
+            elif is_dynamo_compiling():
                 self._entered_compiled = True
             elif self.thread_local is None:
                 # A function decorated with set_skip_existing(None)
-                if self._block is not None:
-                    manager.give_up()
                 if manager._has_thread_modes and manager._local.mode is not _UNSET_MODE:
                     self._block = _IN_THREAD
                 else:
@@ -466,7 +462,7 @@ class set_skip_existing(_DecoratorContextManager):
                 f"It seems you are using {type(self).__name__} as a context manager with ``None`` input. "
                 f"This behaviour is not allowed."
             )
-        elif self.thread_local and not is_compiling():
+        elif self.thread_local and not is_dynamo_compiling():
             if self.prev is _UNSET_MODE and manager._local.stack:
                 # A thread_local block that writes no mode, entered while this
                 # thread's default blocks are open: in 0.18 it saves their
@@ -475,11 +471,13 @@ class set_skip_existing(_DecoratorContextManager):
                 manager.give_up()
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
-        if self._entered_compiled and (is_compiling() or self._block is None):
-            self._entered_compiled = False
-            _skip_existing.set_mode(self.prev)
-            return
         prev = self.prev
+        if self.thread_local:
+            _skip_existing.set_thread_mode(prev)
+            return
+        if is_dynamo_compiling():
+            _skip_existing.exit_compiled(self, prev)
+            return
         block = self._block
         if block.__class__ is list:
             manager = _skip_existing
@@ -499,8 +497,10 @@ class set_skip_existing(_DecoratorContextManager):
                 manager._local.mode = prev
             else:
                 manager._mode = prev
-        elif self.thread_local:
-            _skip_existing.set_thread_mode(prev)
+        elif block is None and self._entered_compiled:
+            # Compiled code entered the block, and kept no record of it
+            self._entered_compiled = False
+            _ContextManager.set_mode(_skip_existing, prev)
         elif self.thread_local is not None:
             _skip_existing.exit_block(prev, self._token)
         else:
@@ -793,17 +793,17 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
         super().__init__()
         self.mode = mode
         self.thread_local = thread_local
-        self._block: Any = None
+        self._entered_compiled = False
 
-    # The default block that eager code holds open with this instance, if any: its
-    # cell, or a mark (see _IN_THREAD). Threads can share an instance, so read it
-    # once per call.
+    # The default block that eager code entered last with this instance, while it is
+    # open: its cell, or a mark (see _IN_THREAD). Threads can share an instance, so
+    # read it once per call.
     _block: Any = None
     # What a thread_local=False entry keeps for the exits: see enter_block
     _token: Any = None
-    # Whether compiled code entered this instance, and no exit followed. Such an
-    # entry leaves _block alone: compiled code that reads it would depend on
-    # whether the instance is open, and compile again when that changes
+    # Whether compiled code entered this instance, and no exit followed. Compiled
+    # code reads neither _block nor _token: it would compile again whenever eager
+    # code opens or closes a block
     _entered_compiled: bool = False
 
     def clone(self) -> set_composite_lp_aggregate:
@@ -813,10 +813,6 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
     def __enter__(self) -> None:
         if self.thread_local is None and not is_dynamo_compiling():
             manager = _composite_lp_aggregate
-            if self._block is not None:
-                # Open already: its exits restore the prev of its last entry,
-                # which the record of 0.18 does not follow
-                manager.give_up()
             if not manager._has_thread_modes or manager._local.mode is _UNSET_MODE:
                 mode = self.mode
                 self.prev = manager._mode
@@ -846,11 +842,13 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
             self.prev, self._token = _composite_lp_aggregate.enter_block(self.mode)
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
-        if self._entered_compiled and (is_dynamo_compiling() or self._block is None):
-            self._entered_compiled = False
-            _composite_lp_aggregate.set_mode(self.prev)
-            return
         prev = self.prev
+        if self.thread_local:
+            _composite_lp_aggregate.set_thread_mode(prev)
+            return
+        if is_dynamo_compiling():
+            _composite_lp_aggregate.exit_compiled(self, prev)
+            return
         block = self._block
         if block.__class__ is list:
             manager = _composite_lp_aggregate
@@ -870,8 +868,10 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
                 manager._local.mode = prev
             else:
                 manager._mode = prev
-        elif self.thread_local:
-            _composite_lp_aggregate.set_thread_mode(prev)
+        elif block is None and self._entered_compiled:
+            # Compiled code entered the block, and kept no record of it
+            self._entered_compiled = False
+            _ContextManager.set_mode(_composite_lp_aggregate, prev)
         elif self.thread_local is None and block is not _PROCESS_WIDE:
             self._block = None
             _composite_lp_aggregate.exit_in_thread(prev)
@@ -892,14 +892,11 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
         elif is_dynamo_compiling():
             # The mode stays set, and compiled code keeps no record of the mode
             # of 0.18: no thread gets a warning for this mode from now on
-            self.__enter__()
             _composite_lp_aggregate._gave_up = True
+            self.__enter__()
         else:
             # As a thread_local=False block that stays open: __exit__ and
             # unset() restore the mode, as after __enter__
-            if self._block is not None and self._block is not _PROCESS_WIDE:
-                # Open already, as in __enter__
-                _composite_lp_aggregate.give_up()
             self.prev, self._token = _composite_lp_aggregate.enter_block(self.mode)
             self._block = _PROCESS_WIDE
 

@@ -1533,6 +1533,21 @@ class TestInteractionType:
         assert len(_interaction_type._open_default) <= _MAX_OPEN_BLOCKS
 
     @pytest.mark.usefixtures("_isolated_modes")
+    def test_blocks_left_open_by_ended_threads_stay_bounded(self, monkeypatch):
+        # A thread for each task, which enters a block and never leaves it
+        monkeypatch.setattr(tensordict.utils, "_MAX_OPEN_BLOCKS", 10)
+        before = _interaction_type._mode
+        try:
+            for _ in range(30):
+                thread = threading.Thread(target=set_interaction_type("mean").__enter__)
+                thread.start()
+                thread.join(10)
+            assert _interaction_type._mode is InteractionType.MEAN
+        finally:
+            _interaction_type.set_mode(before)
+        assert len(_interaction_type._open_default) <= 10
+
+    @pytest.mark.usefixtures("_isolated_modes")
     def test_skip_existing_none_block_outlives_default_block_threads(self):
         # A set_skip_existing(None) block, which keeps the mode, entered inside
         # a default block that ends first
@@ -1829,6 +1844,93 @@ print("done")
             assert not owner.is_alive()
         finally:
             default.unset()
+
+    # switch, reader, the mode of a program without blocks, a block's mode, the
+    # value it reads, and a mode for a block that compiled code can enter
+    _COMPILED = [
+        (
+            set_interaction_type,
+            interaction_type,
+            None,
+            "random",
+            InteractionType.RANDOM,
+            "mean",
+        ),
+        (set_skip_existing, skip_existing, False, True, True, False),
+        (set_composite_lp_aggregate, composite_lp_aggregate, False, True, True, False),
+    ]
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, base, mode, value, inner", _COMPILED)
+    def test_eager_exit_of_block_that_compiled_code_entered_threads(
+        self, switch, read, base, mode, value, inner
+    ):
+        # Compiled code enters a block while another thread holds one, and eager
+        # code ends it: the other thread's mode is back, and a new thread, which
+        # reads its own mode in 0.18, gets the warning. When that block has ended
+        # too, a block with the first mode gives no warning.
+        block = switch(inner)
+
+        def fn(x):
+            block.__enter__()
+            return x + 1
+
+        for held, expected in ((mode, (value, 1)), (base, (base, 0))):
+            owner, release, _ = self._hold_block_in_thread(switch(held), read)
+            try:
+                if held is mode:
+                    torch.compile(fn, backend="eager", fullgraph=True)(torch.zeros(3))
+                    block.__exit__(None, None, None)
+                assert self._read_in_thread(read) == expected
+            finally:
+                release.set()
+                owner.join(10)
+            assert not owner.is_alive()
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("state", ["newest", "not_newest", "gave_up"])
+    @pytest.mark.parametrize("thread_local", [None, False])
+    @pytest.mark.parametrize("switch, read, base, mode, value, inner", _COMPILED)
+    def test_compiled_exit_of_block_that_eager_code_entered_threads(
+        self, monkeypatch, switch, read, base, mode, value, inner, thread_local, state
+    ):
+        # Compiled code that ends a block which eager code entered: the block is
+        # the thread's newest or not, or this mode's warnings stopped before. The
+        # record of 0.18 stays as the entry made it, so no thread gets a warning
+        # for this mode any more, and later blocks are not counted. In the test's
+        # own thread: Python without the GIL can crash where compiled code runs in
+        # another one.
+        manager = self._MANAGERS[switch]
+        monkeypatch.setattr(manager._local, "warned", False)
+        before = manager._mode
+        block = switch(mode, thread_local=thread_local)
+        other = switch(mode)
+
+        def fn(x):
+            block.__exit__(None, None, None)
+            return x + 1
+
+        if state == "gave_up":
+            with other:
+                pass
+            other.__exit__(None, None, None)
+        block.__enter__()
+        if state == "not_newest":
+            other.__enter__()
+        torch.compile(fn, backend="eager", fullgraph=True)(torch.zeros(3))
+        owner, release, _ = self._hold_block_in_thread(switch(base), read)
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                assert read() == base
+            assert not caught
+            assert self._read_in_thread(read) == (base, 0)
+        finally:
+            release.set()
+            owner.join(10)
+            manager.set_mode(before)
+        assert not owner.is_alive()
+        assert not manager._open_default
 
     @pytest.mark.usefixtures("_isolated_modes")
     @pytest.mark.parametrize("leave", ["open", "close"])

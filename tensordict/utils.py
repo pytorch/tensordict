@@ -4719,8 +4719,9 @@ class _NotCounted(tuple):
     append = staticmethod(id)
 
 
-# A thread with this many default blocks of one mode open stops tracking them:
-# code that enters blocks and never leaves them must not fill the memory
+# A thread with this many default blocks of one mode open stops tracking them, and
+# so does a new thread when all threads together left this many open: code that
+# enters blocks and never leaves them must not fill the memory
 _MAX_OPEN_BLOCKS = 1000
 
 
@@ -4741,6 +4742,10 @@ class _ModeThreadMode(_ThreadMode):
         self.stack = []
         # Whether this thread was warned about this manager
         self.warned = False
+        for manager in _MODE_MANAGERS:
+            if len(manager._open_default) >= _MAX_OPEN_BLOCKS:
+                # Left open by threads that have ended
+                manager.give_up()
 
 
 # The _ContextManager instances, whose locks a forked child replaces
@@ -4770,12 +4775,12 @@ def _pass_modes_to_pool(fn: Callable) -> Callable:
     # Cheap when no block is open: the function is returned as is. Workers
     # start each task with empty stacks, so only the modes with blocks open
     # in the caller need one.
+    if is_dynamo_compiling():
+        return fn
     for manager in _MODE_MANAGERS:
         if manager._open_default:
             break
     else:
-        return fn
-    if is_dynamo_compiling():
         return fn
     stacks = [
         (manager._local, [cell[0] for cell in manager._local.stack])
@@ -4890,11 +4895,11 @@ class _ModeManager(_ContextManager):
         # is_dynamo_compiling() first, so that compiled code reads no more
         # than before
         if not is_dynamo_compiling() and self._open_default:
-            # Inside this thread's own default block, with the block's mode:
-            # the mode of 0.18, so no warning
             mode = self._mode
-            stack = self._local.stack
-            if stack and stack[-1][0] is mode:
+            local = self._local
+            stack = local.stack
+            if mode is (stack[-1][0] if stack else self._base_mode) or local.warned:
+                # The mode of 0.18, or this thread got the warning already
                 return mode
             return self._get_mode_watched()
         return self._mode
@@ -4941,11 +4946,13 @@ class _ModeManager(_ContextManager):
         self._local.mode = type
 
     def _get_mode_watched(self) -> Any | None:
+        # Reads both modes again, as a thread that writes them does so one after
+        # the other, and _gave_up after them
         mode = self._mode
         local = self._local
         stack = local.stack
         expected = stack[-1][0] if stack else self._base_mode
-        if mode is not expected and mode != expected and not local.warned:
+        if mode is not expected and mode != expected:
             normalize = self._normalize
             if normalize is not None and normalize(mode) == normalize(expected):
                 # The reader returns the same value now and in 0.18
@@ -4970,9 +4977,11 @@ class _ModeManager(_ContextManager):
         """Stops the warnings of this mode, in every thread and for good.
 
         For events whose effect on the mode of 0.18 the record does not follow.
-        The blocks are no longer counted, so that reads take their short path,
-        and each thread drops its cells when it next enters a nested block: a
-        program whose threads share or hand over blocks collects none.
+        Call it before the write that the record misses, so that no reader sees
+        the write and warns. The blocks are no longer counted, so that reads
+        take their short path, and each thread drops its cells when it next
+        enters a nested block: a program whose threads share or hand over blocks
+        collects none.
         """
         self._gave_up = True
         self._open_default = _NotCounted()
@@ -4984,10 +4993,9 @@ class _ModeManager(_ContextManager):
         if self._has_thread_modes and local.mode is not _UNSET_MODE:
             # A thread_local block entered since is open, whose mode 0.18
             # overwrites here
-            local.mode = prev
             self.give_up()
+            local.mode = prev
             return
-        self._mode = prev
         stack = local.stack
         if before is _UNSET_MODE:
             if stack:
@@ -5008,25 +5016,39 @@ class _ModeManager(_ContextManager):
             normalize = self._normalize
             if normalize is None or normalize(prev) != normalize(expected):
                 self.give_up()
+        self._mode = prev
+
+    def exit_compiled(self, setter: Any, prev: Any) -> None:
+        """Exits, in compiled code, a block without ``thread_local=True``.
+
+        Compiled code that read the thread's stack or the count would compile
+        again for each number of open blocks, up to the recompile limit.
+        """
+        if setter._entered_compiled:
+            setter._entered_compiled = False
+        else:
+            # Eager code entered the block, whose cell or write stays in the
+            # record: give_up() before the write, without its reads
+            setter._block = None
+            self._gave_up = True
+        self.set_mode(prev)
 
     def exit_in_thread(self, prev: Any) -> None:
         """Exits a default block that has no cell on this thread's stack.
 
-        It was entered inside a thread_local=True block or in another thread, or
-        this is an exit more than the entries. In 0.18 the exit restores this
-        thread's own mode only. If the thread has none now, the exit writes the
-        process-wide mode, as before, and leaves the mode of 0.18 to the other
-        threads. In 0.18 this thread would keep prev as its own from now on.
+        It was entered inside a thread_local=True block; or this exit is not the
+        first since the object's last entry, in any thread. In 0.18 the exit
+        restores this thread's own mode only. If the thread has none now, the
+        exit writes the process-wide mode, as before, and leaves the mode of 0.18
+        to the other threads. In 0.18 this thread would keep prev as its own from
+        now on.
         """
-        if is_dynamo_compiling():
-            self.set_mode(prev)
-            return
         local = self._local
         if self._has_thread_modes and local.mode is not _UNSET_MODE:
             local.mode = prev
         else:
-            self._mode = prev
             self.give_up()
+            self._mode = prev
 
     def close_out_of_order(self, stack: list, cell: list) -> None:
         """Ends a default block that is not the newest on this thread's stack."""
@@ -5061,18 +5083,6 @@ class _ModeManager(_ContextManager):
             # prev as its own mode from now on
             self.give_up()
 
-    def _write_base(self, mode: Any) -> Any:
-        # A write in this thread that is not a default block's, as it will be
-        # in 0.18. Returns the mode of 0.18 that this thread read before.
-        stack = self._local.stack
-        if stack:
-            prev = stack[-1][0]
-            stack[-1][0] = mode
-        else:
-            prev = self._base_mode
-            self._base_mode = mode
-        return prev
-
     def enter_block(self, mode: Any) -> tuple[Any, Any]:
         """Enters a block with thread_local=False.
 
@@ -5085,7 +5095,15 @@ class _ModeManager(_ContextManager):
             local.mode = mode
             return prev, None
         prev = self._mode
-        token = (self._write_base(mode),)
+        # The mode of 0.18, written where set_mode writes it
+        stack = local.stack
+        if stack:
+            cell = stack[-1]
+            token = (cell[0],)
+            cell[0] = mode
+        else:
+            token = (self._base_mode,)
+            self._base_mode = mode
         self._mode = mode
         return prev, token
 
@@ -5100,7 +5118,11 @@ class _ModeManager(_ContextManager):
             # mode only, now and in 0.18 (as set_mode): the record is left
             local.mode = prev
             return
-        self._write_base(token[0])
+        stack = local.stack
+        if stack:
+            stack[-1][0] = token[0]
+        else:
+            self._base_mode = token[0]
         self._mode = prev
 
 

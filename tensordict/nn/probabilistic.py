@@ -44,6 +44,7 @@ from tensordict.nn.utils import (
 from tensordict.tensorclass import is_non_tensor
 from tensordict.tensordict import TensorDictBase
 from tensordict.utils import (
+    _ContextManager,
     _IN_THREAD,
     _MAX_OPEN_BLOCKS,
     _ModeManager,
@@ -259,17 +260,17 @@ class set_interaction_type(_DecoratorContextManager):
                 raise ValueError(f"{type} is not a valid InteractionType")
         self.type = type
         self.thread_local = thread_local
-        self._block: Any = None
+        self._entered_compiled = False
 
-    # The default block that eager code holds open with this instance, if any: its
-    # cell, or a mark (see _IN_THREAD). Threads can share an instance, so read it
-    # once per call.
+    # The default block that eager code entered last with this instance, while it is
+    # open: its cell, or a mark (see _IN_THREAD). Threads can share an instance, so
+    # read it once per call.
     _block: Any = None
     # What a thread_local=False entry keeps for the exits: see enter_block
     _token: Any = None
-    # Whether compiled code entered this instance, and no exit followed. Such an
-    # entry leaves _block alone: compiled code that reads it would depend on
-    # whether the instance is open, and compile again when that changes
+    # Whether compiled code entered this instance, and no exit followed. Compiled
+    # code reads neither _block nor _token: it would compile again whenever eager
+    # code opens or closes a block
     _entered_compiled: bool = False
 
     def clone(self) -> set_interaction_type:
@@ -279,10 +280,6 @@ class set_interaction_type(_DecoratorContextManager):
     def __enter__(self) -> None:
         if self.thread_local is None and not is_dynamo_compiling():
             manager = _interaction_type
-            if self._block is not None:
-                # Open already: its exits restore the prev of its last entry,
-                # which the record of 0.18 does not follow
-                manager.give_up()
             if not manager._has_thread_modes or manager._local.mode is _UNSET_MODE:
                 mode = self.type
                 self.prev = manager._mode
@@ -312,11 +309,13 @@ class set_interaction_type(_DecoratorContextManager):
             self.prev, self._token = _interaction_type.enter_block(self.type)
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
-        if self._entered_compiled and (is_dynamo_compiling() or self._block is None):
-            self._entered_compiled = False
-            _interaction_type.set_mode(self.prev)
-            return
         prev = self.prev
+        if self.thread_local:
+            _interaction_type.set_thread_mode(prev)
+            return
+        if is_dynamo_compiling():
+            _interaction_type.exit_compiled(self, prev)
+            return
         block = self._block
         if block.__class__ is list:
             manager = _interaction_type
@@ -336,8 +335,10 @@ class set_interaction_type(_DecoratorContextManager):
                 manager._local.mode = prev
             else:
                 manager._mode = prev
-        elif self.thread_local:
-            _interaction_type.set_thread_mode(prev)
+        elif block is None and self._entered_compiled:
+            # Compiled code entered the block, and kept no record of it
+            self._entered_compiled = False
+            _ContextManager.set_mode(_interaction_type, prev)
         elif self.thread_local is None:
             self._block = None
             _interaction_type.exit_in_thread(prev)
