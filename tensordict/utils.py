@@ -4,6 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 from __future__ import annotations
 
+import _thread
 import collections
 import concurrent.futures
 import contextvars
@@ -12,6 +13,7 @@ import html
 import itertools
 import logging
 import math
+import multiprocessing.managers
 import os
 import queue
 import re
@@ -3344,6 +3346,33 @@ def _reset_shared_executors_after_fork() -> None:
 
 if hasattr(os, "register_at_fork"):  # not available on Windows, which cannot fork
     os.register_at_fork(after_in_child=_reset_shared_executors_after_fork)
+
+
+# A thread of the manager process runs this. Python stops a manager in an exit handler,
+# which a killed program never runs: its manager would wait forever and, if forked, keep
+# the program's memory. A manager that holds a dict or a list stays, since another
+# process may still read it. This is a string because a spawned manager would import
+# torch to find a function of this module.
+_END_WITH_PARENT = """
+import multiprocessing
+import time
+
+multiprocessing.parent_process().join()
+process = multiprocessing.current_process()
+while (
+    not hasattr(process, "_manager_server")  # it doesn't serve yet
+    or process._manager_server.number_of_objects(None)
+):
+    time.sleep(1)
+process._manager_server.stop_event.set()
+"""
+
+
+def _start_manager() -> multiprocessing.managers.SyncManager:
+    # multiprocessing.Manager(), but one that holds nothing ends with its parent
+    manager = multiprocessing.managers.SyncManager(ctx=multiprocessing.get_context())
+    manager.start(_thread.start_new_thread, (exec, (_END_WITH_PARENT, {})))
+    return manager
 
 
 def _is_json_serializable(item):
