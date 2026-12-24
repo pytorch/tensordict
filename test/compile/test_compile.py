@@ -7190,6 +7190,81 @@ class TestGuardCount:
         assert not td.is_locked
         assert not stack.is_locked
 
+    @pytest.mark.parametrize("fullgraph", [True, False])
+    @pytest.mark.parametrize("kind", ["td", "tensorclass", "typed"])
+    def test_copy_after_compiled_unlock_and_lock(self, kind, fullgraph):
+        # #4074: a graph of unlock_() that was compiled for a nested tensordict
+        # that was never locked left the key list of a locked one in place, and
+        # a compiled lock_().copy() then dropped an entry added in between
+        def unlock(td):
+            return td.unlock_()["n", "a"] + 1
+
+        def lock_and_copy(td):
+            return td.lock_().copy()
+
+        def make():
+            nested = TensorDict(a=torch.zeros(3), b=torch.zeros(3))
+            wrap = {
+                "td": lambda td: td,
+                "tensorclass": MyClass.from_tensordict,
+                "typed": _TTDState.from_tensordict,
+            }[kind]
+            return nested, TensorDict(n=wrap(nested))
+
+        torch._dynamo.reset()
+        unlock_c = torch.compile(unlock, backend="eager", fullgraph=fullgraph)
+        copy_c = torch.compile(lock_and_copy, backend="eager", fullgraph=fullgraph)
+        _, td = make()
+        unlock_c(td)
+        nested, td = make()
+        nested.lock_()
+        unlock_c(td)
+        nested["c"] = torch.ones(3)
+        assert (copy_c(td)["n", "c"] == 1).all()
+
+    def test_copy_after_make_memmap_of_locked(self):
+        # #4074: make_memmap() adds an entry to a locked tensordict, and a
+        # compiled copy() dropped it
+        td = TensorDict(a=torch.zeros(3)).memmap_()
+        parent = TensorDict(n=td).lock_()
+        td.make_memmap("b", (3,))
+        torch._dynamo.reset()
+        copy_c = torch.compile(lambda td: td.copy(), backend="eager", fullgraph=True)
+        assert list(copy_c(parent)["n"].keys()) == ["a", "b"]
+
+    def test_lock_copy_mixed_unlocked(self):
+        # #4074: an unlock_() of tensordicts that were never locked changes
+        # nothing for a compiled lock_().copy(): one that compiles again for
+        # each of these 16 mixes raises at the ninth
+        def fn(td):
+            return td.lock_().copy()
+
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for mix in range(16):
+            nested = [TensorDict(a=torch.zeros(3)) for _ in range(4)]
+            for i, td in enumerate(nested):
+                if mix >> i & 1:
+                    td.unlock_()
+            td = TensorDict({f"n{i}": n for i, n in enumerate(nested)})
+            assert list(compiled(td).keys()) == ["n0", "n1", "n2", "n3"]
+
+    def test_unlock_copy_part_of_locked_raises(self):
+        # #4074: compiled for a nested tensordict that was never locked, this
+        # raises for one that is part of a locked tensordict, as in eager code
+        def fn(td):
+            return td.unlock_().copy()
+
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, backend="eager")
+        compiled(TensorDict(n=TensorDict(a=torch.zeros(3))))
+        nested = TensorDict(a=torch.zeros(3))
+        parent = TensorDict(m=nested).lock_()
+        with pytest.raises(RuntimeError, match="part of a locked graph"):
+            compiled(TensorDict(n=nested))
+        assert nested.is_locked
+        assert parent.is_locked
+
     def test_unlock_mixed_cached_typed_wrappers(self):
         # #3931: a compiled unlock_() must not compile again for each mix of
         # nested tensordicts that a TypedTensorDict has cached over or not.
