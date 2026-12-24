@@ -1,0 +1,12 @@
+{
+  "name": "tensordict",
+  "description": "A guide for writing PyTorch code with tensordict: which container to use, how to save and load data, how to batch samples of different sizes, and which mistakes to avoid.",
+  "author": {
+    "name": "tensordict maintainers",
+    "url": "https://github.com/pytorch/tensordict"
+  },
+  "repository": "https://github.com/pytorch/tensordict",
+  "license": "MIT",
+  "documentationUrl": "https://docs.pytorch.org/tensordict/stable/",
+  "supportUrl": "https://github.com/pytorch/tensordict/issues"
+}
