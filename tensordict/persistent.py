@@ -1441,16 +1441,14 @@ class _ZarrBackend(_PersistentBackend):
                 try:
                     size = np.broadcast_to(False, node.shape)[idx].size
                 except IndexError:
-                    size = 0
+                    size = None
                 if not size:
                     # zarr selects elements with some indices that numpy
                     # refuses, such as a mask and a list, or calls empty
                     try:
                         size = np.size(node[idx])
                     except (TypeError, IndexError, ValueError):
-                        if dtype.kind == "V" and not node.ndim:
-                            # the fallback below takes an int as the field of
-                            # a 0-d record
+                        if size is None:
                             raise
                 if size:
                     kind = type(raw_value).__name__

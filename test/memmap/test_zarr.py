@@ -1623,6 +1623,24 @@ class TestZarrNonTensor:
         assert column[...].tolist() == old
         td.close()
 
+    # #3851: numpy refuses the name of a field as an index, but the write takes
+    # it, so it is not an empty selection
+    @pytest.mark.parametrize("idx", ["x", (0, "x"), ("x", 0)])
+    def test_set_at_foreign_record_field(self, tmp_path, idx):
+        path = tmp_path / "foreign.zarr"
+        root = zarr.open_group(str(path), mode="w")
+        dtype = [("x", "f4"), ("n", "i4")]
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "The data type")  # not in zarr v3's spec
+            column = root.create_array("rows", shape=(2,), dtype=dtype)
+        column[:] = np.array([(1.5, 7), (2.5, 8)], dtype=dtype)
+        old = column[:].tolist()
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        with pytest.raises(TypeError):
+            td.set_at_("rows", None, idx)
+        assert column[:].tolist() == old
+        td.close()
+
     # #3851: an empty selection takes any value and writes nothing, as before
     @pytest.mark.parametrize("dtype", [str, "U3", "S3", bool])
     def test_set_at_foreign_column_other_value_empty(self, tmp_path, dtype):
