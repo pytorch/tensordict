@@ -510,6 +510,23 @@ class TestTensorClassTypedTDOverlap:
         stacked = torch.stack([tc1, tc2], dim=0)
         assert stacked.batch_size[0] == 2
 
+    def test_tc_from_typed_td_of_tc_memmap(self, tmp_path):
+        # #4060: a TypedTensorDict that wraps a tensorclass saves the tensorclass,
+        # so the load of the outer one found it in place of a tensordict
+        inner = MyTC(
+            a=torch.randn(BATCH, FEAT_A), b=torch.randn(BATCH, FEAT_B), batch_size=BATCH
+        )
+        tc = MyTC.from_tensordict(MyTTD.from_tensordict(inner))
+        TensorDict(tc=tc, batch_size=BATCH).memmap(tmp_path)
+        loaded = TensorDict.load_memmap(tmp_path)["tc"]
+        assert type(loaded) is MyTC
+        assert type(loaded._tensordict) is TensorDict
+        assert (loaded == inner).all()
+        out = tc.clone().zero_()
+        assert MyTC.load_memmap(tmp_path / "tc", out=out) is out
+        assert (out.a == inner.a).all()
+        assert (out.b == inner.b).all()
+
 
 # ===================================================================
 # TypedTensorDict.from_tensordict() wrapping various backends

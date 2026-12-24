@@ -3627,6 +3627,9 @@ def _load_memmap(
             robust_key=robust_key,
             allow_pickle=allow_pickle,
         )
+        if is_tensorclass(td):
+            # a TypedTensorDict that wraps a tensorclass saves the tensorclass
+            td = td._tensordict
     else:
         if not issubclass(cls, NonTensorDataBase):
             raise ValueError("The _tensordict directory seems to be missing.")
