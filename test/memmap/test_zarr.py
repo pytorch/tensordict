@@ -1883,9 +1883,7 @@ class TestZarrNonTensor:
         assert reopened["x"][:].tolist() == [1.0, 1.0, 1.0]
 
     def test_inplace_foreign_bytes_array_0d(self, tmp_path):
-        # #3830: apply_ should keep the bytes of a 0-d bytes column that zarr
-        # wrote. It writes as before, since a value can reach a 0-d write
-        # already reduced to the first element of a stack
+        # #3830: apply_ keeps the bytes of a 0-d bytes column that zarr wrote
         path = str(tmp_path / "foreign.zarr")
         root = zarr.open_group(path, mode="w")
         root.create_array("x", shape=(3,), dtype="float32")[:] = 0
