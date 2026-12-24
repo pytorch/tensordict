@@ -4325,7 +4325,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
     # whether _set_at_str takes warn_cast and may warn of a list or a number
     # cast to a tensor in a non-tensor entry (gh-2522)
     _set_at_warns_cast: bool = False
-    _cache: bool | None = None
+    _cache: dict | None = None
     _is_non_tensor: bool = False
     _memmap_prefix = None
     _stream: torch.cuda.Stream | None = None
