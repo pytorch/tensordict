@@ -14078,6 +14078,132 @@ class TestCompositeDist:
         assert sample_lp is not sample
         assert "sample_log_prob" not in sample_lp.keys()
 
+    @staticmethod
+    def _log_prob_sample_dist(disc="disc", **kwargs):
+        # a sample of two entries and its distribution
+        params = TensorDict(
+            {"cont": {"loc": torch.zeros(3, 4), "scale": torch.ones(3, 4)}},
+            batch_size=[3],
+        )
+        params[disc] = TensorDict(logits=torch.zeros(3, 5), batch_size=[3])
+        dist = CompositeDistribution(
+            params,
+            distribution_map={
+                "cont": distributions.Normal,
+                disc: distributions.Categorical,
+            },
+            **kwargs,
+        )
+        return dist.sample(), dist
+
+    @set_composite_lp_aggregate(False)
+    def test_log_prob_ignores_nested_tensordicts(self):
+        # #3634: log_prob called about 40 functions for each nested tensordict
+        # of the sample, although it reads only the entries of its distributions
+        sample, dist = self._log_prob_sample_dist()
+        batch = sample.copy()
+        for i in range(5):
+            batch[f"obs{i}", "sub", "leaf"] = torch.zeros(3)
+
+        def n_calls(sample):
+            calls = 0
+
+            def count(frame, event, arg):
+                nonlocal calls
+                calls += event == "call"
+
+            dist.log_prob(sample)
+            profile = sys.getprofile()
+            sys.setprofile(count)
+            try:
+                dist.log_prob(sample)
+            finally:
+                sys.setprofile(profile)
+            return calls
+
+        assert n_calls(batch) < n_calls(sample) + 50
+
+    @set_composite_lp_aggregate(False)
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            "none",
+            "tensors",
+            "nested",
+            "empty",
+            "nested_empty",
+            "non_tensor",
+            "non_tensor_stack",
+            "nested_non_tensor",
+            "parameter",
+            "lazy_stack",
+            "result_key_tensor",
+            "result_key_non_tensor",
+            "result_key_nested",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "kind", ["plain", "names", "locked", "nested_name", "nested_sum", "lazy"]
+    )
+    def test_log_prob_entries_of_sample(self, kind, extra):
+        # #3634: the shortcut returns what the general path does, which keeps
+        # the non-tensor entries of the sample and their place
+        sample, dist = self._log_prob_sample_dist(
+            disc=("n", "disc") if kind == "nested_name" else "disc",
+            log_prob_key=("n", "sum") if kind == "nested_sum" else None,
+        )
+        leaf = torch.zeros(3)
+        nested = TensorDict(x=leaf, y={"z": leaf}, batch_size=[3])
+        extras = {
+            "none": {},
+            "tensors": {"x": leaf, "y": leaf},
+            "nested": {"x": nested, "n": nested},
+            "empty": {"x": {}, "y": leaf},
+            "nested_empty": {"x": {"y": {}, "z": leaf}},
+            "non_tensor": {"x": "a string", "y": nested},
+            "non_tensor_stack": {"x": NonTensorStack("a", "b", "c"), "y": nested},
+            "nested_non_tensor": {"x": {"y": "a string", "z": leaf}},
+            "parameter": {"x": nn.Parameter(leaf), "y": "a string"},
+            "lazy_stack": {
+                "x": lazy_stack([TensorDict(x=torch.zeros(i)) for i in range(3)])
+            },
+            "result_key_tensor": {"disc_log_prob": leaf, "cont_log_prob": leaf},
+            "result_key_non_tensor": {"disc_log_prob": "a string", "x": "another"},
+            "result_key_nested": {"disc_log_prob": nested, "x": nested},
+        }[extra]
+        # the extra entries come first and last
+        sample = TensorDict(extras, batch_size=[3]).update(sample)
+        sample["last"] = "last"
+        if kind == "names":
+            sample.names = ["time"]
+        elif kind == "lazy":
+            sample = lazy_stack(list(sample.unbind(0)))
+        elif kind == "locked":
+            sample.lock_()
+        result = dist.log_prob_composite(sample, include_sum=True)
+
+        log_probs = {}
+        for name, d in dist.dists.items():
+            key = (
+                name + "_log_prob" if isinstance(name, str) else ("n", "disc_log_prob")
+            )
+            log_probs[key] = d.log_prob(sample.get(name))
+        log_probs[dist.log_prob_key] = (
+            log_probs["cont_log_prob"].sum(-1) + list(log_probs.values())[1]
+        )
+        expected = sample.empty(recurse=True).update(log_probs).filter_empty_()
+        assert list(result.keys(True)) == list(expected.keys(True))
+        for key, value in expected.items(True, True):
+            torch.testing.assert_close(result[key], value)
+        assert type(result) is type(expected)
+        assert result.names == expected.names
+        assert not result.is_locked
+        assert result["last"] == expected["last"]
+        if kind != "lazy":
+            for key, value in expected.items():
+                if isinstance(value, (NonTensorData, NonTensorStack)):
+                    assert result.get(key) is value
+
     @set_composite_lp_aggregate(True)
     def test_entropy_legacy(self):
         params = TensorDict(
