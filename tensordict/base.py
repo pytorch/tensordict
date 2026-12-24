@@ -8201,7 +8201,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     if isinstance(val, Tensor):
                         source[key] = val
             new_keys = [key for key in keys if key in source]
-        elif (
+        if (
             unmatched
             # the dense tensordicts skip the walk of _has_lazy_stack
             and _has_unmatched_member_key(keys, source)

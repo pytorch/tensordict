@@ -10554,6 +10554,35 @@ class TestLazyStackedTensorDict:
             assert (td["a"] == 1).all()
             assert (td["n", "x"] == 3).all()
 
+    def test_update__lazy_source_lazy_destination(self):
+        # #4091: update_ and copy_ update a nested entry that only the
+        # destination holds as a lazy stack, when the source holds another
+        # lazy stack
+        def rows(value):
+            return [TensorDict(x=torch.tensor(value)) for _ in range(2)]
+
+        def make_dest():
+            n = lazy_stack([TensorDict(m=row) for row in rows(0.0)])
+            return TensorDict(y=torch.zeros(2), n=n, batch_size=[2])
+
+        source = TensorDict(
+            y=torch.ones(2),
+            n=TensorDict(m=lazy_stack(rows(1.0)), batch_size=[2]),
+            batch_size=[2],
+        )
+        expected = make_dest().to_tensordict()
+        expected.update_(source.to_tensordict())
+        assert (expected["y"] == 1).all()
+        assert (expected["n", "m", "x"] == 1).all()
+
+        td = make_dest()
+        assert td.update_(source) is td
+        torch.testing.assert_close(td.to_tensordict(), expected)
+
+        td = make_dest()
+        assert td.copy_(source) is td
+        torch.testing.assert_close(td.to_tensordict(), expected)
+
     @pytest.mark.parametrize("stack_dim", [0, 1])
     @pytest.mark.parametrize("kind", ["dense", "h5", "holds_h5", "lazy"])
     @pytest.mark.parametrize("kind_rejects", [False, True])
