@@ -1366,8 +1366,8 @@ class _ZarrBackend(_PersistentBackend):
                 value = raw_value
             elif not empty:
                 kind = type(raw_value).__name__
-                if isinstance(raw_value, (bytes, np.ndarray)):
-                    kind = f"{kind} ({np.asarray(raw_value).dtype})"
+                if isinstance(raw_value, np.ndarray):
+                    kind = f"{kind} ({raw_value.dtype})"
                 raise TypeError(
                     f"Cannot write a value of type {kind} in place into the zarr "
                     f"array {node.name!r} of dtype {dtype}. Set the entry with "

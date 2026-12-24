@@ -870,6 +870,10 @@ class TestZarrRoundTrip:
 
 
 @pytest.mark.skipif(not _has_zarr, reason="zarr>=3.0 not found.")
+class _BytesSubclass(bytes):
+    pass
+
+
 class TestZarrNonTensor:
     @pytest.mark.parametrize("allow_pickle", [None, True, False])
     @pytest.mark.parametrize("stack", [False, True])
@@ -1508,6 +1512,8 @@ class TestZarrNonTensor:
         [
             (str, b"x"),
             ("U3", b"x"),
+            # numpy can't convert a value of this type without a dtype
+            ("U3", _BytesSubclass(b"x")),
             ("U3", np.array([b"x", b"y", b"z"])),
             ("S3", "x"),
             ("S3", np.array(["x", "y", "z"])),
@@ -1537,8 +1543,8 @@ class TestZarrNonTensor:
         root.create_array("names", shape=(3,), dtype="S3")[:] = old
         td = PersistentTensorDict.from_zarr(path, mode="r+")
         # a value that the column would cut, or whose last NUL it would drop
-        for value in (b"long", b"x\x00"):
-            with pytest.raises(TypeError, match="Cannot write a value of type bytes"):
+        for value in (b"long", b"x\x00", _BytesSubclass(b"long")):
+            with pytest.raises(TypeError, match="Cannot write a value of type"):
                 if idx is None:
                     td.set_("names", value)
                 else:
