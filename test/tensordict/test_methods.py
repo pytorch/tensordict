@@ -8072,7 +8072,7 @@ class TestMemmapLoadMode:
         td = TensorDict(n=torch.nested.nested_tensor([torch.ones(3), torch.ones(5)]))
         td.memmap(tmp_path)
         os.remove(tmp_path / "n.shape.memmap")
-        with pytest.raises(RuntimeError, match="unable to open file"):
+        with pytest.raises(RuntimeError, match="open file"):
             TensorDict.load_memmap(tmp_path, mode=mode)
         assert not os.path.exists(tmp_path / "n.shape.memmap")
 

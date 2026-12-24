@@ -1153,11 +1153,10 @@ class MemoryMappedTensor(torch.Tensor):
         else:
             shape = torch.Size(shape)
             numel = shape.numel()
-        needed = numel * dtype.itemsize
-        if writable and size is not None and size < needed:
+        if writable and size is not None and size < numel * dtype.itemsize:
             raise RuntimeError(
                 f"file <{filename}> size <{size}> is smaller than the required "
-                f"mapping size <{needed}>"
+                f"mapping size <{numel * dtype.itemsize}>"
             )
         tensor = torch.from_file(
             str(filename),
