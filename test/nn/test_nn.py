@@ -13376,6 +13376,23 @@ class TestCompositeDist:
         assert "cont" in dist.dists
         assert ("nested", "disc") in dist.dists
 
+    def test_log_prob_keeps_sample_nested_tensordicts(self):
+        # #4096: log_prob leaves the sample it is given as it is
+        params = TensorDict(
+            {"cont": {"loc": torch.zeros(2), "scale": torch.ones(2)}}, batch_size=[2]
+        )
+        dist = CompositeDistribution(
+            params, distribution_map={"cont": distributions.Normal}
+        )
+        sample = TensorDict(
+            cont=torch.ones(2),
+            info=TensorDict(extra=TensorDict(batch_size=[2]), batch_size=[2]),
+            batch_size=[2],
+        )
+        keys = set(sample.keys(True))
+        dist.log_prob(sample)
+        assert set(sample.keys(True)) == keys
+
     def test_sample(self):
         params = TensorDict(
             {

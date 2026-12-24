@@ -5940,6 +5940,28 @@ print("done")
         assert td_empty.batch_size == torch.Size([3])
         assert td_empty["d"].batch_size == torch.Size([3, 2])
 
+    def test_empty_recurse_keeps_input_nested_tensordicts(self):
+        # #4096: the nested tensordicts without leaves of the result are new
+        # objects, so writes to the result do not reach the original.
+        td = TensorDict(
+            a=torch.ones(2),
+            info=TensorDict(extra=TensorDict(batch_size=[2]), batch_size=[2]),
+            batch_size=[2],
+        )
+        empty = td.empty(recurse=True)
+        assert set(empty.keys(True)) == {"info", ("info", "extra")}
+        assert empty["info"] is not td["info"]
+        assert empty["info", "extra"] is not td["info", "extra"]
+        empty["info", "new"] = torch.zeros(2)
+        assert ("info", "new") in set(empty.keys(True))
+        assert set(td.keys(True)) == {"a", "info", ("info", "extra")}
+
+        # also when the original tensordict is locked
+        td.lock_()
+        empty = td.empty(recurse=True)
+        empty["info", "new"] = torch.zeros(2)
+        assert ("info", "new") not in set(td.keys(True))
+
     @pytest.mark.parametrize(
         "batch_size,key",
         [([10, 4], "'sub'"), ([10], "'sub'"), ([4, 5], r"\('sub', 'nested'\)")],
@@ -11611,6 +11633,19 @@ print("done")
         assert (td["common"] == torch.arange(3)).all()
         assert td["c", "d", "e"] == 0
         assert td["f", "g", "h"] == 1
+
+    def test_merge_tensordicts_keeps_empty_nested_tensordicts_of_input(self):
+        # #4096: merging into an empty nested tensordict does not change the
+        # first tensordict.
+        first = TensorDict(
+            a=torch.ones(2), info=TensorDict(batch_size=[2]), batch_size=[2]
+        )
+        other = TensorDict(
+            info=TensorDict(x=torch.ones(2), batch_size=[2]), batch_size=[2]
+        )
+        merged = merge_tensordicts(first, other)
+        assert ("info", "x") in set(merged.keys(True))
+        assert set(first.keys(True)) == {"a", "info"}
 
     def test_merge_tensordicts_non_tensor(self):
         # The non-tensor entries of every tensordict are kept, and the first

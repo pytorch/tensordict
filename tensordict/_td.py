@@ -118,6 +118,7 @@ from tensordict.utils import (
     _set_item,
     _set_max_batch_size,
     _shape,
+    _SKIP_TENSORCLASS_POST_INIT,
     _STR_DTYPE_TO_DTYPE,
     _StringKeys,
     _StringOnlyDict,
@@ -2998,7 +2999,20 @@ class TensorDict(TensorDictBase):
         if names is NO_DEFAULT:
             names = None
         if batch_size is None and device is NO_DEFAULT and names is None:
-            return super().empty(recurse=recurse)
+            if not recurse:
+                return super().empty(recurse=False)
+            # super().empty() reuses the sub-tensordicts without leaves. Start
+            # from a shallow copy so that writes to the result, such as those
+            # of filter_empty_(), do not reach self. The copy builds the
+            # tensorclass shells without their __post_init__, as the exclusion
+            # in super().empty() does.
+            token = None if is_compiling() else _SKIP_TENSORCLASS_POST_INIT.set(True)
+            try:
+                copy = self.copy()
+            finally:
+                if token is not None:
+                    _SKIP_TENSORCLASS_POST_INIT.reset(token)
+            return super(TensorDict, copy).empty(recurse=True)
         # super().empty() reuses the entries of self that hold no tensor
         # (non-tensor data, sub-tensordicts without leaves). Start from a
         # shallow copy so that the new batch size, device and names do not
