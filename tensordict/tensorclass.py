@@ -4154,6 +4154,9 @@ def _setattr(self, key: str, value: Any) -> None:
         return object.__setattr__(self, key, value)
 
     if key not in self.__expected_keys__:
+        if key in ("batch_size", "names"):
+            # a class with shadow=True, without a field of that name
+            return object.__setattr__(self, key, value)
         raise AttributeError(
             f"Cannot set the attribute {key!r}: {type(self).__name__} has no such "
             f"field. Its fields are {sorted(self.__expected_keys__)}."
@@ -4231,6 +4234,9 @@ def _setattr_tensor_only(self, key: str, value: Any) -> None:
         # read below for a None value only
         __dict__ = None
     if key not in self.__expected_keys__:
+        if key in ("batch_size", "names"):
+            # a class with shadow=True, without a field of that name
+            return object.__setattr__(self, key, value)
         raise AttributeError(
             f"Cannot set the attribute {key!r}: {type(self).__name__} has no such "
             f"field. Its fields are {sorted(self.__expected_keys__)}."

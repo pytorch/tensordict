@@ -418,9 +418,10 @@ Limitations
   :meth:`~tensordict.TensorDict.save` with a ``.tdz`` path) save
   :class:`~tensordict.UnbatchedTensor` entries as plain tensors, and they
   are read back as plain tensors. Such a save emits a ``UserWarning``.
-- If you stack tensordicts whose :class:`~tensordict.UnbatchedTensor`
-  entries have different data, the result keeps only the data of the first
-  one, and it warns.
+- :func:`torch.stack` and :func:`torch.cat` of tensordicts whose
+  :class:`~tensordict.UnbatchedTensor` entries have different data keep only
+  the data of the first one. ``torch.stack`` warns, ``torch.cat`` does not.
+  Store such data as a regular tensor with the batch size of its tensordict.
 
 See also
 --------
