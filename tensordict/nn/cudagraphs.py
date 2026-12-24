@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import copyreg
 import functools
+import gc
 import warnings
 import weakref
 from functools import partial
@@ -85,6 +86,21 @@ def _tree_leaves(tree):
 
 def _tree_map(func, tree):
     return _pytree_map(func, tree, is_leaf=_is_td_leaf)
+
+
+@contextlib.contextmanager
+def _capture(graph: torch.cuda.CUDAGraph, stream: torch.cuda.Stream):
+    # An older graph that is freed during a capture makes the capture raise
+    # (pytorch/pytorch#199117). The garbage collector does that for a graph in a
+    # reference cycle, so it waits until the capture has ended.
+    collects = gc.isenabled()
+    gc.disable()
+    try:
+        with torch.cuda.graph(graph, stream=stream):
+            yield
+    finally:
+        if collects:
+            gc.enable()
 
 
 # The attributes of a CudaGraphModule that hold its streams and its captured graph.
@@ -510,7 +526,7 @@ class CudaGraphModule:
                     self._capture_stream.wait_stream(self._warmup_stream)
 
                     self.graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(self.graph, stream=self._capture_stream):
+                    with _capture(self.graph, self._capture_stream):
                         if tensordict_out is not None:
                             kwargs["tensordict_out"] = td_out_save
                         out = self.module(self._tensordict, *args, **kwargs)
@@ -613,7 +629,7 @@ class CudaGraphModule:
                     self._capture_stream.wait_stream(self._warmup_stream)
 
                     self.graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(self.graph, stream=self._capture_stream):
+                    with _capture(self.graph, self._capture_stream):
                         out = self.module(*self._args, **self._kwargs)
                     tensordict_logger.info("CUDA graph successfully registered.")
                     self._out, self._out_struct = _tree_flatten(out)

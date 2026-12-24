@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import copy
 import dataclasses
+import gc
 import importlib.util
 import inspect
 import io
@@ -125,6 +126,38 @@ def test_cudagraph_module_is_released_without_gc(is_tensordict_module):
     wrapper_ref = weakref.ref(wrapper)
     del wrapper
     assert wrapper_ref() is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="cuda required")
+@pytest.mark.parametrize("is_tensordict_module", [False, True])
+def test_cudagraph_capture_with_old_graph_in_cycle(is_tensordict_module):
+    # The garbage collector could free an older graph during a capture, which then
+    # raised (pytorch/pytorch#199117)
+    old = []
+
+    def func(x):
+        if torch.cuda.is_current_stream_capturing():
+            old.clear()
+            if gc.isenabled():
+                gc.collect()  # Python does this by itself from time to time
+        return x + 1
+
+    module = func
+    if is_tensordict_module:
+        module = TensorDictModule(func, in_keys=["x"], out_keys=["y"])
+    for _ in range(2):
+        graphed = CudaGraphModule(module)
+        graphed.cycle = graphed
+        for i in range(4):
+            x = torch.full((3,), float(i), device="cuda")
+            y = graphed(x=x)["y"] if is_tensordict_module else graphed(x)
+            assert y.tolist() == [i + 1.0] * 3
+            assert gc.isenabled()
+        old.append(graphed)
+    # not during a capture in a later test
+    del graphed
+    old.clear()
+    gc.collect()
 
 
 @pytest.fixture(autouse=True)
@@ -5576,6 +5609,9 @@ class TestCudaGraphs:
         assert copied.module.graphed is copied
         copied.module.module.weight.fill_(2.0)
         self._check_scale(copied, 2)
+        # not during a capture in a later test
+        del net, copied
+        gc.collect()
 
     def test_deepcopy_cycle_forwarding_getattr(self, compiled):
         # pytorch/tensordict#4028: the copy of the CudaGraphModule is made while the
@@ -5590,6 +5626,9 @@ class TestCudaGraphs:
         copied.inner.weight.fill_(2.0)
         self._check_scale(copied.graphed, 2)
         self._check_scale(net.graphed, 1)
+        # not during a capture in a later test
+        del net, copied
+        gc.collect()
 
     @pytest.mark.parametrize("copy_func", [copy.copy, copy.deepcopy])
     def test_copy_after_keys_change(self, compiled, copy_func):
