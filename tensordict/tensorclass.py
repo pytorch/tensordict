@@ -32,7 +32,7 @@ from copy import copy, deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from textwrap import indent
-from types import FunctionType, NoneType, UnionType
+from types import FunctionType, MethodType, NoneType, UnionType
 from typing import (
     AbstractSet,
     Any,
@@ -903,8 +903,8 @@ def from_dataclass(
             itself into a tensorclass instead of creating a new class. Not
             used for an instance. Defaults to ``False``.
         shadow (bool, optional): the ``shadow`` class flag: if ``True``,
-            fields can have the name of a tensorclass member (``batch_size``,
-            ``sum``, ...) and hide it. Defaults to ``False``.
+            fields can have the name of any tensorclass member (``names``,
+            ``keys``, ...) and hide it. Defaults to ``False``.
         tensor_only (bool, optional): the ``tensor_only`` class flag: if
             ``True``, every field annotation must be a tensor type or a tensor
             collection, and reading a field is faster. Defaults to ``False``.
@@ -1097,10 +1097,12 @@ def tensorclass(
             ``int``, ``np.ndarray`` and the like are not cast to a tensor
             type. Exclusive with ``autocast`` and ``tensor_only``. Defaults
             to ``False``.
-        shadow (bool, optional): if ``True``, fields can have the name of a
-            tensorclass member (``batch_size``, ``sum``, ...), and hide that
+        shadow (bool, optional): if ``True``, fields can have the name of any
+            tensorclass member (``names``, ``keys``, ...), and hide that
             member. If ``False``, such a name raises an ``AttributeError``
-            when the class is defined. Defaults to ``False``.
+            when the class is defined, except for some method names, such as
+            ``load`` or ``mean`` (see :ref:`tensorclass-guide`). Defaults to
+            ``False``.
         tensor_only (bool, optional): if ``True``, every field annotation must
             be a tensor type or a tensor collection. Values that can be cast
             to a tensor are cast. Reading a field then skips the lookup in the
@@ -1370,7 +1372,72 @@ def _is_reserved_field_name(name: str) -> bool:
     return name in _TENSORCLASS_MEMBER_NAMES and name not in ("data", "fields")
 
 
-def _raise_reserved_field_name(name: str) -> None:
+# The methods that a field can be named after without shadow=True. tensordict calls
+# them on a nested tensorclass through _td_method, which finds the method behind such
+# a field, so the field is in the way only of a call on an instance of its class. Add
+# a new public method here if its name is a likely field name.
+_METHOD_FIELD_NAMES = frozenset(
+    (
+        "ceil",
+        "chunk",
+        "exp",
+        "floor",
+        "frac",
+        "gather",
+        "load",
+        "log",
+        "max",
+        "maximum",
+        "mean",
+        "min",
+        "minimum",
+        "mod",
+        "norm",
+        "pack",
+        "pad",
+        "reciprocal",
+        "round",
+        "scatter",
+        "sign",
+        "size",
+        "std",
+        "sum",
+        "type",
+        "values",
+        "var",
+        "view",
+    )
+)
+
+
+def _is_user_method(member: Any) -> bool:
+    """Whether ``member`` of a class is a method, or another descriptor, that tensordict does not define."""
+    if isinstance(member, MethodType):
+        member = member.__func__
+    if not hasattr(type(member), "__get__"):
+        return False  # a value, such as the default of a field
+    # Where the functions behind it are written: functools.wraps copies __module__.
+    # A descriptor without one, such as the getter of a field, has only its type.
+    modules = [f.__globals__.get("__name__") for f in _attribute_functions(member)]
+    return any(
+        (module or "").partition(".")[0] != "tensordict"
+        for module in modules or [type(member).__module__]
+    )
+
+
+def _check_field_name(cls: type, name: str) -> None:
+    """Raises if a field ``name`` of ``cls`` would hide a member that needs ``shadow=True``."""
+    if not _is_reserved_field_name(name):
+        return
+    if name == "batch_size":
+        raise AttributeError(
+            "Attribute name batch_size can't be used with @tensorclass or TensorClass, as every "
+            "tensorclass has a batch_size. Remove the field, and pass batch_size= to the constructor."
+        )
+    if name in _METHOD_FIELD_NAMES and not any(
+        name in vars(c) and _is_user_method(vars(c)[name]) for c in cls.__mro__
+    ):
+        return
     raise AttributeError(
         f"Attribute name {name} can't be used with @tensorclass or TensorClass, as tensorclasses have a "
         f"member of that name. To allow it, pass shadow=True (@tensorclass(shadow=True) or "
@@ -1626,8 +1693,7 @@ def _tensorclass(
     ]
     if not shadow:
         for name in inherited_reserved_fields:
-            if _is_reserved_field_name(name):
-                _raise_reserved_field_name(name)
+            _check_field_name(cls, name)
     for name in inherited_reserved_fields:
         setattr(cls, name, dataclasses.field())
 
@@ -1729,8 +1795,7 @@ def _tensorclass(
 
     if not shadow:
         for attr in expected_keys:
-            if _is_reserved_field_name(attr):
-                _raise_reserved_field_name(attr)
+            _check_field_name(cls, attr)
 
     cls.fields = classmethod(_fields)
     for field in dataclasses.fields(cls):
@@ -7020,15 +7085,18 @@ class TensorClass(TensorCollection, metaclass=_TensorClassMeta):
           dataclasses.FrozenInstanceError: cannot assign to field 'x'
 
     - ``shadow``: by default, a field whose name is a tensorclass member
-      (``batch_size``, ``device``, ``names``, ``sum``, ``apply`` and the
-      other TensorDict methods) raises an ``AttributeError`` when the class
-      is defined. ``shadow=True`` allows these names. The field then hides
-      the member of the same name.
+      (``batch_size``, ``device``, ``names``, ``keys``, ``apply``, ...)
+      raises an ``AttributeError`` when the class is defined. ``shadow=True``
+      allows these names. The field then hides the member of the same name.
 
           >>> class Foo(TensorClass["shadow"]):
-          ...     sum: torch.Tensor
-          >>> Foo(sum=torch.ones(3), batch_size=[3]).sum
+          ...     keys: torch.Tensor
+          >>> Foo(keys=torch.ones(3), batch_size=[3]).keys
           tensor([1., 1., 1.])
+
+      Some method names that are likely field names, such as ``load``,
+      ``mean``, ``size`` and ``values``, need no flag. The field hides the
+      method: call ``TensorClass.mean(foo)`` to reach it.
 
     - ``skip_post_init_on_rebuild``: ``__post_init__`` runs on the data that
       comes in (the generated ``__init__``, ``from_tensordict``,

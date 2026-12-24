@@ -1619,6 +1619,32 @@ class TestGeneric:
         check(source.consolidate(filename=path))
         check(TensorDict.from_consolidated(path))
 
+    @pytest.mark.parametrize(
+        "value",
+        [
+            lambda: TensorDict(h=torch.arange(2), w=torch.ones(2), batch_size=[2]),
+            lambda: _LazyStackPoint(x=torch.arange(2.0), batch_size=[2]),
+            lambda: lazy_stack([TensorDict(h=torch.full((2,), n)) for n in (1, 2)]),
+            lambda: NonTensorStack("small", "large"),
+        ],
+        ids=["tensordict", "tensorclass", "lazy_stack", "strings"],
+    )
+    def test_consolidate_entry_named_size(self, value, tmp_path):
+        # #3616: each way back dropped the entry, without an error
+        td = TensorDict(a=torch.ones(2), size=value(), batch_size=[2])
+        td = TensorDict(nested=td, size=value(), batch_size=[2])
+        path = tmp_path / "td.bin"
+        td.consolidate(filename=path)
+        torch.save(td.consolidate(), tmp_path / "td.pt")
+        for result in (
+            pickle.loads(pickle.dumps(td.consolidate())),
+            torch.load(tmp_path / "td.pt", weights_only=False),
+            TensorDict.from_consolidated(path),
+        ):
+            for key in ("size", ("nested", "size")):
+                assert type(result.get(key)) is type(td.get(key))
+            assert (result == td).all()
+
     @staticmethod
     def _quantized_tensor():
         with warnings.catch_warnings():
@@ -14574,6 +14600,28 @@ print("done")
         assert padded["masks", "b", "c"].tolist() == [
             [True] * n + [False] * (5 - n) for n in range(1, 6)
         ]
+
+    def test_pad_sequence_ops_per_sample(self):
+        # A mask is a view of one value until it is padded, and only an entry
+        # whose pad_dim is not its first dim is transposed
+        class CountOps(TorchDispatchMode):
+            def __init__(self):
+                super().__init__()
+                self.count = defaultdict(int)
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                self.count[func.overloadpacket.__name__] += 1
+                return func(*args, **(kwargs or {}))
+
+        def count_ops(n):
+            samples = [
+                TensorDict(a=torch.ones(i, 2), b=torch.ones(i)) for i in range(n)
+            ]
+            with CountOps() as mode:
+                pad_sequence(samples, return_mask=True)
+            return mode.count["ones"], mode.count["transpose"]
+
+        assert count_ops(5) == count_ops(2)
 
     def test_pad_sequence_padding_side(self):
         # https://github.com/pytorch/tensordict/issues/2808

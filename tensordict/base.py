@@ -993,9 +993,11 @@ def _maybe_broadcast_other(
     torch_op = None if hasattr(torch.Tensor, op) else getattr(torch, op)
 
     def leaf_op(x, *args, **kwargs):
-        if torch_op is None:
+        if torch_op is not None:
+            return torch_op(x, *args, **kwargs)
+        if isinstance(x, Tensor):
             return getattr(x, op)(*args, **kwargs)
-        return torch_op(x, *args, **kwargs)
+        return _td_method(x, op)(*args, **kwargs)
 
     def pointwise(self, others, args, kwargs):
         # alpha=None and default=None are the defaults of the ops
@@ -1226,7 +1228,7 @@ def _maybe_broadcast_other(
                         for other, flag in zip(others_map, is_operand)
                     ]
                     results = [
-                        getattr(td, op)(*member_others, *args, **kwargs)
+                        _td_method(td, op)(*member_others, *args, **kwargs)
                         for td, *member_others in zip(
                             self_expand.tensordicts, *others_split
                         )
@@ -2461,7 +2463,8 @@ def _set_at_casts(td: TensorDictBase, value: Any) -> bool:
 def _members_hold_leaf(members: list[TensorDictBase]) -> bool:
     """Whether a member of a lazy stack holds a leaf, counting non-tensor data and the members of the lazy stacks it holds (#2807)."""
     for member in members:
-        for _ in member.values(True, True, is_leaf=_NESTED_TENSORS_AS_LISTS_NONTENSOR):
+        values = _td_method(member, "values")
+        for _ in values(True, True, is_leaf=_NESTED_TENSORS_AS_LISTS_NONTENSOR):
             return True
     return False
 
@@ -3376,7 +3379,7 @@ def _reads_copies_under(td: TensorDictBase, keys: list) -> bool:
                 return True
             if copies is None:
                 continue
-        for value in node.values():
+        for value in _td_method(node, "values")():
             if type(value) is not Tensor:
                 named.append(value)
     return False
@@ -8995,12 +8998,26 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             if members is not None:
                 for td in members:
                     _check_member_as_lists(td, is_leaf)
-                    yield from td.values(
-                        include_nested=include_nested,
-                        leaves_only=leaves_only,
-                        is_leaf=is_leaf,
-                        sort=sort,
-                    )
+                    # a field of a tensorclass can hide the method (#3694), and
+                    # can hold a callable: ask the class
+                    cls = type(td)
+                    if cls is _TENSORDICT_TYPE or callable(
+                        getattr(cls, "values", None)
+                    ):
+                        values = td.values(
+                            include_nested=include_nested,
+                            leaves_only=leaves_only,
+                            is_leaf=is_leaf,
+                            sort=sort,
+                        )
+                    else:
+                        values = _td_method(td, "values")(
+                            include_nested=include_nested,
+                            leaves_only=leaves_only,
+                            is_leaf=is_leaf,
+                            sort=sort,
+                        )
+                    yield from values
                 return
             # a file nested in a tensordict, also in a member of a lazy stack
             _check_member_as_lists(self, is_leaf)
@@ -9021,8 +9038,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     if include_nested and _is_tensor_collection(cls):
                         # Don't recurse into pass-through values (e.g., UnbatchedTensor)
                         if not _pass_through(val):
-                            # a field of a shadow tensorclass can hide the method
-                            # (#3694), and can hold a callable: ask the class
+                            # as above
                             if cls is _TENSORDICT_TYPE or callable(
                                 getattr(cls, "values", None)
                             ):

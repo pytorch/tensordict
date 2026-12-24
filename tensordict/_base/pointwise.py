@@ -21,6 +21,7 @@ from typing import Any, TYPE_CHECKING
 
 import tensordict.base as _td_base
 import torch
+from tensordict._archive import _td_method
 from tensordict._nestedkey import NestedKey
 from tensordict._tensorcollection import TensorCollection
 from tensordict.base import (
@@ -99,7 +100,7 @@ def _apply_keyword_tensor(
     def fn(x):
         if type(x) is Tensor or _default_is_leaf(type(x)):
             return leaf_fn(x)
-        return getattr(x, name)(other=other)
+        return _td_method(x, name)(other=other)
 
     return td._fast_apply(
         fn, is_leaf=_is_leaf_or_lazy_stack, propagate_lock=True, filter_empty=True

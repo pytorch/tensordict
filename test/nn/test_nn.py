@@ -27,6 +27,7 @@ import warnings
 import weakref
 from collections import OrderedDict
 from collections.abc import MutableSequence
+from concurrent.futures import ThreadPoolExecutor
 
 import functorch
 import numpy as np
@@ -1992,6 +1993,42 @@ print("done")
         finally:
             release.set()
             thread.join(10)
+
+    def test_modules_shared_by_threads(self):
+        # Several threads call the same two policies, each with its own
+        # tensordict, as docs/source/thread_safety.rst allows without a lock: the
+        # deterministic one always returns what one thread gets, the other one
+        # samples, and the interaction type is unset at the end (#3622)
+        def policy(default):
+            return ProbabilisticTensorDictSequential(
+                TensorDictModule(nn.Linear(4, 3), in_keys=["obs"], out_keys=["loc"]),
+                ProbabilisticTensorDictModule(
+                    ["loc", "scale"],
+                    ["action"],
+                    distribution_class=Normal,
+                    default_interaction_type=default,
+                    return_log_prob=True,
+                ),
+            )
+
+        greedy, sampling = policy("deterministic"), policy("random")
+        inputs = [
+            TensorDict(obs=torch.randn(5, 4), scale=torch.ones(5, 3)) for _ in range(4)
+        ]
+        expected = [greedy(td.copy()) for td in inputs]
+        start = threading.Barrier(4)
+
+        def call(thread):
+            start.wait(60)
+            for i in range(thread, thread + 40):
+                td = inputs[i % 4]
+                assert (greedy(td.copy()) == expected[i % 4]).all()
+                sample = sampling(td.copy())
+                assert (sample["action"] != sample["loc"]).any()
+
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(call, range(4)))
+        assert interaction_type() is None
 
     def test_sequence_default_type_threads(self):
         # #3622: two sequences that run at the same time in two threads, with
@@ -10763,6 +10800,423 @@ class TestTensorDictParams:
             assert result.missing_keys == [f"params.{key}" for key in [*stale, "extra"]]
             assert result.unexpected_keys == [f"params.{key}" for key in new]
             assert list(params._buffers) == names
+
+    @staticmethod
+    def _direct_load_params(kind="nested", lock=None):
+        # A parameter, a nested parameter, and a buffer, all zeros.
+        sub = TensorDict(w=torch.zeros(2))
+        if kind == "holder":
+            sub = TensorDictParams(sub)
+        elif kind == "tensorclass":
+            sub = InputTensorClass(a=torch.zeros(2), b=torch.zeros(2))
+        td = TensorDict(a=nn.Parameter(torch.zeros(3)), sub=sub, buf=torch.zeros(2))
+        if kind == "no_convert":
+            td["sub", "w"] = nn.Parameter(td["sub", "w"])
+        params = TensorDictParams(
+            td, no_convert=kind == "no_convert", lock=lock == "content"
+        )
+        if lock == "params":
+            params.lock_()
+        return params
+
+    @staticmethod
+    def _direct_load_state(params):
+        # The state of params that a failed load must not change.
+        return (
+            [(k, id(v), v.tolist()) for k, v in params.items(True, True)],
+            [(k, id(v)) for k, v in params.named_parameters()],
+            [(k, id(v)) for k, v in params.named_buffers()],
+        )
+
+    @pytest.mark.parametrize("strict", [True, False])
+    @pytest.mark.parametrize("lock", [None, "params", "content"])
+    @pytest.mark.parametrize("kind", ["nested", "no_convert", "holder", "tensorclass"])
+    @pytest.mark.parametrize(
+        "form",
+        [
+            lambda td: dict(td.flatten_keys(".")),
+            lambda td: {
+                k if isinstance(k, tuple) else (k,): v for k, v in td.items(True, True)
+            },
+            lambda td: td.to_dict(),
+            lambda td: td,
+            lambda td: td.state_dict(),
+            lambda td: td.state_dict(flatten=False),
+            lambda td: TensorDictParams(td, no_convert=True),
+            lambda td: TensorDictParams(td, no_convert=True).state_dict(),
+        ],
+        ids=[
+            "dotted",
+            "tuple",
+            "dict",
+            "tensordict",
+            "tensordict_state_dict",
+            "tensordict_state_dict_nested",
+            "params",
+            "params_state_dict",
+        ],
+    )
+    def test_load_state_dict_assign_direct(self, form, kind, lock, strict):
+        # #3651: called on the TensorDictParams, assign=True puts the tensors
+        # of the state dict in the entries. It loaded nothing, and raised on a
+        # locked TensorDictParams.
+        params = self._direct_load_params(kind, lock)
+        ckpt = TensorDict(params.detach().to_dict())
+        ckpt = ckpt.apply(lambda x: torch.ones_like(x, dtype=torch.float64))
+        module = self._parent(params)
+        trained = {name for name, _ in params.named_parameters()}
+        assert trained == ({"a"} if kind == "tensorclass" else {"a", "sub.w"}) | (
+            set() if kind == "no_convert" else {"buf"}
+        )
+        # locked reads that the load must not leave stale
+        params.detach(), params.data
+        assert params.load_state_dict(form(ckpt), strict=strict, assign=True) is params
+        leaves = dict(params.items(True, True))
+        assert len(leaves) == (4 if kind == "tensorclass" else 3)
+        for key, leaf in leaves.items():
+            assert leaf.data_ptr() == ckpt[key].data_ptr()
+            assert leaf.dtype == torch.float64
+            assert params.detach().get(key).data_ptr() == leaf.data_ptr()
+            assert params.data.get(key).data_ptr() == leaf.data_ptr()
+            name = key if isinstance(key, str) else ".".join(key)
+            is_param = name in trained
+            assert isinstance(leaf, nn.Parameter) is leaf.requires_grad is is_param
+            named = module.named_parameters() if is_param else module.named_buffers()
+            assert dict(named)["params." + name] is leaf
+        if kind == "holder":
+            assert params["sub"]._parameters["w"] is params["sub", "w"]
+        assert params.is_locked is (lock == "params")
+        assert params._param_td.is_locked is (lock is not None)
+
+    @pytest.mark.parametrize("strict", [True, False])
+    @pytest.mark.parametrize(
+        "value",
+        [
+            7,
+            7.0,
+            np.full(2, 7.0),
+            torch.tensor(7.0),
+            torch.full((1,), 7, dtype=torch.int32),
+            torch.full((2,), 7),
+        ],
+        ids=["int", "float", "array", "0d", "broadcast", "integers"],
+    )
+    def test_load_state_dict_assign_direct_not_the_entry(self, value, strict):
+        # #3651: a value that cannot be the entry itself loads as with
+        # assign=False: the entry keeps its shape, dtype and requires_grad.
+        for assign in (False, True):
+            params = self._direct_load_params()
+            sd = {"a": torch.ones(3), "sub": {"w": value}, "buf": torch.ones(2)}
+            params.load_state_dict(sd, strict=strict, assign=assign)
+            assert params["sub", "w"].tolist() == [7.0, 7.0]
+            assert params["sub", "w"].dtype == torch.float32
+            assert isinstance(params["sub", "w"], nn.Parameter)
+            assert params._parameters["sub.w"] is params["sub", "w"]
+            assert (params["a"].data_ptr() == sd["a"].data_ptr()) is assign
+
+    @pytest.mark.parametrize(
+        "value",
+        [torch.full((1,), 7.0), torch.full((2,), 7), 7, np.full(2, 7.0)],
+        ids=["broadcast", "int", "number", "array"],
+    )
+    def test_load_state_dict_assign_direct_from_meta(self, value):
+        # #3651: these values load into a model on the meta device too, where
+        # a copy into the entry would load nothing.
+        params = TensorDictParams(TensorDict(w=torch.zeros(2, device="meta")))
+        params.load_state_dict({"w": value}, assign=True)
+        assert params["w"].tolist() == [7.0, 7.0]
+        assert params["w"].dtype == torch.float32
+        assert params._parameters["w"] is params["w"]
+
+    @pytest.mark.parametrize("lock", [None, "params", "content"])
+    def test_load_state_dict_assign_direct_memmap(self, lock, tmp_path):
+        # #3651: a memory-mapped checkpoint loads: nn.Parameter refuses a
+        # MemoryMappedTensor, and raised after the buffer was replaced.
+        TensorDict(step=torch.ones(1, dtype=torch.long), w=torch.ones(2)).memmap(
+            tmp_path
+        )
+        params = TensorDictParams(
+            TensorDict(step=torch.zeros(1, dtype=torch.long), w=torch.zeros(2)),
+            lock=lock == "content",
+        )
+        if lock == "params":
+            params.lock_()
+        ckpt = TensorDict.load_memmap(tmp_path)
+        params.load_state_dict(ckpt, assign=True)
+        assert (params == 1).all() and (params.data == 1).all()
+        assert params["w"].data_ptr() == ckpt["w"].data_ptr()
+        assert type(params["w"]) is nn.Parameter and params["w"].requires_grad
+        assert params._parameters["w"] is params["w"]
+        assert params._buffers["step"] is params["step"]
+
+    @pytest.mark.parametrize("device", ["cpu", "meta"])
+    @pytest.mark.parametrize("nested", [True, False])
+    @pytest.mark.parametrize("kind", ["lazy", "h5"])
+    def test_load_state_dict_assign_direct_new_tensors(
+        self, kind, nested, device, tmp_path
+    ):
+        # #3651: a lazy stack and an h5 file make new tensors at every read.
+        # Those of a nested one kept the dtype of the entry, and loaded nothing
+        # into a model on the meta device.
+        value = TensorDict(w=torch.arange(4.0, dtype=torch.float64).view(2, 2))
+        value["x"] = TensorDict(y=value["w"] + 4)
+        if kind == "lazy":
+            value.batch_size = value["x"].batch_size = [2]
+            ckpt = lazy_stack(list(value.unbind(0)))
+        else:
+            pytest.importorskip("h5py")
+            ckpt = PersistentTensorDict.from_dict(value, tmp_path / "ckpt.h5")
+        params = value.apply(lambda x: torch.zeros(2, 2, device=device))
+        if nested:
+            value, params, ckpt = (
+                TensorDict(sub=value),
+                TensorDict(sub=params),
+                {"sub": ckpt},
+            )
+        params = TensorDictParams(params)
+        params.load_state_dict(ckpt, assign=True)
+        for key, leaf in params.items(True, True):
+            assert leaf.dtype == torch.float64 and leaf.device.type == "cpu"
+            assert leaf.tolist() == value[key].tolist()
+            assert isinstance(leaf, nn.Parameter)
+
+    @pytest.mark.parametrize("strict", [True, False])
+    @pytest.mark.parametrize("reverse", [False, True])
+    @pytest.mark.parametrize(
+        "value",
+        [
+            7,
+            np.full(2, 7.0),
+            {"w": torch.full((2,), 7.0)},
+            TensorDict(w=torch.full((2,), 7.0)),
+            lazy_stack([TensorDict(w=torch.tensor(7.0)) for _ in range(2)]),
+        ],
+        ids=["number", "array", "dict", "tensordict", "lazy"],
+    )
+    @pytest.mark.parametrize("parents", [["net"], ["net", "other"]])
+    @pytest.mark.parametrize("tensors", ["tuple", "dotted", "tensordict"])
+    def test_load_state_dict_assign_direct_mixed(
+        self, tensors, parents, value, reverse, strict
+    ):
+        # #3651: a tensor and another value under one parent. The tensors
+        # replaced the whole parent, and the other value was lost.
+        is_leaf = isinstance(value, (int, np.ndarray))
+        step = torch.zeros(2) if is_leaf else TensorDict(w=torch.zeros(2))
+        net = TensorDict(weight=torch.zeros(2), step=step, kept=torch.zeros(2))
+        sd = {}
+        for key in parents:
+            sd[key, "step"] = value
+            if tensors == "tensordict":
+                sd[key] = TensorDict(weight=torch.ones(2))
+            elif tensors == "dotted":
+                sd[f"{key}.weight"] = torch.ones(2)
+            else:
+                sd[key, "weight"] = torch.ones(2)
+        if reverse:
+            sd = dict(reversed(sd.items()))
+        for assign in (False, True):
+            params = TensorDictParams(TensorDict({k: net.clone() for k in parents}))
+            if strict:
+                # A tuple key is not a key of the tensordict.
+                state = self._direct_load_state(params)
+                with pytest.raises(RuntimeError, match="key sets don't match"):
+                    params.load_state_dict(sd, assign=assign)
+                assert self._direct_load_state(params) == state
+                continue
+            params.load_state_dict(sd, strict=False, assign=assign)
+            for key in parents:
+                loaded = params[key, "step"] if is_leaf else params[key, "step", "w"]
+                assert loaded.tolist() == [7.0, 7.0]
+                assert params[key, "weight"].tolist() == [1.0, 1.0]
+                assert params[key, "kept"].tolist() == [0.0, 0.0]
+
+    @pytest.mark.parametrize("number_first", [True, False])
+    def test_load_state_dict_assign_direct_twice(self, number_first):
+        # #3651: of two values for one entry, assign=True keeps the one that
+        # assign=False keeps.
+        sd = [(("net", "w"), 7), ("net.w", torch.ones(2))]
+        for assign in (False, True):
+            params = TensorDictParams(TensorDict(net=TensorDict(w=torch.zeros(2))))
+            params.load_state_dict(
+                dict(sd if number_first else sd[::-1]), strict=False, assign=assign
+            )
+            assert params["net", "w"].tolist() == [1.0, 1.0]
+
+    def test_load_state_dict_assign_direct_nested_missing(self):
+        # #3651: strict does not look into a nested tensordict, as with
+        # assign=False.
+        for assign in (False, True):
+            net = TensorDict(w=torch.zeros(2), x=torch.zeros(2))
+            params = TensorDictParams(TensorDict(net=net))
+            sd = {"net": TensorDict(w=torch.ones(2))}
+            params.load_state_dict(sd, assign=assign)
+            assert params["net", "w"].tolist() == [1.0, 1.0]
+            assert params["net", "x"].tolist() == [0.0, 0.0]
+
+    @pytest.mark.parametrize("kind", ["tensordict", "lazy"])
+    def test_load_state_dict_assign_direct_keeps_state_dict(self, kind):
+        # #3651: the load does not write into a tensordict of the state dict.
+        params = TensorDictParams(TensorDict(sub=TensorDict(w=torch.zeros(2))))
+        ckpt = TensorDict(w=torch.ones(2))
+        if kind == "lazy":
+            ckpt = lazy_stack([TensorDict(w=torch.ones(())) for _ in range(2)])
+        sd = {"sub": ckpt, ("sub", "w"): 7}
+        params.load_state_dict(sd, strict=False, assign=True)
+        assert params["sub", "w"].tolist() == [7.0, 7.0]
+        assert ckpt["w"].tolist() == [1.0, 1.0] and sd["sub"] is ckpt
+
+    def test_load_state_dict_assign_direct_refused_parameter(self):
+        # #3651: a tensor that nn.Parameter refuses raises before any entry
+        # changes.
+        class Refused(torch.Tensor):
+            def detach(self):
+                return super().detach().as_subclass(torch.Tensor)
+
+        td = TensorDict(buf=torch.zeros(2, dtype=torch.long), w=torch.zeros(2))
+        params = TensorDictParams(td)
+        state = self._direct_load_state(params)
+        sd = {"buf": torch.ones(2, dtype=torch.long)}
+        sd["w"] = torch.ones(2).as_subclass(Refused)
+        with pytest.raises(RuntimeError, match="Creating a Parameter"):
+            params.load_state_dict(sd, assign=True)
+        assert self._direct_load_state(params) == state
+
+    def test_load_state_dict_assign_direct_inference_tensor(self):
+        # #3651: torch refuses an inference tensor as a parameter that
+        # requires grad.
+        params = self._direct_load_params()
+        with torch.inference_mode():
+            sd = {"a": torch.ones(3), "sub.w": torch.ones(2), "buf": torch.ones(2)}
+        params.load_state_dict(sd, assign=True)
+        assert (params == 1).all()
+        assert params["a"].requires_grad and not params["a"].is_inference()
+
+    @pytest.mark.parametrize("lock", [None, "params", "content"])
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            {"buf": None},
+            {"buf": "a string"},
+            {"buf": torch.ones(7)},
+            {"a": 1.0, "buf": torch.ones(7)},
+            {"sub": {"w": torch.ones(7)}},
+            {"sub": {}},
+            {"sub": {"w": torch.ones(2), "extra": torch.ones(2)}},
+            {"extra": torch.ones(1)},
+            {"missing": "a"},
+            {"missing": "buf"},
+        ],
+        ids=[
+            "none",
+            "string",
+            "shape",
+            "broadcast_then_shape",
+            "nested_shape",
+            "nested_missing",
+            "nested_extra",
+            "extra",
+            "missing_first",
+            "missing_last",
+        ],
+    )
+    def test_load_state_dict_assign_direct_raises(self, bad, lock):
+        # #3651: a state dict that does not fit raises what assign=False
+        # raises, before any entry changes.
+        errors = []
+        for assign in (False, True):
+            params = self._direct_load_params(lock=lock)
+            sd = {"a": torch.ones(3), "sub": {"w": torch.ones(2)}, "buf": torch.ones(2)}
+            sd.update(bad)
+            sd.pop(sd.pop("missing", None), None)
+            state = self._direct_load_state(params)
+            with pytest.raises(Exception) as err:
+                params.load_state_dict(sd, assign=assign)
+            errors.append(err.type)
+            if assign:
+                assert self._direct_load_state(params) == state
+        assert errors[0] is errors[1]
+
+    @pytest.mark.parametrize("assign", [False, True])
+    def test_load_state_dict_assign_direct_subclass(self, assign):
+        # a subclass that renames old keys, with the signature of nn.Module
+        class Migrating(TensorDictParams):
+            def _load_from_state_dict(
+                self, state_dict, prefix, metadata, strict, missing, unexpected, errors
+            ):
+                if f"{prefix}old" in state_dict:
+                    state_dict[f"{prefix}w"] = state_dict.pop(f"{prefix}old")
+                super()._load_from_state_dict(
+                    state_dict, prefix, metadata, strict, missing, unexpected, errors
+                )
+
+        params = Migrating(TensorDict(w=torch.zeros(2)))
+        params.load_state_dict({"w": torch.ones(2)}, assign=assign)
+        assert (params["w"] == 1).all()
+
+    def test_load_state_dict_assign_direct_partial(self):
+        # #3651: strict=False keeps the entries that the state dict lacks, and
+        # ignores its other keys, as assign=False does.
+        params = self._direct_load_params()
+        params.register_buffer("registered", torch.zeros(1))
+        params._param_td["late"] = torch.zeros(1)
+        a, buf = params["a"], params["buf"]
+        sd = {"sub.w": torch.ones(2), "sub.x": torch.ones(2), "y": torch.ones(2)}
+        sd.update(registered=torch.ones(1), late=torch.ones(1))
+        params.load_state_dict(sd, strict=False, assign=True)
+        assert params["a"] is a and params["buf"] is buf
+        assert params["sub", "w"].data_ptr() == sd["sub.w"].data_ptr()
+        # An entry that the wrapped tensordict got on its own loads too.
+        assert params["late"].data_ptr() == sd["late"].data_ptr()
+        assert set(params.keys(True, True)) == {"a", ("sub", "w"), "buf", "late"}
+        assert params._buffers["registered"].tolist() == [0.0]
+        # Nothing to load: nothing changes.
+        params = TensorDictParams(TensorDict())
+        params.register_buffer("registered", torch.zeros(1))
+        params.load_state_dict({}, assign=True)
+        assert list(params._buffers) == ["registered"]
+
+    def test_load_state_dict_assign_direct_parameter(self):
+        # #3651: an nn.Parameter of the state dict becomes the entry, with the
+        # requires_grad of the one it replaces.
+        params = TensorDictParams(
+            TensorDict(
+                a=nn.Parameter(torch.zeros(3)),
+                b=nn.Parameter(torch.zeros(2), requires_grad=False),
+            )
+        )
+        sd = {"a": nn.Parameter(torch.ones(3)), "b": nn.Parameter(torch.ones(2))}
+        params.load_state_dict(sd, assign=True)
+        assert params["a"] is sd["a"] and params["b"] is sd["b"]
+        assert params["a"].requires_grad and not params["b"].requires_grad
+
+    def test_load_state_dict_assign_direct_locked_holder(self):
+        # #3651: a locked tensordict that holds the TensorDictParams sees the
+        # new tensors, and an optimizer built before the load keeps the old.
+        params = self._direct_load_params()
+        holder = TensorDict(x=params).lock_()
+        holder.detach(), holder.data
+        old = params["a"]
+        optimizer = torch.optim.SGD(params.parameters(), lr=1.0)
+        params.load_state_dict({"a": torch.ones(3)}, strict=False, assign=True)
+        for view in (holder, holder.detach(), holder.data):
+            assert (view["x", "a"] == 1).all()
+        assert optimizer.param_groups[0]["params"][0] is old
+        assert params["a"] is not old and (old == 0).all()
+
+    @pytest.mark.parametrize("lock", [None, "params"])
+    def test_load_state_dict_assign_direct_swap(self, lock):
+        # #3651: the load does not depend on swap_module_params_on_conversion.
+        params = self._direct_load_params(lock=lock)
+        params.detach()
+        sd = {"a": torch.ones(3), "sub.w": torch.ones(2), "buf": torch.ones(2)}
+        prev = torch.__future__.get_swap_module_params_on_conversion()
+        torch.__future__.set_swap_module_params_on_conversion(True)
+        try:
+            params.load_state_dict(sd, assign=True)
+        finally:
+            torch.__future__.set_swap_module_params_on_conversion(prev)
+        assert params["a"].data_ptr() == sd["a"].data_ptr()
+        assert (params.detach() == 1).all()
 
     @staticmethod
     def _apply_params(device=None):

@@ -1017,6 +1017,11 @@ def pad_sequence(
             )
         padding_value = 0.0
     list_of_dicts = [{} for _ in range(len(list_of_tensordicts))]
+    if return_mask:
+        mask_keys = {key: unravel_key((masks_key, key)) for key in keys}
+        # The mask of a sample is a view of this value: only the padded mask,
+        # which is a copy, needs memory
+        valid = torch.ones((), dtype=torch.bool)
     mask_pad_dims = {}
     # The batch dims that pad_dim lands on, counted in each entry
     leaf_batch_pad_dims = set()
@@ -1026,6 +1031,7 @@ def pad_sequence(
     for i, td in enumerate(list_of_tensordicts):
         if is_tensorclass(td):
             td = td._tensordict
+        batch_size = td.batch_size
 
         for key in keys:
             item = td.get(key)
@@ -1049,10 +1055,10 @@ def pad_sequence(
                 max_seq_length = tensor_shape[pos_pad_dim]
 
             # The mask should always contain the batch_size of the TensorDict
-            mask_shape = td.shape
+            mask_shape = batch_size
 
             # if the pad_dim is past the batch_size of the TensorDict, we need to add the new dimension to the mask
-            if pos_pad_dim >= td.ndim:
+            if pos_pad_dim >= len(batch_size):
                 mask_shape += torch.Size([tensor_shape[pos_pad_dim]])
                 update_batch_size = False
             else:
@@ -1064,9 +1070,9 @@ def pad_sequence(
                 longer_entry = (key, pos_pad_dim)
 
             if return_mask:
-                mask_key = unravel_key((masks_key, key))
-                mask_pad_dims[mask_key] = min(pos_pad_dim, td.ndim)
-                list_of_dicts[i][mask_key] = torch.ones(mask_shape, dtype=torch.bool)
+                mask_key = mask_keys[key]
+                mask_pad_dims[mask_key] = min(pos_pad_dim, len(batch_size))
+                list_of_dicts[i][mask_key] = valid.expand(mask_shape)
 
     # Each mask key once, in the order of its first sample
     keys = list(keys) + list(mask_pad_dims)
@@ -1119,8 +1125,8 @@ def pad_sequence(
             if _is_unbatched(item0):
                 out.set(key, item0)
                 continue
+            items = [d[key] for d in list_of_dicts]
             if is_non_tensor(item0):
-                items = [d[key] for d in list_of_dicts]
                 if batch_pad_dim is not None and out.batch_dims > batch_pad_dim + 1:
                     # Pad the entries that are shorter than out along that
                     # dim, as pad does: original values, then None.
@@ -1146,10 +1152,12 @@ def pad_sequence(
                 pos_pad_dim = mask_pad_dims[key]
             else:
                 pos_pad_dim = pad_dim if pad_dim >= 0 else len(tensor_shape) + pad_dim
+            if pos_pad_dim:
+                items = [item.transpose(0, pos_pad_dim) for item in items]
             out.set(
                 key,
                 torch.nn.utils.rnn.pad_sequence(
-                    [d[key].transpose(0, pos_pad_dim) for d in list_of_dicts],
+                    items,
                     batch_first=True,
                     padding_value=False
                     if key in mask_pad_dims

@@ -44,6 +44,7 @@ from tensordict.utils import (
     _warn_unbatched_saved_as_plain,
     _zip_strict,
 )
+from torch import Tensor
 
 # Suffix that triggers archive mode by default in ``save``/``memmap``.
 TENSORDICT_ARCHIVE_SUFFIX = ".tdz"
@@ -898,24 +899,27 @@ def _check_archive_target(archive_path: Path, existsok: bool) -> None:
 def _td_method(td, name: str):
     """Returns ``getattr(td, name)``, or the method that a field of that name hides.
 
-    The fields of a shadow tensorclass hide the methods that they are named
-    after (#3676, #3695).
+    A field of a tensorclass hides the method that it is named after (#3676,
+    #3695). Library code that calls a method on what can be a nested
+    tensorclass gets it here, if a field can have its name. Code that runs for
+    each leaf tests for a Tensor first, which saves this call.
     """
     cls = type(td)
     if (
-        # a tensorclass of its own, not a plain subclass of one, which can
-        # define a method over a field of its parent
-        "_is_tensorclass" in vars(cls)
-        and name in cls.__expected_keys__
-        and not callable(getattr(cls, name, None))
+        # Tensors first: Dynamo cannot tell whether a method of Tensor is callable
+        isinstance(td, Tensor)
+        # the class, not the instance: the field can hold a callable
+        or callable(getattr(cls, name, None))
+        or not _is_tensorclass(cls)
+        or name not in cls.__expected_keys__
     ):
-        # circular import: tensorclass imports base, which imports this module
-        from tensordict.tensorclass import TensorClass
+        return getattr(td, name)
+    # circular import: tensorclass imports base, which imports this module
+    from tensordict.tensorclass import TensorClass
 
-        # TensorClass holds the method that every tensorclass gets under
-        # that name, and it works on a class that is only decorated too
-        return functools.partial(getattr(TensorClass, name), td)
-    return getattr(td, name)
+    # TensorClass holds the method that every tensorclass gets under that name,
+    # and it works on a class that is only decorated too
+    return functools.partial(getattr(TensorClass, name), td)
 
 
 def _write_archive_from_td(

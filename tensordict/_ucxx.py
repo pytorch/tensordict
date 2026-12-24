@@ -15,6 +15,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, TYPE_CHECKING
 
 import numpy as np
 import torch
+from tensordict._archive import _td_method
 from tensordict._unbatched import UnbatchedTensor
 from tensordict.base import _is_leaf_nontensor
 from tensordict.tensorclass import NonTensorData, NonTensorStack
@@ -163,7 +164,7 @@ def _infer_device(td: "TensorDictBase") -> torch.device:
     device = td.device
     if device is not None:
         return device
-    for v in td.values(True, True):
+    for v in _td_method(td, "values")(True, True):
         if isinstance(v, torch.Tensor):
             return v.device
     return torch.device("cpu")

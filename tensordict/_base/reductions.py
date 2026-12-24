@@ -18,6 +18,7 @@ from typing import Callable, Iterable, Literal, overload, Tuple
 
 import tensordict.base as _td_base
 import torch
+from tensordict._archive import _td_method
 from tensordict._deprecation import warn_deprecated
 from tensordict._nestedkey import NestedKey
 from tensordict._tensorcollection import TensorCollection
@@ -28,6 +29,7 @@ from tensordict.base import (
     Self,
 )
 from tensordict.utils import _maybe_correct_neg_dim, _user_stacklevel
+from torch import Tensor
 
 # dim=() reduces over every element, as in torch.sum(x, dim=()), except in
 # these reductions, which keep raising for it
@@ -1657,8 +1659,10 @@ class _Reductions:
                     kwargs_copy = kwargs.copy()
                     q = kwargs_copy.pop("q")
                     result = getattr(val, reduction_name)(q, local_dim, **kwargs_copy)
-                else:
+                elif isinstance(val, Tensor):
                     result = getattr(val, reduction_name)(dim=local_dim, **kwargs)
+                else:
+                    result = _td_method(val, reduction_name)(dim=local_dim, **kwargs)
                 if isinstance(result, tuple):
                     if values_only:
                         result = result.values
@@ -1718,8 +1722,10 @@ class _Reductions:
                         result = getattr(val, reduction_name)(q, dim_val, **kwargs_copy)
                     else:
                         result = getattr(val, reduction_name)(q, **kwargs_copy)
-                else:
+                elif isinstance(val, Tensor):
                     result = getattr(val, reduction_name)(**kwargs)
+                else:
+                    result = _td_method(val, reduction_name)(**kwargs)
                 if isinstance(result, tuple):
                     if values_only:
                         result = result.values
@@ -1770,7 +1776,9 @@ class _Reductions:
                 kwargs_copy = kwargs.copy()
                 q = kwargs_copy.pop("q")
                 return getattr(val, reduction_name)(q, **kwargs_copy)
-            return getattr(val, reduction_name)(**kwargs)
+            if isinstance(val, Tensor):
+                return getattr(val, reduction_name)(**kwargs)
+            return _td_method(val, reduction_name)(**kwargs)
 
         return self._fast_apply(
             reduction,

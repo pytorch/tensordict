@@ -6,35 +6,71 @@ Thread safety and free-threaded Python
 This page lists which uses of tensordict are safe from several threads, which
 ones need a lock of your own, and which known issues remain. It applies with
 and without the GIL: with the GIL, threads still switch between Python
-operations, so the known issues below happen there too.
+operations, so the known issues below happen there too. In short: threads can
+share a tensordict that no thread writes to, and most modules that no thread
+changes. Writes need a lock.
 
 Running on free-threaded Python
 -------------------------------
 
 tensordict runs on the free-threaded builds of CPython 3.14 and 3.15 (3.14t
 and 3.15t), with PyTorch's free-threaded wheels. PyTorch marks its 3.15t
-support as experimental, and :func:`torch.compile` from several threads does
-not work yet
-(`pytorch/pytorch#168042 <https://github.com/pytorch/pytorch/issues/168042>`_).
+support as experimental. Each change to tensordict is tested on both builds,
+on CPU; 3.15t only with PyTorch's nightly build. On 3.14t, most tests also run
+in four threads at once; many of the others change a process-wide setting, which
+all threads share. The test suite, without the store and distributed tests, also
+passed on a GPU with 3.14t in December 2026; CI does not repeat that run.
+
+On these builds, call functions compiled with :func:`torch.compile` in the
+main thread only. A call in another thread has crashed Python 3.14.0t, 3.14.6t,
+and 3.14.7t
+(`pytorch/pytorch#208768 <https://github.com/pytorch/pytorch/issues/208768>`_).
+Python 3.14.10t has not crashed in tests, but there, calls from several threads
+at the same time now and then run uncompiled, or raise an error with
+``fullgraph=True``.
 
 tensordict is pure Python, and importing it keeps the GIL off. So do numpy,
-h5py, and zarr. Some optional packages turn the GIL back on when they are
-imported, with a ``RuntimeWarning``: mosaicml-streaming, which
-:meth:`~tensordict.TensorDict.to_mds` uses, imports Brotli and zstd, and both
-turn it on. orjson, an optional JSON backend, has no free-threaded wheels;
-tensordict uses the standard ``json`` module unless you choose orjson.
+h5py, and zarr. Some packages turn the GIL back on for the whole process when
+they are imported, with a ``RuntimeWarning``:
 
-To check that the GIL is off, call ``sys._is_gil_enabled()``, which returns
-``False``. The ``PYTHON_GIL=0`` environment variable (or ``-X gil=0``) keeps
-the GIL off even for modules that do not declare that they support it, at
-your own risk.
+- Triton, which PyTorch's CUDA wheels install. Parts of PyTorch import it:
+  optimizers, :func:`torch.compile`, :func:`torch.func.grad`, jagged nested
+  tensors, and :func:`torch.utils.checkpoint.checkpoint`. Before PyTorch 2.16,
+  importing tensordict imports it too.
+- Brotli and zstd, which mosaicml-streaming imports. tensordict uses it in
+  :meth:`~tensordict.TensorDict.to_mds`.
+
+orjson, an optional JSON backend, has no free-threaded wheels; tensordict uses
+the standard ``json`` module unless you choose orjson.
+
+To check that the GIL is off, call ``sys._is_gil_enabled()`` once your program is
+running, for example after its first training step: it returns ``False`` if the
+GIL is off. After the imports is too early, as PyTorch imports Triton only when
+one of the parts above is first used.
+
+The ``PYTHON_GIL=0`` environment variable (or ``-X gil=0``) keeps the GIL off even
+for modules that do not declare that they support it, at your own risk. With
+PyTorch's CUDA wheels, set it for a program that trains: otherwise its optimizer
+imports Triton, and the threads run with the GIL from then on. With PyTorch 2.16
+or later, calling a :mod:`tensordict.nn` policy does not import Triton.
 
 What is safe without a lock
 ---------------------------
 
 - Many threads that read one tensordict, locked or not, while no thread
   writes to it: indexing, ``get``, ``keys``, ``items``, ``select``,
-  ``exclude``, ``clone``, ``apply``, ``unbind``, and ``to``.
+  ``exclude``, ``clone``, ``apply``, ``unbind``, and ``to``. The tensordict can
+  be in memory, memory-mapped, or backed by an HDF5 or zarr file (these have no
+  ``select`` and ``exclude``). For a :class:`~tensordict.store.TensorDictStore`,
+  hold a lock: tensordict's tests do not read one from several threads.
+- Many threads that call one :mod:`tensordict.nn` module, such as a policy,
+  each with its own tensordict, as long as nothing changes the module meanwhile.
+  Some modules change when they are called: for example, batch normalization in
+  training mode, a lazy module that has no parameters yet, or a module of yours
+  that stores a value in ``forward``. The next section names the tensordict
+  modules that need a lock, and `Known issues`_ describes two more cases:
+  sampling with ``generator=``, and :class:`~tensordict.nn.set_skip_existing`
+  blocks without ``thread_local=True``.
 - tensordict's own thread pools: :meth:`~tensordict.TensorDict.memmap` and
   :meth:`~tensordict.TensorDict.consolidate` with ``num_threads``.
 - One tensordict or tensorclass per thread, which no other thread uses.
@@ -68,16 +104,57 @@ object:
   use, and :meth:`~tensordict.TensorDict.share_memory_`,
   :meth:`~tensordict.TensorDict.memmap_`, or
   :meth:`~tensordict.TensorDict.consolidate` while other threads read it.
+- Locks of tensordicts that share a sub-tensordict. Several threads may lock
+  them at the same time, but if one may unlock while another locks, use one lock
+  for both: otherwise the shared part can stay writable inside a locked
+  tensordict, until you unlock and lock that tensordict again.
+- Changes to a module that other threads call, such as ``load_state_dict``, an
+  optimizer step, ``train()``, ``eval()``, or ``select_out_keys``: a call at the
+  same time can use a mix of old and new weights. Hold one lock around the change
+  and the calls, or load the weights into a new module at each update, and give
+  the threads that one.
 - :meth:`~tensordict.TensorDict.to_module` on a module that other threads
   call: inside the block, the module uses the new parameters in every
-  thread.
-- A mode block entered without ``thread_local=True``: it applies to all
-  threads while it lasts (see :ref:`thread-safety-modes`). :class:`~tensordict.set_printoptions`,
+  thread. An :class:`~tensordict.nn.EnsembleModule` and
+  :func:`~tensordict.nn.functional_vmap` enter such a block on their module in
+  each call, so calls that overlap can raise an error, return wrong outputs, or
+  leave the module with other parameters than its own. To give each thread its
+  own ensemble, make the copies with ``pickle.loads(pickle.dumps(ensemble))``
+  while no thread calls the original. A copy keeps the weights of that moment, so
+  make new ones after an update. A deep copy is not enough: it still runs the
+  module of the original.
+- Calls of one :class:`~tensordict.nn.CudaGraphModule`: they share its input
+  and output buffers, so calls that overlap can return each other's outputs. To
+  give each thread its own, build them and call each one ``warmup`` times (2 by
+  default), one after the other, before you start the threads. The last of these
+  calls captures the graph, and while one thread captures a graph, calls in other
+  threads can raise a CUDA error.
+- Hooks that several threads register on modules, on free-threaded Python, even
+  if each thread has its own modules: PyTorch numbers all hooks with one counter
+  that has no lock, so a module can lose one of its hooks without an error
+  (`pytorch/pytorch#210980 <https://github.com/pytorch/pytorch/issues/210980>`_).
+  :meth:`~tensordict.nn.TensorDictModuleBase.select_out_keys` registers a hook,
+  as do lazy modules such as :class:`torch.nn.LazyLinear`. Hold one lock, or
+  build such modules before you start the threads.
+- A mode block entered without ``thread_local=True``, or a function decorated
+  with one: the mode applies to all threads while the block or the call lasts
+  (see :ref:`thread-safety-modes`).
+  :class:`~tensordict.set_printoptions`,
   :class:`~tensordict.set_list_to_stack`,
   :class:`~tensordict.set_capture_non_tensor_stack`, and
   :class:`~tensordict.set_lazy_legacy` have no such argument, and always
   apply to all threads.
-- :func:`torch.compile` from several threads, which PyTorch does not support.
+- One mode block object that several threads enter, such as a module-level
+  ``MEAN = set_interaction_type("mean", thread_local=True)``: it keeps one
+  previous mode, which each entry overwrites, so an exit can restore another
+  thread's mode. Write the block in each thread instead:
+  ``with set_interaction_type("mean", thread_local=True):``. Threads can share a
+  function decorated with such an object: each call enters a block of its own.
+- :func:`torch.compile` and the functions that it returns: PyTorch does not
+  support compiling in several threads
+  (`pytorch/pytorch#168042 <https://github.com/pytorch/pytorch/issues/168042>`_).
+  On free-threaded Python a lock is not enough: call compiled functions in the
+  main thread only.
 
 .. _thread-safety-modes:
 
@@ -111,8 +188,10 @@ the mode it will read in 0.18 anyway, get no warning, and neither does a
 program that runs no other thread. A thread does get one
 when it reads a mode that blocks exiting out of order across threads left
 behind, if 0.18 gives it another one, while a block with ``thread_local``
-unspecified is open in any thread. The blocks that tensordict enters
-inside its own calls apply to the calling thread only, and do not warn.
+unspecified is open in any thread. When tensordict enters one of these three
+blocks inside its own calls, the block applies to the calling thread only, and
+does not warn. `Known issues`_ lists the calls that still change a setting for
+all threads.
 
 :meth:`set_composite_lp_aggregate.set() <tensordict.nn.set_composite_lp_aggregate.set>`
 sets the process-wide default, which threads outside their own default blocks
@@ -141,13 +220,27 @@ one thread sees the other's setting, and the setting can stay changed after
 both calls return
 (`#3622 <https://github.com/pytorch/tensordict/issues/3622>`_):
 
-- Every module call writes back the skip-existing mode that it saw when it
-  started. A call that overlaps another thread's
+- When a call of a :class:`~tensordict.nn.TensorDictModule`, a sequence, or a
+  probabilistic module ends, it sets the skip-existing mode back to what it was
+  when the call started. A call that overlaps another thread's
   :class:`~tensordict.nn.set_skip_existing` block can leave the mode on, so
-  that later module calls return the stored outputs instead of running.
+  that later module calls return the stored outputs instead of running, or turn
+  it off inside the block, so that modules compute and overwrite stored
+  outputs. A block with ``thread_local=True`` avoids both.
 - While a probabilistic module samples with ``generator=``, other threads
-  that draw random numbers draw from that generator instead of the global
-  one.
+  that draw random numbers draw from that generator, and advance it, instead
+  of the global one. Two threads that sample with ``generator=`` at the same
+  time can draw from each other's generator or from the global one, and can
+  leave each generator, and the global one, in another's state. To avoid this,
+  hold one lock around such sampling and around every other random draw.
+- :meth:`~tensordict.TensorDict.from_modules` with its default arguments turns
+  the deprecated lazy legacy mode off during the call, and
+  :meth:`~tensordict.TensorDict.map` with ``chunksize=0`` turns off the
+  deprecated capture of non-tensor stacks. If you turned one of these modes on,
+  other threads read it as off during the call, calls or blocks that overlap can
+  leave it changed, and two :meth:`~tensordict.TensorDict.from_modules` calls at
+  the same time can raise an ``IndexError``. Make such calls before you start
+  threads.
 - :meth:`~tensordict.TensorDict.from_zarr` and
   :meth:`~tensordict.TensorDict.to_zarr` turn off all warnings in all
   threads for part of the call, except on free-threaded Python, where

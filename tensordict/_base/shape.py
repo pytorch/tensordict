@@ -22,6 +22,7 @@ from typing import Callable, List, overload, Sequence, TYPE_CHECKING
 
 import numpy as np
 import torch
+from tensordict._archive import _td_method
 from tensordict._nestedkey import NestedKey
 from tensordict._tensorcollection import TensorCollection
 from tensordict._unbatched import _unbatched_with_batch_size
@@ -263,10 +264,15 @@ def _leaves_in_order(
     td: TensorCollection, sorted: bool | list[NestedKey] | None
 ) -> list:
     """The leaves of ``td`` in the order that the ``sorted`` argument of ``cat_from_tensordict`` and ``stack_from_tensordict`` gives."""
+    # a field of a tensorclass can hide the method, and can hold a callable
+    if callable(getattr(type(td), "values", None)):
+        values = td.values
+    else:
+        values = _td_method(td, "values")
     if sorted in (None, False):
-        return list(td.values(True, True))
+        return list(values(True, True))
     if sorted in (True,):
-        return list(td.values(True, True, sort=True))
+        return list(values(True, True, sort=True))
     keys = unravel_key_list(sorted)
     if set(keys) != set(td.keys(True, True)):
         raise RuntimeError(
@@ -1973,7 +1979,7 @@ class _ShapeOps:
                 return torch.gather(leaf, dim_corrected, expand_index(leaf.shape))
 
             def nested_fn(nested):
-                nested.gather(
+                _td_method(nested, "gather")(
                     dim_corrected, expand_index(nested.batch_size), inplace=True
                 )
 
