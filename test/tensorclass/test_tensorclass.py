@@ -11664,7 +11664,7 @@ class TestShadow:
             ],
             "vmap lazy": lambda: [
                 torch.vmap(lambda t: t["a"] * 2)(stack),
-                torch.vmap(lambda t, w: t * w)(stack, torch.arange(2.0)),
+                torch.vmap(torch.mul)(lazy_stack([flat, flat]), torch.arange(2.0)),
             ],
             "jacrev": lambda: torch.func.jacrev(lambda t: t * 2)(c[0]),
             "members": lambda: [
