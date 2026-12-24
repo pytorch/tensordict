@@ -86,6 +86,33 @@ def _tree_map(func, tree):
     return _pytree_map(func, tree, is_leaf=_is_td_leaf)
 
 
+# The attributes of a CudaGraphModule that hold its streams and its captured graph.
+_CUDA_STATE = (
+    "_warmup_stream",
+    "_warmup_stream_cm",
+    "_capture_stream",
+    "graph",
+    # The buffers that the graph reads and writes
+    "_tensordict",
+    "_graph_inputs",
+    "_graph_input_vals",
+    "_flat_tree",
+    "_args",
+    "_kwargs",
+    "_out",
+    # What the replay needs to know about them
+    "_graph_args",
+    "_graph_input_keys",
+    "_graph_input_shapes",
+    "_graph_batch_size",
+    "_selected_keys",
+    "_tree_spec",
+    "_out_struct",
+    "_return_unchanged",
+    "_prob_modules",
+    "_graph_interaction_types",
+)
+
 __all__ = ["CudaGraphModule"]
 
 
@@ -101,6 +128,12 @@ class CudaGraphModule:
 
     Without CUDA, the constructor warns, and each call runs the function
     directly.
+
+    A copy (:func:`copy.copy`, :func:`copy.deepcopy`, or a pickle) starts again
+    at the first warmup call, and captures its own graph. :func:`copy.deepcopy`
+    shares functions, so the copy of a wrapped closure or of a compiled bound
+    method still uses the objects of the original. With CUDA, a copy leaves out
+    the attributes that hold the captured graph, by name (``graph``, for example).
 
     .. warning::
         ``CudaGraphModule`` is a prototype feature and its API restrictions are likely to change in the future.
@@ -268,29 +301,17 @@ class CudaGraphModule:
         out_keys: List[NestedKey] = None,
         device: torch.device | None = None,
     ):
-        self._has_cuda = torch.cuda.is_available()
-        if not self._has_cuda:
+        if not torch.cuda.is_available():
             warnings.warn(
                 "This module is instantiated on a machine without CUDA device available. "
                 "We permit this usage, but calls to this instance will just pass through it and execute "
                 "the provided function without additional performance gain."
             )
         self.module = module
-        self.counter = 0
         if not isinstance(warmup, int) or warmup < 1:
             raise ValueError("warmup must be an integer greater than 0.")
         self._warmup = warmup
-        if torch.cuda.is_available():
-            self._warmup_stream = torch.cuda.Stream(device)
-            self._capture_stream = torch.cuda.Stream(device)
-            self._warmup_stream_cm = partial(torch.cuda.stream, self._warmup_stream)
-        else:
-            self._warmup_stream = None
-            self._warmup_stream_cm = contextlib.nullcontext
         self.device = device
-        tensordict_logger.info(
-            f"Setting up CudaGraphModule with stream {self._warmup_stream} on device {self.device}."
-        )
 
         for name, keys in (("in_keys", in_keys), ("out_keys", out_keys)):
             if hasattr(module, name) and _keys_differ(keys, getattr(module, name)):
@@ -313,12 +334,35 @@ class CudaGraphModule:
             if out_keys is None and self.in_keys is not None:
                 out_keys = []
             self.out_keys = out_keys
-        self._is_tensordict_module = self.in_keys is not None
+        # What the calls use, in copies too, if these attributes are reassigned.
+        self._call_keys = (self.in_keys, self.out_keys)
+        self._build_call_func()
+        functools.update_wrapper(self._call_func, self.module)
+
+    def _build_call_func(self):
+        # Everything that belongs to this instance only: its streams, its warmup
+        # count, and the function that its calls run. A copy builds its own. This
+        # must not read the module: in a deepcopy of a module that holds this
+        # instance, the copy of the module is still empty.
+        self._has_cuda = torch.cuda.is_available()
+        self.counter = 0
+        if self._has_cuda:
+            self._warmup_stream = torch.cuda.Stream(self.device)
+            self._capture_stream = torch.cuda.Stream(self.device)
+            self._warmup_stream_cm = partial(torch.cuda.stream, self._warmup_stream)
+        else:
+            self._warmup_stream = None
+            self._warmup_stream_cm = contextlib.nullcontext
+        tensordict_logger.info(
+            f"Setting up CudaGraphModule with stream {self._warmup_stream} on device {self.device}."
+        )
+        in_keys, out_keys = self._call_keys
+        self._is_tensordict_module = in_keys is not None
         self._out_matches_in = None
         self_ref = weakref.proxy(self)
         if self._is_tensordict_module:
 
-            @dispatch(source=self.in_keys, dest=self.out_keys, auto_batch_size=False)
+            @dispatch(source=in_keys, dest=out_keys, auto_batch_size=False)
             def _call(
                 tensordict: TensorDictBase,
                 *args,
@@ -598,8 +642,25 @@ class CudaGraphModule:
                         self._return_unchanged = False
                     return this_out
 
-        _call_func = functools.wraps(self.module)(_call)
-        self._call_func = _call_func
+        self._call_func = _call
+
+    def __getstate__(self):
+        # Used by copy.copy, copy.deepcopy, and pickle (pytorch/tensordict#4028).
+        # ``_call_func`` calls this instance, and the streams and the graph cannot
+        # be copied: ``__setstate__`` builds new ones for the copy.
+        state = self.__dict__.copy()
+        state.pop("_call_func", None)
+        if state.get("_has_cuda"):
+            for name in _CUDA_STATE:
+                state.pop(name, None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        # not there if a subclass never ran the constructor, or in a pickle of
+        # tensordict 0.16.1
+        if "_call_keys" in state:
+            self._build_call_func()
 
     def _check_entry_shape(self, key, shape, captured_shape):
         if shape != captured_shape:
