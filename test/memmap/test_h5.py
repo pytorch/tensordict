@@ -2656,6 +2656,36 @@ class TestH5Serialization:
         assert (stored["a"] == torch.arange(3.0)).all()
         stored.close()
 
+    def test_unpickle_locked_file_without_blocking_io_error(
+        self, tmp_path, monkeypatch
+    ):
+        # #4100: for a file that another process holds, h5py on Windows raises
+        # an OSError that is no BlockingIOError. The load of the pickle of a
+        # mode="w" tensordict then opened the file with "w", which emptied it.
+        path = tmp_path / "s.h5"
+        h5td = PersistentTensorDict(filename=path, mode="w", batch_size=[3])
+        h5td["a"] = torch.arange(3.0)
+        payload = pickle.dumps(h5td)
+        h5td.close()
+        h5py_file = h5py.File
+
+        def locked(name, mode="r", **kwargs):
+            if mode == "r+":
+                raise OSError(
+                    0,
+                    "Unable to synchronously open file (unable to lock file, "
+                    "errno = 0, error message = 'No error', Win32 GetLastError() = 33)",
+                )
+            return h5py_file(name, mode=mode, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(h5py, "File", locked)
+            with pytest.raises(OSError, match="unable to lock file"):
+                pickle.loads(payload)
+        stored = PersistentTensorDict(filename=path, mode="r", batch_size=[3])
+        assert (stored["a"] == torch.arange(3.0)).all()
+        stored.close()
+
     @pytest.mark.parametrize("mode", ["w", "x", "a"])
     def test_unpickle_after_file_removed(self, tmp_path, mode):
         # #3606: pins that unpickling creates a file that was removed: the

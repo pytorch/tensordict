@@ -9176,6 +9176,43 @@ class TestMemmapArchive:
             td.memmap_like(archive, num_threads=2, return_early=True)
 
 
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda td: td.sum(),
+        lambda td: td.mean((0, 1)),
+        lambda td: td.max(0),
+        lambda td: td.softmax(0),
+        lambda td: td.clamp(-1, 1),
+        lambda td: td.filter_empty_(),
+        lambda td: td.split_keys(["a"]),
+        lambda td: td["u"] + 1,
+    ],
+    ids=["sum", "mean", "max", "softmax", "clamp", "filter_empty_", "split_keys", "u"],
+)
+def test_leaves_no_reference_cycle(call):
+    # These calls free what they build by reference counting: a cycle per call
+    # would leave garbage for the collector, whose runs slow down the loop
+    td = TensorDict(
+        a=torch.zeros(4, 3),
+        n=TensorDict(b=torch.zeros(4, 3), batch_size=[4, 3]),
+        u=UnbatchedTensor(torch.zeros(2)),
+        batch_size=[4, 3],
+    )
+    call(td)  # warm up caches
+    # freeing what earlier tests left, such as compiled graphs, can leave more
+    # garbage
+    while gc.collect():
+        pass
+    gc.disable()
+    try:
+        for _ in range(10):
+            call(td)
+        assert gc.collect() == 0
+    finally:
+        gc.enable()
+
+
 if __name__ == "__main__":
     args, unknown = argparse.ArgumentParser().parse_known_args()
     pytest.main([__file__, "--capture", "no", "--exitfirst"] + unknown)
