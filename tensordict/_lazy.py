@@ -7053,7 +7053,7 @@ class _CustomOpTensorDict(TensorDictBase):
     def _transform_value(self, item):
         if _is_unbatched(item):
             return _unbatched_with_batch_size(item, self.batch_size)
-        return getattr(item, self.custom_op)(**self._update_custom_op_kwargs(item))
+        return _td_method(item, self.custom_op)(**self._update_custom_op_kwargs(item))
 
     def _set_str(
         self,
@@ -7070,7 +7070,7 @@ class _CustomOpTensorDict(TensorDictBase):
                 value, check_shape=True, non_blocking=non_blocking
             )
             validated = True
-        value = getattr(value, self.inv_op)(**self._update_inv_op_kwargs(value))
+        value = _td_method(value, self.inv_op)(**self._update_inv_op_kwargs(value))
         self._source._set_str(
             key,
             value,

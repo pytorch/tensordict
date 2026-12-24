@@ -11609,6 +11609,7 @@ class TestShadow:
         )
         index = torch.tensor([1, 0, 3, 2])
         operand = torch.full((2, 4), 3.0)
+        unbatched = UnbatchedTensor(torch.arange(4.0), batch_size=[4])
         c.memmap(path)
         calls = {
             "field": lambda: getattr(c, name),
@@ -11657,8 +11658,14 @@ class TestShadow:
                 td.clone().to("meta", inplace=True)["c", name].device
             ),
             "vmap": lambda: [torch.vmap(lambda t: t + 1)(v) for v in (td, c)],
-            "vmap chunks": lambda: torch.vmap(lambda t: t.x, chunk_size=3)(c),
-            "vmap lazy": lambda: torch.vmap(lambda t: t["a"] * 2)(stack),
+            "vmap chunks": lambda: [
+                torch.vmap(lambda t: t.x, chunk_size=3)(c),
+                torch.vmap(lambda t, u: t.x[0] + u, chunk_size=4)(c, unbatched),
+            ],
+            "vmap lazy": lambda: [
+                torch.vmap(lambda t: t["a"] * 2)(stack),
+                torch.vmap(lambda t, w: t * w)(stack, torch.arange(2.0)),
+            ],
             "jacrev": lambda: torch.func.jacrev(lambda t: t * 2)(c[0]),
             "members": lambda: [
                 members.sum(reduce=True),

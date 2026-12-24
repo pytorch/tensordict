@@ -264,10 +264,14 @@ def _leaves_in_order(
     td: TensorCollection, sorted: bool | list[NestedKey] | None
 ) -> list:
     """The leaves of ``td`` in the order that the ``sorted`` argument of ``cat_from_tensordict`` and ``stack_from_tensordict`` gives."""
+    values = td.values
+    if not callable(values):
+        # a field of a tensorclass hides the method
+        values = _td_method(td, "values")
     if sorted in (None, False):
-        return list(_td_method(td, "values")(True, True))
+        return list(values(True, True))
     if sorted in (True,):
-        return list(_td_method(td, "values")(True, True, sort=True))
+        return list(values(True, True, sort=True))
     keys = unravel_key_list(sorted)
     if set(keys) != set(td.keys(True, True)):
         raise RuntimeError(

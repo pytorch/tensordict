@@ -134,10 +134,12 @@ if not _strtobool(os.getenv("PYTORCH_TENSORDICT_IMPORT_VMAP", "False")):
         return _td_method(arg, "size")(dim)
 
     def _validate_tensordict_vmap_batch_size(
-        flat_in_dims: list[int | None], flat_args: list[Any]
+        flat_in_dims: list[int | None],
+        flat_args: list[Any],
+        size: Callable[[Any, int], int] = _vmap_size,
     ) -> int:
         batch_sizes = [
-            _vmap_size(arg, in_dim)
+            size(arg, in_dim)
             for in_dim, arg in zip(flat_in_dims, flat_args)
             if in_dim is not None
         ]
@@ -244,8 +246,18 @@ of dimensionality {_vmap_dim(arg)} so expected in_dim to satisfy
         )
 
     vmap_src._process_batched_inputs = _process_batched_inputs
-    # torch calls this one for each chunk, with chunk_size
-    vmap_src._validate_and_get_batch_size = _validate_tensordict_vmap_batch_size  # ty: ignore[invalid-assignment]  # as the others here
+
+    def _validate_chunk_batch_size(
+        flat_in_dims: list[int | None], flat_args: list[Any]
+    ) -> int:
+        # torch calls this for each chunk, with chunk_size. As torch does, it asks
+        # for the size of the data: tensor_split splits the data of an
+        # UnbatchedTensor, but not its batch size, which _vmap_size reads.
+        return _validate_tensordict_vmap_batch_size(
+            flat_in_dims, flat_args, lambda arg, dim: _td_method(arg, "size")(dim)
+        )
+
+    vmap_src._validate_and_get_batch_size = _validate_chunk_batch_size  # ty: ignore[invalid-assignment]  # as the others here
 
     def _create_batched_inputs(
         flat_in_dims: list[int], flat_args: list[Any], vmap_level: int, args_spec
@@ -284,7 +296,7 @@ of dimensionality {_vmap_dim(arg)} so expected in_dim to satisfy
         # would stack every leaf
         if type(td) is LazyStackedTensorDict:
             return any(_batched_at(member, vmap_level) for member in td.tensordicts)
-        for value in td.values():
+        for value in _td_method(td, "values")():
             if isinstance(value, Tensor):
                 if torch._C._functorch.maybe_get_level(value) >= vmap_level:
                     return True
