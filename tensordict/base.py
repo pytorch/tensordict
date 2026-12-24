@@ -3289,6 +3289,31 @@ def _has_unmatched_member_key(keys: list, source: dict) -> bool:
     return False
 
 
+def _member_levels(td: TensorDictBase, path: tuple) -> list[int] | None:
+    """The levels of ``path`` that are the index of a member of a lazy stack of ``td``, or ``None`` without such a node.
+
+    ``path`` is a node as ``_NESTED_TENSORS_AS_LISTS`` lists it. In
+    ``("n", "0")``, the ``"0"`` is a member if ``td["n"]`` is a lazy stack, and
+    else an entry of that name (#4091).
+    """
+    from tensordict._lazy import LazyStackedTensorDict
+
+    levels = []
+    for level, part in enumerate(path):
+        if type(td) is not _TENSORDICT_TYPE:
+            td = _unwrap(td)
+            if isinstance(td, LazyStackedTensorDict):
+                if not part.isdecimal() or int(part) >= len(td.tensordicts):
+                    return None
+                td = td.tensordicts[int(part)]
+                levels.append(level)
+                continue
+        td = td._get_str(part, None)
+        if not _is_tensor_collection(type(td)):
+            return None
+    return levels
+
+
 def _read_at_members(td: TensorDictBase, source: TensorDictBase, key: tuple) -> Any:
     """The tensor of ``source`` for the key of ``td`` that passes through members of lazy stacks, or ``None``.
 
@@ -8185,7 +8210,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         source = dict(zip(*input_dict_or_td._items_list(True, True)))
         new_keys = [key for key in keys if key in source]
         unmatched = len(new_keys) < min(len(keys), len(source))
-        missing = keys
+        # the keys of self to look up at the members of its lazy stacks
+        missing = keys if unmatched else []
         if (
             unmatched
             and (new_keys or _has_typed_tensordict(input_dict_or_td))
@@ -8197,34 +8223,31 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # lists all its leaves so (#2772): read those keys stacked
             # instead (#2768)
             missing = []
-            container = listed = None
+            container = None
             for key in keys:
-                if key in source:
-                    continue
-                path = key if type(key) is tuple else (key,)
-                if path[:-1] != container:
-                    container = path[:-1]
-                    member = any(map(str.isdigit, container))
-                    if member and listed is None:
-                        listed = {key[:-1] for key in source if type(key) is tuple}
-                    # The input lists this member too, so it lacks the key: a
-                    # partial update skips these lookups. An entry whose name
-                    # is a number is no member: it is looked up.
-                    lacks = (
-                        member
-                        and container in listed
-                        and input_dict_or_td._get_tuple(container, None) is None
-                    )
-                if lacks:
-                    continue
-                val = input_dict_or_td._get_tuple(path, None)
-                if isinstance(val, Tensor):
-                    source[key] = val
-                elif member:
-                    missing.append(key)
+                if key not in source:
+                    path = key if type(key) is tuple else (key,)
+                    node = path[:-1]
+                    if node != container:
+                        container = node
+                        members = any(map(str.isdigit, container)) and (
+                            _member_levels(self, container)
+                        )
+                        # the input lists all leaves of the same member: a
+                        # partial update skips the lookups of the others
+                        lacks = members and members == _member_levels(
+                            input_dict_or_td, container
+                        )
+                    if lacks:
+                        continue
+                    val = input_dict_or_td._get_tuple(path, None)
+                    if isinstance(val, Tensor):
+                        source[key] = val
+                    elif members:
+                        missing.append(key)
             new_keys = [key for key in keys if key in source]
         if (
-            unmatched
+            missing
             # the dense tensordicts skip the walk of _has_lazy_stack
             and _has_unmatched_member_key(missing, source)
             and _has_lazy_stack(self)
