@@ -8258,7 +8258,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # lists all its leaves so (#2772): read those keys stacked
             # instead (#2768)
             missing = []
-            container = stack = leaves = None
+            container = stack = entries = leaves = None
             for key in keys:
                 if key in source:
                     continue
@@ -8266,11 +8266,14 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 if path[:-1] != container:
                     container = path[:-1]
                     names = tuple(filterfalse(str.isdigit, container))
-                    if len(names) == len(container):
+                    if len(names) == len(container) or container[:-1] == entries:
+                        # also next to an entry whose name is a number
                         stack = None
                     elif stack is None or container[: len(stack)] != stack:
                         stack, held = _find_stack(self, input_dict_or_td, container)
-                        if held and leaves is None:
+                        if stack is None:
+                            entries = container[:-1]
+                        elif held and leaves is None:
                             leaves = _named_leaves(source)
                 if stack is not None:
                     # self lists this key once per member of a lazy stack: skip
