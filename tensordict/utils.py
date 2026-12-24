@@ -812,9 +812,9 @@ def _set_item(
         else:
             tensor[index] = value
         return tensor
-    from tensordict.tensorclass import NonTensorData, NonTensorStack
-
     if is_non_tensor(tensor):
+        from tensordict.tensorclass import NonTensorData, NonTensorStack
+
         if isinstance(value, NonTensorData) and isinstance(tensor, NonTensorData):
             try:
                 is_same = bool(tensor.data == value.data)
@@ -3114,7 +3114,11 @@ def _get_shape_from_args(*args, kwarg_name="size", **kwargs):
     if not args and not kwargs:
         return ()
     if args:
-        if len(args) > 1 or isinstance(args[0], Number):
+        # perf: rule out a tuple first, as isinstance() with an abstract class
+        # looks in a cache that all threads share
+        if len(args) > 1 or (
+            not isinstance(args[0], tuple) and isinstance(args[0], (int, Number))
+        ):
             size = args
         else:
             size = args[0]

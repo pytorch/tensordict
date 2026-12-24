@@ -27,9 +27,9 @@ on:
 #        required: true
       PYPI_TOKEN:
         required: false
-  # run every day at 13:45am
+  # run every day at 13:46 UTC
   schedule:
-    - cron:  '45 13 * * *'
+    - cron:  '46 13 * * *'
   # or manually trigger it
   workflow_dispatch:
   push:
@@ -118,14 +118,13 @@ jobs:
 
   # The other workflows run only the smoke test on Windows and Linux ARM. This
   # job runs the tensordict, tensorclass, nn and memmap tests there, against
-  # the wheel and stable torch, in the scheduled and manual runs only. Like test-wheel, it never fails the
-  # workflow or blocks the upload. It skips the distributed, store and
-  # multiprocessing tests.
+  # the wheel and stable torch, in the scheduled and manual runs only. A failure
+  # fails the workflow, but doesn't block the upload, which needs test-wheel
+  # only. It skips the distributed, store and multiprocessing tests.
   test-subset:
     # Don't run on forked repos.
     if: ${{ github.repository_owner == 'pytorch' && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') }}
     needs: build-wheel
-    continue-on-error: true
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -165,6 +164,8 @@ jobs:
         shell: bash
         run: |
           # Avoid ambiguity of "import tensordict" by deleting the source files.
+          # Two of the deselected tests read them: test_wheel_ships_type_information
+          # and test_stub_matches_runtime_class.
           rm -rf tensordict/
           python -m torch.utils.collect_env
           python -m pytest test/tensordict test/tensorclass test/nn test/memmap \
@@ -176,6 +177,8 @@ jobs:
               --deselect test/memmap/test_memmap.py::TestIndexing::test_send_across_procs_index \
               --deselect test/memmap/test_memmap.py::TestIndexing::test_send_across_procs_split \
               --deselect test/memmap/test_zarr.py::TestZarrSerialization::test_zarr_multiprocessing \
+              --deselect test/tensorclass/test_tensorclass.py::test_wheel_ships_type_information \
+              --deselect test/tensorclass/test_typedtensordict.py::TestConstruction::test_stub_matches_runtime_class \
               -n auto --dist worksteal --timeout 120 --instafail --durations 20
 
   upload-wheel:

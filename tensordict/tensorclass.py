@@ -3270,7 +3270,13 @@ def _from_tensordict(
             does not run ``__post_init__`` on a rebuild.
 
     """
-    if safe and not isinstance(tensordict, TensorDictBase):
+    # perf: the exact class first, as isinstance() with an abstract class looks in
+    # a cache that all threads share
+    if (
+        safe
+        and type(tensordict) is not TensorDict
+        and not isinstance(tensordict, TensorDictBase)
+    ):
         raise RuntimeError(
             f"Expected a TensorDictBase instance but got {type(tensordict)}"
         )
@@ -4427,7 +4433,9 @@ def _wrap_td_method(
     def deliver_result(self, result, kwargs):
         if result is None:
             return
-        if isinstance(result, TensorDictBase) and kwargs.get("out") is not result:
+        if (
+            type(result) is TensorDict or isinstance(result, TensorDictBase)
+        ) and kwargs.get("out") is not result:
             if not is_compiling():
                 non_tensordict = super(type(self), self).__getattribute__(
                     "_non_tensordict"
@@ -5210,8 +5218,8 @@ def _setitem(self, item: NestedKey, value: Any) -> None:
                 )
         item = Ellipsis
     if (
-        isinstance(self, NonTensorData)
-        and is_non_tensor(value)
+        is_non_tensor(value)
+        and isinstance(self, NonTensorData)
         and _non_tensor_value_differs(self, value)
     ):
         raise ValueError(_NON_TENSOR_ONE_VALUE_MSG)

@@ -7681,6 +7681,63 @@ print("done")
         monkeypatch.undo()
         assert not calls
 
+    @pytest.mark.parametrize("kind", ["tensordict", "tensorclass"])
+    @pytest.mark.parametrize(
+        "call",
+        [
+            pytest.param(lambda x, y: x.__setitem__(0, y[0]), id="x[0] = y"),
+            pytest.param(lambda x, y: x.__setitem__([0, 1], y[:2]), id="x[[0, 1]] = y"),
+            pytest.param(lambda x, y: torch.stack([x, y]), id="stack"),
+            pytest.param(lambda x, y: torch.cat([x, y]), id="cat"),
+            pytest.param(
+                lambda x, y: torch.gather(x, 0, torch.tensor([0, 1])), id="gather"
+            ),
+            pytest.param(lambda x, y: x[0], id="x[0]"),
+            pytest.param(lambda x, y: x.unbind(0), id="unbind"),
+            pytest.param(lambda x, y: x.unsqueeze(0), id="unsqueeze"),
+            pytest.param(lambda x, y: x.reshape(2, 2), id="reshape"),
+            pytest.param(lambda x, y: x.view(-1), id="view"),
+            pytest.param(lambda x, y: x.expand(3, 4), id="expand"),
+            pytest.param(lambda x, y: x.clone(), id="clone"),
+            pytest.param(lambda x, y: x + 1, id="x + 1"),
+        ],
+    )
+    def test_common_calls_check_no_abstract_class(self, call, kind, monkeypatch):
+        # isinstance(x, TensorDictBase) asks ABCMeta, which looks in a cache that
+        # all threads share: without the GIL, threads that make such calls wait
+        # for each other there. If this fails, ask type(x) is TensorDict before
+        # the isinstance().
+        def make():
+            td = TensorDict(
+                a=torch.zeros(4),
+                n=TensorDict(b=torch.zeros(4), batch_size=[4]),
+                batch_size=[4],
+            )
+            if kind == "tensorclass":
+                return _LazyStackHolder(held=td, batch_size=[4])
+            return td
+
+        checks = []
+
+        def record(name):
+            check = getattr(abc.ABCMeta, name)
+
+            def recorded(cls, obj):
+                # numbers.Number is an abstract class too
+                if cls.__module__.startswith(("tensordict", "numbers")):
+                    checks.append((name, cls, obj))
+                return check(cls, obj)
+
+            monkeypatch.setattr(abc.ABCMeta, name, recorded)
+
+        x, y = make(), make()
+        call(x, y)
+        record("__instancecheck__")
+        record("__subclasscheck__")
+        call(x, y)
+        monkeypatch.undo()
+        assert not checks
+
     def test_write_scalar_array_and_row_values(self):
         # #3569: the values that these writes store, which the memo of
         # _is_accepted_class must not change.
