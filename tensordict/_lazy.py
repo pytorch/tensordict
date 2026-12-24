@@ -18,7 +18,7 @@ import weakref
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import copy, deepcopy
-from itertools import islice
+from itertools import islice, zip_longest
 from pathlib import Path
 from textwrap import indent
 from typing import (
@@ -128,6 +128,7 @@ from tensordict.utils import (
     _remove_batch_dim,
     _REPR_OPTIONS,
     _shape,
+    _SKIP_TENSORCLASS_POST_INIT,
     _td_fields,
     _unravel_key_to_tuple,
     _user_stacklevel,
@@ -1094,6 +1095,91 @@ def _holds_plain_tensors(td) -> bool:
         else _holds_plain_tensors(value)
         for value in td._tensordict.values()
     )
+
+
+def _sources_as_read(sources, dests, is_leaf, update_batch_size):
+    """``sources``, for an update whose step ``i`` writes ``sources[i]`` into ``dests[i]`` (#4064).
+
+    If a step reads a member of ``dests`` that an earlier one has updated, as
+    in ``td.update(td[[2, 1, 0]])``, the sources that the update changes are
+    copied. The extra sources of a longer list are read last.
+    """
+    writers = {}
+    stale = False
+    for source, dest in zip_longest(sources, dests):
+        if source is not dest:
+            if id(source) in writers:
+                stale = True
+            writers[id(dest)] = source
+    if not stale:
+        return sources
+    token = _SKIP_TENSORCLASS_POST_INIT.set(True)
+    try:
+        return [
+            source
+            if source is dest or id(source) not in writers
+            else _copy_before_update(
+                source, writers[id(source)], is_leaf, update_batch_size
+            )
+            for source, dest in zip_longest(sources, dests)
+        ]
+    finally:
+        _SKIP_TENSORCLASS_POST_INIT.reset(token)
+
+
+def _unwrap_params(td) -> Any:
+    """The tensordict behind a tensorclass, a ``TypedTensorDict``, or a ``TensorDictParams``, else ``td``."""
+    td = _unwrap(td)
+    params = getattr(td, "_param_td", None)
+    return td if params is None else _unwrap_params(params)
+
+
+def _copy_before_update(td, source, is_leaf, update_batch_size):
+    """A copy of ``td`` that ``td.update(source)`` does not change.
+
+    The update merges the nested tensordicts that both have, and replaces the
+    other entries. So the copy holds copies of those tensordicts, and the other
+    entries as they are.
+    """
+    if td._reads_return_copies:
+        # an update writes into the arrays of a file
+        return td._fast_apply(lambda x: x)
+    result = td.copy()
+    td, source, copy = map(_unwrap_params, (td, source, result))
+    if isinstance(td, LazyStackedTensorDict):
+        if (
+            isinstance(source, LazyStackedTensorDict)
+            and source.stack_dim == td.stack_dim
+            and len(source.tensordicts) == len(td.tensordicts)
+        ):
+            copy.tensordicts = [
+                _copy_before_update(member, other, is_leaf, update_batch_size)
+                for member, other in zip(td.tensordicts, source.tensordicts)
+            ]
+    elif isinstance(td, TensorDict) and isinstance(source, TensorDict):
+        for key, value in td._tensordict.items():
+            if not _is_tensor_collection(type(value)):
+                continue
+            other = source._tensordict.get(key)
+            if (
+                other is not value
+                and _is_tensor_collection(type(other))
+                and (
+                    not (is_leaf(type(value)) or is_leaf(type(other)))
+                    # update_batch_size=True changes a leaf of another size in place
+                    or (
+                        update_batch_size
+                        and type(value) is type(other)
+                        and value.shape != other.shape
+                    )
+                )
+            ):
+                # update() does not hand is_leaf to the nested tensordicts
+                value = _copy_before_update(
+                    value, other, _is_leaf_nontensor, update_batch_size
+                )
+            copy._tensordict[key] = value
+    return result
 
 
 def _stack_reordered_source(td):
@@ -5558,6 +5644,16 @@ class LazyStackedTensorDict(TensorDictBase):
             elif len(sources) < n:
                 raise ValueError(
                     "cannot update stacked tensordicts with different shapes when update_batch_size=False."
+                )
+            # In place, the tensors would have to be copied too, as update_() does.
+            # In code that Dynamo compiles, the check would guard on the identity
+            # of the members.
+            if len(sources) > 1 and not inplace and not is_dynamo_compiling():
+                sources = _sources_as_read(
+                    sources if update_batch_size else sources[:n],
+                    self.tensordicts,
+                    is_leaf,
+                    update_batch_size,
                 )
             _update_members(zip(self.tensordicts, sources), kwargs)
             if update_batch_size:
