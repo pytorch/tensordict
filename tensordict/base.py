@@ -19,9 +19,10 @@ import os.path
 import sys
 import warnings
 import weakref
-from collections.abc import Collection, Iterable, Mapping, MutableMapping
+from collections.abc import Iterable, Mapping, MutableMapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import lru_cache, wraps
+from itertools import filterfalse
 from pathlib import Path
 from textwrap import indent
 from threading import local, RLock
@@ -3333,52 +3334,45 @@ def _has_unmatched_member_key(keys: list, source: dict) -> bool:
     return False
 
 
-def _names_for_node(
+def _find_stack(
     td: TensorDictBase, source: TensorDictBase, path: tuple
-) -> Collection | None:
-    """The names that ``source`` holds in place of the node ``path`` of ``td``, or ``None`` below a tensor.
+) -> tuple[tuple | None, bool]:
+    """The path of the first lazy stack of ``td`` that ``path`` goes into a member of, and whether ``source`` has an entry there.
 
-    ``path`` is listed by ``_NESTED_TENSORS_AS_LISTS``, as ``("n", "0")``. If
-    ``td["n"]`` is a lazy stack, its member ``0`` faces the same member of
-    ``source["n"]`` if that is stacked alike, else ``source["n"]`` as a whole.
+    If ``source`` lacks an entry on the way, returns the path of that entry and
+    ``False``. If there is no such stack, returns ``None``: a number in
+    ``path`` can also be the name of an entry, as in the parameters of an
+    ``nn.Sequential``.
     """
-    for level, part in enumerate(path, 1):
+    for level, part in enumerate(path):
         if type(td) is not _TENSORDICT_TYPE:
             td = _unwrap(td)
-            members = td._members_as_lists()
-            if members is not None:
-                dim, td = td.stack_dim, members[int(part)]
-                source = _unwrap(source)
-                nodes = source._members_as_lists()
-                if (
-                    nodes is not None
-                    and len(nodes) == len(members)
-                    and source.stack_dim == dim
-                ):
-                    source = nodes[int(part)]
-                else:
-                    nodes = (source,)
-                if part not in source.keys():
-                    continue
-                # An entry is named as the member is: a lookup can read it, and
-                # raise. Leave out only the names that no member holds.
-                names = set()
-                for node in (*nodes, source._get_str(part, None)):
-                    if _is_tensor_collection(type(node)):
-                        names.update(_names_for_node(td, node, path[level:]) or ())
-                return names
-        if type(source) is _TENSORDICT_TYPE:
-            source = source._tensordict.get(part)
-        else:
-            source = source._get_str(part, None)
+            if td._members_as_lists() is not None:
+                return path[:level], True
+        source = source._get_str(part, None)
         if source is None:
-            return ()
-        if not _is_tensor_collection(type(source)):
-            return None
+            return path[: level + 1], False
         td = td._get_str(part, None)
-    if type(source) is _TENSORDICT_TYPE:
-        return source._tensordict
-    return set(source.keys())
+        if not (
+            _is_tensor_collection(type(td)) and _is_tensor_collection(type(source))
+        ):
+            break
+    return None, False
+
+
+def _named_leaves(keys: Iterable) -> set:
+    """``keys`` as pairs of the container, without the parts that can be the index of a member of a lazy stack, and the leaf."""
+    leaves = set()
+    container = names = ()
+    for key in keys:
+        if type(key) is not tuple:
+            leaves.add(((), key))
+            continue
+        if key[:-1] != container:
+            container = key[:-1]
+            names = tuple(filterfalse(str.isdigit, container))
+        leaves.add((names, key[-1]))
+    return leaves
 
 
 def _read_at_members(td: TensorDictBase, source: TensorDictBase, key: tuple) -> Any:
@@ -8252,38 +8246,64 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         source = dict(zip(*input_dict_or_td._items_list(True, True)))
         new_keys = [key for key in keys if key in source]
         unmatched = len(new_keys) < min(len(keys), len(source))
-        stacked = (
+        # the keys to look up at the members of the lazy stacks of self
+        missing = keys if unmatched else []
+        if (
             unmatched
             and (new_keys or _has_typed_tensordict(input_dict_or_td))
             and _has_lazy_stack(input_dict_or_td)
-        )
-        if stacked or (
-            unmatched
-            # the dense tensordicts skip the walk of _has_lazy_stack
-            and _has_unmatched_member_key(keys, source)
-            and _has_lazy_stack(self)
         ):
-            # A nested lazy stack lists the leaves of each member, under keys
-            # that the other side lacks: read those of the input stacked
-            # (#2768), also under a TypedTensorDict (#2772), and those for a
-            # stack of self at the index of each member (#2775), or both (#4091)
-            container = None
+            # a nested lazy stack lists the leaves of each member, under
+            # keys that self lacks, which leaves keys of self unmatched,
+            # and a TypedTensorDict over a lazy stack, also a nested one,
+            # lists all its leaves so (#2772): read those keys stacked
+            # instead (#2768)
+            missing = []
+            container = stack = entries = leaves = None
             for key in keys:
                 if key in source:
                     continue
                 path = key if type(key) is tuple else (key,)
                 if path[:-1] != container:
                     container = path[:-1]
-                    names = None
-                    if stacked and any(map(str.isdigit, container)):
-                        names = _names_for_node(self, input_dict_or_td, container)
-                if names is not None and path[-1] not in names:
-                    continue
-                val = input_dict_or_td._get_tuple(path, None) if stacked else None
-                if val is None and (names is not None or not stacked):
-                    val = _read_at_members(self, input_dict_or_td, path)
+                    names = tuple(filterfalse(str.isdigit, container))
+                    if len(names) == len(container) or container[:-1] == entries:
+                        # also next to an entry whose name is a number
+                        stack = None
+                    elif stack is None or container[: len(stack)] != stack:
+                        stack, held = _find_stack(self, input_dict_or_td, container)
+                        if stack is None:
+                            entries = container[:-1]
+                        elif held and leaves is None:
+                            leaves = _named_leaves(source)
+                if stack is not None:
+                    # self lists this key once per member of a lazy stack: skip
+                    # the lookups if the input has no leaf of these names
+                    if not held or (names, path[-1]) not in leaves:
+                        continue
+                val = input_dict_or_td._get_tuple(path, None)
                 if isinstance(val, Tensor):
                     source[key] = val
+                elif stack is not None:
+                    missing.append(key)
+            new_keys = [key for key in keys if key in source]
+        if (
+            missing
+            # the dense tensordicts skip the walk of _has_lazy_stack
+            and _has_unmatched_member_key(missing, source)
+            and _has_lazy_stack(self)
+        ):
+            # a lazy stack of self lists the leaves of each member, under
+            # keys that the input lacks: read those keys at the index of
+            # each member instead (#2775), also if the input holds a lazy stack
+            # elsewhere (#4091)
+            for key in missing:
+                if key not in source:
+                    val = _read_at_members(
+                        self, input_dict_or_td, _unravel_key_to_tuple(key)
+                    )
+                    if val is not None:
+                        source[key] = val
             new_keys = [key for key in keys if key in source]
         other_val = [source[key] for key in new_keys]
         if not new_keys:
