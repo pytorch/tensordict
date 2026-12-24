@@ -1298,14 +1298,18 @@ class TestZarrNonTensor:
 
     def test_inplace_foreign_string_array_tensor_list(self, tmp_path):
         # #3816: a list that is not all strings is not handed to numpy, which
-        # raises on tensors that require grad, so the write returns as before
+        # raises on tensors that require grad: the write names the list (#3851),
+        # and the column keeps its strings
         path = tmp_path / "foreign.zarr"
         root = zarr.open_group(str(path), mode="w")
         root.create_array("names", shape=(3,), dtype="U3")[:] = ["ann", "bob", "cy"]
         td = PersistentTensorDict.from_zarr(path, mode="r+")
         value = NonTensorData([torch.zeros(1, requires_grad=True)] * 3, batch_size=[3])
-        assert td.set_("names", value) is td
+        with pytest.raises(TypeError, match="Cannot write a value of type list"):
+            td.set_("names", value)
         td.close()
+        reopened = zarr.open_group(str(path), mode="r")
+        assert reopened["names"][:].tolist() == ["ann", "bob", "cy"]
 
     # #3874: a whole-column write of a Fortran-ordered array of strings into a
     # single-chunk column put the strings in the wrong cells with zarr < 3.3
