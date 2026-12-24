@@ -3181,6 +3181,22 @@ class TestNonTensorData:
         assert data_memmap.is_memmap()
         assert data_memmap._is_memmap
 
+    @pytest.mark.parametrize(
+        "value",
+        [
+            [[[1], [2]], [[3], [4, 5]]],
+            [[["a", "b"], ["c"]], [["d"], ["e"]]],
+            [[[[1], [2]], [[3], [4]]], [[[5], [6]], [[7], [8, 9]]]],
+        ],
+        ids=str,
+    )
+    def test_memmap_stack_ragged_third_level(self, tmp_path, value):
+        # #3840: such a list was saved without an error, and load_memmap raised
+        TensorDict(s=NonTensorStack.from_list(value), batch_size=[2]).memmap(tmp_path)
+        loaded = TensorDict.load_memmap(tmp_path)
+        assert loaded["s"] == value
+        assert loaded[1]["s"] == value[1]
+
     def test_memmap_stack_overwrite_removes_stale_pickle(self, tmp_path):
         pickled = torch.stack(
             [
@@ -3546,6 +3562,36 @@ class TestNonTensorData:
         stack = torch.stack([rows, rows.clone()]).get("s")
         with pytest.raises(AttributeError, match="non-unique data"):
             stack.data
+
+    @pytest.mark.parametrize("cls", [NonTensorData, MetaData])
+    @pytest.mark.parametrize(
+        "values",
+        [
+            [["a", "a"], ["b", "b"]],
+            [["a"], ["b", "c"]],
+            [["a", "a"], ["a", "b"]],
+            [[["a"], ["a"]], [["a"], ["b"]]],
+            [[(1, 2)], [(1, 3)]],
+        ],
+        ids=str,
+    )
+    def test_stack_data_nested(self, cls, values):
+        # #3840: .data of a nested stack compared only its first inner stack
+        def stack(values):
+            if isinstance(values, list):
+                return NonTensorStack(*[stack(value) for value in values])
+            return cls(values)
+
+        td = TensorDict(s=stack(values), batch_size=[2])
+        with pytest.raises(AttributeError, match="non-unique data"):
+            td.get("s").data
+        with _set_capture_non_tensor_stack(True):
+            assert td.get_non_tensor("s") == values
+        first = values[0][0]
+        while isinstance(first, list):
+            first = first[0]
+        # equal values are still one value, whatever the shape
+        assert stack([[first] * 2, [first]]).data == first
 
     @pytest.mark.skipif(IS_FB, reason="deactivating on fbcode")
     def test_memmap_stack_setitem_threads(self, tmpdir, monkeypatch):

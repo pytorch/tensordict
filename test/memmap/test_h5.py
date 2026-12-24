@@ -22,6 +22,7 @@ import torch
 from tensordict import (
     lazy_stack,
     MemoryMappedTensor,
+    MetaData,
     NonTensorData,
     NonTensorStack,
     PersistentTensorDict,
@@ -1184,6 +1185,209 @@ class TestH5Serialization:
             assert f["names"].asstr()[()].tolist() == ["a", "a"]
             assert f["x"][()].tolist() == [0.0, 0.0]
 
+    # #3840: a nested list was written as its first value if the values of its
+    # first inner list are equal, and td[key] read only the first string
+    @pytest.mark.parametrize(
+        "value",
+        [
+            [["a", "a"], ["b", "b"]],
+            [[b"a", b"a"], [b"b", b"b"]],
+            [[1, 1], [2, 2]],
+            [[0.5, 0.5], [1.5, 1.5]],
+            [[True, True], [False, False]],
+            [[1, 1], [1, 2]],
+            [[[1, 1], [1, 1]], [[1, 1], [2, 2]]],
+        ],
+        ids=str,
+    )
+    @pytest.mark.parametrize("write", ["to_h5", "set", "set_"])
+    def test_h5_nested_values(self, tmp_path, value, write):
+        path = tmp_path / "file.h5"
+        td = TensorDict(s=NonTensorStack.from_list(value), batch_size=[2])
+        if write == "to_h5":
+            h5td = td.to_h5(path)
+        else:
+            h5td = PersistentTensorDict(filename=path, mode="w", batch_size=[2])
+            if write == "set_":
+                h5td.set("s", "x")
+            getattr(h5td, write)("s", td.get("s"))
+        assert h5td["s"] == td["s"] == value
+        h5td.close()
+        h5td = PersistentTensorDict(filename=path, mode="r", batch_size=[2])
+        assert h5td["s"] == value
+        assert h5td.get("s").tolist() == value
+        assert h5td.to_tensordict()["s"] == value
+        assert h5td[1]["s"] == value[1]
+        h5td.close()
+
+    # #3840: a nested list of equal values is still stored as one value
+    @pytest.mark.parametrize(
+        "value", [[[1, 1], [1, 1]], [[0.5], [0.5, 0.5]], [[[True]], [[True]]]], ids=str
+    )
+    def test_h5_nested_equal_values_unchanged(self, tmp_path, value):
+        path = tmp_path / "file.h5"
+        h5td = PersistentTensorDict(filename=path, mode="w", batch_size=[2])
+        h5td.set("s", NonTensorStack.from_list(value))
+        h5td.set_("s", NonTensorStack.from_list(value))
+        first = np.array(value[0]).flat[0]
+        assert h5td["s"] == first
+        h5td.close()
+        with h5py.File(path, "r") as f:
+            assert f["s"].shape == ()
+            assert f["s"][()] == first
+
+    # #3840: a list that h5 cannot hold was written as its first value; it
+    # raises, and the file keeps what it held
+    @pytest.mark.parametrize(
+        "value, error",
+        [
+            ([["a"], ["b", "c"]], TypeError),
+            ([[1], [2, 3]], ValueError),
+            ([["a", "a"], [1, 1]], TypeError),
+        ],
+        ids=str,
+    )
+    @pytest.mark.parametrize("target", ["new", "str", "names"])
+    def test_h5_nested_values_raise(self, tmp_path, value, error, target):
+        path = tmp_path / "file.h5"
+        with h5py.File(path, "w") as f:
+            f.create_dataset("names", data=["ann", "bob"], dtype=h5py.string_dtype())
+        h5td = PersistentTensorDict(filename=path, mode="r+")
+        h5td.set("str", "x")
+        value = NonTensorStack.from_list(value)
+        with pytest.raises(error):
+            h5td.set(target, value)
+        if target != "new":
+            with pytest.raises((error, ValueError)):
+                h5td.set_(target, value)
+        h5td.close()
+        with h5py.File(path, "r") as f:
+            assert sorted(f) == ["names", "str"]
+            assert f["names"].asstr()[()].tolist() == ["ann", "bob"]
+            assert f["str"].asstr()[()] == "x"
+
+    # #3840: set_ wrote the first value into every element of a dataset that
+    # takes it; it raises as TensorDict.set_ does
+    @pytest.mark.parametrize(
+        "dtype, value",
+        [
+            ([("x", "f4"), ("y", "i4")], [[7, 7], [9, 9]]),
+            ([("x", "f4"), ("y", "i4")], [[7], [9, 9]]),
+            ("V2", [[7, 7], [9, 9]]),
+            ("?", [["a"], ["b"]]),
+            ("f8", [["1.5"], ["2.5"]]),
+            ("i4", [["1", "1"], ["2", "2"]]),
+            ("M8[s]", [[1, 1], [2, 2]]),
+            ("M8[s]", [[np.datetime64("2020")], [np.datetime64("2021")]]),
+        ],
+        ids=str,
+    )
+    def test_h5_set_nested_values_foreign_raises(self, tmp_path, dtype, value):
+        path = tmp_path / "file.h5"
+        data = np.zeros(2, dtype)
+        if data.dtype.kind == "M":
+            data = data.astype(h5py.opaque_dtype(data.dtype))
+        with h5py.File(path, "w") as f:
+            f["c"] = data
+        h5td = PersistentTensorDict(filename=path, mode="r+")
+        with pytest.raises(ValueError, match="Failed to update 'c'"):
+            h5td.set_("c", NonTensorStack.from_list(value))
+        h5td.close()
+        with h5py.File(path, "r") as f:
+            assert f["c"].dtype == data.dtype
+            assert f["c"][()].tolist() == data.tolist()
+
+    # #3840: a stack with a MetaData raised, and it still does over another
+    # tool's array, also if its values are equal
+    @pytest.mark.parametrize("cls", [NonTensorData, MetaData])
+    @pytest.mark.parametrize(
+        "dtype, value",
+        [("?", "a"), ("S3", "a"), ("V2", 7), ([("x", "f4")], 7), ("M8[s]", "2020")],
+    )
+    def test_h5_set_equal_metadata_foreign_raises(self, tmp_path, dtype, value, cls):
+        path = tmp_path / "file.h5"
+        data = np.zeros(2, dtype)
+        if data.dtype.kind == "M":
+            data = data.astype(h5py.opaque_dtype(data.dtype))
+        with h5py.File(path, "w") as f:
+            f["c"] = data
+        h5td = PersistentTensorDict(filename=path, mode="r+", batch_size=[2])
+        stack = NonTensorStack(cls(value), MetaData(value))
+        with pytest.raises(ValueError, match="Failed to update 'c'"):
+            h5td.set_("c", stack)
+        with pytest.raises(RuntimeError, match="in place"):
+            h5td.set_at_("c", stack, slice(None))
+        h5td.close()
+        with h5py.File(path, "r") as f:
+            assert f["c"][()].tolist() == data.tolist()
+
+    # #3840: a stack with a MetaData replaces an entry that tensordict wrote. One
+    # value for all could lose its type or its end in the old array
+    @pytest.mark.parametrize("cls", [NonTensorData, MetaData])
+    @pytest.mark.parametrize("old, new", [(7, "1"), (b"x", "ab"), ("x", "a")])
+    def test_h5_set_equal_metadata_own_entry(self, tmp_path, old, new, cls):
+        h5td = PersistentTensorDict(
+            filename=tmp_path / "file.h5", mode="w", batch_size=[2]
+        )
+        h5td.set("s", NonTensorData(old))
+        h5td.set_("s", NonTensorStack(cls(new), MetaData(new)))
+        assert h5td["s"] == new
+        assert h5td.get("s").tolist() == [new, new]
+        h5td.close()
+
+    # #3840: a stack with a MetaData, and a nested list whose first inner list
+    # holds one value, raise if the file would give another value back
+    @pytest.mark.parametrize("write", ["set", "set_"])
+    @pytest.mark.parametrize(
+        "value",
+        [
+            NonTensorStack(MetaData(b"a"), MetaData(b"b\0")),
+            NonTensorStack(MetaData(b"a\0"), MetaData(b"a\0")),
+            NonTensorStack(MetaData((1, 2)), MetaData((1, 2))),
+            NonTensorStack.from_list([[b"a", b"a"], [b"b\0", b"b"]]),
+        ],
+    )
+    def test_h5_set_unstorable_values_raises(self, tmp_path, value, write):
+        h5td = PersistentTensorDict(
+            filename=tmp_path / "file.h5", mode="w", batch_size=[2]
+        )
+        h5td.set("s", NonTensorData(7))
+        with pytest.raises((TypeError, ValueError)):
+            getattr(h5td, write)("s", value)
+        assert h5td["s"] == 7
+        h5td.close()
+
+    # #3840: strings still replace datetimes, as the write of one string does
+    @pytest.mark.parametrize("value", [["a", "b"], ["2020-01-01", "2021-01-01"]])
+    def test_h5_set_nested_strings_over_datetimes(self, tmp_path, value):
+        h5td = PersistentTensorDict(
+            filename=tmp_path / "file.h5", mode="w", batch_size=[2]
+        )
+        h5td.set("s", np.datetime64("2000-01-01"))
+        value = [[value[0]] * 2, [value[1]] * 2]
+        h5td.set_("s", NonTensorStack.from_list(value))
+        assert h5td["s"] == value
+        h5td.close()
+
+    # #3840: a stack of a value with a batch size and an inner stack, and a
+    # stack of MetaData, still raise in place over a tensor or a sub-tensordict
+    @pytest.mark.parametrize("key", ["x", "sub"])
+    @pytest.mark.parametrize("write", ["set_", "__setitem__"])
+    @pytest.mark.parametrize("cls", [NonTensorData, MetaData])
+    def test_h5_set_stack_keeps_tensors(self, tmp_path, key, write, cls):
+        td = TensorDict(x=torch.ones(2), sub={"w": torch.ones(2, 3)}, batch_size=[2])
+        h5td = td.to_h5(tmp_path / "file.h5")
+        if cls is MetaData:
+            value = NonTensorStack(MetaData("a"), MetaData("b"))
+        else:
+            value = NonTensorStack(
+                NonTensorData("a", batch_size=[2]), NonTensorStack("b", "b")
+            )
+        with pytest.raises((TypeError, ValueError)):
+            getattr(h5td, write)(key, value)
+        assert (h5td.to_tensordict() == td).all()
+        h5td.close()
+
     # #3840: set_ over a key that holds a sub-tensordict raises as before
     def test_h5_set_nested_strings_group_unchanged(self, tmp_path):
         h5td = PersistentTensorDict(filename=tmp_path / "file.h5", mode="w")
@@ -1191,6 +1395,32 @@ class TestH5Serialization:
         with pytest.raises(TypeError, match="A name should be string or bytes"):
             h5td.set_("sub", [["a"], ["b"], ["c"]])
         assert h5td["sub", "x"].tolist() == [0.0, 0.0, 0.0]
+        h5td.close()
+
+    # #3848: strings that h5 cannot hold raise before the old entry is deleted
+    @pytest.mark.parametrize("write", ["set", "set_"])
+    @pytest.mark.parametrize("key", ["k", ("g", "k")])
+    @pytest.mark.parametrize("cls", [NonTensorData, MetaData])
+    @pytest.mark.parametrize(
+        "value, error",
+        [
+            (["a\0", "a\0"], ValueError),
+            (["a", "b\0"], ValueError),
+            (["\udcff", "\udcff"], UnicodeEncodeError),
+            (["a", "\udcff"], UnicodeEncodeError),
+        ],
+        ids=ascii,
+    )
+    def test_h5_set_unstorable_strings_keeps_entry(
+        self, tmp_path, value, error, cls, key, write
+    ):
+        h5td = PersistentTensorDict(
+            filename=tmp_path / "file.h5", mode="w", batch_size=[2]
+        )
+        h5td.set(key, NonTensorStack("x", "y"))
+        with pytest.raises(error):
+            getattr(h5td, write)(key, NonTensorStack(*map(cls, value)))
+        assert h5td.get(key).tolist() == ["x", "y"]
         h5td.close()
 
     # #3848: a write of strings that h5py cannot encode raised and left the
@@ -2327,6 +2557,36 @@ class TestH5Serialization:
             pytest.skip("h5py does not lock files here")
         assert first == [0.0, 1.0, 2.0]
         assert second == [0.0, 1.0, 2.0]
+        stored = PersistentTensorDict(filename=path, mode="r", batch_size=[3])
+        assert (stored["a"] == torch.arange(3.0)).all()
+        stored.close()
+
+    def test_unpickle_locked_file_without_blocking_io_error(
+        self, tmp_path, monkeypatch
+    ):
+        # #4100: for a file that another process holds, h5py on Windows raises
+        # an OSError that is no BlockingIOError. The load of the pickle of a
+        # mode="w" tensordict then opened the file with "w", which emptied it.
+        path = tmp_path / "s.h5"
+        h5td = PersistentTensorDict(filename=path, mode="w", batch_size=[3])
+        h5td["a"] = torch.arange(3.0)
+        payload = pickle.dumps(h5td)
+        h5td.close()
+        h5py_file = h5py.File
+
+        def locked(name, mode="r", **kwargs):
+            if mode == "r+":
+                raise OSError(
+                    0,
+                    "Unable to synchronously open file (unable to lock file, "
+                    "errno = 0, error message = 'No error', Win32 GetLastError() = 33)",
+                )
+            return h5py_file(name, mode=mode, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(h5py, "File", locked)
+            with pytest.raises(OSError, match="unable to lock file"):
+                pickle.loads(payload)
         stored = PersistentTensorDict(filename=path, mode="r", batch_size=[3])
         assert (stored["a"] == torch.arange(3.0)).all()
         stored.close()
