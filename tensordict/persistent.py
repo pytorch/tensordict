@@ -31,6 +31,7 @@ from tensordict._base.unsupported import (
 from tensordict._deprecation import deprecated
 from tensordict._indexing import convert_ellipsis_to_idx
 from tensordict._td import (
+    _SubTensorDict,
     _TensorDictKeysView,
     _unravel_key_to_tuple,
     NO_DEFAULT,
@@ -48,6 +49,7 @@ from tensordict.base import (
     _is_leaf_nontensor,
     _normalize_from_dict_args,
     _register_tensor_class,
+    _unwrap,
     BEST_ATTEMPT_INPLACE,
     is_tensor_collection,
     T,
@@ -61,6 +63,7 @@ from tensordict.utils import (
     _is_unbatched,
     _LOCK_ERROR,
     _NUMPY_TO_TORCH_DTYPE_DICT,
+    _pass_through,
     _TORCH_TO_NUMPY_DTYPE_DICT,
     _UNBATCHED_SAVE,
     _user_stacklevel,
@@ -2061,9 +2064,10 @@ class PersistentTensorDict(
         if not is_tensor_collection(source):
             source = TensorDict(source, batch_size=batch_size)
         opener = backend_cls(locking=cls.LOCKING)
-        for key in source.keys(True):
+        if backend == "h5":
             # raises before an existing file is emptied (#4090)
-            opener.path(_unravel_key_to_tuple(key), new=True)
+            for key in _nul_keys(source):
+                opener.path(key, new=True)
         file = opener.open_new_file(filename, metadata)
 
         # let's make a tensordict first
@@ -3724,6 +3728,40 @@ def _set_max_batch_size(source: PersistentTensorDict):
                 return
         batch_size.append(curr_dim_size)
         curr_dim += 1
+
+
+def _nul_keys(td: TensorDictBase) -> list[tuple[str, ...]]:
+    """The nested keys of ``td`` that end in a part with a NUL character. No data of a file is read."""
+    td = _unwrap(td)
+    if isinstance(td, TensorDict):
+        result = []
+        for key, value in td._tensordict.items():
+            if "\0" in key:
+                result.append((key,))
+            elif is_tensor_collection(value) and not _pass_through(value):
+                result.extend((key, *nested) for nested in _nul_keys(value))
+        return result
+    if isinstance(td, PersistentTensorDict):
+        # neither h5 nor zarr can hold such a key
+        return []
+    from tensordict._lazy import _CustomOpTensorDict, LazyStackedTensorDict
+
+    if isinstance(td, LazyStackedTensorDict):
+        # a stack has the keys that all its members have
+        members = td.tensordicts
+        return [
+            key
+            for key in (_nul_keys(members[0]) if members else ())
+            if all(key in _nul_keys(member) for member in members[1:])
+        ]
+    if isinstance(td, (_SubTensorDict, _CustomOpTensorDict)):
+        return _nul_keys(td._source)
+    if (params := getattr(td, "_param_td", None)) is not None:
+        # a TensorDictParams
+        return _nul_keys(params)
+    # such as a TensorDictStore, which lists its keys without their data
+    keys = map(_unravel_key_to_tuple, td.keys(True))
+    return [key for key in keys if "\0" in "".join(key)]
 
 
 def _leaf_keys(value, prefix=()):

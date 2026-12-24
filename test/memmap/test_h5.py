@@ -1505,7 +1505,16 @@ class TestH5Serialization:
         ],
         ids=["leaf", "empty"],
     )
-    @pytest.mark.parametrize("cls", [dict, TensorDict])
+    @pytest.mark.parametrize(
+        "cls",
+        [
+            dict,
+            TensorDict,
+            lambda source: lazy_stack([TensorDict(source), TensorDict(source)]),
+            lambda source: {"q": TensorDict(source)._get_sub_tensordict(())},
+        ],
+        ids=["dict", "TensorDict", "lazy_stack", "view"],
+    )
     def test_h5_save_key_with_nul_keeps_file(self, tmp_path, cls, source):
         path = tmp_path / "file.h5"
         with pytest.raises(ValueError, match="cannot hold a NUL character"):
@@ -1516,6 +1525,36 @@ class TestH5Serialization:
             PersistentTensorDict.from_dict(cls(source), path)
         with h5py.File(path, "r") as f:
             assert list(f) == ["kept"]
+
+    # #4090: a stack does not show a key that some of its members lack
+    def test_h5_save_lazy_stack_member_key_with_nul(self, tmp_path):
+        td = TensorDict(a=torch.ones(2))
+        stack = lazy_stack([td, td.copy().set("a\0b", torch.zeros(2))])
+        h5td = PersistentTensorDict.from_dict({"q": stack}, tmp_path / "file.h5")
+        assert set(h5td.keys(True)) == {"q", ("q", "a")}
+        h5td.close()
+
+    # #4090: the check of the keys read the data of every nested file
+    def test_h5_save_reads_nested_file_once(self, tmp_path, monkeypatch):
+        td = TensorDict(a=torch.ones(2), n={"b": torch.zeros(2)}, batch_size=[2])
+        file = td.to_h5(tmp_path / "file.h5")
+        reads = []
+        for name in ("__getitem__", "read_direct"):
+            read = getattr(h5py.Dataset, name)
+            monkeypatch.setattr(
+                h5py.Dataset,
+                name,
+                lambda self, *args, _read=read, **kwargs: (
+                    reads.append(self.name) or _read(self, *args, **kwargs)
+                ),
+            )
+        PersistentTensorDict.from_dict({"q": file}, tmp_path / "copy.h5").close()
+        assert sorted(reads) == ["/a", "/n/b"]
+        # an indexed file, whose nested keys a TensorDict cannot list
+        copy = PersistentTensorDict.from_dict({"q": file[:1]}, tmp_path / "view.h5")
+        assert (copy["q"] == td[:1]).all()
+        copy.close()
+        file.close()
 
     # #3848: a write of strings that h5py cannot encode raised and left the
     # new key part-written in the file
