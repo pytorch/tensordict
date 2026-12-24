@@ -15,7 +15,8 @@ batch size `[num_copies]`. A call runs the module once per copy with
 
 `ensemble.parameters()` returns the stacked copies, which an optimizer
 can train. It also returns the parameters of the original `module`,
-which the call does not use.
+which the call does not use. The buffers of `module` are stacked in
+`ensemble.params_td` too, and stay buffers.
 
 A deep copy of an ensemble has its own parameters, but still runs the module
 of the original: `eval()` on the copy, for example, has no effect. For an
