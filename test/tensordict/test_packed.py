@@ -83,6 +83,8 @@ pytestmark = [
     # torch 2.11 imports its own deprecated code when it resets Dynamo on a GPU
     pytest.mark.filterwarnings("ignore:`torch.jit.script_method` is deprecated"),
     pytest.mark.filterwarnings("ignore:This DataLoader will create"),
+    # a strict export names the line that sets base._PACKED
+    pytest.mark.filterwarnings("ignore:While compiling, we found certain side effect"),
 ]
 
 # What an operation that has no right result may raise
@@ -4590,6 +4592,77 @@ class TestCompile:
         for part, i in zip(out.unbind(0), ids.unbind(0)):
             _assert_batch(part, samples, i)
 
+    @_params(
+        {
+            "add": lambda a, b: a + b,
+            "compare": lambda a, b: a > b,
+            "lerp": lambda a, b: a.lerp(b, 0.5),
+            "apply": lambda a, b: a.apply(torch.add, b),
+            "where": lambda a, b: a.where(a["y"] > 0, b),
+            "add_": lambda a, b: a.add_(b),
+            "update": lambda a, b: a.update(b),
+            "update_": lambda a, b: a.update_(b),
+            "update_at_": lambda a, b: a.update_at_(b[0], 0),
+            "write": lambda a, b: a.__setitem__(slice(1, None), b[1:]) or a,
+            "write_int": lambda a, b: a.__setitem__(0, b[0]) or a,
+            "out": lambda a, b: torch.stack([a, a], out=torch.stack([b, b])),
+        }
+    )
+    def test_other_counts(self, op):
+        def make(*counts):
+            n = sum(counts)
+            rows = TensorDict(x=torch.arange(1.0, n + 1), batch_size=[n])
+            return TensorDict(
+                a=Packed(rows, counts=counts), y=torch.ones(3), batch_size=[3]
+            )
+
+        compiled = torch.compile(op, fullgraph=True, backend="aot_eager")
+        # Each batch has six rows: only the counts tell them apart
+        for counts in ((1, 2, 3), (3, 2, 1), (2, 1, 3), (1, 2, 3)):
+            a, b = make(1, 2, 3), make(*counts)
+            if counts == (1, 2, 3):
+                want = _flat(op(a.clone(), b.clone()))
+                _assert_flat(_flat(compiled(a, b)), [want])
+                continue
+            for call in (op, compiled):
+                with pytest.raises(RuntimeError, match="numbers? of rows"):
+                    call(a.clone(), b)
+
+    def test_broadcast(self):
+        def fn(batch):
+            return batch - batch[0]
+
+        compiled = torch.compile(fn, fullgraph=True, backend="aot_eager")
+        for n in (3, 4):
+            batch = _batch(_samples("tensordict", ((n, 2),) * 3)).select(
+                "cell", ("atoms", "rows", "pos")
+            )
+            _assert_flat(_flat(compiled(batch)), [_flat(fn(batch))])
+
+    @pytest.mark.parametrize("strict", [None, False, True])
+    def test_given_counts(self, strict):
+        class Module(torch.nn.Module):
+            def forward(self, x, counts, others):
+                a, b = (
+                    Packed(TensorDict(x=x, batch_size=[6]), counts=c)
+                    for c in (counts, others)
+                )
+                return (a + b).rows["x"]
+
+        x, counts, module = torch.rand(6), torch.tensor([1, 2, 3]), Module()
+        args = x, counts, counts.clone()
+        if strict is None:
+            compiled = torch.compile(module, fullgraph=True, backend="aot_eager")
+        else:
+            compiled = torch.export.export(module, args, strict=strict).module()
+        assert compiled(*args).equal(2 * x)
+        for call in (module, compiled):
+            with pytest.raises(RuntimeError, match="different numbers of rows"):
+                call(x, counts, counts.flip(0))
+            for wrong in ([1, 2, 4], [-1, 4, 3]):
+                with pytest.raises((RuntimeError, ValueError), match="counts"):
+                    call(x, counts, torch.tensor(wrong))
+
     def test_mask(self):
         # The number of selected elements depends on the data
         def fn(batch, mask):
@@ -4826,6 +4899,18 @@ class TestCUDA:
                 out, want = [out], [want]
             for part, numbers in zip(out, want, strict=True):
                 _assert_batch(part.cpu(), samples, numbers)
+
+    def test_compiled_checks(self):
+        # A message of 255 characters or more would make each of them raise
+        def fn(a, b):
+            out = a + b
+            out[1] = a[1]
+            return Packed(out["a"].rows, counts=b["a"].counts)
+
+        a, b = (TensorDict(a=self._packed(), batch_size=[5]).cuda() for _ in range(2))
+        torch._dynamo.reset()
+        out = torch.compile(fn, fullgraph=True, backend="aot_eager")(a, b)
+        _assert_flat(_flat(out), [_flat(fn(a, b))])
 
     @pytest.mark.parametrize("index_device", ["cpu", "cuda"])
     def test_index_devices(self, index_device):

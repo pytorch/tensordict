@@ -383,8 +383,10 @@ methods look for one in `self` with `_holds_packed`, and check that the counts
 of the operands are equal. The writes (`update`, `update_`, `update_at_`,
 `td[index] = value`) look for one in the value with `_check_packed_write`, and
 check that it fits before they write anything. An entry refuses a value of
-another kind itself, when the write reaches it. Compiled code does not compare
-counts. A new operation that would lose the counts calls `_refuse_packed`.
+another kind itself, when the write reaches it. Compiled code always looks for
+an entry, because reading `base._PACKED` would add a guard, and compares the
+counts with `torch._assert_async`, which raises when the code runs. A new
+operation that would lose the counts calls `_refuse_packed`.
 
 An operation that a backend cannot support raises. The raising bodies are
 written once: private hooks in the mixins of `_base/unsupported.py`

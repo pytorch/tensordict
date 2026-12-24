@@ -1041,13 +1041,16 @@ def _maybe_broadcast_other(
         @wraps(func)
         def new_func(self, *others, **kwargs):
             others, args = others[:n_other], others[n_other:]
-            if (
-                not is_dynamo_compiling()
-                and _PACKED is not None
-                # a tensor or a number has no counts
-                and (kwargs or not _UNCOUNTED.issuperset(map(type, others)))
-                and _holds_packed(self)
-            ):
+            # a tensor or a number has no counts
+            if is_dynamo_compiling():
+                counted = kwargs or any(
+                    [_is_tensor_collection(type(x)) for x in others]
+                )
+            else:
+                counted = _PACKED is not None and (
+                    kwargs or not _UNCOUNTED.issuperset(map(type, others))
+                )
+            if counted and _holds_packed(self):
                 others, kwargs = _packed_operands(self, op, others, kwargs)
             need_broadcast = False
             for other in others:
@@ -1436,7 +1439,7 @@ def _check_packed_write(
 
 def _check_packed_operands(td: TensorDictBase, others: Sequence[Any]) -> None:
     """Raises if ``td`` and one of ``others`` hold a :class:`~tensordict.Packed` entry with other numbers of rows, or if one of ``others`` is a lazy stack whose entry a dense ``td`` cannot read."""
-    if not is_dynamo_compiling() and _PACKED is not None and _holds_packed(td):
+    if (is_dynamo_compiling() or _PACKED is not None) and _holds_packed(td):
         _PACKED._check_operands(td, others)
 
 
@@ -4979,7 +4982,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                             ) from err
                         value = broadcast
 
-            if not is_dynamo_compiling() and _PACKED is not None:
+            if is_dynamo_compiling() or _PACKED is not None:
                 value = _check_packed_write(self, value, index)
             keys = set(self.keys())
             subtd = None
@@ -7774,7 +7777,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             if len(keys_to_update) == 0:
                 return self
             keys_to_update = unravel_key_list(keys_to_update)
-        if not is_dynamo_compiling() and _PACKED is not None:
+        if is_dynamo_compiling() or _PACKED is not None:
             input_dict_or_td = _check_packed_write(
                 self,
                 input_dict_or_td,
@@ -8236,7 +8239,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             if len(keys_to_update) == 0:
                 return self
             keys_to_update = [_unravel_key_to_tuple(key) for key in keys_to_update]
-            if not is_dynamo_compiling() and _PACKED is not None:
+            if is_dynamo_compiling() or _PACKED is not None:
                 input_dict_or_td = _check_packed_write(
                     self, input_dict_or_td, keys_to_update=keys_to_update
                 )
@@ -8545,7 +8548,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 else:
                     if vals:
                         return vals, other_val, None
-        if not is_dynamo_compiling() and _PACKED is not None:
+        if is_dynamo_compiling() or _PACKED is not None:
             input_dict_or_td = _check_packed_write(self, input_dict_or_td)
         keys, vals = self._items_list(True, True)
         source = dict(zip(*input_dict_or_td._items_list(True, True)))
@@ -8710,7 +8713,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 _unravel_key_to_tuple(key) for key in unravel_key_list(keys_to_update)
             ]
         idx = _entry_index(idx)
-        if not is_dynamo_compiling() and _PACKED is not None:
+        if is_dynamo_compiling() or _PACKED is not None:
             input_dict_or_td = _check_packed_write(
                 self, input_dict_or_td, idx, keys_to_update=keys_to_update
             )

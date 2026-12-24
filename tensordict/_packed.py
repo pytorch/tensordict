@@ -312,18 +312,23 @@ _NO_BATCH_DIMS = (
     "line up with the batch dims. Use segment_reduce() for one value per element, or "
     "work on the rows."
 )
+# Compiled code hands these three to a GPU, which takes at most 254 characters
 _OTHER_COUNTS = (
     "The elements of the two Packed entries have different numbers of rows, so their "
     "rows do not pair up. To replace the rows and the counts, assign a new entry, "
     "Packed(rows, counts=counts), to the key or the field."
 )
-_NOT_ROWS = (
-    "Expected a number or a Packed entry to write into a Packed entry, got a {}. Wrap "
-    "its rows, as in Packed(rows, counts=counts), or write into the rows."
+_WRONG_COUNTS = (
+    "The counts of a Packed entry must add up to the number of rows, and none can be "
+    "negative."
 )
 _NEW_BATCH = (
     "A write cannot change the number of rows of an element. Build a new batch "
     "instead, for example with torch.cat([batch[keep], new])."
+)
+_NOT_ROWS = (
+    "Expected a number or a Packed entry to write into a Packed entry, got a {}. Wrap "
+    "its rows, as in Packed(rows, counts=counts), or write into the rows."
 )
 
 
@@ -365,9 +370,8 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
     would lose the counts, such as ``to_dict``, ``to_h5`` and ``vmap``.
 
     Two operands must have the same number of rows in each sample, and so must
-    a value and the samples that it is written to. Code under
-    :func:`torch.compile` does not check this, nor the values of ``counts``: the
-    result can then be wrong, without an error.
+    a value and the samples that it is written to. Otherwise the operation
+    raises. Code under :func:`torch.compile` raises too, when it runs.
 
     Selecting samples that follow one another gives views of the rows, as an
     int, a slice with step 1, or ``split``, ``chunk`` and ``unbind`` along the
@@ -504,8 +508,11 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             raise TypeError(f"The counts must be integers, got {given.dtype}.")
         # a copy: the offsets are computed once, and would not follow a change
         counts = given.to(torch.int64, copy=True)
-        # compiled code cannot raise for the values of a tensor
-        if not is_compiling():
+        if is_compiling():
+            # raises when the compiled code runs, which is when the values are known
+            fit = (counts >= 0).all() & (counts.sum() == n)
+            torch._assert_async(fit, _WRONG_COUNTS)
+        else:
             low, total = torch.stack(
                 [counts.min() if counts.numel() else counts.sum(), counts.sum()]
             ).tolist()
@@ -1104,8 +1111,12 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
                 "Two Packed entries pair up if their batch sizes are the same, got "
                 f"{list(self._batch_size)} and {list(other._batch_size)}. Expand one first."
             )
-        # compiled code cannot raise for the values of a tensor
-        if not is_compiling() and other._segments != self._segments:
+        if other._segments is self._segments:
+            return
+        if is_compiling():  # see _parse_counts
+            same = other._segments.counts == self._segments.counts
+            torch._assert_async(same.all(), _OTHER_COUNTS)
+        elif other._segments != self._segments:
             raise RuntimeError(_OTHER_COUNTS)
 
     # Override: gives each row the value of its element.
@@ -1178,10 +1189,10 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
                     f"Cannot write a Packed entry of batch size {list(value._batch_size)} "
                     f"to elements of batch size {list(counts.shape)}."
                 ) from err
-        # compiled code cannot raise for the values of a tensor
-        if not is_compiling() and value._segments != _Segments(
-            value._segments.n, counts
-        ):
+        if is_compiling():  # see _parse_counts
+            same = value._segments.counts == counts
+            torch._assert_async(same.all(), _NEW_BATCH)
+        elif value._segments != _Segments(value._segments.n, counts):
             raise RuntimeError(_NEW_BATCH)
         return counts, value
 

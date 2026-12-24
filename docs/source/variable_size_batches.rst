@@ -450,12 +450,10 @@ Limits of packed entries
   the rows and gives views of the other tensors. So an in-place operation on
   it, as in ``batch[::2].zero_()``, changes these tensors of the batch but not
   its rows. Write ``batch[::2] = 0``.
-- Code under :func:`torch.compile` does not check the number of rows of each
-  sample. If those of two operands, or of a value and what it is written to,
-  differ, the result can be wrong, without an error. Any index can copy the rows
-  there, ``batch[0]`` too, so write ``batch[0] = 0`` instead of
-  ``batch[0].zero_()``. :func:`torch.export` fixes the counts of a batch that
-  the module takes as an input: build the packed entry inside the module.
+- In code under :func:`torch.compile`, any index can copy the rows,
+  ``batch[0]`` too. So write ``batch[0] = 0`` instead of ``batch[0].zero_()``.
+- :func:`torch.export` fixes the counts of a batch that the module takes as an
+  input: build the packed entry inside the module.
 - The rows of all the samples are together. A function that you give to
   ``apply``, and an operation along the rows such as ``diff`` or ``cumsum``, go
   from the last row of a sample to the first one of the next.
