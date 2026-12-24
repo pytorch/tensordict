@@ -5083,6 +5083,24 @@ class TestLazyStackedTensorDict:
         assert (td_nest_strided.exclude(("td", "a"))[1] == 1).all()
         assert not td_nest_strided["td", "d", "e"].is_nested
 
+    @pytest.mark.parametrize("layout", [torch.strided, torch.jagged])
+    def test_densify_drops_gradient_warns(self, layout):
+        # #4046: the nested tensor of entries whose shapes differ has no gradient
+        # history
+        p = torch.ones(4, requires_grad=True)
+        samples = lazy_stack([TensorDict(a=p[:n] * 2, b=p.sum()) for n in (2, 3)])
+        with pytest.warns(FutureWarning, match="drops the gradient history of .* 'a'"):
+            batch = samples.densify(layout=layout)
+        assert not batch["a"].requires_grad
+        assert batch["b"].requires_grad
+        # No warning if nothing is dropped, or if 0.18 changes nothing: warnings
+        # are errors in this file
+        samples.detach().densify(layout=layout)
+        with torch.no_grad():
+            samples.densify(layout=layout)
+        lazy_stack([TensorDict(a=p[:2] * 2) for _ in range(2)]).densify(layout=layout)
+        lazy_stack([TensorDict(a=p[:n] * 2j) for n in (2, 3)]).densify(layout=layout)
+
     def test_densify_names(self):
         named = TensorDict(x=torch.zeros(3), batch_size=[3], names=["n"])
         unnamed = TensorDict(x=torch.zeros(3), batch_size=[3])
