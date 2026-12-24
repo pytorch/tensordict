@@ -340,8 +340,8 @@ class _NonTensorStackArray:
 
 def _all_of_type(values, ndim, *types) -> bool:
     """Whether every element of the ``ndim``-deep nested list ``values`` is exactly of one of the ``types``."""
-    if ndim == 0:
-        return type(values) in types
+    if ndim == 1:
+        return set(map(type, values)).issubset(types)
     return all(_all_of_type(value, ndim - 1, *types) for value in values)
 
 
