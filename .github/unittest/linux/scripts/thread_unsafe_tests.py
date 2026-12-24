@@ -140,6 +140,8 @@ THREAD_UNSAFE_TESTS = (
     (
         "seeds the process-wide RNG and expects fixed values",
         (
+            # its check fails for about 1% of the draws, but not for the seeded ones
+            "test/nn/test_nn.py::TestCompositeDist::test_icdf",
             "test/nn/test_nn.py::TestCompositeDist::test_sample_list_shape",
             "test/nn/test_nn.py::TestTDModule::test_reset_functional_float_leaves_unchanged",
             "test/tensordict/test_lazy.py::TestLazyStackedTensorDict::test_to_tensordict_same_as_general_path",
@@ -396,10 +398,20 @@ def _fail_on_warning(function):
     return wrapper
 
 
-# Two races in PyTorch 2.16.0 that fail tests at random:
+# Three races in PyTorch 2.16.0 that fail tests at random:
 # - The first vmap call of a process registers kernels. Two threads that make it at
 #   the same time can both register them, with a warning, so the first call is here.
 torch.func.vmap(torch.neg)(torch.zeros(1))
+# - Without the GIL, a thread can get the Python wrapper of a JIT type while another
+#   thread is still making it, and raise a RuntimeError (pybind/pybind11#6353).
+#   PyTorch reads the types in an operator's schema when the operator is first used,
+#   for example on a jagged nested tensor. A wrapper that nothing holds is freed, and
+#   made again at the next read, so this list keeps those of all arguments and returns.
+_jit_types = [
+    value.type
+    for schema in torch._C._jit_get_all_schemas()
+    for value in (*schema.arguments, *schema.returns)
+]
 # - Without the GIL, two threads that each register a hook can get the same hook id
 #   (pytorch/pytorch#210980). If the module of one of them has a hook with this id,
 #   the new hook replaces it. A copy of a hook handle also changes the counter of the
