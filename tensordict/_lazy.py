@@ -5674,6 +5674,20 @@ class LazyStackedTensorDict(TensorDictBase):
                     is_leaf,
                     update_batch_size,
                 )
+            elif (
+                inplace
+                and not is_dynamo_compiling()
+                and len(sources) > 1
+                and _reorders_members(sources, self.tensordicts)
+            ):
+                # With inplace=True, entries are copied into the leaves of the
+                # members, so the tensors of a source member that a later step
+                # reads are cloned before the first write (#4064). A member that
+                # is its own source is written from itself, as before.
+                sources = [
+                    source if source is dest else source.apply(lambda x: x.clone())
+                    for dest, source in zip(self.tensordicts, sources)
+                ] + list(sources[n:])
             _update_members(zip(self.tensordicts, sources), kwargs)
             if update_batch_size:
                 self._reset_member_batch_size()

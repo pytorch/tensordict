@@ -6702,6 +6702,77 @@ class TestLazyStackedTensorDict:
         # the members keep their storage
         assert [m["a"].data_ptr() for m in t.tensordicts] == ptrs
 
+    @pytest.mark.parametrize(
+        "index", [[3, 2, 1, 0], [0, 0, 1, 1], [1, 2, 3, 0], "explicit_reversed"]
+    )
+    @pytest.mark.parametrize(
+        "mode", ["update", "update inplace", "update clone", "update keys"]
+    )
+    def test_update_from_reordered_read_update(self, index, mode):
+        # #4064: update from a read of the same stack that holds its members
+        # in another order writes the values of the read
+        t = lazy_stack([TensorDict(a=torch.full((2,), float(i))) for i in range(4)])
+        members = list(t.tensordicts)
+        leaves = [m["a"] for m in members]
+        if index == "explicit_reversed":
+            source = lazy_stack(members[::-1])
+            index = [3, 2, 1, 0]
+        else:
+            source = t[torch.tensor(index)]
+        if mode == "update":
+            t.update(source)
+            assert all(m["a"] is leaves[i] for m, i in zip(t.tensordicts, index))
+        elif mode == "update keys":
+            t.update(source, keys_to_update=["a"])
+            assert all(m["a"] is leaves[i] for m, i in zip(t.tensordicts, index))
+        elif mode == "update inplace":
+            ptrs = [leaf.data_ptr() for leaf in leaves]
+            t.update(source, inplace=True)
+            assert t["a"][:, 0].tolist() == [float(i) for i in index]
+            assert [m["a"].data_ptr() for m in t.tensordicts] == ptrs
+        else:
+            t.update(source, clone=True)
+            assert t["a"][:, 0].tolist() == [float(i) for i in index]
+            for member, i in zip(t.tensordicts, index):
+                if member is members[i]:
+                    assert member["a"] is leaves[i]
+                else:
+                    assert member["a"] is not leaves[i]
+                    assert member["a"].data_ptr() != leaves[i].data_ptr()
+
+    @pytest.mark.parametrize("inplace", [False, True])
+    def test_update_from_reordered_read_update_nested(self, inplace):
+        # #4064: the nested entries and the non-tensor data of a reordered
+        # read are written as the read gives them
+        objs = [(i for i in range(j)) for j in range(4)]
+        t = lazy_stack(
+            [
+                TensorDict(
+                    a=torch.full((2,), float(i)),
+                    nested=TensorDict(
+                        b=torch.full((2,), float(10 + i)), batch_size=[2]
+                    ),
+                    o=NonTensorData(objs[i]),
+                )
+                for i in range(4)
+            ]
+        )
+        index = [3, 2, 1, 0]
+        t.update(t[torch.tensor(index)], inplace=inplace)
+        assert t["a"][:, 0].tolist() == [float(i) for i in index]
+        assert t["nested", "b"][:, 0].tolist() == [float(10 + i) for i in index]
+        assert all(m["o"] is objs[i] for m, i in zip(t.tensordicts, index))
+
+    def test_update_from_reordered_read_update_appends(self):
+        # #4064: the extra members of a longer reordered read are appended
+        t = lazy_stack([TensorDict(a=torch.full((2,), float(i))) for i in range(3)])
+        extra = TensorDict(a=torch.full((2,), 3.0))
+        source = lazy_stack(
+            [t.tensordicts[2], t.tensordicts[1], t.tensordicts[0], extra]
+        )
+        t.update(source, update_batch_size=True)
+        assert t["a"][:, 0].tolist() == [2.0, 1.0, 0.0, 3.0]
+
     @pytest.mark.parametrize("op", ["copy_", "inner copy_", "inner update_"])
     @pytest.mark.parametrize("source", ["tensor", "reversed", "list", "roll", "unbind"])
     def test_copy_from_reordered_read_tensorclass(self, op, source):
