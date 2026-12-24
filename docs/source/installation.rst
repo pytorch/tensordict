@@ -210,8 +210,11 @@ For Codex, run in a terminal:
 
 .. code-block:: bash
 
-   codex plugin marketplace add pytorch/tensordict
+   codex plugin marketplace add pytorch/tensordict --sparse .claude-plugin --sparse tensordict/.agents
    codex plugin add tensordict@tensordict
+
+Without ``--sparse``, Codex downloads the whole history of the repository, more
+than 1 GB.
 
 You can also point the agent to `llms.txt
 <https://docs.pytorch.org/tensordict/stable/llms.txt>`__, the list of the pages
