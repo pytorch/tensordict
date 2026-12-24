@@ -76,6 +76,17 @@ def _known(condition: Any) -> bool:
     return guard_or_false(condition)
 
 
+def _same_sizes(sizes: torch.Size, others: torch.Size) -> bool:
+    """Whether two batch sizes are equal. Compiled code takes one that depends on the data as equal, and checks that when it runs."""
+    if not is_compiling() or len(sizes) != len(others):
+        return sizes == others
+    for size, other in zip(sizes, others):
+        if _known(size != other):
+            return False
+        torch._check(size == other)
+    return True
+
+
 def _without_transforms(x: Tensor) -> Tensor:
     """``x`` without the wrappers that ``torch.func.grad`` and ``jvp`` put around the tensors they see.
 
@@ -371,7 +382,9 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
 
     Two operands must have the same number of rows in each sample, and so must
     a value and the samples that it is written to. Otherwise the operation
-    raises. Code under :func:`torch.compile` raises too, when it runs.
+    raises. Code under :func:`torch.compile` raises too, when it runs. On a GPU,
+    this is an assertion on the device: as after an index out of range, the
+    process cannot use CUDA afterwards.
 
     Selecting samples that follow one another gives views of the rows, as an
     int, a slice with step 1, or ``split``, ``chunk`` and ``unbind`` along the
@@ -1106,7 +1119,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             raise RuntimeError(
                 f"A Packed entry pairs up with another one, got a {type(other).__name__}."
             )
-        if other._batch_size != self._batch_size:
+        if not _same_sizes(other._batch_size, self._batch_size):
             raise RuntimeError(
                 "Two Packed entries pair up if their batch sizes are the same, got "
                 f"{list(self._batch_size)} and {list(other._batch_size)}. Expand one first."
@@ -1474,6 +1487,13 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
         entries = td._tensordict if type(td) is TensorDict else None
         for name, new in other.items():
             key = (name,) if type(name) is str else _unravel_key_to_tuple(name)
+            below = None
+            if keys_to_update is not None:
+                shared = [k for k in keys_to_update if k[: len(key)] == key[: len(k)]]
+                if not shared:
+                    continue
+                if all(len(k) > len(key) for k in shared):
+                    below = [k[len(key) :] for k in shared]
             try:
                 if entries is None or len(key) != 1:
                     old = td._get_tuple(key, None)
@@ -1484,20 +1504,17 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             if type(new) is Tensor and (old is None or type(old) is Tensor):
                 continue
             is_packed = isinstance(old, Packed) or isinstance(new, Packed)
-            if old is None and _is_tensor_collection(type(new)):
+            if (
+                old is None
+                and index is not NO_DEFAULT
+                and _is_tensor_collection(type(new))
+            ):
                 is_packed = base._holds_packed(new)
             if not is_packed and not (
                 _is_tensor_collection(type(old))
                 and (isinstance(new, dict) or _is_tensor_collection(type(new)))
             ):
                 continue
-            below = None
-            if keys_to_update is not None:
-                shared = [k for k in keys_to_update if k[: len(key)] == key[: len(k)]]
-                if not shared:
-                    continue
-                if all(len(k) > len(key) for k in shared):
-                    below = [k[len(key) :] for k in shared]
             if is_packed:
                 yield old, new, index
             else:
@@ -1564,7 +1581,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
                     counts, new = old._at_index(at, new)
                     if base._holds_packed(new.rows):
                         rows = old._row_numbers(at, counts, new._segments.n)
-                elif old._batch_size == new._batch_size or not resizes:
+                elif not resizes or old._batch_size == new._batch_size:
                     old._check_same_counts(new)
                 else:
                     continue

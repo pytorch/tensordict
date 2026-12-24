@@ -2434,7 +2434,7 @@ class LazyStackedTensorDict(TensorDictBase):
                 "permitted if all members of the stack have this key in "
                 "their register."
             ) from e
-        if inplace and not is_dynamo_compiling() and _td_base._PACKED is not None:
+        if inplace and (is_dynamo_compiling() or _td_base._PACKED is not None):
             # before a member is written
             _td_base._check_packed_write(self, {key: value})
         assign_list = isinstance(value, list) and list_to_stack()
@@ -2495,10 +2495,8 @@ class LazyStackedTensorDict(TensorDictBase):
             )
         if "rows" in key and _packed_above(self, key):
             raise NotImplementedError(_NO_PACKED_MEMBERS)
-        if (
-            inplace is not False
-            and not is_dynamo_compiling()
-            and _td_base._PACKED is not None
+        if inplace is not False and (
+            is_dynamo_compiling() or _td_base._PACKED is not None
         ):
             _td_base._check_packed_write(self, {key: value})
         # if inplace is not False:  # inplace could be None
@@ -2992,7 +2990,7 @@ class LazyStackedTensorDict(TensorDictBase):
                 ):
                     raise ragged_error
                 value = value.expand(batch_size)
-            if not is_dynamo_compiling() and _td_base._PACKED is not None:
+            if is_dynamo_compiling() or _td_base._PACKED is not None:
                 _td_base._check_packed_write(self, {key: value}, index)
         else:
             entry, entry_batch_dims = self._member_entry(key)
@@ -4893,7 +4891,7 @@ class LazyStackedTensorDict(TensorDictBase):
                         f"(batch_size = {self.batch_size}, index={index}), "
                         f"which differs from the source batch size {value.batch_size}"
                     ) from err
-            if not is_dynamo_compiling() and _td_base._PACKED is not None:
+            if is_dynamo_compiling() or _td_base._PACKED is not None:
                 _td_base._check_packed_write(self, value, index)
             for member, member_index, piece in self._split_value(index, value):
                 if member_index is None:
@@ -5867,11 +5865,7 @@ class LazyStackedTensorDict(TensorDictBase):
                 and _reorders_members(inner.tensordicts, self.tensordicts)
             ):
                 input_dict_or_td = inner
-        if (
-            not is_dynamo_compiling()
-            and _td_base._PACKED is not None
-            and _td_base._holds_packed(self)
-        ):
+        if _td_base._has_packed(self):
             # the rows of all the elements in a plain tensordict would be split
             # among the members as if they were elements
             _td_base._PACKED._check_write(

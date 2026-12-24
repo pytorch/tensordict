@@ -4154,7 +4154,7 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
             ]
         if isinstance(input_dict, dict):
             input_dict = _flatten_nested_dicts(input_dict)
-        if not is_dynamo_compiling() and _td_base._PACKED is not None:
+        if is_dynamo_compiling() or _td_base._PACKED is not None:
             input_dict = _td_base._check_packed_write(
                 self._source, input_dict, idx, keys_to_update=keys_to_update
             )

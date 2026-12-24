@@ -452,6 +452,9 @@ Limits of packed entries
   its rows. Write ``batch[::2] = 0``.
 - In code under :func:`torch.compile`, any index can copy the rows,
   ``batch[0]`` too. So write ``batch[0] = 0`` instead of ``batch[0].zero_()``.
+  If two operands have different numbers of rows on a GPU, the error is an
+  assertion on the device. As after an index out of range, the process cannot
+  use CUDA afterwards.
 - :func:`torch.export` fixes the counts of a batch that the module takes as an
   input: build the packed entry inside the module.
 - The rows of all the samples are together. A function that you give to

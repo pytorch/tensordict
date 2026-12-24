@@ -1385,7 +1385,11 @@ def _holds_packed(td: Any) -> bool:
         is_dict = True
         values = td.values()
     elif not _is_tensor_collection(cls):
-        return False
+        # hasattr first, as isinstance() with an abstract class is slow
+        if not hasattr(cls, "items") or not isinstance(td, Mapping):
+            return False
+        is_dict = True
+        values = td.values()
     else:
         td = _unwrap(td)
         if type(td) is _TENSORDICT_TYPE:
@@ -1430,7 +1434,19 @@ def _check_packed_write(
     lazy stack does not join the rows of its members, so a dense ``td`` takes a
     dense copy of it.
     """
-    if _holds_packed(value):
+    written = value
+    if is_dynamo_compiling() and kwargs.get("keys_to_update") is not None:
+        # do not guard on the entries that are not written
+        firsts = {_unravel_key_to_tuple(key)[:1] for key in kwargs["keys_to_update"]}
+        entries = value if isinstance(value, dict) else _unwrap(value)
+        written = {
+            key: entry
+            for key, entry in entries.items()
+            if _unravel_key_to_tuple(key)[:1] in firsts
+        }
+    if _holds_packed(written):
+        if not (isinstance(value, dict) or _is_tensor_collection(type(value))):
+            value = dict(value)  # another mapping
         if _unwrap(td)._members_as_lists() is None:
             value = _join_packed(value)
         _PACKED._check_write(td, value, index, **kwargs)
@@ -7770,7 +7786,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             if len(keys_to_update) == 0:
                 return self
             keys_to_update = unravel_key_list(keys_to_update)
-        if is_dynamo_compiling() or _PACKED is not None:
+        if _is_packed(type(self)) if is_dynamo_compiling() else _PACKED is not None:
+            # compiled code checks each entry when update() merges it: to look for
+            # them here would guard on values that update() moves without reading
             input_dict_or_td = _check_packed_write(
                 self,
                 input_dict_or_td,
@@ -8867,8 +8885,16 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             if dict_to_replace.is_empty() and not _has_packed(dict_to_replace):
                 return self
         result = self.copy()
-        if _has_packed(dict_to_replace):
-            # update would merge the rows
+        # update would merge the rows of two Packed entries
+        if is_dynamo_compiling():
+            for key, value in dict_to_replace.items():
+                # the entry first, not to guard on the values that update moves
+                key = _unravel_key_to_tuple(key)
+                if key in _packed_above(result, (*key, "rows")) and _is_packed(
+                    type(value)
+                ):
+                    result.set(key, value)
+        elif _has_packed(dict_to_replace):
             dict_to_replace = _join_packed(dict_to_replace)
             for key, value in dict_to_replace.items():
                 if type(value) is not Tensor and _is_packed(type(value)):

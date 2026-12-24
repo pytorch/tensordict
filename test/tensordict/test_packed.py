@@ -2725,6 +2725,26 @@ class TestKeys:
                 batch.update(source, **kwargs)
             _assert_flat(_flat(batch["atoms"]), [before])
 
+    @pytest.mark.parametrize(
+        "mapping", [dict, collections.UserDict, types.MappingProxyType]
+    )
+    @_params(
+        {
+            "update": lambda td, value: td.update(value),
+            "update_": lambda td, value: td.update_(value),
+            "update_at_": lambda td, value: td.update_at_(value, slice(None)),
+        }
+    )
+    def test_mapping_with_other_counts(self, batch, op, mapping):
+        batch = batch.to_tensordict()
+        before = _flat(batch.clone())
+        value = mapping(
+            {"cell": batch["cell"] * 2, "atoms": _reordered(batch)["atoms"]}
+        )
+        with pytest.raises(RuntimeError, match="numbers? of rows"):
+            op(batch, value)
+        _assert_flat(_flat(batch), [before])  # nor was cell written
+
     def test_update_of_the_batch_size(self, batch):
         others = _samples("tensordict", ((1, 2), (4, 0)))
         for value in (_batch(others), lazy_stack(others)):
@@ -4627,6 +4647,75 @@ class TestCompile:
             for call in (op, compiled):
                 with pytest.raises(RuntimeError, match="numbers? of rows"):
                     call(a.clone(), b)
+
+    @_params(
+        {
+            "write": lambda lazy, value: lazy.__setitem__(slice(None), value),
+            "update_": lambda lazy, value: lazy.update_(value),
+        }
+    )
+    def test_other_counts_in_a_lazy_stack(self, op):
+        def make(*counts):
+            n = sum(counts)
+            rows = TensorDict(x=torch.arange(1.0, n + 1), batch_size=[n])
+            return TensorDict(a=Packed(rows, counts=counts), batch_size=[len(counts)])
+
+        compiled = torch.compile(op, fullgraph=True, backend="eager")
+        for call in (op, compiled):
+            lazy = lazy_stack([make(1, 2), make(3, 1)])
+            call(lazy, lazy * 10)
+            assert lazy[1]["a", "rows", "x"].tolist() == [10, 20, 30, 40]
+            # The next value fits the first member only, which must not change
+            with pytest.raises(RuntimeError, match="numbers? of rows"):
+                call(lazy, lazy_stack([make(1, 2), make(1, 3)]))
+            assert lazy[0]["a", "rows", "x"].tolist() == [10, 20, 30]
+
+    @_params(
+        {
+            "lerp_": lambda a, b: a.lerp_(b, 0.5),
+            "apply": lambda a, b: a.apply(torch.add, b),
+            "where": lambda a, b: a.where(a["y"] > 0.5, b),
+        }
+    )
+    def test_two_masks(self, op):
+        # Compiled code cannot know that the two select as many elements
+        def fn(batch, value, one, other):
+            return op(batch[one], value[other])
+
+        atoms = _batch(_samples("tensordict"))["atoms"].select(("rows", "pos"))
+        # The entry comes first: a tensor would tell that the sizes are equal
+        batch = TensorDict(atoms=atoms, y=torch.rand(6), batch_size=[6])
+        compiled = torch.compile(fn, fullgraph=True, backend="eager")
+        for mask in (_MASK, ~_MASK):
+            args = batch, batch * 2, mask, mask.clone()
+            _assert_flat(_flat(compiled(*args)), [_flat(fn(*args))])
+        for call in (fn, compiled):
+            with pytest.raises(RuntimeError):
+                call(batch, batch, _MASK, ~_MASK)
+
+    @_params(
+        {
+            "update": lambda td, value: td.update(value),
+            "update_keys": lambda td, value: td.update(value, keys_to_update=["a"]),
+            "update_at_keys": lambda td, value: td.update_at_(
+                value, slice(None), keys_to_update=["a"]
+            ),
+            "replace": lambda td, value: td.replace(value),
+            "replace_dict": lambda td, value: td.replace(dict(value.items())),
+        }
+    )
+    def test_no_graph_for_unused_entries(self, op):
+        # Also without a Packed entry, the check must not read what op only moves
+        counter = CompileCounterWithBackend("eager")
+        compiled = torch.compile(
+            lambda td, value: op(td, value)["a"] + 1, fullgraph=True, backend=counter
+        )
+        for i in range(4):
+            info = TensorDict({f"step{i}": torch.ones(3)}, batch_size=[3])
+            value = TensorDict(a=torch.ones(3), info=info, batch_size=[3])
+            out = compiled(TensorDict(a=torch.zeros(3), batch_size=[3]), value)
+            assert out.tolist() == [2, 2, 2]
+        assert len(counter.graphs) == 1
 
     def test_broadcast(self):
         def fn(batch):
