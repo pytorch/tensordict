@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import importlib
 import json
 import math
@@ -16,6 +15,7 @@ import pickle
 import tempfile
 import warnings
 import weakref
+from itertools import chain
 from numbers import Number
 from pathlib import Path
 from typing import Any, Callable, overload, Type, TYPE_CHECKING
@@ -228,14 +228,11 @@ class _PersistentBackend:
     def is_read_only(self, file) -> bool:
         raise NotImplementedError
 
-    def try_create_dataset(self, file, key, value, kwargs, *, new=False) -> bool:
-        """Creates the array ``key`` with ``value``, or returns ``False`` if ``key`` exists.
+    def check_storable(self, value) -> None:
+        """Raises if a new array cannot hold ``value``, before an old one is deleted for it (#3848)."""
 
-        With ``new=True``, if the write of ``value`` raises after this call
-        created the array, the h5 backend deletes the dataset before the error
-        propagates (#3848); a failed delete leaves the dataset, and the error,
-        as they are. The zarr backend ignores ``new``.
-        """
+    def try_create_dataset(self, file, key, value, kwargs) -> bool:
+        """Creates the array ``key`` with ``value``, or returns ``False`` if ``key`` exists."""
         raise NotImplementedError
 
     def copy_dataset(self, dest_file, key, src_node, kwargs) -> None:
@@ -345,6 +342,15 @@ def _all_of_type(values, ndim, cls) -> bool:
     return all(_all_of_type(value, ndim - 1, cls) for value in values)
 
 
+def _is_utf8(string) -> bool:
+    """Whether UTF-8 can hold ``string``: it cannot hold a lone surrogate, such as U+DCFF."""
+    try:
+        string.encode()
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _is_str_list(values, ndim) -> bool:
     """Whether ``values`` is an ``ndim``-deep nested list whose elements are all exactly ``str``."""
     if ndim == 0:
@@ -354,56 +360,56 @@ def _is_str_list(values, ndim) -> bool:
     )
 
 
-def _reduced_nested_stack(value) -> bool:
-    """Whether the nested NonTensorStack ``value`` holds different str, which ``value.data`` reduces to one (#3840).
+def _leading_value(stack):
+    """The value that the elements of ``stack`` hold up to the end of its first inner stack, or ``NO_DEFAULT`` if they differ.
 
-    ``value.data`` compares only the first inner stack. A ragged stack is left
-    out, and so is a stack with a leaf that is not exactly ``str``. Two str
-    differ as numpy compares them: without their trailing NUL characters.
+    A value that comes before an inner stack is not compared with it. A
+    ``MetaData`` ends the search, so that a stack of them always has a value.
     """
-    from tensordict.tensorclass import NonTensorStack
+    from tensordict.tensorclass import NonTensorData, NonTensorStack
 
-    if type(value) is not NonTensorStack or -1 in value.batch_size:
+    rows = stack.tensordicts
+    n = next(
+        (i for i, td in enumerate(rows) if not isinstance(td, NonTensorData)),
+        len(rows),
+    )
+    if n:
+        lead = stack if n == len(rows) else NonTensorStack(*rows[:n])
+        value = getattr(lead, "data", NO_DEFAULT)
+        if lead is stack or value is NO_DEFAULT:
+            return value
+    inner = rows[n]
+    inner = _leading_value(inner) if isinstance(inner, NonTensorStack) else inner.data
+    return value if n and inner is not NO_DEFAULT else inner
+
+
+def _is_metadata_stack(value) -> bool:
+    """Whether the first element of the stack ``value`` that is not a ``NonTensorData`` is a ``MetaData``.
+
+    Such a stack is written as a list, even if its values are equal: a file
+    can turn a single value into another one, such as a tuple into an array.
+    It does not write at an index or over another tool's array.
+    """
+    from tensordict.tensorclass import MetaData, NonTensorData, NonTensorStack
+
+    while isinstance(value, NonTensorStack):
+        value = next(
+            (td for td in value.tensordicts if not isinstance(td, NonTensorData)), None
+        )
+        if isinstance(value, MetaData):
+            return True
+    return False
+
+
+def _is_number(value: str, dtype) -> bool:
+    """Whether numpy reads the string ``value`` as a number of the numeric ``dtype``."""
+    if dtype.kind not in ("i", "u", "f", "c"):
         return False
-    first = None
-    differ = False
-    for row in _leaf_rows(value, value.batch_dims, NonTensorStack):
-        if row is None:
-            return False
-        if not row:
-            continue
-        if set(map(type, row)) != {str}:
-            return False
-        if differ:
-            # the other rows are still checked for a leaf that is not str
-            continue
-        if first is None:
-            first = row[0]
-        if row.count(first) != len(row):
-            stripped = first.rstrip("\x00")
-            differ = any(leaf.rstrip("\x00") != stripped for leaf in row)
-    return differ
-
-
-def _leaf_rows(node, ndim, stack_cls):
-    """The innermost lists of ``node.tolist()``, ``ndim`` deep, or ``None`` where an item is not a list."""
-    if ndim > 1 and type(node) is stack_cls and node.stack_dim == 0:
-        # node.tolist() is the list of the tolist() of its elements
-        for td in node.tensordicts:
-            yield from _leaf_rows(td, ndim - 1, stack_cls)
-    else:
-        yield from _list_rows(node.tolist(), ndim)
-
-
-def _list_rows(values, ndim):
-    """The innermost lists of the ``ndim``-deep nested list ``values``, or ``None`` where an item is not a list."""
-    if not isinstance(values, list):
-        yield None
-    elif ndim == 1:
-        yield values
-    else:
-        for value in values:
-            yield from _list_rows(value, ndim - 1)
+    try:
+        np.array(value, dtype=dtype)
+    except (ValueError, OverflowError):
+        return False
+    return True
 
 
 def _string_array(value, ndim):
@@ -726,7 +732,17 @@ class _H5Backend(_PersistentBackend):
             stop = min(start + rows, node.shape[0])
             node[start:stop] = block[: stop - start]
 
-    def try_create_dataset(self, file, key, value, kwargs, *, new=False) -> bool:
+    def check_storable(self, value) -> None:
+        if isinstance(value, str):
+            # h5py raises only after it created the dataset
+            value.encode()
+            if "\x00" in value:
+                raise ValueError(
+                    "h5 strings cannot hold a NUL character. Use zarr, or a "
+                    "TensorDict saved with memmap."
+                )
+
+    def try_create_dataset(self, file, key, value, kwargs) -> bool:
         stack_shape = None
         if isinstance(value, _NonTensorStackArray):
             value, stack_shape = value.array, value.shape
@@ -741,11 +757,6 @@ class _H5Backend(_PersistentBackend):
         except (ValueError, OSError) as err:
             if "name already exists" in str(err):
                 return False
-            if new and isinstance(err, UnicodeEncodeError) and key in file:
-                # h5py created the dataset, then failed to encode a string
-                # that UTF-8 cannot hold, such as a lone surrogate (#3848)
-                with contextlib.suppress(Exception):
-                    del file[key]
             # e.g. a closed or read-only file: the write cannot be made
             raise
 
@@ -867,13 +878,14 @@ class _H5Backend(_PersistentBackend):
 
         if _all_of_type(values, len(shape), str):
             array = np.array(values, dtype=h5py.string_dtype())
-            if any("\x00" in value for value in array.ravel()):
-                # h5py would raise, and the dataset would not be written
-                raise ValueError(
-                    "Cannot write a NonTensorStack of str that contains a NUL "
-                    "character to h5: h5 strings cannot hold it. Use bytes, zarr, "
-                    "or a TensorDict saved with memmap."
+            if array.ndim != len(shape):
+                # h5py would raise after it created the dataset
+                raise TypeError(
+                    "Cannot write a NonTensorStack of str to h5 if its inner stacks "
+                    "have different lengths. Pad them, or save a TensorDict with "
+                    "memmap."
                 )
+            self.check_storable("".join(array.ravel()))
         elif any(
             _all_of_type(values, len(shape), cls) for cls in (bytes, bool, int, float)
         ):
@@ -1387,8 +1399,7 @@ class _ZarrBackend(_PersistentBackend):
             create_kwargs["chunks"] = tuple(max(1, int(c)) for c in chunks)
         return create_kwargs
 
-    def try_create_dataset(self, file, key, value, kwargs, *, new=False) -> bool:
-        # new is ignored: deleting the array would delete every file under key/
+    def try_create_dataset(self, file, key, value, kwargs) -> bool:
         from zarr.errors import ContainsArrayError, ContainsGroupError
 
         attributes = {}
@@ -1463,9 +1474,15 @@ class _ZarrBackend(_PersistentBackend):
     def encode_non_tensor_stack(self, values, shape):
         if _all_of_type(values, len(shape), str):
             array = np.array(values)
-        else:
-            array = self.encode_non_tensor(values)
-        return _NonTensorStackArray(array, shape)
+            strings = values
+            for _ in shape[1:]:
+                strings = chain.from_iterable(strings)
+            text = "".join(strings)
+            # as JSON: a string with a lone surrogate, which zarr cannot encode
+            # (#3848), and one that ends in NUL, because numpy drops it there
+            if _is_utf8(text) and ("\x00" not in text or array.tolist() == values):
+                return _NonTensorStackArray(array, shape)
+        return _NonTensorStackArray(self.encode_non_tensor(values), shape)
 
     def read_non_tensor_stack(self, node):
         if self._non_tensor_marker(node) is not None:
@@ -3056,14 +3073,15 @@ class PersistentTensorDict(
             kwargs,
         )
 
-    def _to_numpy(self, value, key: NestedKey):
+    def _to_numpy(self, value, key: NestedKey, *, inplace: bool = False, idx=None):
         # The leaves of a file never require gradients, and asking would
         # read every one of them (#3731). A subclass may read them otherwise,
         # so it is still asked.
         if (
             type(value) is not PersistentTensorDict
-            and hasattr(value, "requires_grad")
-            and value.requires_grad
+            # perf: False for non-tensor data, but a stack asks every element
+            and not is_non_tensor(value)
+            and getattr(value, "requires_grad", False)
         ):
             raise RuntimeError("Cannot set a tensor that has requires_grad=True.")
         if isinstance(value, torch.Tensor):
@@ -3098,13 +3116,34 @@ class PersistentTensorDict(
         elif isinstance(value, dict):
             out = TensorDict(value, [])
         elif is_non_tensor(value):
-            try:
-                data = value.data
-            except AttributeError:
-                # a stack of different values: write one per element
-                out = self._backend.encode_non_tensor_stack(
-                    value.tolist(), value.batch_size
+            data = (
+                NO_DEFAULT
+                if _is_metadata_stack(value)
+                else getattr(value, "data", NO_DEFAULT)
+            )
+            if inplace and data is NO_DEFAULT:
+                # At an index, _set raises: it does not write a stack there
+                data = (
+                    self._first_value_in_place(value, key)
+                    if idx is None
+                    else NO_DEFAULT
                 )
+            if data is NO_DEFAULT:
+                # a stack of different values, or with a MetaData: write one per
+                # element
+                values = value.tolist()
+                out = self._backend.encode_non_tensor_stack(values, value.batch_size)
+                if (
+                    self._backend.name == "h5"
+                    and out.array.dtype.kind == "S"
+                    and out.array.tolist() != values
+                    # a flat list still loses them, as a single value does
+                    and _leading_value(value) is not NO_DEFAULT
+                ):
+                    raise ValueError(
+                        "h5 drops the NUL characters at the end of bytes. Use zarr, "
+                        "or a TensorDict saved with memmap."
+                    )
             else:
                 out = self._backend.encode_non_tensor(data)
         elif is_tensor_collection(value):
@@ -3116,6 +3155,46 @@ class PersistentTensorDict(
                 f"Cannot set values of type {value} in a PersistentTensorDict."
             )
         return out
+
+    def _first_value_in_place(self, stack, key):
+        """The value to write in place at ``key`` for a ``stack`` of different values or with a ``MetaData``, or ``NO_DEFAULT`` for the stack itself (#3840).
+
+        A stack replaces an entry that tensordict wrote. Over datetimes, only a
+        nested stack of strings does. A stack replaces any other node too if it
+        has no :func:`_leading_value` (#3837). If it has one, it raises: as
+        ``TensorDict.set_`` does over an array that would take that value, and
+        as the write of that value does over the rest.
+        """
+        first = _leading_value(stack)
+        if first is NO_DEFAULT or self._storage_is_read_only():
+            return first
+        key = _unravel_key_to_tuple(key)
+        node = self.file[self._process_key(key)]
+        if not self._backend.is_array(node):
+            return first
+        dtype = self._backend.node_dtype(node)
+        datetimes = dtype.kind in ("m", "M")
+        # h5 holds the datetimes of any tool in the dtype of our own entries
+        if self._backend.wrote_non_tensor(node) and (
+            not datetimes
+            or (
+                isinstance(first, str)
+                and type(stack.tensordicts[0]) is type(stack)
+                and not _is_metadata_stack(stack)
+            )
+        ):
+            return NO_DEFAULT
+        if (
+            datetimes
+            or self._backend.foreign_strings(node)
+            # these take values of any type
+            or dtype.kind in ("b", "S", "V")
+            or (isinstance(first, str) and _is_number(first, dtype))
+        ):
+            raise _InplaceWriteError(
+                f"Failed to update '{key[-1]}' in tensordict {self}"
+            )
+        return first
 
     def _set(
         self,
@@ -3133,7 +3212,7 @@ class PersistentTensorDict(
         non_tensor = is_non_tensor(value)
         original = value
         try:
-            value = self._to_numpy(value, key)
+            value = self._to_numpy(value, key, inplace=inplace, idx=idx)
         except TypeError:
             # #3823: a string dataset that h5py wrote takes the strings
             if not (
@@ -3154,31 +3233,6 @@ class PersistentTensorDict(
         # shortcut set if we're placing a tensordict
         key = _unravel_key_to_tuple(key)
         first_key, subkey = key[0], key[1:]
-        if (
-            non_tensor
-            # the class, read without an import on this path
-            and type(original).__name__ == "NonTensorStack"
-            and type(original.tensordicts[0]) is type(original)
-            and type(value) is not _NonTensorStackArray
-            and idx is None
-            and _reduced_nested_stack(original)
-            and not self._storage_is_read_only()
-        ):
-            # #3840: value.data gave the first string of a nested stack of
-            # different strings
-            node = self.file[self._process_key(key)] if inplace else None
-            if node is not None and self._backend.is_array(node):
-                if self._backend.foreign_strings(node):
-                    # as TensorDict.set_ raises: the strings stay
-                    raise _InplaceWriteError(
-                        f"Failed to update '{key[-1]}' in tensordict {self}"
-                    )
-                if self._backend.wrote_non_tensor(node):
-                    node = None
-            if node is None:
-                value = self._backend.encode_non_tensor_stack(
-                    original.tolist(), original.batch_size
-                )
         if is_tensor_collection(value):
             target_td = self._get_str(first_key, default=None)
             if target_td is None:
@@ -3234,6 +3288,7 @@ class PersistentTensorDict(
             ):
                 # a stack, or a zarr payload over a payload, is written as a
                 # whole: replace the array
+                self._backend.check_storable(value)
                 self._backend.delete(self.file, key)
                 self._backend.try_create_dataset(
                     self.file, key, value, self._dataset_kwargs
@@ -3252,19 +3307,10 @@ class PersistentTensorDict(
                 idx = self._process_index(idx, array)
                 self._backend.write_at(array, idx, value)
         else:
-            # #3848: a new top-level key of the tensordict opened on the file
-            # creates no group, so the array that a failed write created can
-            # go; a key that the file reads as a path ("/" in it, "", "." or
-            # "..") is left out
-            new = (
-                not subkey
-                and self._nested_parent is None
-                and "/" not in first_key
-                and first_key not in ("", ".", "..")
-            )
             key = self._process_key(key)
+            self._backend.check_storable(value)
             if not self._backend.try_create_dataset(
-                self.file, key, value, self._dataset_kwargs, new=new
+                self.file, key, value, self._dataset_kwargs
             ):
                 warnings.warn(
                     "Replacing an array with another one is inefficient. "
