@@ -83,6 +83,7 @@ from tensordict.base import (
     _SELF_NESTING_ERROR,
     _SET_AT_CAST_TYPES,
     _set_at_each_key,
+    _set_lazy_stack_type,
     _SET_MEMBERS_CALL,
     _SetMissingEntryError,
     _unwrap,
@@ -7970,6 +7971,7 @@ def _iter_items_lazystack(
             yield key, values
 
 
+_set_lazy_stack_type(LazyStackedTensorDict)
 _register_tensor_class(LazyStackedTensorDict)
 _register_tensor_class(_CustomOpTensorDict)
 _register_tensor_class(_PermutedTensorDict)

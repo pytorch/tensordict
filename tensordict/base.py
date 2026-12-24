@@ -782,7 +782,9 @@ def _match_stack_dims(
             if path == checked[: len(path)]:
                 continue
             checked = path
-            node = _unwrap_params(td)
+            if type(td) is not _TENSORDICT_TYPE and type(td) is not _LAZY_STACK_TYPE:
+                td = _unwrap_params(td)
+            node = td
             for part in path:
                 if type(node) is not _TENSORDICT_TYPE:
                     for other in others:
@@ -797,8 +799,11 @@ def _restack(
     td: TensorDictBase, keys: list, vals: list, others: tuple, default: Any
 ) -> tuple:
     """Restacks ``others`` for ``_match_stack_dims``, which found a stack dim that differs."""
-    if default is None and not _same_leaf_keys(td, others):
-        return others
+    if default is None:
+        # these ops have one operand
+        (other,) = others
+        if set(td.keys(True, True)) != set(_unwrap_params(other).keys(True, True)):
+            return others
     drop = isinstance(default, str)
     ndims = {key: val.ndim for key, val in zip(keys, vals)}
     result = []
@@ -823,26 +828,24 @@ def _stack_dims_differ(
     """
     for part in path:
         cls = type(td)
-        if cls is type(other) is _TENSORDICT_TYPE:
-            td, other = td._tensordict[part], other._tensordict.get(part)
-            continue
-        if cls is not type(other) or not getattr(cls, "_lazy", False):
+        if cls is not type(other) or cls is not _LAZY_STACK_TYPE:
+            if cls is type(other) is _TENSORDICT_TYPE:
+                td, other = td._tensordict[part], other._tensordict.get(part)
+                continue
             if not _is_tensor_collection(type(other)):
                 return False
             td, other = _unwrap_params(td), _unwrap_params(other)
-        members = td._members_as_lists()
-        if members is None:
-            td, other = td._get_str(part, None), other._get_str(part, None)
-            continue
-        other_members = other._members_as_lists()
-        if other_members is None:
-            return False
+            if td._members_as_lists() is None:
+                td, other = td._get_str(part, None), other._get_str(part, None)
+                continue
+            if other._members_as_lists() is None:
+                return False
         if td.stack_dim != other.stack_dim and td.batch_size == other.batch_size:
             return True
         index = int(part)
-        if index >= len(other_members):
+        if index >= len(other.tensordicts):
             return False
-        td, other = members[index], other_members[index]
+        td, other = td.tensordicts[index], other.tensordicts[index]
     return False
 
 
@@ -1727,6 +1730,15 @@ _SUBTENSORDICT_TYPE = None
 def _set_subtensordict_type(cls):
     global _SUBTENSORDICT_TYPE
     _SUBTENSORDICT_TYPE = cls
+
+
+# LazyStackedTensorDict, which _lazy.py sets once it defines the class
+_LAZY_STACK_TYPE = None
+
+
+def _set_lazy_stack_type(cls):
+    global _LAZY_STACK_TYPE
+    _LAZY_STACK_TYPE = cls
 
 
 # The torch functions that TensorDictBase.__torch_function__ handles, which
