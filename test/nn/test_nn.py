@@ -45,6 +45,7 @@ from tensordict import (
     is_leaf_nontensor,
     is_tensor_collection,
     lazy_stack,
+    MemoryMappedTensor,
     NonTensorData,
     NonTensorStack,
     PersistentTensorDict,
@@ -117,6 +118,10 @@ IS_FB = os.getenv("PYTORCH_TEST_FBCODE")
 # Capture all warnings
 pytestmark = [
     pytest.mark.filterwarnings("error"),
+    # #3815: their tests wrap tensorclasses with float tensors
+    pytest.mark.filterwarnings(
+        "ignore:TensorDictParams keeps the float tensors inside a tensorclass"
+    ),
     pytest.mark.filterwarnings(
         "ignore:You are using `torch.load` with `weights_only=False`"
     ),
@@ -13289,6 +13294,190 @@ class TestTensorDictParams:
                 cycle().memmap_(tmp_path)
         finally:
             sys.setrecursionlimit(old_limit)
+
+    _TC_WARNING = "Starting with TensorDict 0.18, the default will change to making"
+
+    @staticmethod
+    def _with_tensorclass(where, leaf):
+        # a tensordict with leaf in a tensorclass, and the dotted name of leaf
+        tc = InputTensorClass(a=leaf, b=torch.arange(3))
+        if where == "root":
+            return tc, "a"
+        if where == "entry":
+            return TensorDict(x=torch.zeros(3), t=tc), "t.a"
+        if where == "nested":
+            return TensorDict(n=TensorDict(t=tc), x=torch.zeros(3)), "n.t.a"
+        if where == "tensorclass":
+            tc = InputTensorClass(a=torch.arange(3), b=tc)
+            return TensorDict(t=tc), "t.b.a"
+        tc = InputTensorClass(a=torch.arange(3), b=TensorDict(w=leaf))
+        return TensorDict(t=tc), "t.b.w"
+
+    # #3815: the constructor keeps the float tensors of a tensorclass as buffers
+    # until TensorDict 0.18, and warns once
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.float64])
+    @pytest.mark.parametrize(
+        "where", ["root", "entry", "nested", "tensorclass", "tensordict"]
+    )
+    def test_tensorclass_float_warns(self, where, dtype):
+        leaf = torch.zeros(3, dtype=dtype)
+        td, name = self._with_tensorclass(where, leaf)
+        with pytest.warns(FutureWarning, match=self._TC_WARNING) as record:
+            params = TensorDictParams(td)
+        assert len(record) == 1
+        assert record[0].filename == __file__
+        assert f"here {name!r}, as buffers" in str(record[0].message)
+        assert dict(params.named_buffers())[name] is leaf
+        assert name not in dict(params.named_parameters())
+
+    # #3815: both ways to be explicit that the warning names
+    @pytest.mark.parametrize("kind", [nn.Parameter, nn.Buffer])
+    @pytest.mark.parametrize(
+        "where", ["root", "entry", "nested", "tensorclass", "tensordict"]
+    )
+    def test_tensorclass_float_explicit(self, where, kind):
+        leaf = kind(torch.zeros(3))
+        td, name = self._with_tensorclass(where, leaf)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            params = TensorDictParams(td)
+        assert (dict(params.named_parameters()).get(name) is leaf) is (
+            kind is nn.Parameter
+        )
+        assert (dict(params.named_buffers()).get(name) is leaf) is (kind is nn.Buffer)
+
+    # #3815: no other construction warns
+    def test_tensorclass_float_no_warning(self):
+        def make():
+            return self._with_tensorclass("nested", torch.zeros(3))[0]
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            for no_convert in (True, "skip"):
+                TensorDictParams(make(), no_convert=no_convert)
+            for dtype in (torch.bfloat16, torch.complex64, torch.int64, torch.bool):
+                leaf = torch.zeros(3, dtype=dtype)
+                TensorDictParams(self._with_tensorclass("entry", leaf)[0])
+            TensorDictParams(TensorDict(s=NonTensorData("a"), x=torch.zeros(3)))
+            # a lazy stack holds no tensor that could become a parameter
+            TensorDictParams(TensorDict(t=lazy_stack([make()["n", "t"]] * 2)))
+
+            with pytest.warns(FutureWarning, match=self._TC_WARNING):
+                params = TensorDictParams(make())
+            params.clone(), params.copy(), params.apply(lambda x: x), params.data
+            params.to(torch.float64), TensorDictParams(params), copy.deepcopy(params)
+            TensorDictParams(TensorDict(p=params)), pickle.loads(pickle.dumps(params))
+            TensorDict.from_module(nn.ModuleList([params]), as_module=True)
+            assert params.n.no_convert is False
+            assert TensorDictParams(TensorDict(p=params)).p.no_convert == "skip"
+            params.load_state_dict(params.state_dict())
+            # a write converts the tensors of a tensorclass
+            params["n", "t"] = params["n", "t"]
+            assert "n.t.a" in dict(params.named_parameters())
+
+    # #3815: an attribute read of a nested tensordict that has such an entry
+    def test_getattr_nested_entry_no_convert(self):
+        params = TensorDictParams(TensorDict(cfg=TensorDict(no_convert=torch.ones(2))))
+        assert type(params.cfg) is TensorDictParams
+        assert params.cfg["no_convert"] is params["cfg", "no_convert"]
+        assert hasattr(params, "cfg")
+
+    # #3815: Dynamo can't trace a warning
+    def test_tensorclass_float_compile(self):
+        @torch.compile(backend="eager", fullgraph=True)
+        def func(x):
+            td = TensorDict(t=InputTensorClass(a=x + 1, b=x))
+            return TensorDictParams(td)["t"].a * 2
+
+        assert (func(torch.zeros(3)) == 2).all()
+
+    # #3807: the constructor raised on memory-mapped float entries
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.float64])
+    @pytest.mark.parametrize("source", ["memmap", "memmap_", "load_memmap"])
+    def test_memmap_float_entries(self, tmp_path, source, dtype):
+        td = TensorDict(
+            i=torch.arange(3),
+            w=torch.zeros(3, dtype=dtype),
+            nested=TensorDict(v=torch.zeros(2, dtype=dtype)),
+        )
+        twin = TensorDictParams(td.clone())
+        td = td.memmap_(tmp_path) if source == "memmap_" else td.memmap(tmp_path)
+        if source == "load_memmap":
+            td = TensorDict.load_memmap(tmp_path)
+        keys = ["w", ("nested", "v")]
+        assert all(type(td[key]) is MemoryMappedTensor for key in keys)
+        data_ptrs = [td[key].data_ptr() for key in keys]
+        params = TensorDictParams(td)
+        assert dict(params.named_parameters()).keys() == {"w", "nested.v"}
+        for kind in ("named_parameters", "named_buffers"):
+            names = [name for name, _ in getattr(params, kind)()]
+            assert sorted(names) == sorted(name for name, _ in getattr(twin, kind)())
+        for key, data_ptr in zip(keys, data_ptrs):
+            assert type(params[key]) is nn.Parameter
+            assert params[key].requires_grad
+            assert params[key].dtype == dtype
+            assert params[key].data_ptr() == data_ptr
+            with torch.no_grad():
+                params[key].add_(1)
+        loaded = TensorDict.load_memmap(tmp_path)
+        assert all((loaded[key] == 1).all() for key in keys)
+
+    # #3807: the other memory-mapped entries stay buffers
+    @pytest.mark.parametrize("no_convert", [False, True])
+    def test_memmap_buffer_entries(self, tmp_path, no_convert):
+        td = TensorDict(
+            i=torch.arange(3),
+            h=torch.zeros(3, dtype=torch.bfloat16),
+            c=torch.zeros(3, dtype=torch.complex64),
+        )
+        if no_convert:
+            td["w"] = torch.zeros(3)
+        td = td.memmap(tmp_path)
+        data_ptrs = {key: value.data_ptr() for key, value in td.items()}
+        params = TensorDictParams(td, no_convert=no_convert)
+        assert list(params.parameters()) == []
+        assert {
+            name: buffer.data_ptr() for name, buffer in params.named_buffers()
+        } == data_ptrs
+
+    # #3807, #3815: with a memory-mapped tensorclass, the same as in memory
+    def test_memmap_tensorclass_float_warns(self, tmp_path):
+        td, name = self._with_tensorclass("entry", torch.zeros(3))
+        td = td.memmap(tmp_path)
+        with pytest.warns(FutureWarning, match=self._TC_WARNING) as record:
+            params = TensorDictParams(td)
+        assert len(record) == 1
+        assert [name for name, _ in params.named_parameters()] == ["x"]
+        assert type(dict(params.named_buffers())[name]) is MemoryMappedTensor
+
+    # #3807: next to float tensors that would stay buffers without a warning, a
+    # memory-mapped float entry still raises
+    @pytest.mark.parametrize("first", [True, False])
+    @pytest.mark.parametrize("kind", ["lazy", "typed"])
+    def test_memmap_float_unwarned_buffers_raises(self, tmp_path, kind, first):
+        class Typed(TypedTensorDict):
+            w: torch.Tensor
+
+        if kind == "lazy":
+            tc = InputTensorClass(a=torch.zeros(3), b=torch.arange(3))
+            other = lazy_stack([tc, tc.clone()])
+        else:
+            other = Typed(w=torch.zeros(3))
+        td = TensorDict({"t": other, "w": torch.zeros(3)})
+        td = td.memmap(tmp_path).select(*(("t", "w") if first else ("w", "t")))
+        assert list(td.keys()) == (["t", "w"] if first else ["w", "t"])
+        with pytest.raises(RuntimeError, match="Creating a Parameter"):
+            TensorDictParams(td)
+
+    # #3807: memory-mapped float values written later still raise
+    @pytest.mark.parametrize("method", ["__setitem__", "set", "update"])
+    def test_memmap_float_write_raises(self, method):
+        params = TensorDictParams(TensorDict(w=torch.zeros(3)))
+        value = MemoryMappedTensor.from_tensor(torch.ones(3))
+        args = ({"w": value},) if method == "update" else ("w", value)
+        with pytest.raises(RuntimeError, match="Creating a Parameter"):
+            getattr(params, method)(*args)
+        assert (params["w"] == 0).all()
 
 
 class TestCompositeDist:
