@@ -812,9 +812,9 @@ def _set_item(
         else:
             tensor[index] = value
         return tensor
-    from tensordict.tensorclass import NonTensorData, NonTensorStack
-
     if is_non_tensor(tensor):
+        from tensordict.tensorclass import NonTensorData, NonTensorStack
+
         if isinstance(value, NonTensorData) and isinstance(tensor, NonTensorData):
             try:
                 is_same = bool(tensor.data == value.data)
@@ -2979,6 +2979,16 @@ def _html_repr(obj) -> str | None:
     return f"<pre>{html.escape(repr(obj))}</pre>"
 
 
+def _key_mismatch_error(
+    i: int, keys: set[str] | KeysView[str], keys_0: set[str] | KeysView[str]
+) -> KeyError:
+    return KeyError(
+        f"tensordict {i} has keys {sorted(keys, key=str)} but tensordict 0 "
+        f"has keys {sorted(keys_0, key=str)}; all tensordicts must have "
+        f"the same keys"
+    )
+
+
 def _check_keys(
     list_of_tensordicts: Sequence[TensorDictBase],
     strict: bool = False,
@@ -3017,11 +3027,7 @@ def _check_keys(
             else:
                 k = set(k)
             if k != keys_set:
-                raise KeyError(
-                    f"tensordict {i} has keys {sorted(k, key=str)} but tensordict 0 "
-                    f"has keys {sorted(keys_set, key=str)}; all tensordicts must have "
-                    f"the same keys"
-                )
+                raise _key_mismatch_error(i, k, keys_set)
     if strict:
         if is_comp:
             return [key for key in keys]  # noqa: C416
@@ -3098,7 +3104,11 @@ def _get_shape_from_args(*args, kwarg_name="size", **kwargs):
     if not args and not kwargs:
         return ()
     if args:
-        if len(args) > 1 or isinstance(args[0], Number):
+        # perf: rule out a tuple first, as isinstance() with an abstract class
+        # looks in a cache that all threads share
+        if len(args) > 1 or (
+            not isinstance(args[0], tuple) and isinstance(args[0], (int, Number))
+        ):
             size = args
         else:
             size = args[0]

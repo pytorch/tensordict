@@ -476,10 +476,13 @@ def _reopen(open_with, mode):
     if mode in ("w", "w-", "x"):
         try:
             return open_with("r+")
-        except BlockingIOError:
+        except OSError as err:
             # another process holds the file: "w" would empty it under that
-            # process before it failed on the same lock
-            if mode == "w":
+            # process before it failed on the same lock. Windows has no
+            # BlockingIOError for a locked file, only this text (#4100)
+            if mode == "w" and (
+                isinstance(err, BlockingIOError) or "unable to lock file" in str(err)
+            ):
                 raise
         except Exception:
             # not in this handler: what ``mode`` raises must not be chained to

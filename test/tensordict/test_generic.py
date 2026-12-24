@@ -438,6 +438,53 @@ class TestGeneric:
         assert (td_out["key2"] != 0).all()
         assert (td_out["key3", "key4"] != 0).all()
 
+    @pytest.mark.parametrize("n", [1, 2, 5])
+    def test_cat_reads_exact_tensordicts_directly(self, n, monkeypatch):
+        # #3636: torch.cat made a method call per entry and input
+        def make(i):
+            entries = {
+                "a": torch.full((i + 1, 2, 3), i),
+                "n": TensorDict(b=torch.rand(i + 1, 2), batch_size=[i + 1, 2]),
+                "c": torch.rand(i + 1, 2),
+            }
+            # the result has the keys in the order of the first input
+            order = list(entries) if i == 0 else sorted(entries, reverse=True)
+            return TensorDict(
+                {key: entries[key] for key in order},
+                batch_size=[i + 1, 2],
+                names=["time", None],
+            )
+
+        tds = [make(i) for i in range(n)]
+        reads = []
+        get_str = TensorDict._get_str
+
+        def counting_get_str(self, key, *args, **kwargs):
+            reads.append(key)
+            return get_str(self, key, *args, **kwargs)
+
+        with monkeypatch.context() as m:
+            m.setattr(TensorDict, "_get_str", counting_get_str)
+            result = torch.cat(tds, 0)
+        assert not reads
+        assert type(result) is TensorDict
+        assert list(result.keys()) == ["a", "n", "c"]
+        assert result.batch_size == (n * (n + 1) // 2, 2)
+        assert result.names == ["time", None]
+        for key in ("a", "c", ("n", "b")):
+            assert (result[key] == torch.cat([td[key] for td in tds], 0)).all()
+
+    def test_cat_subclass_reads_through_get_str(self):
+        # #3636: only exact TensorDicts are read from their dicts
+        class Doubled(TensorDict):
+            def _get_str(self, key, default, **kwargs):
+                return 2 * super()._get_str(key, default, **kwargs)
+
+        td = TensorDict(a=torch.ones(2), batch_size=[2])
+        doubled = Doubled(a=torch.ones(2), batch_size=[2])
+        result = torch.cat([td, td, doubled], 0)
+        assert result["a"].tolist() == [1, 1, 1, 1, 2, 2]
+
     def test_cat_from_tensordict(self):
         td = TensorDict(
             {"a": torch.zeros(3, 4), "b": {"c": torch.ones(3, 4)}}, batch_size=[3, 4]
@@ -7633,6 +7680,63 @@ print("done")
             write()
         monkeypatch.undo()
         assert not calls
+
+    @pytest.mark.parametrize("kind", ["tensordict", "tensorclass"])
+    @pytest.mark.parametrize(
+        "call",
+        [
+            pytest.param(lambda x, y: x.__setitem__(0, y[0]), id="x[0] = y"),
+            pytest.param(lambda x, y: x.__setitem__([0, 1], y[:2]), id="x[[0, 1]] = y"),
+            pytest.param(lambda x, y: torch.stack([x, y]), id="stack"),
+            pytest.param(lambda x, y: torch.cat([x, y]), id="cat"),
+            pytest.param(
+                lambda x, y: torch.gather(x, 0, torch.tensor([0, 1])), id="gather"
+            ),
+            pytest.param(lambda x, y: x[0], id="x[0]"),
+            pytest.param(lambda x, y: x.unbind(0), id="unbind"),
+            pytest.param(lambda x, y: x.unsqueeze(0), id="unsqueeze"),
+            pytest.param(lambda x, y: x.reshape(2, 2), id="reshape"),
+            pytest.param(lambda x, y: x.view(-1), id="view"),
+            pytest.param(lambda x, y: x.expand(3, 4), id="expand"),
+            pytest.param(lambda x, y: x.clone(), id="clone"),
+            pytest.param(lambda x, y: x + 1, id="x + 1"),
+        ],
+    )
+    def test_common_calls_check_no_abstract_class(self, call, kind, monkeypatch):
+        # isinstance(x, TensorDictBase) asks ABCMeta, which looks in a cache that
+        # all threads share: without the GIL, threads that make such calls wait
+        # for each other there. If this fails, ask type(x) is TensorDict before
+        # the isinstance().
+        def make():
+            td = TensorDict(
+                a=torch.zeros(4),
+                n=TensorDict(b=torch.zeros(4), batch_size=[4]),
+                batch_size=[4],
+            )
+            if kind == "tensorclass":
+                return _LazyStackHolder(held=td, batch_size=[4])
+            return td
+
+        checks = []
+
+        def record(name):
+            check = getattr(abc.ABCMeta, name)
+
+            def recorded(cls, obj):
+                # numbers.Number is an abstract class too
+                if cls.__module__.startswith(("tensordict", "numbers")):
+                    checks.append((name, cls, obj))
+                return check(cls, obj)
+
+            monkeypatch.setattr(abc.ABCMeta, name, recorded)
+
+        x, y = make(), make()
+        call(x, y)
+        record("__instancecheck__")
+        record("__subclasscheck__")
+        call(x, y)
+        monkeypatch.undo()
+        assert not checks
 
     def test_write_scalar_array_and_row_values(self):
         # #3569: the values that these writes store, which the memo of
@@ -22397,6 +22501,88 @@ print("done")
         calls.clear()
         assert self._apply_nested().apply(calls.append, device="foo") is None
         assert len(calls) == len(self._apply_nested().keys(True, True))
+
+    _SHAPE_OPS = {
+        "unsqueeze": lambda td: td.unsqueeze(0),
+        "squeeze": lambda td: td.squeeze(1),
+        "squeeze all": lambda td: td.squeeze(),
+        "expand": lambda td: td.expand(2, *td.batch_size),
+        "reshape": lambda td: td.reshape(-1, 1, 1),
+        "view": lambda td: td.view(-1, 1, 1),
+        "permute": lambda td: td.permute(1, 0),
+        "transpose": lambda td: td.transpose(0, 1),
+        "flatten": lambda td: td.flatten(0, 1),
+        "unflatten": lambda td: td.unflatten(0, (-1, 1)),
+        "sum dim": lambda td: td.sum(0),
+        "sum": lambda td: td.sum(),
+        "sum keepdim": lambda td: td.sum(0, keepdim=True),
+        "mean dim": lambda td: td.float().mean(0),
+        "new_zeros": lambda td: td.new_zeros(2, 0, device="cpu"),
+    }
+
+    @pytest.mark.parametrize("td_case", list(_APPLY_DENSE_TDS))
+    def test_shape_ops_and_reductions_match_general_path(self, td_case, monkeypatch):
+        # #3635: shape ops and reductions of a TensorDict take
+        # _dense_apply_entries, with the results, errors, and warnings of
+        # _apply_nest.
+        def outcome(op):
+            torch.manual_seed(0)
+            td = self._APPLY_DENSE_TDS[td_case]()
+            if td.batch_dims == 1:
+                lock = td.is_locked
+                td = td.unsqueeze(1)
+                td = td.lock_() if lock else td
+            leaves = [
+                leaf
+                for leaf in td.values(True, True, is_leaf=is_leaf_nontensor)
+                if isinstance(leaf, torch.Tensor) and not leaf.is_nested
+            ]
+            ptrs = {leaf.untyped_storage().data_ptr() for leaf in leaves}
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                try:
+                    result = self._apply_describe(self._SHAPE_OPS[op](td), ptrs)
+                except Exception as err:
+                    # the size of a jagged dim is a symbol numbered at each call
+                    result = (type(err), re.sub(r"\bj\d+", "j", str(err)))
+            return result, [(w.category, str(w.message)) for w in caught]
+
+        fast = {op: outcome(op) for op in self._SHAPE_OPS}
+        # as in a frame that Dynamo runs: _fast_apply takes _apply_nest
+        monkeypatch.setattr(tensordict.base, "_get_eval_frame_callback", None)
+        for op, result in fast.items():
+            assert result == outcome(op), op
+
+    @pytest.mark.parametrize("op", _SHAPE_OPS)
+    def test_shape_ops_and_reductions_dense_path(self, op, monkeypatch):
+        # #3635: they build the result directly, not with _apply_nest
+        td = self._apply_nested().unsqueeze(1).lock_()
+        expected = self._SHAPE_OPS[op](td)
+
+        def apply_nest(self, *args, **kwargs):
+            raise AssertionError("_apply_nest was called")
+
+        monkeypatch.setattr(TensorDictBase, "_apply_nest", apply_nest)
+        result = self._SHAPE_OPS[op](td)
+        assert_allclose_td(result, expected)
+        assert result.is_locked is expected.is_locked
+
+    def test_shape_ops_and_reductions_of_subclass_write_through_hooks(self):
+        # #3635: a subclass keeps the general path, which writes each entry
+        # with _set_str, also when a plain TensorDict holds it
+        class Hooked(TensorDict):
+            def _set_str(self, key, value, **kwargs):
+                writes.append(key)
+                return super()._set_str(key, value, **kwargs)
+
+        writes = []
+        td = Hooked(a=torch.ones(3), batch_size=[3])
+        td = TensorDict(h=td, b=torch.ones(3), batch_size=[3])
+        for op in ("unsqueeze", "expand", "reshape", "view", "unflatten", "sum dim"):
+            writes.clear()
+            result = self._SHAPE_OPS[op](td)
+            assert writes == ["a"], op
+            assert type(result["h"]) is Hooked, op
 
     def test_norm_out(self):
         td = TensorDict(a=torch.ones(3), b={"c": torch.ones(3, 2)}, batch_size=[3])

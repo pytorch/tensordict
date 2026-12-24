@@ -2673,9 +2673,11 @@ class TestH5Serialization:
         p.start()
         try:
             first = q1.get(timeout=TIMEOUT)
+            # h5py raises a plain OSError for a locked file on Windows (#4100)
+            lock_error = OSError if os.name == "nt" else BlockingIOError
             try:
                 out = pickle.loads(payload)
-            except BlockingIOError:
+            except lock_error:
                 locked = True
             else:
                 locked = False
@@ -2688,6 +2690,36 @@ class TestH5Serialization:
             pytest.skip("h5py does not lock files here")
         assert first == [0.0, 1.0, 2.0]
         assert second == [0.0, 1.0, 2.0]
+        stored = PersistentTensorDict(filename=path, mode="r", batch_size=[3])
+        assert (stored["a"] == torch.arange(3.0)).all()
+        stored.close()
+
+    def test_unpickle_locked_file_without_blocking_io_error(
+        self, tmp_path, monkeypatch
+    ):
+        # #4100: for a file that another process holds, h5py on Windows raises
+        # an OSError that is no BlockingIOError. The load of the pickle of a
+        # mode="w" tensordict then opened the file with "w", which emptied it.
+        path = tmp_path / "s.h5"
+        h5td = PersistentTensorDict(filename=path, mode="w", batch_size=[3])
+        h5td["a"] = torch.arange(3.0)
+        payload = pickle.dumps(h5td)
+        h5td.close()
+        h5py_file = h5py.File
+
+        def locked(name, mode="r", **kwargs):
+            if mode == "r+":
+                raise OSError(
+                    0,
+                    "Unable to synchronously open file (unable to lock file, "
+                    "errno = 0, error message = 'No error', Win32 GetLastError() = 33)",
+                )
+            return h5py_file(name, mode=mode, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(h5py, "File", locked)
+            with pytest.raises(OSError, match="unable to lock file"):
+                pickle.loads(payload)
         stored = PersistentTensorDict(filename=path, mode="r", batch_size=[3])
         assert (stored["a"] == torch.arange(3.0)).all()
         stored.close()
