@@ -13185,6 +13185,8 @@ class TestTensorDictParams:
         ids=["no_path", "path", "num_threads", "atomic"],
     )
     def test_memmap_inplace_holder_raises(self, tmp_path, holder, kwargs):
+        if kwargs == {"atomic": True} and sys.platform == "win32":
+            pytest.skip("atomic=True is not supported on Windows")
         # #3896: memmap_() of a tensordict holding a TensorDictParams raised
         # an AttributeError part-way, with some leaves already mapped.
         td = self._holder_of_params(holder)
