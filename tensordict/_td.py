@@ -3203,11 +3203,11 @@ class TensorDict(TensorDictBase):
                         continue
                     if not inplace:
                         _tensordict[key] = val
-        if not set_shared:
+        if _tensordict and not set_shared:
             # for empty(): the entries above are new, the others are those of self
-            for key, val in _tensordict.items():
+            for key in _tensordict:
                 if keys_to_exclude is None or key not in keys_to_exclude:
-                    _tensordict[key] = _copy_without_tensors(val)
+                    _tensordict[key] = _copy_without_tensors(_tensordict[key])
         if inplace:
             if hasattr(self, "_consolidated"):
                 self._mark_consolidated_stale()
