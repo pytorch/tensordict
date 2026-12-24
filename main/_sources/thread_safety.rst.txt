@@ -136,6 +136,14 @@ object:
   :meth:`~tensordict.nn.TensorDictModuleBase.select_out_keys` registers a hook,
   as do lazy modules such as :class:`torch.nn.LazyLinear`. Hold one lock, or
   build such modules before you start the threads.
+- The first calls that make or use nested tensors with the ``torch.jagged``
+  layout, on free-threaded Python, for example ``get`` with
+  ``as_nested_tensor=True`` or ``densify(layout=torch.jagged)``. If several
+  threads make them at the same time, a race in PyTorch can raise
+  ``RuntimeError: Unable to cast from non-held to held instance``
+  (`pybind/pybind11#6353 <https://github.com/pybind/pybind11/issues/6353>`_).
+  Before you start the threads, run each of these calls, and each operation on
+  such a nested tensor, once in the main thread. Small example data is enough.
 - A mode block entered without ``thread_local=True``, or a function decorated
   with one: the mode applies to all threads while the block or the call lasts
   (see :ref:`thread-safety-modes`).
