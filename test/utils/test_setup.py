@@ -185,7 +185,8 @@ def test_ci_credential_nightly_publisher():
     assert "--skip-existing" in publish["run"]
     assert "wheels/tensordict_nightly-*.whl" in publish["run"]
     assert workflow["jobs"]["test-wheel"]["continue-on-error"] is True
-    assert workflow["jobs"]["test-subset"]["continue-on-error"] is True
+    # its failure fails the workflow, but not the upload, which needs test-wheel only
+    assert "continue-on-error" not in workflow["jobs"]["test-subset"]
     for name in ("build-wheel", "test-wheel", "test-subset"):
         runs = [s["run"] for s in workflow["jobs"][name]["steps"] if "run" in s]
         upgrade = next(run for run in runs if "pip install --upgrade" in run)
