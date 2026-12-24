@@ -11123,6 +11123,164 @@ class TestLazyStackedTensorDict:
             assert (td["a"] == 1).all()
             assert (td["n", "x"] == 3).all()
 
+    @pytest.mark.parametrize("op", ["update_", "copy_"])
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    @pytest.mark.parametrize("both", [False, True])
+    def test_update__nested_lazy_at_other_depth(self, op, stack_dim, both):
+        # #4091: self stacks the entry "n", and the source stacks ("n", "m"),
+        # or both: then self lists ("n", "0", "m", "x"), and the source
+        # ("n", "0", "m", "0", "x")
+        def make(value, *lazy_dims):
+            td = TensorDict(
+                y=torch.full((2, 3), value),
+                n=TensorDict(
+                    m=TensorDict(x=torch.full((2, 3, 4), value), batch_size=[2, 3]),
+                    batch_size=[2, 3],
+                ),
+                batch_size=[2, 3],
+            )
+            for key, dim in lazy_dims:
+                td[key] = lazy_stack(list(td[key].unbind(dim)), dim)
+            return td
+
+        td = make(0.0, ("n", stack_dim))
+        if both:
+            # each member of "n" stacks its "m" along the other dim
+            source = make(1.0, (("n", "m"), 1 - stack_dim), ("n", stack_dim))
+        else:
+            source = make(1.0, (("n", "m"), stack_dim))
+        assert getattr(td, op)(source) is td
+        assert (td["y"] == 1).all()
+        assert (td["n", "m", "x"] == 1).all()
+
+    @pytest.mark.parametrize("op", ["update_", "copy_"])
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    @pytest.mark.parametrize("other_lazy", [False, True])
+    def test_update__dense_source_entry_beside_lazy(self, op, stack_dim, other_lazy):
+        # #4091: only self stacks the entry "p", and the source stacks "r"
+        def make(value, lazy_keys):
+            td = TensorDict(
+                {
+                    key: TensorDict(x=torch.full((2, 3, 4), value), batch_size=[2, 3])
+                    for key in ("p", "r")
+                },
+                batch_size=[2, 3],
+            )
+            for key in lazy_keys:
+                td[key] = lazy_stack(list(td[key].unbind(stack_dim)), stack_dim)
+            # an entry that matches in any case
+            return td.set("y", torch.full((2, 3), value))
+
+        td = make(0.0, ("p", "r") if other_lazy else ("p",))
+        leaves = [member["x"] for member in td["p"].tensordicts]
+        assert getattr(td, op)(make(1.0, ("r",))) is td
+        assert (td.to_tensordict() == 1).all()
+        # the members keep their tensors
+        assert all((leaf == 1).all() for leaf in leaves)
+
+    @pytest.mark.parametrize("op", ["update_", "copy_"])
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    def test_update__partial_beside_lazy(self, op, stack_dim):
+        # #4091: keys that one side lacks are skipped, in an entry that both
+        # sides stack and in one that only self stacks
+        def lazy(**values):
+            size = (2, 3)[1 - stack_dim]
+            return lazy_stack(
+                [
+                    TensorDict(
+                        {key: torch.full((size,), val) for key, val in values.items()},
+                        batch_size=[size],
+                    )
+                    for _ in range((2, 3)[stack_dim])
+                ],
+                stack_dim,
+            )
+
+        td = TensorDict(
+            p=lazy(x=0.0, only_self=0.0),
+            r=lazy(x=0.0, only_self=0.0),
+            batch_size=[2, 3],
+        )
+        source = TensorDict(
+            p=lazy(x=1.0, only_source=1.0).to_tensordict(),
+            r=lazy(x=1.0, only_source=1.0),
+            batch_size=[2, 3],
+        )
+        assert getattr(td, op)(source) is td
+        for key in ("p", "r"):
+            assert set(td[key].keys()) == {"x", "only_self"}
+            assert (td[key, "x"] == 1).all()
+            assert (td[key, "only_self"] == 0).all()
+
+    @pytest.mark.parametrize("op", ["update_", "copy_"])
+    def test_update__entry_named_as_member_index(self, op):
+        # #4091: an entry named "0" is not member 0 of a lazy stack
+        def lazy(**entries):
+            return lazy_stack(list(TensorDict(entries, batch_size=[2]).unbind(0)))
+
+        def named(**entries):
+            zero = TensorDict(entries, batch_size=[2])
+            return TensorDict({"0": zero}, batch_size=[2])
+
+        # the source lists ("n", "0", "z"), and holds "y" of member 0 at ("n", "y")
+        td = TensorDict(
+            a=torch.zeros(2),
+            n=lazy(y=torch.zeros(2), only_self=torch.zeros(2)),
+            batch_size=[2],
+        )
+        source = TensorDict(
+            a=torch.ones(2),
+            n=named(z=torch.ones(2)).set("y", torch.ones(2)),
+            other=lazy(x=torch.ones(2)),
+            batch_size=[2],
+        )
+        getattr(td, op)(source)
+        assert (td["n", "y"] == 1).all()
+        assert (td["n", "only_self"] == 0).all()
+        # the source lists ("n", "0", "a"), and stacks ("n", "0", "b")
+        td = TensorDict(
+            a=torch.zeros(2),
+            n=named(b=torch.zeros(2)).set("a", torch.zeros(2)),
+            batch_size=[2],
+        )
+        node = named(b=torch.ones(2)).set("a", torch.ones(2))
+        source = TensorDict(
+            a=torch.ones(2), n=lazy_stack(list(node.unbind(0))), batch_size=[2]
+        )
+        getattr(td, op)(source)
+        assert (td == 1).all()
+
+    @pytest.mark.parametrize("op", ["update_", "copy_"])
+    def test_update__tensor_in_place_of_lazy(self, op):
+        # #4091: a tensor in place of a lazy stack of self still raises if the
+        # source holds a lazy stack elsewhere
+        def lazy():
+            return lazy_stack([TensorDict(x=torch.zeros(())) for _ in range(2)])
+
+        td = TensorDict(a=torch.zeros(2), n=lazy(), batch_size=[2])
+        source = TensorDict(
+            a=torch.ones(2), n=torch.ones(2), other=lazy(), batch_size=[2]
+        )
+        with pytest.raises(ValueError, match="'n' is a Tensor, not a tensordict"):
+            getattr(td, op)(source)
+        assert (td["a"] == 0).all()
+
+    @pytest.mark.parametrize("op", ["update_", "copy_"])
+    def test_update__lookup_through_tensor_named_as_index(self, op):
+        # #4091: only one member of the source holds ("0", "x"), and its lookup
+        # for member 1 of self goes through the tensor "1", which raises
+        def member(**nested):
+            return TensorDict({"1": torch.ones(3), **nested})
+
+        zero = {"0": TensorDict(x=torch.ones(()))}
+        td = TensorDict(a=torch.zeros(2), batch_size=[2])
+        td["n"] = lazy_stack([member(**zero), member(**zero)])
+        source = TensorDict(a=torch.ones(2), b=torch.ones(2), batch_size=[2])
+        source["n"] = lazy_stack([member(**zero), member()])
+        with pytest.raises(ValueError, match="'1' is a Tensor, not a tensordict"):
+            getattr(td, op)(source)
+        assert (td["a"] == 0).all()
+
     @pytest.mark.parametrize("stack_dim", [0, 1])
     @pytest.mark.parametrize("kind", ["dense", "h5", "holds_h5", "lazy"])
     @pytest.mark.parametrize("kind_rejects", [False, True])

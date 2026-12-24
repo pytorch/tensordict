@@ -22,6 +22,7 @@ import weakref
 from collections.abc import Iterable, Mapping, MutableMapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from functools import lru_cache, wraps
+from itertools import filterfalse
 from pathlib import Path
 from textwrap import indent
 from threading import local, RLock
@@ -3537,6 +3538,50 @@ def _has_unmatched_member_key(keys: list, source: dict) -> bool:
         if type(key) is tuple and key not in source and any(map(str.isdigit, key)):
             return True
     return False
+
+
+def _find_stack(
+    td: TensorDictBase, source: TensorDictBase, path: tuple
+) -> tuple[tuple | None, bool]:
+    """The path of the first lazy stack of ``td`` that ``path`` goes into a member of, and whether ``source`` has an entry there.
+
+    If ``source`` lacks an entry on the way, returns the path of that entry and
+    ``False``. If there is no such stack, returns ``None``: a number in
+    ``path`` can also be the name of an entry, as in the parameters of an
+    ``nn.Sequential``.
+    """
+    for level, part in enumerate(path):
+        if type(td) is not _TENSORDICT_TYPE:
+            td = _unwrap(td)
+            if td._members_as_lists() is not None:
+                return path[:level], True
+        if type(td) is type(source) is _TENSORDICT_TYPE:
+            # the same reads, without their checks
+            td, source = td._tensordict.get(part), source._tensordict.get(part)
+        else:
+            td, source = td._get_str(part, None), source._get_str(part, None)
+        if source is None:
+            return path[: level + 1], False
+        if not type(td) is type(source) is _TENSORDICT_TYPE and not (
+            _is_tensor_collection(type(td)) and _is_tensor_collection(type(source))
+        ):
+            break
+    return None, False
+
+
+def _named_leaves(keys: Iterable) -> set:
+    """``keys`` as pairs of the container, without the parts that can be the index of a member of a lazy stack, and the leaf."""
+    leaves = set()
+    container = names = ()
+    for key in keys:
+        if type(key) is not tuple:
+            leaves.add(((), key))
+            continue
+        if key[:-1] != container:
+            container = key[:-1]
+            names = tuple(filterfalse(str.isdigit, container))
+        leaves.add((names, key[-1]))
+    return leaves
 
 
 def _read_at_members(td: TensorDictBase, source: TensorDictBase, key: tuple) -> Any:
@@ -8420,6 +8465,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             source = dict(zip(*input_dict_or_td._items_list(True, True)))
             new_keys = [key for key in keys if key in source]
         unmatched = len(new_keys) < min(len(keys), len(source))
+        # the keys to look up at the members of the lazy stacks of self
+        missing = keys if unmatched else []
         if (
             unmatched
             and (new_keys or _has_typed_tensordict(input_dict_or_td))
@@ -8430,22 +8477,50 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # and a TypedTensorDict over a lazy stack, also a nested one,
             # lists all its leaves so (#2772): read those keys stacked
             # instead (#2768)
+            missing = []
+            container = stack = entries = leaves = None
             for key in keys:
-                if key not in source:
-                    val = input_dict_or_td._get_tuple(_unravel_key_to_tuple(key), None)
-                    if isinstance(val, Tensor):
-                        source[key] = val
+                if key in source:
+                    continue
+                path = key if type(key) is tuple else (key,)
+                if path[:-1] != container:
+                    container = path[:-1]
+                    names = tuple(filterfalse(str.isdigit, container))
+                    # the last number is the last part that can be a member index
+                    numbered = container if len(names) < len(container) else ()
+                    while numbered and not numbered[-1].isdigit():
+                        numbered = numbered[:-1]
+                    if not numbered or numbered[:-1] == entries:
+                        # also next to an entry whose name is a number
+                        stack = None
+                    elif stack is None or container[: len(stack)] != stack:
+                        stack, held = _find_stack(self, input_dict_or_td, numbered)
+                        if stack is None:
+                            entries = numbered[:-1]
+                        elif held and leaves is None:
+                            leaves = _named_leaves(source)
+                if stack is not None:
+                    # self lists this key once per member of a lazy stack: skip
+                    # the lookups if the input has no leaf of these names
+                    if not held or (names, path[-1]) not in leaves:
+                        continue
+                val = input_dict_or_td._get_tuple(path, None)
+                if isinstance(val, Tensor):
+                    source[key] = val
+                elif stack is not None:
+                    missing.append(key)
             new_keys = [key for key in keys if key in source]
-        elif (
-            unmatched
+        if (
+            missing
             # the dense tensordicts skip the walk of _has_lazy_stack
-            and _has_unmatched_member_key(keys, source)
+            and _has_unmatched_member_key(missing, source)
             and _has_lazy_stack(self)
         ):
             # a lazy stack of self lists the leaves of each member, under
             # keys that the input lacks: read those keys at the index of
-            # each member instead (#2775)
-            for key in keys:
+            # each member instead (#2775), also if the input holds a lazy stack
+            # elsewhere (#4091)
+            for key in missing:
                 if key not in source:
                     val = _read_at_members(
                         self, input_dict_or_td, _unravel_key_to_tuple(key)
