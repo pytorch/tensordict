@@ -1753,6 +1753,18 @@ class TestH5Serialization:
             assert set(sub.keys()) == {"g"}
         h5td.close()
 
+    @pytest.mark.parametrize("op", ["add", "add_", "mod", "bitwise_and"])
+    def test_locked_operand_written_in_place(self, tmp_path, op):
+        # #4075: a locked file as the right operand gives the values written
+        # since an earlier op listed, and cached, its leaves
+        data = TensorDict(x=torch.ones(3, dtype=torch.int64), batch_size=[3])
+        h5td = PersistentTensorDict.from_dict(data, tmp_path / "file.h5").lock_()
+        h5td * 2
+        h5td.set_("x", torch.full((3,), 5))
+        expected = getattr(data.clone(), op)(data * 5)
+        out = getattr(data.clone(), op)(h5td)
+        assert (out == expected).all()
+
     def test_device_setter(self, tmp_path):
         # as on a TensorDict, the device changes only through to()
         td = TensorDict({"a": torch.zeros(3)}, [3])

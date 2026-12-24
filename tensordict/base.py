@@ -750,6 +750,203 @@ def _mixes_lazy_stacks(td: TensorDictBase, others: tuple) -> bool:
     return False
 
 
+def _match_stack_dims(
+    td: TensorDictBase, keys: list, *others: Any, default: Any = "intersection"
+) -> tuple:
+    """Returns ``others`` with their lazy stacks along the stack dims of ``td``, before the leaves are paired by key.
+
+    ``keys`` are those that ``td._items_list(True, True)`` returns. A key such
+    as ``("0", "a")`` has the index of a member, but not the dim that is
+    stacked: two lazy stacks along different dims would pair a row with a
+    column (#4075). ``others`` come back as they are if no stack dim differs,
+    or if two paired leaves have a different number of dims: lazy stacks
+    broadcast these inside each member.
+
+    ``default`` is that of the op. The entries that ``td`` lacks are left out
+    for ``"intersection"``, also the value for an op that ignores them, and
+    kept for another value. With ``None``, they raise a ``KeyError`` in the
+    pairing, so ``others`` come back as they are.
+    """
+    for key in keys:
+        if "0" in key and type(key) is tuple:
+            break
+    else:
+        return others
+    # Dynamo first: compiled code would guard on the cache
+    if is_dynamo_compiling() or (cache := td._cache) is None:
+        paths = _stack_paths(td, keys)
+    else:
+        # a locked td lists its keys once: the paths belong to that list
+        cache = cache["_stack_paths"]
+        listed, paths = cache.get(0, (None, None))
+        if listed is not keys:
+            paths = _stack_paths(td, keys)
+            cache[0] = keys, paths
+    if paths:
+        for other in others:
+            if not isinstance(other, (float, Tensor)):
+                for path in paths:
+                    if _stack_dims_differ(td, other, path):
+                        return _restack(td, others, default)
+    return others
+
+
+def _stack_paths(td: TensorDictBase, keys: list) -> list[tuple[str, ...]]:
+    """The paths in ``keys`` that lead through a container of ``td`` other than a ``TensorDict``, cut after the last ``"0"``."""
+    paths = []
+    container = checked = ()
+    for key in keys:
+        # A lazy stack lists its first member under "0". The leaves of one
+        # container share their path, and a longer path covers its start.
+        if "0" in key and type(key) is tuple and (path := key[:-1]) != container:
+            container = path
+            while path and path[-1] != "0":
+                path = path[:-1]
+            if path == checked[: len(path)]:
+                continue
+            checked = path
+            if type(td) is not _TENSORDICT_TYPE and type(td) is not _LAZY_STACK_TYPE:
+                td = _unwrap_params(td)
+            node = td
+            for part in path:
+                if type(node) is not _TENSORDICT_TYPE:
+                    paths.append(path)
+                    break
+                node = node._tensordict[part]
+    return paths
+
+
+def _restack(td: TensorDictBase, others: tuple, default: Any) -> tuple:
+    """Restacks ``others`` for ``_match_stack_dims``, which found a stack dim that differs."""
+    if default is None:
+        # these ops have one operand
+        (other,) = others
+        if set(td.keys(True, True)) != set(_unwrap_params(other).keys(True, True)):
+            return others
+    drop = isinstance(default, str)
+    ndims = {key: val.ndim for key, val in zip(*td._items_list(True, True))}
+    result = []
+    for other in others:
+        if _is_tensor_collection(type(other)):
+            other = _restack_like(td, other, drop)
+            for key, val in zip(*other._items_list(True, True)):
+                if ndims.get(key, val.ndim) != val.ndim:
+                    return others
+        result.append(other)
+    return tuple(result)
+
+
+def _stack_dims_differ(
+    td: TensorDictBase, other: TensorDictBase, path: tuple[str, ...]
+) -> bool:
+    """Returns whether ``path`` runs through a lazy stack of ``td`` and one of ``other`` along different dims.
+
+    ``path`` leads to a container of ``td``, as the leaf keys that
+    ``_items_list`` lists do: ``("n", "0")`` is the first member of
+    ``td["n"]``.
+    """
+    for part in path:
+        cls = type(td)
+        if cls is not type(other) or cls is not _LAZY_STACK_TYPE:
+            if cls is type(other) is _TENSORDICT_TYPE:
+                td, other = td._tensordict[part], other._tensordict.get(part)
+                continue
+            if not _is_tensor_collection(type(other)):
+                return False
+            td, other = _unwrap_params(td), _unwrap_params(other)
+            if td._members_as_lists() is None:
+                td, other = td._get_str(part, None), other._get_str(part, None)
+                continue
+            if other._members_as_lists() is None:
+                return False
+        if td.stack_dim != other.stack_dim and td.batch_size == other.batch_size:
+            return True
+        index = int(part)
+        if index >= len(other.tensordicts):
+            return False
+        td, other = td.tensordicts[index], other.tensordicts[index]
+    return False
+
+
+def _restack_like(
+    td: TensorDictBase, other: TensorDictBase, drop: bool
+) -> TensorDictBase:
+    """Returns the entries of ``other`` in new containers that are lazy stacks where those of ``td`` are, along the same dims.
+
+    With ``drop``, the entries that ``td`` lacks are left out, and not read.
+    A key that holds tensors in only some members of a lazy stack of ``other``
+    raises a ``KeyError``, unless it is left out: the stack does not list it.
+    """
+    from tensordict._lazy import LazyStackedTensorDict
+
+    td, other = _unwrap_params(td), _unwrap_params(other)
+    if isinstance(td, LazyStackedTensorDict):
+        dim = td.stack_dim
+        if (
+            other.batch_size[dim : dim + 1] != td.batch_size[dim : dim + 1]
+            # vmap hides the dim of a stack: its members are paired as before
+            or td._is_vmapped
+            or getattr(other, "_is_vmapped", False)
+        ):
+            return other
+        members = [
+            _restack_like(member, piece, drop)
+            for member, piece in zip(td.tensordicts, other.unbind(dim))
+        ]
+        return LazyStackedTensorDict(*members, stack_dim=dim)
+    entries = {}
+    td_keys = td.keys()
+    if isinstance(other, LazyStackedTensorDict):
+        some = _tensor_keys(other).difference(other.keys())
+        if drop and some:
+            some &= _tensor_keys(td)
+        if some:
+            raise KeyError(
+                f"Only some members of a lazy stack hold the key {min(some)!r}: "
+                "they cannot be paired with tensordicts that are stacked "
+                "along another dim."
+            )
+    for key in other.keys():
+        shared = key in td_keys
+        if drop and not shared:
+            continue
+        value = other._get_str(key, None)
+        if shared and _is_nested_td(value):
+            td_value = td._get_str(key, None)
+            if _is_nested_td(td_value):
+                value = _restack_like(td_value, value, drop)
+        entries[key] = value
+    return TensorDictBase._new_unsafe(entries, batch_size=other.batch_size)
+
+
+def _tensor_keys(td: TensorDictBase) -> set[str]:
+    """The first-level keys of ``td`` that hold tensors, for a lazy stack those of any member."""
+    td = _unwrap_params(td)
+    if td._members_as_lists() is not None:
+        return set().union(*map(_tensor_keys, td.tensordicts))
+    keys = td._items_list(True, True)[0]
+    return {key if isinstance(key, str) else key[0] for key in keys}
+
+
+def _unwrap_params(td: TensorDictBase) -> TensorDictBase:
+    """The tensordict behind a tensorclass, a ``TypedTensorDict`` or a ``TensorDictParams``, else ``td``."""
+    while (cls := type(td)) is not _TENSORDICT_TYPE and cls is not _LAZY_STACK_TYPE:
+        if _is_tensorclass(cls):
+            td = td._tensordict
+        elif issubclass(cls, torch.nn.Module):
+            td = td._param_td
+        elif (attr := getattr(cls, "_wrapped_attr", None)) is not None:
+            td = getattr(td, attr)
+        else:
+            break
+    return td
+
+
+def _is_nested_td(value: Any) -> bool:
+    cls = type(value)
+    return _is_tensor_collection(cls) and not _is_non_tensor(cls)
+
+
 def _unwrap_tensorclass(other: Any) -> Any:
     """Returns the tensordict behind a tensorclass ``other``, and any other ``other`` as it is."""
     return other._tensordict if _is_tensorclass(type(other)) else other
@@ -1578,6 +1775,15 @@ _SUBTENSORDICT_TYPE = None
 def _set_subtensordict_type(cls):
     global _SUBTENSORDICT_TYPE
     _SUBTENSORDICT_TYPE = cls
+
+
+# LazyStackedTensorDict, which _lazy.py sets once it defines the class
+_LAZY_STACK_TYPE = None
+
+
+def _set_lazy_stack_type(cls):
+    global _LAZY_STACK_TYPE
+    _LAZY_STACK_TYPE = cls
 
 
 # The torch functions that TensorDictBase.__torch_function__ handles, which
@@ -4119,7 +4325,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
     # whether _set_at_str takes warn_cast and may warn of a list or a number
     # cast to a tensor in a non-tensor entry (gh-2522)
     _set_at_warns_cast: bool = False
-    _cache: bool | None = None
+    _cache: dict | None = None
     _is_non_tensor: bool = False
     _memmap_prefix = None
     _stream: torch.cuda.Stream | None = None
@@ -8206,6 +8412,13 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         keys, vals = self._items_list(True, True)
         source = dict(zip(*input_dict_or_td._items_list(True, True)))
         new_keys = [key for key in keys if key in source]
+        # keys itself if all match: a locked self keeps the paths of that list
+        matched = keys if len(new_keys) == len(keys) else new_keys
+        (restacked,) = _match_stack_dims(self, matched, input_dict_or_td)
+        if restacked is not input_dict_or_td:
+            input_dict_or_td = restacked
+            source = dict(zip(*input_dict_or_td._items_list(True, True)))
+            new_keys = [key for key in keys if key in source]
         unmatched = len(new_keys) < min(len(keys), len(source))
         if (
             unmatched
@@ -9212,6 +9425,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 if is_compiling():
                     key_to_index = {key: i for i, key in enumerate(keys)}
                     return [vals[key_to_index[key]] for key in sorting_keys]
+                elif keys == sorting_keys:
+                    return list(vals)
                 else:
                     source = dict(zip(keys, vals))
                     return [source[key] for key in sorting_keys]
@@ -9247,6 +9462,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 if is_compiling():
                     key_to_index = {key: i for i, key in enumerate(keys)}
                     new_vals = [vals[key_to_index[key]] for key in sorting_keys]
+                elif list(keys) == sorting_keys:
+                    return sorting_keys, list(vals)
                 else:
                     source = dict(zip(keys, vals))
                     new_vals = [source[key] for key in sorting_keys]
@@ -9313,6 +9530,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # a TypedTensorDict over a lazy stack lists the leaves of each
             # member (#2772): read them stacked, as self lists them
             value = value.to_tensordict()
+        keys_self, vals_self = self._items_list(True, True)
+        # keep the keys that self lacks: they raise below
+        (value,) = _match_stack_dims(self, keys_self, value, default=True)
         nodes_self = dict(zip(*self._items_list(True, False)))
         for key, node in zip(*value._items_list(True, False)):
             node_self = nodes_self.get(key)
@@ -9326,7 +9546,6 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     f"to a destination with batch size {node_self.batch_size} at key {key!r}."
                 )
         keys, vals = value._items_list(True, True)
-        keys_self, vals_self = self._items_list(True, True)
         self_dict = dict(zip(keys_self, vals_self))
         missing = [key for key in keys if key not in self_dict]
         if missing:
