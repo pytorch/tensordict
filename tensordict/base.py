@@ -767,7 +767,7 @@ def _match_stack_dims(
         # container share their path: one check is enough.
         if "0" in key and type(key) is tuple and (path := key[:-1]) != checked:
             checked = path
-            node = td
+            node = _unwrap_params(td)
             for part in path:
                 if type(node) is not _TENSORDICT_TYPE:
                     if _stack_dims_differ(td, other, path):

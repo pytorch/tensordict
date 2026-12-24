@@ -68,12 +68,7 @@ def _values_by_key(
     it has other keys. With ``exact``, an ``other`` without tensor leaves
     gives an empty result instead.
     """
-    for key in keys:
-        # the first member of a lazy stack, or an entry with that name
-        if "0" in key and type(key) is tuple:
-            other = _match_stack_dims(td, other, keys)
-            break
-    other_keys, values = other._items_list(True, True)
+    other_keys, values = _match_stack_dims(td, other, keys)._items_list(True, True)
     if other_keys == keys or (exact and not other_keys):
         # same keys in the same order, the common case: no reordering
         return values
