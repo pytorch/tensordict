@@ -3389,6 +3389,178 @@ class TestLazyStackedTensorDict:
             getattr(self_td, op)(other)
         assert (self_td["n", "a"] == 1).all()
 
+    @pytest.mark.parametrize("batch_size,dim0,dim1", [((2, 2), 0, 1), ((2, 3, 2), 0, 2)])
+    @pytest.mark.parametrize(
+        "op,args",
+        [
+            ("add", ()),
+            ("sub", ()),
+            ("rsub", ()),
+            ("mul", ()),
+            ("div", ()),
+            ("pow", ()),
+            ("mod", ()),
+            ("maximum", ()),
+            ("minimum", ()),
+            ("clamp_max", ()),
+            ("clamp_min", ()),
+            ("lerp", (0.3,)),
+            ("addcmul", ("other",)),
+            ("addcdiv", ("other",)),
+            ("add_", ()),
+            ("sub_", ()),
+            ("mul_", ()),
+            ("div_", ()),
+            ("pow_", ()),
+            ("maximum_", ()),
+            ("minimum_", ()),
+            ("clamp_max_", ()),
+            ("clamp_min_", ()),
+            ("lerp_", (0.3,)),
+            ("addcmul_", ("other",)),
+            ("addcdiv_", ("other",)),
+        ],
+    )
+    @pytest.mark.parametrize("lazy_first", [True, False])
+    def test_arithmetic_with_lazy_stack_other_dim(
+        self, batch_size, dim0, dim1, op, args, lazy_first
+    ):
+        # Two lazy stacks along different dims give the same keys to different
+        # members, so the pointwise ops pair their leaves by apply (#4075)
+        def make(dim):
+            shape = list(batch_size)
+            shape.pop(dim)
+            return lazy_stack(
+                [
+                    TensorDict(x=torch.rand(*shape) + 1, batch_size=shape)
+                    for _ in range(batch_size[dim])
+                ],
+                dim,
+            )
+
+        first, second = make(dim1), make(dim0)
+        self_td, other = (first, second) if lazy_first else (second, first)
+        expected = getattr(self_td.to_tensordict(), op)(
+            other.to_tensordict(),
+            *[other.to_tensordict() if arg == "other" else arg for arg in args],
+        )
+        args = [other if arg == "other" else arg for arg in args]
+        members = self_td.tensordicts
+        data_ptrs = [td["x"].data_ptr() for td in members]
+
+        out = getattr(self_td, op)(other, *args)
+
+        assert isinstance(out, type(self_td))
+        assert_allclose_td(out.to_tensordict(), expected)
+        if op.endswith("_"):
+            assert out is self_td
+            assert [td["x"].data_ptr() for td in members] == data_ptrs
+
+    @pytest.mark.parametrize("op", ["bitwise_and", "logical_and", "__and__"])
+    def test_boolean_with_lazy_stack_other_dim(self, op):
+        # & and logical_and pair their leaves as the arithmetic ops do (#4075)
+        def make(dim):
+            shape = [2, 2]
+            shape.pop(dim)
+            return lazy_stack(
+                [
+                    TensorDict(x=torch.rand(*shape) > 0.5, batch_size=shape)
+                    for _ in range(2)
+                ],
+                dim,
+            )
+
+        first, second = make(1), make(0)
+        expected = getattr(first.to_tensordict(), op)(second.to_tensordict())
+
+        out = getattr(first, op)(second)
+
+        assert_allclose_td(out.to_tensordict(), expected)
+
+    @pytest.mark.parametrize(
+        "op,args", [("add", ()), ("lerp", (0.3,)), ("add_", ()), ("maximum_", ())]
+    )
+    def test_arithmetic_with_nested_lazy_stack_other_dim(self, op, args):
+        # Lazy stacks along different dims nested in a dense tensordict pair
+        # their leaves by apply too (#4075)
+        def make(dim):
+            shape = [2, 2]
+            shape.pop(dim)
+            return lazy_stack(
+                [
+                    TensorDict(x=torch.rand(*shape) + 1, batch_size=shape)
+                    for _ in range(2)
+                ],
+                dim,
+            )
+
+        first = TensorDict(n=make(1), batch_size=[2, 2])
+        second = TensorDict(n=make(0), batch_size=[2, 2])
+        expected = getattr(first.to_tensordict(), op)(second.to_tensordict(), *args)
+
+        out = getattr(first, op)(second, *args)
+
+        if op.endswith("_"):
+            assert out is first
+        assert_allclose_td(out.to_tensordict(), expected)
+
+    def test_copy_with_nested_lazy_stack_other_dim(self):
+        # update_ and copy_ pair nested lazy stacks along different dims by
+        # value, and keep the destination storage (#4075)
+        def make(dim):
+            shape = [2, 2]
+            shape.pop(dim)
+            return lazy_stack(
+                [
+                    TensorDict(x=torch.rand(*shape) + 1, batch_size=shape)
+                    for _ in range(2)
+                ],
+                dim,
+            )
+
+        dest = TensorDict(n=make(1), batch_size=[2, 2])
+        source = TensorDict(n=make(0), batch_size=[2, 2])
+        data_ptrs = [td["x"].data_ptr() for td in dest["n"].tensordicts]
+
+        dest.copy_(source)
+
+        assert [td["x"].data_ptr() for td in dest["n"].tensordicts] == data_ptrs
+        assert_allclose_td(dest, source)
+
+    def test_data_setter_with_lazy_stack_other_dim(self):
+        # The leaves of lazy stacks along different dims do not match, so
+        # assigning .data raises instead of pairing the wrong members (#4075)
+        def make(dim):
+            shape = [2, 2]
+            shape.pop(dim)
+            return lazy_stack(
+                [
+                    TensorDict(x=torch.rand(*shape) + 1, batch_size=shape)
+                    for _ in range(2)
+                ],
+                dim,
+            )
+
+        dest = make(1)
+        expected = dest.clone()
+        with pytest.raises(RuntimeError, match="lazy stacks along different dims"):
+            dest.data = make(0)
+        assert_allclose_td(dest, expected)
+
+    @pytest.mark.parametrize("dim", [0, 1])
+    def test_arithmetic_with_lazy_stack_same_dim(self, dim):
+        # Lazy stacks along the same dim still pair their leaves by key (#4075)
+        members = [
+            TensorDict(x=torch.rand(2, 2) + 1, batch_size=[2, 2]) for _ in range(2)
+        ]
+        first = lazy_stack([m.clone() for m in members], dim)
+        second = lazy_stack([m.clone() for m in members], dim)
+        expected = first.to_tensordict() + second.to_tensordict()
+
+        out = first + second
+
+        assert_allclose_td(out.to_tensordict(), expected)
+
     def test_auto_device(self):
         # The device of a lazy stack is read from its members, so auto_device_
         # sets it on them, also when the lazy stack is nested in a tensordict.

@@ -716,11 +716,58 @@ def _pair_dense_leaves(
     return True
 
 
+def _lazy_stack_dims_differ(a: Any, b: Any) -> bool:
+    """Returns whether ``a`` and ``b`` pair lazy stacks along different dims, at any depth.
+
+    Lazy stacks along the same dim flatten to keys such as ``("0", "a")`` that
+    pair the leaves of the same member, so the pointwise ops can pair them by
+    key. Different dims give the same keys to different members, so the leaves
+    must be paired by ``apply`` instead (#4075).
+    """
+    from tensordict._lazy import LazyStackedTensorDict
+
+    a = _unwrap_tensorclass(a)
+    b = _unwrap_tensorclass(b)
+    if not (isinstance(a, TensorDictBase) and isinstance(b, TensorDictBase)):
+        return False
+    # a TypedTensorDict counts as the tensordict it wraps
+    if type(a)._wrapped_attr is not None:
+        a = getattr(a, type(a)._wrapped_attr)
+    if type(b)._wrapped_attr is not None:
+        b = getattr(b, type(b)._wrapped_attr)
+    a_stack = isinstance(a, LazyStackedTensorDict)
+    b_stack = isinstance(b, LazyStackedTensorDict)
+    if a_stack and b_stack:
+        if a.stack_dim != b.stack_dim:
+            return True
+        return any(
+            _lazy_stack_dims_differ(a_member, b_member)
+            for a_member, b_member in zip(a.tensordicts, b.tensordicts)
+        )
+    if a_stack or b_stack:
+        # a lazy stack next to a dense tensordict takes the other routes (#1932)
+        return False
+    if a._reads_return_copies or b._reads_return_copies:
+        # no data of a file or a store is read
+        return False
+    for key, val in a.items():
+        if not _is_tensor_collection(type(val)):
+            continue
+        try:
+            other = b._get_str(key, default=NO_DEFAULT)
+        except KeyError:
+            continue
+        if _lazy_stack_dims_differ(val, other):
+            return True
+    return False
+
+
 def _mixes_lazy_stacks(td: TensorDictBase, others: tuple) -> bool:
-    """Returns whether some of ``td`` and the tensordicts in ``others`` are lazy stacks and some are not.
+    """Returns whether the pointwise ops must pair ``td`` with ``others`` by ``apply``.
 
     The pointwise ops flatten a lazy stack into one key per member, such as
-    ``("0", "a")``, which a dense operand does not have (#1932).
+    ``("0", "a")``, which a dense operand does not have (#1932), and give the
+    same key to members of lazy stacks along different dims (#4075).
     """
     # a cheap filter first: lazy stacks set _lazy, numbers and tensors do not have it
     lazy = td._lazy
@@ -735,17 +782,26 @@ def _mixes_lazy_stacks(td: TensorDictBase, others: tuple) -> bool:
             other_lazy = getattr(other, type(other)._wrapped_attr)._lazy
         lazy = lazy or other_lazy
     if not lazy:
+        # only dense tensordicts holding nested lazy stacks can still pair
+        # them along different dims
+        for other in others:
+            if _lazy_stack_dims_differ(td, other):
+                return True
         return False
     from tensordict._lazy import LazyStackedTensorDict
 
     is_stack = isinstance(td, LazyStackedTensorDict)
-    for other in map(_unwrap_tensorclass, others):
+    others = tuple(map(_unwrap_tensorclass, others))
+    for other in others:
         if not isinstance(other, TensorDictBase):
             continue
         if not is_stack and type(other)._wrapped_attr is not None:
             # a lazy stack pairs a typed operand's leaves by key already
             other = getattr(other, type(other)._wrapped_attr)
         if isinstance(other, LazyStackedTensorDict) is not is_stack:
+            return True
+    for other in others:
+        if isinstance(other, TensorDictBase) and _lazy_stack_dims_differ(td, other):
             return True
     return False
 
@@ -7918,6 +7974,23 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             input_dict_or_td = TensorDict.from_dict(
                 input_dict_or_td, batch_dims=self.batch_dims
             )
+        if (
+            keys_to_update is None
+            and _lazy_stack_dims_differ(self, input_dict_or_td)
+            and not self._has_non_tensor
+            and not input_dict_or_td._has_non_tensor
+        ):
+            # flattened keys give the leaves of lazy stacks along different
+            # dims the same names: copy them as the pointwise ops do (#4075)
+            if clone:
+                input_dict_or_td = input_dict_or_td.clone()
+            _apply_pointwise(
+                self,
+                lambda dest, source: dest.copy_(source, non_blocking=non_blocking),
+                (input_dict_or_td,),
+                True,
+            )
+            return self
         check_narrowed = keys_to_update is not None and len(keys_to_update) > 1
         entries = None
         if (
@@ -8153,6 +8226,10 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         stack overrides it with the plans of its members, which it checks
         before it writes any member (#2776).
         """
+        if _lazy_stack_dims_differ(self, input_dict_or_td):
+            # flattened keys give the leaves of lazy stacks along different
+            # dims the same names: let _apply_nest pair them (#4075)
+            return None
         if type(input_dict_or_td) is type(self) and self._is_dense_node():
             # two trees of exact TensorDicts with the same keys and only plain
             # tensor leaves: pair the leaves in the order of _items_list below,
@@ -9282,6 +9359,12 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             raise RuntimeError(
                 f"Cannot assign .data from a source with batch size {value.batch_size} "
                 f"to a destination with batch size {self.batch_size}."
+            )
+        if _lazy_stack_dims_differ(self, value):
+            raise RuntimeError(
+                "Cannot assign .data between tensordicts that pair lazy stacks "
+                "along different dims: their leaves do not match. Use .copy_ or "
+                ".data.update_ instead."
             )
         if (
             getattr(type(value), "_wrapped_attr", None)
