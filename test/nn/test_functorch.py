@@ -312,6 +312,42 @@ class TestVmap:
         out = vmap(lambda td: td * 2)(self._lazy_rows(1))
         assert (out.get("x").reshape(1, 3) == x[:1] * 2).all()
 
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_vmap_nested_lazy_stack_without_tensors(self, nested):
+        # #4096: empty(recurse=True) copies the nested TensorDicts that have no
+        # tensors, and no lazy stack: under vmap, its copy has the batch dim twice
+        def info():
+            return LazyStackedTensorDict.lazy_stack(
+                [TensorDict(s="a"), TensorDict(s="b")]
+            )
+
+        def log_prob(td):
+            dist = tensordict.nn.CompositeDistribution(
+                TensorDict(a=TensorDict(loc=td["a"], scale=td["a"])),
+                distribution_map={"a": torch.distributions.Normal},
+            )
+            with tensordict.nn.set_composite_lp_aggregate(False):
+                return dist.log_prob(td)
+
+        key = ("k", "info") if nested else "info"
+        td = TensorDict(a=torch.ones(2), batch_size=[2])
+        td[key] = info()
+        for fn in (
+            lambda td: td.empty(recurse=True),
+            lambda td: td.separates("a", default=None),
+            log_prob,
+        ):
+            out = vmap(fn)(td.copy()).get(key)
+            assert isinstance(out, LazyStackedTensorDict)
+            assert out.batch_size == (2,)
+            assert out["s"] == ["a", "b"]
+
+        # a write into the result
+        write = (*key, "x") if nested else (key, "x")
+        out = vmap(lambda td: td.empty(recurse=True).set(write, td["a"]))(td.copy())
+        assert out.get(key).batch_size == (2,)
+        assert (out[write] == 1).all()
+
     def test_vmap_lazy_stack_kept_copy_unchanged(self):
         # #3594, #3621: a copy made of a stack after the vmap that built it has
         # returned (by a method, deepcopy or pickle) is a constant of a later
