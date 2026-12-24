@@ -13214,11 +13214,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 break
 
         else:
-            try:
-                self._lock_parents_weakrefs = []
-            except AttributeError:
-                # Some tds (eg, LazyStack) have an automated way of creating the _lock_parents_weakref
-                pass
+            self._lock_parents_weakrefs = []
             return
 
         if first_attempt:
