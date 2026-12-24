@@ -3993,7 +3993,7 @@ def _on_copies(fn: Callable, *args, **kwargs) -> Any:
         _ON_COPIES_CALL.running = running
 
 
-def _raise_if_inplace_call() -> None:
+def _raise_if_inplace_call(cached: TensorDictBase | None = None) -> None:
     """Raises ``_NestedReadsCopies`` if an in-place method changes the leaves being listed.
 
     Called by a lazy stack whose members read copies, such as h5 files, when
@@ -4004,17 +4004,26 @@ def _raise_if_inplace_call() -> None:
     ``TensorDictBase._update_`` does. The frames are only searched here, so
     that the in-place methods of the tensordicts that hold no such stack pay
     nothing.
+
+    ``cached`` is a locked tensordict that returns such a list from its cache
+    (#4118). It counts only if the method changes it: an operand is only read.
     """
-    if getattr(_ON_COPIES_CALL, "running", False):
-        return
+    running = getattr(_ON_COPIES_CALL, "running", False)
     frame = sys._getframe(1)
     while frame is not None:
         code = frame.f_code
-        if (
+        if code is _CACHE_WHILE_LOCKED_CODE:
+            # the result will be cached: tell the cache that it holds copies
+            copies = frame.f_locals.get("copies")
+            if copies is not None:
+                copies.append(True)
+        elif not running and (
             code is _WRITE_BACK_INPLACE_CODE
             or code is _UPDATE_INPLACE_CODE
             or code is _UPDATE_PLAN_CODE
         ):
+            if cached is not None and frame.f_locals["self"] is not cached:
+                return
             raise _NestedReadsCopies
         frame = frame.f_back
 
@@ -4046,6 +4055,8 @@ def _write_back_inplace(method: Callable) -> Callable:
 
 # the frame of an in-place method, which _raise_if_inplace_call looks for
 _WRITE_BACK_INPLACE_CODE = _write_back_inplace(lambda self: self).__code__
+# the frame of a method that caches its result while the tensordict is locked
+_CACHE_WHILE_LOCKED_CODE = _cache_while_locked(lambda self: self).__code__
 
 
 def _write_back_members(written: list, method: str) -> None:
@@ -4055,12 +4066,28 @@ def _write_back_members(written: list, method: str) -> None:
     of the leaves of ``td``, which reads copies. A ``td`` opened read-only is
     left unchanged, with one warning for the call, as for one file.
     """
+    from tensordict._td import _SubTensorDict
+
     read_only = False
     for td, leaves in written:
-        if td._storage_is_read_only():
+        file = _unwrap(td)
+        if file._storage_is_read_only():
             read_only = True
         else:
-            td._write_back(*leaves._items_list(True, True), method)
+            file._write_back(*_unwrap(leaves)._items_list(True, True), method)
+            # The lock caches of the groups in the file, and of the tensordicts
+            # that hold them or td, have copies of the old leaves. A
+            # TypedTensorDict has its own lock parents: start from td. Rows of a
+            # file can't be locked.
+            rows = isinstance(file, _SubTensorDict)
+            nodes = [] if rows else file._lock_sub_tensordicts()
+            while nodes:
+                node = nodes.pop()
+                node._erase_cache_and_parents()
+                nodes.extend(node._lock_sub_tensordicts())
+            (
+                td._tensordict if _is_tensorclass(type(td)) else td
+            )._erase_cache_and_parents()
     if read_only:
         _warn_read_only(method)
 

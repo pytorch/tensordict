@@ -3085,6 +3085,51 @@ def test_inplace_methods_write_nested_file(tmp_path):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize(
+    "layout",
+    [
+        lambda td: td,
+        lambda td: TensorDict(m=td, batch_size=[3]),
+        lambda td: TensorDict(m=lazy_stack([td], 1), batch_size=[3]),
+    ],
+    ids=["dense", "nested", "nested-lazy"],
+)
+@pytest.mark.parametrize(
+    "read, write",
+    [
+        # fills the cache of _items_list
+        (lambda td: td + 1, lambda td, other: td.update_(other)),
+        (lambda td: td + 1, lambda td, other: td.mul_(other)),
+        # fills the cache of _values_list
+        (lambda td: td.bytes(), lambda td, other: td.add_(1)),
+        (lambda td: td.param_count(), lambda td, other: td.exp_()),
+    ],
+    ids=["update_", "mul_", "add_", "exp_"],
+)
+def test_inplace_methods_write_locked_nested_file(tmp_path, layout, read, write):
+    # #4118: a locked tensordict caches the leaves that a read lists, which are
+    # copies for an h5 file. An in-place method still writes to the file, and
+    # the next read has the new values.
+    n = TensorDict(w=torch.ones(3), batch_size=[3])
+    file = PersistentTensorDict.from_dict(n, filename=tmp_path / "file.h5")
+    data, expected = (
+        layout(TensorDict(x=torch.ones(3), n=value, batch_size=[3]))
+        for value in (file, n)
+    )
+    other = expected.to_tensordict() + 1
+    data.lock_()
+    for _ in range(2):
+        read(data)
+        assert write(data, other) is data
+        write(expected, other)
+        torch.testing.assert_close(file.to_tensordict(), n)
+        for td in (data * 1, other.clone().update_(data)):
+            torch.testing.assert_close(
+                td.to_tensordict(), (expected * 1).to_tensordict()
+            )
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 @pytest.mark.parametrize("idx", [1, slice(1, 3), (slice(1, 3), 0)])
 def test_sub_td_inplace_methods_tensor_write_nested_file(tmp_path, idx):
     # #3049: through a sub-tensordict, the in-place math with a tensor operand

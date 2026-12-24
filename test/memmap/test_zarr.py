@@ -2437,6 +2437,22 @@ class TestZarrWriteOps:
             stack.add_(1.0)
         assert (reopened["a"] == 1).all()
 
+    def test_inplace_methods_write_locked_nested_store(self, ztd):
+        # #4118: a locked tensordict caches the leaves that a read lists, which
+        # are copies for a zarr store. The in-place methods still write to it.
+        expected = ztd.to_tensordict()
+        data = TensorDict(s=ztd, batch_size=[3, 4]).lock_()
+        ones = TensorDict(s=torch.ones_like(expected), batch_size=[3, 4])
+        for read, write in (
+            (lambda: data + 1, lambda td, other: td.add_(other)),
+            (lambda: data.bytes(), lambda td, other: td.mul_(3)),
+        ):
+            read()
+            assert write(data, ones) is data
+            write(expected, ones["s"])
+            torch.testing.assert_close(ztd.to_tensordict(), expected)
+            torch.testing.assert_close((data * 1)["s"], expected)
+
     def test_inplace_methods_write_nested_lazy_stack(self, ztd, tmp_path):
         # #2592: the in-place methods of a tensordict write to the zarr
         # members of a lazy stack that it holds
