@@ -3529,6 +3529,47 @@ class TestLazyStackedTensorDict:
         assert (out["x"] == values).all()
         assert [sorted(td.keys()) for td in out.tensordicts] == [["x", "y"]] * 2
 
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_arithmetic_other_stack_dim_extra_ragged_key(self, nested):
+        # #4075: an entry that only the other stack has is not read by the ops
+        # that ignore it: this one cannot be read as one tensor
+        values = torch.arange(4.0).view(2, 2)
+        a = self._stack_of_values(values, 0, "root")
+        b = self._stack_of_values(values * 2, 1, "root")
+        for i, td in enumerate(b.tensordicts):
+            td["obs"] = torch.ones(2, 3 + i)
+        if nested:
+            a = TensorDict(n=a, batch_size=[2, 2])
+            b = TensorDict(n=b, batch_size=[2, 2])
+
+        def x(td):
+            return td["n", "x"] if nested else td["x"]
+
+        assert (x(a.mul(b, default="intersection")) == values * values * 2).all()
+        assert (x(a.lerp(b, 0.5)) == values * 1.5).all()
+        assert (x(a.clone().add_(b)) == values * 3).all()
+        assert (x(a.clone().addcmul_(b, b)) == values + 4 * values**2).all()
+        with pytest.raises(KeyError, match="obs"):
+            a + b
+        if nested:
+            assert (x(a.clone().update_(b)) == values * 2).all()
+
+    def test_arithmetic_other_stack_dim_feature_dim(self):
+        # #4075: leaves with a different number of dims are paired by member,
+        # as before. This equals the dense result for these dims.
+        values = torch.arange(9.0).view(3, 3)
+
+        def make(values, stack_dim):
+            dense = TensorDict(x=values, batch_size=[3, 3])
+            return lazy_stack([td.clone() for td in dense.unbind(stack_dim)], stack_dim)
+
+        a, b = make(values.unsqueeze(-1), 1), make(values * 10, 0)
+        expected = values.unsqueeze(-1) + values * 10
+        assert (a + b)["x"].equal(expected)
+        a = TensorDict(n=a, batch_size=[3, 3])
+        b = TensorDict(n=b, batch_size=[3, 3])
+        assert (a + b)["n", "x"].equal(expected)
+
     def test_arithmetic_other_stack_dim_grad(self):
         # #4075: the gradients reach the entry that was used
         a = self._stack_of_values(torch.zeros(2, 2), 1, "nested")
