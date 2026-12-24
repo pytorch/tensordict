@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import warnings
 
 import pytest
@@ -27,6 +28,7 @@ from tensordict import (
     tensorclass,
     TensorDict,
     TensorDictBase,
+    TypedTensorDict,
     UnbatchedTensor,
 )
 from tensordict.base import (
@@ -1227,6 +1229,73 @@ class TestLock:
                 assert (read["x"] == i + 1).all()
                 assert set(read.keys()) == set(source.keys())
             locker.unlock_()
+
+    @pytest.mark.parametrize(
+        "kind, relock",
+        [
+            ("dense", "lock_"),
+            ("nested", "lock_"),
+            ("lazy", "lock_"),
+            ("params", "lock_"),
+            ("typed", "lock_"),
+            ("dense", "memmap_"),
+            ("nested", "memmap_"),
+        ],
+    )
+    def test_lock_cache_late_thread_read(self, kind, relock, monkeypatch):
+        # A read in another thread that found the lock could cache its result
+        # after unlock_() had erased the cache. The next lock_() brought it back,
+        # with the values from before the writes in between
+        class State(TypedTensorDict):
+            x: torch.Tensor
+
+        source = TensorDict(x=torch.zeros(3), batch_size=[3])
+        td = {
+            "lazy": lambda: LazyStackedTensorDict.lazy_stack([source]),
+            "params": lambda: TensorDictParams(source, no_convert=True),
+            "typed": lambda: State.from_tensordict(source),
+        }.get(kind, lambda: source)()
+        root = TensorDict(n=td, batch_size=[]) if kind == "nested" else td
+        root.lock_()
+        found_lock, unlocked = threading.Event(), threading.Event()
+        is_locked = type(td).is_locked
+
+        def is_locked_then_wait(self):
+            locked = is_locked.fget(self)
+            if self is td and threading.current_thread() is reader:
+                found_lock.set()
+                unlocked.wait(30)
+            return locked
+
+        monkeypatch.setattr(
+            type(td), "is_locked", property(is_locked_then_wait, is_locked.fset)
+        )
+        reader = threading.Thread(target=td.detach)
+        reader.start()
+        assert found_lock.wait(30)
+        root.unlock_()
+        unlocked.set()
+        reader.join(30)
+        assert td._cache is not None
+        source["x"] = torch.ones(3)
+        getattr(root, relock)()
+        assert (td.detach()["x"] == 1).all()
+
+    @pytest.mark.parametrize("kind", ["dense", "lazy", "params"])
+    def test_lock_cache_kept_by_new_parent(self, kind):
+        # A tensordict that is already locked keeps its cache when a new parent
+        # is locked: nothing could write to it in between
+        source = TensorDict(x=torch.zeros(3), batch_size=[3])
+        td = {
+            "lazy": lambda: LazyStackedTensorDict.lazy_stack([source]),
+            "params": lambda: TensorDictParams(source, no_convert=True),
+        }.get(kind, lambda: source)()
+        td.lock_()
+        td.detach()
+        cache = td._cache
+        assert cache is not None
+        TensorDict(n=td).lock_()
+        assert td._cache is cache
 
     def test_stack_cache_lock(self):
         td0 = TensorDict({("a", "b", "c", "d"): 1.0}, [])

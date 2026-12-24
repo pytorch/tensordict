@@ -6441,6 +6441,8 @@ class LazyStackedTensorDict(TensorDictBase):
     # Override: walks the members; a stack keeps no parent list of its own.
     def _propagate_lock(self, lock_parents_weakrefs=None, *, is_compiling):
         """Registers the parent tensordict that handles the lock."""
+        if not is_compiling:
+            self._erase_late_cache()
         self._is_locked = True
         if not is_compiling:
             is_root = lock_parents_weakrefs is None

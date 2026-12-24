@@ -226,6 +226,7 @@ def _propagate_lock_dense(td, lock_parents_weakrefs):
     ``_propagate_lock``, in the order of the entries and with the same list
     of parent weakrefs.
     """
+    td._erase_late_cache()
     td._is_locked = True
     td_dict = td.__dict__
     if lock_parents_weakrefs is None:
@@ -2493,6 +2494,7 @@ class TensorDict(TensorDictBase):
             if save is not None:
                 # #3909: the threads insert the leaves in the order they finish
                 save.key_orders.append((dest, list(self.keys())))
+        dest._erase_late_cache()
         dest._is_locked = True
         dest._memmap_prefix = prefix
         return dest
