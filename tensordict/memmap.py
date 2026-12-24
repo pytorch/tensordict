@@ -1121,6 +1121,14 @@ class MemoryMappedTensor(torch.Tensor):
             MemoryMappedTensor([[0, 1, 2],
                                 [3, 4, 5]])
         """
+        return cls._from_filename(filename, dtype, shape, index=index, mode=mode)
+
+    @classmethod
+    def _from_filename(
+        cls, filename, dtype, shape, index=None, mode=None, *, file_size=None
+    ):
+        # The directory loader already knows the payload size. Reuse it to
+        # reject truncated files without another stat or a second shape sum.
         if mode not in (None, "r", "r+"):
             raise ValueError(f"mode must be 'r', 'r+' or None, got {mode!r}.")
         writable = mode != "r" and _is_writable(filename)
@@ -1129,32 +1137,31 @@ class MemoryMappedTensor(torch.Tensor):
                 f"Cannot open {filename} with mode='r+': the file is not writable."
             )
 
-        if isinstance(shape, torch.Tensor):
-            offsets_strides = torch._nested_compute_contiguous_strides_offsets(shape)
-            tensor = torch.from_file(
-                str(filename),
-                shared=writable,
-                dtype=dtype,
-                size=shape.prod(-1).sum().int(),
-                # needed when device ctx differs
-                device=torch.device("cpu"),
-            )
-            tensor = torch._nested_view_from_buffer(
-                tensor,
-                shape,
-                *offsets_strides,
-            )
+        is_nested = isinstance(shape, torch.Tensor)
+        if is_nested:
+            numel = int(shape.prod(-1).sum())
         else:
             shape = torch.Size(shape)
-            # whether the file already existed
-            tensor = torch.from_file(
-                str(filename),
-                shared=writable,
-                dtype=dtype,
-                size=shape.numel(),
-                # needed when device ctx differs
-                device=torch.device("cpu"),
-            )
+            numel = shape.numel()
+        if writable and file_size is not None:
+            needed = numel * dtype.itemsize
+            if file_size < needed:
+                raise RuntimeError(
+                    f"file <{filename}> size <{file_size}> is smaller than the required "
+                    f"mapping size <{needed}>"
+                )
+        tensor = torch.from_file(
+            str(filename),
+            shared=writable,
+            dtype=dtype,
+            size=numel,
+            # needed when device ctx differs
+            device=torch.device("cpu"),
+        )
+        if is_nested:
+            offsets_strides = torch._nested_compute_contiguous_strides_offsets(shape)
+            tensor = torch._nested_view_from_buffer(tensor, shape, *offsets_strides)
+        else:
             tensor = tensor.view(shape)
 
         if index is not None:
