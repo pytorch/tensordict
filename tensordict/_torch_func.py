@@ -679,23 +679,20 @@ def _stack(
         raise RuntimeError("list_of_tensordicts cannot be empty")
     if maybe_dense_stack is None:
         maybe_dense_stack = lazy_legacy()
-    td_types = [type(td) for td in list_of_tensordicts]
-    is_tc = any(_is_tensorclass(td_type) for td_type in set(td_types))
-    if all(_pass_through(td) for td in list_of_tensordicts):
-        return type(list_of_tensordicts[0])._stack_non_tensor(
-            list_of_tensordicts, dim=dim
-        )
+    clz = type(list_of_tensordicts[0])
+    # perf: no list or set of the classes, as all threads would count their
+    # references to TensorDict in one place
+    all_exact = all(type(td) is TensorDict for td in list_of_tensordicts)
+    is_tc = not all_exact and any(
+        _is_tensorclass(type(td)) for td in list_of_tensordicts
+    )
+    if not all_exact and all(_pass_through(td) for td in list_of_tensordicts):
+        return clz._stack_non_tensor(list_of_tensordicts, dim=dim)
     list_of_tensordicts_orig = list_of_tensordicts
     if is_tc:
         list_of_tensordicts = [tc._tensordict for tc in list_of_tensordicts]
-        clz = type(list_of_tensordicts_orig[0])
-    elif (
-        td_types[0] is TensorDict
-        or issubclass(td_types[0], TensorDict)
-        or hasattr(td_types[0], "_wrap_td")
-    ):
-        clz = td_types[0]
-    else:
+        all_exact = all(type(td) is TensorDict for td in list_of_tensordicts)
+    elif not (all_exact or issubclass(clz, TensorDict) or hasattr(clz, "_wrap_td")):
         clz = TensorDict
 
     batch_size = list_of_tensordicts[0].batch_size
@@ -744,7 +741,7 @@ def _stack(
             # perf: exact TensorDicts compare the key views of their dicts and
             # read their dense leaves from them in the loop below
             dicts = None
-            if all(type(td) is TensorDict for td in list_of_tensordicts):
+            if all_exact:
                 dicts = [td._tensordict for td in list_of_tensordicts]
             try:
                 if dicts is not None and all(
@@ -904,7 +901,12 @@ def _stack(
                     if is_not_init is None:
                         is_not_init = isinstance(tensor, UninitializedTensorMixin)
                     if not is_not_init:
-                        new_tensor_shape = _shape(tensor)
+                        # perf: _shape asks isinstance() twice before that
+                        new_tensor_shape = (
+                            tensor.batch_size
+                            if type(tensor) is TensorDict
+                            else _shape(tensor)
+                        )
                         if tensor_shape is not None:
                             # _shape gives -1 for the ragged dims of nested tensors
                             if (
