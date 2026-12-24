@@ -1341,10 +1341,7 @@ class TestH5Serialization:
     @pytest.mark.parametrize(
         "value",
         [
-            NonTensorStack(MetaData(b"a"), MetaData(b"b\0")),
-            NonTensorStack(MetaData(b"a\0"), MetaData(b"a\0")),
             NonTensorStack(MetaData((1, 2)), MetaData((1, 2))),
-            NonTensorStack.from_list([[b"a", b"a"], [b"b\0", b"b"]]),
         ],
     )
     def test_h5_set_unstorable_values_raises(self, tmp_path, value, write):
@@ -1355,6 +1352,132 @@ class TestH5Serialization:
         with pytest.raises((TypeError, ValueError)):
             getattr(h5td, write)("s", value)
         assert h5td["s"] == 7
+        h5td.close()
+
+    # #4089: h5 dropped the NUL characters at the end of bytes
+    @pytest.mark.parametrize("write", ["to_h5", "set", "set_"])
+    @pytest.mark.parametrize(
+        "value",
+        [
+            NonTensorData(b"\0", batch_size=[2]),
+            NonTensorData(b"a\0b\0\0", batch_size=[2]),
+            NonTensorData(b"x" * 299 + b"\0", batch_size=[2]),
+            NonTensorStack(b"a\0", b"b\0"),
+            NonTensorStack(b"", b"\0"),
+            NonTensorStack(b"a", b"a\0"),
+            NonTensorStack(b"x" * 299 + b"\0", b"\0"),
+            # #4094 made these raise
+            NonTensorStack(MetaData(b"a"), MetaData(b"b\0")),
+            NonTensorStack(MetaData(b"a\0"), MetaData(b"a\0")),
+            NonTensorStack.from_list([[b"a", b"a"], [b"b\0", b"b"]]),
+        ],
+    )
+    def test_h5_bytes_keep_nul(self, tmp_path, value, write):
+        path = tmp_path / "file.h5"
+        td = TensorDict(x=torch.zeros(2), batch_size=[2])
+        if write == "to_h5":
+            h5td = td.set("s", value).to_h5(path)
+        else:
+            h5td = td.to_h5(path)
+            h5td.set("s", NonTensorStack("x", "y"))
+            getattr(h5td, write)("s", value)
+        expected = value.tolist()
+        assert h5td.get("s").tolist() == expected
+        assert h5td.to_tensordict().get("s").tolist() == expected
+        assert [h5td[i].get("s").tolist() for i in range(2)] == expected
+        h5td.rename_key_("s", "t")
+        other = PersistentTensorDict(
+            filename=tmp_path / "other.h5", mode="w", batch_size=[2]
+        )
+        other.update(h5td)
+        assert other.get("t").tolist() == expected
+        other.close()
+        clone = h5td.clone(newfile=tmp_path / "clone.h5")
+        assert clone.get("t").tolist() == expected
+        clone.close()
+        h5td.close()
+        h5td = PersistentTensorDict(filename=path, mode="r", batch_size=[2])
+        assert h5td.get("t").tolist() == expected
+        # a pickle of an np.bytes_ would drop the NUL characters again
+        data = pickle.loads(pickle.dumps(h5td.to_tensordict()))
+        assert data.get("t").tolist() == expected
+        h5td.close()
+
+    # #4089: a file gives b"ab\0" as bytes and b"ab" as np.bytes_; a stack of
+    # both, or of two np.bytes_, is a list of bytes
+    @pytest.mark.parametrize("write", ["to_h5", "set", "set_"])
+    @pytest.mark.parametrize("lazy", [False, True])
+    @pytest.mark.parametrize("values", [[b"ab", b"ab\0"], [b"ab", b"cd"]])
+    def test_h5_bytes_nul_two_files(self, tmp_path, values, lazy, write):
+        files = [
+            TensorDict(s=value, x=torch.zeros(3)).to_h5(tmp_path / f"{i}.h5")
+            for i, value in enumerate(values)
+        ]
+        if lazy:
+            td = lazy_stack(files)
+        else:
+            td = torch.stack([file.to_tensordict() for file in files])
+        if write == "to_h5":
+            h5td = td.to_h5(tmp_path / "out.h5")
+        else:
+            h5td = PersistentTensorDict(
+                filename=tmp_path / "out.h5", mode="w", batch_size=[2]
+            )
+            h5td.set("s", NonTensorStack("x", "y"))
+            getattr(h5td, write)("s", td.get("s"))
+        assert h5td.get("s").tolist() == values
+        for file in (*files, h5td):
+            file.close()
+
+    # #4089: a write in place updates or removes the length of the old value
+    @pytest.mark.parametrize(
+        "values",
+        [
+            [b"ab", b"a\0", b"cd", b"\0\0", np.array(b"a", dtype="S2")],
+            [b"\0", b"", b"\0", b"a", b""],
+        ],
+    )
+    def test_h5_bytes_nul_in_place(self, tmp_path, values):
+        h5td = PersistentTensorDict(filename=tmp_path / "file.h5", mode="w")
+        h5td["s"] = values[0]
+        for value in values:
+            h5td.set_("s", NonTensorData(value))
+            assert h5td["s"] == value
+        assert dict(h5td.file["s"].attrs) == {}
+        h5td.close()
+
+    # #4089: over a string of another tool, of fixed or variable length
+    @pytest.mark.parametrize("old", [np.array(b"wxyz"), "wxyz"])
+    def test_h5_bytes_nul_foreign(self, tmp_path, old):
+        with h5py.File(tmp_path / "file.h5", "w") as f:
+            f["s"] = old
+        h5td = PersistentTensorDict(filename=tmp_path / "file.h5", mode="r+")
+        for value in (b"a\0", b"abc", b"abc\0", b"", b"wxyz"):
+            h5td.set_("s", NonTensorData(value))
+            assert h5td["s"] == value
+        h5td.close()
+
+    # #4089: the file has no room for the lengths of so many values, so the
+    # write raises before the old entry is deleted
+    @pytest.mark.parametrize("write", ["set", "set_"])
+    def test_h5_bytes_nul_long_list(self, tmp_path, write):
+        n = 32_001
+        h5td = PersistentTensorDict(
+            filename=tmp_path / "file.h5", mode="w", batch_size=[2, n]
+        )
+        h5td.set("s", NonTensorData(7, batch_size=[2, n]))
+        value = NonTensorStack(
+            NonTensorData(b"a", batch_size=[n]), NonTensorData(b"a\0", batch_size=[n])
+        )
+        with pytest.raises(ValueError, match="NUL characters at the end of bytes"):
+            getattr(h5td, write)("s", value)
+        assert h5td["s"] == 7
+        # values of one length need no list of lengths
+        value = NonTensorStack(
+            NonTensorData(b"ab", batch_size=[n]), NonTensorData(b"a\0", batch_size=[n])
+        )
+        getattr(h5td, write)("s", value)
+        assert h5td.get("s").tolist() == value.tolist()
         h5td.close()
 
     # #3840: strings still replace datetimes, as the write of one string does
