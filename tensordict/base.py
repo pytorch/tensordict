@@ -3872,6 +3872,8 @@ def _write_back_members(written: list, method: str) -> None:
     of the leaves of ``td``, which reads copies. A ``td`` opened read-only is
     left unchanged, with one warning for the call, as for one file.
     """
+    from tensordict._td import _SubTensorDict
+
     read_only = False
     for td, leaves in written:
         file = _unwrap(td)
@@ -3881,8 +3883,9 @@ def _write_back_members(written: list, method: str) -> None:
             file._write_back(*_unwrap(leaves)._items_list(True, True), method)
             # The lock caches of the groups in the file, and of the tensordicts
             # that hold td, have copies of the old leaves. A TypedTensorDict has
-            # its own lock parents: start from td
-            nodes = file._lock_sub_tensordicts() if td.is_locked else []
+            # its own lock parents: start from td. Rows of a file can't be locked.
+            rows = isinstance(file, _SubTensorDict)
+            nodes = [] if rows else file._lock_sub_tensordicts()
             while nodes:
                 node = nodes.pop()
                 node._erase_cache()
