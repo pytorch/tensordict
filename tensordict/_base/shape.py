@@ -2938,6 +2938,11 @@ class _ShapeOps:
         leaves it out. A tensordict that holds no lazy stack is
         returned as it is.
 
+        The nested tensors have no gradient history. Starting with TensorDict
+        0.18, the default will change to keeping it, as for the entries whose
+        shapes match, except for complex entries and for ``torch.jagged`` in
+        compiled code. The call warns if it drops a history that 0.18 will keep.
+
         Args:
             layout (torch.layout, optional): the layout of the nested tensors,
                 ``torch.strided`` or ``torch.jagged``. Defaults to
