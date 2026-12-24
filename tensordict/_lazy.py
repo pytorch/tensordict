@@ -2651,12 +2651,20 @@ class LazyStackedTensorDict(TensorDictBase):
             # is left out of compiled code.
             exporting = is_compiling()
             destination = set()
-            for member, _, _ in split.parts:
-                _collect_memory(self.tensordicts[member], destination, exporting)
             source = set()
-            _collect_memory(value, source, exporting)
-            if not destination.isdisjoint(source):
-                value = value.clone()
+            try:
+                for member, _, _ in split.parts:
+                    _collect_memory(self.tensordicts[member], destination, exporting)
+                _collect_memory(value, source, exporting)
+            except RuntimeError:
+                # The tensors of torch.vmap and torch.func, and wrapper
+                # subclasses such as DTensor, have no address, so any of them
+                # may share memory (#4048). Unlike clone(), this copy keeps the
+                # gradient of a nested TensorDictParams.
+                value = value._fast_apply(torch.clone)
+            else:
+                if not destination.isdisjoint(source):
+                    value = value.clone()
         if split.kind == _MEMBER:
             ((member, member_index, _),) = split.parts
             yield member, member_index, value
