@@ -9021,20 +9021,17 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     if include_nested and _is_tensor_collection(cls):
                         # Don't recurse into pass-through values (e.g., UnbatchedTensor)
                         if not _pass_through(val):
-                            # a field of a shadow tensorclass can hide the
-                            # method (#3694)
-                            hidden = False
-                            try:
+                            # a field of a shadow tensorclass can hide the method
+                            # (#3694), and can hold a callable: ask the class
+                            if cls is _TENSORDICT_TYPE or callable(
+                                getattr(cls, "values", None)
+                            ):
                                 sub_values = val.values(
                                     include_nested=include_nested,
                                     leaves_only=leaves_only,
                                     is_leaf=is_leaf,
                                 )
-                            except TypeError:
-                                if callable(val.values):
-                                    raise
-                                hidden = True
-                            if hidden:
+                            else:
                                 sub_values = _td_method(val, "values")(
                                     include_nested=include_nested,
                                     leaves_only=leaves_only,

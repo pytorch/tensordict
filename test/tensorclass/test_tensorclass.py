@@ -11441,8 +11441,8 @@ class TestShadow:
         assert sorted(tmp_path.rglob("*")) == sorted([*before, *archives])
 
     def test_shadow_field_in_tensordict_calls_callable(self):
-        # #3694: where the lookup on the object gives something to call, the
-        # tensordict calls it, as before the fix
+        # #3694: the tensordict calls a method that a subclass defines over the
+        # field, but not a callable that the field holds
         calls = []
 
         @tensorclass(shadow=True)
@@ -11472,8 +11472,33 @@ class TestShadow:
 
         holder = Holder(x=torch.zeros(3), values=values, batch_size=[3])
         td = TensorDict(a=torch.zeros(3), inner=holder, batch_size=[3])
-        assert [leaf.shape for leaf in td.values(True, True)] == [(3,), ()]
-        assert calls == ["method", "field"]
+        assert [leaf.shape for leaf in td.values(True, True)] == [(3,), (3,)]
+        assert calls == ["method"]
+
+    @pytest.mark.parametrize("name", ["values", "chunk"])
+    @pytest.mark.parametrize("value", [lambda *args, **kwargs: (), torch.nn.Identity()])
+    def test_shadow_field_holds_callable(self, name, value):
+        # The calls work as with any other field name, and leave the value alone
+        def calls(field):
+            annotations = {"x": Tensor, field: Any}
+            cls = type(
+                "Data", (TensorClass["shadow"],), {"__annotations__": annotations}
+            )
+            data = cls(**{"x": torch.arange(4.0), field: value}, batch_size=[4])
+            td = TensorDict(data=data, batch_size=[4])
+            to_dict = td.to_dict()["data"]
+            chunk = td.chunk(2)[1]["data"]
+            return [
+                [leaf.tolist() for leaf in td.values(True, True)],
+                [(key, leaf.tolist()) for key, leaf in td.items(True, True)],
+                (to_dict["x"].tolist(), to_dict[field]),
+                (type(chunk).__name__, chunk.x.tolist(), getattr(chunk, field)),
+                td.sum(reduce=True).item(),
+                td.exp()["data"].x.tolist(),
+                td.bytes(),
+            ]
+
+        assert calls(name) == calls("other")
 
     # A TensorClass subclass inherits TensorClass methods and properties, which
     # dataclass() used to take as the defaults of fields with the same name.

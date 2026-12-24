@@ -1084,7 +1084,7 @@ class TensorDict(TensorDictBase):
                 else _jagged_split(v, [end - start for start, end in segments])
                 if dim == 0 and getattr(v, "layout", None) is torch.jagged
                 else v.chunk(chunks, dim)
-                if isinstance(v, Tensor) or callable(v.chunk)
+                if isinstance(v, Tensor)
                 # a field of a shadow tensorclass hides the method (#3694)
                 else _td_method(v, "chunk")(chunks, dim)
             )
