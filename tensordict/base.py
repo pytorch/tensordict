@@ -767,8 +767,13 @@ def _match_stack_dims(
     kept for another value. With ``None``, they raise a ``KeyError`` in the
     pairing, so ``others`` come back as they are.
     """
-    # is_compiling first: compiled code would guard on the cache
-    if is_compiling() or (cache := td._cache) is None:
+    for key in keys:
+        if "0" in key and type(key) is tuple:
+            break
+    else:
+        return others
+    # Dynamo first: compiled code would guard on the cache
+    if is_dynamo_compiling() or (cache := td._cache) is None:
         paths = _stack_paths(td, keys)
     else:
         # a locked td lists its keys once: the paths belong to that list
@@ -779,7 +784,7 @@ def _match_stack_dims(
             cache[0] = keys, paths
     if paths:
         for other in others:
-            if _is_tensor_collection(type(other)):
+            if not isinstance(other, (float, Tensor)):
                 for path in paths:
                     if _stack_dims_differ(td, other, path):
                         return _restack(td, others, default)
