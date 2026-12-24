@@ -1454,6 +1454,127 @@ class TestH5Serialization:
             assert f["old"][()].tolist() == [0.0, 0.0, 0.0]
             assert f.attrs["note"] == "kept"
 
+    # #4120: a string longer than the fixed length of an h5 entry was cut without
+    # an error by every write in place
+    @pytest.mark.parametrize(
+        "key, write",
+        [
+            *itertools.product(
+                ["answer", "chars", ("sub", "names"), ("sub", "text")],
+                ["set_", "np.str_", "MetaData", "stack", "set", "update", "setitem"],
+            ),
+            # writes at an index
+            *itertools.product(
+                [("sub", "names"), ("sub", "text")],
+                [1, slice(1, None), ..., torch.tensor([True, False, True])],
+            ),
+        ],
+    )
+    def test_h5_long_string_in_place_raises(self, tmp_path, key, write):
+        path = tmp_path / "file.h5"
+        # numpy strings have a fixed length in characters
+        chars = NonTensorData(np.array("n\u00f3"))
+        TensorDict(answer=b"no", chars=chars).to_h5(path).close()
+        rows = [b"ann", b"bob", b"cy"]
+        with h5py.File(path, "r+") as f:
+            f["sub/names"] = np.array(rows, dtype="S3")
+            f["sub/text"] = np.array(rows, dtype=h5py.string_dtype("utf-8", 3))
+        h5td = PersistentTensorDict(filename=path, mode="r+", batch_size=[3])
+        if isinstance(key, str):
+            name, size = f"/{key}", 2
+        else:
+            name, size = f"/{'/'.join(key)}", 3
+        with (
+            warnings.catch_warnings(),
+            pytest.raises(
+                ValueError, match=f"string of 4 .*'{name}'.* at most {size} "
+            ),
+        ):
+            warnings.simplefilter("error")
+            if write == "set_":
+                h5td.set_(key, "long")
+            elif write == "np.str_":
+                h5td.set_(key, np.str_("long"))
+            elif write == "MetaData":
+                h5td.set_(key, MetaData("long"))
+            elif write == "stack":
+                h5td.set_(key, NonTensorStack("long", "long", "long"))
+            elif write == "set":
+                h5td.set(key, "long", inplace=True)
+            elif write == "update":
+                h5td.update({key: "long"}, inplace=True)
+            elif write == "setitem":
+                h5td[key] = "long"
+            else:
+                h5td.set_at_(key, "long", write)
+        assert h5td.file["answer"][()] == b"no"
+        assert h5td["chars"] == "n\u00f3"
+        assert h5td.file["sub/names"][()].tolist() == rows
+        assert h5td.file["sub/text"][()].tolist() == rows
+        # what the message advises
+        h5td.set(key, "long")
+        assert h5td.file[name].asstr()[()] == "long"
+        h5td.close()
+
+    # #4120: the length counts in the encoding of the file, and a string that
+    # fits is written as before
+    def test_h5_string_in_place_length(self, tmp_path):
+        path = tmp_path / "file.h5"
+        with h5py.File(path, "w") as f:
+            f["ascii"] = np.array([b"abc", b"xyz"])
+            f["utf8"] = np.array([b"abc", b"xyz"], dtype=h5py.string_dtype("utf-8", 3))
+        h5td = PersistentTensorDict(filename=path, mode="r+", batch_size=[2])
+        h5td["chars"] = NonTensorData(np.array("abc"))
+        for key in ("ascii", "utf8"):
+            for value in ("", "a", "a\0", "a\0b", "def"):
+                h5td.set_(key, value)
+                stored = value.encode().rstrip(b"\0")
+                assert h5td.file[key][()].tolist() == [stored, stored]
+            with pytest.raises(ValueError, match="4 bytes"):
+                h5td.set_(key, "abc\0")
+            assert h5td.file[key][()].tolist() == [b"def", b"def"]
+        h5td.set_at_("utf8", "a\u00e9", 0)
+        with pytest.raises(ValueError, match="4 bytes"):
+            h5td.set_at_("utf8", "ab\u00e9", 1)
+        assert h5td.file["utf8"].asstr()[()].tolist() == ["a\u00e9", "def"]
+        h5td.set_("chars", "ab\u00e9")
+        with pytest.raises(ValueError, match="4 characters"):
+            h5td.set_("chars", "ab\u00e9d")
+        assert h5td["chars"] == "ab\u00e9"
+        # h5py cannot encode these, whatever their length
+        for value in ("\u00e9", "ab\u00e9d"):
+            with pytest.raises(UnicodeEncodeError, match="ascii"):
+                h5td.set_("ascii", value)
+        for value in ("\udcff", "abcd\udcff"):
+            with pytest.raises(UnicodeEncodeError, match="surrogates"):
+                h5td.set_("utf8", value)
+        h5td.close()
+
+    # #4120: only a string that would be cut raises the new error
+    def test_h5_long_string_in_place_other_writes(self, tmp_path):
+        path = tmp_path / "file.h5"
+        with h5py.File(path, "w") as f:
+            f["names"] = np.array([b"ann", b"bob"])
+            f["grid"] = np.array([[b"a", b"b"], [b"c", b"d"]])
+        h5td = PersistentTensorDict(filename=path, mode="r+", batch_size=[2])
+        with pytest.raises(ValueError, match="4 bytes"):
+            h5td.set_("names", "long")
+        # nothing is selected
+        for idx in (slice(0, 0), torch.tensor([False, False])):
+            h5td.set_at_("names", "long", idx)
+        # h5py refuses the index, or the broadcast
+        with pytest.raises(IndexError):
+            h5td.set_at_("names", "long", 2)
+        with pytest.raises(TypeError):
+            h5td.set_at_("grid", "long", torch.tensor([True, True]))
+        assert h5td.file["names"][()].tolist() == [b"ann", b"bob"]
+        assert h5td.file["grid"][()].tolist() == [[b"a", b"b"], [b"c", b"d"]]
+        h5td.close()
+        h5td = PersistentTensorDict(filename=path, mode="r", batch_size=[2])
+        with pytest.raises(OSError, match="no write intent"):
+            h5td.set_("names", "long")
+        h5td.close()
+
     @pytest.mark.parametrize(
         "idx",
         [

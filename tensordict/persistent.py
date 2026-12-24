@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import json
 import math
@@ -569,6 +570,8 @@ class _H5Backend(_PersistentBackend):
     def write_at(self, node, idx, value) -> None:
         if type(value) is np.ndarray and value.size == 0:
             self._check_empty_fits(node, idx, value)
+        elif isinstance(value, str):
+            self._check_str_fits(node, idx, value)
         try:
             node[idx] = value
         except TypeError as err:
@@ -708,6 +711,52 @@ class _H5Backend(_PersistentBackend):
             )
         ):
             raise TypeError(f"Can't broadcast {value.shape} -> {target}")
+
+    @staticmethod
+    def _check_str_fits(node, idx, value) -> None:
+        """Raises if ``value`` is longer than the fixed length of the strings in ``node``.
+
+        numpy, which converts it for h5py, cuts such a string without an error
+        (#4120). A write that h5py refuses for another reason, or that selects
+        nothing, goes to h5py as before.
+        """
+        # perf: node.dtype takes h5py's lock once more
+        dtype = getattr(node.id, "dtype", None)
+        if dtype is None:
+            # a group
+            return
+        if dtype.kind == "S":
+            size, unit = dtype.itemsize, "bytes"
+            length = len(value if value.isascii() else value.encode(errors="replace"))
+        elif dtype.kind == "U":
+            size, unit = dtype.itemsize // 4, "characters"
+            length = len(value)
+        else:
+            return
+        if length <= size:
+            return
+        if unit == "bytes":
+            import h5py
+
+            # raises as h5py does for a string that it cannot encode
+            encoding = h5py.check_string_dtype(dtype).encoding
+            value.encode(encoding if type(value) is str else "ascii")
+        try:
+            # HDF5 cannot convert a number to a string: this writes nothing,
+            # but raises an OSError if h5py accepts the index
+            node[idx] = np.zeros((), dtype=np.int8)
+        except OSError:
+            with contextlib.suppress(OSError):
+                if node.file.mode != "r" and node[idx].size:
+                    raise ValueError(
+                        f"Cannot write a string of {length} {unit} in place into "
+                        f"{node.name!r}, which holds strings of at most {size} {unit}. "
+                        "Use set(key, value) to replace the whole entry (all rows of "
+                        "a column) instead."
+                    ) from None
+        except Exception:
+            # the write itself raises it
+            pass
 
     def write_masked(self, node, mask, value) -> None:
         node[mask] = value
