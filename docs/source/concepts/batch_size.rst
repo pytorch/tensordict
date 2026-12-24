@@ -50,7 +50,7 @@ key:
   >>> td["contact"] = torch.zeros(3)
   Traceback (most recent call last):
   ...
-  RuntimeError: batch dimension mismatch, got self.batch_size=torch.Size([2, 3]) and value.shape=torch.Size([3]) for key 'contact'. The leading dimensions of a value must match the batch size.
+  RuntimeError: batch dimension mismatch, got self.batch_size=torch.Size([2, 3]) and value.shape=torch.Size([3]) for key 'contact'. The leading dimensions of a value must match the batch size. To store one value for the whole batch, wrap a tensor in UnbatchedTensor, and a list or another object in NonTensorData.
 
 TensorDict stores a Python number as a 0-dim tensor. If the batch size is not
 empty, a number therefore gives the same error. To store one number for each

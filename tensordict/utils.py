@@ -5267,10 +5267,10 @@ def _maybe_correct_neg_dim(
     if new_dim < 0 or new_dim >= ndim:
         if shape is not None:
             raise IndexError(
-                f"Incompatible dim {new_dim} for tensordict with shape {shape}."
+                f"Incompatible dim {dim} for tensordict with shape {shape}."
             )
         raise IndexError(
-            f"Incompatible dim {new_dim} for tensordict with batch dims {ndim}."
+            f"Incompatible dim {dim} for tensordict with batch dims {ndim}."
         )
     return new_dim
 

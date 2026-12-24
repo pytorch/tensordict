@@ -17,13 +17,17 @@ import torch
 from tensordict import (
     get_defaults_to_none,
     is_tensorclass,
+    lazy_stack,
     LazyStackedTensorDict,
     NonTensorData,
     NonTensorStack,
+    pad_sequence,
     set_get_defaults_to_none,
+    TensorClass,
     tensorclass,
     TensorDict,
     TensorDictBase,
+    UnbatchedTensor,
 )
 from tensordict.base import (
     _get_defaults_to_none,
@@ -268,6 +272,57 @@ class TestErrorMessage:
             lazy["c"] = torch.zeros(4)
         with pytest.raises(RuntimeError, match=re.escape("for key ('x', 'b')")):
             lazy["x", "b"] = torch.zeros(4)
+
+    @staticmethod
+    def test_batch_mismatch_names_containers_for_shared_values():
+        # What the error suggests works
+        box, tags = torch.eye(3), ["a", "b"]
+        td = TensorDict(pos=torch.zeros(2, 4, 3), batch_size=[2, 4])
+        with pytest.raises(RuntimeError, match="wrap a tensor in UnbatchedTensor"):
+            td["box"] = box
+        td["box"] = UnbatchedTensor(box)
+        assert (td[0]["box"] == box).all()
+
+        class Sample(TensorClass):
+            pos: torch.Tensor
+            tags: list
+
+        with pytest.raises(RuntimeError, match="a list .* in NonTensorData"):
+            Sample(pos=torch.zeros(3), tags=tags, batch_size=[3])
+        sample = Sample(pos=torch.zeros(3), tags=NonTensorData(tags), batch_size=[3])
+        assert sample[0].tags == tags
+
+    @staticmethod
+    @pytest.mark.parametrize("batched", [False, True])
+    def test_stack_of_different_sizes_names_lazy_stack(batched):
+        samples = [
+            TensorDict(x=torch.zeros(n), batch_size=[n] if batched else [])
+            for n in (2, 3)
+        ]
+        with pytest.raises(RuntimeError, match="use lazy_stack, or pad them"):
+            torch.stack(samples)
+        assert lazy_stack(samples)[1]["x"].shape == (3,)
+        assert pad_sequence(samples)["x"].shape == (2, 3)
+
+    @staticmethod
+    def test_dim_errors_name_the_dim_that_was_passed():
+        td = TensorDict(x=torch.zeros(3, 4), batch_size=[3])
+        with pytest.raises(ValueError, match=r"end_dim -2 .* batch_size torch.Size"):
+            td.flatten(0, -2)
+        with pytest.raises(IndexError, match="Incompatible dim -2 "):
+            lazy_stack(list(td.unbind(0))).flatten(0, -2)
+
+    @staticmethod
+    def test_tensorclass_base_used_as_decorator():
+        with pytest.raises(NotImplementedError, match=r"class Data\(TensorClass\)"):
+
+            @TensorClass
+            class Data:
+                x: torch.Tensor
+
+        for args in ((), (3,)):
+            with pytest.raises(NotImplementedError, match="abstract base class"):
+                TensorClass(*args)
 
     @staticmethod
     def test_cat_keys_mismatch():
