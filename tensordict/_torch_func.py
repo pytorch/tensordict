@@ -426,7 +426,7 @@ def _cat(
     others = list_of_tensordicts
     if eager:
         others = [td for td in others if type(td) is not TensorDict]
-    if is_dynamo_compiling() or _td_base._PACKED is not None:
+    if _td_base._PACKED is not None:
         for cls in set(map(type, others)):
             if _is_packed(cls):
                 # raises if another item is no Packed entry
@@ -744,7 +744,7 @@ def _stack(
         return clz._stack_non_tensor(list_of_tensordicts, dim=dim)
     list_of_tensordicts_orig = list_of_tensordicts
     packed = None
-    if not all_exact and (is_dynamo_compiling() or _td_base._PACKED is not None):
+    if not all_exact and _td_base._PACKED is not None:
         types = set(map(type, list_of_tensordicts))
         packed = next(filter(_is_packed, types), None)
         if packed is not None and len(types) > 1:

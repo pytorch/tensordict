@@ -2745,6 +2745,44 @@ class TestKeys:
             op(batch, value)
         _assert_flat(_flat(batch), [before])  # nor was cell written
 
+    @pytest.mark.parametrize("form", ["dense", "lazy", "dict"])
+    @_params(
+        {
+            "update": lambda td, value, **keys: td.update(value, **keys),
+            "update_": lambda td, value, **keys: td.update_(value, **keys),
+            "update_at_": lambda td, value, **keys: td.update_at_(
+                value, slice(None), **keys
+            ),
+        }
+    )
+    def test_keys_beside_an_entry(self, op, form):
+        # Only the entries that the keys select must have the same counts
+        atoms, bonds = (("system", "inner", name) for name in ("atoms", "bonds"))
+        batch = _batch(_samples("nested"))
+        value = batch * 2
+        value[atoms] = Packed(value[atoms].rows, counts=[14, 0, 0, 0, 0, 0])
+        want = _flat(batch.clone())
+        td = batch.clone()
+        if form == "lazy":
+            td, value = (
+                lazy_stack(list(td.unbind(0))),
+                lazy_stack(list(value.unbind(0))),
+            )
+        elif form == "dict":
+            value = {
+                "cell": value["cell"],
+                "system": {"inner": value["system", "inner"]},
+            }
+        with pytest.raises(RuntimeError, match="numbers? of rows"):
+            op(td, value, keys_to_update=["cell", (*atoms, "rows", "pos")])
+        _assert_flat(_flat(_dense(td)), [want])  # nor was cell written
+        op(td, value, keys_to_update=[bonds, "cell"])
+        want = {
+            key: x * 2 if "cell" in key or key[:3] == bonds and "rows" in key else x
+            for key, x in want.items()
+        }
+        _assert_flat(_flat(_dense(td)), [want])
+
     def test_update_of_the_batch_size(self, batch):
         others = _samples("tensordict", ((1, 2), (4, 0)))
         for value in (_batch(others), lazy_stack(others)):
@@ -2902,6 +2940,38 @@ class TestKeys:
             two(batch, tensordict_out=bonds)
         assert list(bonds.keys()) == ["bonds"]
         _assert_flat(_flat(other), [before])
+
+    @pytest.mark.parametrize("flip", [False, True])
+    def test_module_below_a_new_entry(self, flip):
+        # The output lacks both entries that the first key passes through
+        batch = _batch(_samples("proteins")).to_tensordict()
+        rows = ("residues", "rows")
+        keys = [(*rows, "atoms", "rows", "pos"), (*rows, "charge")]
+        keys = keys[::-1] if flip else keys
+        module = TensorDictModule(
+            lambda x, y: (2 * x, 2 * y), in_keys=keys, out_keys=keys
+        )
+        out = module(batch, tensordict_out=TensorDict(batch_size=[6]))
+        assert set(out.keys(True, True)) == set(keys)
+        for key in keys:
+            assert out[key].equal(2 * batch[key])
+        for key in ("residues", (*rows, "atoms")):
+            assert out[key].counts.equal(batch[key].counts)
+
+    def test_module_replaces_the_parent(self):
+        # The first output has no entry for the second one
+        batch = _batch(_samples("nested"))
+        pos = ("system", "inner", "atoms", "rows", "pos")
+        module = TensorDictModule(
+            lambda x: (TensorDict(new=torch.ones(6), batch_size=[6]), 2 * x),
+            in_keys=[pos],
+            out_keys=["system", pos],
+        )
+        for target in (TensorDict(batch_size=[6]), batch.clone()):
+            out = module(batch, tensordict_out=target)["system"]
+            assert out["new"].equal(torch.ones(6))
+            assert out[pos[1:]].equal(2 * batch[pos])
+            assert out["inner", "atoms"].counts.equal(batch[pos[:3]].counts)
 
     def test_module_with_other_counts(self, batch):
         # The first output replaces the entry that the second one goes into
@@ -4623,7 +4693,17 @@ class TestCompile:
             "where": lambda a, b: a.where(a["y"] > 0, b),
             "add_": lambda a, b: a.add_(b),
             "update": lambda a, b: a.update(b),
+            "update_field": lambda a, b: a.update(
+                b, keys_to_update=[("a", "rows", "x")]
+            ),
+            "update_rows": lambda a, b: (
+                a["a"].update(b["a"], keys_to_update=["rows"]),
+                a,
+            )[1],
             "update_": lambda a, b: a.update_(b),
+            "update_field_": lambda a, b: a.update_(
+                b, keys_to_update=[("a", "rows", "x")]
+            ),
             "update_at_": lambda a, b: a.update_at_(b[0], 0),
             "write": lambda a, b: a.__setitem__(slice(1, None), b[1:]) or a,
             "write_int": lambda a, b: a.__setitem__(0, b[0]) or a,
@@ -4695,6 +4775,77 @@ class TestCompile:
             with pytest.raises(RuntimeError):
                 call(batch, batch, _MASK, ~_MASK)
 
+    def test_keys_beside_an_entry(self):
+        def make(counts, value):
+            rows = TensorDict(x=torch.full([6], value), batch_size=[6])
+            entries = {"a": Packed(rows, counts=counts), "y": torch.full([3], value)}
+            return TensorDict(n=TensorDict(entries, batch_size=[3]), batch_size=[3])
+
+        for method in (TensorDict.update, TensorDict.update_):
+            compiled = torch.compile(method, fullgraph=True, backend="eager")
+            for counts in ([1, 2, 3], [3, 2, 1]):
+                td, value = make([1, 2, 3], 0.0), make(counts, 1.0)
+                out = compiled(td, value, keys_to_update=[("n", "y")])["n"]
+                assert out["y"].sum() == 3 and out["a", "rows", "x"].sum() == 0
+
+    def test_first_entry_of_the_process(self, monkeypatch):
+        monkeypatch.setattr(td_base, "_PACKED", None)
+        counter = CompileCounterWithBackend("eager")
+        add = torch.compile(lambda td: td + td, fullgraph=True, backend=counter)
+        td = TensorDict(x=torch.ones(3), batch_size=[3])
+
+        def fn(x, *counts):
+            a, b = (
+                TensorDict(
+                    a=Packed(TensorDict(x=x, batch_size=[6]), counts=c), batch_size=[3]
+                )
+                for c in counts
+            )
+            return (a + b)["a", "rows", "x"]
+
+        # The checks start in the call that makes the entry
+        compiled, x = torch.compile(fn, fullgraph=True, backend="eager"), torch.rand(6)
+        counts = torch.tensor([1, 2, 3])
+        add(td)
+        with pytest.raises(RuntimeError, match="different numbers of rows"):
+            compiled(x, counts, counts.flip(0))
+        assert compiled(x, counts, counts.clone()).equal(2 * x)
+        assert td_base._PACKED is Packed
+        # Other code compiles once more for them
+        for _ in range(3):
+            assert add(td)["x"].equal(2 * td["x"])
+        assert len(counter.graphs) == 2
+
+    @_params(
+        {
+            "update_keys_": lambda lazy: lazy.clone().update_(
+                lazy, keys_to_update=["a"]
+            ),
+            "update_at_keys": lambda lazy: lazy.clone().update_at_(
+                lazy, slice(None), keys_to_update=["a"]
+            ),
+            "dense_update_keys_": lambda lazy: TensorDict(
+                a=torch.zeros(2, 3), batch_size=[2, 3]
+            ).update_(lazy, keys_to_update=["a"]),
+            "replace": lambda lazy: lazy.clone().replace(lazy),
+        }
+    )
+    def test_unused_entry_that_does_not_stack(self, op):
+        Packed(
+            TensorDict(batch_size=[1])
+        )  # the checks are on, for ordinary entries too
+        lazy = lazy_stack(
+            [
+                TensorDict(a=torch.ones(3), info=torch.ones(3, n), batch_size=[3])
+                for n in (2, 5)
+            ]
+        )
+        compiled = torch.compile(
+            lambda lazy: op(lazy)["a"] + 1, fullgraph=True, backend="eager"
+        )
+        assert compiled(lazy).tolist() == [[2, 2, 2]] * 2
+
+    @pytest.mark.parametrize("packed", [None, Packed], ids=["never", "entry"])
     @_params(
         {
             "update": lambda td, value: td.update(value),
@@ -4706,8 +4857,9 @@ class TestCompile:
             "replace_dict": lambda td, value: td.replace(dict(value.items())),
         }
     )
-    def test_no_graph_for_unused_entries(self, op):
-        # Also without a Packed entry, the check must not read what op only moves
+    def test_no_graph_for_unused_entries(self, op, packed, monkeypatch):
+        # The checks must not read what op only moves
+        monkeypatch.setattr(td_base, "_PACKED", packed)
         counter = CompileCounterWithBackend("eager")
         compiled = torch.compile(
             lambda td, value: op(td, value)["a"] + 1, fullgraph=True, backend=counter

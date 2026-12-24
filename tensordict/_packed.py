@@ -49,7 +49,7 @@ from tensordict.utils import (
 )
 from torch import Tensor
 from torch._subclasses import FakeTensor
-from torch.compiler import is_compiling, is_dynamo_compiling
+from torch.compiler import is_compiling
 from torch.utils._pytree import MappingKey, register_pytree_node
 
 if TYPE_CHECKING:
@@ -106,9 +106,8 @@ class _Segments:
     """
 
     def __init__(self, n, counts=None, host=None, device=None):
-        # Every entry has one, so the checks for these entries start here.
-        # Compiled code writes without a read, which would be a guard.
-        if is_dynamo_compiling() or base._PACKED is None:
+        # Every entry has one, so the checks for these entries start here
+        if base._PACKED is None:
             base._PACKED = Packed
         if counts is not None and not is_compiling():
             # an index leaves gaps, and _run_of needs the counts side by side

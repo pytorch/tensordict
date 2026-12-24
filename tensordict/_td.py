@@ -4054,7 +4054,7 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
                 target_class = self.entry_class(firstkey)
                 if _is_tensor_collection(target_class) and not (
                     # a Packed entry is written at the index, as a tensor is
-                    (is_dynamo_compiling() or _td_base._PACKED is not None)
+                    _td_base._PACKED is not None
                     and _packed_above(_view_root(self), (firstkey, "rows"))
                 ):
                     source = self._source
@@ -4180,7 +4180,7 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
             ]
         if isinstance(input_dict, dict):
             input_dict = _flatten_nested_dicts(input_dict)
-        if is_dynamo_compiling() or _td_base._PACKED is not None:
+        if _td_base._PACKED is not None:
             input_dict = _td_base._check_packed_write(
                 self._source, input_dict, idx, keys_to_update=keys_to_update
             )

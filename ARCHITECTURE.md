@@ -386,12 +386,14 @@ check that it fits before they write anything. An entry refuses a value of
 another kind itself, when the write reaches it. A new operation that would lose
 the counts calls `_refuse_packed`.
 
-Compiled code always looks for an entry, because reading `base._PACKED` would
-add a guard, and compares the counts with `torch._assert_async`, which raises
-when the code runs. The search must read only what the operation itself reads:
-a guard on any other value compiles the function again whenever that value
-changes. So a compiled `update` compares the counts of each entry when it merges
-it, and with `inplace=True` it can raise after it wrote the entries before.
+Compiled code does the same, at the cost of one guard on `base._PACKED`: a
+function that was compiled before the first entry compiles once more after it.
+It compares the counts with `torch._assert_async`, which raises when the code
+runs. The search must read only what the operation itself reads: a guard on any
+other value compiles the function again whenever that value changes, and an
+entry that a lazy stack cannot stack breaks the graph. So a compiled `update`
+compares the counts of each entry when it merges it, and with `inplace=True` it
+can raise after it wrote the entries before.
 
 An operation that a backend cannot support raises. The raising bodies are
 written once: private hooks in the mixins of `_base/unsupported.py`

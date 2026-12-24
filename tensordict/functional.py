@@ -12,6 +12,7 @@ from tensordict._lazy import _as_nested_tensor, LazyStackedTensorDict
 from tensordict._td import TensorDict
 from tensordict.base import (
     _add_packed_above,
+    _check_packed_above,
     _has_packed,
     _is_leaf_nontensor,
     _is_tensor_collection,
@@ -1525,7 +1526,8 @@ def merge_tensordicts(
             if not isinstance(callback_exist, Mapping)
             else callback_exist.get(name)
         )
-        _add_packed_above(out, current, (name,))
+        if _check_packed_above(out, current, (name,)):
+            _add_packed_above(out, current, name)
         if cb is not None and all(val is not None for val in vals):
             out.set(name, cb(*vals))
             return
