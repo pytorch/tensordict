@@ -11447,8 +11447,8 @@ class TestShadow:
         assert sorted(tmp_path.rglob("*")) == sorted([*before, *archives])
 
     def test_shadow_field_in_tensordict_calls_callable(self):
-        # #3694: where the lookup on the object gives something to call, the
-        # tensordict calls it, as before the fix
+        # #3694: the tensordict calls a method that a subclass defines over the
+        # field, but not a callable that the field holds
         calls = []
 
         @tensorclass(shadow=True)
@@ -11478,8 +11478,8 @@ class TestShadow:
 
         holder = Holder(x=torch.zeros(3), values=values, batch_size=[3])
         td = TensorDict(a=torch.zeros(3), inner=holder, batch_size=[3])
-        assert [leaf.shape for leaf in td.values(True, True)] == [(3,), ()]
-        assert calls == ["method", "field"]
+        assert [leaf.shape for leaf in td.values(True, True)] == [(3,), (3,)]
+        assert calls == ["method"]
 
     # A TensorClass subclass inherits TensorClass methods and properties, which
     # dataclass() used to take as the defaults of fields with the same name.
@@ -11730,6 +11730,50 @@ class TestShadow:
                 assert (getattr(obj, name) == data + 1).all()
                 assert (getattr(torch.stack([obj, obj]), name)[1] == data + 1).all()
                 assert getattr(obj[1:], name).shape == (2,)
+
+    @pytest.mark.parametrize(
+        "function",
+        [lambda *args, **kwargs: pytest.fail("ran the field"), torch.nn.Identity()],
+        ids=["function", "module"],
+    )
+    def test_method_name_as_field_holds_function(self, function):
+        # #3694: a function in the field is data. No call of tensordict runs it,
+        # and each result is the one that another field name gives.
+        def calls(name):
+            cls = type(
+                "MyClass", (TensorClass,), {"__annotations__": {"x": Tensor, name: Any}}
+            )
+            c = cls(**{"x": torch.arange(1.0, 5), name: function}, batch_size=[4])
+            td = TensorDict(c=c, batch_size=[4])
+            members = LazyStackedTensorDict(c, c.clone(), stack_dim=0)
+            results = {
+                "leaves": [*td.values(True, True), *members.values(True, True)],
+                "parts": [part["c"].x for part in td.chunk(2)],
+                "sum": [td.sum(reduce=True), td.sum()["c"].x, members.sum(reduce=True)],
+                "view": td.view(2, 2)["c"].x,
+                "exp_": td.clone().exp_()["c"].x,
+                "vmap": torch.vmap(lambda t: t.x + 1)(c),
+                "from tensordict": [
+                    TensorDict.cat_from_tensordict(c, dim=0),
+                    TensorDict.stack_from_tensordict(c, dim=0),
+                ],
+                "params": list(TensorDictParams(c).values(True, True)),
+            }
+            results = {
+                key: torch.utils._pytree.tree_map(Tensor.tolist, value)
+                for key, value in results.items()
+            }
+            results["to"] = TensorDict(a=torch.zeros(4, dtype=torch.int)).to(other=c)
+            results["to"] = results["to"]["a"].dtype
+            results["bytes"] = td.bytes()
+            results["dtype"] = members.dtype
+            results["batch size"] = TensorDict(c=c.clone()).auto_batch_size_().shape
+            assert getattr(td.chunk(2)[0]["c"], name) is function
+            return results
+
+        expected = calls("other")
+        for name in _METHOD_FIELD_NAMES:
+            assert calls(name) == expected, name
 
     def test_method_behind_field(self):
         class Stats(TensorClass):

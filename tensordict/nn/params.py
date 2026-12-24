@@ -1639,10 +1639,12 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
             return
         if is_leaf is None:
             is_leaf = _default_is_leaf
-        # a field of a tensorclass can hide the method
-        values = self._param_td.values
-        if not callable(values):
-            values = _td_method(self._param_td, "values")
+        # a field of a tensorclass can hide the method, and can hold a callable
+        td = self._param_td
+        if callable(getattr(type(td), "values", None)):
+            values = td.values
+        else:
+            values = _td_method(td, "values")
         for v in values(include_nested, leaves_only, sort=sort):
             if not is_leaf(type(v)):
                 yield v
