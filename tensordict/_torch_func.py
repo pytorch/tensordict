@@ -706,7 +706,8 @@ def _stack(
                     raise RuntimeError(
                         "stacking tensordicts requires them to have congruent batch sizes, "
                         f"got td[{i + 1}].batch_size={td.batch_size} and td[0].batch_size="
-                        f"{list_of_tensordicts[0].batch_size}"
+                        f"{list_of_tensordicts[0].batch_size}. To stack samples of different "
+                        "sizes, use lazy_stack, or pad them with pad_sequence."
                     )
                 elif td.batch_dims == list_of_tensordicts[0].batch_dims:
                     from tensordict import lazy_stack
@@ -904,7 +905,8 @@ def _stack(
                                     )
                                 else:
                                     raise RuntimeError(
-                                        f"The shapes of the tensors to stack is incompatible: {new_tensor_shape} vs {tensor_shape} for key {key}."
+                                        f"The shapes of the tensors to stack is incompatible: {new_tensor_shape} vs {tensor_shape} for key {key}. "
+                                        "To stack samples of different sizes, use lazy_stack, or pad them with pad_sequence."
                                     )
                         else:
                             tensor_shape = new_tensor_shape
