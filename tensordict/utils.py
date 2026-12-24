@@ -10,7 +10,6 @@ import concurrent.futures
 import contextvars
 import functools
 import html
-import importlib.util
 import itertools
 import logging
 import math
@@ -19,7 +18,6 @@ import os
 import queue
 import re
 import sys
-import sysconfig
 import threading
 import time
 import warnings
@@ -58,7 +56,6 @@ from torch._C._functorch import (  # noqa: F401  # @manual=fbcode//caffe2:torch
     is_batchedtensor,
 )
 from torch.compiler import allow_in_graph, is_compiling, is_dynamo_compiling
-from torch.fx.experimental.symbolic_shapes import guard_or_false, guard_or_true
 from torch.nn.parameter import (
     Buffer,
     UninitializedBuffer,
@@ -126,23 +123,15 @@ __all__ = [
 # Before PyTorch 2.16, importing torch._functorch._aot_autograd.runtime_wrappers
 # before Dynamo makes every later torch.compile call raise (#3231). There,
 # tensordict must import Dynamo itself.
-@pyvers.implement_for("torch", None, "2.16")
 def _can_defer_dynamo() -> bool:
-    return False
+    # Not pyvers, which takes a pre-release of 2.16 for 2.16. Vendors ship
+    # pre-releases that were built before the fix.
+    return torch.__version__ >= "2.16"
 
 
-@pyvers.implement_for("torch", "2.16")
-def _can_defer_dynamo() -> bool:
-    return True
-
-
-# Importing Dynamo also imports Triton, whose native extension can enable
-# the GIL. Keep eager CUDA usable without importing either on these builds.
-_DEFER_DYNAMO = (
-    bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
-    and importlib.util.find_spec("triton") is not None
-    and _can_defer_dynamo()
-)
+# Importing Dynamo takes about as long as importing torch. It also imports
+# Triton, whose native extension can enable the GIL on free-threaded Python.
+_DEFER_DYNAMO = _can_defer_dynamo()
 if _DEFER_DYNAMO and not TYPE_CHECKING:
     from torch._functorch.vmap import _add_batch_dim, _remove_batch_dim
 
@@ -3156,6 +3145,9 @@ def _has_minus_one(sizes: Sequence[int]) -> bool:
     """
     if not is_dynamo_compiling():
         return -1 in sizes
+    # Imported here because the module imports SymPy, which takes long.
+    from torch.fx.experimental.symbolic_shapes import guard_or_false, guard_or_true
+
     for size in sizes:
         if not isinstance(size, int):
             # a NumPy integer or a tensor, which guard_or_false() does not take

@@ -7255,9 +7255,16 @@ def _check_equal(a, b):
     if type(a) is type(b) and type(a) in _SCALAR_TYPES:
         return a == b
     try:
-        if _is_accepted_class(type(a)) or _is_accepted_class(type(b)):
-            iseq = (a == b).all() and a.shape == b.shape
-        elif isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
+        # perf: only a value with a shape can be a tensor collection or an array
+        one_value = type(a) is type(b) and (
+            isinstance(a, np.generic) or not hasattr(type(a), "shape")
+        )
+        if not one_value and (
+            isinstance(a, np.ndarray)
+            or isinstance(b, np.ndarray)
+            or _is_accepted_class(type(a))
+            or _is_accepted_class(type(b))
+        ):
             iseq = (a == b).all() and a.shape == b.shape
         else:
             iseq = bool(a == b)
@@ -8374,7 +8381,6 @@ class NonTensorData(NonTensorDataBase):
         cls,
         list_of_non_tensor: list[NonTensorDataBase | NonTensorStack],
         dim: int = 0,
-        raise_if_non_unique=False,
     ):
         # checks have been performed previously, so we're sure the list is non-empty
         first = list_of_non_tensor[0]
@@ -8385,10 +8391,7 @@ class NonTensorData(NonTensorDataBase):
             return NonTensorStack(*list_of_non_tensor, stack_dim=dim)
         for data in list_of_non_tensor:
             if not isinstance(data, cls):
-                if raise_if_non_unique:
-                    cls._stack_non_tensor(data, raise_if_non_unique=raise_if_non_unique)
-                else:
-                    return_stack = True
+                return_stack = True
                 break
             # Hold the values and not their ids: shared memory returns a new object
             # at each read, and one that is freed can pass its id on (#4017)
@@ -8401,10 +8404,6 @@ class NonTensorData(NonTensorDataBase):
                 and not _check_equal(value, firstdata)
                 and not _same_shared_value(first, firstdata, data, value)
             ):
-                if raise_if_non_unique:
-                    raise ValueError(
-                        "More than one unique value has been found in the stack."
-                    )
                 return_stack = True
                 break
         else:
@@ -8708,7 +8707,6 @@ class MetaData(NonTensorDataBase, metaclass=_MetaDataMeta):
         cls,
         list_of_non_tensor: list[NonTensorDataBase | NonTensorStack],
         dim: int = 0,
-        raise_if_non_unique=False,
     ):
         # checks have been performed previously, so we're sure the list is non-empty
         first = list_of_non_tensor[0]
@@ -8717,10 +8715,7 @@ class MetaData(NonTensorDataBase, metaclass=_MetaDataMeta):
         return_stack = False
         for data in list_of_non_tensor:
             if not isinstance(data, cls):
-                if raise_if_non_unique:
-                    cls._stack_non_tensor(data, raise_if_non_unique=raise_if_non_unique)
-                else:
-                    return_stack = True
+                return_stack = True
                 break
             value = data.data
             if firstdata is NO_DEFAULT:
@@ -8729,10 +8724,6 @@ class MetaData(NonTensorDataBase, metaclass=_MetaDataMeta):
             elif id(value) != id(firstdata) and not _same_shared_value(
                 first, firstdata, data, value
             ):
-                if raise_if_non_unique:
-                    raise ValueError(
-                        "More than one unique value has been found in the stack."
-                    )
                 return_stack = True
                 break
         if not return_stack:
@@ -9278,10 +9269,17 @@ class NonTensorStack(LazyStackedTensorDict):
             and (ndim is None or ndim > 1)
         ):
             ndim = ndim - 1 if ndim is not None else None
-            return NonTensorStack(
-                *(cls._from_list(item, device=device, ndim=ndim) for item in datalist),
-                stack_dim=0,
-            )
+            items = [
+                cls._from_list(item, device=device, ndim=ndim) for item in datalist
+            ]
+            if len({item.batch_dims for item in items}) > 1:
+                # lists of different lengths are values and not a dim of their
+                # item: they are values of the other items too (#3840)
+                ndim = min(item.batch_dims for item in items)
+                items = [
+                    cls._from_list(item, device=device, ndim=ndim) for item in datalist
+                ]
+            return NonTensorStack(*items, stack_dim=0)
         if (
             datalist
             and not is_compiling()
@@ -9615,7 +9613,7 @@ class NonTensorStack(LazyStackedTensorDict):
 
     # Override: the value that every element holds.
     @property
-    def data(self) -> Self:
+    def data(self) -> Any:
         """The value that every element of the stack holds.
 
         Raises:
@@ -9628,31 +9626,45 @@ class NonTensorStack(LazyStackedTensorDict):
             >>> torch.stack([NonTensorData("x"), NonTensorData("x")]).data
             'x'
         """
-        try:
-            if is_compiling():
-                with _set_capture_non_tensor_stack(True):
-                    nt = NonTensorData._stack_non_tensor(
-                        self.tensordicts, raise_if_non_unique=True
-                    )
-                    if not isinstance(nt, NonTensorData):
-                        raise ValueError
-                    return nt.data
-            # In eager, the capture mode is on in this thread only
-            old = _CAPTURE_IN_THREAD.value
-            _CAPTURE_IN_THREAD.value = True
-            try:
-                nt = NonTensorData._stack_non_tensor(
-                    self.tensordicts, raise_if_non_unique=True
-                )
-                if not isinstance(nt, NonTensorData):
-                    raise ValueError
-                return nt.data
-            finally:
-                _CAPTURE_IN_THREAD.value = old
-        except ValueError:
+        first = self.tensordicts[0]
+        while isinstance(first, NonTensorStack):
+            first = first[0]
+        data = first.data
+        if not self._holds_only(data, first):
             raise AttributeError(
                 "Cannot get the non-unique data of a NonTensorStack. Use .tolist() instead."
             )
+        return data
+
+    def _holds_only(self, data, first) -> bool:
+        # Whether every item, at every depth, holds ``data``, the value of the item ``first``
+        cls = type(data)
+        scalar = cls in _SCALAR_TYPES or cls is bytes
+        for item in self.tensordicts:
+            if type(item) is NonTensorData:
+                # perf: the value, read directly unless it is stored in another
+                # type, as in shared memory
+                value = item._non_tensordict.get("data", item)
+                if type(value) is not cls:
+                    value = item.data
+                elif scalar:
+                    if value is data or value == data:
+                        continue
+                    return False
+            elif isinstance(item, NonTensorStack):
+                if item._holds_only(data, first):
+                    continue
+                return False
+            else:
+                value = item.data
+            # as in NonTensorData._stack_non_tensor
+            if (
+                id(value) != id(data)
+                and not _check_equal(value, data)
+                and not _same_shared_value(first, data, item, value)
+            ):
+                return False
+        return True
 
 
 _register_tensor_class(NonTensorStack)

@@ -8,6 +8,7 @@ import builtins
 import collections
 import functools
 import inspect
+import warnings
 import weakref
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -52,6 +53,7 @@ from tensordict.base import (
     T,
     TensorDictBase,
 )
+from tensordict.memmap import MemoryMappedTensor
 from tensordict.persistent import PersistentTensorDict
 from tensordict.store import TensorDictStore
 from tensordict.utils import (
@@ -63,6 +65,7 @@ from tensordict.utils import (
     _LOCK_ERROR,
     _unravel_key_to_tuple,
     _UPDATE_IGNORE_LOCK_WARNED,
+    _user_stacklevel,
     _warn_update_ignore_lock,
     _zip_strict,
     ftdim,
@@ -160,6 +163,29 @@ def _maybe_make_param_or_buffer(tensor):
 
         # assert tensor.data.data_ptr() == dataptr
     return tensor
+
+
+def _is_plain_float(value):
+    # Whether _maybe_make_param makes a parameter of value.
+    return (
+        isinstance(value, (Tensor, ftdim.Tensor))
+        and not isinstance(value, (nn.Parameter, Buffer, _BufferLegacy))
+        and value.dtype in (torch.float, torch.double, torch.half)
+    )
+
+
+def _plain_float_names(data, name=""):
+    # The names of the float tensors that the constructor converts, or would
+    # convert if it reached into tensorclasses as it does into nested
+    # tensordicts. The tensors that a lazy stack, a lazy view, a file or a
+    # TypedTensorDict gives can't become parameters.
+    if _is_tensorclass(type(data)):
+        data = data._tensordict
+    if isinstance(data, TensorDict):
+        for key, value in data.items():
+            yield from _plain_float_names(value, f"{name}.{key}" if name else key)
+    elif _is_plain_float(data):
+        yield name
 
 
 def _wrap_like(tensor, orig):
@@ -537,6 +563,10 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         new value, but :meth:`.parameters` and :meth:`~.buffers` keep
         the old one. Write through the TensorDictParams, or pass
         ``lock=True``.
+        The entries of a tensordict that
+        :meth:`~tensordict.TensorDictBase.load_memmap` reads from a directory
+        stay on its files, so an optimizer step writes to them. Pass
+        ``mode="r"`` to ``load_memmap`` to leave the files as they are.
 
     .. warning:: A TensorDictParams reads its entries from the
         tensordict that it wraps, not from the ``_parameters`` and
@@ -567,6 +597,11 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
             :class:`~torch.nn.Parameter`, and tensors of all other dtypes
             become buffers. Tensors that already are parameters or buffers
             stay as they are. Defaults to ``False``.
+            The constructor keeps the float16, float32 and float64 tensors
+            inside a tensorclass as buffers, and emits a ``FutureWarning``.
+            Starting with TensorDict 0.18, the default will change to making
+            them parameters. Wrap each in :class:`~torch.nn.Parameter` to
+            train it now, or in :class:`~torch.nn.Buffer` to keep it a buffer.
         lock (bool, optional): if ``True``, locks the wrapped tensordict (see
             :ref:`keys-locking`), so that entries can no longer be added to it
             or removed from it directly. Writes through the TensorDictParams
@@ -665,7 +700,8 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         lock: bool = False,
         **kwargs,
     ):
-        if is_compiling():
+        compiling = is_compiling()
+        if compiling:
             # Dynamo does not trace the explicit nn.Module.__init__(self) call,
             # but traces it through super(). TensorCollection.__init__ is
             # skipped because it refuses direct instantiation.
@@ -697,7 +733,47 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
                 func = _maybe_make_param
             else:
                 func = _maybe_make_param_or_buffer
-            self._param_td = _apply_leaves(parameters, lambda x: func(x))
+            if no_convert is not False or compiling:
+                self._param_td = _apply_leaves(parameters, lambda x: func(x))
+            else:
+                has_tensorclass = False
+                view_memmap = None
+
+                def convert(x):
+                    nonlocal has_tensorclass, view_memmap
+                    cls = type(x)
+                    if cls is not Parameter and cls is not Tensor:
+                        if cls is MemoryMappedTensor:
+                            if view_memmap is None and _is_plain_float(x):
+                                # nn.Parameter rejects a MemoryMappedTensor: use
+                                # a plain view of the same storage (#3807), but
+                                # not if other float tensors would stay buffers
+                                # without the warning below.
+                                view_memmap = sum(
+                                    map(_is_plain_float, parameters.values(True, True))
+                                ) == len([*_plain_float_names(parameters)])
+                            if view_memmap and _is_plain_float(x):
+                                x = x.as_subclass(Tensor)
+                        elif getattr(cls, "_is_tensorclass", False):
+                            has_tensorclass |= not cls._is_non_tensor
+                    return func(x)
+
+                self._param_td = _apply_leaves(parameters, convert)
+                if has_tensorclass:
+                    name = next(_plain_float_names(self._param_td), None)
+                    if name is not None:
+                        warnings.warn(
+                            "TensorDictParams keeps the float tensors inside a "
+                            f"tensorclass, here {name!r}, as buffers: "
+                            "parameters() leaves them out, so an optimizer does "
+                            "not train them. Starting with TensorDict 0.18, the "
+                            "default will change to making them parameters, as "
+                            "in a nested TensorDict. Wrap each tensor in "
+                            "nn.Parameter to train it now, or in nn.Buffer to "
+                            "keep it a buffer.",
+                            FutureWarning,
+                            stacklevel=_user_stacklevel(),
+                        )
         else:
             self._param_td = parameters
 
@@ -1236,7 +1312,13 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
                     # During some state-dict loads, we may encounter cases where pytorch does a getattr
                     #  with the module name
                     if item in self.keys():
-                        return TensorDictParams(self[item])
+                        # None converts as False does, but does not warn: the
+                        # constructor of self has.
+                        out = TensorDictParams(self[item], no_convert=None)
+                        if out.__dict__["no_convert"] is None:
+                            # not setattr: an entry can have this name
+                            out.__dict__["no_convert"] = False
+                        return out
                     raise e
         else:
             return super().__getattr__(item)
