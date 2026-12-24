@@ -59,6 +59,7 @@ from tensordict.utils import (
     set_list_to_stack,
 )
 from torch.overrides import resolve_name, TorchFunctionMode
+from torch.testing._internal.two_tensor import TwoTensor
 from torch.utils._python_dispatch import TorchDispatchMode
 
 if os.getenv("PYTORCH_TEST_FBCODE"):
@@ -6553,6 +6554,74 @@ class TestLazyStackedTensorDict:
             else:
                 td.update_at_(value, index)
         assert (lazy.to_tensordict() == dense).all()
+
+    @pytest.mark.parametrize("transform", ["vmap", "vjp"])
+    def test_lazy_setitem_overlapping_value_functorch(self, transform):
+        # #4048: the tensors that these transforms wrap have no storage of their
+        # own, and the write raised when it looked for shared memory
+        class Row(TensorClass):
+            a: torch.Tensor
+
+        def params(**kwargs):
+            return TensorDictParams(TensorDict(**kwargs), no_convert=True)
+
+        def shift(x, cls=TensorDict):
+            td = lazy_stack([cls(a=row.clone(), batch_size=[1]) for row in x.unbind(0)])
+            td[None, 1:] = td[None, :-1]
+            other = lazy_stack([cls(a=row + 10, batch_size=[1]) for row in x.unbind(0)])
+            td[1:3] = other[:2]
+            return td.get("a")
+
+        x = torch.arange(8.0).view(2, 4, 1)
+        expected = torch.stack([shift(row) for row in x])
+        assert expected[0].flatten().tolist() == [0.0, 10.0, 11.0, 2.0]
+        if transform == "vmap":
+            for cls in (TensorDict, Row, params):
+                result = torch.vmap(functools.partial(shift, cls=cls))(x)
+                assert (result == expected).all()
+        else:
+            result, pullback = torch.func.vjp(shift, x[0])
+            assert (result == expected[0]).all()
+            (grad,) = pullback(torch.ones(4, 1))
+            # the first row is read twice, and the last one is overwritten
+            assert grad.flatten().tolist() == [2.0, 1.0, 1.0, 0.0]
+
+    @pytest.mark.parametrize("remove", ["mutations", "mutations_and_views"])
+    def test_lazy_setitem_overlapping_value_functionalize(self, remove):
+        # #4048: a view gets new memory after a write to its base
+        def shift(x):
+            td = lazy_stack(
+                [TensorDict(a=row.clone(), batch_size=[1]) for row in x.unbind(0)]
+            )
+            value = td[None, :-1]
+            td[1:] = td[:-1].clone()
+            td[None, 1:] = value
+            return td.get("a")
+
+        x = torch.arange(4.0).view(4, 1)
+        result = torch.func.functionalize(shift, remove=remove)(x)
+        assert result.flatten().tolist() == [0.0, 0.0, 0.0, 1.0]
+
+    def test_lazy_setitem_overlapping_value_wrapper_subclass(self):
+        # #4048: a wrapper subclass, such as a DTensor, has no storage of its own
+        def row(i):
+            a = torch.full((1, 2), float(i))
+            return TensorDict(a=TwoTensor(a, a.clone()), batch_size=[1])
+
+        td = lazy_stack([row(i) for i in range(4)])
+        td[None, 1:] = td[None, :-1]
+        assert [m["a"].a[0, 0].item() for m in td.tensordicts] == [0.0, 0.0, 1.0, 2.0]
+        td[1:3] = lazy_stack([row(5), row(6)])
+        assert [m["a"].a[0, 0].item() for m in td.tensordicts] == [0.0, 5.0, 6.0, 2.0]
+        # the copy keeps the gradient of a nested TensorDictParams
+        value = TensorDict(a=TwoTensor(torch.ones(2, 1, 2), torch.ones(2, 1, 2)))
+        value["p"] = TensorDictParams(TensorDict(w=torch.ones(2, 1)))
+        value.batch_size = [2, 1]
+        for member in td.tensordicts:
+            member["p"] = TensorDict(w=torch.zeros(1), batch_size=[1])
+        td[1:3] = value
+        td[1:3]["p", "w"].sum().backward()
+        assert (value["p", "w"].grad == 1).all()
 
     def test_lazy_setitem_overlapping_value_non_tensor(self):
         stack = NonTensorStack("a", "b", "c", "d")
