@@ -3539,7 +3539,7 @@ class TestLazyStackedTensorDict:
     def test_arithmetic_other_stack_dim_member_key(self, nested):
         # #4075: a key that both stacks have, but only in some members, is on
         # a row of one and on a column of the other: it raises, as for ==,
-        # before any write. default="intersection" drops it.
+        # before any write
         def make(values, stack_dim):
             stack = self._stack_of_values(values, stack_dim, "root")
             stack.tensordicts[1]["k"] = torch.ones(2)
@@ -3550,17 +3550,60 @@ class TestLazyStackedTensorDict:
         for op in [
             lambda: a * b,
             lambda: a.lerp(a, b),
+            lambda: a.mul(b, default="intersection"),
             lambda: a.add_(b),
             lambda: a == b,
         ]:
             with pytest.raises(KeyError, match="k"):
                 op()
-        out = a.mul(b, default="intersection")
+        assert ((a["n"] if nested else a)["x"] == values).all()
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_arithmetic_other_stack_dim_extra_member_key(self, nested):
+        # #4075: a key that only one member of the other stack has raises
+        # before any write, or is ignored by the ops that ignore it with equal
+        # stack dims
+        values = torch.arange(4.0).view(2, 2)
+        a = self._stack_of_values(values, 0, "root")
+        b = self._stack_of_values(values * 2, 1, "root")
+        b.tensordicts[1]["k"] = torch.ones(2)
+        # a string that one member has changes nothing
+        b.tensordicts[1]["s"] = "text"
         if nested:
-            a, out = a["n"], out["n"]
-        assert (a["x"] == values).all()
-        assert (out["x"] == values).all()
-        assert [sorted(td.keys()) for td in out.tensordicts] == [["x", "y"]] * 2
+            a = TensorDict(n=a, batch_size=[2, 2])
+            b = TensorDict(n=b, batch_size=[2, 2])
+
+        def x(td):
+            return td["n", "x"] if nested else td["x"]
+
+        for op in [
+            lambda: a.add(b, default=torch.zeros(())),
+            lambda: setattr(a, "data", b),
+        ]:
+            with pytest.raises(KeyError, match="'k'"):
+                op()
+            assert (x(a) == values).all()
+        assert (x(a.mul(b, default="intersection")) == values * values * 2).all()
+        assert (x(a + b) == values * 3).all()
+        assert (x(a.add_(b)) == values * 3).all()
+        # only the string is left
+        del (b["n"] if nested else b).tensordicts[1]["k"]
+        a.data = b
+        assert (x(a) == values * 2).all()
+
+    @pytest.mark.parametrize("op", ["update_", "copy_"])
+    def test_update_other_stack_dim_member_key(self, op):
+        # #4075: only row 0 of the source has tensors. They reach that row of
+        # the destination, where "b" is one tensor and "n" a stack of columns.
+        zeros, row = torch.zeros(2, 2), torch.tensor([1.0, 2.0])
+        columns = [lazy_stack([TensorDict(x=x) for x in col]) for col in zeros.clone()]
+        td = TensorDict(b=zeros, n=lazy_stack(columns, 1), batch_size=[2, 2])
+        full = lazy_stack([TensorDict(b=x, n=TensorDict(x=x)) for x in row])
+        empty = TensorDict(n=TensorDict(batch_size=[2]), batch_size=[2])
+        getattr(td, op)(lazy_stack([full, empty], 0))
+        expected = torch.stack([row, torch.zeros(2)])
+        assert td["b"].equal(expected)
+        assert td["n", "x"].equal(expected)
 
     @pytest.mark.parametrize("nested", [False, True])
     def test_arithmetic_other_stack_dim_extra_ragged_key(self, nested):
