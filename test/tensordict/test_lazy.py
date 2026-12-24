@@ -10652,6 +10652,44 @@ class TestLazyStackedTensorDict:
             assert (td[key, "x"] == 1).all()
             assert (td[key, "only_self"] == 0).all()
 
+    @pytest.mark.parametrize("op", ["update_", "copy_"])
+    def test_update__entry_named_as_member_index(self, op):
+        # #4091: an entry named "0" is not member 0 of a lazy stack
+        def lazy(**entries):
+            return lazy_stack(list(TensorDict(entries, batch_size=[2]).unbind(0)))
+
+        def named(**entries):
+            zero = TensorDict(entries, batch_size=[2])
+            return TensorDict({"0": zero}, batch_size=[2])
+
+        # the source lists ("n", "0", "z"), and holds "y" of member 0 at ("n", "y")
+        td = TensorDict(
+            a=torch.zeros(2),
+            n=lazy(y=torch.zeros(2), only_self=torch.zeros(2)),
+            batch_size=[2],
+        )
+        source = TensorDict(
+            a=torch.ones(2),
+            n=named(z=torch.ones(2)).set("y", torch.ones(2)),
+            other=lazy(x=torch.ones(2)),
+            batch_size=[2],
+        )
+        getattr(td, op)(source)
+        assert (td["n", "y"] == 1).all()
+        assert (td["n", "only_self"] == 0).all()
+        # the source lists ("n", "0", "a"), and stacks ("n", "0", "b")
+        td = TensorDict(
+            a=torch.zeros(2),
+            n=named(b=torch.zeros(2)).set("a", torch.zeros(2)),
+            batch_size=[2],
+        )
+        node = named(b=torch.ones(2)).set("a", torch.ones(2))
+        source = TensorDict(
+            a=torch.ones(2), n=lazy_stack(list(node.unbind(0))), batch_size=[2]
+        )
+        getattr(td, op)(source)
+        assert (td == 1).all()
+
     @pytest.mark.parametrize("stack_dim", [0, 1])
     @pytest.mark.parametrize("kind", ["dense", "h5", "holds_h5", "lazy"])
     @pytest.mark.parametrize("kind_rejects", [False, True])
