@@ -2881,7 +2881,9 @@ class TensorDict(TensorDictBase):
             schema = self._locked_schema
             _src = self._tensordict
             _dst = result._tensordict
-            if self._is_locked and schema is not None:
+            # Compare the lengths: a compiled unlock_() or lock_() can leave an old key
+            # list, and make_memmap() adds an entry to a locked tensordict (#4074)
+            if self._is_locked and schema is not None and len(schema.keys) == len(_src):
                 # Locked-fast-path: walk the cached immutable key tuple
                 # instead of ``result._tensordict.update(self._tensordict)``
                 # which emits ``DICT_LENGTH`` and related guards on the
