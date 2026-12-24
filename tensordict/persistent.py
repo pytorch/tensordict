@@ -31,7 +31,6 @@ from tensordict._base.unsupported import (
 from tensordict._deprecation import deprecated
 from tensordict._indexing import convert_ellipsis_to_idx
 from tensordict._td import (
-    _SubTensorDict,
     _TensorDictKeysView,
     _unravel_key_to_tuple,
     NO_DEFAULT,
@@ -3734,7 +3733,7 @@ def _set_max_batch_size(source: PersistentTensorDict):
 
 
 def _nul_keys(td: TensorDictBase) -> list[tuple[str, ...]]:
-    """The nested keys of ``td`` that end in a part with a NUL character. No data of a file is read."""
+    """The nested keys of ``td`` that end in a part with a NUL character. No file or store is read."""
     td = _unwrap(td)
     if isinstance(td, TensorDict):
         result = []
@@ -3744,27 +3743,22 @@ def _nul_keys(td: TensorDictBase) -> list[tuple[str, ...]]:
             elif is_tensor_collection(value) and not _pass_through(value):
                 result.extend((key, *nested) for nested in _nul_keys(value))
         return result
-    if isinstance(td, PersistentTensorDict):
-        # neither h5 nor zarr can hold such a key
-        return []
-    from tensordict._lazy import _CustomOpTensorDict, LazyStackedTensorDict
+    from tensordict._lazy import LazyStackedTensorDict
 
     if isinstance(td, LazyStackedTensorDict):
         # a stack has the keys that all its members have
-        members = td.tensordicts
         return [
             key
-            for key in (_nul_keys(members[0]) if members else ())
-            if all(key in _nul_keys(member) for member in members[1:])
+            for first in td.tensordicts[:1]
+            for key in _nul_keys(first)
+            if all(key in _nul_keys(member) for member in td.tensordicts[1:])
         ]
-    if isinstance(td, (_SubTensorDict, _CustomOpTensorDict)):
-        return _nul_keys(td._source)
-    if (params := getattr(td, "_param_td", None)) is not None:
-        # a TensorDictParams
-        return _nul_keys(params)
-    # such as a TensorDictStore, which lists its keys without their data
-    keys = map(_unravel_key_to_tuple, td.keys(True))
-    return [key for key in keys if "\0" in "".join(key)]
+    for name in ("_source", "_param_td"):  # a view, a TensorDictParams
+        if hasattr(td, name):
+            return _nul_keys(getattr(td, name))
+    # h5 and zarr in a local folder can't hold such a key; other stores raise
+    # at the write
+    return []
 
 
 def _leaf_keys(value, prefix=()):
