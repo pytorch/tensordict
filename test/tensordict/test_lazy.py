@@ -10975,6 +10975,21 @@ class TestLazyStackedTensorDict:
         getattr(td, op)(source)
         assert (td == 1).all()
 
+    @pytest.mark.parametrize("op", ["update_", "copy_"])
+    def test_update__tensor_in_place_of_lazy(self, op):
+        # #4091: a tensor in place of a lazy stack of self still raises if the
+        # source holds a lazy stack elsewhere
+        def lazy():
+            return lazy_stack([TensorDict(x=torch.zeros(())) for _ in range(2)])
+
+        td = TensorDict(a=torch.zeros(2), n=lazy(), batch_size=[2])
+        source = TensorDict(
+            a=torch.ones(2), n=torch.ones(2), other=lazy(), batch_size=[2]
+        )
+        with pytest.raises(ValueError, match="'n' is a Tensor, not a tensordict"):
+            getattr(td, op)(source)
+        assert (td["a"] == 0).all()
+
     @pytest.mark.parametrize("stack_dim", [0, 1])
     @pytest.mark.parametrize("kind", ["dense", "h5", "holds_h5", "lazy"])
     @pytest.mark.parametrize("kind_rejects", [False, True])
