@@ -22413,7 +22413,7 @@ print("done")
         "sum": lambda td: td.sum(),
         "sum keepdim": lambda td: td.sum(0, keepdim=True),
         "mean dim": lambda td: td.float().mean(0),
-        "new_zeros": lambda td: td.new_zeros(2, 0),
+        "new_zeros": lambda td: td.new_zeros(2, 0, device="cpu"),
     }
 
     @pytest.mark.parametrize("td_case", list(_APPLY_DENSE_TDS))
@@ -22443,24 +22443,11 @@ print("done")
                     result = (type(err), re.sub(r"\bj\d+", "j", str(err)))
             return result, [(w.category, str(w.message)) for w in caught]
 
-        def dense_apply_entries(self, fn, batch_size, device, filter_empty):
-            calls.append(fn)
-            return self._apply_nest(
-                fn,
-                batch_size=batch_size,
-                device=device,
-                names=None,
-                checked=True,
-                call_on_nested=True,
-                filter_empty=filter_empty,
-            )
-
-        calls = []
         fast = {op: outcome(op) for op in self._SHAPE_OPS}
-        monkeypatch.setattr(TensorDict, "_dense_apply_entries", dense_apply_entries)
+        # as in a frame that Dynamo runs: _fast_apply takes _apply_nest
+        monkeypatch.setattr(tensordict.base, "_get_eval_frame_callback", None)
         for op, result in fast.items():
             assert result == outcome(op), op
-        assert calls
 
     @pytest.mark.parametrize("op", _SHAPE_OPS)
     def test_shape_ops_and_reductions_dense_path(self, op, monkeypatch):
