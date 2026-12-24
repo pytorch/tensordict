@@ -3879,8 +3879,14 @@ def _write_back_members(written: list, method: str) -> None:
             read_only = True
         else:
             file._write_back(*_unwrap(leaves)._items_list(True, True), method)
-            # A locked tensordict that holds td caches copies of the old leaves.
-            # A TypedTensorDict has its own lock parents: start from td
+            # The lock caches of the groups in the file, and of the tensordicts
+            # that hold td, have copies of the old leaves. A TypedTensorDict has
+            # its own lock parents: start from td
+            nodes = file._lock_sub_tensordicts() if td.is_locked else []
+            while nodes:
+                node = nodes.pop()
+                node._erase_cache()
+                nodes.extend(node._lock_sub_tensordicts())
             (
                 td._tensordict if _is_tensorclass(type(td)) else td
             )._erase_cache_and_parents()

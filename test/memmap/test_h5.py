@@ -3187,13 +3187,13 @@ def test_inplace_methods_grad_tensor_nested_file(tmp_path):
 def test_inplace_methods_locked_nested_file_read_again(tmp_path, layout, other):
     # #4106: a locked tensordict caches the leaves that it has read from a
     # file. After an in-place method has written the file, it reads them again.
-    dense = TensorDict(x=torch.zeros(3), batch_size=[3])
+    dense = TensorDict(x=torch.zeros(3), g={"z": torch.zeros(3)}, batch_size=[3])
     file = PersistentTensorDict.from_dict(dense, filename=tmp_path / "file.h5")
     data = layout(TensorDict(a=torch.zeros(3), n=file, batch_size=[3])).lock_()
     for _ in range(3):
         assert data.add_(other) is data
         nodes = [data, *(v for v in data.values() if is_tensor_collection(v))]
-        for td in nodes:
+        for td in [*nodes, file["g"]]:
             torch.testing.assert_close((td * 1).to_tensordict(), td.to_tensordict())
 
 
