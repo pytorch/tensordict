@@ -1,0 +1,14 @@
+{
+  "name": "tensordict",
+  "description": "The guide for coding agents from the tensordict repository",
+  "owner": {
+    "name": "tensordict maintainers",
+    "url": "https://github.com/pytorch/tensordict"
+  },
+  "plugins": [
+    {
+      "name": "tensordict",
+      "source": "./tensordict/.agents"
+    }
+  ]
+}
