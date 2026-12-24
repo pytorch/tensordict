@@ -1370,7 +1370,10 @@ class _ZarrBackend(_PersistentBackend):
                     try:
                         size = np.size(node[idx])
                     except (TypeError, IndexError, ValueError):
-                        pass
+                        if not node.ndim:
+                            # the fallback below takes an int as the field of
+                            # a 0-d record
+                            raise
                 if size:
                     kind = type(raw_value).__name__
                     if isinstance(raw_value, np.ndarray):

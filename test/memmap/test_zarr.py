@@ -1598,21 +1598,29 @@ class TestZarrNonTensor:
     # #3851: a column of records got an object repr in a string field, and True
     # in a bool field
     @pytest.mark.parametrize("field", ["U3", "S3", "?"])
-    @pytest.mark.parametrize("idx", [None, 0])
-    def test_set_foreign_record_column(self, tmp_path, field, idx):
+    @pytest.mark.parametrize(
+        "shape,idx", [((2,), None), ((2,), 0), ((), None), ((), 0)]
+    )
+    def test_set_foreign_record_column(self, tmp_path, field, shape, idx):
         path = tmp_path / "foreign.zarr"
         root = zarr.open_group(str(path), mode="w")
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", "The data type")  # not in zarr v3's spec
-            column = root.create_array("rows", shape=(2,), dtype=[("a", field)])
-        old = column[:].tolist()
+            column = root.create_array("rows", shape=shape, dtype=[("a", field)])
+        column[...] = np.ones(shape, dtype=[("a", field)])
+        old = column[...].tolist()
         td = PersistentTensorDict.from_zarr(path, mode="r+")
-        with pytest.raises(TypeError, match="Cannot write a value of type NoneType"):
+        if idx is None or shape:
+            error = pytest.raises(TypeError, match="Cannot write a value of type None")
+        else:
+            # zarr's error for an int index into a 0-d array
+            error = pytest.raises(IndexError, match="too many indices")
+        with error:
             if idx is None:
                 td.set_("rows", None)
             else:
                 td.set_at_("rows", None, idx)
-        assert column[:].tolist() == old
+        assert column[...].tolist() == old
         td.close()
 
     # #3851: an empty selection takes any value and writes nothing, as before
