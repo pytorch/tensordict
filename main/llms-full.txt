@@ -42459,19 +42459,19 @@ have a different layout that this page does not specify.
 
 # Computation times
 
-**01:20.772** total execution time for 15 files **from all galleries**:
+**01:34.556** total execution time for 15 files **from all galleries**:
 
 | Example | Time | Mem (MB) |
 | --- | --- | --- |
-| [Benchmarking TensorDict serialization speed](tutorials/serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`reference/generated/tutorials/serialization_speed.py`) | 00:34.512 | 0.0 |
-| [Building models with TensorDictModule](tutorials/tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`reference/generated/tutorials/tensordict_module.py`) | 00:16.926 | 0.0 |
-| [Using TensorDict for datasets](tutorials/data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`reference/generated/tutorials/data_fashion.py`) | 00:16.608 | 0.0 |
-| [Building tensordicts from streams](tutorials/streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`reference/generated/tutorials/streamed_tensordict.py`) | 00:06.018 | 0.0 |
-| [Using tensorclasses for datasets](tutorials/tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`reference/generated/tutorials/tensorclass_fashion.py`) | 00:04.109 | 0.0 |
-| [Batched data loading with tensorclasses](tutorials/tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`reference/generated/tutorials/tensorclass_imagenet.py`) | 00:01.464 | 0.0 |
-| [Simulating particles with a tensorclass](tutorials/tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`reference/generated/tutorials/tensorclass_particles.py`) | 00:00.843 | 0.0 |
-| [Exporting tensordict modules](tutorials/export.html#sphx-glr-tutorials-export-py) (`reference/generated/tutorials/export.py`) | 00:00.128 | 0.0 |
+| [Benchmarking TensorDict serialization speed](tutorials/serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`reference/generated/tutorials/serialization_speed.py`) | 00:47.576 | 0.0 |
+| [Building models with TensorDictModule](tutorials/tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`reference/generated/tutorials/tensordict_module.py`) | 00:19.049 | 0.0 |
+| [Using TensorDict for datasets](tutorials/data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`reference/generated/tutorials/data_fashion.py`) | 00:15.096 | 0.0 |
+| [Building tensordicts from streams](tutorials/streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`reference/generated/tutorials/streamed_tensordict.py`) | 00:06.019 | 0.0 |
+| [Using tensorclasses for datasets](tutorials/tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`reference/generated/tutorials/tensorclass_fashion.py`) | 00:04.312 | 0.0 |
+| [Batched data loading with tensorclasses](tutorials/tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`reference/generated/tutorials/tensorclass_imagenet.py`) | 00:01.382 | 0.0 |
+| [Simulating particles with a tensorclass](tutorials/tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`reference/generated/tutorials/tensorclass_particles.py`) | 00:00.834 | 0.0 |
 | [Storing TensorDicts in zarr](tutorials/zarr_storage.html#sphx-glr-tutorials-zarr-storage-py) (`reference/generated/tutorials/zarr_storage.py`) | 00:00.125 | 0.0 |
+| [Exporting tensordict modules](tutorials/export.html#sphx-glr-tutorials-export-py) (`reference/generated/tutorials/export.py`) | 00:00.125 | 0.0 |
 | [Changing the shape of a TensorDict](tutorials/tensordict_shapes.html#sphx-glr-tutorials-tensordict-shapes-py) (`reference/generated/tutorials/tensordict_shapes.py`) | 00:00.009 | 0.0 |
 | [Functional calls and ensembles with TensorDict](tutorials/functional.html#sphx-glr-tutorials-functional-py) (`reference/generated/tutorials/functional.py`) | 00:00.009 | 0.0 |
 | [Getting, setting, and nesting keys](tutorials/tensordict_keys.html#sphx-glr-tutorials-tensordict-keys-py) (`reference/generated/tutorials/tensordict_keys.py`) | 00:00.008 | 0.0 |
@@ -44027,33 +44027,69 @@ memory-mapped tensordicts.
 This page lists which uses of tensordict are safe from several threads, which
 ones need a lock of your own, and which known issues remain. It applies with
 and without the GIL: with the GIL, threads still switch between Python
-operations, so the known issues below happen there too.
+operations, so the known issues below happen there too. In short: threads can
+share a tensordict that no thread writes to, and most modules that no thread
+changes. Writes need a lock.
 
 ## Running on free-threaded Python
 
 tensordict runs on the free-threaded builds of CPython 3.14 and 3.15 (3.14t
 and 3.15t), with PyTorch's free-threaded wheels. PyTorch marks its 3.15t
-support as experimental, and [`torch.compile()`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile) from several threads does
-not work yet
-([pytorch/pytorch#168042](https://github.com/pytorch/pytorch/issues/168042)).
+support as experimental. Each change to tensordict is tested on both builds,
+on CPU; 3.15t only with PyTorch's nightly build. On 3.14t, most tests also run
+in four threads at once; many of the others change a process-wide setting, which
+all threads share. The test suite, without the store and distributed tests, also
+passed on a GPU with 3.14t in December 2026; CI does not repeat that run.
+
+On these builds, call functions compiled with [`torch.compile()`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile) in the
+main thread only. A call in another thread has crashed Python 3.14.0t, 3.14.6t,
+and 3.14.7t
+([pytorch/pytorch#208768](https://github.com/pytorch/pytorch/issues/208768)).
+Python 3.14.10t has not crashed in tests, but there, calls from several threads
+at the same time now and then run uncompiled, or raise an error with
+`fullgraph=True`.
 
 tensordict is pure Python, and importing it keeps the GIL off. So do numpy,
-h5py, and zarr. Some optional packages turn the GIL back on when they are
-imported, with a `RuntimeWarning`: mosaicml-streaming, which
-[`to_mds()`](reference/generated/tensordict.TensorDictBase.to_mds.html#tensordict.TensorDictBase.to_mds) uses, imports Brotli and zstd, and both
-turn it on. orjson, an optional JSON backend, has no free-threaded wheels;
-tensordict uses the standard `json` module unless you choose orjson.
+h5py, and zarr. Some packages turn the GIL back on for the whole process when
+they are imported, with a `RuntimeWarning`:
 
-To check that the GIL is off, call `sys._is_gil_enabled()`, which returns
-`False`. The `PYTHON_GIL=0` environment variable (or `-X gil=0`) keeps
-the GIL off even for modules that do not declare that they support it, at
-your own risk.
+- Triton, which PyTorch's CUDA wheels install. Parts of PyTorch import it:
+optimizers, [`torch.compile()`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile), [`torch.func.grad()`](https://docs.pytorch.org/docs/stable/generated/torch.func.grad.html#torch.func.grad), jagged nested
+tensors, and [`torch.utils.checkpoint.checkpoint()`](https://docs.pytorch.org/docs/stable/utils/checkpoint.html#torch.utils.checkpoint.checkpoint). Before PyTorch 2.16,
+importing tensordict imports it too.
+- Brotli and zstd, which mosaicml-streaming imports. tensordict uses it in
+[`to_mds()`](reference/generated/tensordict.TensorDictBase.to_mds.html#tensordict.TensorDictBase.to_mds).
+
+orjson, an optional JSON backend, has no free-threaded wheels; tensordict uses
+the standard `json` module unless you choose orjson.
+
+To check that the GIL is off, call `sys._is_gil_enabled()` once your program is
+running, for example after its first training step: it returns `False` if the
+GIL is off. After the imports is too early, as PyTorch imports Triton only when
+one of the parts above is first used.
+
+The `PYTHON_GIL=0` environment variable (or `-X gil=0`) keeps the GIL off even
+for modules that do not declare that they support it, at your own risk. With
+PyTorch's CUDA wheels, set it for a program that trains: otherwise its optimizer
+imports Triton, and the threads run with the GIL from then on. With PyTorch 2.16
+or later, calling a [`tensordict.nn`](reference/nn.html#module-tensordict.nn) policy does not import Triton.
 
 ## What is safe without a lock
 
 - Many threads that read one tensordict, locked or not, while no thread
 writes to it: indexing, `get`, `keys`, `items`, `select`,
-`exclude`, `clone`, `apply`, `unbind`, and `to`.
+`exclude`, `clone`, `apply`, `unbind`, and `to`. The tensordict can
+be in memory, memory-mapped, or backed by an HDF5 or zarr file (these have no
+`select` and `exclude`). For a [`TensorDictStore`](reference/generated/tensordict.store.TensorDictStore.html#tensordict.store.TensorDictStore),
+hold a lock: tensordict's tests do not read one from several threads.
+- Many threads that call one [`tensordict.nn`](reference/nn.html#module-tensordict.nn) module, such as a policy,
+each with its own tensordict, as long as nothing changes the module meanwhile.
+Some modules change when they are called: for example, batch normalization in
+training mode, a lazy module that has no parameters yet, or a module of yours
+that stores a value in `forward`. The next section names the tensordict
+modules that need a lock, and Known issues describes two more cases:
+sampling with `generator=`, and [`set_skip_existing`](reference/generated/tensordict.nn.set_skip_existing.html#tensordict.nn.set_skip_existing)
+blocks without `thread_local=True`.
 - tensordict's own thread pools: [`memmap()`](reference/generated/tensordict.TensorDictBase.memmap.html#tensordict.TensorDictBase.memmap) and
 [`consolidate()`](reference/generated/tensordict.TensorDictBase.consolidate.html#tensordict.TensorDictBase.consolidate) with `num_threads`.
 - One tensordict or tensorclass per thread, which no other thread uses.
@@ -44088,16 +44124,57 @@ while another thread reads it.
 use, and [`share_memory_()`](reference/generated/tensordict.TensorDictBase.share_memory_.html#tensordict.TensorDictBase.share_memory_),
 [`memmap_()`](reference/generated/tensordict.TensorDictBase.memmap_.html#tensordict.TensorDictBase.memmap_), or
 [`consolidate()`](reference/generated/tensordict.TensorDictBase.consolidate.html#tensordict.TensorDictBase.consolidate) while other threads read it.
+- Locks of tensordicts that share a sub-tensordict. Several threads may lock
+them at the same time, but if one may unlock while another locks, use one lock
+for both: otherwise the shared part can stay writable inside a locked
+tensordict, until you unlock and lock that tensordict again.
+- Changes to a module that other threads call, such as `load_state_dict`, an
+optimizer step, `train()`, `eval()`, or `select_out_keys`: a call at the
+same time can use a mix of old and new weights. Hold one lock around the change
+and the calls, or load the weights into a new module at each update, and give
+the threads that one.
 - [`to_module()`](reference/generated/tensordict.TensorDictBase.to_module.html#tensordict.TensorDictBase.to_module) on a module that other threads
 call: inside the block, the module uses the new parameters in every
-thread.
-- A mode block entered without `thread_local=True`: it applies to all
-threads while it lasts (see Mode blocks). [`set_printoptions`](reference/generated/tensordict.set_printoptions.html#tensordict.set_printoptions),
+thread. An [`EnsembleModule`](reference/generated/tensordict.nn.EnsembleModule.html#tensordict.nn.EnsembleModule) and
+[`functional_vmap()`](reference/generated/tensordict.nn.functional_vmap.html#tensordict.nn.functional_vmap) enter such a block on their module in
+each call, so calls that overlap can raise an error, return wrong outputs, or
+leave the module with other parameters than its own. To give each thread its
+own ensemble, make the copies with `pickle.loads(pickle.dumps(ensemble))`
+while no thread calls the original. A copy keeps the weights of that moment, so
+make new ones after an update. A deep copy is not enough: it still runs the
+module of the original.
+- Calls of one [`CudaGraphModule`](reference/generated/tensordict.nn.CudaGraphModule.html#tensordict.nn.CudaGraphModule): they share its input
+and output buffers, so calls that overlap can return each other's outputs. To
+give each thread its own, build them and call each one `warmup` times (2 by
+default), one after the other, before you start the threads. The last of these
+calls captures the graph, and while one thread captures a graph, calls in other
+threads can raise a CUDA error.
+- Hooks that several threads register on modules, on free-threaded Python, even
+if each thread has its own modules: PyTorch numbers all hooks with one counter
+that has no lock, so a module can lose one of its hooks without an error
+([pytorch/pytorch#210980](https://github.com/pytorch/pytorch/issues/210980)).
+[`select_out_keys()`](reference/generated/tensordict.nn.TensorDictModuleBase.html#tensordict.nn.TensorDictModuleBase.select_out_keys) registers a hook,
+as do lazy modules such as [`torch.nn.LazyLinear`](https://docs.pytorch.org/docs/stable/generated/torch.nn.LazyLinear.html#torch.nn.LazyLinear). Hold one lock, or
+build such modules before you start the threads.
+- A mode block entered without `thread_local=True`, or a function decorated
+with one: the mode applies to all threads while the block or the call lasts
+(see Mode blocks).
+[`set_printoptions`](reference/generated/tensordict.set_printoptions.html#tensordict.set_printoptions),
 [`set_list_to_stack`](reference/generated/tensordict.set_list_to_stack.html#tensordict.set_list_to_stack),
 [`set_capture_non_tensor_stack`](reference/generated/tensordict.set_capture_non_tensor_stack.html#tensordict.set_capture_non_tensor_stack), and
 [`set_lazy_legacy`](reference/generated/tensordict.set_lazy_legacy.html#tensordict.set_lazy_legacy) have no such argument, and always
 apply to all threads.
-- [`torch.compile()`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile) from several threads, which PyTorch does not support.
+- One mode block object that several threads enter, such as a module-level
+`MEAN = set_interaction_type("mean", thread_local=True)`: it keeps one
+previous mode, which each entry overwrites, so an exit can restore another
+thread's mode. Write the block in each thread instead:
+`with set_interaction_type("mean", thread_local=True):`. Threads can share a
+function decorated with such an object: each call enters a block of its own.
+- [`torch.compile()`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile) and the functions that it returns: PyTorch does not
+support compiling in several threads
+([pytorch/pytorch#168042](https://github.com/pytorch/pytorch/issues/168042)).
+On free-threaded Python a lock is not enough: call compiled functions in the
+main thread only.
 
 ## Mode blocks
 
@@ -44128,8 +44205,10 @@ the mode it will read in 0.18 anyway, get no warning, and neither does a
 program that runs no other thread. A thread does get one
 when it reads a mode that blocks exiting out of order across threads left
 behind, if 0.18 gives it another one, while a block with `thread_local`
-unspecified is open in any thread. The blocks that tensordict enters
-inside its own calls apply to the calling thread only, and do not warn.
+unspecified is open in any thread. When tensordict enters one of these three
+blocks inside its own calls, the block applies to the calling thread only, and
+does not warn. Known issues lists the calls that still change a setting for
+all threads.
 
 [`set_composite_lp_aggregate.set()`](reference/generated/tensordict.nn.set_composite_lp_aggregate.html#tensordict.nn.set_composite_lp_aggregate.set)
 sets the process-wide default, which threads outside their own default blocks
@@ -44157,13 +44236,27 @@ one thread sees the other's setting, and the setting can stay changed after
 both calls return
 ([#3622](https://github.com/pytorch/tensordict/issues/3622)):
 
-- Every module call writes back the skip-existing mode that it saw when it
-started. A call that overlaps another thread's
+- When a call of a [`TensorDictModule`](reference/generated/tensordict.nn.TensorDictModule.html#tensordict.nn.TensorDictModule), a sequence, or a
+probabilistic module ends, it sets the skip-existing mode back to what it was
+when the call started. A call that overlaps another thread's
 [`set_skip_existing`](reference/generated/tensordict.nn.set_skip_existing.html#tensordict.nn.set_skip_existing) block can leave the mode on, so
-that later module calls return the stored outputs instead of running.
+that later module calls return the stored outputs instead of running, or turn
+it off inside the block, so that modules compute and overwrite stored
+outputs. A block with `thread_local=True` avoids both.
 - While a probabilistic module samples with `generator=`, other threads
-that draw random numbers draw from that generator instead of the global
-one.
+that draw random numbers draw from that generator, and advance it, instead
+of the global one. Two threads that sample with `generator=` at the same
+time can draw from each other's generator or from the global one, and can
+leave each generator, and the global one, in another's state. To avoid this,
+hold one lock around such sampling and around every other random draw.
+- [`from_modules()`](reference/generated/tensordict.TensorDictBase.from_modules.html#tensordict.TensorDictBase.from_modules) with its default arguments turns
+the deprecated lazy legacy mode off during the call, and
+[`map()`](reference/generated/tensordict.TensorDictBase.map.html#tensordict.TensorDictBase.map) with `chunksize=0` turns off the
+deprecated capture of non-tensor stacks. If you turned one of these modes on,
+other threads read it as off during the call, calls or blocks that overlap can
+leave it changed, and two [`from_modules()`](reference/generated/tensordict.TensorDictBase.from_modules.html#tensordict.TensorDictBase.from_modules) calls at
+the same time can raise an `IndexError`. Make such calls before you start
+threads.
 - [`from_zarr()`](reference/generated/tensordict.TensorDictBase.from_zarr.html#tensordict.TensorDictBase.from_zarr) and
 [`to_zarr()`](reference/generated/tensordict.TensorDictBase.to_zarr.html#tensordict.TensorDictBase.to_zarr) turn off all warnings in all
 threads for part of the call, except on free-threaded Python, where
@@ -44645,40 +44738,32 @@ test_data = datasets.FashionMNIST(
 
 ```
 0%| | 0.00/26.4M [00:00<?, ?B/s]
- 0%| | 32.8k/26.4M [00:00<01:53, 233kB/s]
- 0%| | 65.5k/26.4M [00:00<01:53, 233kB/s]
- 0%| | 98.3k/26.4M [00:00<01:53, 233kB/s]
- 1%| | 164k/26.4M [00:00<01:20, 324kB/s]
- 1%| | 229k/26.4M [00:00<01:09, 375kB/s]
- 1%|▏ | 360k/26.4M [00:00<00:46, 564kB/s]
- 2%|▏ | 655k/26.4M [00:00<00:24, 1.06MB/s]
- 5%|▍ | 1.28M/26.4M [00:01<00:11, 2.13MB/s]
- 10%|▉ | 2.52M/26.4M [00:01<00:05, 4.23MB/s]
- 19%|█▉ | 5.01M/26.4M [00:01<00:02, 8.37MB/s]
- 34%|███▍ | 8.98M/26.4M [00:01<00:01, 14.4MB/s]
- 49%|████▉ | 12.9M/26.4M [00:01<00:00, 18.5MB/s]
- 64%|██████▎ | 16.8M/26.4M [00:01<00:00, 21.4MB/s]
- 78%|███████▊ | 20.7M/26.4M [00:01<00:00, 23.6MB/s]
- 89%|████████▉ | 23.6M/26.4M [00:02<00:00, 22.2MB/s]
-100%|██████████| 26.4M/26.4M [00:02<00:00, 12.4MB/s]
+ 0%| | 65.5k/26.4M [00:00<01:17, 341kB/s]
+ 1%| | 164k/26.4M [00:00<00:59, 440kB/s]
+ 2%|▏ | 655k/26.4M [00:00<00:18, 1.40MB/s]
+ 10%|▉ | 2.62M/26.4M [00:00<00:04, 4.87MB/s]
+ 26%|██▌ | 6.85M/26.4M [00:00<00:01, 13.3MB/s]
+ 41%|████ | 10.9M/26.4M [00:00<00:00, 19.9MB/s]
+ 59%|█████▉ | 15.5M/26.4M [00:01<00:00, 26.8MB/s]
+ 75%|███████▍ | 19.7M/26.4M [00:01<00:00, 30.9MB/s]
+ 91%|█████████ | 24.1M/26.4M [00:01<00:00, 34.2MB/s]
+100%|██████████| 26.4M/26.4M [00:01<00:00, 19.3MB/s]
 
  0%| | 0.00/29.5k [00:00<?, ?B/s]
-100%|██████████| 29.5k/29.5k [00:00<00:00, 208kB/s]
-100%|██████████| 29.5k/29.5k [00:00<00:00, 208kB/s]
+100%|██████████| 29.5k/29.5k [00:00<00:00, 307kB/s]
 
  0%| | 0.00/4.42M [00:00<?, ?B/s]
- 1%| | 32.8k/4.42M [00:00<00:18, 232kB/s]
- 1%|▏ | 65.5k/4.42M [00:00<00:18, 231kB/s]
- 3%|▎ | 131k/4.42M [00:00<00:12, 337kB/s]
- 4%|▍ | 197k/4.42M [00:00<00:10, 385kB/s]
- 9%|▉ | 393k/4.42M [00:00<00:05, 745kB/s]
- 16%|█▌ | 688k/4.42M [00:00<00:03, 1.20MB/s]
- 30%|███ | 1.34M/4.42M [00:00<00:01, 2.32MB/s]
- 61%|██████ | 2.69M/4.42M [00:01<00:00, 4.59MB/s]
-100%|██████████| 4.42M/4.42M [00:01<00:00, 3.88MB/s]
+ 1%|▏ | 65.5k/4.42M [00:00<00:13, 328kB/s]
+ 3%|▎ | 131k/4.42M [00:00<00:09, 464kB/s]
+ 5%|▌ | 229k/4.42M [00:00<00:06, 657kB/s]
+ 10%|▉ | 426k/4.42M [00:00<00:03, 1.11MB/s]
+ 19%|█▊ | 819k/4.42M [00:00<00:01, 2.05MB/s]
+ 36%|███▌ | 1.57M/4.42M [00:00<00:00, 3.81MB/s]
+ 71%|███████ | 3.15M/4.42M [00:00<00:00, 7.56MB/s]
+100%|██████████| 4.42M/4.42M [00:00<00:00, 5.51MB/s]
 
  0%| | 0.00/5.15k [00:00<?, ?B/s]
-100%|██████████| 5.15k/5.15k [00:00<00:00, 44.7MB/s]
+100%|██████████| 5.15k/5.15k [00:00<00:00, 45.7MB/s]
 ```
 
 Create two tensordicts, one for the training data and one for the test
@@ -44786,8 +44871,8 @@ print(f"TensorDict DataLoader: {time_one_pass(train_dataloader_td):.2f} s")
 ```
 
 ```
-torchvision DataLoader: 2.00 s
-TensorDict DataLoader: 0.06 s
+torchvision DataLoader: 2.07 s
+TensorDict DataLoader: 0.08 s
 ```
 
 ## Model
@@ -44949,7 +45034,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-TensorDict training done! time: 1.7188 s
+TensorDict training done! time: 1.7757 s
 Epoch 1
 -------------------------
 loss: 2.305311 [ 0/60000]
@@ -44959,7 +45044,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-Training done! time: 4.1807 s
+Training done! time: 4.2993 s
 ```
 
 ## Conclusion
@@ -44988,7 +45073,7 @@ transforms to whole batches, for a larger image dataset.
 - [Save and load tensordicts](../saving.html#saving) explains how to save the memory-mapped tensordict to disk
 and load it again.
 
-**Total running time of the script:** (0 minutes 16.608 seconds)
+**Total running time of the script:** (0 minutes 15.096 seconds)
 
 [`Download Jupyter notebook: data_fashion.ipynb`](../_downloads/e330622d5b746a093c669dc804b45baf/data_fashion.ipynb)
 
@@ -45347,7 +45432,7 @@ built on `torch.export`.
 [AOTInductor](https://pytorch.org/docs/main/torch.compiler_aot_inductor.html)
 documentation.
 
-**Total running time of the script:** (0 minutes 0.128 seconds)
+**Total running time of the script:** (0 minutes 0.125 seconds)
 
 [`Download Jupyter notebook: export.ipynb`](../_downloads/4e8ac58ef63f1e596d49d1b7366ef9bc/export.ipynb)
 
@@ -46194,7 +46279,7 @@ tracks these operations with `pytest-benchmark`.
 offline version of the format comparison, with larger payloads, more
 layouts, and read timings.
 
-**Total running time of the script:** (0 minutes 34.512 seconds)
+**Total running time of the script:** (0 minutes 47.576 seconds)
 
 [`Download Jupyter notebook: serialization_speed.ipynb`](../_downloads/7587cc1b855a09e68c4f61c6c20f4220/serialization_speed.ipynb)
 
@@ -46208,19 +46293,19 @@ layouts, and read timings.
 
 # Computation times
 
-**01:20.772** total execution time for 15 files **from tutorials**:
+**01:34.556** total execution time for 15 files **from tutorials**:
 
 | Example | Time | Mem (MB) |
 | --- | --- | --- |
-| [Benchmarking TensorDict serialization speed](serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`serialization_speed.py`) | 00:34.512 | 0.0 |
-| [Building models with TensorDictModule](tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`tensordict_module.py`) | 00:16.926 | 0.0 |
-| [Using TensorDict for datasets](data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`data_fashion.py`) | 00:16.608 | 0.0 |
-| [Building tensordicts from streams](streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`streamed_tensordict.py`) | 00:06.018 | 0.0 |
-| [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`tensorclass_fashion.py`) | 00:04.109 | 0.0 |
-| [Batched data loading with tensorclasses](tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`tensorclass_imagenet.py`) | 00:01.464 | 0.0 |
-| [Simulating particles with a tensorclass](tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`tensorclass_particles.py`) | 00:00.843 | 0.0 |
-| [Exporting tensordict modules](export.html#sphx-glr-tutorials-export-py) (`export.py`) | 00:00.128 | 0.0 |
+| [Benchmarking TensorDict serialization speed](serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`serialization_speed.py`) | 00:47.576 | 0.0 |
+| [Building models with TensorDictModule](tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`tensordict_module.py`) | 00:19.049 | 0.0 |
+| [Using TensorDict for datasets](data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`data_fashion.py`) | 00:15.096 | 0.0 |
+| [Building tensordicts from streams](streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`streamed_tensordict.py`) | 00:06.019 | 0.0 |
+| [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`tensorclass_fashion.py`) | 00:04.312 | 0.0 |
+| [Batched data loading with tensorclasses](tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`tensorclass_imagenet.py`) | 00:01.382 | 0.0 |
+| [Simulating particles with a tensorclass](tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`tensorclass_particles.py`) | 00:00.834 | 0.0 |
 | [Storing TensorDicts in zarr](zarr_storage.html#sphx-glr-tutorials-zarr-storage-py) (`zarr_storage.py`) | 00:00.125 | 0.0 |
+| [Exporting tensordict modules](export.html#sphx-glr-tutorials-export-py) (`export.py`) | 00:00.125 | 0.0 |
 | [Changing the shape of a TensorDict](tensordict_shapes.html#sphx-glr-tutorials-tensordict-shapes-py) (`tensordict_shapes.py`) | 00:00.009 | 0.0 |
 | [Functional calls and ensembles with TensorDict](functional.html#sphx-glr-tutorials-functional-py) (`functional.py`) | 00:00.009 | 0.0 |
 | [Getting, setting, and nesting keys](tensordict_keys.html#sphx-glr-tutorials-tensordict-keys-py) (`tensordict_keys.py`) | 00:00.008 | 0.0 |
@@ -46459,7 +46544,7 @@ print("TensorDict from stream", td)
 ```
 
 ```
-TensorDict from stream TensorDict(batch_size=[5], fields={bucket0: i64[j3], bucket1: i64[j4]})
+TensorDict from stream TensorDict(batch_size=[5], fields={bucket0: i64[j4], bucket1: i64[j3]})
 ```
 
 Print the data of both streams. Each stream counts up from 0, so the values
@@ -46498,7 +46583,7 @@ operations of a lazy stack.
 - The [torch.nested documentation](https://pytorch.org/docs/stable/nested.html)
 explains the jagged layout of nested tensors.
 
-**Total running time of the script:** (0 minutes 6.018 seconds)
+**Total running time of the script:** (0 minutes 6.019 seconds)
 
 [`Download Jupyter notebook: streamed_tensordict.ipynb`](../_downloads/ea350b8ef859f0797dd9ceffacb742e6/streamed_tensordict.ipynb)
 
@@ -46764,7 +46849,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-Tensorclass training done! time: 1.7474 s
+Tensorclass training done! time: 1.8425 s
 ```
 
 ## Conclusion
@@ -46785,7 +46870,7 @@ share it between processes.
 - [Batched data loading with tensorclasses](tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) applies random
 transforms to whole batches, for a larger image dataset.
 
-**Total running time of the script:** (0 minutes 4.109 seconds)
+**Total running time of the script:** (0 minutes 4.312 seconds)
 
 [`Download Jupyter notebook: tensorclass_fashion.ipynb`](../_downloads/5a8f2d6b38b250cbfadc2a295255dde6/tensorclass_fashion.ipynb)
 
@@ -47148,8 +47233,8 @@ measure(train_dataloader_tc, "train, tensorclass DataLoader")
 ```
 
 ```
-train, regular DataLoader: 948 images per second, 0.23 s
-train, tensorclass DataLoader: 3137 images per second, 0.07 s
+train, regular DataLoader: 1082 images per second, 0.20 s
+train, tensorclass DataLoader: 2937 images per second, 0.07 s
 ```
 
 The tensorclass data loader reads `uint8` batches from the memory-mapped
@@ -47166,8 +47251,8 @@ measure(val_dataloader_tc, "val, tensorclass DataLoader")
 ```
 
 ```
-val, regular DataLoader: 577 images per second, 0.22 s
-val, tensorclass DataLoader: 15392 images per second, 0.01 s
+val, regular DataLoader: 642 images per second, 0.20 s
+val, tensorclass DataLoader: 14853 images per second, 0.01 s
 ```
 
 The rates above come from the machine that built this page. They depend on
@@ -47214,7 +47299,7 @@ again.
 - [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) applies the same idea to
 a smaller dataset and trains a model on it.
 
-**Total running time of the script:** (0 minutes 1.464 seconds)
+**Total running time of the script:** (0 minutes 1.382 seconds)
 
 [`Download Jupyter notebook: tensorclass_imagenet.ipynb`](../_downloads/a4db2295c156dd86b1f4437d354c9744/tensorclass_imagenet.ipynb)
 
@@ -47261,7 +47346,7 @@ torch.manual_seed(0)
 ```
 
 ```
-<torch._C.Generator object at 0x7f3c86cc6750>
+<torch._C.Generator object at 0x7f3517d8a750>
 ```
 
 ## The state of a system
@@ -47494,7 +47579,7 @@ step by step.
 - [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) uses a tensorclass to
 load a dataset.
 
-**Total running time of the script:** (0 minutes 0.843 seconds)
+**Total running time of the script:** (0 minutes 0.834 seconds)
 
 [`Download Jupyter notebook: tensorclass_particles.ipynb`](../_downloads/5e4a1de83fdd13c95fcfa6bf4edda621/tensorclass_particles.ipynb)
 
@@ -48401,13 +48486,13 @@ for name, module in [
 
 ```
 Eager
- Regular: 135.1 us
- TDM: 149.2 us
- Sequential: 197.6 us
+ Regular: 132.8 us
+ TDM: 147.0 us
+ Sequential: 196.3 us
 Compiled
- Regular: 140.7 us
- TDM: 153.5 us
- Sequential: 165.5 us
+ Regular: 137.6 us
+ TDM: 151.4 us
+ Sequential: 163.2 us
 ```
 
 The numbers above come from the machine that built this page, which runs on
@@ -48550,7 +48635,7 @@ graph that takes and returns plain tensors.
 and runs ensembles with [`torch.vmap()`](https://docs.pytorch.org/docs/stable/generated/torch.vmap.html#torch.vmap).
 - [tensordict.nn](../reference/nn.html#api-nn) lists all the classes of `tensordict.nn`.
 
-**Total running time of the script:** (0 minutes 16.926 seconds)
+**Total running time of the script:** (0 minutes 19.049 seconds)
 
 [`Download Jupyter notebook: tensordict_module.ipynb`](../_downloads/ba42555713e16dc342a5f3e550dec192/tensordict_module.ipynb)
 
@@ -48735,7 +48820,7 @@ torch.manual_seed(0)
 ```
 
 ```
-<torch._C.Generator object at 0x7f3c86cc6750>
+<torch._C.Generator object at 0x7f3517d8a750>
 ```
 
 ## Indexing
