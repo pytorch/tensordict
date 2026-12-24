@@ -664,10 +664,10 @@ def _holds_leaves_of(td: TensorDictBase, other: TensorDictBase, copies: list) ->
         ):
             holds = False
         elif not _holds_leaves_of(held, value, copies):
-            held = _unwrap(held)
+            file = _unwrap(held)
             if (
-                held._reads_return_copies
-                and not held._storage_is_read_only()
+                file._reads_return_copies
+                and not file._storage_is_read_only()
                 and not any(
                     v.requires_grad or forward_ad.unpack_dual(v).tangent is not None
                     for v in _unwrap(value).values(True, True)
@@ -3874,10 +3874,16 @@ def _write_back_members(written: list, method: str) -> None:
     """
     read_only = False
     for td, leaves in written:
-        if td._storage_is_read_only():
+        file = _unwrap(td)
+        if file._storage_is_read_only():
             read_only = True
         else:
-            td._write_back(*leaves._items_list(True, True), method)
+            file._write_back(*_unwrap(leaves)._items_list(True, True), method)
+            # A locked tensordict that holds td caches copies of the old leaves.
+            # A TypedTensorDict has its own lock parents: start from td
+            (
+                td._tensordict if _is_tensorclass(type(td)) else td
+            )._erase_cache_and_parents()
     if read_only:
         _warn_read_only(method)
 
@@ -5813,7 +5819,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         """
         # Skip what holds no cache: the setattr of a TensorDictParams parent
         # (nn.Module.__setattr__) costs more than the check
-        if self._cache is not None:
+        if self._cache is not None or self._cache_views:
             self._erase_cache()
         if type(self)._lock_parents_weakrefs is TensorDictBase._lock_parents_weakrefs:
             # The property stores an empty list on its first read: leave the
@@ -5824,7 +5830,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             parents = self._lock_parents_weakrefs
         for ref in parents:
             parent = ref()
-            if parent is not None and parent._cache is not None:
+            if parent is not None and (
+                parent._cache is not None or parent._cache_views
+            ):
                 parent._erase_cache()
 
     # Dim names functionality

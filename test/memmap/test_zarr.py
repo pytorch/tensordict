@@ -2473,6 +2473,21 @@ class TestZarrWriteOps:
         assert result["n", "s", "a"].requires_grad
         torch.testing.assert_close(reopened.to_tensordict(), expected)
 
+    @pytest.mark.parametrize("other", [1, torch.ones(4)], ids=["number", "tensor"])
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_inplace_methods_locked_nested_store_read_again(self, ztd, nested, other):
+        # #4106: a locked tensordict caches the leaves that it has read from a
+        # store. After an in-place method has written it, it reads them again.
+        expected = ztd.to_tensordict()
+        data = TensorDict(s=ztd, batch_size=[3, 4])
+        if nested:
+            data = TensorDict(n=data, batch_size=[3, 4])
+        data.lock_()
+        for i in range(1, 4):
+            assert data.add_(other) is data
+            read = (data * 1)["n", "s"] if nested else (data * 1)["s"]
+            torch.testing.assert_close(read, expected + i)
+
     def test_inplace_read_only_warns(self, ztd, tmp_path):
         # The in-place methods leave a read-only store unchanged, as before
         # they wrote to stores, and warn that this will raise

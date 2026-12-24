@@ -3173,6 +3173,31 @@ def test_inplace_methods_grad_tensor_nested_file(tmp_path):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("other", [1, torch.ones(3)], ids=["number", "tensor"])
+@pytest.mark.parametrize(
+    "layout",
+    [
+        lambda td: td,
+        lambda td: TensorDict(m=td, batch_size=[3]),
+        lambda td: TensorDict(m=_TypedNested._wrap_td(td), batch_size=[3]),
+        lambda td: TensorDict(m=_TypedX._wrap_td(td["n"]), batch_size=[3]),
+    ],
+    ids=["dense", "nested", "nested-typed", "typed-over-file"],
+)
+def test_inplace_methods_locked_nested_file_read_again(tmp_path, layout, other):
+    # #4106: a locked tensordict caches the leaves that it has read from a
+    # file. After an in-place method has written the file, it reads them again.
+    dense = TensorDict(x=torch.zeros(3), batch_size=[3])
+    file = PersistentTensorDict.from_dict(dense, filename=tmp_path / "file.h5")
+    data = layout(TensorDict(a=torch.zeros(3), n=file, batch_size=[3])).lock_()
+    for _ in range(3):
+        assert data.add_(other) is data
+        nodes = [data, *(v for v in data.values() if is_tensor_collection(v))]
+        for td in nodes:
+            torch.testing.assert_close((td * 1).to_tensordict(), td.to_tensordict())
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_update_keys_to_update_writes_nested_file(tmp_path):
     # #2780: update_ with keys_to_update writes the h5 files that a tensordict
     # holds, as without keys_to_update, also for a key that names a
