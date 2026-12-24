@@ -869,11 +869,11 @@ class TestZarrRoundTrip:
         assert (td_recon["a"] == td["a"]).all()
 
 
-@pytest.mark.skipif(not _has_zarr, reason="zarr>=3.0 not found.")
 class _BytesSubclass(bytes):
     pass
 
 
+@pytest.mark.skipif(not _has_zarr, reason="zarr>=3.0 not found.")
 class TestZarrNonTensor:
     @pytest.mark.parametrize("allow_pickle", [None, True, False])
     @pytest.mark.parametrize("stack", [False, True])
