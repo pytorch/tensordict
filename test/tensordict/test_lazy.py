@@ -10574,9 +10574,12 @@ class TestLazyStackedTensorDict:
 
     @pytest.mark.parametrize("op", ["update_", "copy_"])
     @pytest.mark.parametrize("stack_dim", [0, 1])
-    def test_update__nested_lazy_at_other_depth(self, op, stack_dim):
-        # #4091: self stacks the entry "n", and the source stacks ("n", "m")
-        def make(value, lazy_key):
+    @pytest.mark.parametrize("both", [False, True])
+    def test_update__nested_lazy_at_other_depth(self, op, stack_dim, both):
+        # #4091: self stacks the entry "n", and the source stacks ("n", "m"),
+        # or both: then self lists ("n", "0", "m", "x"), and the source
+        # ("n", "0", "m", "0", "x")
+        def make(value, *lazy_dims):
             td = TensorDict(
                 y=torch.full((2, 3), value),
                 n=TensorDict(
@@ -10585,11 +10588,17 @@ class TestLazyStackedTensorDict:
                 ),
                 batch_size=[2, 3],
             )
-            td[lazy_key] = lazy_stack(list(td[lazy_key].unbind(stack_dim)), stack_dim)
+            for key, dim in lazy_dims:
+                td[key] = lazy_stack(list(td[key].unbind(dim)), dim)
             return td
 
-        td = make(0.0, "n")
-        assert getattr(td, op)(make(1.0, ("n", "m"))) is td
+        td = make(0.0, ("n", stack_dim))
+        if both:
+            # each member of "n" stacks its "m" along the other dim
+            source = make(1.0, (("n", "m"), 1 - stack_dim), ("n", stack_dim))
+        else:
+            source = make(1.0, (("n", "m"), stack_dim))
+        assert getattr(td, op)(source) is td
         assert (td["y"] == 1).all()
         assert (td["n", "m", "x"] == 1).all()
 

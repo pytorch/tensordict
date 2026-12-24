@@ -3290,7 +3290,7 @@ def _has_unmatched_member_key(keys: list, source: dict) -> bool:
 
 
 def _member_levels(td: TensorDictBase, path: tuple) -> list[int] | None:
-    """The levels of ``path`` that are the index of a member of a lazy stack of ``td``, or ``None`` without such a node.
+    """The levels of ``path`` that are the index of a member of a lazy stack of ``td``, or ``None`` if no leaves are listed right under ``path``.
 
     ``path`` is a node as ``_NESTED_TENSORS_AS_LISTS`` lists it. In
     ``("n", "0")``, the ``"0"`` is a member if ``td["n"]`` is a lazy stack, and
@@ -3311,6 +3311,11 @@ def _member_levels(td: TensorDictBase, path: tuple) -> list[int] | None:
         td = td._get_str(part, None)
         if not _is_tensor_collection(type(td)):
             return None
+    if type(td) is not _TENSORDICT_TYPE and isinstance(
+        _unwrap(td), LazyStackedTensorDict
+    ):
+        # its leaves are listed under its members
+        return None
     return levels
 
 
@@ -8227,12 +8232,13 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             for key in keys:
                 if key not in source:
                     path = key if type(key) is tuple else (key,)
-                    node = path[:-1]
-                    if node != container:
-                        container = node
-                        members = any(map(str.isdigit, container)) and (
-                            _member_levels(self, container)
-                        )
+                    if path[:-1] != container:
+                        container = path[:-1]
+                        members = None
+                        for part in container:
+                            if part.isdigit():
+                                members = _member_levels(self, container)
+                                break
                         # the input lists all leaves of the same member: a
                         # partial update skips the lookups of the others
                         lacks = members and members == _member_levels(
@@ -8241,7 +8247,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     if lacks:
                         continue
                     val = input_dict_or_td._get_tuple(path, None)
-                    if isinstance(val, Tensor):
+                    if type(val) is Tensor or isinstance(val, Tensor):
                         source[key] = val
                     elif members:
                         missing.append(key)
