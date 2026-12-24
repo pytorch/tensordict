@@ -165,6 +165,8 @@ jobs:
         shell: bash
         run: |
           # Avoid ambiguity of "import tensordict" by deleting the source files.
+          # Two of the deselected tests read them: test_wheel_ships_type_information
+          # and test_stub_matches_runtime_class.
           rm -rf tensordict/
           python -m torch.utils.collect_env
           python -m pytest test/tensordict test/tensorclass test/nn test/memmap \
@@ -176,6 +178,8 @@ jobs:
               --deselect test/memmap/test_memmap.py::TestIndexing::test_send_across_procs_index \
               --deselect test/memmap/test_memmap.py::TestIndexing::test_send_across_procs_split \
               --deselect test/memmap/test_zarr.py::TestZarrSerialization::test_zarr_multiprocessing \
+              --deselect test/tensorclass/test_tensorclass.py::test_wheel_ships_type_information \
+              --deselect test/tensorclass/test_typedtensordict.py::TestConstruction::test_stub_matches_runtime_class \
               -n auto --dist worksteal --timeout 120 --instafail --durations 20
 
   upload-wheel:
