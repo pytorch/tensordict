@@ -662,7 +662,8 @@ def _holds_leaves_of(td: TensorDictBase, other: TensorDictBase, copies: list) ->
         ):
             holds = False
         elif not _holds_leaves_of(held, value, copies):
-            if _unwrap(held)._reads_return_copies:
+            held = _unwrap(held)
+            if held._reads_return_copies:
                 copies.append((held, value))
             else:
                 holds = False

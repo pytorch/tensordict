@@ -2468,6 +2468,11 @@ class TestZarrWriteOps:
         expected.add_(w).lerp_(w, 0.5).addcmul_(w, w)
         reopened = PersistentTensorDict.from_zarr(tmp_path / "s.zarr")
         torch.testing.assert_close(reopened.to_tensordict(), expected)
+        # a store can't hold a gradient: raise, as on the store itself
+        for td in (ztd, data):
+            with pytest.raises(RuntimeError, match="requires_grad=True"):
+                td.mul_(torch.ones(4, requires_grad=True))
+        torch.testing.assert_close(reopened.to_tensordict(), expected)
 
     def test_inplace_read_only_warns(self, ztd, tmp_path):
         # The in-place methods leave a read-only store unchanged, as before
