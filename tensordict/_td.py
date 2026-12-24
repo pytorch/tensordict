@@ -2615,12 +2615,14 @@ class TensorDict(TensorDictBase):
             is_fake = torch._guards.active_fake_mode()
             if (device is None or device != torch.device("meta")) and not is_fake:
                 if entry_metadata.get("is_nested", False):
-                    # The shape is the shape of the shape, get the shape from it
+                    # The shape is the shape of the shape, get the shape from it.
+                    # It is only read: a mapping for writing would create a
+                    # missing file, and fill a short one with zeros (#3597).
                     shape = _memmap_tensor_from_path(
                         memmap_file.with_suffix(".shape.memmap"),
                         shape=shape,
                         dtype=torch.long,
-                        mode=mode,
+                        mode="r",
                     )
                 else:
                     shape = torch.Size(shape)
