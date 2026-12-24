@@ -872,13 +872,15 @@ def _restack_like(
     entries = {}
     td_keys = td.keys()
     if isinstance(other, LazyStackedTensorDict):
-        for key in sorted(_tensor_keys(other).difference(other.keys())):
-            if key in td_keys or not drop:
-                raise KeyError(
-                    f"Only some members of a lazy stack hold the key {key!r}: "
-                    "they cannot be paired with tensordicts that are stacked "
-                    "along another dim."
-                )
+        some = _tensor_keys(other).difference(other.keys())
+        if drop and some:
+            some &= _tensor_keys(td)
+        if some:
+            raise KeyError(
+                f"Only some members of a lazy stack hold the key {min(some)!r}: "
+                "they cannot be paired with tensordicts that are stacked "
+                "along another dim."
+            )
     for key in other.keys():
         shared = key in td_keys
         if drop and not shared:

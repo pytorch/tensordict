@@ -3590,6 +3590,11 @@ class TestLazyStackedTensorDict:
         del (b["n"] if nested else b).tensordicts[1]["k"]
         a.data = b
         assert (x(a) == values * 2).all()
+        # a nested tensordict without tensors needs nothing of b
+        (a["n"] if nested else a)["m"] = TensorDict(batch_size=[2, 2])
+        member = (b["n"] if nested else b).tensordicts[1]
+        member["m"] = TensorDict(k=torch.ones(2), batch_size=[2])
+        assert (x(a.add_(b)) == values * 4).all()
 
     @pytest.mark.parametrize("op", ["update_", "copy_"])
     def test_update_other_stack_dim_member_key(self, op):
