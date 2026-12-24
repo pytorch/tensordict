@@ -11893,6 +11893,55 @@ class TestShadow:
                 assert (getattr(c, name) == 2).all()
                 assert (c.get(name) == 2).all()
 
+    @pytest.mark.parametrize("subclass", [False, True])
+    def test_shadow_set_tensorclass_attribute(self, subclass):
+        # #4079: setting batch_size or names on a shadow tensorclass with no
+        # such field wrote to its TensorDict as if it were a field
+        if subclass:
+
+            class MyClass(TensorClass["shadow"]):
+                a: torch.Tensor
+
+        else:
+
+            @tensorclass(shadow=True)
+            class MyClass:
+                a: torch.Tensor
+
+        obj = MyClass(a=torch.zeros(2, 3), batch_size=[])
+        obj.batch_size = [2]
+        obj.names = ["t"]
+        assert obj.batch_size == torch.Size([2])
+        assert obj.names == ["t"]
+
+        obj = MyClass(a=torch.zeros(2, 3), batch_size=[])
+        td = TensorDict(n=obj, b=torch.zeros(2)).auto_batch_size_()
+        assert td.batch_size == torch.Size([2])
+        assert td["n"].batch_size == torch.Size([2, 3])
+
+        obj = MyClass(a=torch.zeros(2, 3), batch_size=[])
+        td = TensorDict(n=obj, batch_size=[2])
+        assert td.batch_size == torch.Size([2])
+        assert td["n"].batch_size == torch.Size([2])
+
+        td = TensorDict.from_dict(
+            {"n": MyClass(a=torch.zeros(2, 3), batch_size=[]), "b": torch.zeros(2)},
+            auto_batch_size=True,
+        )
+        assert td.batch_size == torch.Size([2])
+
+        # A shadow field named like a tensorclass attribute is still a field
+        class WithBatchSizeField(TensorClass["shadow"]):
+            batch_size: torch.Tensor
+
+        field = WithBatchSizeField(batch_size=torch.zeros(2))
+        field.batch_size = torch.ones(2)
+        assert (field.batch_size == 1).all()
+        assert field._tensordict.batch_size == torch.Size([])
+
+        with pytest.raises(AttributeError, match="has no such field"):
+            obj.other = 1
+
 
 class TestRuntimeTypeCheckers:
     # A runtime type-checker that decorates a tensorclass (beartype, typeguard)

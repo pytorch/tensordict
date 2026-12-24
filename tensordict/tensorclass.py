@@ -4133,16 +4133,13 @@ def _setattr(self, key: str, value: Any) -> None:
         "_tensordict" not in __dict__
         or "_non_tensordict" not in __dict__
         or (
-            not self._shadow
+            key not in getattr(self, "__expected_keys__", set())
             and (
                 key in SET_ATTRIBUTES
                 # Check the fields first: once a compiled function has
                 # modified a dict, the Dynamo of torch 2.12 cannot read
                 # type(self).__dict__ (a mappingproxy).
-                or (
-                    key not in getattr(self, "__expected_keys__", set())
-                    and key in type(self).__dict__
-                )
+                or key in type(self).__dict__
             )
         )
     ):
@@ -4209,13 +4206,8 @@ def _setattr_tensor_only(self, key: str, value: Any) -> None:
             "_tensordict" not in __dict__
             or "_non_tensordict" not in __dict__
             or (
-                not self._shadow
-                and (
-                    key in SET_ATTRIBUTES
-                    or (
-                        key in type(self).__dict__ and key not in self.__expected_keys__
-                    )
-                )
+                key not in self.__expected_keys__
+                and (key in SET_ATTRIBUTES or key in type(self).__dict__)
             )
         ):
             return object.__setattr__(self, key, value)
