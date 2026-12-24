@@ -13371,6 +13371,13 @@ class TestTensorDictParams:
             params["n", "t"] = params["n", "t"]
             assert "n.t.a" in dict(params.named_parameters())
 
+    # #3815: an attribute read of a nested tensordict that has such an entry
+    def test_getattr_nested_entry_no_convert(self):
+        params = TensorDictParams(TensorDict(cfg=TensorDict(no_convert=torch.ones(2))))
+        assert type(params.cfg) is TensorDictParams
+        assert params.cfg["no_convert"] is params["cfg", "no_convert"]
+        assert hasattr(params, "cfg")
+
     # #3815: Dynamo can't trace a warning
     def test_tensorclass_float_compile(self):
         @torch.compile(backend="eager", fullgraph=True)

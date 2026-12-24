@@ -563,10 +563,10 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         new value, but :meth:`.parameters` and :meth:`~.buffers` keep
         the old one. Write through the TensorDictParams, or pass
         ``lock=True``.
-        The entries of a tensordict from
-        :meth:`~tensordict.TensorDictBase.load_memmap` stay on its files, so
-        an optimizer step writes to them. Pass ``mode="r"`` to
-        ``load_memmap`` to leave the files as they are.
+        The entries of a tensordict that
+        :meth:`~tensordict.TensorDictBase.load_memmap` reads from a directory
+        stay on its files, so an optimizer step writes to them. Pass
+        ``mode="r"`` to ``load_memmap`` to leave the files as they are.
 
     .. warning:: A TensorDictParams reads its entries from the
         tensordict that it wraps, not from the ``_parameters`` and
@@ -1315,8 +1315,9 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
                         # None converts as False does, but does not warn: the
                         # constructor of self has.
                         out = TensorDictParams(self[item], no_convert=None)
-                        if out.no_convert is None:
-                            out.no_convert = False
+                        if out.__dict__["no_convert"] is None:
+                            # not setattr: an entry can have this name
+                            out.__dict__["no_convert"] = False
                         return out
                     raise e
         else:
