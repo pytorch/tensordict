@@ -749,6 +749,183 @@ def test_lazy_set_at_non_tensor_empty_slice_ragged_dim_compiles(fullgraph):
     ]
 
 
+def _call_and_dump(fn, ls):
+    # the result of the call, then the stack, which the call may change
+    def dump(x):
+        if isinstance(x, LazyStackedTensorDict):
+            return x.stack_dim, tuple(x.batch_size), [dump(m) for m in x.tensordicts]
+        if isinstance(x, TensorDict):
+            return tuple(x.batch_size), x["a"].tolist()
+        return x
+
+    return dump(fn(ls)), dump(ls)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize(
+    "fn",
+    [
+        lambda ls: ls.numel(),
+        lambda ls: ls.expand(2, *ls.batch_size),
+        lambda ls: ls.insert(0, ls.tensordicts[1].clone()),
+        lambda ls: ls.extend([m.clone() for m in ls.tensordicts[1:]]),
+        lambda ls: ls.set_at_("a", torch.zeros(1, 2), (0, 0, slice(0, 1))[-ls.ndim :]),
+        lambda ls: ls.update_at_(
+            TensorDict(a=torch.zeros(1, 2), batch_size=[1]),
+            (0, 0, slice(0, 1))[-ls.ndim :],
+        ),
+    ],
+    ids=["numel", "expand", "insert", "extend", "set_at_", "update_at_"],
+)
+def test_lazy_ragged_dynamic_sizes_compiles(fn, nested):
+    # #4020: with dynamic sizes, the Dynamo of torch 2.11 missed the -1 of the
+    # batch size of a ragged stack: numel() returned 1, for example
+    def make(n):
+        def stack(n):
+            return lazy_stack(
+                [TensorDict(a=torch.ones(k, 2), batch_size=[k]) for k in (n, 2 * n, 3)]
+            )
+
+        return lazy_stack([stack(n), stack(n + 1)]) if nested else stack(n)
+
+    counter = CompileCounterWithBackend("eager")
+    compiled = torch.compile(fn, dynamic=True, fullgraph=True, backend=counter)
+    for n in (2, 4, 5):
+        assert _call_and_dump(compiled, make(n)) == _call_and_dump(fn, make(n))
+    assert counter.frame_count <= 2
+
+
+def test_lazy_ragged_after_homogeneous_numel_compiles():
+    # #4020: without dynamic=True, a size becomes dynamic once it has changed
+    def make(*sizes):
+        return lazy_stack([TensorDict(a=torch.ones(k), batch_size=[k]) for k in sizes])
+
+    compiled = torch.compile(lambda ls: ls.numel(), fullgraph=True, backend="eager")
+    for sizes in ((3, 3), (4, 4), (5, 5), (3, 4), (5, 2)):
+        assert compiled(make(*sizes)) == sum(sizes)
+
+
+def test_lazy_densify_ragged_dynamic_sizes_compiles():
+    # #4020: a ragged member without the entry gets empty entries
+    empty = lazy_stack([TensorDict(batch_size=[k]) for k in (3, 4)])
+    full = lazy_stack([TensorDict(a=torch.ones(3, 1), batch_size=[3])] * 2)
+
+    def densify(ls):
+        return ls.densify(layout=torch.jagged)["a"]
+
+    ls = lazy_stack([empty, full])
+    out = torch.compile(densify, dynamic=True, fullgraph=True, backend="eager")(ls)
+    for tensor, expected in zip(out.unbind(), densify(ls).unbind(), strict=True):
+        assert torch.equal(tensor, expected)
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.parametrize(
+    "fn, shape",
+    [
+        (lambda td, shape: td.expand(shape), (2, -1, -1)),
+        (lambda td, shape: td.broadcast_to(shape), (2, -1, -1)),
+        (lambda td, shape: td.unflatten(1, shape), (1, -1)),
+    ],
+    ids=["expand", "broadcast_to", "unflatten"],
+)
+def test_lazy_shape_argument_dynamic_minus_one_compiles(fn, shape, lazy):
+    # #4020: the same for the -1 of a shape that the compiled function is given
+    td = TensorDict(a=torch.arange(12.0).view(3, 4), batch_size=[3, 4])
+    if lazy:
+        td = lazy_stack(td.unbind(0))
+    out = torch.compile(fn, dynamic=True, fullgraph=True, backend="eager")(td, shape)
+    expected = fn(td, shape)
+    assert out.batch_size == expected.batch_size
+    assert (out == expected).all()
+
+
+@pytest.mark.parametrize("dynamic", [None, True])
+@pytest.mark.parametrize(
+    "fn",
+    [
+        lambda td, n: td.expand(n, 3)["a"],
+        lambda td, n: td.broadcast_to((n, 3))["a"],
+        lambda td, n: lazy_stack([td, td]).expand(n, 2, 3)["a"],
+        lambda td, n: td["a"] * lazy_stack([td.expand(n, 3)] * 2).numel(),
+        lambda td, n: td["a"] * lazy_stack([TensorDict(batch_size=[n])] * 2).numel(),
+        lambda td, n: (
+            td["a"] * TensorDict(batch_size=[n, 6]).unflatten(1, (2, 3)).numel()
+        ),
+    ],
+    ids=[
+        "expand",
+        "broadcast_to",
+        "lazy_expand",
+        "lazy_expand_numel",
+        "lazy_numel",
+        "unflatten",
+    ],
+)
+def test_lazy_data_dependent_size_compiles(fn, dynamic):
+    # #4020: looking for a -1 among the sizes raised for a data-dependent size
+    # on torch 2.14 and later
+    def fn_item(td, x):
+        return fn(td, x.sum().item())
+
+    td = TensorDict(a=torch.arange(3.0), batch_size=[3])
+    compiled = torch.compile(fn_item, dynamic=dynamic, fullgraph=True, backend="eager")
+    for x in (torch.tensor([1, 1]), torch.tensor([1, 3])):
+        torch.testing.assert_close(compiled(td, x), fn_item(td, x))
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [
+        lambda n: TensorDict(batch_size=[1]).expand(n),
+        lambda n: TensorDict(batch_size=[1]).broadcast_to((2, n)),
+        lambda n: TensorDict(batch_size=[2 * n]).unflatten(0, (n, 2)),
+    ],
+    ids=["expand", "broadcast_to", "unflatten"],
+)
+def test_lazy_data_dependent_minus_one_no_leaf_raises(fn):
+    # #4020: without a leaf, no tensor op checks that the size is not -1
+    def batch_size(x):
+        return x + 1, fn(x.sum().item()).batch_size
+
+    compiled = torch.compile(batch_size, fullgraph=True, backend="eager")
+    x = torch.tensor([1, 1])
+    assert compiled(x)[1] == batch_size(x)[1]
+    with pytest.raises(RuntimeError):
+        compiled(torch.tensor([1, -2]))
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (torch.tensor(2), 3),
+        (2, torch.tensor(-1)),
+        (np.int64(2), 3),
+        (2, np.int64(-1)),
+    ],
+    ids=["tensor", "tensor_minus_one", "numpy", "numpy_minus_one"],
+)
+def test_lazy_expand_tensor_or_numpy_size_compiles(shape, lazy):
+    # sizes that are not Python ints, which may break the graph
+    td = TensorDict(a=torch.arange(3.0), batch_size=[3])
+    if lazy:
+        td, shape = lazy_stack([td, td], 1), (shape[0], shape[1], 2)
+    out = torch.compile(lambda td, shape: td.expand(shape)["a"], backend="eager")(
+        td, shape
+    )
+    torch.testing.assert_close(out, td.expand(2, *td.batch_size)["a"])
+
+
+def test_non_tensor_shape_argument_dynamic_minus_one_compiles():
+    # #4020
+    data = NonTensorData("x", batch_size=[3])
+    expand = torch.compile(
+        lambda data, shape: data.expand(shape), dynamic=True, backend="eager"
+    )
+    assert expand(data, (2, -1)).batch_size == (2, 3)
+
+
 @pytest.mark.parametrize(
     "name", ["td == 0", "td != td", "td ^ True", "td.all(0)", "td.where(mask, 0)"]
 )

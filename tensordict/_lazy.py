@@ -113,6 +113,7 @@ from tensordict.utils import (
     _disable_compile,
     _erase_cache_first,
     _GENERIC_NESTED_ERR,
+    _has_minus_one,
     _infer_size_impl,
     _is_non_tensor,
     _is_tensorclass,
@@ -1206,20 +1207,20 @@ def _dense_stack_build(td0, vals_by_key, n, dim):
     )
 
 
-def _ragged_numel(td) -> int | None:
+def _ragged_numel(td, is_compiling: bool) -> int | None:
     """The number of elements of the batch of ``td``, whose dims may be ragged.
 
     Returns ``None`` when they cannot be counted from the members: a ragged
     member that is not a lazy stack, or a stack vmapped over its stack dim.
     """
     batch_size = td.batch_size
-    if -1 not in batch_size:
+    if not _has_minus_one(batch_size) if is_compiling else -1 not in batch_size:
         return batch_size.numel()
     if not isinstance(td, LazyStackedTensorDict) or td._is_vmapped:
         return None
     total = 0
     for member in td.tensordicts:
-        member_numel = _ragged_numel(member)
+        member_numel = _ragged_numel(member, is_compiling)
         if member_numel is None:
             return None
         total += member_numel
@@ -1675,13 +1676,15 @@ class LazyStackedTensorDict(TensorDictBase):
     # the batch size means nothing; the members count their own elements.
     def numel(self) -> int:
         batch_size = self._batch_size
-        if -1 not in batch_size:
-            # Not `n or 1`: bool() cannot be traced on an unbacked size
-            return max(1, batch_size.numel())
-        numel = _ragged_numel(self)
-        if numel is None:
-            return max(1, batch_size.numel())
-        return max(1, numel)
+        is_compiling = is_dynamo_compiling()
+        if _has_minus_one(batch_size) if is_compiling else -1 in batch_size:
+            numel = _ragged_numel(self, is_compiling)
+            if numel is None:
+                return max(1, batch_size.numel())
+        else:
+            numel = batch_size.numel()
+        # bool() cannot be traced on an unbacked size
+        return max(1, numel) if is_compiling else numel or 1
 
     @property
     @_cache_while_locked
@@ -2789,7 +2792,7 @@ class LazyStackedTensorDict(TensorDictBase):
             batch_size = _getitem_batch_size(self.batch_size, index)
             if (
                 is_dynamo_compiling()
-                and -1 in self.batch_size
+                and _has_minus_one(self.batch_size)
                 and _slices_ragged_dim(self.batch_size, index)
                 # a tensordict-like value keeps the path it takes on main
                 and not is_tensor_collection(value)
@@ -2797,7 +2800,7 @@ class LazyStackedTensorDict(TensorDictBase):
                 # the ValueError that slice.indices raises in eager mode
                 raise ValueError("length should not be negative")
         except ValueError as err:
-            if -1 not in self.batch_size or (
+            if not _has_minus_one(self.batch_size) or (
                 # the members may skip the non-tensor leaves of a tensordict
                 not converted and is_tensor_collection(value) and value._has_non_tensor
             ):
@@ -3823,7 +3826,7 @@ class LazyStackedTensorDict(TensorDictBase):
                         if tensor is not None
                         else a_tensor.new_zeros(
                             none_shape
-                            if -1 in td.batch_size[:kept]
+                            if _has_minus_one(td.batch_size[:kept])
                             else td.batch_size[:kept] + none_shape[kept:]
                         )
                         for td, tensor in zip(self.tensordicts, list_of_entries)
@@ -5843,7 +5846,7 @@ class LazyStackedTensorDict(TensorDictBase):
             indexed_bs = _getitem_batch_size(self.batch_size, idx)
             if (
                 is_dynamo_compiling()
-                and -1 in self.batch_size
+                and _has_minus_one(self.batch_size)
                 and _slices_ragged_dim(self.batch_size, idx)
             ):
                 # the ValueError that slice.indices raises in eager mode. A
@@ -5853,7 +5856,7 @@ class LazyStackedTensorDict(TensorDictBase):
                 raise ValueError("length should not be negative")
         except ValueError as err:
             if (
-                -1 not in self.batch_size
+                not _has_minus_one(self.batch_size)
                 or not _is_tensor_collection(type(input_dict_or_td))
                 # the members may skip the non-tensor leaves of the value
                 or input_dict_or_td._has_non_tensor
@@ -6298,7 +6301,7 @@ class LazyStackedTensorDict(TensorDictBase):
                     f"Batch sizes in tensordicts differs: stack has "
                     f"batch_size={batch_size}, new_value has batch_size={_batch_size}."
                 )
-            if -1 in self._batch_size:
+            if _has_minus_one(self._batch_size):
                 # keep the dims where the members differ
                 batch_size = [
                     s for i, s in enumerate(self._batch_size) if i != self.stack_dim
@@ -6375,7 +6378,7 @@ class LazyStackedTensorDict(TensorDictBase):
                     f"Batch sizes in tensordicts differs: stack has "
                     f"batch_size={batch_size}, new_value has batch_size={_batch_size}."
                 )
-        if self.tensordicts and -1 in self._batch_size:
+        if self.tensordicts and _has_minus_one(self._batch_size):
             # keep the dims where the members differ
             batch_size = [
                 s for i, s in enumerate(self._batch_size) if i != self.stack_dim
