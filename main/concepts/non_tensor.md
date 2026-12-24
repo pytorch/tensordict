@@ -446,9 +446,10 @@ when the tensordict contains one. [`torch.save()`](https://docs.pytorch.org/docs
 [`save()`](../reference/generated/tensordict.TensorDictBase.save.html#tensordict.TensorDictBase.save) with a `.tdz` path) save
 [`UnbatchedTensor`](../reference/generated/tensordict.UnbatchedTensor.html#tensordict.UnbatchedTensor) entries as plain tensors, and they
 are read back as plain tensors. Such a save emits a `UserWarning`.
-- If you stack tensordicts whose [`UnbatchedTensor`](../reference/generated/tensordict.UnbatchedTensor.html#tensordict.UnbatchedTensor)
-entries have different data, the result keeps only the data of the first
-one, and it warns.
+- [`torch.stack()`](https://docs.pytorch.org/docs/stable/generated/torch.stack.html#torch.stack) and [`torch.cat()`](https://docs.pytorch.org/docs/stable/generated/torch.cat.html#torch.cat) of tensordicts whose
+[`UnbatchedTensor`](../reference/generated/tensordict.UnbatchedTensor.html#tensordict.UnbatchedTensor) entries have different data keep only
+the data of the first one. `torch.stack` warns, `torch.cat` does not.
+Store such data as a regular tensor with the batch size of its tensordict.
 
 ## See also
 
