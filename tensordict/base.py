@@ -1426,7 +1426,12 @@ def _has_packed(td: Any) -> bool:
 
 
 def _check_packed_write(
-    td: TensorDictBase, value: Any, index: Any = NO_DEFAULT, **kwargs: Any
+    td: TensorDictBase,
+    value: Any,
+    index: Any = NO_DEFAULT,
+    *,
+    keys_to_update: Sequence[NestedKey] | None = None,
+    resizes: bool = False,
 ) -> Any:
     """Raises if a :class:`~tensordict.Packed` entry of ``value`` does not fit the entry of ``td`` that it would be written into, and returns ``value``.
 
@@ -1435,9 +1440,9 @@ def _check_packed_write(
     dense copy of it.
     """
     written = value
-    if is_dynamo_compiling() and kwargs.get("keys_to_update") is not None:
+    if keys_to_update is not None and is_dynamo_compiling():
         # do not guard on the entries that are not written
-        firsts = {_unravel_key_to_tuple(key)[:1] for key in kwargs["keys_to_update"]}
+        firsts = {_unravel_key_to_tuple(key)[:1] for key in keys_to_update}
         entries = value if isinstance(value, dict) else _unwrap(value)
         written = {
             key: entry
@@ -1449,7 +1454,9 @@ def _check_packed_write(
             value = dict(value)  # another mapping
         if _unwrap(td)._members_as_lists() is None:
             value = _join_packed(value)
-        _PACKED._check_write(td, value, index, **kwargs)
+        _PACKED._check_write(
+            td, value, index, keys_to_update=keys_to_update, resizes=resizes
+        )
     return value
 
 
