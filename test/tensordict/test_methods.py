@@ -8048,6 +8048,50 @@ class TestMemmapLoadMode:
             assert os.path.getsize(tmp_path / leaf) == 5
 
     @pytest.mark.parametrize("mode", [None, "r", "r+"])
+    @pytest.mark.parametrize(
+        "leaf, size, needed", [("n.memmap", 12, 32), ("n.shape.memmap", 8, 16)]
+    )
+    def test_short_nested_tensor_file_raises(self, tmp_path, mode, leaf, size, needed):
+        # #3597: with a file of a nested tensor that is too short, the default
+        # mode and "r+" returned zeros and extended the file. The second file
+        # holds the shapes of the elements.
+        td = TensorDict(n=torch.nested.nested_tensor([torch.ones(3), torch.ones(5)]))
+        td.memmap(tmp_path)
+        os.truncate(tmp_path / leaf, size)
+        msg = f"size <{size}> is smaller than the required mapping size <{needed}>"
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match=msg):
+                TensorDict.load_memmap(tmp_path, mode=mode)
+            with pytest.raises(RuntimeError, match=msg):
+                td.clone().load_memmap_(tmp_path, mode=mode)
+            assert os.path.getsize(tmp_path / leaf) == size
+
+    @pytest.mark.parametrize("mode", [None, "r", "r+"])
+    def test_missing_nested_shape_file_raises(self, tmp_path, mode):
+        # #3597: the load created the missing file and returned wrong values
+        td = TensorDict(n=torch.nested.nested_tensor([torch.ones(3), torch.ones(5)]))
+        td.memmap(tmp_path)
+        os.remove(tmp_path / "n.shape.memmap")
+        with pytest.raises(RuntimeError, match="open file"):
+            TensorDict.load_memmap(tmp_path, mode=mode)
+        assert not os.path.exists(tmp_path / "n.shape.memmap")
+
+    @pytest.mark.parametrize(
+        "shape",
+        [
+            torch.tensor([3, 5]),
+            torch.tensor([[3], [5]], dtype=torch.int32),
+            torch.tensor([[2**32], [4]]),
+        ],
+    )
+    def test_invalid_nested_shape_keeps_file(self, tmp_path, shape):
+        # a shape that torch refuses raises before the file is created. torch
+        # cuts the offset of the second row of the last one to 0
+        with pytest.raises((IndexError, RuntimeError)):
+            MemoryMappedTensor.from_filename(tmp_path / "f", torch.float32, shape)
+        assert not os.path.exists(tmp_path / "f")
+
+    @pytest.mark.parametrize("mode", [None, "r", "r+"])
     def test_intact_save_loads(self, tmp_path, mode):
         # #3597: the size check passes for an intact save, and for a file
         # longer than meta.json says.

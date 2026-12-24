@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import functools
 import io
-import math
 import os
 import posixpath
 import shutil
@@ -861,26 +860,7 @@ def _memmap_tensor_from_path(
     """
     if isinstance(path, _ArchivePath):
         return path.reader.leaf_tensor(path.at, dtype, shape)
-    if (
-        mode in (None, "r+")
-        and size is not None
-        and not isinstance(shape, torch.Tensor)
-    ):
-        # A shared mapping extends a short file with zeros (#3597): raise the
-        # error that the mapping of a read-only file raises, and leave the
-        # file alone. A missing or read-only file keeps the errors of
-        # from_filename. Nested tensors (whose shape is a tensor) and callers
-        # that do not pass the size are not checked: for them the check would
-        # cost more than the stat that the load already makes.
-        needed = math.prod(shape) * dtype.itemsize
-        if size < needed and os.access(path, os.W_OK):
-            raise RuntimeError(
-                f"file <{path}> size <{size}> is smaller than the required "
-                f"mapping size <{needed}>"
-            )
-    return MemoryMappedTensor.from_filename(
-        filename=str(path), dtype=dtype, shape=shape, mode=mode
-    )
+    return MemoryMappedTensor._map_file(str(path), dtype, shape, mode=mode, size=size)
 
 
 def _check_archive_target(archive_path: Path, existsok: bool) -> None:
