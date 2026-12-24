@@ -4750,7 +4750,10 @@ class TestLazyStackedTensorDict:
         ]
         for td in tds:
             td.empty(recurse=True)  # warm up caches
-        gc.collect()
+        # freeing what earlier tests left, such as compiled graphs, can leave
+        # more garbage
+        while gc.collect():
+            pass
         gc.disable()
         try:
             for td in tds:
