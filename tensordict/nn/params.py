@@ -738,9 +738,7 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
                 def convert(x):
                     nonlocal has_tensorclass, view_memmap
                     cls = type(x)
-                    if cls is Parameter:
-                        return x
-                    if cls is not Tensor:
+                    if cls is not Parameter and cls is not Tensor:
                         if cls is MemoryMappedTensor:
                             if view_memmap is None and _is_plain_float(x):
                                 # nn.Parameter rejects a MemoryMappedTensor: use
