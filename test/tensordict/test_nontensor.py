@@ -10,6 +10,7 @@ import ctypes
 import faulthandler
 import importlib.util
 import io
+import itertools
 import math
 import operator
 import os
@@ -27,6 +28,7 @@ from copy import copy as shallow_copy, deepcopy
 from dataclasses import dataclass
 from multiprocessing.managers import BaseProxy
 from multiprocessing.sharedctypes import SynchronizedBase
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -3844,6 +3846,278 @@ class TestNonTensorData:
         parent.lock_()
         with pytest.raises(RuntimeError, match="Cannot unlock"):
             parent.share_memory_()
+
+    @staticmethod
+    def _non_tensor_td(strategy=None, tmpdir=None):
+        class WithField(TensorClass):
+            x: torch.Tensor
+            name: str
+
+        def entries():
+            return {
+                "x": torch.arange(4.0),
+                "name": "abc",
+                "num": NonTensorData(0.5, batch_size=[4]),
+                "flag": NonTensorData(True, batch_size=[4]),
+                "stack": NonTensorStack("a", "b", "c", "d"),
+                "meta": MetaData("abc", batch_size=[4]),
+                "typed": MetaData[int](3, batch_size=[4]),
+                "tc": WithField(x=torch.arange(4.0), name="abc", batch_size=[4]),
+            }
+
+        td = TensorDict(
+            {**entries(), "nested": TensorDict(entries(), batch_size=[4])},
+            batch_size=[4],
+        )
+        if strategy == "shared":
+            td.share_memory_()
+        elif strategy == "memmap":
+            td.memmap_(tmpdir, share_non_tensor=True)
+        return td
+
+    @pytest.mark.parametrize("strategy", ["shared", "memmap"])
+    @pytest.mark.parametrize(
+        "op",
+        [
+            lambda td: td[torch.tensor([1, 0])],
+            lambda td: td[[1, 0]],
+            lambda td: td[torch.tensor([True, False, True, False])],
+            lambda td: td[1],
+            lambda td: td[0:2],
+            lambda td: td[2:],
+            lambda td: td.reshape(2, 2),
+            lambda td: td.view(2, 2),
+            lambda td: td.contiguous(),
+            lambda td: td.gather(0, torch.tensor([1, 0])),
+            lambda td: td.masked_select(torch.tensor([True, False, True, False])),
+            lambda td: td.repeat(2),
+            lambda td: td.expand(2, 4),
+            lambda td: td[None].flatten(0, 1),
+            lambda td: torch.cat([td, td]),
+            lambda td: td.copy(),
+            lambda td: td.clone(),
+            deepcopy,
+            lambda td: td.exclude("x"),
+            lambda td: torch.utils._pytree.tree_map(lambda x: x, td),
+            lambda td: pickle.loads(pickle.dumps(td.select("name", "num")[2:])),
+        ],
+        ids=[
+            "tensor_index",
+            "list_index",
+            "mask_index",
+            "int_index",
+            "slice_index",
+            "offset_slice_index",
+            "reshape",
+            "view",
+            "contiguous",
+            "gather",
+            "masked_select",
+            "repeat",
+            "expand",
+            "flatten",
+            "cat",
+            "copy",
+            "clone",
+            "deepcopy",
+            "exclude",
+            "tree_map",
+            "pickle",
+        ],
+    )
+    def test_shared_values_in_results(self, op, strategy, tmpdir):
+        # #4039: the result held the multiprocessing object that stores the value
+        td = self._non_tensor_td(strategy, tmpdir)
+        result = op(td).to_dict(convert_tensors=True)
+        assert result == op(self._non_tensor_td()).to_dict(convert_tensors=True)
+
+    @pytest.mark.parametrize("strategy", ["shared", "memmap"])
+    def test_shared_values_results_that_share(self, strategy, tmpdir):
+        # #4039: a copy has a value of its own. The results that read right
+        # before still see the updates of the shared value
+        td = self._non_tensor_td(strategy, tmpdir)
+        view = td[:2]
+        copies = [td[torch.tensor([1, 0])], td.contiguous(), td.clone()]
+        td.get("name").update_(NonTensorData("new", batch_size=[4]))
+        td.get("num").update_(NonTensorData(1.5, batch_size=[4]))
+        assert view["name"] == "new"
+        assert view["num"] == 1.5
+        assert [copy["name"] for copy in copies] == ["abc"] * 3
+        assert [copy["num"] for copy in copies] == [0.5] * 3
+        # sharing a copy does not tie it to the source again
+        copies[0].share_memory_()
+        copies[0].get("name").update_(NonTensorData("other", batch_size=[2]))
+        assert copies[0]["name"] == "other"
+        assert td["name"] == "new"
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            NonTensorData("abc", batch_size=[2]),
+            NonTensorData("abc", batch_size=[2], _metadata={"k": 1}),
+            MetaData("abc", batch_size=[2]),
+            MetaData[str]("abc", batch_size=[2]),
+        ],
+        ids=["non_tensor", "with_metadata", "metadata", "typed_metadata"],
+    )
+    def test_shared_values_shallow_copy(self, entry):
+        # #4039: a shallow copy reads and writes the shared value. That of a
+        # MetaData[T] raised a TypeError
+        td = TensorDict(s=entry.clone(), batch_size=[2]).share_memory_()
+        copy = td.copy()
+        assert type(copy.get("s")) is type(entry)
+        assert copy["s"] == "abc"
+        copy.get("s").update_(NonTensorData("new", batch_size=[2]))
+        assert td["s"] == copy["s"] == "new"
+
+    def test_shared_value_of_user(self):
+        # #4039, #3529: a multiprocessing object that the user stored in an entry
+        # that is not shared is the value: the results hold that object
+        value = mp.Value("i", 3)
+        td = TensorDict(v=NonTensorData(value, batch_size=[4]), batch_size=[4])
+        assert td[torch.tensor([1, 0])]["v"] is value
+        assert td[2:]["v"] is value
+        assert td.reshape(2, 2)["v"] is value
+        assert td.copy()["v"] is value
+
+    def test_shared_array_of_user(self):
+        # #4039: an array of numbers is no string. To read it raised a TypeError
+        value = mp.Array("i", [1, 2])
+        td = TensorDict(v=NonTensorData(value, batch_size=[4]), batch_size=[4])
+        td.share_memory_()
+        assert td["v"] is value
+        assert td[torch.tensor([1, 0])]["v"] is value
+
+    def test_shared_load_own_state_dict(self):
+        # #4039: the state dict still holds the shared objects, which load into
+        # the entries of a shared tensordict
+        td = TensorDict(x=torch.zeros(2), s="abc").share_memory_()
+        td.load_state_dict(td.state_dict())
+        assert td["s"] == "abc"
+        td.update_({"s": "new"})
+        assert td["s"] == "new"
+
+    @pytest.mark.parametrize("value", ["abc", 3, float("nan")], ids=str)
+    def test_shared_metadata_setitem_warning(self, value):
+        # #4039: the value of a result is compared with the shared one
+        td = TensorDict(
+            x=torch.arange(4), m=MetaData(value, batch_size=[4]), batch_size=[4]
+        ).share_memory_()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            td[:2] = td[2:]
+            td[torch.tensor([2, 3])] = td[torch.tensor([1, 0])]
+        assert td["x"].tolist() == [2, 3, 3, 2]
+        other = TensorDict(x=torch.zeros(2, dtype=torch.long), m=MetaData("b"))
+        other.batch_size = [2]
+        with pytest.warns(UserWarning, match="may or may not be equal"):
+            td[:2] = other
+
+    def test_shared_string_read_ends(self, monkeypatch):
+        # #4039: next to a process that writes a long string without a pause, two
+        # reads may never agree
+        td = TensorDict(x=torch.arange(2), s="abc", batch_size=[2]).share_memory_()
+        reads = itertools.count()
+        monkeypatch.setattr(
+            td.get("s")._non_tensordict["data"],
+            "get_obj",
+            lambda: SimpleNamespace(value=str(next(reads)).encode()),
+        )
+        assert td[torch.tensor([1, 0])]["s"].isdigit()
+
+    @pytest.mark.parametrize("value", [{"a": 1}, [1, 2]], ids=["dict", "list"])
+    def test_shared_dict_or_list_index(self, value, monkeypatch):
+        # #4039: a dict or a list is in the manager process: an operation that
+        # does not read it makes no round trip there
+        td = TensorDict(x=torch.arange(4), v=NonTensorData(value, batch_size=[4]))
+        td.batch_size = [4]
+        td.share_memory_()
+
+        def no_call(*args, **kwargs):
+            raise AssertionError("a call to the manager process")
+
+        monkeypatch.setattr(BaseProxy, "_callmethod", no_call)
+        assert td[torch.tensor([1, 0])]["x"].tolist() == [1, 0]
+        assert td[2:]["x"].tolist() == [2, 3]
+        assert td.reshape(2, 2)["x"].tolist() == [[0, 1], [2, 3]]
+
+    def test_shared_string_writes(self):
+        # #4039: a shared string reads as it was written, up to the first NUL
+        values = ["a" * 100, "", "\u00e9" * 50, "ab\0c", "a" + "\u20ac" * 33, "b"]
+        td = TensorDict(s="").share_memory_()
+        for value in values:
+            td.update_({"s": value})
+            assert td["s"] == value.partition("\0")[0]
+
+    def test_shared_array_of_user_plain_lock(self):
+        # #4039: a write takes the lock of the entry once, as another take of a
+        # plain Lock never returns
+        value = mp.Array("c", b"abc" + bytes(5), lock=mp.Lock())
+        td = TensorDict(v=NonTensorData(value, batch_size=[4]), batch_size=[4])
+        td.share_memory_()
+        writer = threading.Thread(target=td.update_, args=({"v": "new"},), daemon=True)
+        writer.start()
+        writer.join(60)
+        assert not writer.is_alive()
+        assert td["v"] == "new"
+        assert td[torch.tensor([1, 0])]["v"] == "new"
+
+    @pytest.mark.parametrize("value", ["abc", 3], ids=["str", "int"])
+    def test_shared_values_in_results_lock_held(self, value):
+        # #4039: a process that was killed can hold the lock of an entry forever.
+        # An operation that copies the entry does not wait for it
+        td = TensorDict(x=torch.arange(4), v=NonTensorData(value, batch_size=[4]))
+        td.batch_size = [4]
+        td.share_memory_()
+        lock = td.get("v")._non_tensordict["data"].get_lock()
+        results = []
+
+        def read():
+            results.append(td[torch.tensor([1, 0])]["v"])
+            results.append(td.reshape(2, 2)["v"])
+
+        with lock:
+            reader = threading.Thread(target=read, daemon=True)
+            reader.start()
+            reader.join(60)
+        assert results == [value, value]
+
+    def test_shared_object_of_user_kept_in_results(self):
+        # #4039: an object of the user stays in the results if it is the value of
+        # a MetaData[T], or if its bytes are not a string
+        number, not_utf8 = mp.Value("i", 3), mp.Array("c", b"\xff\xfe")
+        td = TensorDict(
+            number=MetaData[type(number)](number, batch_size=[4]),
+            not_utf8=NonTensorData(not_utf8, batch_size=[4]),
+            batch_size=[4],
+        ).share_memory_()
+        for result in (td[torch.tensor([1, 0])], td[2:], td.reshape(2, 2)):
+            assert result["number"] is number
+            assert result["not_utf8"] is not_utf8
+        assert td.copy()["number"] == 3
+
+    def test_shared_string_read_during_write(self):
+        # #4039: a read between two bytes of a write gave a mix of the two strings,
+        # or a UnicodeDecodeError
+        values = ["\u00e9" * 40, "a" + "\u00e9" * 40]
+        td = TensorDict(s=values[0], batch_size=[4]).share_memory_()
+        index = torch.tensor([1, 0])
+
+        def write():
+            for i in range(200):
+                td.get("s").update_(NonTensorData(values[i % 2], batch_size=[4]))
+
+        interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        try:
+            with ThreadPoolExecutor(1) as executor:
+                future = executor.submit(write)
+                while not future.done():
+                    assert td["s"] in values
+                    assert td[index]["s"] in values
+                future.result()
+        finally:
+            sys.setswitchinterval(interval)
 
     @pytest.mark.parametrize("strategy", ["shared", "memmap"])
     @pytest.mark.parametrize(

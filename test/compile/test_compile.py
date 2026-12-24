@@ -357,6 +357,17 @@ def test_nontensor_stack_data_other_values():
     assert graphs[1] == 2 * graphs[0]
 
 
+def test_index_shared_non_tensor_data():
+    # #4039: a string in shared memory adds no graph break to an index
+    def fn(td):
+        return td[torch.tensor([1, 0])]["a"] + 1, td.reshape(2, 1)["a"] + 1
+
+    td = TensorDict(a=torch.arange(2), s="text", batch_size=[2]).share_memory_()
+    indexed, reshaped = torch.compile(fn, backend="eager", fullgraph=True)(td)
+    assert indexed.tolist() == [2, 1]
+    assert reshaped.tolist() == [[1], [2]]
+
+
 def test_where_non_tensor_data():
     # With equal values, NonTensorData.where does not read the condition, and
     # compiles without a graph break. With differing values, it reads the

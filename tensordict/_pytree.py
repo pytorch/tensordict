@@ -99,11 +99,12 @@ def _pytree_non_tensor_data(d: TensorDictBase) -> dict | tuple:
         # The fields held outside the TensorDict of the tensorclass. A dict:
         # the fields of a NonTensorData rebuilt by set_non_tensor are in
         # another order than those of the original entry.
-        non_tensor = dict(d._non_tensordict)
-        if not type(d)._is_non_tensor:
-            # tensorclass imports this module
-            from tensordict.tensorclass import _none_fields
+        # tensorclass imports this module
+        from tensordict.tensorclass import _none_fields, _own_shared_value
 
+        non_tensor = dict(d._non_tensordict)
+        _own_shared_value(d, non_tensor)
+        if not type(d)._is_non_tensor:
             # A None field is a missing key
             non_tensor.update(dict.fromkeys(_none_fields(d)))
         return non_tensor
