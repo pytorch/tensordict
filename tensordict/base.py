@@ -2676,10 +2676,11 @@ def _index_leaves(td, index, batch_size):
         elif cls is _TENSORDICT_TYPE:
             source[key] = _index_leaves(item, index, batch_size)
         elif _is_tensorclass(cls):
+            from tensordict.tensorclass import _from_tensordict_with_copy
+
             # the non-tensor data and the non-tensor fields are kept
-            source[key] = cls._from_tensordict(
-                tensordict=_index_leaves(item._tensordict, index, batch_size),
-                non_tensordict=dict(item._non_tensordict),
+            source[key] = _from_tensordict_with_copy(
+                item, _index_leaves(item._tensordict, index, batch_size)
             )
         else:
             raise IndexError

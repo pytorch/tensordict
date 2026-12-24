@@ -2165,11 +2165,33 @@ def _extend(self, tensordict: list[TensorDictBase] | TensorDictBase) -> None:
     self._tensordict.extend(tensordict)
 
 
+def _own_shared_value(tc, non_tensordict: dict[str, Any], result=None) -> None:
+    # non_tensordict is a copy of tc._non_tensordict, for a tensorclass that wraps
+    # the tensordict result (None if it wraps none yet). A shared NonTensorData
+    # stores its value in a multiprocessing object, which its data getter unwraps
+    # while its TensorDict is marked as shared or memory-mapped: without the mark,
+    # the copy takes the value (#4039). A dict or list stays in its proxy: to read
+    # it takes a round trip to the manager process. Dynamo cannot trace the read.
+    if not is_dynamo_compiling() and type(tc)._is_non_tensor:
+        td = tc._tensordict
+        if (td._is_shared or td._is_memmap) and not (
+            result is not None and (result._is_shared or result._is_memmap)
+        ):
+            data = non_tensordict["data"]
+            if isinstance(data, _SHARED_SCALAR_TYPES):
+                value = _shared_scalar_value(data)
+                # a MetaData[T] can hold such an object of the user as its value
+                if isinstance(value, getattr(type(tc), "_data_type", object)):
+                    non_tensordict["data"] = value
+
+
 def _from_tensordict_with_copy(tc, tensordict):
     # creates a new tensorclass with the same type as tc, and a copy of the
     # non_tensordict data
+    non_tensordict = dict(tc._non_tensordict)
+    _own_shared_value(tc, non_tensordict, tensordict)
     return type(tc)._from_tensordict(
-        tensordict=tensordict, non_tensordict=dict(tc._non_tensordict)
+        tensordict=tensordict, non_tensordict=non_tensordict
     )
 
 
@@ -4305,6 +4327,7 @@ def _wrap_td_method(
             else:
                 non_tensordict = self._non_tensordict
             non_tensordict = dict(non_tensordict)
+            _own_shared_value(self, non_tensordict, result)
             if copy_non_tensor and non_tensordict:
                 # use tree_map to copy
                 non_tensordict = tree_map(_identity, non_tensordict)
@@ -4453,7 +4476,7 @@ def _wrap_method(self, attr, func, nowarn=False):
                     res, {k: None for k in self._non_tensordict}
                 )
             # create a new tensorclass from res and copy the metadata from self
-            return type(self)._from_tensordict(res, dict(self._non_tensordict))
+            return _from_tensordict_with_copy(self, res)
         return res
 
     return wrapped_func
@@ -5488,6 +5511,7 @@ def _tc_select(
     if result is td:
         return self
     non_tensordict = dict(self._non_tensordict)
+    _own_shared_value(self, non_tensordict, result)
     return type(self)._from_tensordict(result, non_tensordict, safe=False)
 
 
@@ -6228,6 +6252,7 @@ def _state_dict(
     _non_tensordict = super(type(self), self).__getattribute__("_non_tensordict")
 
     non_tensor = dict(_non_tensordict)
+    _own_shared_value(self, non_tensor)
     if not type(self)._is_non_tensor:
         non_tensor.update(dict.fromkeys(_none_fields(self)))
     dotted = False
@@ -7766,17 +7791,23 @@ class NonTensorDataBase(TensorClass):
         elif not recurse and all(map(tree_is_leaf, non_tensordict.values())):
             # TensorClass._clone would copy the values with tree_map, which
             # returns pytree leaves unchanged: skip it.
-            result = self._from_tensordict(
-                td._clone(recurse=False),
-                dict(non_tensordict),
-                safe=False,
-            )
+            inner = td._clone(recurse=False)
+            if td._is_shared and not isinstance(
+                non_tensordict["data"], getattr(type(self), "_data_type", object)
+            ):
+                # before MetaData[T] checks the type of the value that it reads
+                inner._is_shared = True
+            result = self._from_tensordict(inner, dict(non_tensordict), safe=False)
         else:
             result = TensorClass._clone(self, recurse)
         if not recurse and td._is_shared:
             # The shallow copy holds the same shared wrapper: mark it shared so
             # that reads unwrap the value and in-place updates write through it.
             result._tensordict._is_shared = True
+            data = non_tensordict["data"]
+            if tree_is_leaf(data):
+                # TensorClass._clone has put the value in place of the wrapper
+                result._non_tensordict["data"] = data
         elif not recurse and td._is_memmap:
             # memmap_(share_non_tensor=True) wraps the value, and the copy is
             # not memory-mapped: give it the value.
@@ -9728,21 +9759,44 @@ def _warn_if_int_wraps(val: int) -> None:
         )
 
 
+# What _share_memory_nontensor stores a bool, int, float or str in
+_SHARED_SCALAR_TYPES = (
+    multiprocessing.sharedctypes.Synchronized,
+    multiprocessing.sharedctypes.SynchronizedString,
+)
+
+
 def _from_shared_nontensor(nontensor):
     if isinstance(nontensor, multiprocessing.sharedctypes.Synchronized):
         return nontensor.value
+    if isinstance(nontensor, multiprocessing.sharedctypes.SynchronizedString):
+        # the bytes up to the first NUL, read under one lock
+        return nontensor.value.decode("utf-8")
     if isinstance(nontensor, multiprocessing.managers.ListProxy):
         return list(nontensor)
     if isinstance(nontensor, multiprocessing.managers.DictProxy):
         return dict(nontensor)
-    if isinstance(nontensor, multiprocessing.sharedctypes.SynchronizedArray):
-        byte_list = []
-        for byte in nontensor:
-            if byte == b"\x00":
-                break
-            byte_list.append(byte)
-        return b"".join(byte_list).decode("utf-8")
     return nontensor
+
+
+def _shared_scalar_value(nontensor):
+    """The value of ``nontensor``, one of ``_SHARED_SCALAR_TYPES``, read without its lock.
+
+    A process that is killed while it holds the lock never releases it. Returns
+    ``nontensor`` itself if its bytes are not a string.
+    """
+    value = nontensor.get_obj().value
+    if isinstance(nontensor, multiprocessing.sharedctypes.Synchronized):
+        # a number is read in one step
+        return value
+    # A write can be half done: read until two reads agree
+    last = None
+    while value != last:
+        value, last = nontensor.get_obj().value, value
+    try:
+        return value.decode("utf-8")
+    except UnicodeDecodeError:
+        return nontensor
 
 
 def _update_shared_nontensor(nontensor, val):
@@ -9761,7 +9815,7 @@ def _update_shared_nontensor(nontensor, val):
         elif isinstance(obj, ctypes.c_longlong) and isinstance(val, int):
             _warn_if_int_wraps(val)
         nontensor.value = val
-    elif isinstance(nontensor, multiprocessing.sharedctypes.SynchronizedArray):
+    elif isinstance(nontensor, multiprocessing.sharedctypes.SynchronizedString):
         val = val.encode("utf-8")
         if len(val) > len(nontensor):
             # The array has a fixed size. Cut on a character boundary so that
@@ -9773,15 +9827,8 @@ def _update_shared_nontensor(nontensor, val):
                 f"the new {n_bytes}-byte value was cut to its first {len(val)} bytes.",
                 UserWarning,
             )
-        for i, byte in enumerate(nontensor):
-            if i < len(val):
-                v = val[i]
-                nontensor[i] = v
-            elif byte == b"\x00":
-                break
-            else:
-                nontensor[i] = b"\x00"
-        # nontensor[0] = val.encode("utf-8")
+        # In one step: a read between two bytes could end in a part of a character
+        nontensor.value = val
     else:
         raise NotImplementedError(
             f"Updating {type(nontensor).__name__} within a shared/memmaped structure is not supported."
@@ -9813,7 +9860,7 @@ def _shared_nontensor_value(nontensor, val):
                 float(val)
             else:
                 operator.index(val)
-        elif isinstance(nontensor, multiprocessing.sharedctypes.SynchronizedArray):
+        elif isinstance(nontensor, multiprocessing.sharedctypes.SynchronizedString):
             if not isinstance(val, str):
                 return NO_DEFAULT
         else:
