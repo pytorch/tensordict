@@ -1411,6 +1411,8 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
     # Override: locks _param_td only if it is not locked already.
     def _propagate_lock(self, _lock_parents_weakrefs=None, *, is_compiling):
         """Registers the parent tensordict that handles the lock."""
+        if not is_compiling:
+            self._erase_late_cache()
         self._is_locked = True
         if not is_compiling:
             if _lock_parents_weakrefs is None:
@@ -1639,10 +1641,12 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
             return
         if is_leaf is None:
             is_leaf = _default_is_leaf
-        # a field of a tensorclass can hide the method
-        values = self._param_td.values
-        if not callable(values):
-            values = _td_method(self._param_td, "values")
+        # a field of a tensorclass can hide the method, and can hold a callable
+        td = self._param_td
+        if callable(getattr(type(td), "values", None)):
+            values = td.values
+        else:
+            values = _td_method(td, "values")
         for v in values(include_nested, leaves_only, sort=sort):
             if not is_leaf(type(v)):
                 yield v

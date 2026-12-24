@@ -5722,6 +5722,14 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     # reading it slows down the next use of the view
                     object.__setattr__(view, "_cache", None)
 
+    def _erase_late_cache(self) -> None:
+        # Called before the lock flag is set. A read in another thread that found
+        # the lock can cache its result while or after unlock_() erases the cache,
+        # and the new lock would make that result valid again. A tensordict that
+        # is still locked keeps its cache: nothing could write to it
+        if (self._cache is not None or self._cache_views) and not self.is_locked:
+            self._erase_cache()
+
     def _erase_cache_and_parents(self) -> None:
         """Erases the lock cache of this tensordict and of the locked tensordicts that hold it.
 
@@ -8998,8 +9006,12 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             if members is not None:
                 for td in members:
                     _check_member_as_lists(td, is_leaf)
-                    # a field of a tensorclass can hide the method (#3694)
-                    if type(td) is _TENSORDICT_TYPE or callable(td.values):
+                    # a field of a tensorclass can hide the method (#3694), and
+                    # can hold a callable: ask the class
+                    cls = type(td)
+                    if cls is _TENSORDICT_TYPE or callable(
+                        getattr(cls, "values", None)
+                    ):
                         values = td.values(
                             include_nested=include_nested,
                             leaves_only=leaves_only,
@@ -9034,8 +9046,10 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     if include_nested and _is_tensor_collection(cls):
                         # Don't recurse into pass-through values (e.g., UnbatchedTensor)
                         if not _pass_through(val):
-                            # a field of a tensorclass can hide the method (#3694)
-                            if cls is _TENSORDICT_TYPE or callable(val.values):
+                            # as above
+                            if cls is _TENSORDICT_TYPE or callable(
+                                getattr(cls, "values", None)
+                            ):
                                 sub_values = val.values(
                                     include_nested=include_nested,
                                     leaves_only=leaves_only,
@@ -13062,6 +13076,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         yet to ``_lock_parents_weakrefs`` (which ``unlock_`` checks) and builds
         the locked schema. Returns ``None``.
         """
+        if not is_compiling:
+            self._erase_late_cache()
         self._is_locked = True
         if lock_parents_weakrefs is not None:
             if not is_compiling:

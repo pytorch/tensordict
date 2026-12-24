@@ -226,6 +226,7 @@ def _propagate_lock_dense(td, lock_parents_weakrefs):
     ``_propagate_lock``, in the order of the entries and with the same list
     of parent weakrefs.
     """
+    td._erase_late_cache()
     td._is_locked = True
     td_dict = td.__dict__
     if lock_parents_weakrefs is None:
@@ -1084,8 +1085,8 @@ class TensorDict(TensorDictBase):
                 else _jagged_split(v, [end - start for start, end in segments])
                 if dim == 0 and getattr(v, "layout", None) is torch.jagged
                 else v.chunk(chunks, dim)
-                if isinstance(v, Tensor) or callable(v.chunk)
-                # a field of a shadow tensorclass hides the method (#3694)
+                if isinstance(v, Tensor)
+                # a field of a tensorclass can hide the method (#3694)
                 else _td_method(v, "chunk")(chunks, dim)
             )
             for k, v in self.items()
@@ -2493,6 +2494,7 @@ class TensorDict(TensorDictBase):
             if save is not None:
                 # #3909: the threads insert the leaves in the order they finish
                 save.key_orders.append((dest, list(self.keys())))
+        dest._erase_late_cache()
         dest._is_locked = True
         dest._memmap_prefix = prefix
         return dest

@@ -264,9 +264,10 @@ def _leaves_in_order(
     td: TensorCollection, sorted: bool | list[NestedKey] | None
 ) -> list:
     """The leaves of ``td`` in the order that the ``sorted`` argument of ``cat_from_tensordict`` and ``stack_from_tensordict`` gives."""
-    values = td.values
-    if not callable(values):
-        # a field of a tensorclass hides the method
+    # a field of a tensorclass can hide the method, and can hold a callable
+    if callable(getattr(type(td), "values", None)):
+        values = td.values
+    else:
         values = _td_method(td, "values")
     if sorted in (None, False):
         return list(values(True, True))

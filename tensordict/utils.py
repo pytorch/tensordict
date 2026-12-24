@@ -1526,9 +1526,10 @@ def _parse_to(*args, **kwargs):
         if device is not None and device != other.device:
             raise ValueError("other and device cannot be both passed")
         device = other.device
-        values = other.values
-        if not callable(values):
-            # a field of a tensorclass hides the method
+        # a field of a tensorclass can hide the method, and can hold a callable
+        if callable(getattr(type(other), "values", None)):
+            values = other.values
+        else:
             from tensordict._archive import _td_method
 
             values = _td_method(other, "values")
@@ -3045,9 +3046,10 @@ def _set_max_batch_size(
     """Updates a tensordict with its maximum batch size."""
     from tensordict.base import _is_tensor_collection, _td_method
 
-    values = source.values
-    if not callable(values):
-        # a field of a tensorclass hides the method
+    # a field of a tensorclass can hide the method, and can hold a callable
+    if callable(getattr(type(source), "values", None)):
+        values = source.values
+    else:
         values = _td_method(source, "values")
     tensor_data = [
         val
