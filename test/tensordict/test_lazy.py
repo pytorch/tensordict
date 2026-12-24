@@ -10990,6 +10990,22 @@ class TestLazyStackedTensorDict:
             getattr(td, op)(source)
         assert (td["a"] == 0).all()
 
+    @pytest.mark.parametrize("op", ["update_", "copy_"])
+    def test_update__lookup_through_tensor_named_as_index(self, op):
+        # #4091: only one member of the source holds ("0", "x"), and its lookup
+        # for member 1 of self goes through the tensor "1", which raises
+        def member(**nested):
+            return TensorDict({"1": torch.ones(3), **nested})
+
+        zero = {"0": TensorDict(x=torch.ones(()))}
+        td = TensorDict(a=torch.zeros(2), batch_size=[2])
+        td["n"] = lazy_stack([member(**zero), member(**zero)])
+        source = TensorDict(a=torch.ones(2), b=torch.ones(2), batch_size=[2])
+        source["n"] = lazy_stack([member(**zero), member()])
+        with pytest.raises(ValueError, match="'1' is a Tensor, not a tensordict"):
+            getattr(td, op)(source)
+        assert (td["a"] == 0).all()
+
     @pytest.mark.parametrize("stack_dim", [0, 1])
     @pytest.mark.parametrize("kind", ["dense", "h5", "holds_h5", "lazy"])
     @pytest.mark.parametrize("kind_rejects", [False, True])

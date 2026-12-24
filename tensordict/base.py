@@ -3342,21 +3342,31 @@ def _names_for_node(
     ``td["n"]`` is a lazy stack, its member ``0`` faces the same member of
     ``source["n"]`` if that is stacked alike, else ``source["n"]`` as a whole.
     """
-    for part in path:
+    for level, part in enumerate(path, 1):
         if type(td) is not _TENSORDICT_TYPE:
             td = _unwrap(td)
             members = td._members_as_lists()
             if members is not None:
-                node = _unwrap(source)
-                twins = node._members_as_lists()
+                dim, td = td.stack_dim, members[int(part)]
+                source = _unwrap(source)
+                nodes = source._members_as_lists()
                 if (
-                    twins is not None
-                    and len(twins) == len(members)
-                    and node.stack_dim == td.stack_dim
+                    nodes is not None
+                    and len(nodes) == len(members)
+                    and source.stack_dim == dim
                 ):
-                    source = twins[int(part)]
-                td = members[int(part)]
-                continue
+                    source = nodes[int(part)]
+                else:
+                    nodes = (source,)
+                if part not in source.keys():
+                    continue
+                # An entry is named as the member is: a lookup can read it, and
+                # raise. Leave out only the names that no member holds.
+                names = set()
+                for node in (*nodes, source._get_str(part, None)):
+                    if _is_tensor_collection(type(node)):
+                        names.update(_names_for_node(td, node, path[level:]) or ())
+                return names
         if type(source) is _TENSORDICT_TYPE:
             source = source._tensordict.get(part)
         else:
