@@ -4,10 +4,13 @@
 # LICENSE file in the root directory of this source tree.
 import argparse
 import contextlib
+import copy
 import dataclasses
+import gc
 import importlib.util
 import inspect
 import io
+import pickle
 import platform
 import re
 import sys
@@ -123,6 +126,38 @@ def test_cudagraph_module_is_released_without_gc(is_tensordict_module):
     wrapper_ref = weakref.ref(wrapper)
     del wrapper
     assert wrapper_ref() is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="cuda required")
+@pytest.mark.parametrize("is_tensordict_module", [False, True])
+def test_cudagraph_capture_with_old_graph_in_cycle(is_tensordict_module):
+    # The garbage collector could free an older graph during a capture, which then
+    # raised (pytorch/pytorch#199117)
+    old = []
+
+    def func(x):
+        if torch.cuda.is_current_stream_capturing():
+            old.clear()
+            if gc.isenabled():
+                gc.collect()  # Python does this by itself from time to time
+        return x + 1
+
+    module = func
+    if is_tensordict_module:
+        module = TensorDictModule(func, in_keys=["x"], out_keys=["y"])
+    for _ in range(2):
+        graphed = CudaGraphModule(module)
+        graphed.cycle = graphed
+        for i in range(4):
+            x = torch.full((3,), float(i), device="cuda")
+            y = graphed(x=x)
+            assert y.tolist() == [i + 1.0] * 3
+            assert gc.isenabled()
+        old.append(graphed)
+    # not during a capture in a later test
+    del graphed
+    old.clear()
+    gc.collect()
 
 
 @pytest.fixture(autouse=True)
@@ -4845,6 +4880,52 @@ class TestONNXExport:
         )
 
 
+class _ScaledCudaGraph(CudaGraphModule):
+    # Another constructor signature than CudaGraphModule's (pytorch/tensordict#4028)
+    def __init__(self, scale: float, module: Callable):
+        super().__init__(module, warmup=3)
+        self.scale = scale
+
+    def __call__(self, *args, **kwargs):
+        return super().__call__(*args, **kwargs) * self.scale
+
+
+class _OwnInitCudaGraph(CudaGraphModule):
+    # Never runs the constructor of CudaGraphModule (pytorch/tensordict#4028)
+    def __init__(self, module: Callable):
+        self.module = module
+
+    def __call__(self, x):
+        return self.module(x)
+
+
+class _OwnSetstateCudaGraph(CudaGraphModule):
+    # Does not call __setstate__ of CudaGraphModule (pytorch/tensordict#4028)
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+
+
+class _SlotsCudaGraph(CudaGraphModule):
+    # Holds an attribute outside of __dict__ (pytorch/tensordict#4028)
+    __slots__ = ("tag",)
+
+
+class _ForwardingModule(torch.nn.Module):
+    # Reads the attributes that it lacks from an inner module (pytorch/tensordict#4028)
+    def __init__(self, inner: torch.nn.Module):
+        super().__init__()
+        self.inner = inner
+
+    def __getattr__(self, name):
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            return getattr(self.inner, name)
+
+    def forward(self, x):
+        return self.inner(x)
+
+
 @pytest.mark.parametrize("compiled", [False, True])
 class TestCudaGraphs:
     @pytest.fixture(scope="class", autouse=True)
@@ -5366,6 +5447,234 @@ class TestCudaGraphs:
         y1 = linear(x)
         y2 = linear2(x)
         torch.testing.assert_close(y1, y2)
+
+    @staticmethod
+    def _make_ones_linear(is_tensordict_module):
+        linear = torch.nn.Linear(3, 1, bias=False)
+        torch.nn.init.ones_(linear.weight)
+        linear.requires_grad_(False)
+        if is_tensordict_module:
+            return TensorDictModule(linear, in_keys=["x"], out_keys=["y"])
+        return linear
+
+    @staticmethod
+    def _check_scale(graphed, scale, n_calls=5):
+        # The output is ``scale`` times the sum of the input, for tensors and
+        # for a tensordict, in the warmup calls, the capture, and the replays.
+        for i in range(n_calls):
+            x = torch.full((2, 3), float(i + 1))
+            if graphed.in_keys is None:
+                y = graphed(x)
+            else:
+                # No batch size, as in the keyword call: a graph has only one
+                y = graphed(TensorDict(x=x))["y"]
+                torch.testing.assert_close(graphed(x=x), y)
+            torch.testing.assert_close(y, torch.full((2, 1), 3.0 * scale * (i + 1)))
+
+    # Before the first call, during the warmup, and after the capture
+    @pytest.mark.parametrize("n_calls", [0, 1, 4])
+    @pytest.mark.parametrize("is_tensordict_module", [False, True])
+    def test_deepcopy(self, compiled, is_tensordict_module, n_calls):
+        # pytorch/tensordict#4028: with CUDA, the copy raised. Without, a call of
+        # the copy ran the module of the original.
+        module = self._make_ones_linear(is_tensordict_module)
+        graphed = self._make_cudagraph(module, compiled, warmup=3)
+        fresh_attributes = set(vars(graphed))
+        self._check_scale(graphed, 1, n_calls)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            copied = copy.deepcopy(graphed)
+        # Nothing of the captured graph is copied.
+        assert set(vars(copied)) <= fresh_attributes
+        assert copied.counter == 0
+        (weight,) = copied.module.parameters()
+        weight.fill_(2.0)
+        self._check_scale(copied, 2)
+        self._check_scale(graphed, 1)
+        weight.fill_(3.0)
+        self._check_scale(copied, 3)
+        self._check_scale(graphed, 1)
+        # The two objects are independent, and freed without the garbage collector
+        # (the caches of torch.compile can keep references of their own).
+        refs = [weakref.ref(graphed), weakref.ref(copied)]
+        del graphed
+        assert compiled or refs[0]() is None
+        self._check_scale(copied, 3)
+        del copied
+        assert compiled or refs[1]() is None
+
+    @pytest.mark.parametrize("n_calls", [0, 4])
+    @pytest.mark.parametrize("is_tensordict_module", [False, True])
+    def test_shallow_copy(self, compiled, is_tensordict_module, n_calls):
+        # pytorch/tensordict#4028: a shallow copy shares the module, and outlives
+        # the original.
+        module = self._make_ones_linear(is_tensordict_module)
+        graphed = self._make_cudagraph(module, compiled)
+        self._check_scale(graphed, 1, n_calls)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            copied = copy.copy(graphed)
+        assert copied.module is graphed.module
+        self._check_scale(copied, 1)
+        (weight,) = module.parameters()
+        weight.fill_(2.0)
+        self._check_scale(graphed, 2)
+        del graphed
+        self._check_scale(copied, 2)
+
+    def test_deepcopy_keeps_attributes(self, compiled):
+        # pytorch/tensordict#4028: the arguments of the constructor, attributes
+        # set by the user, and those of a subclass are kept.
+        def func(td, scale=1.0):
+            return td.set("y", td["x"] * scale)
+
+        graphed = self._make_cudagraph(
+            func, compiled, warmup=4, in_keys=["x"], out_keys=["y"], device="cuda:0"
+        )
+        graphed.tag = ["user"]
+        copied = copy.deepcopy(graphed)
+        assert repr(copied) == repr(graphed)
+        assert copied.device == "cuda:0"
+        assert copied.tag == ["user"]
+        assert copied.tag is not graphed.tag
+
+        linear = self._make_ones_linear(False)
+        with (
+            pytest.warns(UserWarning)
+            if not torch.cuda.is_available()
+            else contextlib.nullcontext()
+        ):
+            scaled = _ScaledCudaGraph(
+                2.0, torch.compile(linear) if compiled else linear
+            )
+        copied = copy.deepcopy(scaled)
+        assert type(copied) is _ScaledCudaGraph
+        copied.scale = 5.0
+        self._check_scale(copied, 5)
+        self._check_scale(scaled, 2)
+
+    def test_copy_without_constructor(self, compiled):
+        # pytorch/tensordict#4028
+        linear = self._make_ones_linear(False)
+        graphed = _OwnInitCudaGraph(torch.compile(linear) if compiled else linear)
+        copies = [copy.copy(graphed), copy.deepcopy(graphed)]
+        if not compiled:
+            copies.append(pickle.loads(pickle.dumps(graphed)))
+        for copied in copies:
+            torch.testing.assert_close(
+                copied(torch.ones(2, 3)), torch.full((2, 1), 3.0)
+            )
+
+    @pytest.mark.parametrize("copy_func", [copy.copy, copy.deepcopy])
+    @pytest.mark.parametrize("cls", [_OwnSetstateCudaGraph, _SlotsCudaGraph])
+    def test_copy_subclass_state(self, compiled, cls, copy_func):
+        # pytorch/tensordict#4028
+        linear = self._make_ones_linear(False)
+        with (
+            pytest.warns(UserWarning)
+            if not torch.cuda.is_available()
+            else contextlib.nullcontext()
+        ):
+            graphed = cls(torch.compile(linear) if compiled else linear)
+        graphed.tag = "user"
+        self._check_scale(graphed, 1)
+        copied = copy_func(graphed)
+        assert type(copied) is cls
+        assert copied.tag == "user"
+        del graphed
+        self._check_scale(copied, 1)
+
+    def test_deepcopy_policy(self, compiled):
+        # pytorch/tensordict#4028: a policy that holds its module both directly and
+        # in a CudaGraphModule.
+        policy = torch.nn.Module()
+        policy.net = self._make_ones_linear(True)
+        policy.graphed = self._make_cudagraph(policy.net, compiled)
+        copied = copy.deepcopy(policy)
+        copied.net.module.weight.fill_(2.0)
+        self._check_scale(copied.graphed, 2)
+        self._check_scale(policy.graphed, 1)
+
+    def test_deepcopy_cycle(self, compiled):
+        # pytorch/tensordict#4028: a module that holds its own CudaGraphModule.
+        if compiled:
+            pytest.skip("deepcopy of a compiled module that holds itself raises")
+        net = self._make_ones_linear(True)
+        net.graphed = self._make_cudagraph(net, compiled)
+        copied = copy.deepcopy(net)
+        copied.module.weight.fill_(2.0)
+        self._check_scale(copied.graphed, 2)
+        self._check_scale(net.graphed, 1)
+        copied = copy.deepcopy(net.graphed)
+        assert copied.module.graphed is copied
+        copied.module.module.weight.fill_(2.0)
+        self._check_scale(copied, 2)
+        # not during a capture in a later test
+        del net, copied
+        gc.collect()
+
+    def test_deepcopy_cycle_forwarding_getattr(self, compiled):
+        # pytorch/tensordict#4028: the copy of the CudaGraphModule is made while the
+        # copy of the module is still empty. To read an attribute of the module then
+        # would recurse without end.
+        if compiled:
+            pytest.skip("deepcopy of a compiled module that holds itself raises")
+        net = _ForwardingModule(self._make_ones_linear(False))
+        net.graphed = self._make_cudagraph(net, compiled)
+        copied = copy.deepcopy(net)
+        assert copied.graphed.module is copied
+        copied.inner.weight.fill_(2.0)
+        self._check_scale(copied.graphed, 2)
+        self._check_scale(net.graphed, 1)
+        # not during a capture in a later test
+        del net, copied
+        gc.collect()
+
+    @pytest.mark.parametrize("copy_func", [copy.copy, copy.deepcopy])
+    def test_copy_after_keys_change(self, compiled, copy_func):
+        # pytorch/tensordict#4028: calls use the keys of the constructor, whatever is
+        # assigned to in_keys and out_keys later. Calls of a copy do the same.
+        x = torch.ones(2, 3)
+        expected = torch.full((2, 1), 3.0)
+        graphed = self._make_cudagraph(self._make_ones_linear(False), compiled)
+        graphed.in_keys = ["x"]
+        copied = copy_func(graphed)
+        assert copied.in_keys == ["x"]
+        for _ in range(4):
+            torch.testing.assert_close(copied(x), expected)
+            torch.testing.assert_close(graphed(x), expected)
+
+        graphed = self._make_cudagraph(self._make_ones_linear(True), compiled)
+        graphed.in_keys = ["z"]
+        graphed.out_keys = None
+        copied = copy_func(graphed)
+        assert copied.in_keys == ["z"]
+        assert copied.out_keys is None
+        for _ in range(4):
+            torch.testing.assert_close(copied(x=x), expected)
+            torch.testing.assert_close(graphed(x=x), expected)
+
+    @pytest.mark.parametrize("n_calls", [0, 4])
+    @pytest.mark.parametrize("is_tensordict_module", [False, True])
+    def test_pickle(self, compiled, is_tensordict_module, n_calls, monkeypatch):
+        # pytorch/tensordict#4028
+        if compiled:
+            pytest.skip("The pickle of a compiled module is up to torch")
+        module = self._make_ones_linear(is_tensordict_module)
+        graphed = self._make_cudagraph(module, compiled)
+        self._check_scale(graphed, 1, n_calls)
+        data = pickle.dumps(graphed)
+        module.apply(
+            lambda m: m.weight.fill_(2.0) if isinstance(m, torch.nn.Linear) else None
+        )
+        self._check_scale(pickle.loads(data), 1)
+        # A module on the CPU also loads where there is no CUDA device.
+        module.cpu()
+        data = pickle.dumps(graphed)
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        with warnings.catch_warnings(), torch.device("cpu"):
+            warnings.simplefilter("error")
+            self._check_scale(pickle.loads(data), 2)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="cuda is not available")
