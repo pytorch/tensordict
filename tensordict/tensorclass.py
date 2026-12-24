@@ -5137,6 +5137,7 @@ def _setitem(self, item: NestedKey, value: Any) -> None:
             if (
                 key in self._non_tensordict.keys()
                 and val is not self._non_tensordict[key]
+                and not _holds_shared_value(self._non_tensordict[key], val)
             ):
                 warnings.warn(
                     f"Meta data at {repr(key)} may or may not be equal, "
@@ -6252,7 +6253,6 @@ def _state_dict(
     _non_tensordict = super(type(self), self).__getattribute__("_non_tensordict")
 
     non_tensor = dict(_non_tensordict)
-    _own_shared_value(self, non_tensor)
     if not type(self)._is_non_tensor:
         non_tensor.update(dict.fromkeys(_none_fields(self)))
     dotted = False
@@ -9789,14 +9789,28 @@ def _shared_scalar_value(nontensor):
     if isinstance(nontensor, multiprocessing.sharedctypes.Synchronized):
         # a number is read in one step
         return value
-    # A write can be half done: read until two reads agree
-    last = None
-    while value != last:
-        value, last = nontensor.get_obj().value, value
+    # A write can be half done: read until two reads agree, but not without an
+    # end next to a process that writes a long string again and again
+    for _ in range(10):
+        last, value = value, nontensor.get_obj().value
+        if value == last:
+            break
     try:
         return value.decode("utf-8")
     except UnicodeDecodeError:
         return nontensor
+
+
+def _holds_shared_value(nontensor, value) -> bool:
+    """Whether ``value`` is the value in shared memory of ``nontensor``, as a result without the shared mark holds it (#4039)."""
+    if type(value) not in _SCALAR_TYPES or not isinstance(
+        nontensor, _SHARED_SCALAR_TYPES
+    ):
+        return False
+    shared = _shared_scalar_value(nontensor)
+    return type(shared) is type(value) and (
+        shared == value or (shared != shared and value != value)
+    )
 
 
 def _update_shared_nontensor(nontensor, val):

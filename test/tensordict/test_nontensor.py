@@ -10,6 +10,7 @@ import ctypes
 import faulthandler
 import importlib.util
 import io
+import itertools
 import math
 import operator
 import os
@@ -27,6 +28,7 @@ from copy import copy as shallow_copy, deepcopy
 from dataclasses import dataclass
 from multiprocessing.managers import BaseProxy
 from multiprocessing.sharedctypes import SynchronizedBase
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -3897,9 +3899,6 @@ class TestNonTensorData:
             deepcopy,
             lambda td: td.exclude("x"),
             lambda td: torch.utils._pytree.tree_map(lambda x: x, td),
-            lambda td: TensorDict(name="", num=NonTensorData(0.0)).load_state_dict(
-                td.select("name", "num").state_dict()
-            ),
             lambda td: pickle.loads(pickle.dumps(td.select("name", "num")[2:])),
         ],
         ids=[
@@ -3923,7 +3922,6 @@ class TestNonTensorData:
             "deepcopy",
             "exclude",
             "tree_map",
-            "state_dict",
             "pickle",
         ],
     )
@@ -3989,6 +3987,43 @@ class TestNonTensorData:
         td.share_memory_()
         assert td["v"] is value
         assert td[torch.tensor([1, 0])]["v"] is value
+
+    def test_shared_load_own_state_dict(self):
+        # #4039: the state dict still holds the shared objects, which load into
+        # the entries of a shared tensordict
+        td = TensorDict(x=torch.zeros(2), s="abc").share_memory_()
+        td.load_state_dict(td.state_dict())
+        assert td["s"] == "abc"
+        td.update_({"s": "new"})
+        assert td["s"] == "new"
+
+    @pytest.mark.parametrize("value", ["abc", 3, float("nan")], ids=str)
+    def test_shared_metadata_setitem_warning(self, value):
+        # #4039: the value of a result is compared with the shared one
+        td = TensorDict(
+            x=torch.arange(4), m=MetaData(value, batch_size=[4]), batch_size=[4]
+        ).share_memory_()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            td[:2] = td[2:]
+            td[torch.tensor([2, 3])] = td[torch.tensor([1, 0])]
+        assert td["x"].tolist() == [2, 3, 3, 2]
+        other = TensorDict(x=torch.zeros(2, dtype=torch.long), m=MetaData("b"))
+        other.batch_size = [2]
+        with pytest.warns(UserWarning, match="may or may not be equal"):
+            td[:2] = other
+
+    def test_shared_string_read_ends(self, monkeypatch):
+        # #4039: next to a process that writes a long string without a pause, two
+        # reads may never agree
+        td = TensorDict(x=torch.arange(2), s="abc", batch_size=[2]).share_memory_()
+        reads = itertools.count()
+        monkeypatch.setattr(
+            td.get("s")._non_tensordict["data"],
+            "get_obj",
+            lambda: SimpleNamespace(value=str(next(reads)).encode()),
+        )
+        assert td[torch.tensor([1, 0])]["s"].isdigit()
 
     @pytest.mark.parametrize("value", [{"a": 1}, [1, 2]], ids=["dict", "list"])
     def test_shared_dict_or_list_index(self, value, monkeypatch):
