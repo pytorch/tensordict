@@ -168,6 +168,15 @@ class _PersistentBackend:
     def __init__(self, locking=None):
         self.locking = locking
 
+    def stores_key(self, key: str) -> bool:
+        r"""Whether the backend looks up the node named ``key`` as it is written.
+
+        The default accepts every key. The h5 backend overrides it: h5py
+        passes names to HDF5 as C strings, which end at the first NUL
+        character, so ``"old\\0new"`` would reach the entry ``"old"``.
+        """
+        return True
+
     @staticmethod
     def available() -> bool:
         raise NotImplementedError
@@ -494,6 +503,9 @@ class _H5Backend(_PersistentBackend):
     def check_available(self) -> None:
         if not _has_h5:
             raise ModuleNotFoundError("Could not load h5py.")
+
+    def stores_key(self, key: str) -> bool:
+        return "\x00" not in key
 
     def open_file(self, filename, mode):
         import h5py
@@ -2141,6 +2153,15 @@ class PersistentTensorDict(
         key = _unravel_key_to_tuple(key)
         return "/".join(key)
 
+    def _check_storable_key(self, key: tuple[str, ...]) -> None:
+        """Raises ``ValueError`` if the backend cannot store an entry under ``key``."""
+        if not self._backend.stores_key(self._process_key(key)):
+            name = key[0] if len(key) == 1 else key
+            raise ValueError(
+                f"Cannot write the key {name!r}: the {self.backend} backend "
+                "cannot store a key that contains a NUL character."
+            )
+
     def _check_batch_size(self, batch_size) -> None:
         if not len(batch_size):
             # an empty batch size cannot mismatch any array
@@ -2163,6 +2184,9 @@ class PersistentTensorDict(
     def _get_array(self, key, default=NO_DEFAULT):
         try:
             key = self._process_key(key)
+            if not self._backend.stores_key(key):
+                # h5py truncates the name at the NUL character: no such entry
+                raise KeyError(key)
             array = self.file[key]
             return array
         except KeyError:
@@ -2570,6 +2594,9 @@ class PersistentTensorDict(
     # Override: deletes the node in the file.
     def _del(self, key: tuple[str, ...]) -> None:
         path = self._process_key(key)
+        if not self._backend.stores_key(path):
+            # the key names no entry: h5py raises a KeyError for a missing key
+            raise KeyError(path)
         # h5py raises a KeyError for a missing key, zarr does not
         missing = self.backend == "zarr" and not self._backend.contains(self.file, path)
         self._backend.delete(self.file, path)
@@ -2834,7 +2861,13 @@ class PersistentTensorDict(
     def _rename_key(self, old_key: NestedKey, new_key: NestedKey) -> None:
         old = _unravel_key_to_tuple(old_key)
         new = _unravel_key_to_tuple(new_key)
+        self._check_storable_key(new)
         old_path = self._process_key(old)
+        if not self._backend.stores_key(old_path):
+            # h5py would truncate the name and move another entry: no such entry
+            raise KeyError(
+                f"key {old_path} not found in PersistentTensorDict {self.file}"
+            )
         new_path = self._process_key(new)
         if (
             old
@@ -3128,6 +3161,7 @@ class PersistentTensorDict(
         ignore_lock: bool = False,
         non_blocking: bool = False,
     ) -> PersistentTensorDict:
+        self._check_storable_key(_unravel_key_to_tuple(key))
         if not validated:
             value = self._validate_value(value, check_shape=idx is None, key=key)
         non_tensor = is_non_tensor(value)
@@ -3281,7 +3315,10 @@ class PersistentTensorDict(
 
     # Override: asks the file, without listing the keys.
     def _contains_str(self, key):
-        return self._backend.contains(self.file, self._process_key(key))
+        path = self._process_key(key)
+        return self._backend.stores_key(path) and self._backend.contains(
+            self.file, path
+        )
 
     def _set_str(
         self,

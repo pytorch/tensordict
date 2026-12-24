@@ -1224,6 +1224,56 @@ class TestH5Serialization:
             assert f["old"][()].tolist() == [0.0, 0.0, 0.0]
             assert f.attrs["note"] == "kept"
 
+    # #4090: h5py passes key names to HDF5 as C strings, which end at the first
+    # NUL character, so "old\0new" reached the entry "old"
+    @pytest.mark.parametrize("write", ["set", "setitem", "update"])
+    def test_h5_key_with_nul(self, tmp_path, write):
+        path = tmp_path / "file.h5"
+        h5td = PersistentTensorDict(filename=path, mode="w", batch_size=[2])
+        h5td.set("old", torch.zeros(2))
+        with pytest.raises(ValueError, match="NUL"):
+            if write == "set":
+                h5td.set("old\0new", torch.ones(2))
+            elif write == "setitem":
+                h5td["old\0new"] = torch.ones(2)
+            elif write == "update":
+                h5td.update({"old\0new": torch.ones(2)})
+        assert list(h5td.keys()) == ["old"]
+        assert h5td["old"].tolist() == [0.0, 0.0]
+        # a read, contains and delete treat such a key as missing, as in memory
+        with pytest.raises(KeyError):
+            h5td["old\0anything"]
+        assert "old\0anything" not in h5td.keys()
+        assert not h5td._contains_str("old\0anything")
+        with pytest.raises(KeyError):
+            h5td.del_("old\0anything")
+        h5td.close()
+        with h5py.File(path, "r") as f:
+            assert list(f) == ["old"]
+            assert f["old"][()].tolist() == [0.0, 0.0]
+
+    def test_h5_to_h5_key_with_nul(self, tmp_path):
+        td = TensorDict({"old": torch.zeros(2), "old\0new": torch.ones(2)})
+        with pytest.raises(ValueError, match="NUL"):
+            td.to_h5(tmp_path / "file.h5")
+
+    def test_h5_nested_key_with_nul(self, tmp_path):
+        h5td = PersistentTensorDict(
+            filename=tmp_path / "file.h5", mode="w", batch_size=[2]
+        )
+        h5td.set("old", torch.zeros(2))
+        with pytest.raises(ValueError, match="NUL"):
+            h5td.set(("old\0new", "x"), torch.ones(2))
+        with pytest.raises(ValueError, match="NUL"):
+            h5td.set(("g", "old\0new"), torch.ones(2))
+        with pytest.raises(ValueError, match="NUL"):
+            h5td.rename_key_("old", "old\0new")
+        with pytest.raises(KeyError):
+            h5td.rename_key_("old\0other", "new")
+        assert list(h5td.keys()) == ["old"]
+        assert h5td["old"].tolist() == [0.0, 0.0]
+        h5td.close()
+
     @pytest.mark.parametrize(
         "idx",
         [
