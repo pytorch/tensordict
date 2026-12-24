@@ -4566,6 +4566,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         sub-tensordict of ``self``), and writes any other value into every
         entry.
         """
+        TensorDict = _TENSORDICT_TYPE
         if (
             # is_tensorclass reads this class attribute: skip the call for the
             # values whose class does not have it, such as tensordicts
@@ -4607,7 +4608,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # list, and _SubTensorDict any bare list, as per-dim indices
             index = (index,)
 
-        if isinstance(value, (TensorDictBase, dict)):
+        # perf: the class first, as isinstance() with an abstract class looks in
+        # a cache that all threads share
+        if type(value) is TensorDict or isinstance(value, (TensorDictBase, dict)):
             indexed_bs = _getitem_batch_size(self.batch_size, index)
             # the device the entries of value are moved to as they are written
             move_to = None
@@ -4616,8 +4619,6 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     value, batch_size=indexed_bs, device=self.device
                 )
             elif value.device != self.device:
-                from tensordict._td import TensorDict
-
                 if (
                     value.device is None
                     and type(value) is TensorDict
@@ -4737,7 +4738,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         if kwargs is None:
             kwargs = {}
         if func not in _TD_HANDLED_FUNCTIONS or not all(
-            issubclass(t, (Tensor, TensorDictBase)) or _is_tensorclass(t) for t in types
+            t is cls or issubclass(t, (Tensor, TensorDictBase)) or _is_tensorclass(t)
+            for t in types
         ):
             from torch._ops import HigherOrderOperator
 
@@ -5635,10 +5637,11 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     )
                 return
             unbound = (
-                val.unbind(dim)
-                if not isinstance(val, TensorDictBase)
+                val._unbind(dim)
+                if type(val) is _TENSORDICT_TYPE
                 # tensorclass is also unbound using plain unbind
-                else val._unbind(dim)
+                or (not isinstance(val, Tensor) and isinstance(val, TensorDictBase))
+                else val.unbind(dim)
             )
             for td, _val in _zip_strict(tds, unbound):
                 td._set_str(
@@ -10491,7 +10494,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         any_set = False
         if is_leaf is None:
             is_leaf = _default_is_leaf
-        is_sub_td = isinstance(self, _SUBTENSORDICT_TYPE)
+        is_sub_td = type(self) is not _TENSORDICT_TYPE and isinstance(
+            self, _SUBTENSORDICT_TYPE
+        )
 
         for key, item in self.items():
             if (

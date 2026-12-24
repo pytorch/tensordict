@@ -217,6 +217,23 @@ def _clone_value(value, recurse: bool):
         return value
 
 
+def _copy_without_tensors(value):
+    """A new object for ``value`` if it is exactly a TensorDict, else ``value``.
+
+    For the entries from which ``empty(recurse=True)`` removes nothing: a write
+    into the result must not change the source (#4096). The other kinds of
+    tensordicts stay shared, as a copy can lose their parameters, type, or state.
+    """
+    if type(value) is not TensorDict:
+        return value
+    return value._new_unsafe(
+        {key: _copy_without_tensors(val) for key, val in value._tensordict.items()},
+        batch_size=value.batch_size,
+        device=value.device,
+        names=value._maybe_names(),
+    )
+
+
 def _propagate_lock_dense(td, lock_parents_weakrefs):
     """The eager steps of ``TensorDictBase._propagate_lock`` for an exact TensorDict.
 
@@ -3022,10 +3039,9 @@ class TensorDict(TensorDictBase):
             names = None
         if batch_size is None and device is NO_DEFAULT and names is None:
             return super().empty(recurse=recurse)
-        # super().empty() reuses the entries of self that hold no tensor
-        # (non-tensor data, sub-tensordicts without leaves). Start from a
-        # shallow copy so that the new batch size, device and names do not
-        # reach self.
+        # super().empty() reuses the entries of self that hold no tensor, except
+        # those that are exactly TensorDicts. Start from a shallow copy so that
+        # the new batch size, device and names do not reach self.
         return super(TensorDict, self.copy()).empty(
             recurse=recurse, batch_size=batch_size, device=device, names=names
         )
@@ -3200,6 +3216,11 @@ class TensorDict(TensorDictBase):
                         continue
                     if not inplace:
                         _tensordict[key] = val
+        if _tensordict and not set_shared:
+            # for empty(): the entries above are new, the others are those of self
+            for key in _tensordict:
+                if keys_to_exclude is None or key not in keys_to_exclude:
+                    _tensordict[key] = _copy_without_tensors(_tensordict[key])
         if inplace:
             if hasattr(self, "_consolidated"):
                 self._mark_consolidated_stale()

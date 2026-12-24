@@ -5951,6 +5951,45 @@ print("done")
             assert empty.names == []
             assert not any(str(w.message).startswith("empty(") for w in record)
 
+    @pytest.mark.parametrize("lock", [False, True])
+    def test_empty_recurse_without_tensors_is_new(self, lock):
+        # #4096: the result held the nested tensordicts of td that have no
+        # tensors, so a write into the result changed td
+        info = TensorDict(n=TensorDict(batch_size=[2]), s="s", batch_size=[2])
+        td = TensorDict(a=torch.ones(2), info=info, batch_size=[2], names=["t"])
+        info = td.get("info")
+        if lock:
+            td.lock_()
+        keys = list(td.keys(True))
+        td_empty = td.empty(recurse=True)
+        new = td_empty.get("info")
+        for key in ("info", ("info", "n")):
+            assert td_empty.get(key) is not td.get(key)
+            assert type(td_empty.get(key)) is TensorDict
+            assert td_empty.get(key).batch_size == (2,)
+            assert td_empty.get(key).names == ["t"]
+            assert not td_empty.get(key).is_locked
+        assert list(new.keys(True)) == list(info.keys(True))
+        assert new["s"] == "s"
+        assert info.is_locked is lock
+        td_empty["info", "x"] = torch.zeros(2)
+        td_empty["info", "n", "y"] = torch.zeros(2)
+        assert list(td.keys(True)) == keys
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_empty_recurse_params_without_tensors(self, nested):
+        # #4096: a nested TensorDictParams without tensors is not copied, as a
+        # copy would not turn the tensors that are written into it into parameters
+        key = ("k", "p") if nested else ("p",)
+        td = TensorDict(a=torch.ones(2), batch_size=[2])
+        td[key] = TensorDictParams(TensorDict(batch_size=[2]))
+        other = TensorDict({(*key, "x"): torch.ones(2)}, batch_size=[2])
+        out = merge_tensordicts(td, other)
+        assert type(out.get(key)) is TensorDictParams
+        assert isinstance(out[(*key, "x")], nn.Parameter)
+        assert len(list(out.get(key).parameters())) == 1
+        out[(*key, "x")].sum().backward()
+
     @pytest.mark.parametrize("shared", [None, "memory", "memmap"])
     def test_empty_recurse_kwargs(self, shared, tmpdir):
         # empty(recurse=True) keeps the entries without tensors ("b", "c", "d").
@@ -7680,6 +7719,63 @@ print("done")
             write()
         monkeypatch.undo()
         assert not calls
+
+    @pytest.mark.parametrize("kind", ["tensordict", "tensorclass"])
+    @pytest.mark.parametrize(
+        "call",
+        [
+            pytest.param(lambda x, y: x.__setitem__(0, y[0]), id="x[0] = y"),
+            pytest.param(lambda x, y: x.__setitem__([0, 1], y[:2]), id="x[[0, 1]] = y"),
+            pytest.param(lambda x, y: torch.stack([x, y]), id="stack"),
+            pytest.param(lambda x, y: torch.cat([x, y]), id="cat"),
+            pytest.param(
+                lambda x, y: torch.gather(x, 0, torch.tensor([0, 1])), id="gather"
+            ),
+            pytest.param(lambda x, y: x[0], id="x[0]"),
+            pytest.param(lambda x, y: x.unbind(0), id="unbind"),
+            pytest.param(lambda x, y: x.unsqueeze(0), id="unsqueeze"),
+            pytest.param(lambda x, y: x.reshape(2, 2), id="reshape"),
+            pytest.param(lambda x, y: x.view(-1), id="view"),
+            pytest.param(lambda x, y: x.expand(3, 4), id="expand"),
+            pytest.param(lambda x, y: x.clone(), id="clone"),
+            pytest.param(lambda x, y: x + 1, id="x + 1"),
+        ],
+    )
+    def test_common_calls_check_no_abstract_class(self, call, kind, monkeypatch):
+        # isinstance(x, TensorDictBase) asks ABCMeta, which looks in a cache that
+        # all threads share: without the GIL, threads that make such calls wait
+        # for each other there. If this fails, ask type(x) is TensorDict before
+        # the isinstance().
+        def make():
+            td = TensorDict(
+                a=torch.zeros(4),
+                n=TensorDict(b=torch.zeros(4), batch_size=[4]),
+                batch_size=[4],
+            )
+            if kind == "tensorclass":
+                return _LazyStackHolder(held=td, batch_size=[4])
+            return td
+
+        checks = []
+
+        def record(name):
+            check = getattr(abc.ABCMeta, name)
+
+            def recorded(cls, obj):
+                # numbers.Number is an abstract class too
+                if cls.__module__.startswith(("tensordict", "numbers")):
+                    checks.append((name, cls, obj))
+                return check(cls, obj)
+
+            monkeypatch.setattr(abc.ABCMeta, name, recorded)
+
+        x, y = make(), make()
+        call(x, y)
+        record("__instancecheck__")
+        record("__subclasscheck__")
+        call(x, y)
+        monkeypatch.undo()
+        assert not checks
 
     def test_write_scalar_array_and_row_values(self):
         # #3569: the values that these writes store, which the memo of
@@ -11708,6 +11804,37 @@ print("done")
             TensorDict(s=NonTensorStack("x", "y"), batch_size=[2]),
         )
         assert "s" not in td.keys()
+
+    @pytest.mark.parametrize("lock", [False, True])
+    def test_merge_tensordicts_keeps_inputs(self, lock):
+        # #4096: the entries of the other tensordicts were written into the
+        # nested tensordicts of the first one that have no tensors
+        td0 = TensorDict(
+            a=torch.ones(2),
+            info=TensorDict(n=TensorDict(batch_size=[2]), batch_size=[2]),
+            batch_size=[2],
+        )
+        td1 = TensorDict(
+            info=TensorDict(
+                x=torch.ones(2),
+                s="s",
+                n=TensorDict(y=torch.zeros(2), t="t", batch_size=[2]),
+                batch_size=[2],
+            ),
+            batch_size=[2],
+        )
+        if lock:
+            td0.lock_()
+        keys = [list(td.keys(True)) for td in (td0, td1)]
+        td = merge_tensordicts(td0, td1)
+        assert [list(td.keys(True)) for td in (td0, td1)] == keys
+        assert set(td.keys(True, True, is_leaf=is_leaf_nontensor)) == {
+            "a",
+            ("info", "x"),
+            ("info", "s"),
+            ("info", "n", "y"),
+            ("info", "n", "t"),
+        }
 
     def test_no_batch_size(self):
         td = TensorDict({"a": torch.zeros(3, 4)})
@@ -17050,6 +17177,15 @@ print("done")
         )
         assert "unique" in td
         assert "unique" in td_sep
+
+    def test_separates_default_keeps_source(self):
+        # #4096: the default was written into the nested tensordict of td too
+        td = TensorDict(
+            a=torch.ones(2), info=TensorDict(batch_size=[2]), batch_size=[2]
+        )
+        out = td.separates(("info", "m"), default=torch.zeros(2), filter_empty=False)
+        assert (out["info", "m"] == 0).all()
+        assert list(td.keys(True)) == ["a", "info"]
 
     def test_separates_default(self):
         # A missing key gets the default, as with split_keys (#2948)
