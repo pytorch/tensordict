@@ -4866,6 +4866,17 @@ class _OwnInitCudaGraph(CudaGraphModule):
         return self.module(x)
 
 
+class _OwnSetstateCudaGraph(CudaGraphModule):
+    # Does not call __setstate__ of CudaGraphModule (pytorch/tensordict#4028)
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+
+
+class _SlotsCudaGraph(CudaGraphModule):
+    # Holds an attribute outside of __dict__ (pytorch/tensordict#4028)
+    __slots__ = ("tag",)
+
+
 class _ForwardingModule(torch.nn.Module):
     # Reads the attributes that it lacks from an inner module (pytorch/tensordict#4028)
     def __init__(self, inner: torch.nn.Module):
@@ -5441,7 +5452,7 @@ class TestCudaGraphs:
             warnings.simplefilter("error")
             copied = copy.deepcopy(graphed)
         # Nothing of the captured graph is copied.
-        assert set(vars(copied)) == fresh_attributes
+        assert set(vars(copied)) <= fresh_attributes
         assert copied.counter == 0
         (weight,) = copied.module.parameters()
         weight.fill_(2.0)
@@ -5520,6 +5531,25 @@ class TestCudaGraphs:
             torch.testing.assert_close(
                 copied(torch.ones(2, 3)), torch.full((2, 1), 3.0)
             )
+
+    @pytest.mark.parametrize("copy_func", [copy.copy, copy.deepcopy])
+    @pytest.mark.parametrize("cls", [_OwnSetstateCudaGraph, _SlotsCudaGraph])
+    def test_copy_subclass_state(self, compiled, cls, copy_func):
+        # pytorch/tensordict#4028
+        linear = self._make_ones_linear(False)
+        with (
+            pytest.warns(UserWarning)
+            if not torch.cuda.is_available()
+            else contextlib.nullcontext()
+        ):
+            graphed = cls(torch.compile(linear) if compiled else linear)
+        graphed.tag = "user"
+        self._check_scale(graphed, 1)
+        copied = copy_func(graphed)
+        assert type(copied) is cls
+        assert copied.tag == "user"
+        del graphed
+        self._check_scale(copied, 1)
 
     def test_deepcopy_policy(self, compiled):
         # pytorch/tensordict#4028: a policy that holds its module both directly and

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import contextlib
+import copyreg
 import functools
 import warnings
 import weakref
@@ -336,14 +337,13 @@ class CudaGraphModule:
             self.out_keys = out_keys
         # What the calls use, in copies too, if these attributes are reassigned.
         self._call_keys = (self.in_keys, self.out_keys)
-        self._build_call_func()
         functools.update_wrapper(self._call_func, self.module)
 
-    def _build_call_func(self):
-        # Everything that belongs to this instance only: its streams, its warmup
-        # count, and the function that its calls run. A copy builds its own. This
-        # must not read the module: in a deepcopy of a module that holds this
-        # instance, the copy of the module is still empty.
+    @functools.cached_property
+    def _call_func(self):
+        # The function that the calls of this instance run. It also sets what
+        # belongs to this instance only: its streams and its warmup count. A copy
+        # builds its own at its first call (see __getstate__).
         self._has_cuda = torch.cuda.is_available()
         self.counter = 0
         if self._has_cuda:
@@ -642,25 +642,24 @@ class CudaGraphModule:
                         self._return_unchanged = False
                     return this_out
 
-        self._call_func = _call
+        return _call
 
     def __getstate__(self):
         # Used by copy.copy, copy.deepcopy, and pickle (pytorch/tensordict#4028).
         # ``_call_func`` calls this instance, and the streams and the graph cannot
-        # be copied: ``__setstate__`` builds new ones for the copy.
+        # be copied: the copy builds its own.
         state = self.__dict__.copy()
-        state.pop("_call_func", None)
+        if state.pop("_call_func", None) is not None:
+            state["counter"] = 0
         if state.get("_has_cuda"):
             for name in _CUDA_STATE:
                 state.pop(name, None)
-        return state
-
-    def __setstate__(self, state):
-        self.__dict__.update(state)
-        # not there if a subclass never ran the constructor, or in a pickle of
-        # tensordict 0.16.1
-        if "_call_keys" in state:
-            self._build_call_func()
+        slots = {
+            name: getattr(self, name)
+            for name in copyreg._slotnames(type(self))
+            if hasattr(self, name)
+        }
+        return (state, slots) if slots else state
 
     def _check_entry_shape(self, key, shape, captured_shape):
         if shape != captured_shape:
