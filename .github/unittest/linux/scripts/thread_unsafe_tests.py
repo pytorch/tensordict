@@ -402,10 +402,11 @@ def _fail_on_warning(function):
 # - The first vmap call of a process registers kernels. Two threads that make it at
 #   the same time can both register them, with a warning, so the first call is here.
 torch.func.vmap(torch.neg)(torch.zeros(1))
-# - Without the GIL, a thread can get the Python wrapper of a JIT type that another
-#   thread has not finished yet, and raise a RuntimeError (pybind/pybind11#6353).
-#   PyTorch reads the types of an operator's schema when the operator is first used,
-#   for example by a jagged nested tensor. So all wrappers are made here, and kept.
+# - Without the GIL, a thread can get the Python wrapper of a JIT type while another
+#   thread is still making it, and raise a RuntimeError (pybind/pybind11#6353).
+#   PyTorch reads the types in an operator's schema when the operator is first used,
+#   for example on a jagged nested tensor. A wrapper that nothing holds is freed, and
+#   made again at the next read, so this list keeps those of all arguments and returns.
 _jit_types = [
     value.type
     for schema in torch._C._jit_get_all_schemas()
