@@ -256,6 +256,39 @@ and masks. `cast_filter` selects the leaves to cast:
 The dtype methods, such as `td.half()`, take `cast_filter` too.
 [Devices, dtypes, and memory](concepts/devices.html#devices) explains devices and dtypes.
 
+## `apply` keeps the device of the tensordict
+
+If a tensordict has a device, the result of
+[`apply()`](reference/generated/tensordict.TensorDictBase.apply.html#tensordict.TensorDictBase.apply) has the same one. For example,
+`td.apply(lambda x: x.cuda())` returns leaves on the CPU if `td.device` is
+the CPU. To move the leaves, call `to`, or pass `device` to `apply`:
+
+```
+>>> td = TensorDict({"x": torch.zeros(2)}, batch_size=[2], device="cpu")
+>>> td.to("meta")["x"].device
+device(type='meta')
+>>> td.apply(lambda x: x.to("meta"), device="meta")["x"].device
+device(type='meta')
+```
+
+## A list holds one value for each row
+
+A list of strings is split over the batch, so it needs one string for each
+row. A list of numbers becomes a tensor. To store one list for the whole
+batch, wrap it in a [`NonTensorData`](reference/generated/tensordict.NonTensorData.html#tensordict.NonTensorData):
+
+```
+>>> td = TensorDict(batch_size=[2])
+>>> td["name"] = ["a", "b"]
+>>> td[0]["name"]
+'a'
+>>> td["levels"] = NonTensorData([1000, 925, 850])
+>>> td[0]["levels"]
+[1000, 925, 850]
+```
+
+[Non-tensor data and unbatched entries](concepts/non_tensor.html#non-tensor-data) explains how strings and other objects are stored.
+
 ## A tensor default of a tensorclass field is shared
 
 Python evaluates the default of a field once, when it creates the class. A

@@ -40,7 +40,7 @@ raises a `KeyError` if the keys differ:
 >>> torch.stack([a, c])
 Traceback (most recent call last):
 ...
-RuntimeError: The shapes of the tensors to stack is incompatible: torch.Size([2, 2]) vs torch.Size([2, 3]) for key pos.
+RuntimeError: The shapes of the tensors to stack is incompatible: torch.Size([2, 2]) vs torch.Size([2, 3]) for key pos. To stack samples of different sizes, use lazy_stack, or pad them with pad_sequence.
 >>> torch.stack([a, TensorDict({"vel": torch.zeros(2, 3)}, batch_size=[2])])
 Traceback (most recent call last):
 ...

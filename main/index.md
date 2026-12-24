@@ -112,7 +112,7 @@ a group stay aligned:
 >>> batch["scores"] = torch.ones(31)
 Traceback (most recent call last):
 ...
-RuntimeError: batch dimension mismatch, got self.batch_size=torch.Size([32]) and value.shape=torch.Size([31]) for key 'scores'. The leading dimensions of a value must match the batch size.
+RuntimeError: batch dimension mismatch, got self.batch_size=torch.Size([32]) and value.shape=torch.Size([31]) for key 'scores'. The leading dimensions of a value must match the batch size. ...
 ```
 
 You can also [save it to disk](saving.html#saving), [pass it to modules](modules.html#modules-guide), and [compile functions that take it](compile.html#compile).

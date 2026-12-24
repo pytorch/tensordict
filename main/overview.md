@@ -144,7 +144,7 @@ when an entry does not match the batch size:
 >>> td["edges", "type"] = torch.zeros(5)
 Traceback (most recent call last):
 ...
-RuntimeError: batch dimension mismatch, got self.batch_size=torch.Size([3]) and value.shape=torch.Size([5]) for key 'type'. The leading dimensions of a value must match the batch size.
+RuntimeError: batch dimension mismatch, got self.batch_size=torch.Size([3]) and value.shape=torch.Size([5]) for key 'type'. The leading dimensions of a value must match the batch size. ...
 ```
 
 TensorDict is registered as a pytree node, so tree_map and [`torch.func`](https://docs.pytorch.org/docs/stable/func.api.html#module-torch.func)

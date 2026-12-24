@@ -78,7 +78,7 @@ TensorDict raises a `RuntimeError`:
 >>> data["offset"] = torch.zeros(2)
 Traceback (most recent call last):
 ...
-RuntimeError: batch dimension mismatch, got self.batch_size=torch.Size([3, 4]) and value.shape=torch.Size([2]) for key 'offset'. The leading dimensions of a value must match the batch size.
+RuntimeError: batch dimension mismatch, got self.batch_size=torch.Size([3, 4]) and value.shape=torch.Size([2]) for key 'offset'. The leading dimensions of a value must match the batch size. ...
 ```
 
 If you do not give `batch_size`, it is `torch.Size([])`: the TensorDict has
