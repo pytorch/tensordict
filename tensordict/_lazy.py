@@ -3878,6 +3878,27 @@ class LazyStackedTensorDict(TensorDictBase):
                     tensor = torch.stack(list_of_entries, self.stack_dim)
                 else:
                     if self.stack_dim == 0:
+                        if (
+                            # Dynamo cannot trace warnings.warn
+                            not is_dynamo_compiling()
+                            and torch.is_grad_enabled()
+                            and any(entry.requires_grad for entry in list_of_entries)
+                            # torch has no autograd for complex nested tensors
+                            and list_of_entries[0].is_floating_point()
+                        ):
+                            warnings.warn(
+                                "densify() drops the gradient history of the entry "
+                                f"{key!r}, because its shapes differ. Starting with "
+                                "TensorDict 0.18, the default will change to keeping "
+                                "it, as for an entry whose shapes match. If the entry "
+                                "needs no gradient, detach it in each sample before "
+                                "you stack them, to silence this warning. To keep its "
+                                "gradient now, densify stack.exclude(key), and set "
+                                "the entry to stack.get(key, as_nested_tensor=True, "
+                                "layout=layout), where key is its full key.",
+                                FutureWarning,
+                                stacklevel=_user_stacklevel(),
+                            )
                         tensor = torch.nested.nested_tensor(
                             list_of_entries, layout=layout
                         )

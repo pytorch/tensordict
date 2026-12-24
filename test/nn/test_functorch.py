@@ -249,6 +249,22 @@ class TestVmap:
         assert (td.get("x") == self._lazy_rows().get("x")).all()
         assert list(td.keys()) == ["x"]
 
+    def test_vmap_lazy_stack_with_shadowed_values_raises(self):
+        @tensorclass(shadow=True)
+        class Row:
+            values: torch.Tensor
+
+        td = LazyStackedTensorDict(
+            *(
+                TensorDict(
+                    row=Row(values=torch.ones(2, 3), batch_size=[2]), batch_size=[2]
+                )
+                for _ in range(2)
+            )
+        )
+        with pytest.raises(RuntimeError, match="whole batch in each row"):
+            vmap(lambda td: td.clone())(td)
+
     def test_vmap_lazy_stack_unchanged(self):
         # #3594, #3621: the calls that vmap gets right over a lazy stack, or
         # whose stack does not come from the vmapped stack's own methods, keep
