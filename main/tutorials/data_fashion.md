@@ -66,39 +66,28 @@ test_data = datasets.FashionMNIST(
 
 ```
 0%| | 0.00/26.4M [00:00<?, ?B/s]
- 0%| | 32.8k/26.4M [00:00<01:54, 230kB/s]
- 0%| | 65.5k/26.4M [00:00<01:54, 229kB/s]
- 0%| | 131k/26.4M [00:00<01:18, 334kB/s]
- 1%| | 197k/26.4M [00:00<01:08, 383kB/s]
- 1%|▏ | 360k/26.4M [00:00<00:39, 658kB/s]
- 3%|▎ | 721k/26.4M [00:00<00:19, 1.29MB/s]
- 5%|▌ | 1.44M/26.4M [00:01<00:09, 2.52MB/s]
- 11%|█ | 2.82M/26.4M [00:01<00:04, 4.78MB/s]
- 21%|██▏ | 5.64M/26.4M [00:01<00:02, 9.44MB/s]
- 36%|███▌ | 9.57M/26.4M [00:01<00:01, 14.9MB/s]
- 51%|█████▏ | 13.6M/26.4M [00:01<00:00, 19.0MB/s]
- 64%|██████▍ | 16.9M/26.4M [00:01<00:00, 20.1MB/s]
- 79%|███████▉ | 21.0M/26.4M [00:01<00:00, 22.5MB/s]
- 95%|█████████▍| 25.0M/26.4M [00:02<00:00, 24.3MB/s]
-100%|██████████| 26.4M/26.4M [00:02<00:00, 13.1MB/s]
+ 0%| | 65.5k/26.4M [00:00<01:11, 371kB/s]
+ 1%| | 197k/26.4M [00:00<00:44, 588kB/s]
+ 3%|▎ | 721k/26.4M [00:00<00:15, 1.67MB/s]
+ 11%|█ | 2.95M/26.4M [00:00<00:03, 5.97MB/s]
+ 34%|███▎ | 8.91M/26.4M [00:00<00:00, 18.3MB/s]
+ 49%|████▉ | 13.0M/26.4M [00:00<00:00, 21.2MB/s]
+ 68%|██████▊ | 18.1M/26.4M [00:01<00:00, 28.3MB/s]
+ 85%|████████▍ | 22.4M/26.4M [00:01<00:00, 31.8MB/s]
+100%|██████████| 26.4M/26.4M [00:01<00:00, 20.8MB/s]
 
  0%| | 0.00/29.5k [00:00<?, ?B/s]
-100%|██████████| 29.5k/29.5k [00:00<00:00, 206kB/s]
-100%|██████████| 29.5k/29.5k [00:00<00:00, 206kB/s]
+100%|██████████| 29.5k/29.5k [00:00<00:00, 335kB/s]
 
  0%| | 0.00/4.42M [00:00<?, ?B/s]
- 1%| | 32.8k/4.42M [00:00<00:19, 229kB/s]
- 1%|▏ | 65.5k/4.42M [00:00<00:19, 229kB/s]
- 3%|▎ | 131k/4.42M [00:00<00:12, 333kB/s]
- 4%|▍ | 197k/4.42M [00:00<00:11, 382kB/s]
- 8%|▊ | 360k/4.42M [00:00<00:06, 656kB/s]
- 14%|█▍ | 623k/4.42M [00:00<00:03, 1.05MB/s]
- 28%|██▊ | 1.25M/4.42M [00:01<00:01, 2.13MB/s]
- 56%|█████▋ | 2.49M/4.42M [00:01<00:00, 4.21MB/s]
-100%|██████████| 4.42M/4.42M [00:01<00:00, 3.84MB/s]
+ 1%|▏ | 65.5k/4.42M [00:00<00:11, 371kB/s]
+ 4%|▍ | 197k/4.42M [00:00<00:07, 588kB/s]
+ 11%|█ | 492k/4.42M [00:00<00:03, 1.08MB/s]
+ 39%|███▉ | 1.74M/4.42M [00:00<00:00, 3.43MB/s]
+100%|██████████| 4.42M/4.42M [00:00<00:00, 5.53MB/s]
 
  0%| | 0.00/5.15k [00:00<?, ?B/s]
-100%|██████████| 5.15k/5.15k [00:00<00:00, 48.3MB/s]
+100%|██████████| 5.15k/5.15k [00:00<00:00, 53.8MB/s]
 ```
 
 Create two tensordicts, one for the training data and one for the test
@@ -206,7 +195,7 @@ print(f"TensorDict DataLoader: {time_one_pass(train_dataloader_td):.2f} s")
 ```
 
 ```
-torchvision DataLoader: 2.11 s
+torchvision DataLoader: 1.99 s
 TensorDict DataLoader: 0.06 s
 ```
 
@@ -369,7 +358,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-TensorDict training done! time: 1.6817 s
+TensorDict training done! time: 1.6982 s
 Epoch 1
 -------------------------
 loss: 2.305311 [ 0/60000]
@@ -379,7 +368,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-Training done! time: 4.1865 s
+Training done! time: 4.1872 s
 ```
 
 ## Conclusion
@@ -408,7 +397,7 @@ transforms to whole batches, for a larger image dataset.
 - [Save and load tensordicts](../saving.html#saving) explains how to save the memory-mapped tensordict to disk
 and load it again.
 
-**Total running time of the script:** (0 minutes 16.666 seconds)
+**Total running time of the script:** (0 minutes 14.487 seconds)
 
 [`Download Jupyter notebook: data_fashion.ipynb`](../_downloads/e330622d5b746a093c669dc804b45baf/data_fashion.ipynb)
 
