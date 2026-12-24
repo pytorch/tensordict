@@ -3087,6 +3087,31 @@ def test_inplace_methods_tensor_nested_file_once(tmp_path):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_inplace_methods_tensor_write_nested_rows(tmp_path):
+    # #4106: the in-place math with a tensor operand writes to the rows of an
+    # h5 file that a tensordict holds, and of a tensordict in memory
+    dense = TensorDict(x=torch.zeros(4), batch_size=[4])
+    file = PersistentTensorDict.from_dict(dense, filename=tmp_path / "file.h5")
+    w = torch.arange(1.0, 4.0)
+    idx = torch.tensor([0, 1, 3])
+    for source, rows in (
+        (file, file[idx]),
+        (dense, dense._get_sub_tensordict(idx)),
+    ):
+        data = TensorDict(y=torch.zeros(3), rows=rows, batch_size=[3])
+        assert data.add_(w) is data
+        assert source["x"].tolist() == [1, 2, 0, 3]
+    # h5py can't write rows that are not in order: as with a number, the call
+    # raises once the tensors in memory have changed
+    data = TensorDict(y=torch.zeros(3), rows=file[idx.flip(0)], batch_size=[3])
+    for other in (1, torch.ones(3)):
+        with pytest.raises(TypeError, match="must be in increasing order"):
+            data.add_(other)
+    assert (data["y"] == 2).all()
+    assert file["x"].tolist() == [1, 2, 0, 3]
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_update_keys_to_update_writes_nested_file(tmp_path):
     # #2780: update_ with keys_to_update writes the h5 files that a tensordict
     # holds, as without keys_to_update, also for a key that names a
