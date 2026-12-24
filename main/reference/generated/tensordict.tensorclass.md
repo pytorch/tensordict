@@ -38,10 +38,12 @@ writes then raise a `RuntimeError`. Defaults to `False`.
 `int`, `np.ndarray` and the like are not cast to a tensor
 type. Exclusive with `autocast` and `tensor_only`. Defaults
 to `False`.
-- **shadow** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, fields can have the name of a
-tensorclass member (`batch_size`, `sum`, ...), and hide that
+- **shadow** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, fields can have the name of any
+tensorclass member (`names`, `keys`, ...), and hide that
 member. If `False`, such a name raises an `AttributeError`
-when the class is defined. Defaults to `False`.
+when the class is defined, except for some method names, such as
+`load` or `mean` (see [TensorClass: a dataclass of tensors](../../tensorclass.html#tensorclass-guide)). Defaults to
+`False`.
 - **tensor_only** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, every field annotation must
 be a tensor type or a tensor collection. Values that can be cast
 to a tensor are cast. Reading a field then skips the lookup in the

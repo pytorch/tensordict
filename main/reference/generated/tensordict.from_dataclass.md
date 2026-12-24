@@ -56,8 +56,8 @@ stored as they are, not cast to tensors. Defaults to `False`.
 itself into a tensorclass instead of creating a new class. Not
 used for an instance. Defaults to `False`.
 - **shadow** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - the `shadow` class flag: if `True`,
-fields can have the name of a tensorclass member (`batch_size`,
-`sum`, ...) and hide it. Defaults to `False`.
+fields can have the name of any tensorclass member (`names`,
+`keys`, ...) and hide it. Defaults to `False`.
 - **tensor_only** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - the `tensor_only` class flag: if
 `True`, every field annotation must be a tensor type or a tensor
 collection, and reading a field is faster. Defaults to `False`.

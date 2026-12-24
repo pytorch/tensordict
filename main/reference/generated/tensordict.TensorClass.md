@@ -153,17 +153,20 @@ Traceback (most recent call last):
 dataclasses.FrozenInstanceError: cannot assign to field 'x'
 ```
 - `shadow`: by default, a field whose name is a tensorclass member
-(`batch_size`, `device`, `names`, `sum`, `apply` and the
-other TensorDict methods) raises an `AttributeError` when the class
-is defined. `shadow=True` allows these names. The field then hides
-the member of the same name.
+(`batch_size`, `device`, `names`, `keys`, `apply`, ...)
+raises an `AttributeError` when the class is defined. `shadow=True`
+allows these names. The field then hides the member of the same name.
 
 ```
 >>> class Foo(TensorClass["shadow"]):
-... sum: torch.Tensor
->>> Foo(sum=torch.ones(3), batch_size=[3]).sum
+... keys: torch.Tensor
+>>> Foo(keys=torch.ones(3), batch_size=[3]).keys
 tensor([1., 1., 1.])
 ```
+
+Some method names that are likely field names, such as `load`,
+`mean`, `size` and `values`, need no flag. The field hides the
+method: call `TensorClass.mean(foo)` to reach it.
 - `skip_post_init_on_rebuild`: `__post_init__` runs on the data that
 comes in (the generated `__init__`, `from_tensordict`,
 `from_dict`, the other constructors such as `from_any` or
