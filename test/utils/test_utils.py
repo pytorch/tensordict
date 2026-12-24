@@ -2470,6 +2470,43 @@ def test_eager_import_does_not_load_triton(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.skipif(
+    not _can_defer_dynamo(), reason="PyTorch 2.16 and later can import Dynamo late"
+)
+def test_eager_use_does_not_load_dynamo():
+    # Dynamo and SymPy take about as long to import as torch, and only
+    # torch.compile needs them.
+    code = (
+        "import sys, torch\n"
+        "import tensordict, tensordict.nn\n"
+        "td = tensordict.TensorDict(x=torch.ones(4, 3), batch_size=[4])\n"
+        "td = torch.stack([td, td.expand(4)])[0].reshape(2, 2).to(torch.float64)\n"
+        "module = tensordict.nn.TensorDictModule(torch.neg, ['x'], ['y'])\n"
+        "assert (module(td.lock_().unlock_())['y'] == -1).all()\n"
+        "print([m for m in ('torch._dynamo', 'sympy') if m in sys.modules])\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=300
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "[]"
+
+
+@pytest.mark.parametrize(
+    "version, can_defer",
+    [
+        ("2.15.1", False),
+        ("2.16.0a0+cba4a42aa4", False),
+        ("2.16.0+cu135", True),
+        ("2.17.0a0+git123", True),
+    ],
+)
+def test_can_defer_dynamo(monkeypatch, version, can_defer):
+    # A pre-release of 2.16 can lack the fix of pytorch/pytorch#201689
+    monkeypatch.setattr(torch, "__version__", type(torch.__version__)(version))
+    assert _can_defer_dynamo() is can_defer
+
+
 @pytest.mark.parametrize("scenario", ["import", "dynamo_first"])
 def test_import_registers_dynamo_functions(scenario):
     # tensordict registers some of its functions with Dynamo when it is
