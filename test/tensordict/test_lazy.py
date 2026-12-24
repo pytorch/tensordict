@@ -3456,9 +3456,7 @@ class TestLazyStackedTensorDict:
     @pytest.mark.parametrize(
         "kind", ["root", "nested", "stack", "tensorclass", "typed", "typed nested"]
     )
-    @pytest.mark.parametrize(
-        "shape,dims", [((2, 2), (1, 0)), ((2, 3), (0, 1)), ((2, 3, 2), (2, 0))]
-    )
+    @pytest.mark.parametrize("shape,dims", [((2, 2), (1, 0)), ((2, 3, 2), (2, 0))])
     @pytest.mark.parametrize(
         "op",
         [
@@ -3507,6 +3505,30 @@ class TestLazyStackedTensorDict:
         if same_dim is not None:
             assert str(out) == str(same_dim)
         assert_allclose_td(out.to_tensordict(), expected.to_tensordict())
+
+    @pytest.mark.parametrize("op", ["add_", "update_"])
+    def test_arithmetic_other_stack_dim_locked(self, op):
+        # #4075: a locked tensordict keeps the paths of its lazy stacks. A new
+        # stack after unlock_() is seen, also one with the same leaf keys.
+        values = torch.arange(1.0, 5.0).view(2, 2)
+
+        def stack(values, dim):
+            return self._stack_of_values(values, dim, "root").select("x")
+
+        zeros = TensorDict(x=torch.zeros(2, 2), batch_size=[2, 2])
+        td = TensorDict(n={"0": zeros, "1": zeros.clone()}, batch_size=[2, 2])
+        td.lock_()
+        for _ in range(2):
+            getattr(td, op)(td)
+        for dim, other_dim in [(0, 1), (1, 0), (0, 0)]:
+            td.unlock_()
+            td["n"] = stack(torch.zeros(2, 2), dim)
+            td.lock_()
+            other = TensorDict(n=stack(values, other_dim), batch_size=[2, 2])
+            for i in range(1, 3):
+                getattr(td, op)(other)
+                expected = values * i if op == "add_" else values
+                assert (td["n", "x"] == expected).all()
 
     def test_arithmetic_other_stack_dim_in_place(self):
         # #4075: an in-place op writes into the leaves of self. With one

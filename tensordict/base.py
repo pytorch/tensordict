@@ -767,6 +767,28 @@ def _match_stack_dims(
     kept for another value. With ``None``, they raise a ``KeyError`` in the
     pairing, so ``others`` come back as they are.
     """
+    # is_compiling first: compiled code would guard on the cache
+    if is_compiling() or (cache := td._cache) is None:
+        paths = _stack_paths(td, keys)
+    else:
+        # a locked td lists its keys once: the paths belong to that list
+        cache = cache["_stack_paths"]
+        listed, paths = cache.get(0, (None, None))
+        if listed is not keys:
+            paths = _stack_paths(td, keys)
+            cache[0] = keys, paths
+    if paths:
+        for other in others:
+            if _is_tensor_collection(type(other)):
+                for path in paths:
+                    if _stack_dims_differ(td, other, path):
+                        return _restack(td, others, default)
+    return others
+
+
+def _stack_paths(td: TensorDictBase, keys: list) -> list[tuple[str, ...]]:
+    """The paths in ``keys`` that lead through a container of ``td`` other than a ``TensorDict``, cut after the last ``"0"``."""
+    paths = []
     container = checked = ()
     for key in keys:
         # A lazy stack lists its first member under "0". The leaves of one
@@ -783,12 +805,10 @@ def _match_stack_dims(
             node = td
             for part in path:
                 if type(node) is not _TENSORDICT_TYPE:
-                    for other in others:
-                        if _stack_dims_differ(td, other, path):
-                            return _restack(td, others, default)
+                    paths.append(path)
                     break
                 node = node._tensordict[part]
-    return others
+    return paths
 
 
 def _restack(td: TensorDictBase, others: tuple, default: Any) -> tuple:
@@ -905,12 +925,16 @@ def _tensor_keys(td: TensorDictBase) -> set[str]:
 
 def _unwrap_params(td: TensorDictBase) -> TensorDictBase:
     """The tensordict behind a tensorclass, a ``TypedTensorDict`` or a ``TensorDictParams``, else ``td``."""
-    if type(td) is _TENSORDICT_TYPE or getattr(type(td), "_lazy", False):
-        # a lazy stack wraps nothing
-        return td
-    # the module first: _unwrap takes longer to find that it wraps nothing
-    inner = td._param_td if isinstance(td, torch.nn.Module) else _unwrap(td)
-    return td if inner is td else _unwrap_params(inner)
+    while (cls := type(td)) is not _TENSORDICT_TYPE and cls is not _LAZY_STACK_TYPE:
+        if _is_tensorclass(cls):
+            td = td._tensordict
+        elif issubclass(cls, torch.nn.Module):
+            td = td._param_td
+        elif (attr := getattr(cls, "_wrapped_attr", None)) is not None:
+            td = getattr(td, attr)
+        else:
+            break
+    return td
 
 
 def _is_nested_td(value: Any) -> bool:
@@ -8380,7 +8404,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         keys, vals = self._items_list(True, True)
         source = dict(zip(*input_dict_or_td._items_list(True, True)))
         new_keys = [key for key in keys if key in source]
-        (restacked,) = _match_stack_dims(self, new_keys, input_dict_or_td)
+        # keys itself if all match: a locked self keeps the paths of that list
+        matched = keys if len(new_keys) == len(keys) else new_keys
+        (restacked,) = _match_stack_dims(self, matched, input_dict_or_td)
         if restacked is not input_dict_or_td:
             input_dict_or_td = restacked
             source = dict(zip(*input_dict_or_td._items_list(True, True)))
