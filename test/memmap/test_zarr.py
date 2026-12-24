@@ -18,6 +18,7 @@ import torch
 from tensordict import (
     from_zarr,
     lazy_stack,
+    MetaData,
     NonTensorData,
     NonTensorStack,
     PersistentTensorDict,
@@ -1526,6 +1527,118 @@ class TestZarrNonTensor:
         reopened = zarr.open_group(str(path), mode="r", use_consolidated=False)
         assert reopened["names"][:].tolist() == ["a", "a"]
         assert reopened["x"][:].tolist() == [0.0, 0.0]
+
+    # #3840: a nested list was written as its first value if the values of its
+    # first inner list are equal, and td[key] read only the first string
+    @pytest.mark.parametrize(
+        "value",
+        [
+            [["a", "a"], ["b", "b"]],
+            [[1, 1], [2, 2]],
+            [[0.5, 0.5], [1.5, 1.5]],
+            [[1, 1], [1, 2]],
+            [["a", "a"], [1, None]],
+            [[1], [2, 3]],
+            [[[1, 1], [1, 1]], [[1, 1], [2, 2]]],
+            [[[1], [1]], [[2], [2, 3]]],
+        ],
+        ids=str,
+    )
+    @pytest.mark.parametrize("write", ["to_zarr", "set", "set_"])
+    def test_nested_values(self, tmp_path, value, write):
+        path = tmp_path / "s.zarr"
+        td = TensorDict(s=NonTensorStack.from_list(value), batch_size=[2])
+        if write == "to_zarr":
+            ztd = td.to_zarr(path)
+        else:
+            ztd = PersistentTensorDict.from_zarr(path, mode="w", batch_size=[2])
+            if write == "set_":
+                ztd.set("s", "x")
+            getattr(ztd, write)("s", td.get("s"))
+        assert ztd["s"] == td["s"] == value
+        ztd.close()
+        ztd = PersistentTensorDict.from_zarr(path, batch_size=[2])
+        assert ztd["s"] == value
+        assert ztd.get("s").tolist() == value
+        assert ztd.to_tensordict()["s"] == value
+        assert ztd[1]["s"] == value[1]
+        ztd.close()
+
+    # #3840, #3848: a list of strings is stored as JSON if one ends in NUL, which
+    # numpy drops there, or holds a lone surrogate, which zarr cannot encode
+    @pytest.mark.parametrize("cls", [NonTensorData, MetaData])
+    @pytest.mark.parametrize(
+        "value",
+        [
+            ["a", "b\0"],
+            [["a", "a"], ["a\0", "\0"]],
+            ["a", "\udcff"],
+            [["a", "a"], ["\udcff", "b"]],
+        ],
+        ids=ascii,
+    )
+    def test_strings_stored_as_json(self, tmp_path, value, cls):
+        def stack(value):
+            if isinstance(value, list):
+                return NonTensorStack(*map(stack, value))
+            return cls(value)
+
+        path = tmp_path / "s.zarr"
+        ztd = PersistentTensorDict.from_zarr(path, mode="w", batch_size=[2])
+        ztd.set("s", stack(value))
+        ztd.close()
+        ztd = PersistentTensorDict.from_zarr(path, batch_size=[2])
+        assert ztd["s"] == value
+        assert ztd[1]["s"] == value[1]
+        ztd.close()
+
+    # #3840: numpy casts any value to bytes or bool, so that set_ wrote the
+    # first value into every element of such an array; it raises too
+    @pytest.mark.parametrize(
+        "column", [np.array([b"ann", b"bob"]), np.array([True, False])], ids=str
+    )
+    @pytest.mark.parametrize(
+        "value",
+        [
+            [["a"], ["b"]],
+            [[1, 1], [2, 2]],
+            [MetaData("a"), MetaData("a")],
+            [NonTensorData("a"), MetaData("a")],
+        ],
+        ids=["str", "int", "equal MetaData", "with MetaData"],
+    )
+    def test_set_nested_values_foreign_raises(self, tmp_path, column, value):
+        path = tmp_path / "foreign.zarr"
+        root = zarr.open_group(str(path), mode="w")
+        root.create_array("c", shape=(2,), dtype=column.dtype)[...] = column
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        value = NonTensorStack.from_list(value)
+        with pytest.raises(ValueError, match="Failed to update 'c'"):
+            td.set_("c", value)
+        with pytest.raises(RuntimeError, match="in place"):
+            td.set_at_("c", value, slice(None))
+        td.close()
+        reopened = zarr.open_group(str(path), mode="r", use_consolidated=False)
+        assert reopened["c"][...].tolist() == column.tolist()
+
+    # #3840: a stack of a value with a batch size and an inner stack, and a
+    # stack of MetaData, still raise in place over a tensor or a sub-tensordict
+    @pytest.mark.parametrize("key", ["x", "sub"])
+    @pytest.mark.parametrize("write", ["set_", "__setitem__"])
+    @pytest.mark.parametrize("cls", [NonTensorData, MetaData])
+    def test_set_stack_keeps_tensors(self, tmp_path, key, write, cls):
+        td = TensorDict(x=torch.ones(2), sub={"w": torch.ones(2, 3)}, batch_size=[2])
+        ztd = td.to_zarr(tmp_path / "s.zarr")
+        if cls is MetaData:
+            value = NonTensorStack(MetaData("a"), MetaData("b"))
+        else:
+            value = NonTensorStack(
+                NonTensorData("a", batch_size=[2]), NonTensorStack("b", "b")
+            )
+        with pytest.raises((TypeError, AttributeError)):
+            getattr(ztd, write)(key, value)
+        assert (ztd.to_tensordict() == td).all()
+        ztd.close()
 
     # #3840: a variable-length bytes column is not a string column: set_
     # raises as before and the column keeps its bytes

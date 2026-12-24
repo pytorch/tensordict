@@ -383,9 +383,7 @@ if _HAS_WRAPPER_SUBCLASS_FIX:
             return (UnbatchedTensor, (self._data, self.batch_size))
 
         @classmethod
-        def _stack_non_tensor(
-            cls, list_of_non_tensor, dim: int = 0, raise_if_non_unique=False
-        ):
+        def _stack_non_tensor(cls, list_of_non_tensor, dim: int = 0):
             first = list_of_non_tensor[0]
             ptr = first.data_ptr()
             if any(other.data_ptr() != ptr for other in list_of_non_tensor[1:]):
@@ -523,9 +521,7 @@ else:
             return (UnbatchedTensor, (self.as_subclass(torch.Tensor), self.batch_size))
 
         @classmethod
-        def _stack_non_tensor(
-            cls, list_of_non_tensor, dim: int = 0, raise_if_non_unique=False
-        ):
+        def _stack_non_tensor(cls, list_of_non_tensor, dim: int = 0):
             first = list_of_non_tensor[0]
             # Compare identities before data pointers: the Dynamo of torch 2.11
             # and 2.12 cannot trace data_ptr() on this subclass or compare its
