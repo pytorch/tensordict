@@ -1526,9 +1526,9 @@ def _parse_to(*args, **kwargs):
         if device is not None and device != other.device:
             raise ValueError("other and device cannot be both passed")
         device = other.device
-        from tensordict._archive import _td_method
-
-        dtypes = {val.dtype for val in _td_method(other, "values")(True, True)}
+        # a field of a tensorclass can hide the method: ask its tensordict
+        td = other._tensordict if _is_tensorclass(type(other)) else other
+        dtypes = {val.dtype for val in td.values(True, True)}
         if len(dtypes) > 1 or len(dtypes) == 0:
             dtype = None
         elif len(dtypes) == 1:

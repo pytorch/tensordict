@@ -1416,10 +1416,12 @@ def _is_user_method(member: Any) -> bool:
         member = member.__func__
     if not hasattr(type(member), "__get__"):
         return False  # a value, such as the default of a field
-    # the functions behind it, or else its type, such as the getter of a field
+    # Where the functions behind it are written: functools.wraps copies __module__.
+    # A descriptor without one, such as the getter of a field, has only its type.
+    modules = [f.__globals__.get("__name__") for f in _attribute_functions(member)]
     return any(
-        (part.__module__ or "").partition(".")[0] != "tensordict"
-        for part in _attribute_functions(member) or (type(member),)
+        (module or "").partition(".")[0] != "tensordict"
+        for module in modules or [type(member).__module__]
     )
 
 

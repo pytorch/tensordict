@@ -901,7 +901,8 @@ def _td_method(td, name: str):
 
     A field of a tensorclass hides the method that it is named after (#3676,
     #3695). Library code that calls a method on what can be a nested
-    tensorclass gets it here, if a field can have its name.
+    tensorclass gets it here, if a field can have its name. Code that runs for
+    each leaf tests for a Tensor first, which saves this call.
     """
     cls = type(td)
     if (

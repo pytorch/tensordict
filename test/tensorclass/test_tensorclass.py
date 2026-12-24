@@ -11749,6 +11749,7 @@ class TestShadow:
             staticmethod(lambda: 1),
             functools.partialmethod(lambda self, x: x, 1),
             functools.cached_property(lambda self: 1),
+            functools.wraps(TensorDict.size)(lambda self: 1),
             Path().exists,
         ],
         ids=lambda member: type(member).__name__,
