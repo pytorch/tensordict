@@ -108,4 +108,4 @@ for i in range(steps):
 - `TensorClass` is a base class. The decorator is `@tensorclass`.
 - Don't write `to`, `clone`, `__getitem__`, `stack`, `save`, or `load` yourself: they exist, also for nested fields.
 
-Documentation for agents: https://docs.pytorch.org/tensordict/stable/llms.txt
+The documentation, as a list of Markdown pages: https://docs.pytorch.org/tensordict/stable/llms.txt

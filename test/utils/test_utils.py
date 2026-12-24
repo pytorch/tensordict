@@ -12,6 +12,7 @@ import gc
 import importlib
 import inspect
 import itertools
+import json
 import os
 import pkgutil
 import queue
@@ -1386,6 +1387,22 @@ def test_agent_skill(monkeypatch, tmp_path):
     assert (cast.load.dtype, cast.index.dtype) == (torch.float64, torch.int64)
     with pytest.raises(ValueError, match="use the attribute"):
         mesh["load"]
+
+
+def test_agent_plugin():
+    # Claude Code and Codex install the guide as a plugin from the repository
+    root = Path(__file__).parents[2]
+    if not (root / "pyproject.toml").exists():
+        pytest.skip("the plugin files are only available in a source checkout")
+    marketplace = json.loads((root / ".claude-plugin/marketplace.json").read_text())
+    (entry,) = marketplace["plugins"]
+    # Claude Code rejects a relative source without the leading "./"
+    assert entry["source"].startswith("./")
+    plugin = root / entry["source"]
+    manifest = json.loads((plugin / ".claude-plugin/plugin.json").read_text())
+    assert marketplace["name"] == entry["name"] == manifest["name"] == "tensordict"
+    guides = [path.relative_to(plugin) for path in plugin.rglob("SKILL.md")]
+    assert guides == [Path("skills/tensordict/SKILL.md")]
 
 
 # Warning hygiene (#3232). Python builds a warning's message before it
