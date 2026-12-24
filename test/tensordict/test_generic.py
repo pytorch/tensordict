@@ -5904,80 +5904,44 @@ print("done")
             assert empty.names == []
             assert not any(str(w.message).startswith("empty(") for w in record)
 
-    @pytest.mark.parametrize(
-        "kind",
-        [
-            "td",
-            "subclass",
-            "tensorclass",
-            "typed",
-            "lazy",
-            "params",
-            pytest.param(
-                "h5",
-                marks=pytest.mark.skipif(not _has_h5py, reason="h5py not installed"),
-            ),
-        ],
-    )
     @pytest.mark.parametrize("lock", [False, True])
-    def test_empty_recurse_without_tensors_is_new(self, kind, lock, tmp_path):
+    def test_empty_recurse_without_tensors_is_new(self, lock):
         # #4096: the result held the nested tensordicts of td that have no
         # tensors, so a write into the result changed td
-        class SubTD(TensorDict):
-            pass
-
-        class Data(TensorClass):
-            x: torch.Tensor = None
-            s: str = None
-
-            def __post_init__(self):
-                calls.append(self)
-
-        class Typed(TypedTensorDict):
-            n: TensorDict
-
-        calls = []
-        if kind == "td":
-            info = TensorDict(n=TensorDict(batch_size=[2]), s="s", batch_size=[2])
-        elif kind == "subclass":
-            info = SubTD(n=SubTD(batch_size=[2]), batch_size=[2])
-        elif kind == "tensorclass":
-            info = Data(s="s", batch_size=[2])
-        elif kind == "typed":
-            info = Typed(n=TensorDict(batch_size=[2]), batch_size=[2])
-        elif kind == "lazy":
-            info = lazy_stack([TensorDict(s="s"), TensorDict(s="t")])
-        elif kind == "params":
-            info = TensorDictParams(TensorDict(batch_size=[2]))
-        else:
-            info = PersistentTensorDict(
-                filename=tmp_path / "f.h5", mode="w", batch_size=[2]
-            )
-            info["n"] = TensorDict(batch_size=[2])
-        td = TensorDict(a=torch.ones(2), info=info, batch_size=[2])
-        assert td.get("info") is info
+        info = TensorDict(n=TensorDict(batch_size=[2]), s="s", batch_size=[2])
+        td = TensorDict(a=torch.ones(2), info=info, batch_size=[2], names=["t"])
+        info = td.get("info")
         if lock:
             td.lock_()
-        calls.clear()
         keys = list(td.keys(True))
         td_empty = td.empty(recurse=True)
-        assert not calls
         new = td_empty.get("info")
-        assert new is not info
-        # an h5 file gives a tensordict in memory, as for td = info
-        assert type(new) is (TensorDict if kind == "h5" else type(info))
-        assert new.batch_size == info.batch_size
+        for key in ("info", ("info", "n")):
+            assert td_empty.get(key) is not td.get(key)
+            assert type(td_empty.get(key)) is TensorDict
+            assert td_empty.get(key).batch_size == (2,)
+            assert td_empty.get(key).names == ["t"]
+            assert not td_empty.get(key).is_locked
         assert list(new.keys(True)) == list(info.keys(True))
-        assert not new.is_locked
+        assert new["s"] == "s"
         assert info.is_locked is lock
-        if "s" in new.keys():
-            assert td_empty["info", "s"] == td["info", "s"]
-        if kind != "typed":
-            td_empty["info", "x"] = torch.zeros(2)
-        if "n" in info.keys():
-            assert new.get("n") is not info.get("n")
-            td_empty["info", "n", "y"] = torch.zeros(2)
+        td_empty["info", "x"] = torch.zeros(2)
+        td_empty["info", "n", "y"] = torch.zeros(2)
         assert list(td.keys(True)) == keys
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_empty_recurse_params_without_tensors(self, nested):
+        # #4096: a nested TensorDictParams without tensors is not copied, as a
+        # copy would not turn the tensors that are written into it into parameters
+        key = ("k", "p") if nested else ("p",)
+        td = TensorDict(a=torch.ones(2), batch_size=[2])
+        td[key] = TensorDictParams(TensorDict(batch_size=[2]))
+        other = TensorDict({(*key, "x"): torch.ones(2)}, batch_size=[2])
+        out = merge_tensordicts(td, other)
+        assert type(out.get(key)) is TensorDictParams
+        assert isinstance(out[(*key, "x")], nn.Parameter)
+        assert len(list(out.get(key).parameters())) == 1
+        out[(*key, "x")].sum().backward()
 
     @pytest.mark.parametrize("shared", [None, "memory", "memmap"])
     def test_empty_recurse_kwargs(self, shared, tmpdir):

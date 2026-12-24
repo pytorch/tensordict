@@ -1546,8 +1546,8 @@ def merge_tensordicts(
             else:
                 first = None
             if node is not None and node is first:
-                # A non-tensor entry, or, in compiled code, a sub-tensordict of
-                # tensordicts[0] that empty() did not copy: do not write into it
+                # An entry of tensordicts[0] that empty() does not copy (all but
+                # an exact TensorDict): do not write into it
                 break
             if node is None or _is_leaf_nontensor(type(node)):
                 break

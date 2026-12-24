@@ -218,30 +218,20 @@ def _clone_value(value, recurse: bool):
 
 
 def _copy_without_tensors(value):
-    """A new object for ``value``, an entry from which ``empty(recurse=True)`` removes nothing.
+    """A new object for ``value`` if it is exactly a TensorDict, else ``value``.
 
-    Without it, the result would hold the nested tensordict of its source, and
-    a write into one would change the other (#4096).
+    For the entries from which ``empty(recurse=True)`` removes nothing: a write
+    into the result must not change the source (#4096). The other kinds of
+    tensordicts stay shared, as a copy can lose their parameters, type, or state.
     """
-    cls = type(value)
-    if not _is_tensor_collection(cls) or _pass_through(value):
+    if type(value) is not TensorDict:
         return value
-    if cls is TensorDict:
-        return value._new_unsafe(
-            {key: _copy_without_tensors(val) for key, val in value._tensordict.items()},
-            batch_size=value.batch_size,
-            device=value.device,
-            names=value._maybe_names(),
-        )
-    if is_compiling() or torch._C._functorch.maybe_current_level() is not None:
-        # A compiled copy of a subclass is a TensorDict, and one of a
-        # tensorclass runs __post_init__ again. Under vmap, a copy of a lazy
-        # stack has the batch dim twice. Keep the entry.
-        return value
-    if value._reads_return_copies:
-        # a copy would share the file
-        return value.empty(recurse=True)
-    return value._clone(recurse=False)
+    return value._new_unsafe(
+        {key: _copy_without_tensors(val) for key, val in value._tensordict.items()},
+        batch_size=value.batch_size,
+        device=value.device,
+        names=value._maybe_names(),
+    )
 
 
 def _propagate_lock_dense(td, lock_parents_weakrefs):

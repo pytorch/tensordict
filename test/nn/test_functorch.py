@@ -314,8 +314,8 @@ class TestVmap:
 
     @pytest.mark.parametrize("nested", [False, True])
     def test_vmap_nested_lazy_stack_without_tensors(self, nested):
-        # #4096: empty(recurse=True) copies the nested tensordicts that have no
-        # tensors, but a copy of a lazy stack under vmap has the batch dim twice
+        # #4096: empty(recurse=True) copies the nested TensorDicts that have no
+        # tensors, and no lazy stack: under vmap, its copy has the batch dim twice
         def info():
             return LazyStackedTensorDict.lazy_stack(
                 [TensorDict(s="a"), TensorDict(s="b")]
