@@ -338,11 +338,11 @@ class _NonTensorStackArray:
         self.shape = shape
 
 
-def _all_of_type(values, ndim, cls) -> bool:
-    """Whether every element of the ``ndim``-deep nested list ``values`` is exactly of type ``cls``."""
+def _all_of_type(values, ndim, *types) -> bool:
+    """Whether every element of the ``ndim``-deep nested list ``values`` is exactly of one of the ``types``."""
     if ndim == 0:
-        return type(values) is cls
-    return all(_all_of_type(value, ndim - 1, cls) for value in values)
+        return type(values) in types
+    return all(_all_of_type(value, ndim - 1, *types) for value in values)
 
 
 def _is_utf8(string) -> bool:
@@ -553,23 +553,30 @@ class _H5Backend(_PersistentBackend):
             isinstance(value, bytes)
             # np.bytes_ is a fixed-width value: one of full length is complete
             and (type(value) is bytes or len(value) < node.dtype.itemsize)
-            and self._has_lengths(node)
+            and self._has_attr(node, _H5_LENGTHS_ATTR)
         ):
             # as bytes: a pickle of an np.bytes_ drops these characters again
             return value.ljust(node.attrs[_H5_LENGTHS_ATTR], b"\0")
         return value
 
     @staticmethod
-    def _has_lengths(node) -> bool:
+    def _has_attr(node, name) -> bool:
+        """The same as ``name in node.attrs``, but faster."""
         import h5py
 
-        # faster than a lookup in node.attrs
-        return h5py.h5a.exists(node.id, _H5_LENGTHS_ATTR.encode())
+        return h5py.h5a.exists(node.id, name.encode())
+
+    def non_tensor_stack_shape(self, node):
+        # most entries are no stack: h5py is slow to look up a missing attribute
+        if self._has_attr(node, _STACK_ATTR):
+            return super().non_tensor_stack_shape(node)
+        return None
 
     @staticmethod
     def _add_lengths(array, values):
         """``array``, with the lengths of the bytes ``values`` in its dtype if one ends in a NUL character."""
-        if array.ravel().tolist() == values:
+        # the last characters only: a comparison would copy large values
+        if b"\0" not in [value[-1:] for value in values]:
             return array
         lengths = np.array([len(value) for value in values])
         if (lengths == array.dtype.itemsize).all():
@@ -590,7 +597,7 @@ class _H5Backend(_PersistentBackend):
         metadata = value.dtype.metadata if isinstance(value, np.ndarray) else None
         lengths = (metadata or {}).get(_H5_LENGTHS_ATTR)
         if lengths is None:
-            if self._has_lengths(node):
+            if self._has_attr(node, _H5_LENGTHS_ATTR):
                 del node.attrs[_H5_LENGTHS_ATTR]
         elif value.shape == node.shape:
             # not one value for each element of an array
@@ -921,9 +928,9 @@ class _H5Backend(_PersistentBackend):
             ):
                 return False
         node[()] = data
-        self._write_lengths(
-            node, self.encode_non_tensor(data) if isinstance(data, bytes) else data
-        )
+        if isinstance(data, bytes) and data.endswith(b"\0"):
+            data = self.encode_non_tensor(data)
+        self._write_lengths(node, data)
         return True
 
     def encode_non_tensor(self, value):
@@ -949,7 +956,9 @@ class _H5Backend(_PersistentBackend):
                 )
             self.check_storable("".join(array.ravel()))
         elif any(
-            _all_of_type(values, len(shape), cls) for cls in (bytes, bool, int, float)
+            _all_of_type(values, len(shape), *types)
+            # a file gives a value as bytes or np.bytes_ (see read_non_tensor)
+            for types in ((bytes, np.bytes_), (bool,), (int,), (float,))
         ):
             # the opaque encoding keeps these values and their type
             array = self.encode_non_tensor(values)
@@ -972,7 +981,7 @@ class _H5Backend(_PersistentBackend):
             # the variable-length strings written for a stack of str
             return node.asstr()[()].tolist()
         value = node[()]
-        if value.dtype.kind == "S" and self._has_lengths(node):
+        if value.dtype.kind == "S" and self._has_attr(node, _H5_LENGTHS_ATTR):
             lengths = np.broadcast_to(node.attrs[_H5_LENGTHS_ATTR], value.size)
             # numpy's void dtype keeps the NUL characters at the end
             items = value.ravel().view(f"V{value.dtype.itemsize}").tolist()

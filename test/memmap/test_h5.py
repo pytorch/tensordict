@@ -1403,6 +1403,32 @@ class TestH5Serialization:
         assert data.get("t").tolist() == expected
         h5td.close()
 
+    # #4089: a file gives b"ab\0" as bytes and b"ab" as np.bytes_; a stack of
+    # both, or of two np.bytes_, is a list of bytes
+    @pytest.mark.parametrize("write", ["to_h5", "set", "set_"])
+    @pytest.mark.parametrize("lazy", [False, True])
+    @pytest.mark.parametrize("values", [[b"ab", b"ab\0"], [b"ab", b"cd"]])
+    def test_h5_bytes_nul_two_files(self, tmp_path, values, lazy, write):
+        files = [
+            TensorDict(s=value, x=torch.zeros(3)).to_h5(tmp_path / f"{i}.h5")
+            for i, value in enumerate(values)
+        ]
+        if lazy:
+            td = lazy_stack(files)
+        else:
+            td = torch.stack([file.to_tensordict() for file in files])
+        if write == "to_h5":
+            h5td = td.to_h5(tmp_path / "out.h5")
+        else:
+            h5td = PersistentTensorDict(
+                filename=tmp_path / "out.h5", mode="w", batch_size=[2]
+            )
+            h5td.set("s", NonTensorStack("x", "y"))
+            getattr(h5td, write)("s", td.get("s"))
+        assert h5td.get("s").tolist() == values
+        for file in (*files, h5td):
+            file.close()
+
     # #4089: a write in place updates or removes the length of the old value
     @pytest.mark.parametrize(
         "values",
