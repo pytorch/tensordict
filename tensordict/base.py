@@ -8539,7 +8539,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         stacks, does this in each member, and a tensorclass or a
         :class:`~tensordict.nn.TensorDictParams` follows the rule of the
         tensordict it wraps. A :class:`~tensordict.PersistentTensorDict` keeps
-        the groups already on the path. Any other entry on the path, such as a
+        the groups already on the path. In a lazy stack, files,
+        ``TensorDictParams``, and indexed views do the same as outside of the
+        stack. Any other entry on the path, such as a
         tensor, a lazy stack, a tensorclass, a typed tensordict or a locked
         tensordict, is replaced by a new empty tensordict, and so is every
         level of the path when the tensordict is of any other type, such as a
@@ -8582,9 +8584,11 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         replaces any other entry with a new empty tensordict. Every other
         class replaces each level of the path. ``LazyStackedTensorDict``
         overrides it: a stack of plain ``TensorDict`` instances, or of such
-        stacks, hands the key to each member. ``_SubTensorDict`` and
-        ``TypedTensorDict`` override it to follow the rule of a plain source,
-        and ``PersistentTensorDict`` to keep the groups on the path.
+        stacks, hands the key to each member, and any other stack hands it to
+        the members that must create the path themselves, such as files.
+        ``_SubTensorDict`` and ``TypedTensorDict`` override it to follow the
+        rule of a plain source, and ``PersistentTensorDict`` to keep the
+        groups on the path.
         """
         from tensordict._td import TensorDict
 

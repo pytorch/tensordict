@@ -1127,6 +1127,24 @@ def _sources_as_read(sources, dests, is_leaf, update_batch_size):
         _SKIP_TENSORCLASS_POST_INIT.reset(token)
 
 
+def _creates_nested_itself(td) -> bool:
+    """Whether a nested path must be created by ``td.create_nested``, or by that of a member if ``td`` is a lazy stack.
+
+    True for a file, a ``TensorDictParams``, and an indexed view. They do not
+    store the empty tensordict that ``set`` gives them, so what is added to it
+    afterwards is lost (#4123).
+    """
+    from tensordict.nn.params import TensorDictParams
+
+    td = _unwrap(td)
+    if isinstance(td, LazyStackedTensorDict):
+        return any(map(_creates_nested_itself, td.tensordicts))
+    if isinstance(td, _SubTensorDict):
+        # a view of a file does not create the path itself either
+        return not _creates_nested_itself(td._source)
+    return isinstance(td, (PersistentTensorDict, TensorDictParams))
+
+
 def _unwrap_params(td) -> Any:
     """The tensordict behind a tensorclass, a ``TypedTensorDict``, or a ``TensorDictParams``, else ``td``."""
     td = _unwrap(td)
@@ -2512,12 +2530,20 @@ class LazyStackedTensorDict(TensorDictBase):
     def _create_nested_tuple(self, key):
         # A stack of plain TensorDicts, or of such stacks, hands the key to
         # each member, which keeps or replaces its own entry at key[0]. Any
-        # other stack, such as a NonTensorStack or a stack of files, replaces
-        # each level.
-        if len(key) == 1 or not self._hands_nested_key_to_members():
-            return super()._create_nested_tuple(key)
-        for td in self.tensordicts:
-            td._create_nested_tuple(key)
+        # other stack, such as a NonTensorStack or a stack of tensorclasses,
+        # replaces each level, except in members such as files, which must
+        # create the path themselves.
+        if len(key) > 1 and self._hands_nested_key_to_members():
+            for td in self.tensordicts:
+                td._create_nested_tuple(key)
+        elif len(key) > 1 and _creates_nested_itself(self):
+            for td in self.tensordicts:
+                if _creates_nested_itself(td):
+                    td.create_nested(key)
+                else:
+                    LazyStackedTensorDict(td)._create_nested_tuple(key)
+        else:
+            super()._create_nested_tuple(key)
 
     def _hands_nested_key_to_members(self) -> bool:
         return all(

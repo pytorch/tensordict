@@ -5470,6 +5470,38 @@ print("done")
         assert set(td[1, 0].keys(True)) == {"a", ("a", "x"), ("a", "b")}
         assert set(td[1, 1].keys(True)) == {"a", ("a", "b")}
 
+    @pytest.mark.parametrize("member", ["params", "sub"])
+    @pytest.mark.parametrize("entry", [True, False])
+    def test_create_nested_lazy_stack_of_wrappers(self, member, entry):
+        # #4123: a lazy stack of TensorDictParams or indexed views created only
+        # the first level of the key, or raised.
+        def make():
+            td = TensorDict(x=torch.zeros(2, 3), batch_size=[2, 3])
+            if entry:
+                td["a", "y"] = torch.ones(2, 3)
+            if member == "params":
+                return TensorDictParams(td)
+            return td._get_sub_tensordict(0)
+
+        members = [make(), make()]
+        td = lazy_stack(members)
+        assert td.create_nested(("a", "b", "c")) is td
+        expected = {"x", "a", ("a", "b"), ("a", "b", "c")}
+        if entry:
+            expected.add(("a", "y"))
+        for td in members:
+            assert set(td.keys(True)) == expected
+        if entry and member == "params":
+            assert isinstance(members[0]["a", "y"], nn.Parameter)
+
+    def test_create_nested_lazy_stack_mixed_non_tensor(self):
+        # #4123: next to a TensorDictParams, a NonTensorData still raises.
+        td = lazy_stack(
+            [TensorDictParams(TensorDict(x=torch.zeros(()))), NonTensorData("a")]
+        )
+        with pytest.raises(KeyError, match="only 'data' keys"):
+            td.create_nested(("a", "b"))
+
     @pytest.mark.parametrize("idx", [0, (slice(None), 1)])
     def test_create_nested_sub_tensordict(self, idx):
         # A view keeps the entries of a plain TensorDict on the path, in every

@@ -2669,6 +2669,20 @@ class TestZarrWriteOps:
         ztd.create_nested("b")
         assert set(ztd.keys(True)) == {"a", "b"}
 
+    def test_create_nested_lazy_stack(self, ztd):
+        # #4123: a lazy stack of files created only the first level of the key
+        lazy_stack([ztd]).create_nested(("b", "d"))
+        lazy_stack([ztd]).create_nested(("n", "e", "f"))
+        assert set(ztd.keys(True)) == {
+            "a",
+            "b",
+            ("b", "c"),
+            ("b", "d"),
+            "n",
+            ("n", "e"),
+            ("n", "e", "f"),
+        }
+
     def test_create_nested_read_only(self, ztd, tmp_path):
         # a read-only store raises the errors of zarr's create_group at the
         # first level of the key, as before #3008's fix
