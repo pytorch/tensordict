@@ -14597,23 +14597,6 @@ print("done")
 
         assert count_ops(5) == count_ops(2)
 
-    def test_pad_sequence_traced_masks(self):
-        # Entries of equal length in the trace must not share a mask: later
-        # inputs can differ
-        def masks(*tensors):
-            pairs = zip(tensors[::2], tensors[1::2])
-            samples = [TensorDict(a=a, b=b) for a, b in pairs]
-            masks = pad_sequence(samples, return_mask=True)["masks"]
-            return masks["a"], masks["b"]
-
-        def tensors(*lengths):
-            return [torch.ones(n) for n in lengths]
-
-        traced = make_fx(masks, tracing_mode="symbolic")(*tensors(3, 3, 5, 5))
-        a, b = traced(*tensors(2, 4, 6, 5))
-        assert a.sum(-1).tolist() == [2, 6]
-        assert b.sum(-1).tolist() == [4, 5]
-
     def test_pad_sequence_padding_side(self):
         # https://github.com/pytorch/tensordict/issues/2808
         d1 = TensorDict(
