@@ -2626,6 +2626,24 @@ def _may_index_past_batch_dims(index, batch_dims: int) -> bool:
     return used > batch_dims
 
 
+def _check_index_without_batch_dims(index) -> None:
+    """Raises if ``index`` selects elements of a tensordict without batch dims."""
+    if index is None or isinstance(index, (bool, np.bool_)):
+        return
+    if isinstance(index, torch.Tensor) and index.dtype == torch.bool and not index.ndim:
+        return
+    if isinstance(index, tuple):
+        # a 1-tuple of a tuple stays as is (#3632)
+        if len(index) == 1 and not isinstance(index[0], tuple):
+            return _check_index_without_batch_dims(index[0])
+        # None and the scalar bools use no dim
+        elif all(_read_element(idx)[1] == 0 for idx in index):
+            return
+    raise RuntimeError(
+        f"indexing a tensordict with td.batch_dims==0 is not permitted. Got index {index}."
+    )
+
+
 def _index_runs_past_batch_dims(index, batch_dims: int) -> bool:
     """``True`` if ``index`` uses more than ``batch_dims`` dims, as torch reads it (#3202)."""
     try:
@@ -12900,29 +12918,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         batch_size = self.batch_size
         batch_dims = len(batch_size)
 
-        def _check_for_invalid_index(index):
-            if batch_size:
-                return
-            if index is None or isinstance(index, (bool, np.bool_)):
-                return
-            if (
-                isinstance(index, torch.Tensor)
-                and index.dtype == torch.bool
-                and not index.ndim
-            ):
-                return
-            if isinstance(index, tuple):
-                # a 1-tuple of a tuple stays as is (#3632)
-                if len(index) == 1 and not isinstance(index[0], tuple):
-                    return _check_for_invalid_index(index[0])
-                # None and the scalar bools use no dim
-                elif all(_read_element(idx)[1] == 0 for idx in index):
-                    return
-            raise RuntimeError(
-                f"indexing a tensordict with td.batch_dims==0 is not permitted. Got index {index}."
-            )
-
-        _check_for_invalid_index(index)
+        if not batch_size:
+            _check_index_without_batch_dims(index)
 
         # perf: in eager mode an exact Tensor, which is neither unbatched nor a
         # TensorDict, goes straight to _get_item. Under torch.compile, also in

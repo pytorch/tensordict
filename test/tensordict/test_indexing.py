@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import gc
 import itertools
 import json
 import pathlib
@@ -1517,6 +1518,31 @@ class TestTupleInIndex:
         assert (result == expected).all()
         x = torch.arange(60.0).reshape(3, 4, 5)
         assert torch.equal(result["x"], x[(0, 2), 1])
+
+
+def test_indexing_leaves_no_reference_cycle():
+    # An index frees what it builds by reference counting: a cycle per call
+    # would leave garbage for the collector, whose runs slow down the loop
+    td = TensorDict(
+        a=torch.zeros(4, 3),
+        n=TensorDict(b=torch.zeros(4, 3), batch_size=[4]),
+        batch_size=[4],
+    )
+    indices = [0, slice(2), [0, 1], (0,), torch.arange(2), torch.ones(4) > 0, None]
+    for index in indices:
+        td[index]  # warm up caches
+    # freeing what earlier tests left, such as compiled graphs, can leave more
+    # garbage
+    while gc.collect():
+        pass
+    gc.disable()
+    try:
+        for index in indices:
+            for _ in range(10):
+                td[index]
+        assert gc.collect() == 0
+    finally:
+        gc.enable()
 
 
 if __name__ == "__main__":
