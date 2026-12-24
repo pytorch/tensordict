@@ -319,6 +319,9 @@ class _PersistentBackend:
 
 # marks the h5 string datasets that tensordict wrote
 _H5_STR_ATTR = "__tensordict_str__"
+# the lengths of the bytes in an h5 dataset if one of them ends in a NUL character,
+# which h5py drops: an int, or an array of one length per value (#4089)
+_H5_LENGTHS_ATTR = "__tensordict_lengths__"
 # marks the arrays that hold the elements of a NonTensorStack, with its shape
 _STACK_ATTR = "__tensordict_stack__"
 # the batch size and names of an h5 group, as a JSON string (#3263)
@@ -335,11 +338,11 @@ class _NonTensorStackArray:
         self.shape = shape
 
 
-def _all_of_type(values, ndim, cls) -> bool:
-    """Whether every element of the ``ndim``-deep nested list ``values`` is exactly of type ``cls``."""
-    if ndim == 0:
-        return type(values) is cls
-    return all(_all_of_type(value, ndim - 1, cls) for value in values)
+def _all_of_type(values, ndim, *types) -> bool:
+    """Whether every element of the ``ndim``-deep nested list ``values`` is exactly of one of the ``types``."""
+    if ndim == 1:
+        return set(map(type, values)).issubset(types)
+    return all(_all_of_type(value, ndim - 1, *types) for value in values)
 
 
 def _is_utf8(string) -> bool:
@@ -546,7 +549,59 @@ class _H5Backend(_PersistentBackend):
                 FutureWarning,
                 stacklevel=_user_stacklevel(),
             )
+        if (
+            isinstance(value, bytes)
+            # np.bytes_ is a fixed-width value: one of full length is complete
+            and (type(value) is bytes or len(value) < node.dtype.itemsize)
+            and self._has_attr(node, _H5_LENGTHS_ATTR)
+        ):
+            # as bytes: a pickle of an np.bytes_ drops these characters again
+            return value.ljust(node.attrs[_H5_LENGTHS_ATTR], b"\0")
         return value
+
+    @staticmethod
+    def _has_attr(node, name) -> bool:
+        """The same as ``name in node.attrs``, but faster."""
+        import h5py
+
+        return h5py.h5a.exists(node.id, name.encode())
+
+    def non_tensor_stack_shape(self, node):
+        # most entries are no stack: h5py is slow to look up a missing attribute
+        if self._has_attr(node, _STACK_ATTR):
+            return super().non_tensor_stack_shape(node)
+        return None
+
+    @staticmethod
+    def _add_lengths(array, values):
+        """``array``, with the lengths of the bytes ``values`` in its dtype if one ends in a NUL character."""
+        # the last characters only: a comparison would copy large values
+        if b"\0" not in [value[-1:] for value in values]:
+            return array
+        lengths = np.array([len(value) for value in values])
+        if (lengths == array.dtype.itemsize).all():
+            lengths = array.dtype.itemsize
+        else:
+            lengths = lengths.astype(np.min_scalar_type(array.dtype.itemsize))
+            # an attribute holds less than 64 KiB
+            if lengths.nbytes > 64_000:
+                raise ValueError(
+                    "h5 cannot keep the NUL characters at the end of bytes in a list "
+                    f"of {len(values)} values of different lengths: it is too long. "
+                    "Use zarr, or a TensorDict saved with memmap."
+                )
+        return array.astype(np.dtype(array.dtype, metadata={_H5_LENGTHS_ATTR: lengths}))
+
+    def _write_lengths(self, node, value) -> None:
+        """Writes the lengths that ``value``, just written to ``node``, carries, or removes old ones."""
+        metadata = value.dtype.metadata if isinstance(value, np.ndarray) else None
+        lengths = (metadata or {}).get(_H5_LENGTHS_ATTR)
+        if lengths is None:
+            if self._has_attr(node, _H5_LENGTHS_ATTR):
+                del node.attrs[_H5_LENGTHS_ATTR]
+        elif value.shape == node.shape:
+            # not one value for each element of an array
+            node.attrs[_H5_LENGTHS_ATTR] = lengths
 
     def read_at(self, node, idx, device):
         try:
@@ -603,6 +658,10 @@ class _H5Backend(_PersistentBackend):
                 node[idx] = torch.as_tensor(value)
             else:
                 raise err
+        if isinstance(value, str) or (
+            type(value) is np.ndarray and value.dtype.kind == "S"
+        ):
+            self._write_lengths(node, value)
 
     @staticmethod
     def _check_empty_fits(node, idx, value) -> None:
@@ -774,8 +833,11 @@ class _H5Backend(_PersistentBackend):
             if isinstance(value, str):
                 # marks the strings that tensordict wrote, to read them as str
                 node.attrs[_H5_STR_ATTR] = True
-            elif stack_shape is not None:
-                node.attrs[_STACK_ATTR] = list(stack_shape)
+            else:
+                if stack_shape is not None:
+                    node.attrs[_STACK_ATTR] = list(stack_shape)
+                if _H5_LENGTHS_ATTR in (value.dtype.metadata or ()):
+                    self._write_lengths(node, value)
             return True
         except (ValueError, OSError) as err:
             if "name already exists" in str(err):
@@ -785,7 +847,7 @@ class _H5Backend(_PersistentBackend):
 
     def copy_dataset(self, dest_file, key, src_node, kwargs) -> None:
         node = self._create_dataset(dest_file, key, src_node, kwargs)
-        for attr in (_H5_STR_ATTR, _STACK_ATTR):
+        for attr in (_H5_STR_ATTR, _STACK_ATTR, _H5_LENGTHS_ATTR):
             if attr in src_node.attrs:
                 node.attrs[attr] = src_node.attrs[attr]
 
@@ -886,6 +948,9 @@ class _H5Backend(_PersistentBackend):
             ):
                 return False
         node[()] = data
+        if isinstance(data, bytes) and data.endswith(b"\0"):
+            data = self.encode_non_tensor(data)
+        self._write_lengths(node, data)
         return True
 
     def encode_non_tensor(self, value):
@@ -894,7 +959,8 @@ class _H5Backend(_PersistentBackend):
         import h5py
 
         out = np.array(value)
-        return out.astype(h5py.opaque_dtype(out.dtype))
+        out = out.astype(h5py.opaque_dtype(out.dtype))
+        return self._add_lengths(out, [value]) if isinstance(value, bytes) else out
 
     def encode_non_tensor_stack(self, values, shape):
         import h5py
@@ -910,10 +976,15 @@ class _H5Backend(_PersistentBackend):
                 )
             self.check_storable("".join(array.ravel()))
         elif any(
-            _all_of_type(values, len(shape), cls) for cls in (bytes, bool, int, float)
+            _all_of_type(values, len(shape), *types)
+            # a file gives a value as bytes or np.bytes_ (see read_non_tensor)
+            for types in ((bytes, np.bytes_), (bool,), (int,), (float,))
         ):
             # the opaque encoding keeps these values and their type
             array = self.encode_non_tensor(values)
+            if array.dtype.kind == "S":
+                values = np.array(values, dtype=object).ravel().tolist()
+                array = self._add_lengths(array, values)
         else:
             raise TypeError(
                 "Cannot write a NonTensorStack to h5 unless its elements are all "
@@ -929,7 +1000,14 @@ class _H5Backend(_PersistentBackend):
         if string_info is not None and string_info.length is None:
             # the variable-length strings written for a stack of str
             return node.asstr()[()].tolist()
-        return node[()].tolist()
+        value = node[()]
+        if value.dtype.kind == "S" and self._has_attr(node, _H5_LENGTHS_ATTR):
+            lengths = np.broadcast_to(node.attrs[_H5_LENGTHS_ATTR], value.size)
+            # numpy's void dtype keeps the NUL characters at the end
+            items = value.ravel().view(f"V{value.dtype.itemsize}").tolist()
+            items = [item[:n] for item, n in zip(items, lengths.tolist())]
+            value = np.array(items, dtype=object).reshape(value.shape)
+        return value.tolist()
 
     def holds_rows(self, node, batch_size) -> bool:
         import h5py
@@ -3156,17 +3234,6 @@ class PersistentTensorDict(
                 # element
                 values = value.tolist()
                 out = self._backend.encode_non_tensor_stack(values, value.batch_size)
-                if (
-                    self._backend.name == "h5"
-                    and out.array.dtype.kind == "S"
-                    and out.array.tolist() != values
-                    # a flat list still loses them, as a single value does
-                    and _leading_value(value) is not NO_DEFAULT
-                ):
-                    raise ValueError(
-                        "h5 drops the NUL characters at the end of bytes. Use zarr, "
-                        "or a TensorDict saved with memmap."
-                    )
             else:
                 out = self._backend.encode_non_tensor(data)
         elif is_tensor_collection(value):
