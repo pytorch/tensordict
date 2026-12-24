@@ -8185,6 +8185,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         source = dict(zip(*input_dict_or_td._items_list(True, True)))
         new_keys = [key for key in keys if key in source]
         unmatched = len(new_keys) < min(len(keys), len(source))
+        missing = keys
         if (
             unmatched
             and (new_keys or _has_typed_tensordict(input_dict_or_td))
@@ -8195,22 +8196,31 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # and a TypedTensorDict over a lazy stack, also a nested one,
             # lists all its leaves so (#2772): read those keys stacked
             # instead (#2768)
+            missing = []
             for key in keys:
                 if key not in source:
                     val = input_dict_or_td._get_tuple(_unravel_key_to_tuple(key), None)
                     if isinstance(val, Tensor):
                         source[key] = val
+                    else:
+                        missing.append(key)
             new_keys = [key for key in keys if key in source]
-        elif (
+            if missing:
+                # the input has no such leaf where it lists others of the same
+                # container: a partial update skips the lookups below
+                listed = {key[:-1] for key in source if type(key) is tuple}
+                missing = [key for key in missing if key[:-1] not in listed]
+        if (
             unmatched
             # the dense tensordicts skip the walk of _has_lazy_stack
-            and _has_unmatched_member_key(keys, source)
+            and _has_unmatched_member_key(missing, source)
             and _has_lazy_stack(self)
         ):
             # a lazy stack of self lists the leaves of each member, under
             # keys that the input lacks: read those keys at the index of
-            # each member instead (#2775)
-            for key in keys:
+            # each member instead (#2775), also where the input holds a lazy
+            # stack elsewhere (#4091)
+            for key in missing:
                 if key not in source:
                     val = _read_at_members(
                         self, input_dict_or_td, _unravel_key_to_tuple(key)
