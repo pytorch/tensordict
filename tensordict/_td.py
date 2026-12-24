@@ -231,6 +231,7 @@ def _propagate_lock_dense(td, lock_parents_weakrefs):
     td_dict = td.__dict__
     if lock_parents_weakrefs is None:
         lock_parents_weakrefs = [weakref.ref(td)]
+        td_dict.setdefault("__lock_parents_weakrefs", [])
     else:
         # Extend one list in place: of two threads that lock two parents of
         # td, each keeps the parents that the other adds

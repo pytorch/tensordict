@@ -7330,6 +7330,47 @@ class TestGuardCount:
         assert first == 1, f"Expected 1 compile frame, got {first}"
         assert second == 1, f"Recompilation detected: {second} frames"
 
+    def test_compiled_unlock_drops_locked_schema(self):
+        # #4074: with torch 2.15 and 2.16 the check for _locked_schema in the
+        # instance dict was not guarded, so a compiled lock_().copy() after a
+        # compiled unlock_() used the stale schema and dropped a new entry
+        def unlock(td):
+            return td.unlock_()["n", "a"] + 1
+
+        def lock_and_copy(td):
+            return td.lock_().copy()
+
+        def nested():
+            return TensorDict(a=torch.zeros(3))
+
+        torch._dynamo.reset()
+        unlock_fn = torch.compile(unlock, backend="eager")
+        copy_fn = torch.compile(lock_and_copy, backend="eager")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            unlock_fn(TensorDict(n=nested()))
+            td = TensorDict(n=nested().lock_())
+            unlock_fn(td)
+            td["n", "b"] = torch.ones(3)
+            assert set(copy_fn(td)["n"].keys()) == {"a", "b"}
+
+    def test_compiled_unlock_member_of_locked_graph_raises(self):
+        # #4074: a root tensordict had no __lock_parents_weakrefs entry, so a
+        # graph traced for it was reused for a locked member and skipped the
+        # lock parents check
+        def unlock(td):
+            return td.unlock_()["a"] + 1
+
+        torch._dynamo.reset()
+        compiled = torch.compile(unlock, backend="eager")
+        compiled(TensorDict(a=torch.zeros(3)).lock_())
+        td = TensorDict(a=torch.zeros(3))
+        parent = TensorDict(n=td).lock_()
+        with pytest.raises(RuntimeError, match="Cannot unlock a tensordict"):
+            compiled(td)
+        assert td.is_locked
+        assert parent.is_locked
+
     def test_locked_schema_cleared_on_unlock(self):
         """unlock_() must drop the locked schema; relock rebuilds it."""
 

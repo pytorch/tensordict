@@ -13098,6 +13098,11 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             is_root = lock_parents_weakrefs is None
             if is_root:
                 lock_parents_weakrefs = []
+                # Give every locked tensordict the same instance dict shape:
+                # under torch.compile Dynamo guards on the key only when it
+                # is there, so a root without it shared a graph with a
+                # member whose parents were then not checked (#4074).
+                self.__dict__.setdefault("__lock_parents_weakrefs", [])
             else:
                 self._lock_parents_weakrefs += lock_parents_weakrefs
             lock_parents_weakrefs = list(lock_parents_weakrefs)
@@ -13196,9 +13201,11 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         self._is_shared = False
         self._is_memmap = False
         # Drop the locked schema; it would go stale once keys can be added
-        # or removed again.
-        if "_locked_schema" in self.__dict__:
-            self.__dict__["_locked_schema"] = None
+        # or removed again. Set it without checking the instance dict first:
+        # under torch.compile the check is not guarded on torch 2.15 and
+        # 2.16, so a graph traced for a tensordict without a schema left the
+        # schema of another one behind (#4074).
+        self.__dict__["_locked_schema"] = None
 
         # Remove consolidated metadata when unlocking to prevent silent errors
         if hasattr(self, "_consolidated"):
