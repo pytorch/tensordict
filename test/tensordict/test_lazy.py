@@ -5068,6 +5068,60 @@ class TestLazyStackedTensorDict:
         assert (td_nest_strided.exclude(("td", "a"))[1] == 1).all()
         assert not td_nest_strided["td", "d", "e"].is_nested
 
+    @pytest.mark.parametrize("layout", [torch.jagged, torch.strided], ids=str)
+    def test_densify_keeps_gradient(self, layout):
+        # #4046: the entries whose sizes differ came back without a gradient
+        # history, while those that are stacked kept theirs
+        w = torch.tensor(2.0, requires_grad=True)
+        td = lazy_stack([TensorDict(a=w * torch.ones(n), b=w * n) for n in (3, 5)])
+        dense = td.densify(layout=layout)
+        assert dense["a"].requires_grad
+        assert dense["b"].requires_grad
+        loss = dense["b"].sum() + sum(a.sum() for a in dense["a"].unbind())
+        loss.backward()
+        assert w.grad == 16
+        assert not td.detach().densify(layout=layout)["a"].requires_grad
+
+    def test_densify_gradient_odd_entries(self):
+        # torch.nested.as_nested_tensor raises for some of these entries, or
+        # returns a tensor of their class
+        class Sub(torch.Tensor):
+            pass
+
+        w = torch.tensor(2.0, requires_grad=True)
+        phase = lazy_stack([TensorDict(a=w * torch.ones(n) * 1j) for n in (3, 5)])
+        for layout in (torch.jagged, torch.strided):
+            a = phase.densify(layout=layout)["a"]
+            assert a.is_complex()
+            assert [t.shape[0] for t in a.unbind()] == [3, 5]
+        ones = [torch.ones(3), torch.ones(5).as_subclass(Sub)]
+        for scale in (1.0, w):
+            td = lazy_stack([TensorDict(a=scale * t) for t in ones])
+            a = td.densify(layout=torch.strided)["a"]
+            assert type(a) is torch.Tensor
+            assert a.requires_grad is (scale is w)
+
+    def test_densify_gradient_strided_limits(self):
+        # torch has no forward-mode AD for strided nested tensors, and can't
+        # save an inference tensor for backward: densify() still works there
+        fwAD = torch.autograd.forward_ad
+        with warnings.catch_warnings(), fwAD.dual_level():
+            # the first make_dual warns, in torch
+            warnings.filterwarnings("ignore", message=".*torch.jit.script")
+            p = torch.arange(3.0, requires_grad=True)
+            x = fwAD.make_dual(p, torch.ones(3))
+            td = lazy_stack([TensorDict(a=x[:n], b=(x**3).sum()) for n in (2, 3)])
+            loss = td.densify()["b"].sum()
+            (grad,) = torch.autograd.grad(loss, p, create_graph=True)
+            hvp = fwAD.unpack_dual(grad).tangent
+        assert hvp.tolist() == [0.0, 12.0, 24.0]
+        with torch.inference_mode():
+            frozen = torch.ones(5)
+        td = lazy_stack(
+            [TensorDict(a=torch.ones(3, requires_grad=True)), TensorDict(a=frozen)]
+        )
+        assert [a.tolist() for a in td.densify()["a"].unbind()] == [[1] * 3, [1] * 5]
+
     def test_densify_names(self):
         named = TensorDict(x=torch.zeros(3), batch_size=[3], names=["n"])
         unnamed = TensorDict(x=torch.zeros(3), batch_size=[3])

@@ -1492,6 +1492,23 @@ class TestTD:
         assert result.stack_dim == 1
         assert (result == permute(data)).all()
 
+    @pytest.mark.parametrize("layout", [torch.jagged, torch.strided], ids=str)
+    def test_lazy_stack_densify_requires_grad(self, layout, mode):
+        # #4046: a compiled function can't return a jagged tensor with a
+        # gradient history, such as the "a" that densify() gives in eager mode
+        def f(a, b):
+            td = lazy_stack([TensorDict(a=a * 2, b=a.sum()), TensorDict(a=b, b=b[0])])
+            return td.densify(layout=layout)
+
+        a, b = torch.ones(3, requires_grad=True), torch.ones(5, requires_grad=True)
+        # Dynamo breaks the graph at a strided nested tensor
+        f_c = torch.compile(f, fullgraph=layout is torch.jagged, mode=mode)
+        dense = f_c(a, b)
+        assert [row.tolist() for row in dense["a"].unbind()] == [[2.0] * 3, [1.0] * 5]
+        assert dense["b"].tolist() == [3.0, 1.0]
+        dense["b"].sum().backward()
+        assert (a.grad == 1).all()
+
     @pytest.mark.parametrize("dynamic", [None, True])
     def test_lazy_stack_numel_masked(self, dynamic, mode):
         # #3442: numel() of a homogeneous stack with an unbacked batch size

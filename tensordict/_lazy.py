@@ -143,6 +143,7 @@ from tensordict.utils import (
     NestedKey,
 )
 from torch import Tensor
+from torch.autograd import forward_ad
 from torch.compiler import is_compiling, is_dynamo_compiling
 from torch.nn.utils.rnn import pad_sequence
 
@@ -491,6 +492,28 @@ def _pad_tensors(
         padding_side=padding_side,
         batch_first=True,
     )
+
+
+def _nested_tensor(tensors: list[Tensor], layout: torch.layout) -> Tensor:
+    """Does what ``torch.nested.nested_tensor`` does, but keeps the gradient history where torch can."""
+    if (
+        torch.is_grad_enabled()
+        and any(tensor.requires_grad for tensor in tensors)
+        # torch has no autograd for complex nested tensors
+        and tensors[0].is_floating_point()
+    ):
+        if layout is torch.jagged:
+            # a compiled function can't return one with a gradient history
+            if not is_dynamo_compiling():
+                return torch.nested.as_nested_tensor(tensors, layout=layout)
+        # strided ones have no forward-mode AD, and can't save inference tensors
+        elif forward_ad._current_level < 0 and not any(
+            tensor.is_inference() for tensor in tensors
+        ):
+            # nested_tensor returns a plain tensor for the entries of a subclass
+            with torch._C.DisableTorchFunctionSubclass():
+                return torch.nested.as_nested_tensor(tensors, layout=layout)
+    return torch.nested.nested_tensor(tensors, layout=layout)
 
 
 def _as_nested_tensor(tensors: list[Tensor], layout: torch.layout | None) -> Tensor:
@@ -3824,9 +3847,7 @@ class LazyStackedTensorDict(TensorDictBase):
                     tensor = torch.stack(list_of_entries, self.stack_dim)
                 else:
                     if self.stack_dim == 0:
-                        tensor = torch.nested.nested_tensor(
-                            list_of_entries, layout=layout
-                        )
+                        tensor = _nested_tensor(list_of_entries, layout)
                     else:
                         raise NotImplementedError(
                             f"stack_dim is {self.stack_dim} but not 0. Densify canot be done."

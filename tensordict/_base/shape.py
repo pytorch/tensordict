@@ -2930,6 +2930,11 @@ class _ShapeOps:
         leaves it out. A tensordict that holds no lazy stack is
         returned as it is.
 
+        The result keeps the gradient history of the entries. Two kinds of
+        nested tensors have none, because torch does not support it: those of
+        complex entries, and those with ``layout=torch.jagged`` that a compiled
+        function builds.
+
         Args:
             layout (torch.layout, optional): the layout of the nested tensors,
                 ``torch.strided`` or ``torch.jagged``. Defaults to
