@@ -118,14 +118,13 @@ jobs:
 
   # The other workflows run only the smoke test on Windows and Linux ARM. This
   # job runs the tensordict, tensorclass, nn and memmap tests there, against
-  # the wheel and stable torch, in the scheduled and manual runs only. Like test-wheel, it never fails the
-  # workflow or blocks the upload. It skips the distributed, store and
-  # multiprocessing tests.
+  # the wheel and stable torch, in the scheduled and manual runs only. A failure
+  # fails the workflow, but doesn't block the upload, which needs test-wheel
+  # only. It skips the distributed, store and multiprocessing tests.
   test-subset:
     # Don't run on forked repos.
     if: ${{ github.repository_owner == 'pytorch' && (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') }}
     needs: build-wheel
-    continue-on-error: true
     timeout-minutes: 60
     strategy:
       fail-fast: false
