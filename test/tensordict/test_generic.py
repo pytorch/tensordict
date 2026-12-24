@@ -7675,7 +7675,8 @@ print("done")
             check = getattr(abc.ABCMeta, name)
 
             def recorded(cls, obj):
-                if cls.__module__.startswith("tensordict"):
+                # numbers.Number is an abstract class too
+                if cls.__module__.startswith(("tensordict", "numbers")):
                     checks.append((name, cls, obj))
                 return check(cls, obj)
 
