@@ -47,6 +47,10 @@ original TensorDict, indexing the TensorDictParams shows the
 new value, but `parameters()` and `buffers()` keep
 the old one. Write through the TensorDictParams, or pass
 `lock=True`.
+The entries of a tensordict that
+[`load_memmap()`](tensordict.TensorDictBase.load_memmap.html#tensordict.TensorDictBase.load_memmap) reads from a directory
+stay on its files, so an optimizer step writes to them. Pass
+`mode="r"` to `load_memmap` to leave the files as they are.
 
 Warning
 
@@ -81,6 +85,11 @@ If `False`, float16, float32 and float64 tensors become
 `Parameter`, and tensors of all other dtypes
 become buffers. Tensors that already are parameters or buffers
 stay as they are. Defaults to `False`.
+The constructor keeps the float16, float32 and float64 tensors
+inside a tensorclass as buffers, and emits a `FutureWarning`.
+Starting with TensorDict 0.18, the default will change to making
+them parameters. Wrap each in `Parameter` to
+train it now, or in `Buffer` to keep it a buffer.
 - **lock** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, locks the wrapped tensordict (see
 [Locking and temporary changes](../../concepts/keys.html#keys-locking)), so that entries can no longer be added to it
 or removed from it directly. Writes through the TensorDictParams
