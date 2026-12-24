@@ -414,6 +414,39 @@ class _Row3822(TensorClass):
     inner: _Leaf3822
 
 
+class _Typed4064(TypedTensorDict):
+    a: torch.Tensor
+    n: TensorDict
+    s: str
+
+
+class _Class4064(TensorClass):
+    a: torch.Tensor
+    n: TensorDict
+    s: str
+
+
+class _Sub4064(TensorDict):
+    pass
+
+
+class _TypedPart4064(TypedTensorDict):
+    f: TensorDict
+    p: TensorDict
+
+
+class _ClassPart4064(TensorClass):
+    f: TensorDict
+    p: TensorDict = None
+
+
+class _PostInit4064(TensorClass):
+    a: torch.Tensor
+
+    def __post_init__(self):
+        self.a = self.a + 1
+
+
 class _SubTensor(torch.Tensor):
     pass
 
@@ -6982,6 +7015,249 @@ class TestLazyStackedTensorDict:
         if keys_to_update is not None:
             assert leaf._version == version
             y.backward()
+
+    @pytest.mark.parametrize("clone", [False, True])
+    @pytest.mark.parametrize("index", [[2, 1, 0], [1, 2, 0], [0, 0, 1], [1, 2, 2]])
+    @pytest.mark.parametrize("kind", ["td", "typed", "tensorclass"])
+    def test_replacing_update_from_reordered_read(self, kind, index, clone):
+        # #4064: update from a read of the same stack that holds its members in
+        # another order writes the values of the read
+        cls = {"td": TensorDict, "typed": _Typed4064, "tensorclass": _Class4064}[kind]
+        t = lazy_stack(
+            [
+                cls(
+                    a=torch.full((2,), float(i)),
+                    n=TensorDict(b=torch.tensor(i)),
+                    s=str(i),
+                    batch_size=[],
+                )
+                for i in range(3)
+            ]
+        )
+        tensors = [t[i].get("a") for i in range(3)]
+        assert t.update(t[index], clone=clone) is t
+        assert t.get("a")[:, 0].tolist() == index
+        assert t.get(("n", "b")).tolist() == index
+        assert [t[i].to_dict()["s"] for i in range(3)] == [str(i) for i in index]
+        if not clone:
+            # each member holds the tensors of the row that it took
+            assert all(t[i].get("a") is tensors[j] for i, j in enumerate(index))
+        # the members share no nested tensordict
+        t[0].get("n")["b"] = torch.tensor(7)
+        assert t.get(("n", "b")).tolist() == [7, *index[1:]]
+
+    @pytest.mark.parametrize("key", ["p", ("n", "p")])
+    def test_replacing_update_from_reordered_read_exclusive_keys(self, key):
+        # #4064: an entry that only the first member holds goes to the last one
+        # as it is: a copy of a TensorDictParams would be another module
+        params = TensorDictParams(TensorDict(w=torch.nn.Parameter(torch.ones(2))))
+        t = lazy_stack(
+            [
+                TensorDict({"a": torch.tensor(i), ("n", "b"): torch.tensor(i)})
+                for i in range(3)
+            ]
+        )
+        t.tensordicts[0][key] = params
+        t.update(t[[2, 1, 0]])
+        assert t["a"].tolist() == [2, 1, 0]
+        assert t["n", "b"].tolist() == [2, 1, 0]
+        assert t.tensordicts[2][key] is params
+
+    def test_replacing_update_from_reordered_read_missing_key(self):
+        # #4064: a member that lacks a nested tensordict gets the values that
+        # its source held before the update
+        t = lazy_stack(
+            [
+                TensorDict({"a": torch.tensor(i), ("n", "b"): torch.tensor(i)})
+                for i in range(3)
+            ]
+        )
+        del t.tensordicts[0]["n"]
+        t.update(t[[1, 2, 0]])
+        assert t["a"].tolist() == [1, 2, 0]
+        assert t["n", "b"].tolist() == [1, 2, 2]
+
+    def test_replacing_update_from_reordered_read_mixed_entries(self):
+        # #4064: an entry that is a tensordict in one member and a tensor in the
+        # other is replaced, not merged
+        nested = TensorDict(b=torch.tensor(0))
+        t = lazy_stack([TensorDict(n=nested), TensorDict(n=torch.tensor(1))])
+        t.update(t[[1, 0]])
+        first, last = t.tensordicts
+        assert first["n"] == 1
+        assert last["n"] is nested
+
+    def test_replacing_update_from_reordered_read_other_shapes(self):
+        # #4064: an entry that the update does not read is not stacked, which
+        # would raise here
+        ragged = lazy_stack([TensorDict(b=torch.ones(1)), TensorDict(b=torch.ones(2))])
+        nested = TensorDict(b=TensorDict(), batch_size=[2])
+        t = lazy_stack(
+            [
+                TensorDict(a=torch.tensor(0), n=nested),
+                TensorDict(a=torch.tensor(1), n=ragged),
+            ]
+        )
+        t.update(t[[1, 0]], keys_to_update=["a"])
+        assert t["a"].tolist() == [1, 0]
+
+    def test_replacing_update_from_reordered_read_non_tensor(self):
+        # #4064: the non-tensor data is not deep-copied
+        values = [(i for _ in range(i)) for i in range(3)]
+        t = lazy_stack([TensorDict(s=NonTensorData(value)) for value in values])
+        t.update(t[[2, 1, 0]])
+        assert [td["s"] for td in t.tensordicts] == values[::-1]
+
+    def test_replacing_update_from_reordered_read_batch_size(self):
+        # #4064: update_batch_size=True changes non-tensor stacks of other
+        # sizes in place
+        t = lazy_stack(
+            [TensorDict(s=NonTensorStack(*"ab")), TensorDict(s=NonTensorStack(*"cde"))]
+        )
+        t.update(t[[1, 0]], update_batch_size=True)
+        assert [td.get("s").tolist() for td in t.tensordicts] == [[*"cde"], [*"ab"]]
+        # one of the same size goes to the other member as it is
+        values = [NonTensorData(i).lock_() for i in range(2)]
+        t = lazy_stack([TensorDict(s=value) for value in values])
+        t.update(t[[1, 0]], update_batch_size=True)
+        assert all(td.get("s") is v for td, v in zip(t.tensordicts, values[::-1]))
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_replacing_update_from_reordered_read_files(self, nested, tmpdir):
+        # #4064: an update writes into the arrays of a file
+        pytest.importorskip("h5py")
+        files = [
+            PersistentTensorDict.from_dict(
+                TensorDict(a=torch.tensor(i), n=TensorDict(b=torch.tensor(i))),
+                str(tmpdir / f"{i}.h5"),
+            )
+            for i in range(3)
+        ]
+        t = lazy_stack([TensorDict(f=f) for f in files] if nested else files)
+        with pytest.warns(UserWarning, match="Replacing an array"):
+            t.update(t[[2, 1, 0]])
+        assert [f["a"].item() for f in files] == [2, 1, 0]
+        assert [f["n", "b"].item() for f in files] == [2, 1, 0]
+
+    @pytest.mark.parametrize(
+        "make, holder",
+        [
+            (_Sub4064, lambda row: row),
+            (
+                lambda **kw: TensorDict(
+                    q=_TypedPart4064.from_tensordict(TensorDict(kw), check=False)
+                ),
+                lambda row: row["q"],
+            ),
+            (lambda **kw: TensorDict(q=_ClassPart4064(**kw)), lambda row: row["q"]),
+            # an update wraps the nested tensordicts that it reads from it
+            (lambda **kw: TensorDict(q=TensorDictParams(TensorDict(kw))), None),
+            (lambda **kw: TensorDict(q=TensorDictParams(_ClassPart4064(**kw))), None),
+            (
+                lambda **kw: TensorDict(q=lazy_stack([TensorDict(kw)])),
+                lambda row: row["q"].tensordicts[0],
+            ),
+        ],
+        ids=[
+            "subclass",
+            "typed",
+            "tensorclass",
+            "params",
+            "params_class",
+            "lazy_stack",
+        ],
+    )
+    def test_replacing_update_from_reordered_read_classes(self, make, holder, tmpdir):
+        # #4064: whatever class holds them, a file is read before the update
+        # writes into it, and an entry that only the first member holds goes to
+        # the last one as it is
+        pytest.importorskip("h5py")
+        files = [
+            PersistentTensorDict.from_dict(
+                TensorDict(b=torch.tensor(i)), str(tmpdir / f"{i}.h5")
+            )
+            for i in range(3)
+        ]
+        locked = TensorDict(b=torch.tensor(0)).lock_()
+        t = lazy_stack([make(f=files[0], p=locked), *(make(f=f) for f in files[1:])])
+        with pytest.warns(UserWarning, match="Replacing an array"):
+            t.update(t[[2, 1, 0]])
+        assert [f["b"].item() for f in files] == [2, 1, 0]
+        if holder is not None:
+            assert holder(t.tensordicts[2]).get("p") is locked
+
+    def test_replacing_update_from_reordered_read_dense_row(self):
+        # #4064: an update also merges a dense tensordict into a nested lazy
+        # stack, member by member
+        params = TensorDictParams(TensorDict(w=torch.ones(1)))
+        stack = lazy_stack(
+            [TensorDict(p=params, b=torch.tensor(0)), TensorDict(b=torch.tensor(0))]
+        )
+        dense = TensorDict(b=torch.ones(2), batch_size=[2])
+        t = lazy_stack([TensorDict(q=stack), TensorDict(q=dense)])
+        t.update(t[[1, 0]])
+        first, last = (td["q"] for td in t.tensordicts)
+        assert first["b"].tolist() == [1, 1]
+        assert last["b"].tolist() == [0, 0]
+        assert last.tensordicts[0]["p"] is params
+
+    def test_replacing_update_from_reordered_read_is_leaf(self):
+        # #4064: with this is_leaf, the update replaces the nested tensordicts,
+        # so each member takes the one of its source as it is
+        t = lazy_stack([TensorDict(n=TensorDict(b=torch.tensor(i))) for i in range(3)])
+        nested = [td["n"] for td in t.tensordicts]
+        t.update(t[[2, 1, 0]], is_leaf=lambda cls: True)
+        assert all(td["n"] is n for td, n in zip(t.tensordicts, nested[::-1]))
+        # is_leaf does not reach below the entries: m is merged
+        t = lazy_stack(
+            [TensorDict({("n", "m"): _Sub4064(b=torch.tensor(i))}) for i in range(3)]
+        )
+        t.update(t[[2, 1, 0]], is_leaf=lambda cls: cls is not TensorDict)
+        assert t["n", "m", "b"].tolist() == [2, 1, 0]
+
+    @pytest.mark.parametrize("source", ["self", "repeat", "shift", "partial", "fresh"])
+    def test_replacing_update_from_same_order_read(self, source):
+        # #4064: a source that is read before the update changes it is not copied
+        t = lazy_stack(
+            [
+                TensorDict({"a": torch.tensor(i), ("n", "b"): torch.tensor(i)})
+                for i in range(3)
+            ]
+        )
+        del t.tensordicts[1]["n"]
+        fresh = [
+            TensorDict({"a": torch.tensor(i), ("n", "b"): torch.tensor(i)})
+            for i in range(5, 8)
+        ]
+        value, expected = {
+            "self": (t, [0, 1, 2]),
+            "repeat": (t[[0, 0, 0]], [0, 0, 0]),
+            "shift": (t[[1, 2, 2]], [1, 2, 2]),
+            "partial": (lazy_stack([t.tensordicts[0], *fresh[:2]]), [0, 5, 6]),
+            "fresh": (lazy_stack(fresh), [5, 6, 7]),
+        }[source]
+        nested = value.tensordicts[1].get("n", None)
+        t.update(value)
+        assert t["a"].tolist() == expected
+        # the member that had no nested tensordict takes that of its source
+        assert t.tensordicts[1].get("n", None) is nested
+
+    @pytest.mark.parametrize("index", [[2, 1, 0], [1, 2, 2]])
+    def test_replacing_update_from_reordered_read_post_init(self, index):
+        # #4064: update does not run __post_init__ on a nested tensorclass
+        t = lazy_stack(
+            [TensorDict(n=_PostInit4064(a=torch.tensor(i))) for i in range(3)]
+        )
+        t.update(t[index])
+        values = [td["n"]._tensordict["a"].item() for td in t.tensordicts]
+        assert values == [i + 1 for i in index]
+
+    def test_replacing_update_from_reordered_read_extra_members(self):
+        # #4064: the extra members of the source are appended as they were
+        # before the update
+        t = lazy_stack([TensorDict(a=torch.tensor(i)) for i in range(3)])
+        t.update(t[[2, 1, 0, 0]], update_batch_size=True)
+        assert t["a"].tolist() == [2, 1, 0, 0]
 
     @pytest.mark.parametrize("stack_dim", [0, 1, 2])
     @pytest.mark.parametrize(
