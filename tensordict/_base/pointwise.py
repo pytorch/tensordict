@@ -158,6 +158,22 @@ def _clamp_into_out(clamp: Callable) -> Callable:
     return wrapper
 
 
+def _clamp_leaves(td, min, max):
+    """Returns ``td`` with every leaf clamped between bounds that are not tensordicts."""
+
+    def clamp_leaf(x):
+        if type(x) is Tensor or _default_is_leaf(type(x)):
+            return x.clamp(min, max)
+        if _unwrap(x)._lazy:
+            # a nested lazy stack, or a tensorclass or TypedTensorDict on one,
+            # gives each member leaf its part of a tensor bound with dims,
+            # which comes by keyword (#3042)
+            return x.clamp(min=min, max=max)
+        return _clamp_leaves(x, min, max)
+
+    return td._fast_apply(clamp_leaf, is_leaf=_is_leaf_or_lazy_stack)
+
+
 class _PointwiseOps:
     """Elementwise arithmetic, comparison and logical operations."""
 
@@ -895,7 +911,9 @@ class _PointwiseOps:
             if _has_lazy_stack(x):
                 # the leaves of the members of a lazy stack lack the stack dim
                 return x.softmax(dim, dtype)
-            return x._fast_apply(softmax, is_leaf=_is_leaf_or_lazy_stack)
+            # not softmax itself: a function that refers to itself is garbage
+            # that only the garbage collector frees
+            return _PointwiseOps._softmax(x, dim, dtype)
 
         return self._fast_apply(softmax, is_leaf=_is_leaf_or_lazy_stack)
 
@@ -2281,17 +2299,7 @@ class _PointwiseOps:
                 lambda x, low, high: x.clamp(low, high), min, max, default=None
             )
 
-        def clamp_leaf(x):
-            if type(x) is Tensor or _default_is_leaf(type(x)):
-                return x.clamp(min, max)
-            if _unwrap(x)._lazy:
-                # a nested lazy stack, or a tensorclass or TypedTensorDict on
-                # one, gives each member leaf its part of a tensor bound with
-                # dims, which comes by keyword (#3042)
-                return x.clamp(min=min, max=max)
-            return x._fast_apply(clamp_leaf, is_leaf=_is_leaf_or_lazy_stack)
-
-        return self._fast_apply(clamp_leaf, is_leaf=_is_leaf_or_lazy_stack)
+        return _clamp_leaves(self, min, max)
 
     @_write_back_inplace
     @_maybe_broadcast_other("pow_")
