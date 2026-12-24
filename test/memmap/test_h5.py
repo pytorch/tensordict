@@ -3142,10 +3142,14 @@ def test_inplace_methods_tensor_write_nested_wrapped_file(tmp_path):
             _FileX._from_tensordict(file),
             _FileX._from_tensordict(file[:]),
             _TypedX._wrap_td(file),
+            _TypedX._wrap_td(_FileX._from_tensordict(file)),
         ),
         1,
     ):
         data = TensorDict(y=torch.zeros(4), m=entry, batch_size=[4])
+        if i > 2:
+            # rows of a file can't be locked
+            data.lock_()
         assert data.add_(ones) is data
         assert (file["x"] == i).all()
 
@@ -3190,10 +3194,12 @@ def test_inplace_methods_locked_nested_file_read_again(tmp_path, layout, other):
     dense = TensorDict(x=torch.zeros(3), g={"z": torch.zeros(3)}, batch_size=[3])
     file = PersistentTensorDict.from_dict(dense, filename=tmp_path / "file.h5")
     data = layout(TensorDict(a=torch.zeros(3), n=file, batch_size=[3])).lock_()
+    # so does another locked tensordict that holds a group of the file
+    holder = TensorDict(b=file["g"], batch_size=[3]).lock_()
     for _ in range(3):
         assert data.add_(other) is data
         nodes = [data, *(v for v in data.values() if is_tensor_collection(v))]
-        for td in [*nodes, file["g"]]:
+        for td in [*nodes, file["g"], holder]:
             torch.testing.assert_close((td * 1).to_tensordict(), td.to_tensordict())
 
 

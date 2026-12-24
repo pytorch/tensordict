@@ -3882,13 +3882,14 @@ def _write_back_members(written: list, method: str) -> None:
         else:
             file._write_back(*_unwrap(leaves)._items_list(True, True), method)
             # The lock caches of the groups in the file, and of the tensordicts
-            # that hold td, have copies of the old leaves. A TypedTensorDict has
-            # its own lock parents: start from td. Rows of a file can't be locked.
+            # that hold them or td, have copies of the old leaves. A
+            # TypedTensorDict has its own lock parents: start from td. Rows of a
+            # file can't be locked.
             rows = isinstance(file, _SubTensorDict)
             nodes = [] if rows else file._lock_sub_tensordicts()
             while nodes:
                 node = nodes.pop()
-                node._erase_cache()
+                node._erase_cache_and_parents()
                 nodes.extend(node._lock_sub_tensordicts())
             (
                 td._tensordict if _is_tensorclass(type(td)) else td
@@ -5828,7 +5829,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         """
         # Skip what holds no cache: the setattr of a TensorDictParams parent
         # (nn.Module.__setattr__) costs more than the check
-        if self._cache is not None or self._cache_views:
+        if self._cache is not None:
             self._erase_cache()
         if type(self)._lock_parents_weakrefs is TensorDictBase._lock_parents_weakrefs:
             # The property stores an empty list on its first read: leave the
