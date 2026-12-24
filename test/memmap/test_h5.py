@@ -2310,9 +2310,11 @@ class TestH5Serialization:
         p.start()
         try:
             first = q1.get(timeout=TIMEOUT)
+            # h5py raises a plain OSError for a locked file on Windows (#4100)
+            lock_error = OSError if os.name == "nt" else BlockingIOError
             try:
                 out = pickle.loads(payload)
-            except OSError:  # a BlockingIOError, except on Windows (#4100)
+            except lock_error:
                 locked = True
             else:
                 locked = False
