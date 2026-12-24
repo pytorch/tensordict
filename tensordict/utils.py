@@ -2990,6 +2990,16 @@ def _html_repr(obj) -> str | None:
     return f"<pre>{html.escape(repr(obj))}</pre>"
 
 
+def _key_mismatch_error(
+    i: int, keys: set[str] | KeysView[str], keys_0: set[str] | KeysView[str]
+) -> KeyError:
+    return KeyError(
+        f"tensordict {i} has keys {sorted(keys, key=str)} but tensordict 0 "
+        f"has keys {sorted(keys_0, key=str)}; all tensordicts must have "
+        f"the same keys"
+    )
+
+
 def _check_keys(
     list_of_tensordicts: Sequence[TensorDictBase],
     strict: bool = False,
@@ -3028,11 +3038,7 @@ def _check_keys(
             else:
                 k = set(k)
             if k != keys_set:
-                raise KeyError(
-                    f"tensordict {i} has keys {sorted(k, key=str)} but tensordict 0 "
-                    f"has keys {sorted(keys_set, key=str)}; all tensordicts must have "
-                    f"the same keys"
-                )
+                raise _key_mismatch_error(i, k, keys_set)
     if strict:
         if is_comp:
             return [key for key in keys]  # noqa: C416
