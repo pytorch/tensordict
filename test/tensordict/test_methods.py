@@ -8077,10 +8077,16 @@ class TestMemmapLoadMode:
         assert not os.path.exists(tmp_path / "n.shape.memmap")
 
     @pytest.mark.parametrize(
-        "shape", [torch.tensor([3, 5]), torch.tensor([[3], [5]], dtype=torch.int32)]
+        "shape",
+        [
+            torch.tensor([3, 5]),
+            torch.tensor([[3], [5]], dtype=torch.int32),
+            torch.tensor([[2**32], [4]]),
+        ],
     )
     def test_invalid_nested_shape_keeps_file(self, tmp_path, shape):
-        # a shape that torch refuses raises before the file is created
+        # a shape that torch refuses raises before the file is created. torch
+        # cuts the offset of the second row of the last one to 0
         with pytest.raises((IndexError, RuntimeError)):
             MemoryMappedTensor.from_filename(tmp_path / "f", torch.float32, shape)
         assert not os.path.exists(tmp_path / "f")
