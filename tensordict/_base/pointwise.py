@@ -30,6 +30,7 @@ from tensordict.base import (
     _has_lazy_stack,
     _is_leaf_or_lazy_stack,
     _is_tensor_collection,
+    _match_stack_dims,
     _maybe_broadcast_other,
     _mixes_lazy_stacks,
     _NESTED_TENSORS_AS_LISTS,
@@ -58,33 +59,51 @@ if TYPE_CHECKING:
     from tensordict.base import TensorDictBase
 
 
-def _values_by_key(other: TensorCollection, keys: list) -> list:
-    """The tensor leaves of ``other`` under ``keys``, in that order."""
+def _values_by_key(
+    td: TensorCollection, other: TensorCollection, keys: list, *, exact: bool = False
+) -> list:
+    """The tensor leaves of ``other`` under ``keys``, the leaf keys of ``td``, in that order.
+
+    Raises ``KeyError`` if ``other`` lacks one of them or, with ``exact``, if
+    it has other keys.
+    """
+    for key in keys:
+        # the first member of a lazy stack, or an entry with that name
+        if "0" in key and type(key) is tuple:
+            other = _match_stack_dims(td, other, keys)
+            break
     other_keys, values = other._items_list(True, True)
     if other_keys == keys:
         # same keys in the same order, the common case: no reordering
         return values
-    return other._values_list(True, True, sorting_keys=keys)
+    index = {key: i for i, key in enumerate(other_keys)}
+    if any(key not in index for key in keys):
+        # name the keys missing on each side, not only the first one
+        _mismatch_keys(keys, other_keys)
+    if exact and len(keys) < len(other_keys):
+        raise KeyError(
+            f"Some keys were not found: {set(keys).symmetric_difference(other_keys)}."
+        )
+    return [values[index[key]] for key in keys]
 
 
 def _pair_with_default(
-    keys: list, vals: list, other: TensorCollection, default: Any
+    td: TensorCollection, keys: list, vals: list, other: TensorCollection, default: Any
 ) -> tuple[list, list, list]:
-    """Pairs the leaves ``vals`` of a tensordict, under ``keys``, with those of ``other`` for a binary op with ``default``.
+    """Pairs the leaves ``vals`` of ``td``, under ``keys``, with those of ``other`` for a binary op with ``default``.
 
-    Returns the keys of the result, the leaves of the tensordict under them
+    Returns the keys of the result, the leaves of ``td`` under them
     and the leaves of ``other`` under them. When ``default`` is not ``None``,
     the keys are those that ``other._items_list`` returns for it, and
-    ``default`` stands in for the leaves that the tensordict lacks.
+    ``default`` stands in for the leaves that ``td`` lacks.
     """
-    new_keys, other_val = other._items_list(
+    if default is None:
+        return keys, vals, _values_by_key(td, other, keys, exact=True)
+    new_keys, other_val = _match_stack_dims(td, other, keys)._items_list(
         True, True, sorting_keys=keys, default=default
     )
-    if default is not None:
-        as_dict = dict(zip(keys, vals))
-        vals = [as_dict.get(key, default) for key in new_keys]
-        keys = new_keys
-    return keys, vals, other_val
+    as_dict = dict(zip(keys, vals))
+    return new_keys, [as_dict.get(key, default) for key in new_keys], other_val
 
 
 def _apply_keyword_tensor(
@@ -333,7 +352,7 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         if _is_tensor_collection(type(other)):
             try:
-                new_keys, other_val = other._items_list(True, True, sorting_keys=keys)
+                other_val = _values_by_key(self, other, keys, exact=True)
             except KeyError:
                 # a lazy stack nested in a dense tensordict gives keys such as
                 # ("n", "0", "a"), which the other operand lacks (#1932)
@@ -1074,7 +1093,7 @@ class _PointwiseOps:
             )
         keys, vals = self._items_list(True, True)
         if _is_tensor_collection(type(other)):
-            keys, vals, other_val = _pair_with_default(keys, vals, other, default)
+            keys, vals, other_val = _pair_with_default(self, keys, vals, other, default)
             vals = [(v1.bitwise_and(v2)) for v1, v2 in zip(vals, other_val)]
         else:
             vals = [v.bitwise_and(other) for v in vals]
@@ -1116,7 +1135,7 @@ class _PointwiseOps:
             )
         keys, vals = self._items_list(True, True)
         if _is_tensor_collection(type(other)):
-            keys, vals, other_val = _pair_with_default(keys, vals, other, default)
+            keys, vals, other_val = _pair_with_default(self, keys, vals, other, default)
             vals = [(v1.logical_and(v2)) for v1, v2 in zip(vals, other_val)]
         else:
             vals = [v.logical_and(other) for v in vals]
@@ -1183,7 +1202,7 @@ class _PointwiseOps:
                     return self.apply(lambda x: x.add(other, alpha=alpha))
                 return self.apply(lambda x: x + other)
         if _is_tensor_collection(type(other)):
-            keys, vals, other_val = _pair_with_default(keys, vals, other, default)
+            keys, vals, other_val = _pair_with_default(self, keys, vals, other, default)
         else:
             other_val = other
         if alpha is not None and isinstance(other_val, numbers.Number):
@@ -1219,7 +1238,7 @@ class _PointwiseOps:
         """
         if _is_tensor_collection(type(other)):
             keys, vals = self._items_list(True, True)
-            other_val = other._values_list(True, True, sorting_keys=keys)
+            other_val = _values_by_key(self, other, keys)
         else:
             vals = self._values_list(True, True)
             other_val = other
@@ -1291,14 +1310,14 @@ class _PointwiseOps:
         if not vals:
             return self.copy()
         if _is_tensor_collection(type(end)):
-            end_val = _values_by_key(end, keys)
+            end_val = _values_by_key(self, end, keys)
         else:
             # _foreach_lerp takes a list of ends
             end_val = [end] * len(vals)
         if isinstance(weight, (float, torch.Tensor)):
             weight_val = weight
         elif _is_tensor_collection(type(weight)):
-            weight_val = _values_by_key(weight, keys)
+            weight_val = _values_by_key(self, weight, keys)
         else:
             weight_val = weight
         vals = _foreach("lerp", vals, end_val, weight_val)
@@ -1339,14 +1358,14 @@ class _PointwiseOps:
             return self
         try:
             if _is_tensor_collection(type(end)):
-                end_val = _values_by_key(end, keys)
+                end_val = _values_by_key(self, end, keys)
             else:
                 # _foreach_lerp_ takes a list of ends
                 end_val = [end] * len(vals)
             if isinstance(weight, (float, torch.Tensor)):
                 weight_val = weight
             elif _is_tensor_collection(type(weight)):
-                weight_val = _values_by_key(weight, keys)
+                weight_val = _values_by_key(self, weight, keys)
             else:
                 weight_val = weight
         except KeyError:
@@ -1390,11 +1409,11 @@ class _PointwiseOps:
         if not vals:
             return self.copy()
         if _is_tensor_collection(type(other1)):
-            other1_val = _values_by_key(other1, keys)
+            other1_val = _values_by_key(self, other1, keys)
         else:
             other1_val = other1
         if _is_tensor_collection(type(other2)):
-            other2_val = _values_by_key(other2, keys)
+            other2_val = _values_by_key(self, other2, keys)
         else:
             other2_val = other2
         vals = _foreach("addcdiv", vals, other1_val, other2_val, value=value)
@@ -1422,11 +1441,11 @@ class _PointwiseOps:
         if not vals:
             return self
         if _is_tensor_collection(type(other1)):
-            other1_val = _values_by_key(other1, keys)
+            other1_val = _values_by_key(self, other1, keys)
         else:
             other1_val = other1
         if _is_tensor_collection(type(other2)):
-            other2_val = _values_by_key(other2, keys)
+            other2_val = _values_by_key(self, other2, keys)
         else:
             other2_val = other2
         _foreach(
@@ -1475,11 +1494,11 @@ class _PointwiseOps:
         if not vals:
             return self.copy()
         if _is_tensor_collection(type(other1)):
-            other1_val = _values_by_key(other1, keys)
+            other1_val = _values_by_key(self, other1, keys)
         else:
             other1_val = other1
         if _is_tensor_collection(type(other2)):
-            other2_val = _values_by_key(other2, keys)
+            other2_val = _values_by_key(self, other2, keys)
         else:
             other2_val = other2
         vals = _foreach("addcmul", vals, other1_val, other2_val, value=value)
@@ -1507,11 +1526,11 @@ class _PointwiseOps:
         if not vals:
             return self
         if _is_tensor_collection(type(other1)):
-            other1_val = _values_by_key(other1, keys)
+            other1_val = _values_by_key(self, other1, keys)
         else:
             other1_val = other1
         if _is_tensor_collection(type(other2)):
-            other2_val = _values_by_key(other2, keys)
+            other2_val = _values_by_key(self, other2, keys)
         else:
             other2_val = other2
         _foreach(
@@ -1560,7 +1579,7 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         no_tensors = not vals
         if _is_tensor_collection(type(other)):
-            keys, vals, other_val = _pair_with_default(keys, vals, other, default)
+            keys, vals, other_val = _pair_with_default(self, keys, vals, other, default)
         else:
             other_val = other
         if no_tensors and not vals:
@@ -1594,7 +1613,7 @@ class _PointwiseOps:
         """
         if _is_tensor_collection(type(other)):
             keys, vals = self._items_list(True, True)
-            other_val = other._values_list(True, True, sorting_keys=keys)
+            other_val = _values_by_key(self, other, keys)
         else:
             vals = self._values_list(True, True)
             other_val = other
@@ -1657,7 +1676,7 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         no_tensors = not vals
         if _is_tensor_collection(type(other)):
-            keys, vals, other_val = _pair_with_default(keys, vals, other, default)
+            keys, vals, other_val = _pair_with_default(self, keys, vals, other, default)
         else:
             other_val = other
         if no_tensors and not vals:
@@ -1692,7 +1711,7 @@ class _PointwiseOps:
             return _apply_keyword_tensor(self, "mod", lambda x: x % other, other)
         keys, vals = self._items_list(True, True)
         if _is_tensor_collection(type(other)):
-            new_keys, other_val = other._items_list(True, True, sorting_keys=keys)
+            other_val = _values_by_key(self, other, keys, exact=True)
         else:
             other_val = other
         if isinstance(other_val, list):
@@ -1716,7 +1735,7 @@ class _PointwiseOps:
         """
         if _is_tensor_collection(type(other)):
             keys, vals = self._items_list(True, True)
-            other_val = other._values_list(True, True, sorting_keys=keys)
+            other_val = _values_by_key(self, other, keys)
         else:
             vals = self._values_list(True, True)
             other_val = other
@@ -1772,7 +1791,7 @@ class _PointwiseOps:
             else:
                 return self.apply(lambda x: x * other)
         if _is_tensor_collection(type(other)):
-            keys, vals, other_val = _pair_with_default(keys, vals, other, default)
+            keys, vals, other_val = _pair_with_default(self, keys, vals, other, default)
         else:
             other_val = other
         vals = _foreach("mul", vals, other_val)
@@ -1801,7 +1820,7 @@ class _PointwiseOps:
         if _is_tensor_collection(type(other)):
             keys, vals = self._items_list(True, True)
             try:
-                other_val = other._values_list(True, True, sorting_keys=keys)
+                other_val = _values_by_key(self, other, keys)
             except KeyError:
                 if not _same_leaf_keys(self, (other,)):
                     raise
@@ -1868,7 +1887,7 @@ class _PointwiseOps:
             else:
                 return self.apply(lambda x: torch.clamp_min(x, other))
         if _is_tensor_collection(type(other)):
-            keys, vals, other_val = _pair_with_default(keys, vals, other, default)
+            keys, vals, other_val = _pair_with_default(self, keys, vals, other, default)
         else:
             other_val = other
         vals = _foreach("maximum", vals, other_val)
@@ -1897,7 +1916,7 @@ class _PointwiseOps:
         if _is_tensor_collection(type(other)):
             keys, vals = self._items_list(True, True)
             try:
-                other_val = other._values_list(True, True, sorting_keys=keys)
+                other_val = _values_by_key(self, other, keys)
             except KeyError:
                 if not _same_leaf_keys(self, (other,)):
                     raise
@@ -1964,7 +1983,7 @@ class _PointwiseOps:
             else:
                 return self.apply(lambda x: torch.clamp_max(x, other))
         if _is_tensor_collection(type(other)):
-            keys, vals, other_val = _pair_with_default(keys, vals, other, default)
+            keys, vals, other_val = _pair_with_default(self, keys, vals, other, default)
         else:
             other_val = other
         vals = _foreach("minimum", vals, other_val)
@@ -1991,7 +2010,7 @@ class _PointwiseOps:
         if _is_tensor_collection(type(other)):
             keys, vals = self._items_list(True, True)
             try:
-                other_val = other._values_list(True, True, sorting_keys=keys)
+                other_val = _values_by_key(self, other, keys)
             except KeyError:
                 if not _same_leaf_keys(self, (other,)):
                     raise
@@ -2064,7 +2083,7 @@ class _PointwiseOps:
             else:
                 return self.apply(lambda x: x.clamp_max(other))
         if _is_tensor_collection(type(other)):
-            keys, vals, other_val = _pair_with_default(keys, vals, other, default)
+            keys, vals, other_val = _pair_with_default(self, keys, vals, other, default)
         else:
             other_val = other
         try:
@@ -2099,7 +2118,7 @@ class _PointwiseOps:
         if _is_tensor_collection(type(other)):
             keys, vals = self._items_list(True, True)
             try:
-                other_val = other._values_list(True, True, sorting_keys=keys)
+                other_val = _values_by_key(self, other, keys)
             except KeyError:
                 if not _same_leaf_keys(self, (other,)):
                     raise
@@ -2170,7 +2189,7 @@ class _PointwiseOps:
             else:
                 return self.apply(lambda x: x.clamp_min(other))
         if _is_tensor_collection(type(other)):
-            keys, vals, other_val = _pair_with_default(keys, vals, other, default)
+            keys, vals, other_val = _pair_with_default(self, keys, vals, other, default)
         else:
             other_val = other
         try:
@@ -2282,7 +2301,7 @@ class _PointwiseOps:
         """
         if _is_tensor_collection(type(other)):
             keys, vals = self._items_list(True, True)
-            other_val = other._values_list(True, True, sorting_keys=keys)
+            other_val = _values_by_key(self, other, keys)
         else:
             vals = self._values_list(True, True)
             other_val = other
@@ -2322,7 +2341,7 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         no_tensors = not vals
         if _is_tensor_collection(type(other)):
-            keys, vals, other_val = _pair_with_default(keys, vals, other, default)
+            keys, vals, other_val = _pair_with_default(self, keys, vals, other, default)
         else:
             other_val = other
         if no_tensors and not vals:
@@ -2346,7 +2365,7 @@ class _PointwiseOps:
         """
         if _is_tensor_collection(type(other)):
             keys, vals = self._items_list(True, True)
-            other_val = other._values_list(True, True, sorting_keys=keys)
+            other_val = _values_by_key(self, other, keys)
         else:
             vals = self._values_list(True, True)
             other_val = other
@@ -2389,7 +2408,7 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         no_tensors = not vals
         if _is_tensor_collection(type(other)):
-            keys, vals, other_val = _pair_with_default(keys, vals, other, default)
+            keys, vals, other_val = _pair_with_default(self, keys, vals, other, default)
         else:
             other_val = other
         if no_tensors and not vals:

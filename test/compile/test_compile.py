@@ -1338,6 +1338,33 @@ class TestTD:
                 assert member["r"].shape == expected_member["r"].shape
                 assert (member["x"] == 0).all()
 
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_arithmetic_lazy_stacks_other_stack_dims(self, nested, mode):
+        # #4075: compiled code pairs two lazy stacks along different dims as
+        # eager code does
+        rows = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+
+        def make(values, stack_dim):
+            dense = TensorDict(x=values.clone(), batch_size=[2, 2])
+            stack = lazy_stack(list(dense.unbind(stack_dim)), stack_dim)
+            return TensorDict(n=stack, batch_size=[2, 2]) if nested else stack
+
+        def add(td, other):
+            return td + other
+
+        def add_(td, other):
+            return td.add_(other)
+
+        for op in (add, add_):
+            op_c = torch.compile(op, fullgraph=True, mode=mode)
+            for stack_dim in (0, 1):
+                td = make(torch.zeros(2, 2), 1)
+                result = op_c(td, make(rows, stack_dim))
+                stack = result["n"] if nested else result
+                assert type(stack) is LazyStackedTensorDict
+                assert stack.stack_dim == 1
+                assert (stack["x"] == rows).all()
+
     def test_stack_refine_names_nested(self, mode):
         def stack_and_refine(td0, td1):
             out = torch.stack([td0, td1], 0)
