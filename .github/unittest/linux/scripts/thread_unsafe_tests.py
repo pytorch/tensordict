@@ -57,6 +57,7 @@ THREAD_UNSAFE_TESTS = (
         "forward-mode AD levels (jacfwd, hessian, dual_level) are process-wide",
         (
             "test/tensordict/test_generic.py::TestGeneric::test_update__forward_ad",
+            "test/tensordict/test_lazy.py::TestLazyStackedTensorDict::test_densify_gradient_strided_limits",
             "test/tensordict/test_misc.py::TestJacobians::test_hessian",
             "test/tensordict/test_misc.py::TestJacobians::test_jacfwd",
         ),
