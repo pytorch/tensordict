@@ -1341,6 +1341,38 @@ class _ZarrBackend(_PersistentBackend):
                     # method set kind to the column's
                     data = np.ascontiguousarray(data)
                 value = data
+        if (
+            isinstance(value, _ZarrNonTensorPayload)
+            and (dtype := self.node_dtype(node)).kind in ("b", "S", "T", "U", "O")
+            and self._non_tensor_marker(node) is None
+            and not node.read_only
+        ):
+            # zarr would store the str() of the payload object, or True in a
+            # bool column (#3851)
+            raw_value = (
+                json.loads(value.payload) if value.encoding == "json" else value.raw
+            )
+            try:
+                empty = 0 in np.broadcast_to(False, node.shape)[idx].shape
+            except IndexError:
+                # the write below raises for the index
+                empty = True
+            if (dtype.kind == "b" and isinstance(raw_value, (bool, np.bool_))) or (
+                dtype.kind == "S"
+                and isinstance(raw_value, bytes)
+                # not cut, and no NUL dropped at its end
+                and np.array(raw_value, dtype=dtype).item() == raw_value
+            ):
+                value = raw_value
+            elif not empty:
+                kind = type(raw_value).__name__
+                if isinstance(raw_value, (bytes, np.ndarray)):
+                    kind = f"{kind} ({np.asarray(raw_value).dtype})"
+                raise TypeError(
+                    f"Cannot write a value of type {kind} in place into the zarr "
+                    f"array {node.name!r} of dtype {dtype}. Set the entry with "
+                    "inplace=False instead."
+                )
         shape = self._check_fits(node, idx, value)
         if strings is not None:
             # zarr writes the str() of an array of shape (1,) into a single

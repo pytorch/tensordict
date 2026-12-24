@@ -1457,6 +1457,133 @@ class TestZarrNonTensor:
         reopened = zarr.open_group(str(path), mode="r", use_consolidated=False)
         assert reopened["names"][:].tolist() == ["ann", "bob", "cy"]
 
+    # #3851: a value that is not a string wrote the text of an internal object
+    # into a string or bytes column that zarr wrote; it raises and the column
+    # keeps its values
+    @pytest.mark.parametrize("dtype", [str, "U3", "S3"])
+    @pytest.mark.parametrize("shape", [(), (3,)])
+    @pytest.mark.parametrize(
+        "value",
+        [
+            None,
+            NonTensorData(1),
+            NonTensorData([1, "a"]),
+            NonTensorData({"a": 1}),
+            np.array(["x", 1, None], dtype=object),
+            np.array(b"x", dtype=object),
+        ],
+        ids=["none", "int", "list", "dict", "object", "object-0d"],
+    )
+    @pytest.mark.parametrize("method", ["set_", "setitem", "update", "set_at_"])
+    def test_set_foreign_column_other_value(
+        self, tmp_path, dtype, shape, value, method
+    ):
+        path = tmp_path / "foreign.zarr"
+        root = zarr.open_group(str(path), mode="w")
+        column = root.create_array("names", shape=shape, dtype=dtype)
+        column[...] = np.full(shape, "ann", dtype="S3" if dtype == "S3" else "U3")
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        with pytest.raises(TypeError, match="Cannot write a value of type .*/names"):
+            if method == "set_":
+                td.set_("names", value)
+            elif method == "setitem":
+                td["names"] = value
+            elif method == "update":
+                td.update({"names": value}, inplace=True)
+            else:
+                td.set_at_("names", value, slice(0, 2) if shape else ())
+        td.close()
+        reopened = zarr.open_group(str(path), mode="r", use_consolidated=False)
+        expected = np.full(shape, b"ann" if dtype == "S3" else "ann", dtype=object)
+        assert np.asarray(reopened["names"][...]).tolist() == expected.tolist()
+
+    # #3851: no conversion between str and bytes: each wrote an object repr
+    # into a column of the other
+    @pytest.mark.parametrize(
+        "dtype,value",
+        [
+            (str, b"x"),
+            ("U3", b"x"),
+            ("U3", np.array([b"x", b"y", b"z"])),
+            ("S3", "x"),
+            ("S3", np.array(["x", "y", "z"])),
+        ],
+    )
+    def test_set_foreign_column_str_bytes(self, tmp_path, dtype, value):
+        path = tmp_path / "foreign.zarr"
+        root = zarr.open_group(str(path), mode="w")
+        old = np.array(["ann", "bob", "cy"]).astype("S3" if dtype == "S3" else "U3")
+        root.create_array("names", shape=(3,), dtype=dtype)[:] = old
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        with pytest.raises(TypeError, match="Cannot write a value of type"):
+            td.set_("names", value)
+        td.close()
+        reopened = zarr.open_group(str(path), mode="r", use_consolidated=False)
+        assert reopened["names"][:].tolist() == old.tolist()
+
+    # #3851: a bytes value wrote an object repr into a fixed-width bytes column
+    @pytest.mark.parametrize(
+        "idx,expected",
+        [(None, [b"x", b"x", b"x"]), (1, [b"ann", b"x", b"cy"])],
+    )
+    def test_set_foreign_bytes_column(self, tmp_path, idx, expected):
+        path = tmp_path / "foreign.zarr"
+        root = zarr.open_group(str(path), mode="w")
+        old = np.array([b"ann", b"bob", b"cy"])
+        root.create_array("names", shape=(3,), dtype="S3")[:] = old
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        # a value that the column would cut, or whose last NUL it would drop
+        for value in (b"long", b"x\x00"):
+            with pytest.raises(TypeError, match="Cannot write a value of type bytes"):
+                if idx is None:
+                    td.set_("names", value)
+                else:
+                    td.set_at_("names", value, idx)
+        assert zarr.open_array(str(path / "names"))[:].tolist() == old.tolist()
+        if idx is None:
+            td.set_("names", b"x")
+        else:
+            td.set_at_("names", b"x", idx)
+        td.close()
+        reopened = zarr.open_group(str(path), mode="r", use_consolidated=False)
+        assert reopened["names"][:].tolist() == expected
+
+    # #3851: every non-tensor value was written into a bool column as True
+    def test_set_foreign_bool_column(self, tmp_path):
+        path = tmp_path / "foreign.zarr"
+        root = zarr.open_group(str(path), mode="w")
+        old = [True, False, True]
+        root.create_array("flags", shape=(3,), dtype=bool)[:] = np.array(old)
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        for value in (None, "", b"x", NonTensorData(0), NonTensorData([False] * 3)):
+            with pytest.raises(TypeError, match="Cannot write a value of type"):
+                td.set_("flags", value)
+            assert td["flags"].tolist() == old
+        for value in (True, False, np.bool_(True), np.bool_(False)):
+            td.set_("flags", NonTensorData(value))
+            assert td["flags"].tolist() == [bool(value)] * 3
+        td.close()
+
+    # #3851: an empty selection takes any value and writes nothing, as before
+    @pytest.mark.parametrize("dtype", [str, "U3", "S3", bool])
+    def test_set_at_foreign_column_other_value_empty(self, tmp_path, dtype):
+        path = tmp_path / "foreign.zarr"
+        root = zarr.open_group(str(path), mode="w")
+        column = root.create_array("names", shape=(3,), dtype=dtype)
+        column[:] = np.ones(3, dtype="U3" if dtype is str else dtype)
+        old = column[:].tolist()
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "Indexing a zarr.Array", UserWarning)
+            for value in (None, b"x", "x", np.array([1, "a"], dtype=object)):
+                assert td.set_at_("names", value, slice(0, 0)) is td
+                # an index that is out of bounds raises for the index
+                with pytest.raises(IndexError):
+                    td.set_at_("names", value, 7)
+        td.close()
+        reopened = zarr.open_group(str(path), mode="r", use_consolidated=False)
+        assert reopened["names"][:].tolist() == old
+
     # #3840: a nested list of different strings was written as its first string
     @pytest.mark.parametrize(
         "value", [[["a"], ["b"], ["c"]], [["a", "a"], ["b", "c"], ["d", "e"]]]
@@ -1745,11 +1872,6 @@ class TestZarrNonTensor:
         assert reopened["names"][:].tolist() == [b"ann", b"bob", b"cy"]
         assert reopened["x"][:].tolist() == [1.0, 1.0, 1.0]
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=AssertionError,
-        reason="#3830: apply_ still writes a repr into a 0-d bytes column",
-    )
     def test_inplace_foreign_bytes_array_0d(self, tmp_path):
         # #3830: apply_ should keep the bytes of a 0-d bytes column that zarr
         # wrote. It writes as before, since a value can reach a 0-d write
