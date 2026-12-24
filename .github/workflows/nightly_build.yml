@@ -27,9 +27,9 @@ on:
 #        required: true
       PYPI_TOKEN:
         required: false
-  # run every day at 13:45am
+  # run every day at 13:46 UTC
   schedule:
-    - cron:  '45 13 * * *'
+    - cron:  '46 13 * * *'
   # or manually trigger it
   workflow_dispatch:
   push:
