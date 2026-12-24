@@ -37,6 +37,7 @@ from tensordict import (
     lazy_stack,
     LazyStackedTensorDict,
     MemoryMappedTensor,
+    merge_tensordicts,
     MetaData,
     NonTensorData,
     NonTensorStack,
@@ -1411,6 +1412,22 @@ class TestTD:
         a = torch.randn(3)
         b = torch.randn(3)
         torch.testing.assert_close(fn(a, b), fn_c(a, b))
+
+    def test_merge_tensordicts_keeps_inputs(self, mode):
+        # #4096: the entries of other were written into the nested tensordict
+        # of td that has no tensors
+        def fn(td, other):
+            return merge_tensordicts(td, other)
+
+        td = TensorDict(
+            a=torch.ones(2), info=TensorDict(batch_size=[2]), batch_size=[2]
+        )
+        other = TensorDict(
+            info=TensorDict(x=torch.zeros(2), batch_size=[2]), batch_size=[2]
+        )
+        out = torch.compile(fn, fullgraph=True, mode=mode)(td, other)
+        assert set(out.keys(True)) == {"a", "info", ("info", "x")}
+        assert list(td.keys(True)) == ["a", "info"]
 
     def test_td_construct_nested(self, mode):
         def fn(a, b):

@@ -5951,6 +5951,45 @@ print("done")
             assert empty.names == []
             assert not any(str(w.message).startswith("empty(") for w in record)
 
+    @pytest.mark.parametrize("lock", [False, True])
+    def test_empty_recurse_without_tensors_is_new(self, lock):
+        # #4096: the result held the nested tensordicts of td that have no
+        # tensors, so a write into the result changed td
+        info = TensorDict(n=TensorDict(batch_size=[2]), s="s", batch_size=[2])
+        td = TensorDict(a=torch.ones(2), info=info, batch_size=[2], names=["t"])
+        info = td.get("info")
+        if lock:
+            td.lock_()
+        keys = list(td.keys(True))
+        td_empty = td.empty(recurse=True)
+        new = td_empty.get("info")
+        for key in ("info", ("info", "n")):
+            assert td_empty.get(key) is not td.get(key)
+            assert type(td_empty.get(key)) is TensorDict
+            assert td_empty.get(key).batch_size == (2,)
+            assert td_empty.get(key).names == ["t"]
+            assert not td_empty.get(key).is_locked
+        assert list(new.keys(True)) == list(info.keys(True))
+        assert new["s"] == "s"
+        assert info.is_locked is lock
+        td_empty["info", "x"] = torch.zeros(2)
+        td_empty["info", "n", "y"] = torch.zeros(2)
+        assert list(td.keys(True)) == keys
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_empty_recurse_params_without_tensors(self, nested):
+        # #4096: a nested TensorDictParams without tensors is not copied, as a
+        # copy would not turn the tensors that are written into it into parameters
+        key = ("k", "p") if nested else ("p",)
+        td = TensorDict(a=torch.ones(2), batch_size=[2])
+        td[key] = TensorDictParams(TensorDict(batch_size=[2]))
+        other = TensorDict({(*key, "x"): torch.ones(2)}, batch_size=[2])
+        out = merge_tensordicts(td, other)
+        assert type(out.get(key)) is TensorDictParams
+        assert isinstance(out[(*key, "x")], nn.Parameter)
+        assert len(list(out.get(key).parameters())) == 1
+        out[(*key, "x")].sum().backward()
+
     @pytest.mark.parametrize("shared", [None, "memory", "memmap"])
     def test_empty_recurse_kwargs(self, shared, tmpdir):
         # empty(recurse=True) keeps the entries without tensors ("b", "c", "d").
@@ -11766,6 +11805,37 @@ print("done")
         )
         assert "s" not in td.keys()
 
+    @pytest.mark.parametrize("lock", [False, True])
+    def test_merge_tensordicts_keeps_inputs(self, lock):
+        # #4096: the entries of the other tensordicts were written into the
+        # nested tensordicts of the first one that have no tensors
+        td0 = TensorDict(
+            a=torch.ones(2),
+            info=TensorDict(n=TensorDict(batch_size=[2]), batch_size=[2]),
+            batch_size=[2],
+        )
+        td1 = TensorDict(
+            info=TensorDict(
+                x=torch.ones(2),
+                s="s",
+                n=TensorDict(y=torch.zeros(2), t="t", batch_size=[2]),
+                batch_size=[2],
+            ),
+            batch_size=[2],
+        )
+        if lock:
+            td0.lock_()
+        keys = [list(td.keys(True)) for td in (td0, td1)]
+        td = merge_tensordicts(td0, td1)
+        assert [list(td.keys(True)) for td in (td0, td1)] == keys
+        assert set(td.keys(True, True, is_leaf=is_leaf_nontensor)) == {
+            "a",
+            ("info", "x"),
+            ("info", "s"),
+            ("info", "n", "y"),
+            ("info", "n", "t"),
+        }
+
     def test_no_batch_size(self):
         td = TensorDict({"a": torch.zeros(3, 4)})
         assert td.batch_size == torch.Size([])
@@ -17107,6 +17177,15 @@ print("done")
         )
         assert "unique" in td
         assert "unique" in td_sep
+
+    def test_separates_default_keeps_source(self):
+        # #4096: the default was written into the nested tensordict of td too
+        td = TensorDict(
+            a=torch.ones(2), info=TensorDict(batch_size=[2]), batch_size=[2]
+        )
+        out = td.separates(("info", "m"), default=torch.zeros(2), filter_empty=False)
+        assert (out["info", "m"] == 0).all()
+        assert list(td.keys(True)) == ["a", "info"]
 
     def test_separates_default(self):
         # A missing key gets the default, as with split_keys (#2948)
