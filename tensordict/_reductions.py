@@ -56,8 +56,6 @@ def _rebuild_tensordict_files_consolidated(
         cls = metadata.pop("cls")
         cls_metadata = dict(metadata.pop("cls_metadata"))
         is_locked = cls_metadata.pop("is_locked", False)
-        # size can be there to tell what the size of the file is
-        _ = metadata.pop("size", None)
 
         d = {
             key: NonTensorData(
