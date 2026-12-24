@@ -118,6 +118,10 @@ IS_FB = os.getenv("PYTORCH_TEST_FBCODE")
 # Capture all warnings
 pytestmark = [
     pytest.mark.filterwarnings("error"),
+    # #3815: their tests wrap tensorclasses with float tensors
+    pytest.mark.filterwarnings(
+        "ignore:TensorDictParams keeps the float tensors inside a tensorclass"
+    ),
     pytest.mark.filterwarnings(
         "ignore:You are using `torch.load` with `weights_only=False`"
     ),

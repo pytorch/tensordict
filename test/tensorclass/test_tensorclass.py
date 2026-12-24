@@ -114,6 +114,10 @@ else:
 # Capture all warnings
 pytestmark = [
     pytest.mark.filterwarnings("error"),
+    # #3815: their tests wrap tensorclasses with float tensors
+    pytest.mark.filterwarnings(
+        "ignore:TensorDictParams keeps the float tensors inside a tensorclass"
+    ),
     pytest.mark.filterwarnings(
         "ignore:type_hints are none, cannot perform auto-casting"
     ),
