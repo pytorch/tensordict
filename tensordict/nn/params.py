@@ -41,6 +41,7 @@ from tensordict.base import (
     _is_tensor_collection,
     _NESTED_TENSORS_AS_LISTS,
     _NESTED_TENSORS_AS_LISTS_NONTENSOR,
+    _new_parameter,
     _register_tensor_class,
     _SELF_NESTING_ERROR,
     _SetMissingEntryError,
@@ -396,6 +397,25 @@ def _raise_if_entry_missing(td, key):
         if not _is_tensor_collection(type(entry)):
             return
         td = entry
+
+
+def _read_state_dict(state_dict, values):
+    # A copy of a state dict, whose leaves are appended to values. Each nested
+    # tensordict becomes a dict, which load_state_dict(assign=True) merges into
+    # the entry, as assign=False does, where it would replace the entry by a
+    # tensordict. It is read once: a lazy stack, or a tensordict in a file, makes
+    # new tensors at every read.
+    state_dict = copy(state_dict)
+    for key, value in list(state_dict.items()):
+        if isinstance(value, dict):
+            state_dict[key] = _read_state_dict(value, values)
+        elif _is_tensor_collection(type(value)):
+            leaves = dict(value.items(True, True))
+            values.extend(leaves.values())
+            state_dict[key] = TensorDict(leaves).to_dict()
+        else:
+            values.append(value)
+    return state_dict
 
 
 def _node_at(root, path, nodes, owners):
@@ -1653,7 +1673,55 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         strict=True,
         assign=False,
         from_flatten=None,
-    ):
+    ) -> Self:
+        """Loads a state dict into the parameters and buffers, and returns ``self``.
+
+        Takes the state dicts that :meth:`~tensordict.TensorDictBase.load_state_dict`
+        takes. A call that raises because of the keys or the shapes of the
+        state dict changes nothing if ``assign=True``.
+
+        Args:
+            state_dict (OrderedDict): the state dict to load.
+            strict (bool, optional): if ``True``, a state dict whose keys are
+                not those of the tensordict raises a ``RuntimeError``. If
+                ``False``, the entries that the state dict does not have are
+                kept, and its other keys are ignored (they raise a
+                ``RuntimeError`` if the parameters are locked). Defaults to
+                ``True``.
+            assign (bool, optional): if ``False``, the values are copied in
+                place into the parameters and buffers. If ``True``, the
+                tensors of the state dict replace them, with their dtype and
+                device (but on the device of the tensordict, if it has one),
+                as in :meth:`torch.nn.Module.load_state_dict`. A tensor that
+                replaces a parameter becomes a parameter with the same
+                ``requires_grad``. A number, a tensor to broadcast, or an
+                integer tensor for a parameter that requires grad cannot be
+                the entry itself: it is copied into a new tensor with the
+                shape and the dtype of the entry. The entries are always
+                replaced, so build an optimizer after the call: one built
+                before keeps the old parameters, even with
+                :func:`torch.__future__.set_swap_module_params_on_conversion`.
+                The entries share the memory of the tensors of the state dict:
+                training after loading a memory-mapped checkpoint writes into
+                its files, which ``assign=False`` leaves alone. Defaults to
+                ``False``.
+            from_flatten (bool, optional): see
+                :meth:`~tensordict.TensorDictBase.load_state_dict`.
+
+        Returns:
+            ``self``.
+
+        Examples:
+            >>> import torch
+            >>> from tensordict import TensorDict
+            >>> from tensordict.nn import TensorDictParams
+            >>> params = TensorDictParams(TensorDict(w=torch.zeros(2)))
+            >>> weight = torch.ones(2, dtype=torch.float64)
+            >>> _ = params.load_state_dict({"w": weight}, assign=True)
+            >>> params["w"]
+            Parameter containing:
+            tensor([1., 1.], dtype=torch.float64, requires_grad=True)
+        """
         _metadata = getattr(state_dict, "_metadata", None)
 
         state_dict_tensors = {}
@@ -1669,10 +1737,74 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         state_dict = collections.OrderedDict(state_dict)
         if _metadata is not None:
             state_dict._metadata = _metadata
+        if assign:
+            self._assign_state_dict(state_dict, strict, from_flatten)
+            return self
         self.data.load_state_dict(
             state_dict, strict=strict, assign=assign, from_flatten=from_flatten
         )
         return self
+
+    def _assign_state_dict(self, state_dict, strict, from_flatten):
+        # Raise what assign=False raises before anything is written: load into
+        # a copy without values.
+        # _fast_apply() returns a tensordict here, though its hint allows None.
+        empty = self.data._fast_apply(
+            lambda x: torch.empty_like(x, device="meta"), propagate_lock=True
+        )
+        cast(TensorDictBase, empty).load_state_dict(
+            state_dict, strict=strict, from_flatten=from_flatten
+        )
+        # Load into a tensordict of the entries, which reads every form of state
+        # dict. It has no device, so that the tensors stay as they are. The keys
+        # were checked above, and strict would refuse a nested tensordict that
+        # assign=False takes, now that it is a dict.
+        data = cast(TensorDictBase, self.data._fast_apply(lambda x: x, device=None))
+        entries: dict[NestedKey, Any] = dict(data.items(True, True))
+        # A list, which keeps the tensors, and so their ids, alive.
+        values: list[Any] = []
+        data.load_state_dict(
+            _read_state_dict(state_dict, values),
+            strict=False,
+            assign=True,
+            from_flatten=from_flatten,
+        )
+        loaded: dict[NestedKey, Any] = dict(data.items(True, True))
+        ids = {id(value) for value in values}
+        leaves = self._leaves_without_hooks(self._param_td, [])
+        assigned = {}
+        for name, key in self._leaf_keys().items():
+            dest = entries[key]
+            val = loaded.get(key, dest)
+            if val is dest:
+                continue
+            is_tensor = id(val) in ids
+            if not (
+                is_tensor
+                and val.shape == dest.shape
+                and (
+                    not leaves[name].requires_grad
+                    or (val.is_floating_point() or val.is_complex())
+                    and not val.is_inference()
+                )
+            ):
+                # A number, a tensor to broadcast, or one that can't require
+                # grad: copy it into a new tensor like the entry. A number has no
+                # device of its own, but an entry on meta could not hold it.
+                device = val.device if is_tensor or dest.is_meta else dest.device
+                val = torch.empty_like(dest, device=device).copy_(val.detach())
+            if isinstance(leaves[name], nn.Parameter) and not isinstance(
+                val, nn.Parameter
+            ):
+                # Here, and not in the loop that writes: it can raise.
+                val = _new_parameter(val, requires_grad=leaves[name].requires_grad)
+            assigned[name] = val
+        if assigned:
+            # Not through self: a subclass can override the method with torch's
+            # signature, without assign_only.
+            TensorDictParams._load_from_state_dict(
+                self, assigned, "", {}, strict, [], [], [], assign_only=True
+            )
 
     def _load_from_state_dict(
         self,
@@ -1683,12 +1815,19 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         missing_keys,
         unexpected_keys,
         error_msgs,
+        *,
+        assign_only=False,
     ):
+        # assign_only: only replace the leaves that state_dict names, whether
+        # they are registered or not, for load_state_dict(assign=True), which
+        # has checked the values.
         # Override: the leaves are registered under dotted names ("0.weight"),
         # which the base reads as submodules: it reports them as unexpected
         # keys, and its assign=True path cannot set them.
         # As in the base, None entries are not part of the state.
         names = {**self._parameters, **self._buffers}
+        if assign_only:
+            names = self._leaves_without_hooks(self._param_td, [])
         local_state = {name: dest for name, dest in names.items() if dest is not None}
         keys = None
         # The names that register_parameter and register_buffer added.
@@ -1737,7 +1876,7 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
                 state_dict[prefix + name] = dest
         # The tensordicts above the assigned leaves, by path.
         nodes = {}
-        if (
+        if assign_only or (
             local_metadata.get("assign_to_params_buffers", False)
             and not torch.__future__.get_swap_module_params_on_conversion()
         ):
@@ -1867,6 +2006,8 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
                             if plain or not isinstance(td, TensorDictParams):
                                 break
                             td = td._param_td
+        if assign_only:
+            return
         n = len(unexpected_keys)
         n_missing = len(missing_keys)
         n_errors = len(error_msgs)
