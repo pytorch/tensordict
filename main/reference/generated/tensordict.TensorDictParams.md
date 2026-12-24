@@ -120,6 +120,61 @@ True
 ['params.half']
 ```
 
+load_state_dict(*state_dict: [OrderedDict](https://docs.python.org/3/library/typing.html#typing.OrderedDict)[[str](https://docs.python.org/3/builtins/stdtypes.html#str), [Any](https://docs.python.org/3/library/typing.html#typing.Any)]*, *strict=True*, *assign=False*, *from_flatten=None*) → Self
+
+Loads a state dict into the parameters and buffers, and returns `self`.
+
+Takes the state dicts that [`load_state_dict()`](tensordict.TensorDictBase.load_state_dict.html#tensordict.TensorDictBase.load_state_dict)
+takes. A call that raises because of the keys or the shapes of the
+state dict changes nothing if `assign=True`.
+
+Parameters:
+
+- **state_dict** (*OrderedDict*) - the state dict to load.
+- **strict** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, a state dict whose keys are
+not those of the tensordict raises a `RuntimeError`. If
+`False`, the entries that the state dict does not have are
+kept, and its other keys are ignored (they raise a
+`RuntimeError` if the parameters are locked). Defaults to
+`True`.
+- **assign** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `False`, the values are copied in
+place into the parameters and buffers. If `True`, the
+tensors of the state dict replace them, with their dtype and
+device (but on the device of the tensordict, if it has one),
+as in [`torch.nn.Module.load_state_dict()`](https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html#torch.nn.Module.load_state_dict). A tensor that
+replaces a parameter becomes a parameter with the same
+`requires_grad`. A number, a tensor to broadcast, or an
+integer tensor for a parameter that requires grad cannot be
+the entry itself: it is copied into a new tensor with the
+shape and the dtype of the entry. The entries are always
+replaced, so build an optimizer after the call: one built
+before keeps the old parameters, even with
+[`torch.__future__.set_swap_module_params_on_conversion()`](https://docs.pytorch.org/docs/stable/future_mod.html#torch.__future__.set_swap_module_params_on_conversion).
+The entries share the memory of the tensors of the state dict:
+training after loading a memory-mapped checkpoint writes into
+its files, which `assign=False` leaves alone. Defaults to
+`False`.
+- **from_flatten** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - see
+[`load_state_dict()`](tensordict.TensorDictBase.load_state_dict.html#tensordict.TensorDictBase.load_state_dict).
+
+Returns:
+
+`self`.
+
+Examples
+
+```
+>>> import torch
+>>> from tensordict import TensorDict
+>>> from tensordict.nn import TensorDictParams
+>>> params = TensorDictParams(TensorDict(w=torch.zeros(2)))
+>>> weight = torch.ones(2, dtype=torch.float64)
+>>> _ = params.load_state_dict({"w": weight}, assign=True)
+>>> params["w"]
+Parameter containing:
+tensor([1., 1.], dtype=torch.float64, requires_grad=True)
+```
+
 register_get_post_hook(*hook*)
 
 Registers a hook that is called after each read of a leaf.
