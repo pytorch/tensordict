@@ -3109,7 +3109,11 @@ def _get_shape_from_args(*args, kwarg_name="size", **kwargs):
     if not args and not kwargs:
         return ()
     if args:
-        if len(args) > 1 or isinstance(args[0], Number):
+        # perf: not a tuple first, as isinstance() with an abstract class looks in
+        # a cache that all threads share
+        if len(args) > 1 or (
+            not isinstance(args[0], tuple) and isinstance(args[0], (int, Number))
+        ):
             size = args
         else:
             size = args[0]

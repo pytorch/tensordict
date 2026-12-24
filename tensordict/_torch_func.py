@@ -183,7 +183,7 @@ def _swapdims(td: T, dim0: int, dim1: int) -> T:
 
 
 def _is_non_tensor_stack(value) -> bool:
-    return isinstance(value, LazyStackedTensorDict) and is_non_tensor(value)
+    return is_non_tensor(value) and isinstance(value, LazyStackedTensorDict)
 
 
 @implements_for_td(torch.gather)
@@ -401,9 +401,12 @@ def _cat(
 ) -> TensorDictBase:
     if not len(list_of_tensordicts):
         raise RuntimeError("list_of_tensordicts cannot be empty")
-    if any(isinstance(td, LazyStackedTensorDict) for td in list_of_tensordicts) and (
-        out is None or isinstance(out, LazyStackedTensorDict)
-    ):
+    # perf: the exact class first, here and in _stack, as isinstance() and
+    # issubclass() with an abstract class look in a cache that all threads share
+    if any(
+        type(td) is not TensorDict and isinstance(td, LazyStackedTensorDict)
+        for td in list_of_tensordicts
+    ) and (out is None or isinstance(out, LazyStackedTensorDict)):
         return _lazy_cat(list_of_tensordicts, dim=dim, out=out)
 
     batch_size = list(list_of_tensordicts[0].batch_size)
@@ -457,7 +460,8 @@ def _cat(
         # if we have a TD subclass, use _new_unsafe bc we know it exists. Otherwise, use
         #  TensorDict's one
         if (
-            issubclass(tdtype, TensorDict)
+            tdtype is TensorDict
+            or issubclass(tdtype, TensorDict)
             or _is_tensorclass(tdtype)
             or hasattr(tdtype, "_wrap_td")
         ):
@@ -685,7 +689,11 @@ def _stack(
     if is_tc:
         list_of_tensordicts = [tc._tensordict for tc in list_of_tensordicts]
         clz = type(list_of_tensordicts_orig[0])
-    elif issubclass(td_types[0], TensorDict) or hasattr(td_types[0], "_wrap_td"):
+    elif (
+        td_types[0] is TensorDict
+        or issubclass(td_types[0], TensorDict)
+        or hasattr(td_types[0], "_wrap_td")
+    ):
         clz = td_types[0]
     else:
         clz = TensorDict
@@ -756,7 +764,9 @@ def _stack(
                         )
                 raise
 
-            if all(isinstance(td, LazyStackedTensorDict) for td in list_of_tensordicts):
+            if dicts is None and all(
+                isinstance(td, LazyStackedTensorDict) for td in list_of_tensordicts
+            ):
                 # Let's try to see if all tensors have the same shape
                 # If so, we can assume that we can densly stack the sub-tds
                 leaves = [tree_leaves(td) for td in list_of_tensordicts]
