@@ -154,6 +154,22 @@ dependencies of your `pyproject.toml` and in the environment of the project.
 It adds the guide to `.agents/skills`, and with `--claude` also to
 `.claude/skills`, the folder that Claude Code reads.
 
+Claude Code and Codex can also install the guide as a plugin, for all your
+projects. The plugin contains the guide of the `main` branch. In Claude Code,
+enter:
+
+```
+/plugin marketplace add pytorch/tensordict
+/plugin install tensordict@tensordict
+```
+
+For Codex, run in a terminal:
+
+```
+codex plugin marketplace add pytorch/tensordict
+codex plugin add tensordict@tensordict
+```
+
 You can also point the agent to [llms.txt](https://docs.pytorch.org/tensordict/stable/llms.txt), the list of the pages
 of this documentation in Markdown.
 
