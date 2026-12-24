@@ -3349,11 +3349,14 @@ def _find_stack(
             td = _unwrap(td)
             if td._members_as_lists() is not None:
                 return path[:level], True
-        source = source._get_str(part, None)
+        if type(td) is type(source) is _TENSORDICT_TYPE:
+            # the same reads, without their checks
+            td, source = td._tensordict.get(part), source._tensordict.get(part)
+        else:
+            td, source = td._get_str(part, None), source._get_str(part, None)
         if source is None:
             return path[: level + 1], False
-        td = td._get_str(part, None)
-        if not (
+        if not type(td) is type(source) is _TENSORDICT_TYPE and not (
             _is_tensor_collection(type(td)) and _is_tensor_collection(type(source))
         ):
             break
