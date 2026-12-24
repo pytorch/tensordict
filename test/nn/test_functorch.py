@@ -26,12 +26,7 @@ from tensordict import (
     tensorclass,
     TensorDict,
 )
-from tensordict.nn import (
-    CompositeDistribution,
-    set_composite_lp_aggregate,
-    TensorDictModule,
-    TensorDictSequential,
-)
+from tensordict.nn import TensorDictModule, TensorDictSequential
 from tensordict.utils import is_non_tensor
 from torch import nn, vmap
 from torch.utils._pytree import (
@@ -327,11 +322,11 @@ class TestVmap:
             )
 
         def log_prob(td):
-            dist = CompositeDistribution(
+            dist = tensordict.nn.CompositeDistribution(
                 TensorDict(a=TensorDict(loc=td["a"], scale=td["a"])),
                 distribution_map={"a": torch.distributions.Normal},
             )
-            with set_composite_lp_aggregate(False):
+            with tensordict.nn.set_composite_lp_aggregate(False):
                 return dist.log_prob(td)
 
         key = ("k", "info") if nested else "info"
