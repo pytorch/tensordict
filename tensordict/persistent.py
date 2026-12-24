@@ -745,12 +745,32 @@ class _H5Backend(_PersistentBackend):
                     "TensorDict saved with memmap."
                 )
 
+    @staticmethod
+    def _create_dataset(file, key, value, kwargs):
+        try:
+            return file.create_dataset(key, data=value, **kwargs)
+        except TypeError as err:
+            # h5py refuses these options for a dataset without dims (#4119)
+            if not str(err).startswith("Scalar datasets"):
+                raise
+        refused = (
+            "chunks",
+            "compression",
+            "compression_opts",
+            "shuffle",
+            "fletcher32",
+            "scaleoffset",
+            "maxshape",
+        )
+        kwargs = {name: kwargs[name] for name in kwargs if name not in refused}
+        return file.create_dataset(key, data=value, **kwargs)
+
     def try_create_dataset(self, file, key, value, kwargs) -> bool:
         stack_shape = None
         if isinstance(value, _NonTensorStackArray):
             value, stack_shape = value.array, value.shape
         try:
-            node = file.create_dataset(key, data=value, **kwargs)
+            node = self._create_dataset(file, key, value, kwargs)
             if isinstance(value, str):
                 # marks the strings that tensordict wrote, to read them as str
                 node.attrs[_H5_STR_ATTR] = True
@@ -764,7 +784,7 @@ class _H5Backend(_PersistentBackend):
             raise
 
     def copy_dataset(self, dest_file, key, src_node, kwargs) -> None:
-        node = dest_file.create_dataset(key, data=src_node, **kwargs)
+        node = self._create_dataset(dest_file, key, src_node, kwargs)
         for attr in (_H5_STR_ATTR, _STACK_ATTR):
             if attr in src_node.attrs:
                 node.attrs[attr] = src_node.attrs[attr]

@@ -2806,6 +2806,119 @@ def test_kwargs_passthrough_nested(tmpdir):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"chunks": (10,)},
+        {"chunks": True},
+        {"compression": "gzip"},
+        {"compression": "gzip", "compression_opts": 9},
+        {"shuffle": True},
+        {"fletcher32": True},
+        {"scaleoffset": 3},
+        {"maxshape": (None,)},
+    ],
+    ids=str,
+)
+def test_dataset_kwargs_without_dims(tmp_path, options):
+    # #4119: h5py refuses these options for a string, a number, or a tensor
+    # without dims, and to_h5 raised
+    td = TensorDict(
+        {
+            "string": "x",
+            "number": 5,
+            "nested": {"tensor": torch.tensor(5.0)},
+            "x": torch.arange(1000.0),
+        }
+    )
+    file = td.to_h5(tmp_path / "file.h5", track_times=True, **options)
+    file["set"] = "y"
+    file.close()
+    with (
+        h5py.File(tmp_path / "file.h5", "r") as f,
+        h5py.File(tmp_path / "ref.h5", "w") as ref,
+    ):
+        for key in ("string", "number", "nested/tensor", "set"):
+            assert f[key].shape == (), key
+            assert f[key].chunks is None, key
+            # the other options stay
+            assert f[key].id.get_create_plist().get_obj_track_times(), key
+        # the larger tensor keeps every option
+        x = ref.create_dataset("x", data=td["x"].numpy(), **options)
+        for name in ("chunks", "compression", "compression_opts", "shuffle"):
+            assert getattr(f["x"], name) == getattr(x, name), name
+        for name in ("fletcher32", "scaleoffset", "maxshape"):
+            assert getattr(f["x"], name) == getattr(x, name), name
+        assert f["x"].chunks is not None
+    loaded = PersistentTensorDict.from_h5(tmp_path / "file.h5", mode="r")
+    assert loaded["nested", "tensor"] == 5
+    assert (loaded["x"] == td["x"]).all()
+    assert loaded.file["string"].asstr()[()] == "x"
+    assert loaded.file["set"].asstr()[()] == "y"
+    assert loaded.file["number"][()] == 5
+    loaded.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("method", ["set_", "set"])
+def test_dataset_kwargs_value_over_list(tmp_path, method):
+    # #4119: set_ deleted the list, and then raised
+    td = TensorDict(people=NonTensorStack("ann", "bob"), batch_size=[2])
+    file = td.to_h5(tmp_path / "file.h5", compression="gzip")
+    assert file.file["people"].compression == "gzip"
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "Replacing an array", UserWarning)
+        getattr(file, method)("people", "cy")
+    assert file.file["people"].asstr()[()] == "cy"
+    # and back to a list, which is compressed again
+    file.set_("people", NonTensorStack("ann", "bob"))
+    assert file["people"].tolist() == ["ann", "bob"]
+    assert file.file["people"].compression == "gzip"
+    file.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_dataset_kwargs_file_into_file(tmp_path):
+    # #4119: a file whose entries have no dims, copied with options
+    td = TensorDict(a="x", b=torch.tensor(5.0), x=torch.arange(1000.0))
+    td.to_h5(tmp_path / "source.h5").close()
+    source = PersistentTensorDict(
+        filename=tmp_path / "source.h5", batch_size=[], mode="r", compression="gzip"
+    )
+    clone = source.clone(newfile=tmp_path / "clone.h5")
+    saved = source.to_h5(tmp_path / "saved.h5", compression="gzip")
+    for file in (clone, saved):
+        assert file.file["a"].asstr()[()] == "x"
+        assert file.file["b"][()] == 5
+        assert file.file["b"].compression is None
+        assert (file["x"] == td["x"]).all()
+        assert file.file["x"].compression == "gzip"
+        file.close()
+    source.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_dataset_kwargs_without_dims_unchanged(tmp_path):
+    # #4119: a shape gives a single value dims, and options that contradict each
+    # other raise their own error
+    file = PersistentTensorDict(
+        filename=tmp_path / "shape.h5",
+        batch_size=[],
+        mode="w",
+        shape=(1,),
+        compression="gzip",
+    )
+    file["a"] = torch.tensor(5.0)
+    assert file.file["a"].shape == (1,)
+    assert file.file["a"].compression == "gzip"
+    file.close()
+    with pytest.raises(ValueError, match="Chunked format required"):
+        TensorDict(a="x").to_h5(
+            tmp_path / "chunks.h5", chunks=False, compression="gzip"
+        )
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_inplace_methods_write(tmp_path):
     # #2217: the in-place methods, update_ and copy_ write to the file
     td = TensorDict(
