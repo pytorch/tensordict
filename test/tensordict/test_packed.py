@@ -2868,6 +2868,7 @@ class TestKeys:
         module = TensorDictModule(
             lambda x: 2 * x, in_keys=[pos], out_keys=[double], inplace=inplace
         )
+        batch = batch.clone()
         kept = _flat(batch.clone())
         target = TensorDict(batch_size=[6])
         for out in (module(batch, tensordict_out=target), module(batch)):
@@ -2932,7 +2933,8 @@ class TestKeys:
             distribution_kwargs={"scale": 1.0},
             return_log_prob=True,
         )
-        for target in (None, TensorDict(batch_size=[6]), batch.select("atoms")):
+        atoms = batch.select("atoms").clone()
+        for target in (None, TensorDict(batch_size=[6]), atoms):
             out = module(batch.clone(), tensordict_out=target)
             assert out["atoms"].counts.equal(batch["atoms"].counts)
             assert out["atoms", "rows", "new"].shape == batch[pos].shape
