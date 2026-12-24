@@ -1147,14 +1147,12 @@ def _copy_before_update(td, source, is_leaf, update_batch_size):
     result = td.copy()
     td, source, copy = map(_unwrap_params, (td, source, result))
     if isinstance(td, LazyStackedTensorDict):
-        if (
-            isinstance(source, LazyStackedTensorDict)
-            and source.stack_dim == td.stack_dim
-            and len(source.tensordicts) == len(td.tensordicts)
-        ):
+        # update() pairs the members with those of a dense source too
+        dim = td.stack_dim
+        if source.shape[dim : dim + 1] == td.shape[dim : dim + 1]:
             copy.tensordicts = [
                 _copy_before_update(member, other, is_leaf, update_batch_size)
-                for member, other in zip(td.tensordicts, source.tensordicts)
+                for member, other in zip(td.tensordicts, source.unbind(dim))
             ]
     elif isinstance(td, TensorDict) and isinstance(source, TensorDict):
         for key, value in td._tensordict.items():

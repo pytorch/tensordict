@@ -6969,6 +6969,21 @@ class TestLazyStackedTensorDict:
         if holder is not None:
             assert holder(t.tensordicts[2]).get("p") is locked
 
+    def test_replacing_update_from_reordered_read_dense_row(self):
+        # #4064: an update also merges a dense tensordict into a nested lazy
+        # stack, member by member
+        params = TensorDictParams(TensorDict(w=torch.ones(1)))
+        stack = lazy_stack(
+            [TensorDict(p=params, b=torch.tensor(0)), TensorDict(b=torch.tensor(0))]
+        )
+        dense = TensorDict(b=torch.ones(2), batch_size=[2])
+        t = lazy_stack([TensorDict(q=stack), TensorDict(q=dense)])
+        t.update(t[[1, 0]])
+        first, last = (td["q"] for td in t.tensordicts)
+        assert first["b"].tolist() == [1, 1]
+        assert last["b"].tolist() == [0, 0]
+        assert last.tensordicts[0]["p"] is params
+
     def test_replacing_update_from_reordered_read_is_leaf(self):
         # #4064: with this is_leaf, the update replaces the nested tensordicts,
         # so each member takes the one of its source as it is
