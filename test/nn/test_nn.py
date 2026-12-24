@@ -13436,6 +13436,25 @@ class TestTensorDictParams:
         assert [name for name, _ in params.named_parameters()] == ["x"]
         assert type(dict(params.named_buffers())[name]) is MemoryMappedTensor
 
+    # #3807: next to float tensors that would stay buffers without a warning, a
+    # memory-mapped float entry still raises
+    @pytest.mark.parametrize("first", [True, False])
+    @pytest.mark.parametrize("kind", ["lazy", "typed"])
+    def test_memmap_float_unwarned_buffers_raises(self, tmp_path, kind, first):
+        class Typed(TypedTensorDict):
+            w: torch.Tensor
+
+        if kind == "lazy":
+            tc = InputTensorClass(a=torch.zeros(3), b=torch.arange(3))
+            other = lazy_stack([tc, tc.clone()])
+        else:
+            other = Typed(w=torch.zeros(3))
+        td = TensorDict({"t": other, "w": torch.zeros(3)})
+        td = td.memmap(tmp_path).select(*(("t", "w") if first else ("w", "t")))
+        assert list(td.keys()) == (["t", "w"] if first else ["w", "t"])
+        with pytest.raises(RuntimeError, match="Creating a Parameter"):
+            TensorDictParams(td)
+
     # #3807: memory-mapped float values written later still raise
     @pytest.mark.parametrize("method", ["__setitem__", "set", "update"])
     def test_memmap_float_write_raises(self, method):

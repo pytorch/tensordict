@@ -175,14 +175,13 @@ def _is_plain_float(value):
 
 
 def _plain_float_names(data, name=""):
-    # The names of the float tensors that the constructor would convert if it
-    # reached into tensorclasses as it does into nested tensordicts. It has
-    # converted all the others. A lazy stack has no tensor to convert.
+    # The names of the float tensors that the constructor converts, or would
+    # convert if it reached into tensorclasses as it does into nested
+    # tensordicts. The tensors that a lazy stack, a lazy view, a file or a
+    # TypedTensorDict gives can't become parameters.
     if _is_tensorclass(type(data)):
         data = data._tensordict
-    if isinstance(data, _CustomOpTensorDict):
-        yield from _plain_float_names(data._source, name)
-    elif isinstance(data, TensorDict):
+    if isinstance(data, TensorDict):
         for key, value in data.items():
             yield from _plain_float_names(value, f"{name}.{key}" if name else key)
     elif _is_plain_float(data):
@@ -734,15 +733,24 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
                 self._param_td = _apply_leaves(parameters, lambda x: func(x))
             else:
                 has_tensorclass = False
+                view_memmap = None
 
                 def convert(x):
-                    nonlocal has_tensorclass
+                    nonlocal has_tensorclass, view_memmap
                     cls = type(x)
-                    if cls is not Tensor and cls is not Parameter:
+                    if cls is Parameter:
+                        return x
+                    if cls is not Tensor:
                         if cls is MemoryMappedTensor:
-                            if _is_plain_float(x):
+                            if view_memmap is None and _is_plain_float(x):
                                 # nn.Parameter rejects a MemoryMappedTensor: use
-                                # a plain view of the same storage (#3807).
+                                # a plain view of the same storage (#3807), but
+                                # not if other float tensors would stay buffers
+                                # without the warning below.
+                                view_memmap = sum(
+                                    map(_is_plain_float, parameters.values(True, True))
+                                ) == len([*_plain_float_names(parameters)])
+                            if view_memmap and _is_plain_float(x):
                                 x = x.as_subclass(Tensor)
                         elif getattr(cls, "_is_tensorclass", False):
                             has_tensorclass |= not cls._is_non_tensor
