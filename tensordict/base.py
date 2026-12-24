@@ -908,8 +908,9 @@ def _unwrap_params(td: TensorDictBase) -> TensorDictBase:
     if type(td) is _TENSORDICT_TYPE or getattr(type(td), "_lazy", False):
         # a lazy stack wraps nothing
         return td
-    td = _unwrap(td)
-    return _unwrap(td._param_td) if isinstance(td, torch.nn.Module) else td
+    # the module first: _unwrap takes longer to find that it wraps nothing
+    inner = td._param_td if isinstance(td, torch.nn.Module) else _unwrap(td)
+    return td if inner is td else _unwrap_params(inner)
 
 
 def _is_nested_td(value: Any) -> bool:
