@@ -4522,6 +4522,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         sub-tensordict of ``self``), and writes any other value into every
         entry.
         """
+        TensorDict = _TENSORDICT_TYPE
         if (
             # is_tensorclass reads this class attribute: skip the call for the
             # values whose class does not have it, such as tensordicts
@@ -4565,7 +4566,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
         # perf: the class first, as isinstance() with an abstract class looks in
         # a cache that all threads share
-        if type(value) is _TENSORDICT_TYPE or isinstance(value, (TensorDictBase, dict)):
+        if type(value) is TensorDict or isinstance(value, (TensorDictBase, dict)):
             indexed_bs = _getitem_batch_size(self.batch_size, index)
             # the device the entries of value are moved to as they are written
             move_to = None
@@ -4574,8 +4575,6 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     value, batch_size=indexed_bs, device=self.device
                 )
             elif value.device != self.device:
-                from tensordict._td import TensorDict
-
                 if (
                     value.device is None
                     and type(value) is TensorDict
