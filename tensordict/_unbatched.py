@@ -72,6 +72,34 @@ def _cache_key_data(tensor: torch.Tensor):
     return extract_tensor_metadata_for_cache_key(tensor)
 
 
+def _find_batch_size(value):
+    """Returns the first batch size of an ``UnbatchedTensor`` in ``value``, also inside dicts, lists and tuples."""
+    if isinstance(value, _UnbatchedTensorMixin):
+        batch_size = getattr(value, "_batch_size", None)
+        if batch_size is not None:
+            return batch_size
+    elif isinstance(value, dict):
+        for item in value.values():
+            batch_size = _find_batch_size(item)
+            if batch_size is not None:
+                return batch_size
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            batch_size = _find_batch_size(item)
+            if batch_size is not None:
+                return batch_size
+    return None
+
+
+def _payloads(x, cls: type):
+    """Returns ``x`` with the payload in place of each instance of ``cls``, also inside lists and tuples."""
+    if isinstance(x, cls):
+        return x._data
+    if isinstance(x, (list, tuple)):
+        return type(x)(_payloads(a, cls) for a in x)
+    return x
+
+
 def _unbatched_with_batch_size(tensor, batch_size):
     """Return an alias of the ``UnbatchedTensor`` ``tensor`` with ``batch_size``.
 
@@ -144,23 +172,6 @@ class _UnbatchedTensorMixin:
 
     @staticmethod
     def _batch_size_from_args(args, kwargs=None):
-        def _find_batch_size(value):
-            if isinstance(value, _UnbatchedTensorMixin):
-                batch_size = getattr(value, "_batch_size", None)
-                if batch_size is not None:
-                    return batch_size
-            elif isinstance(value, dict):
-                for item in value.values():
-                    batch_size = _find_batch_size(item)
-                    if batch_size is not None:
-                        return batch_size
-            elif isinstance(value, (list, tuple)):
-                for item in value:
-                    batch_size = _find_batch_size(item)
-                    if batch_size is not None:
-                        return batch_size
-            return None
-
         batch_size = _find_batch_size(args)
         if batch_size is None and kwargs is not None:
             batch_size = _find_batch_size(kwargs)
@@ -357,14 +368,7 @@ if _HAS_WRAPPER_SUBCLASS_FIX:
                 kwargs = {}
             batch_size = cls._batch_size_from_args(args, kwargs)
 
-            def unwrap(x):
-                if isinstance(x, cls):
-                    return x._data
-                if isinstance(x, (list, tuple)):
-                    return type(x)(unwrap(a) for a in x)
-                return x
-
-            result = func(*unwrap(args), **unwrap(kwargs))
+            result = func(*_payloads(args, cls), **_payloads(kwargs, cls))
 
             return cls._wrap_result(result, batch_size)
 

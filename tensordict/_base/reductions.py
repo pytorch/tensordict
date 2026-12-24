@@ -95,6 +95,22 @@ def _check_has_tensor_leaves(reduction_name: str, leaves: list) -> None:
         )
 
 
+def _dims_as_tuple(dim, batch_dims: int, tuple_ok: bool = True):
+    """Returns ``dim`` as a tuple of non-negative dims.
+
+    ``None`` stays as is, and so does a tuple with ``tuple_ok=False``.
+    """
+    if dim is None:
+        return dim
+    if isinstance(dim, tuple):
+        if tuple_ok:
+            return tuple(
+                _d for d in dim for _d in _dims_as_tuple(d, batch_dims, tuple_ok=False)
+            )
+        return dim
+    return (_maybe_correct_neg_dim(dim, None, batch_dims),)
+
+
 class _Reductions:
     """Reductions over the batch dimensions or the leaves."""
 
@@ -1599,21 +1615,6 @@ class _Reductions:
             if isinstance(q, torch.Tensor) and q.ndim == 1:
                 q_dims = [q.shape[0]]
 
-        # IMPORTANT: do not directly access batch_dims (or any other property)
-        # via self.batch_dims otherwise a reference cycle is introduced
-        def proc_dim(dim, batch_dims, tuple_ok=True):
-            if dim is None:
-                return dim
-            if isinstance(dim, tuple):
-                if tuple_ok:
-                    return tuple(
-                        _d
-                        for d in dim
-                        for _d in proc_dim(d, batch_dims, tuple_ok=False)
-                    )
-                return dim
-            return (_maybe_correct_neg_dim(dim, None, batch_dims),)
-
         dim_needs_proc = (dim is not NO_DEFAULT) and (dim not in ("feature",))
         # Only the first dim of the tuple is reduced, as is. amax and amin
         # give the same result as torch for one dim inside the batch dims.
@@ -1632,7 +1633,7 @@ class _Reductions:
             ):
                 tuple_dim = dim
         if dim_needs_proc:
-            dim = proc_dim(dim, self.batch_dims, tuple_ok=tuple_ok)
+            dim = _dims_as_tuple(dim, self.batch_dims, tuple_ok=tuple_ok)
             if not tuple_ok and dim is not None:
                 dim = dim[0]
             elif reduction_name == "quantile" and dim:

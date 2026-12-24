@@ -32,6 +32,7 @@ from tensordict.utils import (
     _is_tensorclass,
     _is_unbatched,
     _jagged_cat,
+    _key_mismatch_error,
     _pass_through,
     _shape,
     _user_stacklevel,
@@ -401,13 +402,19 @@ def _cat(
 ) -> TensorDictBase:
     if not len(list_of_tensordicts):
         raise RuntimeError("list_of_tensordicts cannot be empty")
-    # perf: the exact class first, here and in _stack, as isinstance() and
-    # issubclass() with an abstract class look in a cache that all threads share
-    if any(
-        type(td) is not TensorDict and isinstance(td, LazyStackedTensorDict)
-        for td in list_of_tensordicts
-    ) and (out is None or isinstance(out, LazyStackedTensorDict)):
+    # perf: outside of compilation, exact TensorDicts compare the key views of
+    # their dicts and read their entries from them in the loop below
+    eager = not is_compiling()
+    others = list_of_tensordicts
+    if eager:
+        others = [td for td in others if type(td) is not TensorDict]
+    if any([isinstance(td, LazyStackedTensorDict) for td in others]) and (
+        out is None or isinstance(out, LazyStackedTensorDict)
+    ):
         return _lazy_cat(list_of_tensordicts, dim=dim, out=out)
+    dicts = None
+    if eager and not others:
+        dicts = [td._tensordict for td in list_of_tensordicts]
 
     batch_size = list(list_of_tensordicts[0].batch_size)
     tdtype = type(list_of_tensordicts[0])
@@ -424,14 +431,26 @@ def _cat(
     batch_size = TensorDict._parse_batch_size(None, batch_size)
 
     # check that all tensordict match
-    keys = _check_keys(list_of_tensordicts, strict=True)
+    if dicts is None:
+        keys = _check_keys(list_of_tensordicts, strict=True)
+    else:
+        keys_0 = dicts[0].keys()
+        for i, td in enumerate(list_of_tensordicts[1:], 1):
+            if td._tensordict.keys() != keys_0:
+                raise _key_mismatch_error(i, td._tensordict.keys(), keys_0)
+        keys = list(keys_0)
     if out is None:
         out = {}
         for key in keys:
-            items = [td._get_str(key, NO_DEFAULT) for td in list_of_tensordicts]
+            if dicts is None:
+                items = [td._get_str(key, NO_DEFAULT) for td in list_of_tensordicts]
+            else:
+                items = [d[key] for d in dicts]
             if _is_unbatched(items[0]):
                 out[key] = _unbatched_with_batch_size(items[0], batch_size)
-            elif not is_compiling():
+            # asked again: Dynamo can run the rest of a frame that it began to
+            # trace without compiling it
+            elif eager or not is_compiling():
                 with _ErrorInteceptor(
                     key, "Attempted to concatenate tensors on different devices at key"
                 ):
@@ -459,6 +478,8 @@ def _cat(
             names = list_of_tensordicts[0].names
         # if we have a TD subclass, use _new_unsafe bc we know it exists. Otherwise, use
         #  TensorDict's one
+        # perf: the exact class first, here and in _stack, as issubclass() with an
+        # abstract class looks in a cache that all threads share
         if (
             tdtype is TensorDict
             or issubclass(tdtype, TensorDict)

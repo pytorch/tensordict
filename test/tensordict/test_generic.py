@@ -438,6 +438,53 @@ class TestGeneric:
         assert (td_out["key2"] != 0).all()
         assert (td_out["key3", "key4"] != 0).all()
 
+    @pytest.mark.parametrize("n", [1, 2, 5])
+    def test_cat_reads_exact_tensordicts_directly(self, n, monkeypatch):
+        # #3636: torch.cat made a method call per entry and input
+        def make(i):
+            entries = {
+                "a": torch.full((i + 1, 2, 3), i),
+                "n": TensorDict(b=torch.rand(i + 1, 2), batch_size=[i + 1, 2]),
+                "c": torch.rand(i + 1, 2),
+            }
+            # the result has the keys in the order of the first input
+            order = list(entries) if i == 0 else sorted(entries, reverse=True)
+            return TensorDict(
+                {key: entries[key] for key in order},
+                batch_size=[i + 1, 2],
+                names=["time", None],
+            )
+
+        tds = [make(i) for i in range(n)]
+        reads = []
+        get_str = TensorDict._get_str
+
+        def counting_get_str(self, key, *args, **kwargs):
+            reads.append(key)
+            return get_str(self, key, *args, **kwargs)
+
+        with monkeypatch.context() as m:
+            m.setattr(TensorDict, "_get_str", counting_get_str)
+            result = torch.cat(tds, 0)
+        assert not reads
+        assert type(result) is TensorDict
+        assert list(result.keys()) == ["a", "n", "c"]
+        assert result.batch_size == (n * (n + 1) // 2, 2)
+        assert result.names == ["time", None]
+        for key in ("a", "c", ("n", "b")):
+            assert (result[key] == torch.cat([td[key] for td in tds], 0)).all()
+
+    def test_cat_subclass_reads_through_get_str(self):
+        # #3636: only exact TensorDicts are read from their dicts
+        class Doubled(TensorDict):
+            def _get_str(self, key, default, **kwargs):
+                return 2 * super()._get_str(key, default, **kwargs)
+
+        td = TensorDict(a=torch.ones(2), batch_size=[2])
+        doubled = Doubled(a=torch.ones(2), batch_size=[2])
+        result = torch.cat([td, td, doubled], 0)
+        assert result["a"].tolist() == [1, 1, 1, 1, 2, 2]
+
     def test_cat_from_tensordict(self):
         td = TensorDict(
             {"a": torch.zeros(3, 4), "b": {"c": torch.ones(3, 4)}}, batch_size=[3, 4]
