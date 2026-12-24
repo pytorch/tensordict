@@ -8048,6 +8048,35 @@ class TestMemmapLoadMode:
             assert os.path.getsize(tmp_path / leaf) == 5
 
     @pytest.mark.parametrize("mode", [None, "r", "r+"])
+    def test_short_nested_tensor_file_raises(self, tmp_path, mode):
+        # #3597: strided nested tensors must not extend a truncated data file.
+        tensor = torch.nested.nested_tensor(
+            [torch.arange(1.0, 4.0), torch.arange(4.0, 9.0)],
+            layout=torch.strided,
+        )
+        TensorDict(n=tensor).memmap(tmp_path)
+        # Check an intact save before truncating its payload.
+        loaded = TensorDict.load_memmap(tmp_path, mode=mode)
+        for expected, actual in zip(tensor.unbind(0), loaded["n"].unbind(0)):
+            torch.testing.assert_close(actual, expected)
+        del loaded
+        path = tmp_path / "n.memmap"
+        os.truncate(path, 12)
+        original = path.read_bytes()
+        for _ in range(2):
+            with pytest.raises(
+                RuntimeError,
+                match="size <12> is smaller than the required mapping size <32>",
+            ):
+                TensorDict.load_memmap(tmp_path, mode=mode)
+            with pytest.raises(
+                RuntimeError,
+                match="size <12> is smaller than the required mapping size <32>",
+            ):
+                TensorDict(n=tensor.clone()).load_memmap_(tmp_path, mode=mode)
+            assert path.read_bytes() == original
+
+    @pytest.mark.parametrize("mode", [None, "r", "r+"])
     def test_intact_save_loads(self, tmp_path, mode):
         # #3597: the size check passes for an intact save, and for a file
         # longer than meta.json says.
