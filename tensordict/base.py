@@ -8197,19 +8197,32 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # lists all its leaves so (#2772): read those keys stacked
             # instead (#2768)
             missing = []
+            container = listed = None
             for key in keys:
-                if key not in source:
-                    val = input_dict_or_td._get_tuple(_unravel_key_to_tuple(key), None)
-                    if isinstance(val, Tensor):
-                        source[key] = val
-                    else:
-                        missing.append(key)
+                if key in source:
+                    continue
+                path = key if type(key) is tuple else (key,)
+                if path[:-1] != container:
+                    container = path[:-1]
+                    member = any(map(str.isdigit, container))
+                    if member and listed is None:
+                        listed = {key[:-1] for key in source if type(key) is tuple}
+                    # The input lists this member too, so it lacks the key: a
+                    # partial update skips these lookups. An entry whose name
+                    # is a number is no member: it is looked up.
+                    lacks = (
+                        member
+                        and container in listed
+                        and input_dict_or_td._get_tuple(container, None) is None
+                    )
+                if lacks:
+                    continue
+                val = input_dict_or_td._get_tuple(path, None)
+                if isinstance(val, Tensor):
+                    source[key] = val
+                elif member:
+                    missing.append(key)
             new_keys = [key for key in keys if key in source]
-            if missing:
-                # the input has no such leaf where it lists others of the same
-                # container: a partial update skips the lookups below
-                listed = {key[:-1] for key in source if type(key) is tuple}
-                missing = [key for key in missing if key[:-1] not in listed]
         if (
             unmatched
             # the dense tensordicts skip the walk of _has_lazy_stack
