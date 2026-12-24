@@ -17,6 +17,7 @@ from tensordict import (
     LazyStackedTensorDict,
     NonTensorStack,
     pad,
+    pad_sequence,
     TensorDict,
 )
 from tensordict.utils import _unravel_key_to_tuple, unravel_key, unravel_key_list
@@ -1478,6 +1479,16 @@ def test_stack_rollout_steps(benchmark):
         for _ in range(24)
     ]
     benchmark(torch.stack, tds, 0)
+
+
+@pytest.mark.parametrize("return_mask", [False, True])
+def test_pad_sequence(benchmark, return_mask):
+    # many samples of a few rows, such as the atoms of molecules
+    tds = [
+        TensorDict(pos=torch.randn(n, 3), mass=torch.randn(n), species=torch.arange(n))
+        for n in (8 + i * 7 % 33 for i in range(1024))
+    ]
+    benchmark(pad_sequence, tds, return_mask=return_mask)
 
 
 def test_cat_nested(benchmark):

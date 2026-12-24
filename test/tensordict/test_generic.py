@@ -14575,6 +14575,28 @@ print("done")
             [True] * n + [False] * (5 - n) for n in range(1, 6)
         ]
 
+    def test_pad_sequence_ops_per_sample(self):
+        # A mask is a view of one value until it is padded, and only an entry
+        # whose pad_dim is not its first dim is transposed
+        class CountOps(TorchDispatchMode):
+            def __init__(self):
+                super().__init__()
+                self.count = defaultdict(int)
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                self.count[func.overloadpacket.__name__] += 1
+                return func(*args, **(kwargs or {}))
+
+        def count_ops(n):
+            samples = [
+                TensorDict(a=torch.ones(i, 2), b=torch.ones(i)) for i in range(n)
+            ]
+            with CountOps() as mode:
+                pad_sequence(samples, return_mask=True)
+            return mode.count["ones"], mode.count["transpose"]
+
+        assert count_ops(5) == count_ops(2)
+
     def test_pad_sequence_padding_side(self):
         # https://github.com/pytorch/tensordict/issues/2808
         d1 = TensorDict(
