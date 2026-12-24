@@ -89,6 +89,7 @@ from tensordict.utils import (  # @manual=//pytorch/tensordict:_C
     _expands_to,
     _GENERIC_NESTED_ERR,
     _get_shape_from_args,
+    _has_minus_one,
     _html_repr,
     _is_dataclass as is_dataclass,
     _is_json_serializable,
@@ -8135,7 +8136,7 @@ class NonTensorData(NonTensorDataBase):
             (torch.Size([3, 2]), [['a', 'a'], ['a', 'a'], ['a', 'a']])
         """
         shape = _get_shape_from_args(*args, **kwargs)
-        if -1 in shape:
+        if _has_minus_one(shape) if is_dynamo_compiling() else -1 in shape:
             shape = _resolve_expand_shape(shape, self.batch_size)
         valid = _expands_to(self.batch_size, shape)
         if not valid:

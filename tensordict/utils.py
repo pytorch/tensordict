@@ -53,11 +53,12 @@ from tensordict._deprecation import (
 )
 from tensordict._indexing import _getitem_batch_size  # noqa: F401
 from tensordict._nestedkey import NestedKey
-from torch import Tensor
+from torch import _check, Tensor
 from torch._C._functorch import (  # noqa: F401  # @manual=fbcode//caffe2:torch
     is_batchedtensor,
 )
 from torch.compiler import allow_in_graph, is_compiling, is_dynamo_compiling
+from torch.fx.experimental.symbolic_shapes import guard_or_false, guard_or_true
 from torch.nn.parameter import (
     Buffer,
     UninitializedBuffer,
@@ -3124,6 +3125,32 @@ def _expands_to(batch_size: torch.Size, shape: Sequence[int]) -> bool:
     )
 
 
+def _has_minus_one(sizes: Sequence[int]) -> bool:
+    """Whether a size is ``-1``: a ragged dim of a lazy stack, or a size to infer.
+
+    Under Dynamo, ``-1 in sizes`` raises for a data-dependent size, such as one
+    from ``Tensor.item()``, and torch 2.11 misses a symbolic ``-1``. A
+    data-dependent size counts as not ``-1`` here, and the compiled function
+    raises if it is ``-1`` when it runs.
+
+    Where ``sizes`` may hold a tensor, test ``is_dynamo_compiling()`` before the
+    call: after a graph break, Dynamo can trace this function on its own.
+    """
+    if not is_dynamo_compiling():
+        return -1 in sizes
+    for size in sizes:
+        if not isinstance(size, int):
+            # a NumPy integer or a tensor, which guard_or_false() does not take
+            return -1 in sizes
+        if guard_or_false(size == -1):
+            return True
+        if guard_or_true(size == -1):
+            # undecided while tracing. Not torch._check: a function that names
+            # torch is compiled on its own after a graph break.
+            _check(size != -1)
+    return False
+
+
 def _resolve_expand_shape(shape: Sequence[int], batch_size: torch.Size) -> torch.Size:
     """Replaces the ``-1`` sizes of an ``expand`` shape and checks the shape, as :meth:`torch.Tensor.expand` does.
 
@@ -5276,8 +5303,8 @@ def _check_unflatten_size(
 ) -> None:
     """Raises as torch.unflatten does when the sizes don't multiply up to the dim size."""
     if (
-        -1 not in unflattened_size
-        and -1 not in batch_size
+        not _has_minus_one(unflattened_size)
+        and not _has_minus_one(batch_size)
         and math.prod(unflattened_size) != batch_size[dim]
     ):
         raise RuntimeError(

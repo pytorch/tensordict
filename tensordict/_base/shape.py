@@ -38,6 +38,7 @@ from tensordict.utils import (
     _check_unflatten_size,
     _create_segments_from_list,
     _get_shape_from_args,
+    _has_minus_one,
     _infer_size_impl,
     _is_tensorclass,
     _is_unbatched,
@@ -54,6 +55,7 @@ from tensordict.utils import (
     unravel_key_list,
 )
 from torch import Tensor
+from torch.compiler import is_dynamo_compiling
 
 if TYPE_CHECKING:
     from tensordict.base import TensorDictBase
@@ -327,7 +329,7 @@ class _ShapeOps:
                 f"the number of sizes provided ({len(shape)}) must be greater or equal to the number of "
                 f"dimensions in the TensorDict ({tensordict_dims})"
             )
-        if -1 in shape:
+        if _has_minus_one(shape) if is_dynamo_compiling() else -1 in shape:
             shape = _resolve_expand_shape(shape, self.batch_size)
 
         # new shape compatibility check
@@ -2821,7 +2823,7 @@ class _ShapeOps:
             torch.Size([2, 3])
         """
         shape = torch.Size(shape)
-        if -1 in shape:
+        if _has_minus_one(shape) if is_dynamo_compiling() else -1 in shape:
             shape = _resolve_expand_shape(shape, self.batch_size)
         return self._broadcast_to(shape)
 
@@ -3168,7 +3170,7 @@ class _ShapeOps:
                 "inplace=False."
             )
         dim = _maybe_correct_neg_dim(dim, self.batch_size)
-        if -1 in unflattened_size and -1 not in self.batch_size:
+        if _has_minus_one(unflattened_size) and not _has_minus_one(self.batch_size):
             # Infer the -1 as torch.unflatten does, which raises for sizes that
             # don't fit. A batch with a -1 (a ragged dim) is left as it is.
             unflattened_size = (
