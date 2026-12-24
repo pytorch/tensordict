@@ -1064,6 +1064,34 @@ def _reorders_members(sources, dests) -> bool:
     )
 
 
+def _overwrites_rows(sources, dests) -> bool:
+    """Whether writing ``sources`` to ``dests``, one after another, reads a tensor that an earlier write changed."""
+    is_leaf = _NESTED_TENSORS_AS_LISTS
+    for i, source in enumerate(sources):
+        for dest, written in zip(dests[:i], sources):
+            if source is dest and source is not written:
+                old = dict(dest.items(True, True, is_leaf=is_leaf))
+                for key, new in written.items(True, True, is_leaf=is_leaf):
+                    # an entry that dest lacks is added, and changes no tensor
+                    if old.get(key, new) is not new:
+                        return True
+    return False
+
+
+def _holds_plain_tensors(td) -> bool:
+    """Whether Dynamo can clone the tensors of ``td`` and keep the types of all entries."""
+    td = _unwrap(td)
+    if isinstance(td, LazyStackedTensorDict):
+        return all(_holds_plain_tensors(member) for member in td.tensordicts)
+    return type(td) is TensorDict and all(
+        # the type of a Buffer is Tensor too
+        not isinstance(value, torch.nn.Buffer)
+        if type(value) is Tensor
+        else _holds_plain_tensors(value)
+        for value in td._tensordict.values()
+    )
+
+
 def _stack_reordered_source(td):
     """``td``, a lazy stack, stacked into a ``TensorDict`` with one new tensor per key, or ``None``.
 
@@ -2629,11 +2657,12 @@ class LazyStackedTensorDict(TensorDictBase):
             parts.append((member, tuple(member_index), member_positions))
         return _SplitIndex(_GATHER, parts, dim=dim, shape=shape, block=True)
 
-    def _split_value(self, index: IndexType, value):
+    def _split_value(self, index: IndexType, value, keys_to_update=None):
         """Yield the ``(member, member_index, piece)`` that writing ``value`` at ``index`` writes, as ``member[member_index] = piece``.
 
         ``value`` has the batch dims of the result of ``index``. See
-        :meth:`_split_index`.
+        :meth:`_split_index`. If only the entries of ``keys_to_update`` are
+        written, code that Dynamo traces does not copy the value.
         """
         split = self._split_index(index)
         if (
@@ -2644,8 +2673,6 @@ class LazyStackedTensorDict(TensorDictBase):
             # The pieces are written one member after another. If the value
             # shares memory with these members, as a read of this stack does,
             # a later piece would be read after an earlier one overwrote it.
-            # torch.compile cannot trace the storage of a tensor, so the check
-            # is left out of compiled code.
             exporting = is_compiling()
             destination = set()
             source = set()
@@ -2662,6 +2689,21 @@ class LazyStackedTensorDict(TensorDictBase):
             else:
                 if not destination.isdisjoint(source):
                     value = value.clone()
+        elif (
+            split.kind == _STACK
+            and is_dynamo_compiling()
+            and keys_to_update is None
+            and isinstance(value, LazyStackedTensorDict)
+            and value.stack_dim == split.dim
+            and _overwrites_rows(
+                value.tensordicts, [self.tensordicts[i] for i, _, _ in split.parts]
+            )
+            and _holds_plain_tensors(value)
+        ):
+            # Dynamo cannot trace the storage of a tensor, but it knows which
+            # members a slice of this stack holds. Not clone(): on torch 2.11,
+            # it cannot trace the copy of non-tensor data.
+            value = value._fast_apply(torch.clone)
         if split.kind == _MEMBER:
             ((member, member_index, _),) = split.parts
             yield member, member_index, value
@@ -5950,7 +5992,9 @@ class LazyStackedTensorDict(TensorDictBase):
                 input_dict_or_td = expanded
         # the members of a NonTensorStack take no keys_to_update
         kwargs = {} if keys_to_update is None else {"keys_to_update": keys_to_update}
-        for member, member_index, piece in self._split_value(idx, input_dict_or_td):
+        for member, member_index, piece in self._split_value(
+            idx, input_dict_or_td, keys_to_update
+        ):
             self.tensordicts[member].update_at_(
                 piece,
                 () if member_index is None else member_index,
