@@ -823,9 +823,9 @@ def _set_item(
         else:
             tensor[index] = value
         return tensor
-    from tensordict.tensorclass import NonTensorData, NonTensorStack
-
     if is_non_tensor(tensor):
+        from tensordict.tensorclass import NonTensorData, NonTensorStack
+
         if isinstance(value, NonTensorData) and isinstance(tensor, NonTensorData):
             try:
                 is_same = bool(tensor.data == value.data)

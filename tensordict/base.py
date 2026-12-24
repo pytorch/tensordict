@@ -4563,7 +4563,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # list, and _SubTensorDict any bare list, as per-dim indices
             index = (index,)
 
-        if isinstance(value, (TensorDictBase, dict)):
+        # perf: the class first, as isinstance() with an abstract class looks in
+        # a cache that all threads share
+        if type(value) is _TENSORDICT_TYPE or isinstance(value, (TensorDictBase, dict)):
             indexed_bs = _getitem_batch_size(self.batch_size, index)
             # the device the entries of value are moved to as they are written
             move_to = None

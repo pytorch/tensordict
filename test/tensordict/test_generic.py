@@ -7634,6 +7634,31 @@ print("done")
         monkeypatch.undo()
         assert not calls
 
+    @pytest.mark.parametrize("index", [0, slice(2), (0,), [0, 1]], ids=str)
+    def test_write_at_index_checks_no_abstract_class(self, index, monkeypatch):
+        # isinstance(value, TensorDictBase) asks ABCMeta, which looks in a cache
+        # that all threads share: without the GIL, threads that write
+        # td[index] = other waited for each other there
+        td = TensorDict(
+            a=torch.zeros(4),
+            n=TensorDict(b=torch.zeros(4), batch_size=[4]),
+            batch_size=[4],
+        )
+        value = td[index].clone() + 1
+        calls = []
+        instancecheck = abc.ABCMeta.__instancecheck__
+
+        def recorded_instancecheck(cls, instance):
+            if cls is TensorDictBase:
+                calls.append(type(instance))
+            return instancecheck(cls, instance)
+
+        monkeypatch.setattr(abc.ABCMeta, "__instancecheck__", recorded_instancecheck)
+        td[index] = value
+        monkeypatch.undo()
+        assert not calls
+        assert (td[index] == value).all()
+
     def test_write_scalar_array_and_row_values(self):
         # #3569: the values that these writes store, which the memo of
         # _is_accepted_class must not change.
