@@ -1535,6 +1535,12 @@ class TestLazyStackedTensorDict:
         if case == "metadata":
             assert value.label == "keep"
 
+    @pytest.mark.xfail(
+        os.name == "nt",
+        reason="pytorch/pytorch#207507: expand(-1) of a 0-dim tensor returns the shape (-1,)",
+        raises=RuntimeError,
+        strict=False,  # passes once torch has the fix
+    )
     def test_ragged_update_at_keeps_ragged_dim_keys_and_two_dims(self):
         # #3528: keys_to_update writes only the selected leaf, and a stack
         # with two ragged dims broadcasts a value that has neither

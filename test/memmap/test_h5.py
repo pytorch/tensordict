@@ -2312,7 +2312,7 @@ class TestH5Serialization:
             first = q1.get(timeout=TIMEOUT)
             try:
                 out = pickle.loads(payload)
-            except BlockingIOError:
+            except OSError:  # a BlockingIOError, except on Windows (#4100)
                 locked = True
             else:
                 locked = False

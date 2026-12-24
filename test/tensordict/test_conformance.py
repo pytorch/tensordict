@@ -1533,6 +1533,8 @@ class TestSaveLoadRoundTrip:
     @pytest.mark.filterwarnings("ignore::FutureWarning")
     @pytest.mark.parametrize(("member", "path"), list(_round_trip_params()))
     def test_round_trip(self, member, path, tmp_path):
+        if path == "memmap_atomic" and os.name == "nt":
+            pytest.skip("atomic=True is not supported on Windows")
         if path in _PATH_REQUIRES:
             module, minversion = _PATH_REQUIRES[path]
             pytest.importorskip(module, minversion=minversion)

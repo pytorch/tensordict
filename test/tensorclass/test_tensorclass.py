@@ -11299,7 +11299,8 @@ class TestShadow:
         ]
         c = cls(indices=torch.arange(3), **{name: torch.ones(3)}, batch_size=[3])
         results = [
-            c.save(tmp_path / "atomic", atomic=True),
+            # atomic=True is not supported on Windows
+            c.save(tmp_path / "atomic", atomic=sys.platform != "win32"),
             c.save(tmp_path / "threads", num_threads=2),
             c.memmap_like(tmp_path / "like", num_threads=2),
         ]
