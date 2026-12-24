@@ -95,7 +95,7 @@ def _check_has_tensor_leaves(reduction_name: str, leaves: list) -> None:
         )
 
 
-def _dims_as_tuple(dim, batch_dims: int, tuple_ok: bool = True) -> tuple | None:
+def _dims_as_tuple(dim, batch_dims: int, tuple_ok: bool = True):
     """Returns ``dim`` as a tuple of non-negative dims.
 
     ``None`` stays as is, and so does a tuple with ``tuple_ok=False``.
