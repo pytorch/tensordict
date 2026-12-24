@@ -1525,7 +1525,7 @@ def merge_tensordicts(
             if not isinstance(callback_exist, Mapping)
             else callback_exist.get(name)
         )
-        _add_packed_above(out, current, name)
+        _add_packed_above(out, current, (name,))
         if cb is not None and all(val is not None for val in vals):
             out.set(name, cb(*vals))
             return

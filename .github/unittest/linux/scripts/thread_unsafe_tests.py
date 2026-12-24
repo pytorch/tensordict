@@ -70,7 +70,7 @@ THREAD_UNSAFE_TESTS = (
         ),
     ),
     (
-        "without the GIL, PyTorch 2.16.0 can crash if threads use an operator for the first time in a TorchDispatchMode",
+        "without the GIL, PyTorch 2.16.0 can crash if threads use an operator for the first time in a TorchDispatchMode (pytorch/pytorch#203561)",
         (
             # torch.promote_types is not used while torch is imported
             "test/tensordict/test_packed.py::TestSegmentReduce::test_reads_of_the_longest_element",

@@ -1529,43 +1529,33 @@ def _packed_above(td: TensorDictBase, key: tuple[str, ...]) -> list[tuple[str, .
 
 
 def _add_packed_above(
-    out: TensorDictBase, source: TensorDictBase, key: NestedKey
-) -> None:
-    """Gives ``out`` the :class:`~tensordict.Packed` entries of ``source`` that ``key`` passes through, without fields, where it lacks them.
-
-    Writing an entry of ``source`` into ``out`` at ``key`` would otherwise
-    create plain tensordicts, which have no counts.
-    """
-    if type(key) is tuple and "rows" in key:
-        for above in _packed_above(source, key):
-            if out._get_tuple(above, None) is None:
-                out._set_tuple(
-                    above,
-                    source._get_tuple(above, NO_DEFAULT).empty(),
-                    inplace=False,
-                    validated=False,
-                    non_blocking=False,
-                )
-
-
-def _check_packed_above(
     out: TensorDictBase, source: TensorDictBase, keys: Sequence[NestedKey]
 ) -> None:
-    """Raises if values for the rows of ``source`` at ``keys`` would go into a :class:`~tensordict.Packed` entry of ``out`` with other numbers of rows.
+    """Gives ``out`` the :class:`~tensordict.Packed` entries of ``source`` that ``keys`` pass through, without fields, where it lacks them.
 
-    Called before the first of ``keys`` is written, in their order.
+    Writing values for the rows of ``source`` into ``out`` at ``keys`` would
+    otherwise create plain tensordicts, which have no counts. Raises, before it
+    writes anything, if ``out`` has an entry with other counts there.
     """
+    if not is_dynamo_compiling() and _PACKED is None:
+        return
+    missing = []
     for i, key in enumerate(keys):
         if type(key) is not tuple or "rows" not in key:
             continue
         for above in _packed_above(source, key):
-            # an earlier key can replace the entry
-            replaced = any(
-                above[: len(k)] == k for k in map(_unravel_key_to_tuple, keys[:i])
-            )
-            present = None if replaced else out._get_tuple(above, None)
-            if present is not None:
-                source._get_tuple(above, NO_DEFAULT)._check_same_counts(present)
+            if any(above[: len(k)] == k for k in map(_unravel_key_to_tuple, keys[:i])):
+                continue  # an earlier key writes the entry itself
+            entry = source._get_tuple(above, NO_DEFAULT)
+            present = out._get_tuple(above, None)
+            if present is None:
+                missing.append((above, entry))
+            else:
+                entry._check_same_counts(present)
+    for above, entry in missing:
+        out._set_tuple(
+            above, entry.empty(), inplace=False, validated=False, non_blocking=False
+        )
 
 
 def _refuse_rows(td: Any, keys: Iterable[NestedKey], what: str, advice: str) -> None:

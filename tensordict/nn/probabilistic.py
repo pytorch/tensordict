@@ -20,7 +20,6 @@ from tensordict._nestedkey import NestedKey
 from tensordict._td import TensorDict
 from tensordict.base import (
     _add_packed_above,
-    _check_packed_above,
     _is_inside,
     _refuse_rows,
     _update_keeping_whole_entries,
@@ -1152,9 +1151,7 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
         if tensordict_out is None:
             tensordict_out = tensordict
         elif tensordict_out is not tensordict:
-            _check_packed_above(tensordict_out, tensordict, self.out_keys)
-            for key in self.out_keys:
-                _add_packed_above(tensordict_out, tensordict, key)
+            _add_packed_above(tensordict_out, tensordict, self.out_keys)
         if _requires_sample:
             generator, writeback = self._resolve_generator(tensordict)
             log_prob = None
