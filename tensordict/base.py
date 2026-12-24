@@ -5722,6 +5722,14 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     # reading it slows down the next use of the view
                     object.__setattr__(view, "_cache", None)
 
+    def _erase_late_cache(self) -> None:
+        # Called before the lock flag is set. A read in another thread that found
+        # the lock can cache its result while or after unlock_() erases the cache,
+        # and the new lock would make that result valid again. A tensordict that
+        # is still locked keeps its cache: nothing could write to it
+        if (self._cache is not None or self._cache_views) and not self.is_locked:
+            self._erase_cache()
+
     def _erase_cache_and_parents(self) -> None:
         """Erases the lock cache of this tensordict and of the locked tensordicts that hold it.
 
@@ -13068,6 +13076,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         yet to ``_lock_parents_weakrefs`` (which ``unlock_`` checks) and builds
         the locked schema. Returns ``None``.
         """
+        if not is_compiling:
+            self._erase_late_cache()
         self._is_locked = True
         if lock_parents_weakrefs is not None:
             if not is_compiling:
