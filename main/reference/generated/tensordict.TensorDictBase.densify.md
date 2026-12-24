@@ -14,6 +14,11 @@ so it appears in the result although `keys()` of the lazy stack
 leaves it out. A tensordict that holds no lazy stack is
 returned as it is.
 
+The nested tensors have no gradient history. Starting with TensorDict
+0.18, the default will change to keeping it, as for the entries whose
+shapes match, except for complex entries and for `torch.jagged` in
+compiled code. The call warns if it drops a history that 0.18 will keep.
+
 Parameters:
 
 **layout** ([*layout*](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.layout)*,**optional*) - the layout of the nested tensors,
