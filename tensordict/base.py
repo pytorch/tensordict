@@ -2395,6 +2395,32 @@ def _add_empty_leaves(td: TensorDictBase, prefix: tuple | None, leaves: dict) ->
             leaves[full_key] = None
 
 
+def _filter_empty(td: TensorDictBase) -> bool:
+    """Removes the nested tensordicts without leaves from ``td``, and returns whether it is then empty.
+
+    A lazy stack filters each member, and a sub-tensordict is filtered before
+    it is checked: a nested key that names a member, such as ``("0", "a")``,
+    cannot be deleted from the stack (#2796). A lazy stack is empty if all its
+    members are: ``is_empty()`` only sees the keys that all members share.
+    """
+    members = td._members_as_lists()
+    if members is not None:
+        return all([_filter_empty(member) for member in members])
+    kept = False
+    for key, val in list(td.items()):
+        cls = type(val)
+        if not _is_tensor_collection(cls):
+            continue
+        if _pass_through(val):
+            if val.is_empty():
+                del td[key]
+        elif _filter_empty(val._tensordict if _is_tensorclass(cls) else val):
+            del td[key]
+        else:
+            kept = True
+    return not kept and td.is_empty()
+
+
 def _warn_empty_names(
     names: Sequence[str | None],
     batch_size: Sequence[int],
@@ -6761,32 +6787,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             >>> list(td.filter_empty_().keys())
             ['a']
         """
-
-        # A lazy stack filters each member, and a sub-tensordict is filtered
-        # before it is checked: a nested key that names a member, such as
-        # ("0", "a"), cannot be deleted from the stack (#2796). A lazy stack
-        # is empty if all its members are: is_empty() only sees the keys that
-        # all members share.
-        def filter_td(td) -> bool:
-            # Filters td in place and returns whether it is then empty.
-            members = td._members_as_lists()
-            if members is not None:
-                return all([filter_td(member) for member in members])
-            kept = False
-            for key, val in list(td.items()):
-                cls = type(val)
-                if not _is_tensor_collection(cls):
-                    continue
-                if _pass_through(val):
-                    if val.is_empty():
-                        del td[key]
-                elif filter_td(val._tensordict if _is_tensorclass(cls) else val):
-                    del td[key]
-                else:
-                    kept = True
-            return not kept and td.is_empty()
-
-        filter_td(self)
+        _filter_empty(self)
         return self
 
     def _contains_str(self, key: str) -> bool:
