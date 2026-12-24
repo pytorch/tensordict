@@ -1434,7 +1434,9 @@ def _split_tensordict(
                     idx_end += chunksize
 
         else:
-            return td.chunk(num_chunks, dim=dim)
+            from tensordict._archive import _td_method
+
+            return _td_method(td, "chunk")(num_chunks, dim=dim)
     else:
         if chunksize == 0:
             if use_generator:
@@ -1524,7 +1526,13 @@ def _parse_to(*args, **kwargs):
         if device is not None and device != other.device:
             raise ValueError("other and device cannot be both passed")
         device = other.device
-        dtypes = {val.dtype for val in other.values(True, True)}
+        values = other.values
+        if not callable(values):
+            # a field of a tensorclass hides the method
+            from tensordict._archive import _td_method
+
+            values = _td_method(other, "values")
+        dtypes = {val.dtype for val in values(True, True)}
         if len(dtypes) > 1 or len(dtypes) == 0:
             dtype = None
         elif len(dtypes) == 1:
@@ -3035,11 +3043,15 @@ def _set_max_batch_size(
     source: T, batch_dims: int | None = None, keep_compliant_size: bool = False
 ):
     """Updates a tensordict with its maximum batch size."""
-    from tensordict.base import _is_tensor_collection
+    from tensordict.base import _is_tensor_collection, _td_method
 
+    values = source.values
+    if not callable(values):
+        # a field of a tensorclass hides the method
+        values = _td_method(source, "values")
     tensor_data = [
         val
-        for val in source.values()
+        for val in values()
         if not _is_unbatched(val) and not (_pass_through(val) and not val.batch_size)
     ]
 

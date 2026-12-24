@@ -4988,6 +4988,20 @@ class TestLazyStackedTensorDict:
             assert torch.stack(pieces, 0, out=view) is view
         assert (td == expected).all()
 
+    def test_legacy_view_of_field_named_view(self):
+        # The field hides the method of the tensorclass inside the legacy view
+        class Data(TensorClass):
+            x: torch.Tensor
+            view: torch.Tensor
+
+        data = Data(x=torch.arange(4.0), view=torch.arange(4.0), batch_size=[4])
+        td = TensorDict(data=data, batch_size=[4])
+        with legacy_lazy_mode():
+            legacy = td.view(2, 2)
+            assert legacy["data"].view.shape == (2, 2)
+            legacy["data"] = legacy["data"] + 1
+        assert (td["data"].view == torch.arange(1.0, 5)).all()
+
     def test_create_names_with_members_warns(self):
         # With members, the constructor ignores names until 0.17 (#2559).
         tds = [TensorDict(batch_size=[3]), TensorDict(batch_size=[3])]

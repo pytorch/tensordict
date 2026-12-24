@@ -29,6 +29,7 @@ from typing import (
 )
 
 import torch
+from tensordict._archive import _td_method
 from tensordict._deprecation import deprecated_attributes
 from tensordict._lazy import _CustomOpTensorDict, LazyStackedTensorDict
 from tensordict._nestedkey import NestedKey
@@ -1638,7 +1639,11 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
             return
         if is_leaf is None:
             is_leaf = _default_is_leaf
-        for v in self._param_td.values(include_nested, leaves_only, sort=sort):
+        # a field of a tensorclass can hide the method
+        values = self._param_td.values
+        if not callable(values):
+            values = _td_method(self._param_td, "values")
+        for v in values(include_nested, leaves_only, sort=sort):
             if not is_leaf(type(v)):
                 yield v
                 continue

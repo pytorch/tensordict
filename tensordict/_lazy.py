@@ -38,6 +38,7 @@ from typing import (
 
 import numpy as np
 import torch
+from tensordict._archive import _td_method
 from tensordict._deprecation import deprecated, warn_deprecated
 from tensordict._indexing import (
     _advanced_ndim,
@@ -908,7 +909,7 @@ def _where_split_differs(td: TensorDictBase, ndim: int) -> bool:
             if _where_split_differs(member, ndim - 1):
                 return True
         return False
-    for value in td.values():
+    for value in _td_method(td, "values")():
         if isinstance(value, Tensor):
             if value.ndim != ndim:
                 return True
@@ -5902,7 +5903,7 @@ class LazyStackedTensorDict(TensorDictBase):
                     for size, value_size in zip(indexed_bs, value_bs)
                 ) and any(
                     _is_tensor_collection(type(value))
-                    for value in input_dict_or_td.values()
+                    for value in _td_method(input_dict_or_td, "values")()
                 ):
                     if dynamo_batch_size is not None:
                         # under Dynamo, keep main's path for such a value
@@ -7052,7 +7053,7 @@ class _CustomOpTensorDict(TensorDictBase):
     def _transform_value(self, item):
         if _is_unbatched(item):
             return _unbatched_with_batch_size(item, self.batch_size)
-        return getattr(item, self.custom_op)(**self._update_custom_op_kwargs(item))
+        return _td_method(item, self.custom_op)(**self._update_custom_op_kwargs(item))
 
     def _set_str(
         self,
@@ -7069,7 +7070,7 @@ class _CustomOpTensorDict(TensorDictBase):
                 value, check_shape=True, non_blocking=non_blocking
             )
             validated = True
-        value = getattr(value, self.inv_op)(**self._update_inv_op_kwargs(value))
+        value = _td_method(value, self.inv_op)(**self._update_inv_op_kwargs(value))
         self._source._set_str(
             key,
             value,

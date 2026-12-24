@@ -10,6 +10,7 @@ import collections
 import contextlib
 import copy
 import dataclasses
+import functools
 import importlib.util
 import inspect
 import itertools
@@ -79,6 +80,7 @@ from tensordict import (
 )
 from tensordict._lazy import _PermutedTensorDict, _ViewedTensorDict
 from tensordict._td import lazy_stack
+from tensordict._ucxx import _infer_device
 from tensordict._utils_options import _set_capture_non_tensor_stack, _set_list_to_stack
 from tensordict.base import (
     _GENERIC_NESTED_ERR,
@@ -86,8 +88,12 @@ from tensordict.base import (
     _set_get_defaults_to_none,
 )
 from tensordict.nn import TensorDictParams
-from tensordict.tensorclass import _TensorClassMeta, from_dataclass
-from tensordict.utils import _check_recursive_properties
+from tensordict.tensorclass import (
+    _METHOD_FIELD_NAMES,
+    _TensorClassMeta,
+    from_dataclass,
+)
+from tensordict.utils import _check_recursive_properties, _split_tensordict
 from torch import Tensor
 
 _has_streaming = importlib.util.find_spec("streaming", None) is not None
@@ -11554,6 +11560,217 @@ class TestShadow:
                 type("MyClass", (TensorClass,), {"__annotations__": annotations})
             else:
                 tensorclass(type("MyClass", (), {"__annotations__": annotations}))
+
+    def test_no_shadow_batch_size(self):
+        # shadow=True allows the name, but the constructor then takes no batch size
+        with pytest.raises(AttributeError, match="pass batch_size= to the constr"):
+
+            class MyClass(TensorClass):
+                batch_size: torch.Tensor
+
+    @staticmethod
+    def _calls_with_field(name, path):
+        """Results of calls on a tensorclass with a field ``name``, and on a tensordict that holds it."""
+
+        def plain(result):
+            # values that == compares, with the field called "f"
+            if isinstance(result, (tuple, list)):
+                return [plain(item) for item in result]
+            if isinstance(result, Tensor):
+                return result.dtype, result.tolist()
+            if not tensordict.is_tensor_collection(result):
+                return result
+            entries = {}
+            for key, value in result.to_tensordict().items(True, True):
+                path = key if isinstance(key, tuple) else (key,)
+                path = tuple("f" if part == name else part for part in path)
+                entries[path] = plain(value)
+            return type(result).__name__, result.batch_size, entries
+
+        cls = type(
+            "MyClass", (TensorClass,), {"__annotations__": {"x": Tensor, name: Tensor}}
+        )
+        x = torch.arange(1.0, 9).view(4, 2)
+        c = cls(**{"x": x, name: x + 0.25}, batch_size=[4])
+        td = TensorDict(a=x, c=c, batch_size=[4])
+        flat = TensorDict(
+            c=cls(**{"x": x[:, 0], name: x[:, 1]}, batch_size=[4]), batch_size=[4]
+        )
+        stack = lazy_stack([td, td + 1])
+        # a lazy stack whose members are tensorclasses, not one in a tensorclass
+        members = LazyStackedTensorDict(flat["c"], flat["c"] + 1, stack_dim=0)
+        halves = [flat["c"][:2], flat["c"][2:]]
+        nested = TensorDict(c=lazy_stack([flat["c"], flat["c"]]), batch_size=[2])
+        ragged = lazy_stack(
+            [
+                TensorDict({"x": torch.zeros(n, 2), name: torch.zeros(n, 2)}, [n, 2])
+                for n in (3, 4)
+            ]
+        )
+        index = torch.tensor([1, 0, 3, 2])
+        operand = torch.full((2, 4), 3.0)
+        unbatched = UnbatchedTensor(torch.arange(4.0), batch_size=[4])
+        c.memmap(path)
+        calls = {
+            "field": lambda: getattr(c, name),
+            "index": lambda: [c[1:], c[0], c[index]],
+            "stack": lambda: [
+                torch.stack([c, c]),
+                torch.cat([c, c]),
+                stack.contiguous(),
+            ],
+            "arithmetic": lambda: [c + 1, c * c, (c == c).all(), td % 2],
+            "copies": lambda: [c.clone(), c.to(torch.float64), c.replace(x=x + 1)],
+            "load_memmap": lambda: cls.load_memmap(path),
+            "leaves": lambda: [*td.values(True, True), *stack.values(True, True)],
+            "views": lambda: [td.view(2, 2), td.view(2, 2).flatten(0, 1)],
+            "squeeze": lambda: [td.unsqueeze(1).squeeze(1), td.unsqueeze(1).squeeze()],
+            "parts": lambda: [*td.chunk(2), *td.split(2), *td.unbind(0)],
+            "gather": lambda: [
+                td.gather(0, index),
+                td.clone().gather(0, index, inplace=True),
+            ],
+            "reductions": lambda: [
+                getattr(td, reduction)(*args)
+                for reduction in ("amax", "mean", "prod", "std", "sum", "var")
+                for args in ((), (0,))
+                if args or reduction != "amax"
+            ],
+            "feature": lambda: td.sum(dim="feature"),
+            "extrema": lambda: [td.max(0).values, td.min(0).values],
+            "pointwise": lambda: [
+                *(getattr(td, op)() for op in ("ceil", "exp", "floor", "frac", "log")),
+                *(getattr(td, op)() for op in ("reciprocal", "round", "sign", "norm")),
+                *(getattr(td, op)(td + 1) for op in ("maximum", "minimum")),
+                td.type(torch.float64),
+            ],
+            "pad": lambda: tensordict.pad(td, [0, 1]),
+            "batch size": lambda: TensorDict(c=c.clone()).auto_batch_size_(),
+            "is_empty": lambda: TensorDict(c=cls(**{"x": None, name: None})).is_empty(),
+            "update_": lambda: [
+                td.clone().update_({"c": c + 1}),
+                td.clone().update_(td + 1, keys_to_update=["c"]),
+            ],
+            "where": lambda: lazy_stack([flat, flat + 1]).where(
+                torch.tensor([True, False]), torch.zeros(2, 4)
+            ),
+            "to meta": lambda: str(
+                td.clone().to("meta", inplace=True)["c", name].device
+            ),
+            "vmap": lambda: [torch.vmap(lambda t: t + 1)(v) for v in (td, c)],
+            "vmap chunks": lambda: [
+                torch.vmap(lambda t: t.x, chunk_size=3)(c),
+                torch.vmap(lambda t, u: t.x, chunk_size=2)(c, unbatched),
+            ],
+            "vmap lazy": lambda: [
+                torch.vmap(lambda t: t["a"] * 2)(stack),
+                torch.vmap(torch.mul)(lazy_stack([flat, flat]), torch.arange(2.0)),
+            ],
+            "jacrev": lambda: torch.func.jacrev(lambda t: t * 2)(c[0]),
+            "members": lambda: [
+                members.sum(reduce=True),
+                members.clone().exp_(),
+                torch.stack(
+                    [LazyStackedTensorDict(*halves, stack_dim=i) for i in range(2)]
+                ),
+            ],
+            "operand": lambda: [
+                getattr(torch, op)(*args)
+                for op in ("maximum", "minimum")
+                for args in ((members, operand), (nested, operand[:, 0]))
+            ],
+            "mod": lambda: [t.mod(other=operand) for t in (members, nested)],
+            "to other": lambda: flat.to(other=c.to(torch.float64)),
+            "params": lambda: list(TensorDictParams(c).values()),
+            "from tensordict": lambda: [
+                TensorDict.cat_from_tensordict(c, dim=0),
+                TensorDict.stack_from_tensordict(c, dim=0, sorted=True).sum(0),
+            ],
+            "split": lambda: _split_tensordict(c, None, 2, None, 0),
+            "device": lambda: str(_infer_device(c)),
+            "update_at_": lambda: ragged.update_at_(
+                flat["c"][:2], (slice(None), slice(None, 2))
+            )[0],
+        }
+        results = {key: plain(call()) for key, call in calls.items()}
+        with td.to(c.to(torch.float64)) as cast:
+            results["to block"] = plain(cast)
+        viewed = c.clone()
+        with TensorClass.view(viewed, 2, 2) as view:
+            view.x = view.x + 1
+        results["view block"] = plain(viewed)
+        return results
+
+    @pytest.mark.parametrize("name", sorted(_METHOD_FIELD_NAMES))
+    def test_method_name_as_field(self, name, tmp_path):
+        # tensordict's own calls find the method behind the field, so that each
+        # result is the one that another field name gives
+        result = self._calls_with_field(name, tmp_path / "field")
+        expected = self._calls_with_field("other", tmp_path / "other")
+        assert result == expected
+
+    @pytest.mark.parametrize(
+        "flavor", [None, "autocast", "nocast", "frozen", "tensor_only", "decorated"]
+    )
+    def test_method_name_as_field_flavors(self, flavor):
+        for name in _METHOD_FIELD_NAMES:
+            annotations = {"x": Tensor, name: Tensor}
+            if flavor == "decorated":
+                cls = tensorclass(type("MyClass", (), {"__annotations__": annotations}))
+            else:
+                base = TensorClass if flavor is None else TensorClass[flavor]
+                cls = type("MyClass", (base,), {"__annotations__": annotations})
+            child = type("Child", (cls,), {"__annotations__": {"y": Tensor}})
+            if flavor == "decorated":
+                child = tensorclass(child)
+            data = torch.arange(3.0)
+            c = cls(**{"x": data, name: data + 1}, batch_size=[3])
+            d = child(**{"x": data, name: data + 1, "y": data}, batch_size=[3])
+            for obj in (c, d):
+                assert (getattr(obj, name) == data + 1).all()
+                assert (getattr(torch.stack([obj, obj]), name)[1] == data + 1).all()
+                assert getattr(obj[1:], name).shape == (2,)
+
+    def test_method_behind_field(self):
+        class Stats(TensorClass):
+            mean: Tensor
+            size: Any = None
+
+        stats = Stats(mean=torch.arange(3.0), batch_size=[3])
+        with pytest.raises(TypeError, match="not callable"):
+            stats.mean()
+        assert TensorClass.mean(stats).mean == 1
+        assert TensorClass.size(stats) == (3,)
+        # a callable in the field is not taken for the method
+        stats.size = lambda *args: pytest.fail("called the field")
+        td = TensorDict(stats=stats, batch_size=[3])
+        assert torch.vmap(lambda t: t["stats"].mean + 1)(td).shape == (3,)
+
+    @pytest.mark.parametrize("default", [{}, {"size": None}])
+    @pytest.mark.parametrize(
+        "member",
+        [
+            lambda self: 1,
+            property(lambda self: 1),
+            classmethod(lambda cls: 1),
+            staticmethod(lambda: 1),
+            functools.partialmethod(lambda self, x: x, 1),
+            functools.cached_property(lambda self: 1),
+            functools.wraps(TensorDict.size)(lambda self: 1),
+            Path().exists,
+        ],
+        ids=lambda member: type(member).__name__,
+    )
+    def test_own_method_name_as_field(self, member, default):
+        # The field would hide a method that a parent or the class defines
+        body = {"__annotations__": {"size": Any}, **default}
+        parent = type("Parent", (TensorClass,), {"size": member})
+        mixin = type("Mixin", (), {"size": member})
+        for bases in ((parent,), (mixin, TensorClass), (TensorClass, mixin)):
+            with pytest.raises(AttributeError, match="Attribute name size can't"):
+                type("Child", bases, dict(body))
+        with pytest.raises(AttributeError, match="Attribute name size can't"):
+            type("MyClass", (TensorClass,), {**body, "size": member})
 
     @pytest.mark.parametrize("tensor_only", [False, True])
     def test_private_tensordict_name_as_field(self, tensor_only):
