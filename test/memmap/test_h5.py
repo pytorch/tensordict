@@ -36,6 +36,7 @@ from tensordict.base import _is_leaf_nontensor, is_tensor_collection
 from tensordict.nn import TensorDictParams
 from tensordict.utils import is_non_tensor
 from torch import multiprocessing as mp
+from torch.autograd import forward_ad
 from torch.utils._pytree import tree_map
 from torch.utils.data import BatchSampler, DataLoader, SequentialSampler
 
@@ -3064,32 +3065,38 @@ def test_inplace_methods_tensor_write_nested_file(tmp_path, layout):
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_inplace_methods_tensor_nested_file_once(tmp_path):
     # #4106: a file that a tensordict holds twice changes once, as with a
-    # number, a call that raises leaves the file as it is, and so does a call
-    # on read-only files, with one warning
+    # number, and a call that raises leaves the file as it is
     td = TensorDict(x=torch.zeros(3), batch_size=[3])
-    paths = [tmp_path / "0.h5", tmp_path / "1.h5"]
-    files = [PersistentTensorDict.from_dict(td, filename=path) for path in paths]
+    file = PersistentTensorDict.from_dict(td, filename=tmp_path / "file.h5")
     one = torch.ones(3)
-    data = TensorDict(f=files[0], g=files[0], batch_size=[3])
+    data = TensorDict(f=file, g=file, batch_size=[3])
     assert data.add_(one) is data
-    assert (files[0]["x"] == 1).all()
-    data = TensorDict(f=files[0], i=torch.zeros(3, dtype=torch.int), batch_size=[3])
+    assert (file["x"] == 1).all()
+    data = TensorDict(f=file, i=torch.zeros(3, dtype=torch.int), batch_size=[3])
     with pytest.raises(RuntimeError, match="result type Float can't be cast"):
         data.add_(one)
     with pytest.raises(RuntimeError):
         data.add_(torch.ones(2))
-    assert (files[0]["x"] == 1).all()
-    for file in files:
-        file.close()
-    files = [PersistentTensorDict.from_h5(path) for path in paths]
-    data = TensorDict(f=files[0], g=files[1], y=torch.zeros(3), batch_size=[3])
-    with pytest.warns(FutureWarning, match=r"add_\(\).*file unchanged") as record:
-        assert data.add_(one) is data
-    assert len(record) == 1
-    assert record[0].filename == __file__
+    assert (file["x"] == 1).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.filterwarnings("error")
+def test_inplace_methods_tensor_nested_read_only_file(tmp_path):
+    # #4106: a read-only file can't take the result: the call returns a new
+    # tensordict with it. The writable file next to it is written.
+    td = TensorDict(x=torch.zeros(3), batch_size=[3])
+    PersistentTensorDict.from_dict(td, filename=tmp_path / "0.h5").close()
+    read_only = PersistentTensorDict.from_h5(tmp_path / "0.h5")
+    writable = PersistentTensorDict.from_dict(td, filename=tmp_path / "1.h5")
+    data = TensorDict(f=read_only, g=writable, y=torch.zeros(3), batch_size=[3])
+    result = data.add_(torch.ones(3))
+    assert result is not data
+    for value in result.values(True, True):
+        assert (value == 1).all()
     assert (data["y"] == 1).all()
-    assert (files[0]["x"] == 1).all()
-    assert (files[1]["x"] == 0).all()
+    assert (writable["x"] == 1).all()
+    assert (read_only["x"] == 0).all()
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
@@ -3145,19 +3152,24 @@ def test_inplace_methods_tensor_write_nested_wrapped_file(tmp_path):
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_inplace_methods_grad_tensor_nested_file(tmp_path):
-    # #4106: a file can't hold a gradient. The in-place math with an operand
-    # that requires grad raises, as on the file itself, and leaves the file as
-    # it is. The out-of-place math keeps the gradient.
+    # #4106: a file can't hold a gradient, or a tangent of forward AD: the call
+    # returns a new tensordict that has it, and leaves the file as it is
     dense = TensorDict(x=torch.full((3,), 2.0), batch_size=[3])
     file = PersistentTensorDict.from_dict(dense, filename=tmp_path / "file.h5")
     data = TensorDict(f=file, batch_size=[3])
-    w = torch.ones(3, requires_grad=True)
-    for td in (file, data):
-        with pytest.raises(RuntimeError, match="requires_grad=True"):
-            td.mul_(w)
-    torch.testing.assert_close(file.to_tensordict(), dense)
-    data.mul(w)["f", "x"].sum().backward()
+    w = torch.full((3,), 3.0, requires_grad=True)
+    result = data.mul_(w)
+    assert (result["f", "x"] == 6).all()
+    result["f", "x"].sum().backward()
     assert (w.grad == 2).all()
+    with forward_ad.dual_level():
+        dual = forward_ad.make_dual(w.detach(), torch.ones(3))
+        result = data.mul_(dual)
+        assert (forward_ad.unpack_dual(result["f", "x"]).tangent == 2).all()
+    torch.testing.assert_close(file.to_tensordict(), dense)
+    with torch.no_grad():
+        assert data.mul_(w) is data
+    assert (file["x"] == 6).all()
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")

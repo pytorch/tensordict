@@ -648,6 +648,8 @@ def _holds_leaves_of(td: TensorDictBase, other: TensorDictBase, copies: list) ->
     For the others, this returns ``False`` without reading any entry. A nested
     one that reads copies, such as an h5 file, does not count: it is appended
     to ``copies`` with its part of ``other``, for the caller to write back.
+    Where that would lose the result, because the file is read-only or the
+    part has a gradient (or a tangent), it counts: the caller returns ``other``.
     """
     if not _holds_its_tensors(td):
         # A NonTensorStack holds no tensor for the op to write into
@@ -663,7 +665,14 @@ def _holds_leaves_of(td: TensorDictBase, other: TensorDictBase, copies: list) ->
             holds = False
         elif not _holds_leaves_of(held, value, copies):
             held = _unwrap(held)
-            if held._reads_return_copies:
+            if (
+                held._reads_return_copies
+                and not held._storage_is_read_only()
+                and not any(
+                    v.requires_grad or forward_ad.unpack_dual(v).tangent is not None
+                    for v in _unwrap(value).values(True, True)
+                )
+            ):
                 copies.append((held, value))
             else:
                 holds = False
