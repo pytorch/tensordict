@@ -10525,6 +10525,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 # For other ops (data ops like zero_, and to() with a
                 # batch_size, which passes call_on_unbatched=True), apply the
                 # function normally.
+                # TensorDict._dense_apply_entries repeats this branch.
                 if (
                     batch_size is not None
                     and not call_on_unbatched
@@ -10656,6 +10657,29 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 device,
                 constructor_kwargs.get("call_on_unbatched", False),
             )
+            if propagate_lock and self.is_locked and result is not None:
+                result.lock_()
+            return result
+        elif (
+            batch_size is not None
+            # torch.compile, also a frame that Dynamo runs eagerly, keeps the
+            # walk below, so that its graphs do not change
+            and not is_compiling()
+            and call_on_nested
+            and type(self) is _TENSORDICT_TYPE
+            and not others
+            and out is None
+            and not inplace
+            and checked
+            and not named
+            and not constructor_kwargs
+            and (names is None or names is NO_DEFAULT)
+            and _get_eval_frame_callback is not None
+            and _get_eval_frame_callback() is None
+        ):
+            # A shape op or a reduction of an exact TensorDict, whose result has
+            # no dim names: build it directly, as _apply_nest would.
+            result = self._dense_apply_entries(fn, batch_size, device, filter_empty)
             if propagate_lock and self.is_locked and result is not None:
                 result.lock_()
             return result
