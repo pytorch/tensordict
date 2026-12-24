@@ -3054,6 +3054,107 @@ def test_dataset_kwargs_without_dims_unchanged(tmp_path):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("method", ["set_", "apply_", "set", "update"])
+@pytest.mark.parametrize(
+    "options", [{"names": ["t"]}, {"chunks": (100,)}, {"compression": "nope"}], ids=str
+)
+def test_dataset_kwargs_refused_keeps_list(tmp_path, options, method):
+    # #4119: the list was deleted before h5py refused the options for the new one
+    td = TensorDict(n=TensorDict(people=NonTensorStack("ann", "bob"), batch_size=[2]))
+    td.to_h5(tmp_path / "file.h5").close()
+    file = PersistentTensorDict(
+        filename=tmp_path / "file.h5", batch_size=[], mode="r+", **options
+    )
+    new = NonTensorStack("cy", "di")
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "Replacing an array", UserWarning)
+        with pytest.raises((TypeError, ValueError)):
+            if method == "apply_":
+                file.apply_(lambda x: x)
+            elif method == "update":
+                file.update({"n": {"people": new}})
+            else:
+                getattr(file, method)(("n", "people"), new)
+    assert file["n", "people"].tolist() == ["ann", "bob"]
+    file.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("method", ["set", "update"])
+@pytest.mark.parametrize(
+    "value,options",
+    [
+        (torch.tensor(1 + 2j), {"fillvalue": 1}),
+        (torch.tensor(1 + 2j), {"dtype": "f8"}),
+        (b"xx", {"dtype": "f4"}),
+    ],
+    ids=["fillvalue", "dtype", "bytes"],
+)
+def test_dataset_kwargs_unfit_value(tmp_path, value, options, method):
+    # #4119: a value without dims that does not fit the other options raises, and
+    # changes neither an existing entry nor the keys
+    TensorDict(a=torch.tensor(7.0)).to_h5(tmp_path / "file.h5").close()
+    file = PersistentTensorDict(
+        filename=tmp_path / "file.h5",
+        batch_size=[],
+        mode="r+",
+        compression="gzip",
+        **options,
+    )
+    for key in ("a", "new"):
+        with pytest.raises((TypeError, ValueError, OSError)):
+            if method == "update":
+                file.update({key: value})
+            else:
+                file.set(key, value)
+    assert list(file.keys()) == ["a"]
+    assert file.file["a"][()] == 7
+    file.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("options", [{}, {"compression": "gzip"}], ids=str)
+def test_dataset_kwargs_replaced_entry(tmp_path, options):
+    # #4119: with options, a replaced entry gets its name last: it keeps its
+    # marks, and the file keeps the order that it has without options
+    td = TensorDict(
+        a=NonTensorStack("ann", "bob"),
+        n=TensorDict(b=NonTensorStack(b"x", b"y"), batch_size=[2]),
+        c=torch.zeros(2),
+        batch_size=[2],
+    )
+    file = td.to_h5(tmp_path / "file.h5", **options)
+    file.set_("a", NonTensorStack("cy", "di"))
+    file.set_(("n", "b"), NonTensorStack(b"x\0", b"yyy"))
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "Replacing an array", UserWarning)
+        file.set("c", torch.ones(2))
+    clone = file.clone(newfile=tmp_path / "clone.h5")
+    for f in (file, clone):
+        assert list(f.file) == ["a", "c", "n"]
+        assert f["a"].tolist() == ["cy", "di"]
+        assert f["n", "b"].tolist() == [b"x\0", b"yyy"]
+        assert (f["c"] == 1).all()
+        for key in ("a", "n/b", "c"):
+            assert f.file[key].compression == options.get("compression"), key
+        f.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_dataset_kwargs_bytes_nul(tmp_path):
+    # #4119: bytes that end in NUL characters, with an option that h5py refuses
+    file = TensorDict(a=b"x\0", b=b"y").to_h5(tmp_path / "file.h5", compression="gzip")
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "Replacing an array", UserWarning)
+        file.set("b", b"z\0\0")
+    clone = file.clone(newfile=tmp_path / "clone.h5")
+    for f in (file, clone):
+        assert f["a"] == b"x\0"
+        assert f["b"] == b"z\0\0"
+        f.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_inplace_methods_write(tmp_path):
     # #2217: the in-place methods, update_ and copy_ write to the file
     td = TensorDict(

@@ -235,6 +235,11 @@ class _PersistentBackend:
         """Creates the array ``key`` with ``value``, or returns ``False`` if ``key`` exists."""
         raise NotImplementedError
 
+    def replace_dataset(self, file, key, value, kwargs) -> None:
+        """Replaces the array at ``key`` with a new one that holds ``value``."""
+        self.delete(file, key)
+        self.try_create_dataset(file, key, value, kwargs)
+
     def copy_dataset(self, dest_file, key, src_node, kwargs) -> None:
         raise NotImplementedError
 
@@ -822,22 +827,42 @@ class _H5Backend(_PersistentBackend):
             "maxshape",
         )
         kwargs = {name: kwargs[name] for name in kwargs if name not in refused}
-        return file.create_dataset(key, data=value, **kwargs)
+        # name it last: a value that does not fit the other options leaves no entry
+        node = file.create_dataset(None, data=value, **kwargs)
+        if key is not None:
+            file[key] = node
+        return node
 
-    def try_create_dataset(self, file, key, value, kwargs) -> bool:
+    def _new_dataset(self, file, key, value, kwargs):
+        """Creates the dataset ``key`` with ``value``, or one without a name if ``key`` is ``None``."""
         stack_shape = None
         if isinstance(value, _NonTensorStackArray):
             value, stack_shape = value.array, value.shape
+        node = self._create_dataset(file, key, value, kwargs)
+        if isinstance(value, str):
+            # marks the strings that tensordict wrote, to read them as str
+            node.attrs[_H5_STR_ATTR] = True
+        else:
+            if stack_shape is not None:
+                node.attrs[_STACK_ATTR] = list(stack_shape)
+            if _H5_LENGTHS_ATTR in (value.dtype.metadata or ()):
+                self._write_lengths(node, value)
+        return node
+
+    def replace_dataset(self, file, key, value, kwargs) -> None:
+        if not kwargs:
+            self.delete(file, key)
+            self._new_dataset(file, key, value, kwargs)
+            return
+        # h5py can refuse the options: delete the old dataset only once the new
+        # one exists (#4119)
+        node = self._new_dataset(file, None, value, kwargs)
+        self.delete(file, key)
+        file[key] = node
+
+    def try_create_dataset(self, file, key, value, kwargs) -> bool:
         try:
-            node = self._create_dataset(file, key, value, kwargs)
-            if isinstance(value, str):
-                # marks the strings that tensordict wrote, to read them as str
-                node.attrs[_H5_STR_ATTR] = True
-            else:
-                if stack_shape is not None:
-                    node.attrs[_STACK_ATTR] = list(stack_shape)
-                if _H5_LENGTHS_ATTR in (value.dtype.metadata or ()):
-                    self._write_lengths(node, value)
+            self._new_dataset(file, key, value, kwargs)
             return True
         except (ValueError, OSError) as err:
             if "name already exists" in str(err):
@@ -3379,8 +3404,7 @@ class PersistentTensorDict(
                 # a stack, or a zarr payload over a payload, is written as a
                 # whole: replace the array
                 self._backend.check_storable(value)
-                self._backend.delete(self.file, key)
-                self._backend.try_create_dataset(
+                self._backend.replace_dataset(
                     self.file, key, value, self._dataset_kwargs
                 )
             elif idx is None:
@@ -3406,8 +3430,7 @@ class PersistentTensorDict(
                     "Replacing an array with another one is inefficient. "
                     "Consider using different names or populating in-place using `inplace=True`."
                 )
-                self._backend.delete(self.file, key)
-                self._backend.try_create_dataset(
+                self._backend.replace_dataset(
                     self.file, key, value, self._dataset_kwargs
                 )
             # If we have a nested key, let's make sure we have the corresponding TD registered
