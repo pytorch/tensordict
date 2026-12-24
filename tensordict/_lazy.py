@@ -6438,6 +6438,11 @@ class LazyStackedTensorDict(TensorDictBase):
         ]
         return _lock_parents_weakrefs
 
+    @_lock_parents_weakrefs.setter
+    def _lock_parents_weakrefs(self, value: list):
+        # The members keep the parents, and unlock_() clears them there
+        pass
+
     @torch.compiler.disable
     def _lock_parents_weakrefs_eager(self):
         """Returns ``_lock_parents_weakrefs`` outside of ``torch.compile``."""

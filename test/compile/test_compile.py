@@ -6381,6 +6381,23 @@ class TestGuardCount:
             assert not src.is_locked
         assert cnt.frame_count == 1
 
+    @pytest.mark.parametrize("fullgraph", [True, False])
+    @pytest.mark.parametrize("parent", [False, True], ids=["stack", "parent"])
+    def test_unlock_lazy_stack(self, parent, fullgraph):
+        # #4037: with torch 2.11, a compiled unlock_() of a lazy stack raised an
+        # AttributeError when it cleared the lock parents, which the members keep
+        def fn(td):
+            td.unlock_()
+            return td["s", "a"] + 1 if parent else td["a"] + 1
+
+        stack = lazy_stack([TensorDict(a=torch.zeros(3)) for _ in range(2)])
+        td = TensorDict(s=stack).lock_() if parent else stack
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, backend="eager", fullgraph=fullgraph)
+        assert (compiled(td) == torch.ones(2, 3)).all()
+        assert not td.is_locked
+        assert not stack.is_locked
+
     def test_unlock_mixed_cached_typed_wrappers(self):
         # #3931: a compiled unlock_() must not compile again for each mix of
         # nested tensordicts that a TypedTensorDict has cached over or not.
