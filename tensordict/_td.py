@@ -217,6 +217,32 @@ def _clone_value(value, recurse: bool):
         return value
 
 
+def _copy_without_tensors(value):
+    """A new object for ``value``, an entry from which ``empty(recurse=True)`` removes nothing.
+
+    Without it, the result would hold the nested tensordict of its source, and
+    a write into one would change the other (#4096).
+    """
+    cls = type(value)
+    if not _is_tensor_collection(cls) or _pass_through(value):
+        return value
+    if cls is TensorDict:
+        return value._new_unsafe(
+            {key: _copy_without_tensors(val) for key, val in value._tensordict.items()},
+            batch_size=value.batch_size,
+            device=value.device,
+            names=value._maybe_names(),
+        )
+    if is_compiling():
+        # A compiled copy of a subclass is a TensorDict, and one of a
+        # tensorclass runs __post_init__ again: keep the entry.
+        return value
+    if value._reads_return_copies:
+        # a copy would share the file
+        return value.empty(recurse=True)
+    return value._clone(recurse=False)
+
+
 def _propagate_lock_dense(td, lock_parents_weakrefs):
     """The eager steps of ``TensorDictBase._propagate_lock`` for an exact TensorDict.
 
@@ -3177,6 +3203,11 @@ class TensorDict(TensorDictBase):
                         continue
                     if not inplace:
                         _tensordict[key] = val
+        if not set_shared:
+            # for empty(): the entries above are new, the others are those of self
+            for key, val in _tensordict.items():
+                if keys_to_exclude is None or key not in keys_to_exclude:
+                    _tensordict[key] = _copy_without_tensors(val)
         if inplace:
             if hasattr(self, "_consolidated"):
                 self._mark_consolidated_stale()

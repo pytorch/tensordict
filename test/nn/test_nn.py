@@ -13737,6 +13737,28 @@ class TestCompositeDist:
         assert isinstance(lp, TensorDict)
         assert lp.requires_grad
 
+    @set_composite_lp_aggregate(False)
+    @pytest.mark.parametrize("lock", [False, True])
+    def test_log_prob_keeps_sample(self, lock):
+        # #4096: log_prob deleted the nested tensordicts without entries of the
+        # sample, and raised if the sample was locked
+        params = TensorDict(
+            action=TensorDict(loc=torch.zeros(2), scale=torch.ones(2)), batch_size=[2]
+        )
+        dist = CompositeDistribution(
+            params, distribution_map={"action": distributions.Normal}
+        )
+        sample = TensorDict(
+            action=torch.ones(2),
+            info=TensorDict(extra=TensorDict(batch_size=[2]), batch_size=[2]),
+            batch_size=[2],
+        )
+        if lock:
+            sample.lock_()
+        lp = dist.log_prob(sample)
+        assert list(lp.keys(True)) == ["action_log_prob"]
+        assert list(sample.keys(True)) == ["action", ("info", "extra"), "info"]
+
     @pytest.mark.parametrize("aggregate", [False, True])
     @pytest.mark.parametrize("method", ["sample", "rsample"])
     def test_sample_and_log_prob(self, aggregate, method):

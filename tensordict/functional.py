@@ -1546,12 +1546,9 @@ def merge_tensordicts(
             else:
                 first = None
             if node is not None and node is first:
-                # empty() keeps the sub-tensordicts of tensordicts[0] that have
-                # no tensors: write into a copy, not into tensordicts[0]
-                if type(node) is not TensorDict:
-                    break
-                node = node._select(*node.keys())
-                parent.set(subkey, node)
+                # A non-tensor entry, or, in compiled code, a sub-tensordict of
+                # tensordicts[0] that empty() did not copy: do not write into it
+                break
             if node is None or _is_leaf_nontensor(type(node)):
                 break
         if node is None:
