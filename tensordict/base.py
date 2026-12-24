@@ -641,26 +641,32 @@ def _holds_its_tensors(td: TensorDictBase) -> bool:
     return True
 
 
-def _holds_leaves_of(td: TensorDictBase, other: TensorDictBase) -> bool:
+def _holds_leaves_of(td: TensorDictBase, other: TensorDictBase, copies: list) -> bool:
     """Returns whether each leaf of ``other`` is the tensor that ``td`` holds under the same key.
 
     Only containers that hold their tensors are read (see ``_holds_its_tensors``).
-    For the others, this returns ``False`` without reading any entry.
+    For the others, this returns ``False`` without reading any entry. A nested
+    one that reads copies, such as an h5 file, does not count: it is appended
+    to ``copies`` with its part of ``other``, for the caller to write back.
     """
     if not _holds_its_tensors(td):
         # A NonTensorStack holds no tensor for the op to write into
         return is_non_tensor(td)
+    holds = True
     for key, value in other.items():
         held = td._get_str(key, None)
         if value is held:
             continue
         if not (
-            _is_tensor_collection(type(value))
-            and _is_tensor_collection(type(held))
-            and _holds_leaves_of(held, value)
+            _is_tensor_collection(type(value)) and _is_tensor_collection(type(held))
         ):
-            return False
-    return True
+            holds = False
+        elif not _holds_leaves_of(held, value, copies):
+            if _unwrap(held)._reads_return_copies:
+                copies.append((held, value))
+            else:
+                holds = False
+    return holds
 
 
 def _leaves_on(td: TensorDictBase, device: torch.device) -> bool:
@@ -1315,8 +1321,15 @@ def _maybe_broadcast_other(
                 # Like torch, an in-place op returns self once it has written into
                 # the tensors that self holds. Containers that build their entries
                 # on each read (lazy stacks, views) still return the new tensordict.
-                if inplace and self_expand is self and _holds_leaves_of(self, result):
-                    return self
+                if inplace and self_expand is self:
+                    copies = []
+                    holds = _holds_leaves_of(self, result, copies)
+                    if copies:
+                        # result has the changed copies of the leaves of nested
+                        # files: write them back (#4106)
+                        _write_back_members(copies, op)
+                    if holds:
+                        return self
                 return result
             return getattr(self_expand, op)(*others_map, *args, **kwargs)
 

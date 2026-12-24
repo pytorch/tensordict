@@ -5,6 +5,7 @@
 import argparse
 import itertools
 import json
+import operator
 import os
 import pickle
 import subprocess
@@ -2977,6 +2978,112 @@ def test_sub_td_inplace_methods_tensor_write_nested_file(tmp_path, idx):
     h5td = PersistentTensorDict.from_h5(path)
     torch.testing.assert_close(h5td.to_tensordict(), expected["h"])
     h5td.close()
+
+
+class _TypedNested(TypedTensorDict):
+    a: torch.Tensor
+    n: TensorDict
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize(
+    "layout",
+    [
+        lambda td: td,
+        lambda td: td.lock_(),
+        lambda td: TensorDict(m=td, batch_size=[3]),
+        lambda td: TensorDictParams(td, no_convert=True),
+        lambda td: TensorDict(m=_TypedNested._wrap_td(td), batch_size=[3]),
+        lambda td: _NestedData._from_tensordict(td),
+        lambda td: TensorDict(m=_NestedData._from_tensordict(td), batch_size=[3]),
+        lambda td: lazy_stack([td, td.to_tensordict()], 1),
+        lambda td: TensorDict(m=lazy_stack([td], 1), batch_size=[3]),
+        lambda td: TensorDict(
+            m=lazy_stack([td.to_tensordict()], 1), n=td, batch_size=[3]
+        ),
+    ],
+    ids=[
+        "dense",
+        "locked",
+        "nested",
+        "params",
+        "typed",
+        "tensorclass",
+        "nested-tensorclass",
+        "lazy",
+        "nested-lazy",
+        "next-to-lazy",
+    ],
+)
+def test_inplace_methods_tensor_write_nested_file(tmp_path, layout):
+    # #4106: the in-place math with a tensor operand writes to the h5 file that
+    # a tensordict holds and returns the tensordict, as in memory
+    n = TensorDict(
+        x=torch.arange(1.0, 4.0),
+        g=TensorDict(z=torch.arange(6.0).view(3, 2), batch_size=[3]),
+        batch_size=[3],
+    )
+    path = tmp_path / "file.h5"
+    file = PersistentTensorDict.from_dict(n, filename=path)
+    data, expected = (
+        layout(TensorDict(a=torch.arange(3.0), n=value, batch_size=[3]))
+        for value in (file, n)
+    )
+    w = torch.arange(1.0, 1.0 + data.numel()).view(data.shape)
+    for call in (
+        lambda td: td.add_(w),
+        lambda td: td.sub_(w, alpha=3),
+        lambda td: td.mul_(w),
+        lambda td: td.div_(w * 2),
+        lambda td: td.pow_(torch.full_like(w, 2)),
+        lambda td: td.clamp_min_(w),
+        lambda td: td.lerp_(w, 0.5),
+        lambda td: td.lerp_(w, w / 10),
+        lambda td: td.addcmul_(w, w, value=2),
+        lambda td: td.addcdiv_(w, w + 1),
+        lambda td: operator.iadd(td, w),
+    ):
+        assert call(data) is data
+        call(expected)
+        torch.testing.assert_close(file.to_tensordict(), n)
+        torch.testing.assert_close(data.to_tensordict(), expected.to_tensordict())
+    # the out-of-place math leaves the file as it is
+    data.add(w)
+    file.close()
+    h5td = PersistentTensorDict.from_h5(path)
+    torch.testing.assert_close(h5td.to_tensordict(), n)
+    h5td.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_inplace_methods_tensor_nested_file_once(tmp_path):
+    # #4106: a file that a tensordict holds twice changes once, as with a
+    # number, a call that raises leaves the file as it is, and so does a call
+    # on read-only files, with one warning
+    td = TensorDict(x=torch.zeros(3), batch_size=[3])
+    paths = [tmp_path / "0.h5", tmp_path / "1.h5"]
+    files = [PersistentTensorDict.from_dict(td, filename=path) for path in paths]
+    one = torch.ones(3)
+    data = TensorDict(f=files[0], g=files[0], batch_size=[3])
+    assert data.add_(one) is data
+    assert (files[0]["x"] == 1).all()
+    data = TensorDict(f=files[0], i=torch.zeros(3, dtype=torch.int), batch_size=[3])
+    with pytest.raises(RuntimeError, match="result type Float can't be cast"):
+        data.add_(one)
+    with pytest.raises(RuntimeError):
+        data.add_(torch.ones(2))
+    assert (files[0]["x"] == 1).all()
+    for file in files:
+        file.close()
+    files = [PersistentTensorDict.from_h5(path) for path in paths]
+    data = TensorDict(f=files[0], g=files[1], y=torch.zeros(3), batch_size=[3])
+    with pytest.warns(FutureWarning, match=r"add_\(\).*file unchanged") as record:
+        assert data.add_(one) is data
+    assert len(record) == 1
+    assert record[0].filename == __file__
+    assert (data["y"] == 1).all()
+    assert (files[0]["x"] == 1).all()
+    assert (files[1]["x"] == 0).all()
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")

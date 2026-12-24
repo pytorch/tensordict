@@ -2456,6 +2456,19 @@ class TestZarrWriteOps:
             data.add_(1.0)
         torch.testing.assert_close(reopened["a"], expected["a"] + 1)
 
+    def test_inplace_methods_tensor_write_nested_store(self, ztd, tmp_path):
+        # #4106: the in-place math with a tensor operand writes to the zarr
+        # store that a tensordict holds and returns the tensordict
+        expected = ztd.to_tensordict()
+        data = TensorDict(x=torch.zeros(3, 4), n={"s": ztd}, batch_size=[3, 4])
+        w = torch.arange(4.0)
+        assert data.add_(w) is data
+        assert data.lerp_(w, 0.5) is data
+        assert data.addcmul_(w, w) is data
+        expected.add_(w).lerp_(w, 0.5).addcmul_(w, w)
+        reopened = PersistentTensorDict.from_zarr(tmp_path / "s.zarr")
+        torch.testing.assert_close(reopened.to_tensordict(), expected)
+
     def test_inplace_read_only_warns(self, ztd, tmp_path):
         # The in-place methods leave a read-only store unchanged, as before
         # they wrote to stores, and warn that this will raise
