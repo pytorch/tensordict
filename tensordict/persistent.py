@@ -857,10 +857,25 @@ class _H5Backend(_PersistentBackend):
     def encode_non_tensor(self, value):
         if isinstance(value, str):
             return value
+        self._check_nul_bytes(value)
         import h5py
 
         out = np.array(value)
         return out.astype(h5py.opaque_dtype(out.dtype))
+
+    def _check_nul_bytes(self, value):
+        # #4089: numpy strips the trailing NUL characters of bytes when they
+        # are read back, so h5 would give b"ab" for b"ab\x00"
+        if isinstance(value, bytes):
+            if value.endswith(b"\x00"):
+                raise ValueError(
+                    "Cannot write bytes that end with a NUL character to h5: "
+                    "numpy would drop them when the file is read. Store them as "
+                    "a tensor of uint8, or use zarr or memmap."
+                )
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                self._check_nul_bytes(item)
 
     def encode_non_tensor_stack(self, values, shape):
         import h5py
@@ -871,8 +886,8 @@ class _H5Backend(_PersistentBackend):
                 # h5py would raise, and the dataset would not be written
                 raise ValueError(
                     "Cannot write a NonTensorStack of str that contains a NUL "
-                    "character to h5: h5 strings cannot hold it. Use bytes, zarr, "
-                    "or a TensorDict saved with memmap."
+                    "character to h5: h5 strings cannot hold it. Use zarr, or a "
+                    "TensorDict saved with memmap."
                 )
         elif any(
             _all_of_type(values, len(shape), cls) for cls in (bytes, bool, int, float)

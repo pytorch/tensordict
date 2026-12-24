@@ -720,8 +720,9 @@ class TestH5Serialization:
     )
     def test_slash_key_clash_inexact_values_raises(self, tmp_path, make):
         # #3511: values that only a lossy conversion makes equal, such as
-        # 2**53 + 1 and 2.0**53 or b"ab" and b"ab\x00", keep raising
-        with pytest.raises(ValueError, match="replaced"):
+        # 2**53 + 1 and 2.0**53, keep raising. A bytes value that ends in a NUL
+        # is rejected before the clash is reported (#4089).
+        with pytest.raises(ValueError, match="replaced|NUL"):
             PersistentTensorDict.from_dict(make(), tmp_path / "a.h5", backend="h5")
 
     @pytest.mark.parametrize(
@@ -1223,6 +1224,49 @@ class TestH5Serialization:
             assert f["g/x"][()].tolist() == [1.0, 1.0, 1.0]
             assert f["old"][()].tolist() == [0.0, 0.0, 0.0]
             assert f.attrs["note"] == "kept"
+
+    # #4089: numpy drops the trailing NUL characters of bytes, so an h5 file
+    # gave b"ab" back for b"ab\0"
+    def test_h5_bytes_trailing_nul(self, tmp_path):
+        path = tmp_path / "file.h5"
+        h5td = PersistentTensorDict(filename=path, mode="w", batch_size=[2])
+        with pytest.raises(ValueError, match="NUL"):
+            h5td.set("code", NonTensorData(b"ab\0", batch_size=[2]))
+        with pytest.raises(ValueError, match="NUL"):
+            h5td.set("rows", NonTensorStack(b"a", b"b\0"))
+        assert list(h5td.keys()) == []
+        h5td.close()
+        with h5py.File(path, "r") as f:
+            assert list(f) == []
+        td = TensorDict({"l": NonTensorData([b"a", b"b\0"])}, batch_size=[])
+        with pytest.raises(ValueError, match="NUL"):
+            td.to_h5(tmp_path / "list.h5")
+
+    def test_h5_to_h5_bytes_trailing_nul(self, tmp_path):
+        td = TensorDict(code=b"ab\0", rows=NonTensorStack(b"a", b"b\0"), batch_size=[2])
+        path = tmp_path / "file.h5"
+        with pytest.raises(ValueError, match="NUL"):
+            td.to_h5(path)
+        with h5py.File(path, "r") as f:
+            assert list(f) == []
+
+    def test_h5_bytes_without_trailing_nul(self, tmp_path):
+        h5td = PersistentTensorDict(
+            filename=tmp_path / "file.h5", mode="w", batch_size=[2]
+        )
+        h5td.set("plain", NonTensorData(b"ab", batch_size=[2]))
+        h5td.set("embedded", NonTensorData(b"a\0b", batch_size=[2]))
+        h5td.set("rows", NonTensorStack(b"a", b"bc"))
+        assert bytes(h5td["plain"]) == b"ab"
+        assert bytes(h5td["embedded"]) == b"a\x00b"
+        assert [bytes(v) for v in h5td["rows"]] == [b"a", b"bc"]
+        h5td.close()
+
+    def test_h5_str_nul_error_does_not_suggest_bytes(self, tmp_path):
+        td = TensorDict({"s": NonTensorStack("a\x00b", "c")}, batch_size=[2])
+        with pytest.raises(ValueError, match="NUL") as err:
+            td.to_h5(tmp_path / "file.h5")
+        assert "Use bytes" not in str(err.value)
 
     @pytest.mark.parametrize(
         "idx",
