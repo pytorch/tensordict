@@ -716,6 +716,29 @@ class TensorDict(TensorDictBase):
             return None
         return result
 
+    def _dense_apply_entries(self, fn, batch_size, device, filter_empty):
+        # What _apply_nest returns for an exact TensorDict with a batch size,
+        # call_on_nested=True, checked=True, and no names, others, out,
+        # inplace or named. The loop repeats the last branch of _apply_nest: fn
+        # gets each entry, except that an UnbatchedTensor gets the batch size.
+        result = None
+        for key, item in self._tensordict.items():
+            if type(item) is not Tensor and _is_unbatched(item):
+                item_trsf = _unbatched_with_batch_size(item, batch_size)
+            else:
+                item_trsf = fn(item)
+            if item_trsf is not None:
+                if result is None:
+                    result = self.empty(
+                        batch_size=batch_size, device=device, names=None
+                    )
+                result._tensordict[key] = item_trsf
+        if result is None:
+            if filter_empty or (filter_empty is None and not self.is_empty()):
+                return None
+            result = self.empty(batch_size=batch_size, device=device, names=None)
+        return result
+
     # Override: the implementation, which TensorDictBase.from_module calls.
     @classmethod
     def from_module(
