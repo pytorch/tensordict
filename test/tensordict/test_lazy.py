@@ -10857,6 +10857,21 @@ class TestLazyStackedTensorDict:
         assert lazy.update({"a": torch.zeros(2, 3)}, False, True) is lazy
         assert (lazy["a"] == 0).all()
 
+    @pytest.mark.parametrize("inplace", [False, True])
+    @pytest.mark.parametrize("clone", [False, True])
+    def test_lazy_update_from_reordered_read(self, inplace, clone):
+        stack = lazy_stack(self._members(3))
+        original = [td["a"] for td in stack.tensordicts]
+        stack.update(stack[[2, 1, 0]], inplace=inplace, clone=clone)
+        assert stack["a"][:, 0].tolist() == [2.0, 1.0, 0.0]
+        for i, td in enumerate(stack.tensordicts):
+            if inplace:
+                assert td["a"] is original[i]
+            elif clone:
+                assert td["a"].data_ptr() != original[2 - i].data_ptr()
+            else:
+                assert td["a"] is original[2 - i]
+
     def test_lazy_update_vmap(self):
         # Under vmap over the stack dim, update writes each member
         lazy = lazy_stack(self._members(2))

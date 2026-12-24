@@ -5559,6 +5559,10 @@ class LazyStackedTensorDict(TensorDictBase):
                 raise ValueError(
                     "cannot update stacked tensordicts with different shapes when update_batch_size=False."
                 )
+            if _reorders_members(sources, self.tensordicts):
+                # Save the entries before an earlier write replaces a later
+                # source. Only inplace writes change the tensors themselves.
+                sources = [td.clone(recurse=inplace) for td in sources]
             _update_members(zip(self.tensordicts, sources), kwargs)
             if update_batch_size:
                 self._reset_member_batch_size()
