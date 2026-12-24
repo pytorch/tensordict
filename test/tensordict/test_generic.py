@@ -7658,7 +7658,8 @@ print("done")
     def test_common_calls_check_no_abstract_class(self, call, kind, monkeypatch):
         # isinstance(x, TensorDictBase) asks ABCMeta, which looks in a cache that
         # all threads share: without the GIL, threads that make such calls wait
-        # for each other there
+        # for each other there. If this fails, ask type(x) is TensorDict before
+        # the isinstance().
         def make():
             td = TensorDict(
                 a=torch.zeros(4),
