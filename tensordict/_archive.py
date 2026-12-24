@@ -44,6 +44,7 @@ from tensordict.utils import (
     _warn_unbatched_saved_as_plain,
     _zip_strict,
 )
+from torch import Tensor
 
 # Suffix that triggers archive mode by default in ``save``/``memmap``.
 TENSORDICT_ARCHIVE_SUFFIX = ".tdz"
@@ -905,10 +906,11 @@ def _td_method(td, name: str):
     cls = type(td)
     if (
         # Tensors first: Dynamo cannot tell whether a method of Tensor is callable
-        isinstance(td, torch.Tensor)
+        isinstance(td, Tensor)
         # the class, not the instance: the field can hold a callable
         or callable(getattr(cls, name, None))
-        or name not in getattr(cls, "__expected_keys__", ())
+        or not _is_tensorclass(cls)
+        or name not in cls.__expected_keys__
     ):
         return getattr(td, name)
     # circular import: tensorclass imports base, which imports this module

@@ -1129,12 +1129,10 @@ class TensorDict(TensorDictBase):
         batch_dims = self.batch_dims
 
         def _view(tensor):
-            view = (
-                tensor.view
-                if isinstance(tensor, Tensor)
-                else _td_method(tensor, "view")
-            )
-            return view((*shape, *tensor.shape[batch_dims:]))
+            size = (*shape, *tensor.shape[batch_dims:])
+            if isinstance(tensor, Tensor):
+                return tensor.view(size)
+            return _td_method(tensor, "view")(size)
 
         result = self._fast_apply(
             _view, batch_size=shape, call_on_nested=True, propagate_lock=True

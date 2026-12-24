@@ -616,7 +616,9 @@ The flags are:
     ``reciprocal``, ``round``, ``scatter``, ``sign``, ``size``, ``std``,
     ``sum``, ``type``, ``values``, ``var``, and ``view``. The field hides the
     method: ``x.mean`` is the field, and ``TensorClass.mean(x)`` calls the
-    method.
+    method. With a field ``load``, read a saved object with
+    ``tensordict.load(path)``. A type checker still reports such a field,
+    because it overrides a method.
 
 ``skip_post_init_on_rebuild``
   ``__post_init__`` runs only on the data that comes in (the generated

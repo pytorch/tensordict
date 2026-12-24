@@ -13,6 +13,7 @@ from functools import partial
 from typing import Any, Callable, Sequence, Tuple, TypeVar
 
 import torch
+from tensordict._archive import _td_method
 from tensordict._lazy import LazyStackedTensorDict
 from tensordict._td import TensorDict
 from tensordict._unbatched import _unbatched_with_batch_size
@@ -798,7 +799,9 @@ def _stack(
                             or _pass_through(value)
                             for td in list_of_tensordicts
                             for member in td.tensordicts
-                            for value in itertools.chain((member,), member.values(True))
+                            for value in itertools.chain(
+                                (member,), _td_method(member, "values")(True)
+                            )
                         )
                     ):
                         # Member i of the first stack pairs with member i of

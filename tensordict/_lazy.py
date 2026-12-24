@@ -5903,7 +5903,7 @@ class LazyStackedTensorDict(TensorDictBase):
                     for size, value_size in zip(indexed_bs, value_bs)
                 ) and any(
                     _is_tensor_collection(type(value))
-                    for value in input_dict_or_td.values()
+                    for value in _td_method(input_dict_or_td, "values")()
                 ):
                     if dynamo_batch_size is not None:
                         # under Dynamo, keep main's path for such a value

@@ -265,9 +265,9 @@ def _leaves_in_order(
 ) -> list:
     """The leaves of ``td`` in the order that the ``sorted`` argument of ``cat_from_tensordict`` and ``stack_from_tensordict`` gives."""
     if sorted in (None, False):
-        return list(td.values(True, True))
+        return list(_td_method(td, "values")(True, True))
     if sorted in (True,):
-        return list(td.values(True, True, sort=True))
+        return list(_td_method(td, "values")(True, True, sort=True))
     keys = unravel_key_list(sorted)
     if set(keys) != set(td.keys(True, True)):
         raise RuntimeError(

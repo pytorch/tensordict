@@ -452,10 +452,13 @@ LAST_OP_MAPS["atleast_3d"] = _reverse_atleast_1d
 
 
 def _reverse_view(self, args, kwargs, out):
+    from tensordict._archive import _td_method
+
+    result = _td_method(self, "view")(out.shape)
     if not out.is_locked:
-        return out.update(self.view(out.shape), inplace=False)
+        return out.update(result, inplace=False)
     else:
-        return out.update_(self.view(out.shape))
+        return out.update_(result)
 
 
 LAST_OP_MAPS["view"] = _reverse_view
@@ -533,8 +536,7 @@ def _reverse_to(self, args, kwargs, out):
     """
     if out is None:
         return self
-    from tensordict._archive import _td_method
-    from tensordict.base import _is_tensor_collection, _warn_read_only
+    from tensordict.base import _is_tensor_collection, _td_method, _warn_read_only
     from tensordict.tensorclass import TensorAttrs
 
     if getattr(out, "_masking_on_dense_copy", False):

@@ -126,7 +126,7 @@ if not _strtobool(os.getenv("PYTORCH_TENSORDICT_IMPORT_VMAP", "False")):
     def _vmap_dim(arg: Any) -> int:
         if _is_unbatched(arg):
             return len(arg.batch_size)
-        return _td_method(arg, "dim")()
+        return arg.dim()
 
     def _vmap_size(arg: Any, dim: int) -> int:
         if _is_unbatched(arg):
@@ -244,6 +244,8 @@ of dimensionality {_vmap_dim(arg)} so expected in_dim to satisfy
         )
 
     vmap_src._process_batched_inputs = _process_batched_inputs
+    # called for each chunk, with chunk_size
+    vmap_src._validate_and_get_batch_size = _validate_tensordict_vmap_batch_size
 
     def _create_batched_inputs(
         flat_in_dims: list[int], flat_args: list[Any], vmap_level: int, args_spec
@@ -282,7 +284,7 @@ of dimensionality {_vmap_dim(arg)} so expected in_dim to satisfy
         # would stack every leaf
         if type(td) is LazyStackedTensorDict:
             return any(_batched_at(member, vmap_level) for member in td.tensordicts)
-        for value in _td_method(td, "values")():
+        for value in td.values():
             if isinstance(value, Tensor):
                 if torch._C._functorch.maybe_get_level(value) >= vmap_level:
                     return True

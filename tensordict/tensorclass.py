@@ -32,7 +32,7 @@ from copy import copy, deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from textwrap import indent
-from types import FunctionType, NoneType, UnionType
+from types import FunctionType, MethodType, NoneType, UnionType
 from typing import (
     AbstractSet,
     Any,
@@ -1410,6 +1410,19 @@ _METHOD_FIELD_NAMES = frozenset(
 )
 
 
+def _is_user_method(member: Any) -> bool:
+    """Whether ``member`` of a class is a method, or another descriptor, that tensordict does not define."""
+    if isinstance(member, MethodType):
+        member = member.__func__
+    if not hasattr(type(member), "__get__"):
+        return False  # a value, such as the default of a field
+    # the functions behind it, or else its type, such as the getter of a field
+    return any(
+        (part.__module__ or "").partition(".")[0] != "tensordict"
+        for part in _attribute_functions(member) or (type(member),)
+    )
+
+
 def _check_field_name(cls: type, name: str) -> None:
     """Raises if a field ``name`` of ``cls`` would hide a member that needs ``shadow=True``."""
     if not _is_reserved_field_name(name):
@@ -1419,14 +1432,10 @@ def _check_field_name(cls: type, name: str) -> None:
             "Attribute name batch_size can't be used with @tensorclass or TensorClass, as every "
             "tensorclass has a batch_size. Remove the field, and pass batch_size= to the constructor."
         )
-    if name in _METHOD_FIELD_NAMES:
-        member = next((vars(c)[name] for c in cls.__mro__ if name in vars(c)), None)
-        if all(
-            (func.__module__ or "").partition(".")[0] == "tensordict"
-            for func in _attribute_functions(member)
-        ):
-            return
-        # a method that the class or a parent defines, not tensordict's
+    if name in _METHOD_FIELD_NAMES and not any(
+        name in vars(c) and _is_user_method(vars(c)[name]) for c in cls.__mro__
+    ):
+        return
     raise AttributeError(
         f"Attribute name {name} can't be used with @tensorclass or TensorClass, as tensorclasses have a "
         f"member of that name. To allow it, pass shadow=True (@tensorclass(shadow=True) or "

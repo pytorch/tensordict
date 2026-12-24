@@ -29,6 +29,7 @@ from tensordict.base import (
     Self,
 )
 from tensordict.utils import _maybe_correct_neg_dim, _user_stacklevel
+from torch import Tensor
 
 # dim=() reduces over every element, as in torch.sum(x, dim=()), except in
 # these reductions, which keep raising for it
@@ -1653,18 +1654,15 @@ class _Reductions:
                     else:
                         val = val.unsqueeze(-1)
                     local_dim = -1
-                method = (
-                    getattr(val, reduction_name)
-                    if isinstance(val, torch.Tensor)
-                    else _td_method(val, reduction_name)
-                )
                 if reduction_name == "quantile":
                     # Make a copy of kwargs to avoid consuming q multiple times
                     kwargs_copy = kwargs.copy()
                     q = kwargs_copy.pop("q")
-                    result = method(q, local_dim, **kwargs_copy)
+                    result = getattr(val, reduction_name)(q, local_dim, **kwargs_copy)
+                elif isinstance(val, Tensor):
+                    result = getattr(val, reduction_name)(dim=local_dim, **kwargs)
                 else:
-                    result = method(dim=local_dim, **kwargs)
+                    result = _td_method(val, reduction_name)(dim=local_dim, **kwargs)
                 if isinstance(result, tuple):
                     if values_only:
                         result = result.values
@@ -1709,11 +1707,6 @@ class _Reductions:
                 kwargs["keepdim"] = keepdim
 
             def reduction(val):
-                method = (
-                    getattr(val, reduction_name)
-                    if isinstance(val, torch.Tensor)
-                    else _td_method(val, reduction_name)
-                )
                 if reduction_name == "quantile":
                     # Make a copy of kwargs to avoid consuming q multiple times
                     kwargs_copy = kwargs.copy()
@@ -1726,11 +1719,13 @@ class _Reductions:
                             # For tuple dimensions, we'll use the first dimension
                             # This is a limitation of torch.quantile compared to other reductions
                             dim_val = dim_val[0]
-                        result = method(q, dim_val, **kwargs_copy)
+                        result = getattr(val, reduction_name)(q, dim_val, **kwargs_copy)
                     else:
-                        result = method(q, **kwargs_copy)
+                        result = getattr(val, reduction_name)(q, **kwargs_copy)
+                elif isinstance(val, Tensor):
+                    result = getattr(val, reduction_name)(**kwargs)
                 else:
-                    result = method(**kwargs)
+                    result = _td_method(val, reduction_name)(**kwargs)
                 if isinstance(result, tuple):
                     if values_only:
                         result = result.values
@@ -1776,17 +1771,14 @@ class _Reductions:
             return result
 
         def reduction(val):
-            method = (
-                getattr(val, reduction_name)
-                if isinstance(val, torch.Tensor)
-                else _td_method(val, reduction_name)
-            )
             if reduction_name == "quantile":
                 # Make a copy of kwargs to avoid consuming q multiple times
                 kwargs_copy = kwargs.copy()
                 q = kwargs_copy.pop("q")
-                return method(q, **kwargs_copy)
-            return method(**kwargs)
+                return getattr(val, reduction_name)(q, **kwargs_copy)
+            if isinstance(val, Tensor):
+                return getattr(val, reduction_name)(**kwargs)
+            return _td_method(val, reduction_name)(**kwargs)
 
         return self._fast_apply(
             reduction,
