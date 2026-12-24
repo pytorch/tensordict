@@ -1144,7 +1144,9 @@ class MemoryMappedTensor(torch.Tensor):
         if nested:
             # raises for an invalid shape, before the mapping changes the file
             strides_offsets = torch._nested_compute_contiguous_strides_offsets(shape)
-            numel = int(shape.prod(-1).sum())
+            # torch cuts the offsets of the rows to 32 bits, and would read wrong
+            # rows of a larger tensor: the size is cut too, so that it raises
+            numel = int(shape.prod(-1).sum().int())
         else:
             shape = torch.Size(shape)
             numel = shape.numel()
