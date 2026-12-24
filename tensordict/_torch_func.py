@@ -704,8 +704,12 @@ def _stack(
     # perf: no list or set of the classes, as all threads would count their
     # references to TensorDict in one place
     all_exact = all(type(td) is TensorDict for td in list_of_tensordicts)
-    is_tc = not all_exact and any(
-        _is_tensorclass(type(td)) for td in list_of_tensordicts
+    is_tc = not all_exact and (
+        _is_tensorclass(clz)
+        or any(
+            type(td) is not clz and _is_tensorclass(type(td))
+            for td in list_of_tensordicts
+        )
     )
     if not all_exact and all(_pass_through(td) for td in list_of_tensordicts):
         return clz._stack_non_tensor(list_of_tensordicts, dim=dim)
