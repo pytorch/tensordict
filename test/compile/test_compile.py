@@ -150,7 +150,7 @@ def test_cudagraph_capture_with_old_graph_in_cycle(is_tensordict_module):
         graphed.cycle = graphed
         for i in range(4):
             x = torch.full((3,), float(i), device="cuda")
-            y = graphed(x=x)["y"] if is_tensordict_module else graphed(x)
+            y = graphed(x=x)
             assert y.tolist() == [i + 1.0] * 3
             assert gc.isenabled()
         old.append(graphed)
