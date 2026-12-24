@@ -25,6 +25,7 @@ from tensordict._tensorcollection import TensorCollection
 from tensordict.base import (
     _is_tensor_collection,
     _NESTED_TENSORS_AS_LISTS,
+    _refuse_packed,
     NO_DEFAULT,
     Self,
 )
@@ -1548,6 +1549,11 @@ class _Reductions:
             # dim=None reduces over all the elements, as an omitted dim does
             dim = NO_DEFAULT
         if further_reduce:
+            _refuse_packed(
+                self,
+                f"{reduction_name}(reduce=True)",
+                "Use segment_reduce() for one value per element.",
+            )
             # It is not very memory-efficient to do this, but it's the easiest to cover all use cases
             if dim is NO_DEFAULT:
                 agglomerate = [
@@ -1818,6 +1824,7 @@ class _Reductions:
             >>> td.logsumexp()["a"]  # log(exp(0) + exp(0))
             tensor([0.6931, 0.6931, 0.6931])
         """
+        _refuse_packed(self, "logsumexp()", "Use segment_reduce().")
         if isinstance(dim, int):
             if dim < 0:
                 new_dim = (self.ndim + dim,)

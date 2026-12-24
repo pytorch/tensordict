@@ -46,6 +46,8 @@ THREAD_UNSAFE_TESTS = (
         "torch.compile and torch.export keep process-wide state (dynamo guards and caches, the proxy mode stack)",
         (
             "test/compile/test_compile.py::*",
+            "test/tensordict/test_packed.py::TestCompile::*",
+            "test/tensordict/test_packed.py::TestGrad::test_after_fake_mode",
             "test/tensordict/test_nontensor.py::TestNonTensorData::test_export_load_list_input",
         ),
     ),
@@ -65,6 +67,13 @@ THREAD_UNSAFE_TESTS = (
         "the FakeTensor dispatch cache under symbolic shapes is process-wide",
         (
             "test/tensordict/test_generic.py::TestGeneric::test_shared_expansion_symbolic_shapes",
+        ),
+    ),
+    (
+        "without the GIL, PyTorch 2.16.0 can crash if threads use an operator for the first time in a TorchDispatchMode",
+        (
+            # torch.promote_types is not used while torch is imported
+            "test/tensordict/test_packed.py::TestSegmentReduce::test_reads_of_the_longest_element",
         ),
     ),
     (

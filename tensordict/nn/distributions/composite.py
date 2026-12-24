@@ -11,7 +11,7 @@ from typing import Any, Dict, TYPE_CHECKING
 import torch
 from tensordict._deprecation import warn_deprecated
 from tensordict._td import TensorDict
-from tensordict.base import TensorDictBase
+from tensordict.base import _refuse_rows, TensorDictBase
 from tensordict.nn.utils import composite_lp_aggregate
 from tensordict.tensorclass import NonTensorData, NonTensorStack
 from tensordict.utils import IndexType, NestedKey, unravel_key
@@ -24,6 +24,11 @@ else:
     Self = Any
 
 __all__ = ["CompositeDistribution"]
+
+_ROWS = (
+    "Build the distribution of the rows on its own, and add up its log-probabilities "
+    "with segment_reduce()."
+)
 
 
 def _resolve_name_map(name_map: dict | None, names) -> dict[NestedKey, NestedKey]:
@@ -129,6 +134,9 @@ class CompositeDistribution(d.Distribution, Mapping):
         log_prob_key: NestedKey | None = None,
         entropy_key: NestedKey | None = None,
     ):
+        _refuse_rows(
+            params, map(unravel_key, distribution_map), "CompositeDistribution", _ROWS
+        )
         self._batch_shape = params.shape
         self._event_shape = torch.Size(())
         if extra_kwargs is None:
@@ -241,6 +249,9 @@ class CompositeDistribution(d.Distribution, Mapping):
             >>> sample.batch_size, sorted(sample.keys())
             (torch.Size([3]), ['a', 'b'])
         """
+        _refuse_rows(
+            params, map(unravel_key, distributions), "CompositeDistribution", _ROWS
+        )
         self = cls.__new__(cls)
         self._batch_shape = params.shape
         self._event_shape = torch.Size(())

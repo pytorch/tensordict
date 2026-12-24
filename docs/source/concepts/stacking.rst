@@ -41,7 +41,7 @@ raises a ``KeyError`` if the keys differ:
   >>> torch.stack([a, c])
   Traceback (most recent call last):
   ...
-  RuntimeError: The shapes of the tensors to stack is incompatible: torch.Size([2, 2]) vs torch.Size([2, 3]) for key pos. To stack samples of different sizes, use lazy_stack, or pad them with pad_sequence.
+  RuntimeError: The shapes of the tensors to stack is incompatible: torch.Size([2, 2]) vs torch.Size([2, 3]) for key pos. To stack samples of different sizes, use lazy_stack, or pad them with pad_sequence. To compute on all of them at once, wrap what differs in size in tensordict.Packed.
   >>> torch.stack([a, TensorDict({"vel": torch.zeros(2, 3)}, batch_size=[2])])
   Traceback (most recent call last):
   ...
@@ -292,9 +292,9 @@ different lengths, graphs with different numbers of nodes, strings. A dense
 TensorDict cannot hold it, because each entry is one tensor.
 
 A lazy stack keeps the samples apart, so a computation on it runs once per
-sample. To compute on all the samples in one call, pack them
-(:ref:`cookbook-packed-samples`). :ref:`variable-size-batches` compares the
-packed layout with nested tensors and padding.
+sample. To compute on all the samples in one call, put what varies in size in
+a :class:`~tensordict.Packed` entry. :ref:`variable-size-batches` shows how,
+and compares it with nested tensors and padding.
 
 Lazy stacks
 ~~~~~~~~~~~
@@ -428,6 +428,9 @@ A list of strings, one for each element of the batch, becomes a
 Choose an option
 ~~~~~~~~~~~~~~~~
 
+- To compute on all the elements in one call, or to save many of them, put what
+  varies in size in a :class:`~tensordict.Packed` entry: atoms, mesh nodes,
+  tokens, or the steps of time series.
 - To keep each element as it is, and to write into the elements, use a lazy
   stack.
 - To give a model one tensor with a mask, use ``pad_sequence``, or

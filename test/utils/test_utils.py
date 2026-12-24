@@ -1350,8 +1350,8 @@ def test_agent_skill(monkeypatch, tmp_path):
     exec("\n".join(re.findall(r"```python\n(.*?)```", guide, re.DOTALL)), scope)
     assert scope["one"].batch_size == (100,)
     assert scope["pair"].batch_size == (2, 8, 100)
-    assert scope["atoms"].system.tolist() == [0] * 5 + [1] * 3
-    torch.testing.assert_close(scope["centers"][1], scope["second"].pos.mean(0))
+    second = scope["batch"][1].atoms.rows
+    torch.testing.assert_close(scope["center"][1], second.pos.mean(0))
     p, path, load = scope["p"], scope["path"], scope["Particles"].load_memmap
     assert p.pos.dtype == scope["loaded"].pos.dtype == torch.float64
     trajectory = load(path)

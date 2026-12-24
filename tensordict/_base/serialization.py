@@ -47,10 +47,12 @@ from tensordict._td_memmap import (
 from tensordict.base import (
     _default_is_leaf,
     _is_leaf_nontensor,
+    _is_packed,
     _is_tensor_collection,
     _load_metadata,
     _NESTED_TENSORS_AS_LISTS_NONTENSOR,
     _raise_on_exclusive_keys,
+    _refuse_packed,
     _sync_cuda_transfer,
     _unflatten_state_dict,
     is_compiling,
@@ -190,7 +192,7 @@ def _rebase_memmap_paths(data, old: Path, new: Path) -> None:
         node = _unwrap(node)
         if isinstance(node, LazyStackedTensorDict):
             nodes.extend(node.tensordicts)
-        elif isinstance(node, TensorDict):
+        elif isinstance(node, TensorDict) or _is_packed(type(node)):
             node._memmap_prefix = rebase(node._memmap_prefix)
             nodes.extend(node._tensordict.values())
 
@@ -238,6 +240,8 @@ def _memmap_walk_kind(cls: type) -> int:
     elif issubclass(cls, TensorDictParams) and cls._memmap_ is TensorDict._memmap_:
         kind = _WALK_REFUSED
     elif issubclass(cls, TensorDict) and cls._memmap_ is TensorDict._memmap_:
+        kind = _WALK_ENTRIES
+    elif _is_packed(cls):
         kind = _WALK_ENTRIES
     elif (
         issubclass(cls, LazyStackedTensorDict)
@@ -544,7 +548,7 @@ class _Serialization:
 
         """
         if self._has_exclusive_keys:
-            _raise_on_exclusive_keys("state_dict")
+            _raise_on_exclusive_keys(self, "state_dict")
         if destination is None:
             destination = collections.OrderedDict()
             destination._metadata = collections.OrderedDict()
@@ -662,6 +666,7 @@ class _Serialization:
             tensor(3)
 
         """
+        _refuse_packed(self, "load_state_dict")
         if from_flatten is None:
             _metadata = getattr(state_dict, "_metadata", None)
             if _metadata is not None:
@@ -3298,7 +3303,7 @@ def _tensorclass_names_in_metadata(metadata: dict) -> dict:
     """Returns a copy of consolidated ``metadata`` that records each tensorclass type as ``str(cls)``, as ``meta.json`` does."""
     result = dict(metadata)
     cls = result["cls"]
-    if isinstance(cls, type) and _is_tensorclass(cls):
+    if isinstance(cls, type) and (_is_tensorclass(cls) or _is_packed(cls)):
         result["cls"] = str(cls)
     for key, value in metadata.items():
         if key not in ("cls_metadata", "non_tensors", "leaves") and isinstance(

@@ -34,6 +34,7 @@ from tensordict.base import (
     _is_leaf_nontensor,
     _is_tensor_collection,
     _KeyThroughLeafError,
+    _refuse_packed,
     _register_tensor_class,
     _warn_update_keys_narrowed,
     BEST_ATTEMPT_INPLACE,
@@ -339,6 +340,7 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
         ignore_lock: bool = False,
         non_blocking: bool = False,
     ):
+        _refuse_packed(value, "A TensorDictStore")
         if not validated:
             value = self._validate_value(value, check_shape=True, key=key)
         # the view of a locked store writes the keys the store has, also
@@ -393,6 +395,7 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
                 non_blocking=non_blocking,
             )
         key_path = _KEY_SEP.join(key)
+        _refuse_packed(value, "A TensorDictStore")
         if not validated:
             value = self._validate_value(value, check_shape=True, key=key)
         if (
@@ -1788,6 +1791,7 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
         ignore_lock: bool = False,
         non_blocking: bool = False,
     ):
+        _refuse_packed(value, "A TensorDictStore")
         if not validated:
             value = self._validate_value(value, check_shape=True, key=key)
         if (
@@ -1861,6 +1865,7 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
                 non_blocking=non_blocking,
             )
         key_path = _KEY_SEP.join(key)
+        _refuse_packed(value, "A TensorDictStore")
         if not validated:
             value = self._validate_value(value, check_shape=True, key=key)
         if (

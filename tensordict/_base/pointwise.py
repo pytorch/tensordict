@@ -26,13 +26,19 @@ from tensordict._nestedkey import NestedKey
 from tensordict._tensorcollection import TensorCollection
 from tensordict.base import (
     _apply_pointwise,
+    _check_packed_operands,
     _default_is_leaf,
     _has_lazy_stack,
+    _has_packed,
     _is_leaf_or_lazy_stack,
     _is_tensor_collection,
+    _leaf_with_packed,
     _maybe_broadcast_other,
     _mixes_lazy_stacks,
     _NESTED_TENSORS_AS_LISTS,
+    _NUMBERS,
+    _packed_operand,
+    _refuse_packed,
     _same_leaf_keys,
     _unwrap,
     _warn_unsupported_operand,
@@ -348,6 +354,7 @@ class _PointwiseOps:
             return self._compare(other, "__and__", "__and__", default=False)
         keys, vals = self._items_list(True, True)
         if _is_tensor_collection(type(other)):
+            _check_packed_operands(self, (other,))
             try:
                 new_keys, other_val = other._items_list(True, True, sorting_keys=keys)
             except KeyError:
@@ -357,6 +364,9 @@ class _PointwiseOps:
                     raise
                 return _apply_pointwise(self, operator.and_, (other,), False)
             vals = [(v1 & v2) for v1, v2 in zip(vals, other_val)]
+        elif type(other) not in _NUMBERS and _has_packed(self):
+            # one value per element: bitwise_and lines it up with them
+            return self.bitwise_and(_packed_operand(self, other))
         else:
             vals = [(v & other) for v in vals]
         return self._rebuild_from_items_pop(keys, vals)
@@ -514,7 +524,8 @@ class _PointwiseOps:
                 return self_expand._fast_apply(
                     lambda x: getattr(x, op)(
                         _expand_as_right_by_shape(expanded, other, x)
-                    )
+                    ),
+                    is_leaf=_leaf_with_packed(),
                 )
             return getattr(self_expand, op)(other)
         compare = getattr(operator, op)
@@ -890,6 +901,7 @@ class _PointwiseOps:
             dim = _maybe_correct_neg_dim(dim, self.batch_size)
         else:
             raise ValueError(f"Expected dim of type int, got {type(dim)}.")
+        _refuse_packed(self, "softmax()", "Build it from segment_reduce().")
         return self._softmax(dim, dtype)
 
     def _softmax(self, dim: int, dtype: torch.dtype | None) -> Self:
@@ -1349,6 +1361,7 @@ class _PointwiseOps:
             # calls skip _maybe_broadcast_other, which costs a few us per call.
             lerp_ = _maybe_broadcast_other("lerp_", 2)(type(self).lerp_)
             return lerp_(self, end, weight)
+        _check_packed_operands(self, (end, weight))
         if _mixes_lazy_stacks(self, (end, weight)):
             return _apply_pointwise(self, Tensor.lerp_, (end, weight), inplace=True)
         # the leaves of the tensordict operands are paired by key, as in add_
@@ -1813,10 +1826,12 @@ class _PointwiseOps:
                 every leaf broadcasts with it from the right, as in torch.
         """
         if _mixes_lazy_stacks(self, (other,)):
+            _check_packed_operands(self, (other,))
             return _apply_pointwise(
                 self, lambda x, y: torch.maximum(x, y, out=x), (other,), inplace=True
             )
         if _is_tensor_collection(type(other)):
+            _check_packed_operands(self, (other,))
             keys, vals = self._items_list(True, True)
             try:
                 other_val = other._values_list(True, True, sorting_keys=keys)
@@ -1909,10 +1924,12 @@ class _PointwiseOps:
                 every leaf broadcasts with it from the right, as in torch.
         """
         if _mixes_lazy_stacks(self, (other,)):
+            _check_packed_operands(self, (other,))
             return _apply_pointwise(
                 self, lambda x, y: torch.minimum(x, y, out=x), (other,), inplace=True
             )
         if _is_tensor_collection(type(other)):
+            _check_packed_operands(self, (other,))
             keys, vals = self._items_list(True, True)
             try:
                 other_val = other._values_list(True, True, sorting_keys=keys)
@@ -2005,8 +2022,10 @@ class _PointwiseOps:
                 every leaf broadcasts with it from the right, as in torch.
         """
         if _mixes_lazy_stacks(self, (other,)):
+            _check_packed_operands(self, (other,))
             return _apply_pointwise(self, Tensor.clamp_max_, (other,), inplace=True)
         if _is_tensor_collection(type(other)):
+            _check_packed_operands(self, (other,))
             keys, vals = self._items_list(True, True)
             try:
                 other_val = other._values_list(True, True, sorting_keys=keys)
@@ -2113,8 +2132,10 @@ class _PointwiseOps:
                 every leaf broadcasts with it from the right, as in torch.
         """
         if _mixes_lazy_stacks(self, (other,)):
+            _check_packed_operands(self, (other,))
             return _apply_pointwise(self, Tensor.clamp_min_, (other,), inplace=True)
         if _is_tensor_collection(type(other)):
+            _check_packed_operands(self, (other,))
             keys, vals = self._items_list(True, True)
             try:
                 other_val = other._values_list(True, True, sorting_keys=keys)
@@ -2563,6 +2584,9 @@ class _PointwiseOps:
                 pad=pad,
                 update_batch_size=update_batch_size,
             )
+        if out is not None and _is_tensor_collection(type(other)):
+            # before anything is written; out.update() checks the other results
+            _check_packed_operands(self, (other, out))
         return self._where(
             condition, other, out=out, pad=pad, update_batch_size=update_batch_size
         )
@@ -2663,7 +2687,9 @@ class _PointwiseOps:
                     other=other,
                 )
 
-            result = self._fast_apply(func, propagate_lock=True)
+            result = self._fast_apply(
+                func, propagate_lock=True, is_leaf=_leaf_with_packed()
+            )
             if out is not None:
                 # As in LazyStackedTensorDict.where. A result without leaves
                 # has nothing to write, and out may be locked.

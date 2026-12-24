@@ -2,9 +2,9 @@
 
 .. meta::
    :description: How to batch PyTorch samples of different sizes, such as
-      molecules, meshes, point clouds or sequences, without padding: keep
-      them in a TensorDict or TensorClass as jagged nested tensors or a lazy
-      stack, and pad only where a model needs dense input.
+      molecules, meshes, point clouds or sequences, without padding: as
+      packed entries of a TensorDict or TensorClass, as jagged nested tensors
+      or as a lazy stack. Pad only where a model needs dense input.
 
 .. _variable-size-batches:
 
@@ -13,25 +13,26 @@ Batch samples of different sizes without padding
 
 How do you batch samples that have different sizes in PyTorch, such as
 molecules with different numbers of atoms, meshes with different numbers of
-vertices, point clouds, or token sequences? The default ``collate_fn`` of a
-:class:`~torch.utils.data.DataLoader` calls :func:`torch.stack`, which raises
-for them, and padding every sample to the largest one wastes memory and
-compute. A :class:`~tensordict.TensorDict` or
-:class:`~tensordict.TensorClass` holds such a batch without padding, as
-jagged nested tensors (:mod:`torch.nested`) or as a lazy stack of the
-samples, and you index, split, concatenate, move and send it as one object.
-You pad only the entries that a model needs as dense tensors, with a mask.
+vertices, point clouds, time series, or token sequences? The default
+``collate_fn`` of a :class:`~torch.utils.data.DataLoader` calls
+:func:`torch.stack`, which raises for them, and padding every sample to the
+largest one wastes memory and compute. A :class:`~tensordict.Packed` entry of a
+:class:`~tensordict.TensorDict` or :class:`~tensordict.TensorClass` holds the
+atoms of all the molecules one after the other, without padding, and you
+index, split, concatenate, move and save the batch as one object.
 
-This page shows each layout on a batch of molecules, then the
-``DataLoader`` code, the packed layout that some kernels need, and a table
-to choose between them. Run the examples in order in one Python session:
+This page starts with packed entries, the layout to try first. Then it shows
+the others on the same molecules: jagged nested tensors
+(:mod:`torch.nested`), lazy stacks, and padded tensors with a mask. It ends
+with a table to choose between them. Run the examples in order in one Python
+session:
 
   >>> import pickle
   >>> import tempfile
   >>> from functools import partial
   >>> import torch
   >>> from torch.utils.data import DataLoader
-  >>> from tensordict import TensorClass, TensorDict, collate, lazy_stack, pad_sequence
+  >>> from tensordict import Packed, TensorClass, TensorDict, collate, lazy_stack, pad_sequence
   >>> _ = torch.manual_seed(0)
   >>> device = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -43,6 +44,87 @@ a position, and each molecule has one energy:
   ...     TensorDict(z=torch.randint(1, 10, (n,)), pos=torch.randn(n, 3), energy=torch.randn(()))
   ...     for n in num_atoms
   ... ]
+
+.. _packed-entries:
+
+Packed entries
+--------------
+
+Give the atoms a class of their own, and declare the field that holds them as
+:class:`~tensordict.Packed`. Wrap the atoms of each molecule in it yourself:
+the annotation does not do it. Without it, :func:`torch.stack` raises for
+molecules of different sizes, and a ``DataLoader`` gives a lazy stack. With
+``batch_size=[n]``, each row of ``Atoms`` is one atom, and with
+``batch_size=[]``, a ``Molecule`` is one sample (:ref:`batch-size`). In the
+comments, ``[*batch]`` is the batch size of the object: empty for one molecule,
+``[4]`` for a batch of four. :func:`torch.stack` makes the batch, and so does
+the default ``collate_fn`` of a ``DataLoader``:
+
+  >>> class Atoms(TensorClass):
+  ...     z: torch.Tensor  # [atoms]
+  ...     pos: torch.Tensor  # [atoms, 3]
+  >>> class Molecule(TensorClass):
+  ...     atoms: Packed[Atoms]
+  ...     energy: torch.Tensor  # [*batch]
+  >>> samples = [
+  ...     Molecule(Packed(Atoms(m["z"], m["pos"], batch_size=[n])), m["energy"], batch_size=[])
+  ...     for n, m in zip(num_atoms, molecules)
+  ... ]
+  >>> packed = next(iter(DataLoader(samples, batch_size=4)))
+  >>> packed.batch_size, packed.atoms.batch_size, packed.atoms.counts
+  (torch.Size([4]), torch.Size([4]), tensor([3, 5, 2, 4]))
+
+``counts`` holds the number of atoms of each molecule, and both batch sizes
+count molecules. An index selects molecules with their atoms, and
+:func:`torch.cat` joins them:
+
+  >>> large = packed[packed.atoms.counts > 2]
+  >>> large.atoms.counts
+  tensor([3, 5, 4])
+  >>> torch.cat([large, packed[:1]]).atoms.counts
+  tensor([3, 5, 4, 3])
+
+``rows`` holds all the atoms, as one ``Atoms``, so a computation on them is
+one call. ``segment_reduce`` reduces its result to one value for each
+molecule, with ``"sum"``, ``"mean"``, ``"max"`` or ``"min"``, and ``per_row``
+gives each atom the value of its molecule. Both have a backward pass, and
+compile with :func:`torch.compile`. ``rows`` is not a copy:
+``atoms.pos = centered`` would change the batch, and
+``atoms.replace(pos=centered)`` gives new atoms:
+
+  >>> atoms = packed.atoms.rows  # batch size [14]
+  >>> center = packed.atoms.segment_reduce(atoms.pos, "mean")
+  >>> center.shape
+  torch.Size([4, 3])
+  >>> centered = atoms.pos - packed.atoms.per_row(center)
+
+To keep only some of the atoms, index the rows with a mask, and count those that
+stay in each molecule. Atom numbers in other entries, such as bonds, are then
+out of date:
+
+  >>> keep = atoms.z > 3
+  >>> counts = packed.atoms.segment_reduce(keep, "sum")
+  >>> heavy = packed.replace(atoms=Packed(atoms[keep], counts=counts))
+  >>> heavy.atoms.counts
+  tensor([1, 4, 2, 3])
+
+A batch can have several packed entries, each with its own counts, such as
+the atoms and the bonds of a molecule: see :ref:`cookbook-packed-samples` and
+:doc:`tutorials/packed_crystals`.
+
+If the data set fits in memory, stack it once and take the batches from it
+with an index, or pass it to a ``DataLoader`` in place of the list. No loop over
+the samples runs then:
+
+  >>> dataset = torch.stack(samples)
+  >>> dataset[torch.tensor([3, 0])].atoms.counts
+  tensor([4, 3])
+
+In a TensorDict, the keys of a packed entry go through ``"rows"``:
+
+  >>> td = TensorDict(atoms=packed.atoms, energy=packed.energy, batch_size=[4])
+  >>> td["atoms", "rows", "pos"].shape, td[1]["atoms", "rows", "pos"].shape
+  (torch.Size([14, 3]), torch.Size([5, 3]))
 
 Jagged nested tensors in a TensorDict
 -------------------------------------
@@ -56,7 +138,7 @@ entries share them:
 
   >>> pos = torch.nested.nested_tensor([m["pos"] for m in molecules], layout=torch.jagged)
   >>> z = torch.nested.nested_tensor_from_jagged(
-  ...     torch.cat([m["z"] for m in molecules]), offsets=pos.offsets()
+  ...     torch.cat([m["z"] for m in molecules]), offsets=pos.offsets(), max_seqlen=5
   ... )
   >>> batch = TensorDict(
   ...     pos=pos, z=z, energy=torch.stack([m["energy"] for m in molecules]), batch_size=[4]
@@ -116,8 +198,7 @@ atoms gives one vector for each molecule:
 
 You can't train through this mean: in PyTorch 2.11 to 2.16, the backward pass
 of a ``sum`` or ``mean`` over the ragged dimension raises. To train a model
-that pools over the atoms, pack them instead, as in
-:ref:`cookbook-packed-samples`.
+that pools over the atoms, use a packed entry (:ref:`packed-entries`).
 
 A function that reads such a TensorDict compiles with :func:`torch.compile`.
 After the first call, a batch with other lengths recompiles once with a
@@ -247,46 +328,58 @@ sample with a 0-dim entry, such as the energy here:
   >>> padded["pos"].shape, padded["masks", "pos"].sum(-1)
   (torch.Size([4, 5, 3]), tensor([3, 5, 2, 4]))
 
-Packed layout with offsets
---------------------------
+Flat arrays, nested and padded tensors from a packed entry
+----------------------------------------------------------
 
-Some kernels take flat arrays instead: the atoms of all the molecules one
-after the other, and either the offsets where each molecule starts (the
-``cu_seqlens`` of variable-length attention, the ``ptr`` of PyG) or the
-index of the molecule of each atom (the ``batch`` vector of PyG). The
-``values()`` and ``offsets()`` of a jagged nested tensor are that layout,
-and :func:`torch.repeat_interleave` gives the molecule index. A sum over
-the atoms of each molecule is then one ``index_add_``:
+Functions for variable-length attention and graph libraries such as PyTorch
+Geometric (PyG) take the atoms of all the molecules one after the other, and
+either the offsets where each molecule starts (``cu_seqlens`` in attention,
+``ptr`` in PyG) or the index of the molecule of each atom (``batch`` in PyG).
+A packed entry has both, in ``int64``. FlashAttention takes ``int32``: pass
+``offsets.int()``:
 
-  >>> atoms = TensorDict(z=jagged["z"].values(), pos=jagged["pos"].values(), batch_size=[14])
-  >>> lengths = jagged["pos"].offsets().diff()
-  >>> mol_index = torch.repeat_interleave(torch.arange(4), lengths)
-  >>> mol_index
+  >>> packed.atoms.offsets
+  tensor([ 0,  3,  8, 10, 14])
+  >>> packed.atoms.batch_index
   tensor([0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 3, 3, 3, 3])
-  >>> torch.zeros(4).index_add_(0, mol_index, atoms["z"].float()).shape
-  torch.Size([4])
 
-:ref:`cookbook-packing` shows how to pack from a list of samples, from
-nested tensors and from a padded batch, and how to go back.
-:ref:`cookbook-packed-samples` packs a list of samples into one
-:class:`~tensordict.TensorClass`, selects molecules, and shifts the atom
-numbers of bonds.
+``offsets[1:] - 1`` is the last row of each sample, if none is empty, such as
+the last step of each time series:
 
-The packed form is also how you save such a batch, because
+  >>> atoms.pos[packed.atoms.offsets[1:] - 1].shape
+  torch.Size([4, 3])
+
+A field of the rows and the offsets make a jagged nested tensor, for example for
+attention. Pass ``max_seqlen``: without it, ``to_padded_tensor`` pads to the
+total number of rows. The counts give the mask:
+
+  >>> counts = packed.atoms.counts
+  >>> longest = int(counts.max())
+  >>> pos = torch.nested.nested_tensor_from_jagged(
+  ...     packed.atoms.rows.pos, packed.atoms.offsets, max_seqlen=longest
+  ... )
+  >>> mask = torch.arange(longest, device=counts.device) < counts.unsqueeze(-1)
+  >>> pos.to_padded_tensor(0.0).shape, mask.shape
+  (torch.Size([4, 5, 3]), torch.Size([4, 5]))
+
+The other way round, pass ``counts=ptr.diff()``, or
+``counts=torch.bincount(batch, minlength=n)`` for ``n`` graphs and a sorted
+``batch``.
+
+The ``values()`` and ``offsets()`` of a jagged nested tensor are the same
+layout, so they make a packed entry without a copy. If its ``lengths()`` is not
+``None``, as after :func:`torch.nested.narrow`, the values have gaps: call
+``contiguous()`` on it first. It is also how you save such a batch, because
 :meth:`~tensordict.TensorDictBase.memmap` and
 :meth:`~tensordict.TensorDictBase.save` raise a ``NotImplementedError`` for
-jagged nested tensors. Save the packed atoms and the offsets, then rebuild
-the nested tensors with :func:`torch.nested.nested_tensor_from_jagged`:
+jagged nested tensors:
 
+  >>> rows = TensorDict(z=jagged["z"].values(), pos=jagged["pos"].values(), batch_size=[14])
+  >>> atoms = Packed(rows, counts=jagged["pos"].offsets().diff())
   >>> tmp = tempfile.TemporaryDirectory()
-  >>> offsets = jagged["pos"].offsets()
-  >>> _ = TensorDict(atoms=atoms, offsets=offsets).memmap(tmp.name)
-  >>> saved = TensorDict.load_memmap(tmp.name)
-  >>> restored = saved["atoms"].apply(
-  ...     lambda x: torch.nested.nested_tensor_from_jagged(x.clone(), saved["offsets"].clone()),
-  ...     batch_size=[4],
-  ... )
-  >>> restored[1]["pos"].shape
+  >>> _ = TensorDict(atoms=atoms, batch_size=[4]).save(tmp.name)
+  >>> saved = TensorDict.load(tmp.name)
+  >>> saved[1]["atoms", "rows", "pos"].shape
   torch.Size([5, 3])
   >>> del saved
   >>> tmp.cleanup()
@@ -302,6 +395,15 @@ Which layout to use
      - Memory
      - What works
      - Use it for
+   * - Packed entries of a TensorDict or TensorClass
+     - The values and one tensor of counts
+     - Indexing, ``stack``, ``cat``, ``split``, ``to``, ``save``, pickle, a
+       ``DataLoader``. The fields of ``rows`` are plain tensors, so every
+       PyTorch op works on them, with its backward pass and in
+       :func:`torch.compile`. Not reductions of the batch or ``vmap``.
+     - The default for molecules, meshes, point clouds, graphs, and time
+       series: models that pool over the atoms or pass values between them.
+       Data sets of samples of different sizes.
    * - Jagged nested tensors in a TensorDict or TensorClass
      - The values and one offsets tensor
      - Indexing, ``split`` and ``cat`` along the batch, ``to``,
@@ -309,7 +411,7 @@ Which layout to use
        that support nested tensors. Not ``torch.stack``, ``memmap`` or
        ``save``.
      - Attention and layers that act on each atom or token, and inference.
-       A ``sum`` or ``mean`` over the atoms has no backward pass.
+       A ``sum``, ``mean`` or ``max`` over the atoms has no backward pass.
    * - Lazy stack
      - The samples as they are
      - Different keys and shapes in one batch, writes into each sample.
@@ -321,18 +423,48 @@ Which layout to use
        graphs if you pad to a fixed length.
      - Models and kernels that need dense input, or batches whose sizes
        are close.
-   * - Packed values with offsets
-     - The values and the offsets
-     - Plain tensors: every op, ``memmap`` and ``save``; segment
-       operations with ``index_add_`` or ``scatter_reduce``.
-     - The default for a model that pools over the atoms or passes values
-       between them. Also variable-length attention kernels, and saving.
    * - PyG's ``Batch``
      - The values, plus ``batch`` and ``ptr``
      - PyG's message-passing layers. ``Batch.from_data_list`` shifts the
        ``edge_index`` of each graph by the number of nodes before it.
      - Graph neural networks built on PyG layers. ``torch.cat`` on a
        tensordict does not shift edge indices.
+
+Limits of packed entries
+------------------------
+
+- They are experimental: the API of :class:`~tensordict.Packed`, and the files
+  that ``save`` writes for it, can change in a minor release without a
+  deprecation cycle.
+- All samples have the same keys, and the fields of the rows the same shape
+  after the first dimension. The rows can hold packed entries themselves
+  (:ref:`cookbook-packed-samples`). For samples with different keys, use
+  :func:`~tensordict.lazy_stack`.
+- A lazy stack of samples with packed entries works sample by sample. To read
+  such an entry for all of them, call ``contiguous()`` first.
+- A write cannot change the number of rows of a sample. Replace the whole
+  entry, as in :ref:`packed-entries`.
+- Arithmetic on the batch acts on every field of the rows, atom numbers
+  included.
+- A slice that skips samples, such as ``batch[::2]`` or ``batch[:, 0]``, copies
+  the rows and gives views of the other tensors. So an in-place operation on
+  it, as in ``batch[::2].zero_()``, changes these tensors of the batch but not
+  its rows. Write ``batch[::2] = 0``.
+- Code under :func:`torch.compile` does not check the number of rows of each
+  sample. If those of two operands, or of a value and what it is written to,
+  differ, the result can be wrong, without an error. Any index can copy the rows
+  there, ``batch[0]`` too, so write ``batch[0] = 0`` instead of
+  ``batch[0].zero_()``. :func:`torch.export` fixes the counts of a batch that
+  the module takes as an input: build the packed entry inside the module.
+- The rows of all the samples are together. A function that you give to
+  ``apply``, and an operation along the rows such as ``diff`` or ``cumsum``, go
+  from the last row of a sample to the first one of the next.
+- An operation that would lose the counts raises: a reduction such as
+  ``batch.sum()``, :func:`torch.vmap`, ``to_dict``, ``pad_keys`` and
+  ``nested_keys`` of :func:`~tensordict.collate`, the calls of
+  :mod:`torch.distributed`, and the export to HDF5, zarr or pandas.
+- ``torch.testing.assert_close`` does not compare the counts. Use
+  :func:`tensordict.assert_close`.
 
 Limits of jagged nested tensors
 -------------------------------
@@ -341,11 +473,11 @@ Limits of jagged nested tensors
   holds jagged nested tensors has one batch dimension: ``reshape`` and
   ``view`` of the batch raise.
 - :func:`torch.stack` raises. Use :func:`~tensordict.lazy_stack`.
-- The backward pass of a ``sum`` or ``mean`` over the ragged dimension raises
-  (PyTorch 2.11 to 2.16). That of attention, ``amax``, softmax, and
+- The backward pass of a ``sum``, ``mean`` or ``max`` over the ragged dimension
+  raises (PyTorch 2.11 to 2.16). That of attention, ``amax``, softmax, and
   elementwise operations works.
 - ``memmap`` and ``save`` raise. Save the packed values and offsets, as
-  above, or convert to the ``torch.strided`` layout.
+  above, or build the batch with ``densify(layout=torch.strided)``.
 - Writing a sample of another length in place, as in
   ``batch[0] = other_molecule``, raises, in a lazy stack too. Build a new
   batch instead, for example with :func:`torch.cat` of slices.
@@ -359,5 +491,6 @@ See also
 - :ref:`stacking-variable-size`: lazy stacks, ``get`` with ``as_list``,
   ``as_padded_tensor`` and ``as_nested_tensor``, ``pad_sequence`` and
   ``unpad_sequence``.
-- :ref:`cookbook-packing`: packing, token budgets and balancing.
+- :ref:`cookbook-packing`: arrays for an attention kernel, token budgets and
+  balancing.
 - :ref:`data-loading`: datasets, ``collate_fn`` and worker processes.

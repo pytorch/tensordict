@@ -31,9 +31,13 @@ How the classes relate
    ├── TypedTensorDict            (typed fields, wraps any TensorDictBase)
    ├── PersistentTensorDict       (HDF5 or zarr file)
    ├── TensorDictStore            (Redis, Dragonfly or KeyDB server)
-   └── LazyStackedTensorDict      (lazy stack of tensordicts)
+   ├── LazyStackedTensorDict      (lazy stack of tensordicts)
+   └── Packed                     (an entry with a different number of rows for each element)
 
    TensorClass                    (typed fields, has a TensorDictBase)
+
+A ``Packed`` is an entry of one of the others, and not a storage for them (see
+:ref:`packed-entries`).
 
 A ``TypedTensorDict`` is a :class:`~tensordict.TensorDictBase`. A
 ``TensorClass`` is not: it keeps its fields in a tensordict that it holds.
@@ -108,7 +112,8 @@ field is a tensordict, ``from_tensordict`` builds a ``Pose`` from that entry,
 recursively. The ``Pose`` goes into a shallow copy of the input. The leaves
 are shared, but the input keeps its tensordict entry, and it does not see the
 entries set later on the tensorclass. An entry with keys that ``Pose`` does
-not declare stays a tensordict. On the other backends, ``from_tensordict``
+not declare stays a tensordict. The rows of a field ``a: Packed[Pose]``
+become a ``Pose`` in the same way. On the other backends, ``from_tensordict``
 wraps the input as it is, and the nested entry stays a tensordict, so that
 the wrapper writes nothing to their storage.
 

@@ -2094,7 +2094,7 @@ def assert_close(
         ...
 
     """
-    from tensordict.base import _is_tensor_collection
+    from tensordict.base import _is_packed, _is_tensor_collection
 
     if not _is_tensor_collection(type(actual)) or not _is_tensor_collection(
         type(expected)
@@ -2102,6 +2102,12 @@ def assert_close(
         raise TypeError(
             f"assert_allclose inputs must be of TensorDict type, got {type(actual)} and {type(expected)}"
         )
+    if _is_packed(type(actual)) or _is_packed(type(expected)):
+        if type(actual) is not type(expected) or actual._segments != expected._segments:
+            raise AssertionError(
+                f"key {prefix} does not match: only one is a Packed entry, or their "
+                "elements have different numbers of rows."
+            )
 
     from tensordict._lazy import LazyStackedTensorDict
 
@@ -3040,7 +3046,11 @@ def _set_max_batch_size(
     source: T, batch_dims: int | None = None, keep_compliant_size: bool = False
 ):
     """Updates a tensordict with its maximum batch size."""
-    from tensordict.base import _is_tensor_collection, _td_method
+    from tensordict.base import _is_packed, _is_tensor_collection, _td_method
+
+    if _is_packed(type(source)):
+        # the batch size of a Packed entry is the shape of its counts
+        return source
 
     # a field of a tensorclass can hide the method, and can hold a callable
     if callable(getattr(type(source), "values", None)):

@@ -117,6 +117,10 @@ The default ``collate_fn`` gives the same batches, so you need to pass
   >>> type(next(iter(DataLoader(clouds, batch_size=4)))).__name__
   'LazyStackedTensorDict'
 
+To compute on the points of all the clouds in one call, put them in a
+:class:`~tensordict.Packed` entry. The default ``collate_fn`` then puts them one
+cloud after the other, without padding (see :ref:`packed-entries`).
+
 To pad some entries instead, each with its own value, or to stack them as
 jagged nested tensors, pass the keyword arguments of
 :func:`~tensordict.collate` with :func:`functools.partial`. The other

@@ -11,6 +11,7 @@ from typing import Literal
 import numpy as np
 import torch
 from tensordict._tensorcollection import TensorCollection
+from tensordict.base import _refuse_packed
 from tensordict.utils import _user_stacklevel, is_non_tensor
 
 
@@ -103,6 +104,7 @@ def to_mds(
         ...     batch = next(iter(loader))  # a lazy stack of the two samples
 
     """
+    _refuse_packed(self, "to_mds")
     try:
         from streaming import MDSWriter
     except ImportError:

@@ -19,7 +19,10 @@ from tensordict._deprecation import deprecated, deprecated_attributes, warn_depr
 from tensordict._nestedkey import NestedKey
 from tensordict._td import TensorDict
 from tensordict.base import (
+    _add_packed_above,
+    _check_packed_above,
     _is_inside,
+    _refuse_rows,
     _update_keeping_whole_entries,
     is_tensor_collection,
 )
@@ -1138,10 +1141,20 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
             that tensordict expanded to ``num_samples + batch_size``. The
             input does not get the outputs then.
         """
+        dist = self.get_dist(tensordict)
+        if self.num_samples:
+            _refuse_rows(
+                tensordict,
+                self.out_keys,
+                "num_samples",
+                "Expand the batch first, as in batch.expand(n, *batch.shape).",
+            )
         if tensordict_out is None:
             tensordict_out = tensordict
-
-        dist = self.get_dist(tensordict)
+        elif tensordict_out is not tensordict:
+            _check_packed_above(tensordict_out, tensordict, self.out_keys)
+            for key in self.out_keys:
+                _add_packed_above(tensordict_out, tensordict, key)
         if _requires_sample:
             generator, writeback = self._resolve_generator(tensordict)
             log_prob = None

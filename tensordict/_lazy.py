@@ -37,6 +37,7 @@ from typing import (
 )
 
 import numpy as np
+import tensordict.base as _td_base
 import torch
 from tensordict._archive import _td_method
 from tensordict._deprecation import deprecated, warn_deprecated
@@ -55,7 +56,12 @@ from tensordict._indexing import (
     _SLICE,
     _slices_ragged_dim,
 )
-from tensordict._td import _SubTensorDict, _TensorDictKeysView, TensorDict
+from tensordict._td import (
+    _NO_PACKED_MEMBERS,
+    _SubTensorDict,
+    _TensorDictKeysView,
+    TensorDict,
+)
 from tensordict._td_memmap import (
     _format_metadata,
     _LOAD_COMPLETED_SAVE,
@@ -68,8 +74,10 @@ from tensordict.base import (
     _default_is_leaf,
     _empty_misfit,
     _has_lazy_stack,
+    _has_packed,
     _is_leaf_nontensor,
     _is_leaf_written,
+    _is_packed,
     _is_tensor_collection,
     _keep,
     _KeyThroughLeafError,
@@ -77,6 +85,7 @@ from tensordict.base import (
     _NESTED_TENSORS_AS_LISTS_NONTENSOR,
     _NestedReadsCopies,
     _on_copies,
+    _packed_above,
     _READ_ONLY_CALL,
     _register_tensor_class,
     _rename_entries,
@@ -375,6 +384,9 @@ class _LazyStackedTensorDictKeysView(_TensorDictKeysView):
                 yield from self._iter_members(root, chain + (values,), values, full_key)
                 if not leaves_only or is_leaf(LazyStackedTensorDict):
                     yield key if prefix is None else full_key
+            elif _is_packed(type(td0)):
+                # the stack does not read it: the first member gives the keys
+                yield from self._iter_entry(key, td0, prefix)
             else:
                 value = _stack_chain(root, chain)._get_str(key, NO_DEFAULT)
                 yield from self._iter_entry(key, value, prefix)
@@ -1339,6 +1351,21 @@ def _ragged_numel(td, is_compiling: bool) -> int | None:
     return total
 
 
+def _refuse_packed_members(tds: Sequence[TensorDictBase]) -> None:
+    """Raises for a ``Packed`` entry, which a lazy stack cannot hold as a member.
+
+    The entries of its members end here too when the stack reads them: its
+    generic code would take the rows for elements, and a joined copy for a view.
+    Only called once such an entry exists.
+    """
+    if is_dynamo_compiling():
+        found = any(map(_is_packed, set(map(type, tds))))
+    else:
+        found = _td_base._PACKED in map(type, tds)
+    if found:
+        raise NotImplementedError(_NO_PACKED_MEMBERS)
+
+
 class LazyStackedTensorDict(TensorDictBase):
     """A stack of tensordicts that keeps each input as a separate tensordict.
 
@@ -1582,6 +1609,8 @@ class LazyStackedTensorDict(TensorDictBase):
             self._empty_stack_names = td0._maybe_names()
         else:
             td0 = tensordicts[0]
+            if is_dynamo_compiling() or _td_base._PACKED is not None:
+                _refuse_packed_members(tensordicts)
             device = td0.device
             if names is not None:
                 warnings.warn(
@@ -2405,6 +2434,9 @@ class LazyStackedTensorDict(TensorDictBase):
                 "permitted if all members of the stack have this key in "
                 "their register."
             ) from e
+        if inplace and not is_dynamo_compiling() and _td_base._PACKED is not None:
+            # before a member is written
+            _td_base._check_packed_write(self, {key: value})
         assign_list = isinstance(value, list) and list_to_stack()
         if not validated:
             if assign_list:
@@ -2461,6 +2493,14 @@ class LazyStackedTensorDict(TensorDictBase):
                 validated=validated,
                 non_blocking=non_blocking,
             )
+        if "rows" in key and _packed_above(self, key):
+            raise NotImplementedError(_NO_PACKED_MEMBERS)
+        if (
+            inplace is not False
+            and not is_dynamo_compiling()
+            and _td_base._PACKED is not None
+        ):
+            _td_base._check_packed_write(self, {key: value})
         # if inplace is not False:  # inplace could be None
         #     # we don't want to end up in the situation where one tensordict has
         #     # inplace=True and another one inplace=False because inplace was loose.
@@ -2952,6 +2992,8 @@ class LazyStackedTensorDict(TensorDictBase):
                 ):
                     raise ragged_error
                 value = value.expand(batch_size)
+            if not is_dynamo_compiling() and _td_base._PACKED is not None:
+                _td_base._check_packed_write(self, {key: value}, index)
         else:
             entry, entry_batch_dims = self._member_entry(key)
             if entry is None:
@@ -3071,6 +3113,8 @@ class LazyStackedTensorDict(TensorDictBase):
             return self._set_at_str(
                 key[0], value, idx, validated=validated, non_blocking=non_blocking
             )
+        if "rows" in key and _packed_above(self, key):
+            raise NotImplementedError(_NO_PACKED_MEMBERS)
         # write through a lazy stack of the tensordicts that hold the entry
         tds = []
         for td in self.tensordicts:
@@ -3175,6 +3219,10 @@ class LazyStackedTensorDict(TensorDictBase):
         dim: int,
     ) -> Self:
         if dim == self.stack_dim:
+            if _has_packed(self):
+                # before a member is written: the next one may not fit
+                for source, tensordict_dest in _zip_strict(list_item, self.tensordicts):
+                    _td_base._check_packed_write(tensordict_dest, source)
             for source, tensordict_dest in _zip_strict(list_item, self.tensordicts):
                 tensordict_dest.update_(source)
         else:
@@ -3190,7 +3238,7 @@ class LazyStackedTensorDict(TensorDictBase):
                 val = td._maybe_get_list(key)
             else:
                 val = td._get_str(key, None)
-                if _is_tensor_collection(type(val)):
+                if _is_tensor_collection(type(val)) and not _is_packed(type(val)):
                     return self._get_str(key, NO_DEFAULT)
                 elif val is None:
                     return None
@@ -3206,7 +3254,37 @@ class LazyStackedTensorDict(TensorDictBase):
             # batch size that its members and stack dim do not give
             if out is not None and out._batch_size == self._batch_size:
                 return out
+        out = self._dense_if_packed(
+            lambda td: td.to_tensordict(retain_none=retain_none),
+            self.tensordicts and self.tensordicts[0],
+        )
+        if out is not None:
+            return out
         return TensorDictBase._to_tensordict(self, retain_none=retain_none)
+
+    def _dense_if_packed(self, dense: Callable, like: Any) -> Any:
+        """The dense stack of the ``dense`` members if ``like`` holds ``Packed`` entries, which the stack does not join when it reads them, else ``None``.
+
+        ``like`` is the first member for a result with the keys that all the
+        members share, and else the stack.
+        """
+        if not _has_packed(like):
+            return None
+        # where() can give members of a tensorclass and plain ones
+        members = [_unwrap(dense(td)) for td in self.tensordicts]
+        out = torch.stack(members, self.stack_dim)
+        out._set_names(self._maybe_names())
+        return out
+
+    # Override: see _dense_if_packed.
+    def _contiguous_outplace(self, canonical: bool) -> Self:
+        if is_dynamo_compiling() or _td_base._PACKED is not None:
+            out = self._dense_if_packed(
+                lambda td: td.contiguous(), self.tensordicts and self.tensordicts[0]
+            )
+            if out is not None:
+                return out
+        return TensorDictBase._contiguous_outplace(self, canonical)
 
     @_cache_while_locked
     def _get_str(
@@ -3892,6 +3970,9 @@ class LazyStackedTensorDict(TensorDictBase):
 
     # Override: stack the entries of the members, padding the exclusive keys.
     def _densify(self, layout: torch.layout) -> TensorDictBase:
+        out = self._dense_if_packed(lambda td: td.densify(layout=layout), self)
+        if out is not None:
+            return out
         try:
             names = self.names
         except ValueError:
@@ -4371,6 +4452,7 @@ class LazyStackedTensorDict(TensorDictBase):
     # apply(inplace=True) and accepts the keyword arguments of TensorDict.apply.
     def _apply_(self, fn: Callable, *others, **kwargs) -> None:
         kwargs.pop("propagate_lock", None)
+        _td_base._check_packed_operands(self, others)
         others = (other.unbind(self.stack_dim) for other in others)
         for td, *_others in _zip_strict(self.tensordicts, *others):
             td._fast_apply(fn, *_others, inplace=True, propagate_lock=True, **kwargs)
@@ -4811,6 +4893,8 @@ class LazyStackedTensorDict(TensorDictBase):
                         f"(batch_size = {self.batch_size}, index={index}), "
                         f"which differs from the source batch size {value.batch_size}"
                     ) from err
+            if not is_dynamo_compiling() and _td_base._PACKED is not None:
+                _td_base._check_packed_write(self, value, index)
             for member, member_index, piece in self._split_value(index, value):
                 if member_index is None:
                     self.tensordicts[member].update(piece, inplace=True)
@@ -5783,6 +5867,16 @@ class LazyStackedTensorDict(TensorDictBase):
                 and _reorders_members(inner.tensordicts, self.tensordicts)
             ):
                 input_dict_or_td = inner
+        if (
+            not is_dynamo_compiling()
+            and _td_base._PACKED is not None
+            and _td_base._holds_packed(self)
+        ):
+            # the rows of all the elements in a plain tensordict would be split
+            # among the members as if they were elements
+            _td_base._PACKED._check_write(
+                self, input_dict_or_td, (), keys_to_update=keys_to_update
+            )
         reorders = isinstance(
             input_dict_or_td, LazyStackedTensorDict
         ) and _reorders_members(input_dict_or_td.tensordicts, self.tensordicts)
@@ -6441,6 +6535,8 @@ class LazyStackedTensorDict(TensorDictBase):
                 "Expected new value to be TensorDictBase instance but got "
                 f"{type(tensordict)} instead."
             )
+        if is_dynamo_compiling() or _td_base._PACKED is not None:
+            _refuse_packed_members([tensordict])
         if self.tensordicts:
             batch_size = self.tensordicts[0].batch_size
             device = self.tensordicts[0].device
@@ -6515,6 +6611,8 @@ class LazyStackedTensorDict(TensorDictBase):
                 "Expected new value to be TensorDictBase instance but got "
                 f"{[type(tensordict) for tensordict in tensordict]} instead."
             )
+        if is_dynamo_compiling() or _td_base._PACKED is not None:
+            _refuse_packed_members(tensordict)
         # an empty stack checks the new members against the first one
         td0 = self.tensordicts[0] if self.tensordicts else tensordict[0]
         batch_size = td0.batch_size

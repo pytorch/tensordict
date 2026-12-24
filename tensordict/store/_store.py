@@ -29,6 +29,7 @@ from tensordict.base import (
     _is_leaf_nontensor,
     _is_tensor_collection,
     _normalize_from_dict_args,
+    _refuse_packed,
     _register_tensor_class,
     BEST_ATTEMPT_INPLACE,
     is_tensor_collection,
@@ -1414,6 +1415,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         non_blocking: bool = False,
     ):
         inplace = self._convert_inplace(inplace, key)
+        _refuse_packed(value, "A TensorDictStore")
         if not validated:
             value = self._validate_value(value, check_shape=True, key=key)
         if self.is_locked and not ignore_lock:
@@ -1922,6 +1924,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
             >>> remote.clear_redis()  # doctest: +SKIP
             >>> remote.close()  # doctest: +SKIP
         """
+        _refuse_packed(td, "A TensorDictStore")
         if device is None:
             device = td.device
 

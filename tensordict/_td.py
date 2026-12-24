@@ -26,6 +26,7 @@ from typing import (
 from warnings import warn
 
 import numpy as np
+import tensordict.base as _td_base
 import torch
 from tensordict._archive import _file_size, _memmap_tensor_from_path, _td_method
 from tensordict._base.unsupported import _NoShapeOps
@@ -46,18 +47,21 @@ from tensordict.base import (
     _foreach_copy_compiled,
     _get_eval_frame_callback,
     _has_lazy_stack,
+    _has_packed,
     _holds_its_tensors,
     _in_dense_is_empty,
     _InplaceWriteError,
     _is_accepted_class,
     _is_leaf_nontensor,
     _IS_LEAF_WITHOUT_NODES,
+    _is_packed,
     _is_tensor_collection,
     _key_through_leaf_error,
     _load_metadata,
     _members_hold_leaf,
     _MetaDataTypeError,
     _NESTED_TENSORS_AS_LISTS,
+    _packed_above,
     _raise_if_not_a_tensordict,
     _register_tensor_class,
     _SCALAR_TYPES,
@@ -1242,6 +1246,17 @@ class TensorDict(TensorDictBase):
             if batch_size == self.batch_size:
                 return self
 
+            def is_plain(td):
+                return all(
+                    is_plain(value)
+                    if type(value) is TensorDict
+                    else value.layout is torch.strided and not value.is_nested
+                    if isinstance(value, Tensor)
+                    # its rows do not take part
+                    else _is_packed(type(value))
+                    for value in td.values()
+                )
+
             # we only want to squeeze dimensions lower than the batch dim, and view
             # is the perfect op for this
             def _squeeze(tensor, batch_dims=self.batch_dims, checked=[]):  # noqa: B006
@@ -1261,15 +1276,7 @@ class TensorDict(TensorDictBase):
                 # an entry with a wrong batch size. `checked` is a new list on
                 # each call: once the check passes, the other leaves skip it.
                 if not checked:
-                    if not all(
-                        type(value) is TensorDict
-                        or (
-                            isinstance(value, Tensor)
-                            and value.layout is torch.strided
-                            and not value.is_nested
-                        )
-                        for value in self.values(True)
-                    ):
+                    if not is_plain(self):
                         return tensor.view(*shape)
                     checked.append(True)
                 return tensor.view(())
@@ -1597,6 +1604,8 @@ class TensorDict(TensorDictBase):
                     self._mark_consolidated_stale()
                 return True
             if type(key) is str and (type(value) is TensorDict or type(value) is dict):
+                if _td_base._PACKED is not None:
+                    _td_base._check_packed_write(self, source)
                 self._update_fast_merge(source)
                 return True
         return False
@@ -2190,6 +2199,11 @@ class TensorDict(TensorDictBase):
 
     # Override: stacks into the existing leaf storages (torch.stack(out=)).
     def _stack_onto_(self, list_item: list[CompatibleType], dim: int) -> TensorDict:
+        if _has_packed(self):
+            # update_ checks the numbers of rows before it writes anything
+            joined = torch.stack(list_item, dim)  # a tensordict
+            joined = joined.select(*self.keys(), strict=False)  # ty: ignore[unknown-argument]
+            return self.update_(joined)
         for key in self.keys():
             vals = [item._get_str(key, None) for item in list_item]
             if all(v is None for v in vals):
@@ -2557,6 +2571,8 @@ class TensorDict(TensorDictBase):
                 # refreshed by ``memmap_refresh_``, loads into the tensordict
                 # of a tensorclass.
                 out = out._tensordict
+            if _has_packed(out) and out._members_as_lists() is not None:
+                raise NotImplementedError(_NO_PACKED_MEMBERS)
             result = out
             if out.device is not None:
                 # An unindexed device (e.g. "cuda") matches any index of its type.
@@ -3321,6 +3337,9 @@ class TensorDict(TensorDictBase):
                 leaves = value._copy_of_leaves()
                 written.append((value, leaves))
                 value = leaves
+            elif _is_packed(type(value)):
+                # raises for a file that was put into the rows
+                value._check_in_memory(value.rows)
             source[key] = value
         return self._new_unsafe(
             source=source,
@@ -3605,6 +3624,16 @@ def _view_root(td):
     return td
 
 
+_NO_PACKED_VIEW = (
+    "A sub-tensordict has no view of the rows of a Packed entry: index the tensordict, "
+    "as in td[index]."
+)
+_NO_PACKED_MEMBERS = (
+    "A lazy stack does not join the rows of the Packed entries of its members. Stack the "
+    "members with torch.stack, or call contiguous() on the lazy stack, and use the result."
+)
+
+
 class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
     """A TensorDict that only sees an index of the stored tensors."""
 
@@ -3642,6 +3671,8 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
                 f"Expected source to be a subclass of TensorDictBase, "
                 f"got {type(source)}"
             )
+        if _is_packed(type(source)):
+            raise NotImplementedError(_NO_PACKED_VIEW)
         self._source = source
         idx = (
             (idx,)
@@ -3951,6 +3982,8 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
         return self._source._get_at_str(key, self.idx, default=default, **kwargs)
 
     def _get_tuple(self, key, default, **kwargs):
+        if "rows" in key and _packed_above(self._source, key):
+            raise NotImplementedError(_NO_PACKED_VIEW)
         return self._source._get_at_tuple(key, self.idx, default=default, **kwargs)
 
     # Override: writes the leaves that the view has into its source, in place.
@@ -3993,7 +4026,11 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
             # the key must be a string by now. Let's check if it is present
             if firstkey in keys:
                 target_class = self.entry_class(firstkey)
-                if _is_tensor_collection(target_class):
+                if _is_tensor_collection(target_class) and not (
+                    # a Packed entry is written at the index, as a tensor is
+                    (is_dynamo_compiling() or _td_base._PACKED is not None)
+                    and _packed_above(_view_root(self), (firstkey, "rows"))
+                ):
                     source = self._source
                     target = None
                     if isinstance(source, _SubTensorDict):
@@ -4070,6 +4107,12 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
                 )
         return self
 
+    # Override: raises before it writes a part of a view with a Packed entry.
+    def _apply_nest(self, *args, **kwargs):
+        if _has_packed(self._source):
+            raise NotImplementedError(_NO_PACKED_VIEW)
+        return super()._apply_nest(*args, **kwargs)
+
     # Override: writes into the source at the index of the view.
     def _update_(
         self,
@@ -4111,6 +4154,10 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
             ]
         if isinstance(input_dict, dict):
             input_dict = _flatten_nested_dicts(input_dict)
+        if not is_dynamo_compiling() and _td_base._PACKED is not None:
+            input_dict = _td_base._check_packed_write(
+                self._source, input_dict, idx, keys_to_update=keys_to_update
+            )
         for key, value in input_dict.items():
             key = _unravel_key_to_tuple(key)
             if keys_to_update:
@@ -4242,6 +4289,8 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
     # Delete in 0.17, when in-place writes to read-only storage raise
     # everywhere.
     def _masked_fill_(self, mask: Tensor, value: float | bool) -> Self:
+        if _has_packed(self._source):
+            raise NotImplementedError(_NO_PACKED_VIEW)
         for key, item in self.items():
             self.set_(key, item.masked_fill(expand_as_right(mask, item), value))
         return self
@@ -4386,6 +4435,8 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
     def _create_nested_tuple(self, key):
         if len(key) > 1 and type(self._source) is TensorDict:
             source = self._source._get_str(key[0], None)
+            if _is_packed(type(source)):
+                raise NotImplementedError(_NO_PACKED_VIEW)
             if type(source) is TensorDict and not source.is_locked:
                 _SubTensorDict(source, self.idx)._create_nested_tuple(key[1:])
                 return
@@ -4627,6 +4678,8 @@ class _TensorDictKeysView:
             return (
                 (key, tensordict._get_str(key, NO_DEFAULT)) for key in tensordict.keys()
             )
+        if _is_packed(type(tensordict)):
+            return tensordict._tensordict.items()
         raise NotImplementedError(type(tensordict))
 
     def _keys(self) -> KeysView[str]:

@@ -706,7 +706,7 @@ def append_memmap(
         [0.0, 0.0, 0.0, 2.0, 2.0]
 
     """
-    from tensordict.base import is_tensor_collection
+    from tensordict.base import _refuse_packed, is_tensor_collection
 
     prefix = Path(prefix)
     if not prefix.is_dir():
@@ -719,6 +719,7 @@ def append_memmap(
         raise TypeError(
             f"rows must be a tensordict or a tensorclass, got {type(rows)}."
         )
+    _refuse_packed(rows, "append_memmap", "Save torch.cat([saved, rows]) instead.")
     _finish_killed_append(prefix)
     saved = load_memmap(prefix, allow_pickle=allow_pickle)
     if not saved.batch_dims or not rows.batch_dims:

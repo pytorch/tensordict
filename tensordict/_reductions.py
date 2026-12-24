@@ -32,7 +32,7 @@ def _consolidated_cls(name: str) -> type:
     # Look the tensorclass up among the defined ones, as load_memmap does,
     # rather than import a module that the file names.
     for cls in _td_base._ACCEPTED_CLASSES:
-        if str(cls) == name and _is_tensorclass(cls):
+        if str(cls) == name and (_is_tensorclass(cls) or _td_base._is_packed(cls)):
             return cls
     saved_name = name.removeprefix("<class '").removesuffix("'>")
     raise RuntimeError(
