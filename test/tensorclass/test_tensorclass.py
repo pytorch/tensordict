@@ -10866,6 +10866,31 @@ class TestShadow:
         assert c.names == 0
         assert c.device == 0
 
+    @pytest.mark.parametrize("tensor_only", [False, True])
+    def test_shadow_set_batch_size(self, tensor_only):
+        # #4079: batch_size and names can be set if the class has no such field,
+        # also by the tensordict that holds the object
+        @tensorclass(shadow=True, tensor_only=tensor_only)
+        class Shadow:
+            x: torch.Tensor
+
+        def make():
+            return Shadow(x=torch.zeros(2, 3), batch_size=[])
+
+        value = make()
+        value.batch_size = [2]
+        value.names = ["t"]
+        assert value.batch_size == torch.Size([2])
+        assert value.names == ["t"]
+        for td in (
+            TensorDict(n=make()).auto_batch_size_(batch_dims=1),
+            TensorDict.from_dict({"n": make()}, batch_dims=1),
+            TensorDict(n=make(), batch_size=[2]),
+        ):
+            assert td.batch_size == td["n"].batch_size == torch.Size([2])
+        with pytest.raises(AttributeError, match="has no such field"):
+            value.y = torch.zeros(2)
+
     @set_printoptions(compact=False)
     def test_shadow_repr(self):
         @tensorclass(shadow=True)
