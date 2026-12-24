@@ -1619,6 +1619,32 @@ class TestGeneric:
         check(source.consolidate(filename=path))
         check(TensorDict.from_consolidated(path))
 
+    @pytest.mark.parametrize(
+        "value",
+        [
+            lambda: TensorDict(h=torch.arange(2), w=torch.ones(2), batch_size=[2]),
+            lambda: _LazyStackPoint(x=torch.arange(2.0), batch_size=[2]),
+            lambda: lazy_stack([TensorDict(h=torch.full((2,), n)) for n in (1, 2)]),
+            lambda: NonTensorStack("small", "large"),
+        ],
+        ids=["tensordict", "tensorclass", "lazy_stack", "strings"],
+    )
+    def test_consolidate_entry_named_size(self, value, tmp_path):
+        # #3616: each way back dropped the entry, without an error
+        td = TensorDict(a=torch.ones(2), size=value(), batch_size=[2])
+        td = TensorDict(nested=td, size=value(), batch_size=[2])
+        path = tmp_path / "td.bin"
+        td.consolidate(filename=path)
+        torch.save(td.consolidate(), tmp_path / "td.pt")
+        for result in (
+            pickle.loads(pickle.dumps(td.consolidate())),
+            torch.load(tmp_path / "td.pt", weights_only=False),
+            TensorDict.from_consolidated(path),
+        ):
+            for key in ("size", ("nested", "size")):
+                assert type(result.get(key)) is type(td.get(key))
+            assert (result == td).all()
+
     @staticmethod
     def _quantized_tensor():
         with warnings.catch_warnings():
