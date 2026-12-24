@@ -13363,6 +13363,7 @@ class TestTensorDictParams:
             TensorDictParams(TensorDict(p=params)), pickle.loads(pickle.dumps(params))
             TensorDict.from_module(nn.ModuleList([params]), as_module=True)
             assert params.n.no_convert is False
+            assert TensorDictParams(TensorDict(p=params)).p.no_convert == "skip"
             params.load_state_dict(params.state_dict())
             # a write converts the tensors of a tensorclass
             params["n", "t"] = params["n", "t"]

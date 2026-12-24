@@ -1311,7 +1311,8 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
                         # None converts as False does, but does not warn: the
                         # constructor of self has.
                         out = TensorDictParams(self[item], no_convert=None)
-                        out.no_convert = False
+                        if out.no_convert is None:
+                            out.no_convert = False
                         return out
                     raise e
         else:
