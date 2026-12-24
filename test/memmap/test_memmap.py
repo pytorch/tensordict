@@ -989,8 +989,11 @@ def test_from_tensor_quantized_raises(tmp_path):
     ):
         td.memmap(tmp_path)
     # a quantized tensor with no elements keeps the error of the empty
-    # mapping (#3566)
-    with pytest.raises(ValueError, match="cannot mmap an empty file"):
+    # mapping (#3566), which is an OSError on Windows
+    error, match = ValueError, "cannot mmap an empty file"
+    if os.name == "nt":
+        error, match = OSError, "WinError 87"
+    with pytest.raises(error, match=match):
         MemoryMappedTensor.from_tensor(q_empty)
     assert q.is_quantized
     assert q.dequantize().tolist() == [0.0, 1.0, 2.0, 3.0]
