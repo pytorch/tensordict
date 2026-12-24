@@ -27,6 +27,7 @@ import warnings
 import weakref
 from collections import OrderedDict
 from collections.abc import MutableSequence
+from concurrent.futures import ThreadPoolExecutor
 
 import functorch
 import numpy as np
@@ -1992,6 +1993,42 @@ print("done")
         finally:
             release.set()
             thread.join(10)
+
+    def test_modules_shared_by_threads(self):
+        # Several threads call the same two policies, each with its own
+        # tensordict, as docs/source/thread_safety.rst allows without a lock: the
+        # deterministic one always returns what one thread gets, the other one
+        # samples, and the interaction type is unset at the end (#3622)
+        def policy(default):
+            return ProbabilisticTensorDictSequential(
+                TensorDictModule(nn.Linear(4, 3), in_keys=["obs"], out_keys=["loc"]),
+                ProbabilisticTensorDictModule(
+                    ["loc", "scale"],
+                    ["action"],
+                    distribution_class=Normal,
+                    default_interaction_type=default,
+                    return_log_prob=True,
+                ),
+            )
+
+        greedy, sampling = policy("deterministic"), policy("random")
+        inputs = [
+            TensorDict(obs=torch.randn(5, 4), scale=torch.ones(5, 3)) for _ in range(4)
+        ]
+        expected = [greedy(td.copy()) for td in inputs]
+        start = threading.Barrier(4)
+
+        def call(thread):
+            start.wait(60)
+            for i in range(thread, thread + 40):
+                td = inputs[i % 4]
+                assert (greedy(td.copy()) == expected[i % 4]).all()
+                sample = sampling(td.copy())
+                assert (sample["action"] != sample["loc"]).any()
+
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(call, range(4)))
+        assert interaction_type() is None
 
     def test_sequence_default_type_threads(self):
         # #3622: two sequences that run at the same time in two threads, with
