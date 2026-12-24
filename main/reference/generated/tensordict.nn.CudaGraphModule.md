@@ -16,6 +16,12 @@ See [CUDA graphs](../../compile.html#compile-cudagraphs) for a worked example.
 Without CUDA, the constructor warns, and each call runs the function
 directly.
 
+A copy ([`copy.copy()`](https://docs.python.org/3/library/copy.html#copy.copy), [`copy.deepcopy()`](https://docs.python.org/3/library/copy.html#copy.deepcopy), or a pickle) starts again
+at the first warmup call, and captures its own graph. [`copy.deepcopy()`](https://docs.python.org/3/library/copy.html#copy.deepcopy)
+shares functions, so the copy of a wrapped closure or of a compiled bound
+method still uses the objects of the original. With CUDA, a copy leaves out
+the attributes that hold the captured graph, by name (`graph`, for example).
+
 Warning
 
 `CudaGraphModule` is a prototype feature and its API restrictions are likely to change in the future.
