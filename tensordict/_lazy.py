@@ -810,105 +810,35 @@ def _stack_block(items: list, shape: torch.Size, dim: int, names: list):
     return LazyStackedTensorDict.lazy_stack(items, dim, stack_dim_name=names[0])
 
 
-def _add_wrapped_memory(tensor: Tensor, memory: set) -> None:
-    """Add to ``memory`` the memory of a ``tensor`` that may have no address of its own.
-
-    For a tensor of ``torch.vmap`` or ``torch.func``, that is the memory of the
-    tensor that it wraps, and for a wrapper subclass, such as a DTensor, that of
-    its inner tensors.
-    """
-    while torch._C._functorch.is_functorch_wrapped_tensor(tensor):
-        if torch._C._functorch.is_functionaltensor(tensor):
-            # functionalize gives a view new memory after a write to its base,
-            # but the views of one tensor share its storage object
-            memory.add(tensor.untyped_storage()._cdata)
-            return
-        tensor = torch._C._functorch.get_unwrapped(tensor)
-    flatten = getattr(tensor, "__tensor_flatten__", None)
-    if flatten is not None:
-        try:
-            parts = [getattr(tensor, name) for name in flatten()[0]]
-        except Exception:
-            parts = []
-        # a DTensor also names its device mesh
-        parts = [part for part in parts if isinstance(part, Tensor)]
-        for part in parts:
-            _add_wrapped_memory(part, memory)
-        if parts:
-            return
-    try:
-        ptr = tensor.untyped_storage().data_ptr()
-    except RuntimeError:
-        # A subclass that does not show its inner tensors. All of them count as
-        # one memory, so that the value is copied.
-        ptr = -1
-    if ptr:
-        memory.add(ptr)
-
-
-def _add_exported_memory(tensor: Tensor, memory: set) -> None:
-    # The fake tensors that torch.export traces have no address, but the views
-    # of one tensor share its storage object
-    while torch._C._functorch.is_functorch_wrapped_tensor(tensor):
-        tensor = torch._C._functorch.get_unwrapped(tensor)
-    memory.add(tensor.untyped_storage()._cdata)
-
-
-def _collect_memory(
-    data, memory: set, add_tensor: Callable[[Tensor, set], None] | None = None
-) -> None:
+def _collect_memory(data, memory: set, exporting: bool = False) -> None:
     """Add to ``memory`` the memory that the tensor collection ``data`` reads and writes.
 
     That is the storage of each strided tensor, read through the members of
-    lazy stacks and the containers that hold another tensordict, and the object
-    itself for anything else (non-tensor data, other layouts and backends).
-    Empty storages are left out.
+    lazy stacks, and the object itself for anything else (non-tensor data,
+    other layouts and backends). Empty storages are left out.
 
-    ``add_tensor`` adds the memory of a tensor where it may have no address of
-    its own: under ``torch.vmap``, ``torch.func``, and ``torch.export``.
+    The fake tensors that ``torch.export`` traces have no address, but the views
+    of one tensor share its storage object: ``exporting`` adds that object.
     """
     if isinstance(data, TensorDict):
         for value in data._tensordict.values():
             if isinstance(value, Tensor) and value.layout is torch.strided:
-                if add_tensor is not None:
-                    add_tensor(value, memory)
-                elif type(value) is not Tensor and hasattr(value, "__tensor_flatten__"):
-                    # a wrapper subclass, such as a DTensor
-                    _add_wrapped_memory(value, memory)
+                if exporting:
+                    # torch.vmap and torch.func wrap the tensor that has it
+                    while torch._C._functorch.is_functorch_wrapped_tensor(value):
+                        value = torch._C._functorch.get_unwrapped(value)
+                    ptr = value.untyped_storage()._cdata
                 else:
-                    try:
-                        ptr = value.untyped_storage().data_ptr()
-                    except RuntimeError:
-                        # a tensor of a torch.func transform that has ended
-                        _add_wrapped_memory(value, memory)
-                    else:
-                        if ptr:
-                            memory.add(ptr)
+                    ptr = value.untyped_storage().data_ptr()
+                if ptr:
+                    memory.add(ptr)
             else:
-                _collect_memory(value, memory, add_tensor)
-        return
-    cls = type(data)
-    wrapped_attr = getattr(cls, "_wrapped_attr", None)
-    if wrapped_attr is not None:
-        # a TypedTensorDict
-        _collect_memory(getattr(data, wrapped_attr), memory, add_tensor)
-    elif cls is _SubTensorDict:
-        # all that the view could read, once for all the views of a source
-        source = data._source
-        if id(source) not in memory:
-            memory.add(id(source))
-            _collect_memory(source, memory, add_tensor)
+                _collect_memory(value, memory, exporting)
     elif isinstance(data, LazyStackedTensorDict):
         for td in data.tensordicts:
-            _collect_memory(td, memory, add_tensor)
-    elif _is_tensorclass(cls):
-        if is_non_tensor(data):
-            memory.add(id(data))
-        else:
-            _collect_memory(data._tensordict, memory, add_tensor)
-    elif (params := getattr(data, "_param_td", None)) is not None:
-        # a TensorDictParams
-        _collect_memory(params, memory, add_tensor)
+            _collect_memory(td, memory, exporting)
+    elif is_tensorclass(data) and not is_non_tensor(data):
+        _collect_memory(data._tensordict, memory, exporting)
     else:
         memory.add(id(data))
 
@@ -2718,20 +2648,22 @@ class LazyStackedTensorDict(TensorDictBase):
             # a later piece would be read after an earlier one overwrote it.
             # torch.compile cannot trace the storage of a tensor, so the check
             # is left out of compiled code.
-            if is_compiling():
-                add_tensor = _add_exported_memory
-            elif torch._C._are_functorch_transforms_active():
-                add_tensor = _add_wrapped_memory
-            else:
-                add_tensor = None
-            destination, source = set(), set()
-            # perf: reads of a subclass skip its __torch_function__
-            with torch._C.DisableTorchFunctionSubclass():
+            exporting = is_compiling()
+            destination = set()
+            source = set()
+            try:
                 for member, _, _ in split.parts:
-                    _collect_memory(self.tensordicts[member], destination, add_tensor)
-                _collect_memory(value, source, add_tensor)
-            if not destination.isdisjoint(source):
-                value = value.clone()
+                    _collect_memory(self.tensordicts[member], destination, exporting)
+                _collect_memory(value, source, exporting)
+            except RuntimeError:
+                # The tensors of torch.vmap and torch.func, and wrapper
+                # subclasses such as DTensor, have no address, so any of them
+                # may share memory (#4048). Unlike clone(), this copy keeps the
+                # gradient of a nested TensorDictParams.
+                value = value._fast_apply(torch.clone)
+            else:
+                if not destination.isdisjoint(source):
+                    value = value.clone()
         if split.kind == _MEMBER:
             ((member, member_index, _),) = split.parts
             yield member, member_index, value
