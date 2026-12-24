@@ -563,6 +563,10 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         new value, but :meth:`.parameters` and :meth:`~.buffers` keep
         the old one. Write through the TensorDictParams, or pass
         ``lock=True``.
+        The entries of a tensordict from
+        :meth:`~tensordict.TensorDictBase.load_memmap` stay on its files, so
+        an optimizer step writes to them. Pass ``mode="r"`` to
+        ``load_memmap`` to leave the files as they are.
 
     .. warning:: A TensorDictParams reads its entries from the
         tensordict that it wraps, not from the ``_parameters`` and

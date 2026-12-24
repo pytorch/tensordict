@@ -13334,7 +13334,9 @@ class TestTensorDictParams:
     def test_tensorclass_float_explicit(self, where, kind):
         leaf = kind(torch.zeros(3))
         td, name = self._with_tensorclass(where, leaf)
-        params = TensorDictParams(td)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            params = TensorDictParams(td)
         assert (dict(params.named_parameters()).get(name) is leaf) is (
             kind is nn.Parameter
         )
