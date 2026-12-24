@@ -765,10 +765,15 @@ def _match_stack_dims(
     for key in keys:
         # A lazy stack lists its first member under "0". The leaves of one
         # container share their path: one check is enough.
-        if "0" in key and type(key) is tuple and key[:-1] != checked:
-            checked = key[:-1]
-            if _stack_dims_differ(td, other, checked):
-                return _restack_like(td, other)
+        if "0" in key and type(key) is tuple and (path := key[:-1]) != checked:
+            checked = path
+            node = td
+            for part in path:
+                if type(node) is not _TENSORDICT_TYPE:
+                    if _stack_dims_differ(td, other, path):
+                        return _restack_like(td, other)
+                    break
+                node = node._tensordict[part]
     return other
 
 
@@ -8279,8 +8284,12 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                         return vals, other_val, None
         keys, vals = self._items_list(True, True)
         input_dict_or_td = _match_stack_dims(self, input_dict_or_td, keys)
-        source = dict(zip(*input_dict_or_td._items_list(True, True)))
-        new_keys = [key for key in keys if key in source]
+        source_keys, other_val = input_dict_or_td._items_list(True, True)
+        source = dict(zip(source_keys, other_val))
+        if source_keys == keys:
+            new_keys = keys
+        else:
+            new_keys = [key for key in keys if key in source]
         unmatched = len(new_keys) < min(len(keys), len(source))
         if (
             unmatched
@@ -8315,7 +8324,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     if val is not None:
                         source[key] = val
             new_keys = [key for key in keys if key in source]
-        other_val = [source[key] for key in new_keys]
+        if new_keys is not keys:
+            other_val = [source[key] for key in new_keys]
         if not new_keys:
             return None
         if len(other_val) != len(vals):

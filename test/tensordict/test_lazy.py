@@ -3402,6 +3402,14 @@ class TestLazyStackedTensorDict:
             return stack(values)
         if kind == "stack":
             return lazy_stack([stack(values), stack(values + 1)], 0)
+        if kind.startswith("typed"):
+
+            class TT(TypedTensorDict):
+                x: torch.Tensor
+                y: torch.Tensor
+
+            typed = TT.from_tensordict(stack(values))
+            return typed if kind == "typed" else TensorDict(n=typed)
         if kind == "tensorclass":
 
             class MC(TensorClass):
@@ -3412,7 +3420,9 @@ class TestLazyStackedTensorDict:
         nested = TensorDict(n=stack(values), z=values, batch_size=values.shape)
         return TensorDict(m=nested, batch_size=values.shape[:1])
 
-    @pytest.mark.parametrize("kind", ["root", "nested", "stack", "tensorclass"])
+    @pytest.mark.parametrize(
+        "kind", ["root", "nested", "stack", "tensorclass", "typed", "typed nested"]
+    )
     @pytest.mark.parametrize(
         "shape,dims", [((2, 2), (1, 0)), ((2, 3), (0, 1)), ((2, 3, 2), (2, 0))]
     )
@@ -3441,9 +3451,12 @@ class TestLazyStackedTensorDict:
             "maximum_ clamp_min_ lerp_ addcdiv_ update_ copy_ data="
         ).split(),
     )
-    def test_arithmetic_other_stack_dim(self, op, shape, dims, kind):
+    def test_arithmetic_other_stack_dim(self, op, shape, dims, kind, request):
         # #4075: two lazy stacks along different dims pair their entries, not
         # the first member of one, a column, with that of the other, a row
+        if kind == "typed" and "data=" in request.node.callspec.id:
+            pytest.skip("raises a KeyError, also with the same stack dim")
+
         def make(values, stack_dim):
             return self._stack_of_values(values, stack_dim, kind)
 
@@ -3488,6 +3501,33 @@ class TestLazyStackedTensorDict:
         out = b.add(a, default=torch.tensor(5.0))
         assert (out["k"] == values + 6).all()
         assert (out["x"] == values * 2).all()
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_arithmetic_other_stack_dim_member_key(self, nested):
+        # #4075: a key that both stacks have, but only in some members, is on
+        # a row of one and on a column of the other: it raises, as for ==,
+        # before any write. default="intersection" drops it.
+        def make(values, stack_dim):
+            stack = self._stack_of_values(values, stack_dim, "root")
+            stack.tensordicts[1]["k"] = torch.ones(2)
+            return TensorDict(n=stack, batch_size=[2, 2]) if nested else stack
+
+        values = torch.arange(4.0).view(2, 2)
+        a, b = make(values, 0), make(torch.ones(2, 2), 1)
+        for op in [
+            lambda: a * b,
+            lambda: a.lerp(a, b),
+            lambda: a.add_(b),
+            lambda: a == b,
+        ]:
+            with pytest.raises(KeyError, match="k"):
+                op()
+        out = a.mul(b, default="intersection")
+        if nested:
+            a, out = a["n"], out["n"]
+        assert (a["x"] == values).all()
+        assert (out["x"] == values).all()
+        assert [sorted(td.keys()) for td in out.tensordicts] == [["x", "y"]] * 2
 
     def test_arithmetic_other_stack_dim_grad(self):
         # #4075: the gradients reach the entry that was used

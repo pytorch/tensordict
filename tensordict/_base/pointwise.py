@@ -60,12 +60,13 @@ if TYPE_CHECKING:
 
 
 def _values_by_key(
-    td: TensorCollection, other: TensorCollection, keys: list, *, exact: bool = False
+    td: TensorCollection, other: TensorCollection, keys: list, exact: bool = False
 ) -> list:
     """The tensor leaves of ``other`` under ``keys``, the leaf keys of ``td``, in that order.
 
     Raises ``KeyError`` if ``other`` lacks one of them or, with ``exact``, if
-    it has other keys.
+    it has other keys. With ``exact``, an ``other`` without tensor leaves
+    gives an empty result instead.
     """
     for key in keys:
         # the first member of a lazy stack, or an entry with that name
@@ -73,16 +74,21 @@ def _values_by_key(
             other = _match_stack_dims(td, other, keys)
             break
     other_keys, values = other._items_list(True, True)
-    if other_keys == keys:
+    if other_keys == keys or (exact and not other_keys):
         # same keys in the same order, the common case: no reordering
         return values
-    index = {key: i for i, key in enumerate(other_keys)}
+    return _reorder(values, other_keys, keys, exact)
+
+
+def _reorder(values: list, values_keys: list, keys: list, exact: bool) -> list:
+    """The ``values`` under ``values_keys``, in the order of ``keys``: see ``_values_by_key``."""
+    index = {key: i for i, key in enumerate(values_keys)}
     if any(key not in index for key in keys):
         # name the keys missing on each side, not only the first one
-        _mismatch_keys(keys, other_keys)
-    if exact and len(keys) < len(other_keys):
+        _mismatch_keys(keys, values_keys)
+    if exact and len(keys) < len(values):
         raise KeyError(
-            f"Some keys were not found: {set(keys).symmetric_difference(other_keys)}."
+            f"Some keys were not found: {set(keys).symmetric_difference(values_keys)}."
         )
     return [values[index[key]] for key in keys]
 
