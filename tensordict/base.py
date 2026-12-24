@@ -8267,13 +8267,17 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 if path[:-1] != container:
                     container = path[:-1]
                     names = tuple(filterfalse(str.isdigit, container))
-                    if len(names) == len(container) or container[:-1] == entries:
+                    # the last number is the last part that can be a member index
+                    numbered = container if len(names) < len(container) else ()
+                    while numbered and not numbered[-1].isdigit():
+                        numbered = numbered[:-1]
+                    if not numbered or numbered[:-1] == entries:
                         # also next to an entry whose name is a number
                         stack = None
                     elif stack is None or container[: len(stack)] != stack:
-                        stack, held = _find_stack(self, input_dict_or_td, container)
+                        stack, held = _find_stack(self, input_dict_or_td, numbered)
                         if stack is None:
-                            entries = container[:-1]
+                            entries = numbered[:-1]
                         elif held and leaves is None:
                             leaves = _named_leaves(source)
                 if stack is not None:
