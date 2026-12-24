@@ -1543,8 +1543,14 @@ class TestZarrNonTensor:
         root.create_array("names", shape=(3,), dtype="S3")[:] = old
         td = PersistentTensorDict.from_zarr(path, mode="r+")
         # a value that the column would cut, or whose last NUL it would drop
-        for value in (b"long", b"x\x00", _BytesSubclass(b"long")):
-            with pytest.raises(TypeError, match="Cannot write a value of type"):
+        for value, cut in (
+            (b"long", "lon"),
+            (b"x\x00", "x"),
+            (_BytesSubclass(b"long"), "lon"),
+        ):
+            with pytest.raises(
+                TypeError, match=f"which would store b'{cut}'. To replace"
+            ):
                 if idx is None:
                     td.set_("names", value)
                 else:
@@ -1574,6 +1580,41 @@ class TestZarrNonTensor:
             assert td["flags"].tolist() == [bool(value)] * 3
         td.close()
 
+    # #3851: zarr writes at a mask and a list of ints, where numpy raises
+    @pytest.mark.parametrize("dtype", [str, "U3", "S3", bool])
+    def test_set_at_foreign_column_other_value_mask_list(self, tmp_path, dtype):
+        path = tmp_path / "foreign.zarr"
+        root = zarr.open_group(str(path), mode="w")
+        column = root.create_array("names", shape=(3, 2), dtype=dtype)
+        column[:] = np.ones((3, 2), dtype="U3" if dtype is str else dtype)
+        old = column[:].tolist()
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        idx = (np.array([True, False, True]), [0, 1])
+        with pytest.raises(TypeError, match="Cannot write a value of type NoneType"):
+            td.set_at_("names", None, idx)
+        assert column[:].tolist() == old
+        td.close()
+
+    # #3851: a column of records got an object repr in a string field, and True
+    # in a bool field
+    @pytest.mark.parametrize("field", ["U3", "S3", "?"])
+    @pytest.mark.parametrize("idx", [None, 0])
+    def test_set_foreign_record_column(self, tmp_path, field, idx):
+        path = tmp_path / "foreign.zarr"
+        root = zarr.open_group(str(path), mode="w")
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "The data type")  # not in zarr v3's spec
+            column = root.create_array("rows", shape=(2,), dtype=[("a", field)])
+        old = column[:].tolist()
+        td = PersistentTensorDict.from_zarr(path, mode="r+")
+        with pytest.raises(TypeError, match="Cannot write a value of type NoneType"):
+            if idx is None:
+                td.set_("rows", None)
+            else:
+                td.set_at_("rows", None, idx)
+        assert column[:].tolist() == old
+        td.close()
+
     # #3851: an empty selection takes any value and writes nothing, as before
     @pytest.mark.parametrize("dtype", [str, "U3", "S3", bool])
     def test_set_at_foreign_column_other_value_empty(self, tmp_path, dtype):
@@ -1590,6 +1631,9 @@ class TestZarrNonTensor:
                 # an index that is out of bounds raises for the index
                 with pytest.raises(IndexError):
                     td.set_at_("names", value, 7)
+                # so does one that is empty for numpy and that zarr refuses
+                with pytest.raises(IndexError):
+                    td.set_at_("names", value, [])
         td.close()
         reopened = zarr.open_group(str(path), mode="r", use_consolidated=False)
         assert reopened["names"][:].tolist() == old

@@ -1343,7 +1343,7 @@ class _ZarrBackend(_PersistentBackend):
                 value = data
         if (
             isinstance(value, _ZarrNonTensorPayload)
-            and (dtype := self.node_dtype(node)).kind in ("b", "S", "T", "U", "O")
+            and (dtype := self.node_dtype(node)).kind in ("b", "S", "T", "U", "O", "V")
             and self._non_tensor_marker(node) is None
             and not node.read_only
         ):
@@ -1352,11 +1352,6 @@ class _ZarrBackend(_PersistentBackend):
             raw_value = (
                 json.loads(value.payload) if value.encoding == "json" else value.raw
             )
-            try:
-                empty = 0 in np.broadcast_to(False, node.shape)[idx].shape
-            except IndexError:
-                # the write below raises for the index
-                empty = True
             if (dtype.kind == "b" and isinstance(raw_value, (bool, np.bool_))) or (
                 dtype.kind == "S"
                 and isinstance(raw_value, bytes)
@@ -1364,15 +1359,34 @@ class _ZarrBackend(_PersistentBackend):
                 and np.array(raw_value, dtype=dtype).item() == raw_value
             ):
                 value = raw_value
-            elif not empty:
-                kind = type(raw_value).__name__
-                if isinstance(raw_value, np.ndarray):
-                    kind = f"{kind} ({raw_value.dtype})"
-                raise TypeError(
-                    f"Cannot write a value of type {kind} in place into the zarr "
-                    f"array {node.name!r} of dtype {dtype}. Set the entry with "
-                    "inplace=False instead."
-                )
+            else:
+                try:
+                    size = np.broadcast_to(False, node.shape)[idx].size
+                except IndexError:
+                    size = 0
+                if not size:
+                    # zarr selects elements with some indices that numpy
+                    # refuses, such as a mask and a list, or calls empty
+                    try:
+                        size = np.size(node[idx])
+                    except (TypeError, IndexError, ValueError):
+                        pass
+                if size:
+                    kind = type(raw_value).__name__
+                    if isinstance(raw_value, np.ndarray):
+                        kind = f"{kind} ({raw_value.dtype})"
+                    cut = ""
+                    if dtype.kind == "S" and isinstance(raw_value, bytes):
+                        cut = np.array(raw_value, dtype=dtype).item()
+                        cut = f", which would store {cut!r}"
+                    raise TypeError(
+                        f"Cannot write a value of type {kind} in place into the "
+                        f"zarr array {node.name!r} of dtype {dtype}{cut}. To replace "
+                        "the whole entry, set it with inplace=False."
+                    )
+                # nothing is selected: the write below stores nothing, or
+                # raises for the index
+                value = np.zeros((), dtype=dtype)
         shape = self._check_fits(node, idx, value)
         if strings is not None:
             # zarr writes the str() of an array of shape (1,) into a single
