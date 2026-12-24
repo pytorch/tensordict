@@ -868,9 +868,11 @@ def _non_tensor_entries(sample, log_probs: dict) -> dict | None:
     kept = {}
     for key, value in entries.items():
         cls = type(value)
+        if cls is Tensor:
+            continue
         if cls is NonTensorData or cls is NonTensorStack:
             kept[key] = value
-        elif cls is not Tensor and not (cls is TensorDict and _is_plain_tree(value)):
+        elif cls is not TensorDict or not _is_plain_tree(value):
             return None
     # without other entries, empty() copies the non-tensor data
     return kept if len(kept) < len(entries) else None
