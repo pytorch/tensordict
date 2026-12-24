@@ -879,12 +879,9 @@ def _non_tensor_entries(sample, log_probs: dict) -> dict | None:
 
 
 def _is_plain_tree(td: TensorDict) -> bool:
-    """Whether ``td`` holds only plain tensors and nested tensordicts of the same kind, none of them empty."""
-    entries = td._tensordict
-    for value in entries.values():
+    """Whether ``td`` holds only plain tensors and nested tensordicts of the same kind."""
+    for value in td._tensordict.values():
         cls = type(value)
         if cls is not Tensor and not (cls is TensorDict and _is_plain_tree(value)):
             return False
-    # empty() does not copy a nested tensordict without tensors, so
-    # filter_empty_() removes the empty tensordicts in it from the sample, too
-    return bool(entries)
+    return True
