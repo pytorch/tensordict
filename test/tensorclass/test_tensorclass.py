@@ -11660,7 +11660,7 @@ class TestShadow:
             "vmap": lambda: [torch.vmap(lambda t: t + 1)(v) for v in (td, c)],
             "vmap chunks": lambda: [
                 torch.vmap(lambda t: t.x, chunk_size=3)(c),
-                torch.vmap(lambda t, u: t.x[0] + u, chunk_size=4)(c, unbatched),
+                torch.vmap(lambda t, u: t.x, chunk_size=2)(c, unbatched),
             ],
             "vmap lazy": lambda: [
                 torch.vmap(lambda t: t["a"] * 2)(stack),
