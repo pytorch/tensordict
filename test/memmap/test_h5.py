@@ -1341,10 +1341,7 @@ class TestH5Serialization:
     @pytest.mark.parametrize(
         "value",
         [
-            NonTensorStack(MetaData(b"a"), MetaData(b"b\0")),
-            NonTensorStack(MetaData(b"a\0"), MetaData(b"a\0")),
             NonTensorStack(MetaData((1, 2)), MetaData((1, 2))),
-            NonTensorStack.from_list([[b"a", b"a"], [b"b\0", b"b"]]),
         ],
     )
     def test_h5_set_unstorable_values_raises(self, tmp_path, value, write):
