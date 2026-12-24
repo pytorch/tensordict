@@ -233,9 +233,10 @@ def _copy_without_tensors(value):
             device=value.device,
             names=value._maybe_names(),
         )
-    if is_compiling():
+    if is_compiling() or torch._C._functorch.maybe_current_level() is not None:
         # A compiled copy of a subclass is a TensorDict, and one of a
-        # tensorclass runs __post_init__ again: keep the entry.
+        # tensorclass runs __post_init__ again. Under vmap, a copy of a lazy
+        # stack has the batch dim twice. Keep the entry.
         return value
     if value._reads_return_copies:
         # a copy would share the file
