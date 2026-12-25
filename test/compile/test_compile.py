@@ -5381,6 +5381,22 @@ class TestExport:
         ep = torch.export.export(Mod(), (x,), strict=True)
         torch.testing.assert_close(ep.module()(x), Mod()(x), rtol=0, atol=0)
 
+    @pytest.mark.parametrize("n", [1, 2])
+    def test_export_lazy_inplace_op_larger_batch(self, n):
+        # #4178: as test_lazy_inplace_op_larger_batch_compiles, with rows whose
+        # size depends on the data, which the check for the warning can't read
+        class Mod(torch.nn.Module):
+            def forward(self, x, other):
+                row = x[x > 0]
+                stack = lazy_stack([TensorDict(a=row * i) for i in range(3)])
+                return stack.add_(other)["a"]
+
+        args = (torch.tensor([1.0, -1.0, 2.0]), torch.ones(n, 3))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            ep = torch.export.export(Mod(), args, strict=False)
+        assert ep.module()(*args).tolist() == [[[1, 1], [2, 3], [3, 5]]] * n
+
     def test_export_lazy_stack_write_other_rows(self):
         # #4009: a value that shares no memory with the stack is not copied, so
         # that an entry that is new in the stack still shares memory with it

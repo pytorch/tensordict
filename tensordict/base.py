@@ -4256,7 +4256,7 @@ def _write_back_inplace(method: Callable) -> Callable:
                 )
         if (
             result is not self
-            and not is_dynamo_compiling()
+            and not is_compiling()
             and result.batch_size != self.batch_size
             and _keeps_old_values(self, result)
             # a TypedTensorDict calls the method of the lazy stack: warn once
