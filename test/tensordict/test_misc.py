@@ -279,6 +279,22 @@ class TestPointwiseOps:
         td = td0.add(td1, default=torch.zeros(()))
         assert td["non_tensor"] == "a string"
 
+    @pytest.mark.parametrize("locked", [True, False])
+    @pytest.mark.parametrize(
+        "op, expected", [("add", 5), ("sub", -1), ("mul", 6), ("div", 2 / 3)]
+    )
+    def test_pointwise_default_extra_keys(self, locked, op, expected):
+        td = TensorDict(n={"a": 1.0})
+        other = TensorDict(b=3.0, n={"a": 3.0, "b": 3.0})
+        if locked:
+            td.lock_()
+
+        result = getattr(td, op)(other, default=torch.tensor(2.0))
+        assert td.is_locked is locked and "b" not in td
+        assert result.is_locked is locked
+        assert result["n"].is_locked is locked
+        assert result["b"] == result["n", "b"] == expected
+
     def test_sub_default(self):
         # Create two tds with different key sets
         td0 = TensorDict(a=1, b=1, c=1)

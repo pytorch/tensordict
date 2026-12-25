@@ -215,12 +215,15 @@ class _PointwiseOps:
             named=True,
             nested_keys=True,
             is_leaf=_NESTED_TENSORS_AS_LISTS,
-            propagate_lock=True,
+            propagate_lock=False,
             filter_empty=True,
             default=None,
         )
         if items:
             result.update(items)
+        # Only lock the result once it also has the keys unique to the other operand.
+        if self.is_locked and result is not None:
+            result.lock_()
         return result
 
     def _unary_foreach(self, op: str) -> Self:
