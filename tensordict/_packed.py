@@ -636,7 +636,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             tensor([10., 20., 20., 20.])
         """
         _check_tensor(x, "one value per element")
-        segments = self._checked_segments()
+        segments = self._segments
         ndim = len(segments.shape)
         if x.shape[:ndim] != segments.shape:
             raise ValueError(
@@ -689,7 +689,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
         if reduce not in ("sum", "mean", "max", "min"):
             raise ValueError(f"reduce must be sum, mean, max or min, got {reduce!r}.")
         _check_tensor(x, "one value per row, such as a field of the rows")
-        segments = self._checked_segments()
+        segments = self._segments
         if x.shape[:1] != (segments.n,):
             raise ValueError(
                 f"Expected {segments.n} rows, got a tensor of shape {list(x.shape)}."
