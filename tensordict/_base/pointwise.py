@@ -55,7 +55,9 @@ from tensordict.base import (
 from tensordict.utils import (
     _expand_as_right_by_shape,
     _foreach,
+    _is_non_tensor,
     _is_unbatched,
+    _LOCK_ERROR,
     _maybe_correct_neg_dim,
     _mismatch_keys,
     _unravel_key_to_tuple,
@@ -123,16 +125,96 @@ def _add_items(result: TensorDictBase, items: dict, other: Any) -> None:
     if not _has_packed(other):
         result.update(items)
         return
-    if _has_lazy_stack(result) or _has_lazy_stack(other):
-        # the leaves of a lazy stack do not pair with those of a dense entry
-        raise NotImplementedError(
-            "With default=, a batch with lazy stacks cannot take an entry that only "
-            "the other one has, if that one holds Packed entries. Call contiguous() "
-            "on both batches first."
-        )
     for key, value in items.items():
         _add_packed_above(result, other, key)
         result.update({key: value})
+
+
+def _key_without_index(td: TensorCollection, key: NestedKey) -> tuple[str, ...]:
+    """The ``key`` of a leaf from ``td._items_list(True, True)``, without the indices of the members of lazy stacks."""
+    *path, leaf = _unravel_key_to_tuple(key)
+    names = []
+    for i, name in enumerate(path):
+        td = _unwrap(td)
+        if isinstance(td, torch.nn.Module):
+            # a TensorDictParams lists the lazy stacks in it whole
+            return (*names, *path[i:], leaf)
+        members = td._members_as_lists()
+        if members is None:
+            names.append(name)
+            td = td._get_str(name, NO_DEFAULT)
+        else:
+            td = members[int(name)]
+    return (*names, leaf)
+
+
+def _meets_lazy_stack(td: TensorCollection, paths: set[tuple[str, ...]]) -> bool:
+    """Whether one of ``paths`` leads to or through a lazy stack in ``td``, up to where ``td`` has it."""
+    dense = _td_base._TENSORDICT_TYPE
+    for path in paths:
+        node = td
+        for name in (*path, None):
+            if type(node) is not dense:
+                if not _is_tensor_collection(type(node)):
+                    break
+                node = _unwrap(node)
+                if isinstance(node, torch.nn.Module):
+                    # a TensorDictParams lists the lazy stacks in it whole
+                    break
+                if node._members_as_lists() is not None:
+                    return True
+                if node._reads_return_copies:
+                    # a file cannot hold a lazy stack: read none of its data
+                    break
+            if name is not None:
+                node = node._get_str(name, None)
+    return False
+
+
+def _check_stacks_pair(
+    td: TensorCollection, keys: dict, other: TensorCollection, new_keys: list
+) -> None:
+    """Raises a ``RuntimeError`` if a leaf that only ``other`` lists is in a lazy stack there, or in one of ``td``.
+
+    Its key, such as ``("0", "a")`` next to ``"a"``, does not pair (#4164).
+    """
+    for key in new_keys:
+        # digits sort before letters: only a key like ("0", "a") needs a closer look
+        if type(key) is tuple and min(key) < ":":
+            break
+    else:
+        return
+    extra = [key for key in new_keys if key not in keys]
+    # one lookup for all the leaves of a node: a module can have a name such as "0"
+    paths = {key[:-1] if type(key) is tuple else () for key in extra}
+    if not (_meets_lazy_stack(td, paths) or _meets_lazy_stack(other, paths)):
+        return
+    held = {_key_without_index(td, key) for key in keys}
+    for key in sorted(extra, key=str):
+        name = _key_without_index(other, key)
+        if name in held or name != _unravel_key_to_tuple(key):
+            raise RuntimeError(
+                f"Cannot pair the entry {(name if name[1:] else name[0])!r} with "
+                "default=: it is in a lazy stack in only one of the operands, or only "
+                "in the lazy stack of other. Call to_tensordict() on both operands "
+                "first or, to keep an entry that only some members of a stack hold, "
+                "call the method on each pair of members."
+            )
+
+
+def _meets_another_entry(td: TensorCollection, key: NestedKey) -> bool:
+    """Whether the new entry ``key`` meets one of another kind in ``td``, or no field of a tensorclass: one of them would be lost."""
+    for name in _unravel_key_to_tuple(key):
+        if (
+            not _is_tensor_collection(type(td))
+            or _is_non_tensor(type(td))
+            or (is_tensorclass(td) and name not in td.__expected_keys__)
+        ):
+            return True
+        td = td._get_str(name, None)
+        if td is None:
+            return False
+    return True
 
 
 def _pair_with_default(
@@ -153,6 +235,20 @@ def _pair_with_default(
         other_val = _default_for_leaves(td, keys, vals, default, keep_batch=True)
     elif default is not None:
         as_dict = dict(zip(keys, vals))
+        # without keys, the op continues in _op_without_tensors()
+        if 0 < len(keys) < len(new_keys) and isinstance(default, Tensor):
+            # still an error where the result can be wrong
+            if td.is_locked and (
+                _has_lazy_stack(td)
+                or _has_lazy_stack(other)
+                or any(
+                    _meets_another_entry(td, key)
+                    for key in new_keys
+                    if key not in as_dict
+                )
+            ):
+                raise RuntimeError(_LOCK_ERROR)
+            _check_stacks_pair(td, as_dict, other, new_keys)
         vals = [as_dict.get(key, default) for key in new_keys]
         keys = new_keys
     return keys, vals, other_val
@@ -287,17 +383,18 @@ class _PointwiseOps:
             named=True,
             nested_keys=True,
             is_leaf=_NESTED_TENSORS_AS_LISTS,
-            propagate_lock=True,
+            propagate_lock=False,
             filter_empty=True,
             default=None,
         )
         # not is_empty(), which is True for a lazy stack whose members share no key
         if result is None and not self._items_list(True, True)[0]:
             # self has no entry: an empty tensordict, as td * 2 gives for one
-            result = self._fast_apply(lambda x: None, propagate_lock=True)
+            result = self._fast_apply(lambda x: None, propagate_lock=False)
         if items:
             _add_items(result, items, other)
-        return result
+        # last: update() adds keys
+        return result.lock_() if self.is_locked and result is not None else result
 
     def _op_without_tensors(
         self, op: str, other: Any, default: Any, alpha: float | None = None
@@ -343,9 +440,10 @@ class _PointwiseOps:
             result = self.empty()
         # A lazy stack goes in whole: items has the index of each member.
         if _has_lazy_stack(tree):
-            return result.update(tree)
-        _add_items(result, items, other)
-        return result
+            result.update(tree)
+        else:
+            _add_items(result, items, other)
+        return result.lock_() if self.is_locked else result
 
     def _unary_foreach(self, op: str) -> Self:
         """Returns a new tensordict with the unary op ``op`` (``"abs"``, ``"exp"``...) applied to every leaf by ``_foreach``, or a copy of ``self`` if it has no leaves."""
