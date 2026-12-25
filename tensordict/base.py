@@ -11749,10 +11749,17 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # makes, without its scans for unbatched tensors: every leaf here
             # is an exact Tensor.
             other = -0.0 if all_float else 0
-            if torch._C._are_functorch_transforms_active():
-                clones = [leaf.add(other) for leaf in leaves]
-            else:
-                clones = torch._foreach_add(leaves, other)
+            try:
+                if torch._C._are_functorch_transforms_active():
+                    clones = [leaf.add(other) for leaf in leaves]
+                else:
+                    clones = torch._foreach_add(leaves, other)
+            except torch.OutOfMemoryError:
+                raise
+            except RuntimeError:
+                # torch has no such add for a nested, sparse, quantized, or
+                # MKL-DNN leaf (#4149). A test per leaf would slow each clone.
+                clones = [leaf.clone() for leaf in leaves]
             foreach_vals = dict(_zip_strict(foreach_vals.keys(), clones))
         if iter_vals:
             iter_vals = dict(
