@@ -117,7 +117,7 @@ def _default_for_leaves(
     return parts
 
 
-def _like(td: TensorDictBase, items: dict) -> TensorDictBase:
+def _like(td: TensorDictBase, items: dict) -> TensorDictBase | None:
     """The leaves ``items``, by their keys in ``td``, in nested tensordicts of the types and batch sizes of ``td``."""
     return td._fast_apply(
         lambda name, val: items.get(name),
