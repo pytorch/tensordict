@@ -4818,14 +4818,17 @@ class TestCompile:
         def make(counts, value):
             rows = TensorDict(x=torch.full([6], value), batch_size=[6])
             entries = {"a": Packed(rows, counts=counts), "y": torch.full([3], value)}
-            return TensorDict(n=TensorDict(entries, batch_size=[3]), batch_size=[3])
+            td = TensorDict(entries, batch_size=[3])
+            return td.set("n", td.clone())
 
         for method in (TensorDict.update, TensorDict.update_):
             compiled = torch.compile(method, fullgraph=True, backend="eager")
             for counts in ([1, 2, 3], [3, 2, 1]):
-                td, value = make([1, 2, 3], 0.0), make(counts, 1.0)
-                out = compiled(td, value, keys_to_update=[("n", "y")])["n"]
-                assert out["y"].sum() == 3 and out["a", "rows", "x"].sum() == 0
+                for key in ("y", ("n", "y")):
+                    td, value = make([1, 2, 3], 0.0), make(counts, 1.0)
+                    compiled(td, value, keys_to_update=[key])
+                    written = {k for k, x in td.items(True, True) if x.sum() > 0}
+                    assert written == {key}
 
     def test_first_entry_of_the_process(self, monkeypatch):
         monkeypatch.setattr(td_base, "_PACKED", None)

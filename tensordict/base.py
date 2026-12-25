@@ -1627,15 +1627,6 @@ def _holds_packed(td: Any, firsts: Sequence[tuple[str]] | None = None) -> bool:
     return False
 
 
-def _firsts(keys_to_update: Sequence[NestedKey] | None) -> list[tuple[str]] | None:
-    """The ``firsts`` with which ``_holds_packed`` looks at a value that is written at ``keys_to_update``, for compiled code: it must not guard on the other entries."""
-    if keys_to_update is None or not is_dynamo_compiling():
-        return None
-    firsts = [_unravel_key_to_tuple(key)[:1] for key in keys_to_update]
-    # what is not a key unravels to (), which selects every entry
-    return None if () in firsts else firsts
-
-
 def _has_packed(td: Any) -> bool:
     """``_holds_packed``, behind the test that a process without such an entry pays."""
     return _PACKED is not None and _holds_packed(td)
@@ -1655,7 +1646,11 @@ def _check_packed_write(
     lazy stack does not join the rows of its members, so a dense ``td`` takes a
     dense copy of it.
     """
-    if _holds_packed(value, _firsts(keys_to_update)):
+    firsts = None
+    if keys_to_update is not None and is_dynamo_compiling():
+        # do not guard on the entries that are not written
+        firsts = [_unravel_key_to_tuple(key)[:1] for key in keys_to_update]
+    if _holds_packed(value, firsts):
         if not (isinstance(value, dict) or _is_tensor_collection(type(value))):
             value = dict(value)  # another mapping
         if _unwrap(td)._members_as_lists() is None:
@@ -8555,8 +8550,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             keys_to_update = [_unravel_key_to_tuple(key) for key in keys_to_update]
             if (
                 _PACKED is not None
-                and () not in keys_to_update
-                and _holds_packed(input_dict_or_td, _firsts(keys_to_update))
+                and () not in keys_to_update  # what is not a key selects all
+                and _holds_packed(input_dict_or_td)
             ):
                 # the walk of _update_ with keys would compare the counts of the
                 # Packed entries that no key selects
