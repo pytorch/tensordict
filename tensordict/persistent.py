@@ -273,13 +273,7 @@ class _PersistentBackend:
 
     def non_tensor_stack_shape(self, node):
         """The shape of the NonTensorStack that ``node`` holds, or ``None`` if it holds no stack."""
-        try:
-            shape = node.attrs.get(_STACK_ATTR)
-        except UnicodeDecodeError:
-            # #4116: from h5py, for a missing attribute
-            if _STACK_ATTR in node.attrs:
-                raise
-            return None
+        shape = node.attrs.get(_STACK_ATTR)
         return None if shape is None else torch.Size(shape)
 
     def wrote_non_tensor(self, node) -> bool:
@@ -574,7 +568,7 @@ class _H5Backend(_PersistentBackend):
 
     def read_non_tensor(self, node):
         value = node[()]
-        if isinstance(value, bytes) and _H5_STR_ATTR in node.attrs:
+        if isinstance(value, bytes) and self._has_attr(node, _H5_STR_ATTR):
             warnings.warn(
                 f"The h5 backend of PersistentTensorDict reads the string "
                 f"{node.name!r}, which tensordict wrote, as bytes. Starting with "
@@ -859,7 +853,11 @@ class _H5Backend(_PersistentBackend):
         except (ValueError, OSError) as err:
             if "name already exists" in str(err):
                 return False
-            if isinstance(err, ValueError) and not replaced and key in file:
+            if (
+                type(err) in (ValueError, UnicodeDecodeError)
+                and not replaced
+                and key in file
+            ):
                 # #4116: the text can be garbled. Ask again: any other error
                 # must not replace the entry. If h5py made the array and then
                 # failed to write its data, this says that the name exists too:
