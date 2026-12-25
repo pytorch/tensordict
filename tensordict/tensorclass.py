@@ -3621,6 +3621,9 @@ def _holds_loaded(td, loaded) -> bool:
     A saved lazy stack is loaded into the rows of ``td`` along its dim, which
     are new tensordicts if ``td`` does not hold them.
     """
+    non_tensor = is_non_tensor(td), is_non_tensor(loaded)
+    if not any(non_tensor):
+        td, loaded = _td_base._unwrap(td), _td_base._unwrap(loaded)
     if td is loaded:
         return True
     if not is_tensor_collection(td) or not is_tensor_collection(loaded):
@@ -3630,12 +3633,10 @@ def _holds_loaded(td, loaded) -> bool:
         return td.batch_size[dim : dim + 1] == (len(rows),) and all(
             map(_holds_loaded, td.unbind(dim), rows)
         )
-    if is_non_tensor(td) or is_non_tensor(loaded):
-        return is_non_tensor(td) and _check_equal(td.tolist(), loaded.tolist())
-    td, loaded = _td_base._unwrap(td), _td_base._unwrap(loaded)
-    return td is loaded or (
-        set(td.keys()) == set(loaded.keys())
-        and all(_holds_loaded(td._get_str(k, None), x) for k, x in loaded.items())
+    if any(non_tensor):
+        return all(non_tensor) and _check_equal(td.tolist(), loaded.tolist())
+    return set(td.keys()) == set(loaded.keys()) and all(
+        _holds_loaded(td._get_str(k, None), x) for k, x in loaded.items()
     )
 
 

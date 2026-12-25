@@ -2449,6 +2449,10 @@ class TestLoadMemmapInplaceStack:
         saved.save(path)
         assert td.load_memmap_(path) is td
         assert (td == 1).all()
+        if kind == "tensorclass":
+            td = _stack_4128(value=0.0)
+            td.load_memmap_(path)
+            assert (td == 1).all()
 
     @pytest.mark.parametrize(
         "saved, td",
