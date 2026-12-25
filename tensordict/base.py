@@ -6835,8 +6835,14 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             return False
         if self._has_names() and name in self.names:
             return True
+        members = self._members_as_lists()
+        if members is not None and _has_packed(self):
+            # a lazy stack cannot read its Packed entries
+            return any(td._check_dim_name(name) for td in members)
         for key in self.keys():
-            if _is_tensor_collection(self.entry_class(key)):
+            cls = self.entry_class(key)
+            # the rows of a Packed entry have the names of their own dims
+            if _is_tensor_collection(cls) and not _is_packed(cls):
                 if self._get_str(key, NO_DEFAULT)._check_dim_name(name):
                     return True
         else:

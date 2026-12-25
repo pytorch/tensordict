@@ -3681,9 +3681,11 @@ def _holds_loaded(td, loaded) -> bool:
             map(_holds_loaded, td.unbind(dim), rows)
         )
     if any(non_tensor):
+        if not all(non_tensor):
+            return False
         old, new = td.tolist(), loaded.tolist()
         has_json = _is_json_serializable(old), _is_json_serializable(new)
-        return all(non_tensor) and (
+        return (
             _check_equal(old, new)
             # a tuple is saved as a list, and NaN does not equal itself: compare
             # the JSON forms. Two values without one can't be told apart.

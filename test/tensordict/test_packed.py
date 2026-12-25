@@ -4085,6 +4085,11 @@ class TestSaveLoad:
                 with pytest.raises(RuntimeError):
                     td.load_memmap_(tmp_path / "td")
                 assert tensordict.assert_close(td["a"], before)
+        # a lazy stack over a string
+        samples = [TensorDict(a=TensorDict(b=make([n]))) for n in (1, 2)]
+        lazy_stack(samples).memmap(tmp_path / "stack")
+        with pytest.raises(RuntimeError, match="can't be loaded in place"):
+            TensorDict(a="text", batch_size=[2]).load_memmap_(tmp_path / "stack")
 
     def test_read_only_load(self, tmp_path):
         saved = Packed(_atoms(3), counts=[1, 2])
@@ -4632,6 +4637,22 @@ class TestLazyStack:
                 assert out.names == torch.stack([batch, batch], dim).names
         nested = TensorDict(g=lazy, batch_size=lazy.batch_size)
         _assert_batch(nested.contiguous()["g"], samples, want)
+
+    # A dim of the rows can have the name of a dim of the batch
+    @pytest.mark.parametrize("rows_name", ["atom", "a"])
+    def test_names(self, rows_name):
+        def make(wrap=lambda td: td):
+            rows = TensorDict(x=torch.arange(3), batch_size=[3], names=[rows_name])
+            td = TensorDict(atoms=Packed(rows, counts=[1, 2]), batch_size=[2])
+            return lazy_stack([wrap(td.clone()) for _ in range(2)])
+
+        def nest(td):
+            return TensorDict(g=lazy_stack(list(td.unbind(0))), batch_size=[2])
+
+        for stack in (make(), lazy_stack([make(), make()]), make(nest)):
+            names = ["a", "b", "c"][: stack.batch_dims]
+            stack.names = names
+            assert stack.names == stack.clone().names == stack.densify().names == names
 
     def test_keys(self):
         samples = _samples("tensordict")
