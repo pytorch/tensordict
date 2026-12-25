@@ -3989,52 +3989,48 @@ def test_inplace_clamp_tensor_nested_wrapper(tmp_path, layout, method):
 @pytest.mark.parametrize(
     "layout",
     [
-        lambda td: td,
-        lambda td: TensorDict(m=td, batch_size=[3]),
         lambda td: TensorDict(m=_NestedData._from_tensordict(td), batch_size=[3]),
         lambda td: _TypedNested._wrap_td(td),
         lambda td: TensorDict(m=_TypedNested._wrap_td(td), batch_size=[3]),
         lambda td: TensorDict(m=lazy_stack([_NestedData._from_tensordict(td)])),
     ],
-    ids=["td", "nested", "tensorclass", "typed", "nested-typed", "lazy-tensorclass"],
+    ids=["tensorclass", "typed", "nested-typed", "lazy-tensorclass"],
 )
-def test_update_leaves_out_nested_file(tmp_path, layout):
-    # #4117: update_ neither reads nor writes a nested file for which its input
-    # has nothing: the file can be closed, and a read-only one gives no warning
+def test_update_nothing_for_file_in_wrapper(tmp_path, layout):
+    # #4117: update_ doesn't write a file in a tensorclass or a TypedTensorDict
+    # if its input has nothing for the file: a read-only one gives no warning
     td = TensorDict(x=torch.zeros(3), batch_size=[3])
     PersistentTensorDict.from_dict(td, filename=tmp_path / "file.h5").close()
-    for mode in ("r", "r+"):
-        file = PersistentTensorDict.from_h5(tmp_path / "file.h5", mode=mode)
-        data = layout(TensorDict(a=torch.zeros(3), n=file, batch_size=[3]))
-        source = data.to_tensordict().apply(lambda x: x * 0 + 5)
-        path = next(key for key in source.keys(True, True) if key[-1] == "a")
-        without = source.exclude((*path[:-1], "n"))
-        empty = source.clone()
-        del empty[(*path[:-1], "n")]["x"]
-        inputs = [without, without * 2, (empty * 3).to_dict()]
-        if data.batch_dims:
-            inputs.append(lazy_stack(list((without * 4).unbind(0))))
-        # an entry for the file writes it
-        if mode == "r":
-            with pytest.warns(FutureWarning, match="leaves the file unchanged"):
-                data.update_(source)
-        else:
-            data.update_(source)
-        assert (file["x"] == (0 if mode == "r" else 5)).all()
-        file.close()
-        for i, value in enumerate(inputs, 1):
-            assert data.update_(value) is data
-            assert (data[path] == 5 * i).all()
-        # a name that data lacks still raises
-        with pytest.raises(KeyError, match="The key zz was not found in the dest"):
-            data.update_({"zz": torch.ones(3)})
+    file = PersistentTensorDict.from_h5(tmp_path / "file.h5")
+    data = layout(TensorDict(a=torch.zeros(3), n=file, batch_size=[3]))
+    source = data.to_tensordict().apply(lambda x: x * 0 + 5)
+    path = next(key for key in source.keys(True, True) if key[-1] == "a")
+    name = (*path[:-1], "n")
+    without = source.exclude(name)
+    inputs = [without, without.to_dict()]
+    for nothing in (None, {}, {"x": None}, "text"):
+        value = without.to_dict()
+        node = value
+        for key in name[:-1]:
+            node = node[key]
+        node["n"] = nothing
+        inputs.append(value)
+    if data.batch_dims:
+        inputs.append(lazy_stack(list(without.unbind(0))))
+    for value in inputs:
+        assert data.update_(value) is data
+        assert (data[path] == 5).all()
+        data.update_(without * 0)
+    with pytest.warns(FutureWarning, match="leaves the file unchanged"):
+        data.update_(source)
+    assert (file["x"] == 0).all()
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
-def test_update_nested_file_input_forms(tmp_path):
-    # #4117: what an input has for a file is found in each of these forms: an
-    # entry that only some members of a lazy stack have, a file, and a number
-    # that names a member of a lazy stack
+def test_update_input_forms_for_file_in_wrapper(tmp_path):
+    # #4117: update_ finds what its input has for a file in a tensorclass in
+    # each of these forms: an entry that only some members of a lazy stack
+    # have, a file, and a number that names a member of a lazy stack
     td = TensorDict(x=torch.zeros(3), y=torch.zeros(3), batch_size=[3])
     files = [
         PersistentTensorDict.from_dict(td, filename=tmp_path / f"{i}.h5")
@@ -4056,21 +4052,22 @@ def test_update_nested_file_input_forms(tmp_path):
     with TensorDict(m=ones * 3).to_h5(tmp_path / "in.h5") as source:
         data.update_(source)
     assert [file["x"][0].item() for file in files] == [1, 1, 3]
-    # a string isn't written into the file, so it isn't read either
-    files[2].close()
-    data = TensorDict(q=torch.zeros(3), m=member(2), batch_size=[3])
-    data.update_({"q": torch.ones(3), "m": {"n": {"s": "text"}}})
-    assert (data["q"] == 1).all()
     # under two keys, a file keeps what is written under one of them
-    data = TensorDict(p=files[0], q=files[0], batch_size=[3])
-    data.update_({"p": {"x": torch.full((3,), 7.0)}})
+    data = TensorDict(p=member(0), q=member(0), batch_size=[3])
+    data.update_({"p": {"n": {"x": torch.full((3,), 7.0)}}})
     assert (files[0]["x"] == 7).all()
-    assert (files[0]["y"] == 0).all()
+    # a string over a tensor raises, as for a file that a TensorDict holds
+    for data in (TensorDict(m=member(0)), TensorDict(m={"n": files[0]})):
+        with pytest.raises(TypeError, match="copy_"):
+            data.update_({"m": {"n": {"x": "text"}}})
+        with pytest.raises(KeyError, match="'s'\\) was not found in the dest"):
+            data.update_({"m": {"n": {"s": "text"}}})
+    assert (files[0]["x"] == 7).all()
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 @pytest.mark.filterwarnings("error:Calling")
-def test_inplace_methods_nested_file_without_tensors(tmp_path):
+def test_inplace_methods_file_without_tensors_in_wrapper(tmp_path):
     # #4117: a read-only file that holds no tensor can't change, so the in-place
     # methods don't warn that it stays unchanged
     contents = {"strings": {"s": "a"}, "empty": {}, "group": {"g": TensorDict()}}
@@ -4081,7 +4078,6 @@ def test_inplace_methods_nested_file_without_tensors(tmp_path):
         for data in (
             TensorDict(m=_NestedData._from_tensordict(td)),
             _TypedNested._wrap_td(TensorDict(a=torch.zeros(3), n=file)),
-            TensorDict(f=file, x=torch.zeros(3)),
         ):
             assert data.add_(1) is data
             assert data.mul_(2.0) is data

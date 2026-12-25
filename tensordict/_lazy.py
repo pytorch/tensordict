@@ -4353,7 +4353,7 @@ class LazyStackedTensorDict(TensorDictBase):
         ``written``, for the member to write the copy back.
         """
         members = []
-        for td in self.tensordicts:
+        for i, td in enumerate(self.tensordicts):
             if isinstance(td, LazyStackedTensorDict):
                 stays = td._is_non_tensor
             else:
@@ -4361,7 +4361,9 @@ class LazyStackedTensorDict(TensorDictBase):
                 stays = _is_non_tensor(type(td)) or (
                     td._reads_return_copies and _has_lazy_stack(td)
                 )
+            written.path.append(i)
             members.append(td if stays else _nested_copies(td, written, in_stack=True))
+            written.path.pop()
         return self._new_lazy_unsafe(*members, stack_dim=self.stack_dim)
 
     # Override: applies fn to each member in place, which is faster than

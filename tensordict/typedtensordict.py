@@ -1153,6 +1153,7 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
     def _tree_of_copies(self, written: _Written) -> TypedTensorDict:
         if not written.opens_wrappers:
             return self
+        written.in_wrapper = True
         return self._wrap_td(_nested_copies(self._source, written))
 
     # Override: a lazy source indexes its members, so the result holds views of

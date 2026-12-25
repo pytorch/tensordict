@@ -4124,74 +4124,55 @@ class _Written(list):
     ``TypedTensorDict``s itself, and returns a new tensordict where it can't
     (see ``_holds_leaves_of``), so ``_nested_copies`` leaves these as they are.
 
-    ``inputs`` holds the parts of the input of ``update_`` for the tensordict
-    that is being copied (see ``_input_parts``), and is ``None`` for the other
-    methods. ``left_out`` counts the nested tensordicts that the input has
-    nothing for, which are neither read nor written, and the files without a
-    tensor, which aren't written.
+    While the tree of copies is built, ``path`` leads to the tensordict that is
+    being copied, with an ``int`` for a member of a lazy stack, ``in_wrapper``
+    is whether it is in a tensorclass or a ``TypedTensorDict``, and ``n_files``
+    counts the files that have been replaced.
     """
 
     def __init__(self, method: str, operands: Sequence) -> None:
-        self.inputs = _input_parts(operands[:1]) if method == "update_" else None
-        self.left_out = 0
         self.opens_wrappers = method not in (
             "clamp_max_",
             "clamp_min_",
             "maximum_",
             "minimum_",
         ) or not any(isinstance(x, Tensor) and x.ndim for x in operands)
+        self.update_input = operands[0] if method == "update_" else None
+        self.path = []
+        self.in_wrapper = False
+        self.n_files = 0
 
 
-def _input_parts(values: Sequence) -> list | None:
-    """The tensordicts that ``values``, the inputs of ``update_`` at one place, are made of.
+def _has_input(value: Any, path: Sequence[str | int]) -> bool:
+    """Whether ``value``, an input of ``update_``, has a leaf other than ``None`` below ``path`` (see ``_Written``).
 
-    The members of a lazy stack take its place, and tensordicts without a leaf
-    are left out. ``None``, for an input that can have something for each entry,
-    if a value is no tensordict or has a number as a key: ``("0", "a")`` also
-    names an entry of a member of a lazy stack.
+    One member of a lazy stack with such a leaf is enough.
     """
-    parts = []
-    for value in values:
-        if not _is_nested_td(value):
-            return None
-        value = _unwrap_params(value)
-        members = value._members_as_lists()
-        if members is not None:
-            if (members := _input_parts(members)) is None:
-                return None
-            parts.extend(members)
-        elif any(key.isdigit() for key in value.keys()):
-            return None
-        elif _has_leaf(value):
-            parts.append(value)
-    return parts
-
-
-def _has_leaf(td: TensorDictBase, non_tensor: bool = True) -> bool:
-    """Whether ``td`` has a leaf, also one that only some members of a lazy stack hold. Reads no data of a file.
-
-    With ``non_tensor=False``, strings and other non-tensor leaves don't count.
-    """
-    td = _unwrap_params(td)
-    values = td._members_as_lists()
-    if values is None:
-        if not isinstance(td, _TENSORDICT_TYPE):
-            is_leaf = _is_leaf_nontensor if non_tensor else None
-            return any(True for _ in td.keys(True, True, is_leaf=is_leaf))
-        values = td.values()
-    return any(
-        _has_leaf(value, non_tensor)
-        if _is_nested_td(value)
-        else non_tensor or not _is_non_tensor(type(value))
-        for value in values
-    )
-
-
-def _inputs_under(inputs: list | None, key: str) -> list | None:
-    """The parts of ``inputs``, as ``_input_parts`` gives them, for the nested tensordict ``key``: an empty list if they have nothing for it."""
-    if inputs is None or key.isdigit():
-        return None
-    return _input_parts([td._get_str(key, None) for td in inputs if key in td.keys()])
+    if not _is_nested_td(value):
+        # no leaf fits in the place of a tensordict
+        return False
+    value = _unwrap_params(value)
+    members = value._members_as_lists()
+    if members is not None:
+        # a number as a name also names a member
+        return any(type(part) is str and part.isdigit() for part in path) or any(
+            _has_input(member, path) for member in members
+        )
+    if not path:
+        if not isinstance(value, _TENSORDICT_TYPE):
+            return any(True for _ in value.keys(True, True, is_leaf=_is_leaf_nontensor))
+        return any(
+            _has_input(v, ())
+            if _is_nested_td(v)
+            else not (is_non_tensor(v) and v.data is None)
+            for v in value.values()
+        )
+    key, path = path[0], path[1:]
+    if type(key) is int:
+        if _has_input(value, path):
+            return True
+        key = str(key)
+    return key in value.keys() and _has_input(value._get_str(key, None), path)
 
 
 def _write_back_members(written: list, method: str) -> None:
