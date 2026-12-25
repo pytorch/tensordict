@@ -2352,6 +2352,19 @@ def _check_member_as_lists(td: TensorDictBase, is_leaf) -> bool:
     return False
 
 
+def _tell_of_copies(td: TensorDictBase, leaves: Iterator, items: bool) -> Iterator:
+    """``leaves``, the values or items of ``td``, which are copies: tells an in-place method or a cache that waits for them (#4118)."""
+    for leaf in leaves:
+        value = leaf[1] if items else leaf
+        if isinstance(value, Tensor) and value.numel():
+            # once: without an element, no copy can change
+            _raise_if_inplace_call(td)
+            yield leaf
+            break
+        yield leaf
+    yield from leaves
+
+
 def _raise_on_exclusive_keys(method: str) -> None:
     """Raises because ``method`` would drop the keys that some members of a lazy stack lack."""
     raise RuntimeError(
@@ -8637,6 +8650,14 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             new_keys = [key for key in keys if key in source]
         other_val = [source[key] for key in new_keys]
         if not new_keys:
+            if (
+                type(keys) is not list  # _KeysWithCopies
+                and not getattr(_ON_COPIES_CALL, "running", False)
+                # a lazy stack lists its leaves under the index of each member
+                and not _named_leaves(keys.copies).isdisjoint(_named_leaves(source))
+            ):
+                # the general route would write into the copies (#4118)
+                raise _NestedReadsCopies
             return None
         if (
             type(keys) is not list  # _KeysWithCopies
@@ -9251,9 +9272,15 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                             yield (str(i), *key), val
                 return
             # a file nested in a tensordict, also in a member of a lazy stack
-            copies = _check_member_as_lists(self, is_leaf)
-        else:
-            copies = False
+            if _check_member_as_lists(self, is_leaf):
+                yield from _tell_of_copies(
+                    self,
+                    self.items(
+                        include_nested, leaves_only, _default_is_leaf, sort=sort
+                    ),
+                    items=True,
+                )
+                return
         if sort:
 
             def keyfunc(item):
@@ -9277,10 +9304,6 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     val = self._get_str(k, NO_DEFAULT)
                     cls = type(val)
                     if not leaves_only or is_leaf(cls):
-                        if copies and isinstance(val, Tensor) and val.numel():
-                            # once: without an element, no copy can change (#4118)
-                            _raise_if_inplace_call(self)
-                            copies = False
                         yield k, val
                     if _is_tensor_collection(cls):
                         # Don't recurse into pass-through values (e.g., UnbatchedTensor)
@@ -9459,9 +9482,15 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     yield from values
                 return
             # a file nested in a tensordict, also in a member of a lazy stack
-            copies = _check_member_as_lists(self, is_leaf)
-        else:
-            copies = False
+            if _check_member_as_lists(self, is_leaf):
+                yield from _tell_of_copies(
+                    self,
+                    self.values(
+                        include_nested, leaves_only, _default_is_leaf, sort=sort
+                    ),
+                    items=False,
+                )
+                return
         if sort:
             for _, value in self.items(include_nested, leaves_only, is_leaf, sort=sort):
                 yield value
@@ -9475,10 +9504,6 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     val = self._get_str(k, NO_DEFAULT)
                     cls = type(val)
                     if not leaves_only or is_leaf(cls):
-                        if copies and isinstance(val, Tensor) and val.numel():
-                            # as in items()
-                            _raise_if_inplace_call(self)
-                            copies = False
                         yield val
                     if include_nested and _is_tensor_collection(cls):
                         # Don't recurse into pass-through values (e.g., UnbatchedTensor)

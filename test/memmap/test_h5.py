@@ -3568,6 +3568,28 @@ def test_update_without_values_for_nested_file(tmp_path, closed, deep):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("method", ["update_", "copy_"])
+@pytest.mark.parametrize("dim", [0, 1])
+@pytest.mark.parametrize("values", ["all", "one member", "none"])
+def test_update_nested_file_from_lazy_stack(tmp_path, method, dim, values):
+    # #4118: a lazy stack lists its leaves under the index of each member, so
+    # none matches the cached leaves of a locked tensordict
+    file = TensorDict(w=torch.zeros(3, 2), batch_size=[3, 2]).to_h5(tmp_path / "f.h5")
+    data = TensorDict(x=torch.zeros(3, 2), n=file, batch_size=[3, 2]).lock_()
+    data + 1
+    rows = TensorDict(x=torch.ones(3, 2), batch_size=[3, 2]).unbind(dim)
+    held = {"all": len(rows), "one member": 1, "none": 0}[values]
+    for row in rows[:held]:
+        row["n"] = TensorDict(w=row["x"], batch_size=row.batch_size)
+    expected = torch.zeros(3, 2)
+    expected.narrow(dim, 0, held).fill_(1)
+    assert getattr(data, method)(lazy_stack(rows, dim)) is data
+    assert (data["x"] == 1).all()
+    assert (file["w"] == expected).all()
+    assert ((data + 0)["n", "w"] == expected).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 @pytest.mark.filterwarnings("error")
 def test_inplace_methods_nested_file_without_tensors(tmp_path):
     # #4118: nothing in a file without tensors, or with tensors that have no
