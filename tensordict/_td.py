@@ -2821,10 +2821,11 @@ class TensorDict(TensorDictBase):
             if not path_is_dir:
                 continue
             # a lazy stack cannot read its Packed entries: replace them
+            is_stack = result._members_as_lists() is not None
             replace = (
-                _has_packed(result)
-                and result._members_as_lists() is not None
-                and _packed_above(result, (key, "rows"))
+                is_stack
+                and _has_packed(result)
+                and bool(_packed_above(result, (key, "rows")))
             )
             existing_elt = None if replace else result._get_str(key, default=None)
             if existing_elt is not None and not _is_tensor_collection(
@@ -2841,7 +2842,7 @@ class TensorDict(TensorDictBase):
                 mode=mode,
             )
             if loaded is not existing_elt:
-                if replace:
+                if replace or is_stack and _is_packed(type(loaded)):
                     loaded.names = None  # the stack keeps its own
                 result._set_str(key, loaded, inplace=False, validated=False)
             loaded_keys.add(key)

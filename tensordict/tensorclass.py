@@ -3664,6 +3664,8 @@ def _holds_loaded(td, loaded) -> bool:
         td, loaded = _td_base._unwrap(td), _td_base._unwrap(loaded)
     if td is loaded:
         return True
+    if _td_base._is_packed(type(td)) is not _td_base._is_packed(type(loaded)):
+        return False
     if not is_tensor_collection(td) or not is_tensor_collection(loaded):
         # Tensors without elements hold the same data
         return (

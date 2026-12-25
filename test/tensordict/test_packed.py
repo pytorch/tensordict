@@ -4062,6 +4062,52 @@ class TestSaveLoad:
             out.load_memmap_(tmp_path / "n")
         assert tensordict.assert_close(out, old["n"])
 
+    def test_load_what_does_not_fit(self, tmp_path):
+        def make(counts):
+            return Packed(_atoms(sum(counts)), counts=counts)
+
+        TensorDict(batch_size=[2]).memmap(tmp_path / "empty")
+        for name, old, saved in (
+            ("other batch size", make([1, 2]), make([1, 1, 1])),
+            ("locked", make([1, 2]).lock_(), make([2, 2])),
+            ("empty", make([1, 2]), None),
+        ):
+            if saved is not None:
+                saved.memmap(tmp_path / name)
+                TensorDict(a=saved, batch_size=saved.batch_size).memmap(tmp_path / "td")
+            before = old.clone()
+            with pytest.raises(RuntimeError):
+                old.load_memmap_(tmp_path / name)
+            assert tensordict.assert_close(old, before)
+            if saved is not None:
+                td = TensorDict(a=old, batch_size=[2])
+                td = td.lock_() if old.is_locked else td
+                with pytest.raises(RuntimeError):
+                    td.load_memmap_(tmp_path / "td")
+                assert tensordict.assert_close(td["a"], before)
+
+    def test_read_only_load(self, tmp_path):
+        saved = Packed(_atoms(3), counts=[1, 2])
+        saved.memmap(tmp_path)
+        loaded = TensorDict.load_memmap(tmp_path, mode="r")
+        loaded.rows.zero_()
+        loaded.memmap_()
+        assert tensordict.assert_close(TensorDict.load_memmap(tmp_path), saved)
+
+    @pytest.mark.parametrize("old", ["packed", "plain"])
+    def test_load_keeps_the_names(self, old, tmp_path):
+        def make(name, x):
+            return TensorDict(a=x, batch_size=[2], names=[name])
+
+        packed = Packed(_atoms(3), counts=[1, 2])
+        make("saved", packed).memmap(tmp_path)
+        td = make("mine", packed.clone() if old == "packed" else torch.zeros(2))
+        stack = lazy_stack(list(td.unbind(0)))
+        stack.names = ["mine"]
+        assert stack.load_memmap_(tmp_path).names == ["mine"]
+        if old == "packed":
+            assert td.load_memmap_(tmp_path)["a"].names == ["mine"]
+
     def test_stack_mapped_elsewhere(self, tmp_path):
         # the stack raises before it changes a file of the batch that is there
         samples = [TensorDict(a=Packed(_atoms(n))) for n in (1, 2)]

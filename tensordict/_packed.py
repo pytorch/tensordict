@@ -1444,8 +1444,10 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
     # Override: reads the counts into memory, and maps the rows.
     @classmethod
     def _load_memmap(cls, prefix, metadata, device=None, out=None, **kwargs):
-        if type(out) is not cls:
-            out = None  # the loaded entry replaces one of another type
+        if type(out) is not cls or out.batch_size != torch.Size(metadata["shape"]):
+            out = None  # the loaded entry replaces one of another type or size
+        elif out.is_locked:
+            raise RuntimeError(_LOCK_ERROR)
         shape = {"shape": metadata["shape"], "dtype": "torch.int64"}
         counts = TensorDict._load_memmap(prefix, {"counts": shape}, **kwargs)["counts"]
         counts = counts.as_subclass(Tensor).clone()
@@ -1455,9 +1457,14 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             prefix / "rows", device=device, out=out.rows if same else None, **kwargs
         )
         segments = cls._saved_segments(counts, metadata["shape"], rows, prefix)
-        out = cls.__new__(cls) if out is None else out
-        out._fill(rows, segments, rows.device, metadata.get("_names"))
-        out._memmap_prefix = prefix if isinstance(prefix, Path) else None
+        if out is None:
+            out, names = cls.__new__(cls), metadata.get("_names")
+        else:
+            names = out._maybe_names()
+        out._fill(rows, segments, rows.device, names)
+        # not of files that take no writes, as for a TensorDict
+        writes = isinstance(prefix, Path) and kwargs.get("mode") != "r"
+        out._memmap_prefix = prefix if writes else None
         return out
 
     # The checks before an operation on a tensordict that can hold a Packed entry.
