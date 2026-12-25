@@ -1623,9 +1623,15 @@ class TestEveryMethod:
         if walk.shape == (2, 3):
             assert works or name in _ONLY_RAISES, "every call raises: see _ONLY_RAISES"
 
+    # Some methods take a path. A fixture runs before the threads of the CI job
+    # that runs each test in several, which share the working directory
+    @pytest.fixture
+    def in_tmp_path(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+
+    @pytest.mark.usefixtures("in_tmp_path")
     @pytest.mark.parametrize("name", _walked_methods())
-    def test_method(self, shape, entry, name, tmp_path, monkeypatch):
-        monkeypatch.chdir(tmp_path)  # for the methods that take a path
+    def test_method(self, shape, entry, name):
         walk, method = _Walk.cached(shape, entry), getattr(TensorDictBase, name)
         if callable(method):
             signature = inspect.signature(method)
@@ -1643,6 +1649,7 @@ class TestEveryMethod:
         walk = _Walk.cached(shape, entry)
         self._check(f"torch.{name}", walk, signature, function)
 
+    @pytest.mark.usefixtures("in_tmp_path")
     @pytest.mark.parametrize(
         "name",
         [
@@ -1652,8 +1659,7 @@ class TestEveryMethod:
             and name not in " ".join(_NOT_WALKED.values()).split()
         ],
     )
-    def test_module_function(self, shape, entry, name, tmp_path, monkeypatch):
-        monkeypatch.chdir(tmp_path)
+    def test_module_function(self, shape, entry, name):
         function, walk = getattr(tensordict, name), _Walk.cached(shape, entry)
         signature = inspect.signature(function)
         wrong = []
