@@ -6,6 +6,7 @@ import argparse
 import concurrent.futures
 import gc
 import io
+import json
 import os
 import pickle
 import stat
@@ -2046,12 +2047,17 @@ class TestNestedTensor:
     @pytest.mark.parametrize("name", ["save", "save.tdz"])
     def test_load_missing_values(self, tmp_path, name):
         # #4134: a missing file of a nested tensor that has values, or whose
-        # shapes are incomplete, is still an incomplete save
+        # metadata or shapes are damaged, is still an incomplete save
         x = torch.nested.nested_tensor([torch.zeros(0), torch.ones(3)])
         empty = torch.nested.nested_tensor([torch.zeros(0), torch.zeros(0)])
         scalars = torch.nested.nested_tensor([torch.tensor(1.0), torch.tensor(2.0)])
         path = tmp_path / "save"
-        TensorDict(x=x, short=empty, missing=empty, scalars=scalars).memmap(path)
+        td = TensorDict(x=x, short=empty, missing=empty, scalars=scalars)
+        td.update({"dtype": empty, "shape": empty}).memmap(path)
+        metadata = json.loads((path / "meta.json").read_text())
+        metadata["dtype"]["dtype"] = "torch.unknown"
+        metadata["shape"]["shape"] = [2]
+        (path / "meta.json").write_text(json.dumps(metadata))
         os.remove(path / "x.memmap")
         os.remove(path / "scalars.memmap")
         os.remove(path / "missing.shape.memmap")

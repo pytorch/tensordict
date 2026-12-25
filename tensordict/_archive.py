@@ -859,21 +859,19 @@ def _empty_nested_sizes(path, shape: torch.Size) -> torch.Tensor | None:
     """Returns the shapes of the elements of a nested tensor without values.
 
     ``path`` is the file that holds them, and ``shape`` their shape. Returns
-    ``None`` if the tensor has values, or if the file does not tell.
+    ``None`` if the tensor has values, or if the save does not tell.
     """
-    nbytes = 8 * shape.numel()
     data = b""
-    if nbytes:
-        try:
+    try:
+        if shape.numel():
             with path.open("rb") as f:
-                data = f.read(nbytes)
-        except Exception:
-            # no file, or one that cannot be read
-            return None
-        if len(data) < nbytes:
-            return None
-    sizes = np.frombuffer(data, dtype=np.int64).reshape(shape)
-    if (sizes.min(-1, initial=1) != 0).any():
+                data = f.read(8 * shape.numel())
+        sizes = np.frombuffer(data, dtype=np.int64).reshape(shape)
+    except Exception:
+        # no file, one that cannot be read, or one too short for the shape
+        return None
+    # reshape takes a -1
+    if sizes.shape != shape or sizes.ndim != 2 or (sizes.min(1, initial=1) != 0).any():
         return None
     # a copy on the CPU, whatever the default device
     return torch.tensor(sizes, device="cpu")

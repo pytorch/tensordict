@@ -2644,7 +2644,11 @@ class TensorDict(TensorDictBase):
             shape = torch.Size(shape)
             is_nested = entry_metadata.get("is_nested", False)
             sizes = None
-            if is_nested and (not memmap_file_exists or 0 in shape[:1]):
+            if (
+                is_nested
+                and (not memmap_file_exists or 0 in shape[:1])
+                and dtype in _STR_DTYPE_TO_DTYPE
+            ):
                 # the shapes of the elements, if there are no values (#4134).
                 # Without elements, any file is stale
                 sizes = _empty_nested_sizes(
