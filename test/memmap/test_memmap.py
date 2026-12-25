@@ -2420,7 +2420,7 @@ class TestLoadMemmapInplaceStack:
             else:
                 td.load_memmap_(path)
         assert self._files(tmp_path) == files
-        assert (TensorDict.load_memmap(path)["a"] == 1).all()
+        assert (TensorDict.load_memmap(path).get("a") == 1).all()
         assert (td == 0).all()
         assert td.is_memmap() and td.is_locked
 
