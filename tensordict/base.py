@@ -206,7 +206,7 @@ except ImportError:
 # torch.jit.trace records the stack that update_ from a lazy stack makes;
 # a torch without TorchScript tracing has nothing to record.
 try:
-    from torch.jit import is_tracing as _is_jit_tracing
+    from torch._C import _is_tracing as _is_jit_tracing
 except ImportError:
 
     def _is_jit_tracing() -> bool:
@@ -11299,8 +11299,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         foreach_vals = {}
         all_float = True
         iter_vals = {}
+        compiling = is_compiling()
         per_leaf = (
-            _CLONE_PER_LEAF_DTYPES_TRACED if is_compiling() else _CLONE_PER_LEAF_DTYPES
+            _CLONE_PER_LEAF_DTYPES_TRACED if compiling else _CLONE_PER_LEAF_DTYPES
         )
         for key, val in zip(keys, vals):
             if (
@@ -11323,10 +11324,22 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # makes, without its scans for unbatched tensors: every leaf here
             # is an exact Tensor.
             other = -0.0 if all_float else 0
-            if torch._C._are_functorch_transforms_active():
-                clones = [leaf.add(other) for leaf in leaves]
-            else:
-                clones = torch._foreach_add(leaves, other)
+            jit_tracing = not compiling and _is_jit_tracing()
+            try:
+                if torch._C._are_functorch_transforms_active():
+                    clones = [leaf.add(other) for leaf in leaves]
+                else:
+                    clones = torch._foreach_add(leaves, other)
+            except torch.OutOfMemoryError:
+                raise
+            except RuntimeError:
+                # torch has no such add for a nested, sparse, quantized, or
+                # MKL-DNN leaf (#4149). A test per leaf would slow each clone.
+                if jit_tracing:
+                    # The failed add dropped the state of torch.jit.trace,
+                    # which crashes Python if its function then returns.
+                    raise
+                clones = [leaf.clone() for leaf in leaves]
             foreach_vals = dict(_zip_strict(foreach_vals.keys(), clones))
         if iter_vals:
             iter_vals = dict(
