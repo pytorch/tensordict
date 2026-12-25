@@ -3795,6 +3795,40 @@ class TestLazyStackedTensorDict:
             ]
             assert ("b" in result[1].keys()) is ("b" in tds[1].keys())
 
+    @pytest.mark.parametrize("locked", [False, True])
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    def test_arithmetic_default_dims_only_in_stack(self, stack_dim, nested, locked):
+        # #4164: a default with dims broadcasts with the stacked entry that only
+        # td has, not with that of each member
+        x = torch.arange(1.0, 13.0).view(2, 2, 3)
+        shapes = {"x": [(3,), (2, 1), (2, 2, 3)], "y": [(1,), (2,), (2, 1), (2, 2)]}
+        for key, value in [("x", x), ("y", x[..., 0])]:
+            dense = TensorDict({key: value}, batch_size=[2, 2])
+            stack = lazy_stack(list(dense.unbind(stack_dim)), stack_dim)
+            other = TensorDict(c=value, batch_size=[2, 2])
+            if nested:
+                dense, stack, other = (
+                    TensorDict(n=td, batch_size=[2, 2]) for td in (dense, stack, other)
+                )
+            if locked:
+                stack.lock_()
+            for shape in shapes[key]:
+                default = torch.randn(shape)
+                expected = dense.sub(other, default=default)
+                result = stack.sub(other, default=default)
+                assert result.is_locked is locked
+                assert set(result.keys(True, True)) == set(expected.keys(True, True))
+                for name, leaf in expected.items(True, True):
+                    assert result[name].equal(leaf)
+        with pytest.raises(RuntimeError, match="does not broadcast"):
+            stack.sub(other, default=torch.ones(2, 1, 1, 1))
+        # an entry of other that is default itself is not split
+        default = torch.tensor([[1.0], [2.0]])
+        td = lazy_stack([TensorDict(x=torch.ones(2, 1), y=torch.ones(1))] * 2)
+        other = lazy_stack([TensorDict(x=default)] * 2)
+        assert td.sub(other, default=default)["x"].equal(1 - default.expand(2, 2, 1))
+
     def test_arithmetic_default_mixed_no_shared_entry(self):
         # #4164: still no error if no value is lost
         x = torch.tensor([1.0, 2.0])

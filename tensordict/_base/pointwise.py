@@ -163,8 +163,9 @@ def _pair_with_default(
     are those that ``other._items_list`` returns for it, and ``default``
     stands in for the leaves that ``td`` lacks.
     """
+    has_dims = isinstance(default, Tensor) and default.ndim > 0
     new_keys, other_val = other._items_list(
-        True, True, sorting_keys=keys, default=default
+        True, True, sorting_keys=keys, default=NO_DEFAULT if has_dims else default
     )
     if new_keys and not other_val:
         # other has no tensors
@@ -176,6 +177,12 @@ def _pair_with_default(
         as_dict = dict(zip(keys, vals))
         vals = [as_dict.get(key, default) for key in new_keys]
         keys = new_keys
+        if has_dims:
+            # the leaves of a lazy stack's members get their part of default
+            only = [i for i, val in enumerate(other_val) if val is NO_DEFAULT]
+            args = [keys[i] for i in only], [vals[i] for i in only], default
+            for i, part in zip(only, _default_for_leaves(td, *args, keep_batch=False)):
+                other_val[i] = part
     return keys, vals, other_val
 
 
