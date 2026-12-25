@@ -55,7 +55,12 @@ from tensordict._indexing import (
     _SLICE,
     _slices_ragged_dim,
 )
-from tensordict._td import _SubTensorDict, _TensorDictKeysView, TensorDict
+from tensordict._td import (
+    _nested_copies,
+    _SubTensorDict,
+    _TensorDictKeysView,
+    TensorDict,
+)
 from tensordict._td_memmap import (
     _format_metadata,
     _LOAD_COMPLETED_SAVE,
@@ -67,7 +72,6 @@ from tensordict.base import (
     _copy_leaves,
     _default_is_leaf,
     _empty_misfit,
-    _has_lazy_stack,
     _is_leaf_nontensor,
     _is_leaf_written,
     _is_tensor_collection,
@@ -4346,26 +4350,10 @@ class LazyStackedTensorDict(TensorDictBase):
         ``_inplace_on_copies``. Appends each such member and its copy to
         ``written``, for the member to write the copy back.
         """
-        members = []
-        for td in self.tensordicts:
-            if isinstance(td, TensorDict):
-                # a member that holds files (#2775)
-                members.append(td._tree_of_copies(written))
-            elif isinstance(td, LazyStackedTensorDict) and not td._is_non_tensor:
-                members.append(td._stack_of_copies(written))
-            elif isinstance(td, _SubTensorDict) and not td._reads_return_copies:
-                # a view of a tensordict that holds a lazy stack (#3048)
-                members.append(td._tree_of_copies(written))
-            elif not td._reads_return_copies:
-                members.append(td)
-            elif _has_lazy_stack(td):
-                # a TypedTensorDict over a lazy stack, whose copy would split
-                # the keys over the members of that stack: changed as before
-                members.append(td)
-            else:
-                leaves = td._copy_of_leaves()
-                written.append((td, leaves))
-                members.append(leaves)
+        members = [
+            td if _is_non_tensor(type(td)) else _nested_copies(td, written)
+            for td in self.tensordicts
+        ]
         return self._new_lazy_unsafe(*members, stack_dim=self.stack_dim)
 
     # Override: applies fn to each member in place, which is faster than

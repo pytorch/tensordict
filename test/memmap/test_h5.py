@@ -23,6 +23,7 @@ import torch
 from _utils_internal import legacy_lazy_mode
 from tensordict import (
     lazy_stack,
+    LazyStackedTensorDict,
     MemoryMappedTensor,
     MetaData,
     NonTensorData,
@@ -3621,6 +3622,58 @@ def test_inplace_methods_typed_write_nested_file(tmp_path, layout):
     # #4117: the in-place methods of a TypedTensorDict write to the h5 file
     # that it holds
     _check_inplace_methods_write_nested_file(tmp_path, layout)
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize(
+    "layout",
+    [
+        lambda tds: LazyStackedTensorDict(*map(_NestedData._from_tensordict, tds)),
+        lambda tds: LazyStackedTensorDict(*map(_TypedNested._wrap_td, tds)),
+        lambda tds: TensorDict(m=lazy_stack([*map(_NestedData._from_tensordict, tds)])),
+        lambda tds: TensorDict(m=_TypedNested._wrap_td(lazy_stack(tds))),
+        lambda tds: TensorDict(
+            m=_NestedData._from_tensordict(
+                LazyStackedTensorDict(*map(_NestedData._from_tensordict, tds))
+            )
+        ),
+    ],
+    ids=["tensorclass", "typed", "nested", "nested-typed-over-lazy", "tc-lazy-tc"],
+)
+def test_inplace_methods_lazy_stack_of_wrappers_write_file(tmp_path, layout):
+    # #4117: also to the files in the members of a lazy stack of tensorclasses
+    # or TypedTensorDicts, or in a lazy stack that one of these wraps
+    members = [
+        TensorDict(
+            a=torch.arange(3.0),
+            n=TensorDict(x=torch.arange(3.0) + i, batch_size=[3]),
+            batch_size=[3],
+        )
+        for i in range(2)
+    ]
+    files = [
+        PersistentTensorDict.from_dict(td["n"], filename=tmp_path / f"{i}.h5")
+        for i, td in enumerate(members)
+    ]
+    data = layout(
+        [
+            TensorDict(a=td["a"].clone(), n=file, batch_size=[3])
+            for td, file in zip(members, files)
+        ]
+    )
+    expected = layout(members)
+    for call in (
+        lambda td: td.add_(1),
+        lambda td: td.exp_(),
+        lambda td: td.update_(td.apply(lambda x: x * 0 + 3)),
+        lambda td: td.mul_(td.apply(lambda x: x * 0 + 2)),
+        lambda td: td.update_((td * 0 + 5).to_tensordict()),
+    ):
+        assert call(data) is data
+        call(expected)
+        for file, td in zip(files, members):
+            torch.testing.assert_close(file.to_tensordict(), td["n"])
+        torch.testing.assert_close(data.to_tensordict(), expected.to_tensordict())
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
