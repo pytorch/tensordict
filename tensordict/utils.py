@@ -1076,13 +1076,6 @@ def _make_cache_key(args, kwargs):
             return None
 
 
-class _KeysWithCopies(list):
-    """The keys of a cached ``_items_list`` in which some leaves are copies of the entries of a nested file."""
-
-    # the keys of these copies, once _writes_cached_copies in base.py needs them
-    copies = None
-
-
 def _cache_while_locked(fun):
     """A cache for TensorDictBase subclasses.
 
@@ -1122,11 +1115,14 @@ def _cache_while_locked(fun):
             # The lists with copies of the entries of a nested file are kept
             # apart: an in-place method must not change them (#4118)
             with_copies = cache.get("with_copies")
-            if with_copies is not None and key in with_copies:
-                raise_if_inplace_call, out = with_copies[key]
-                raise_if_inplace_call(_self)
+            if with_copies is not None and (held := with_copies.get(key)) is not None:
+                out, raise_if_inplace_call, update_plan_code = held
+                frame = sys._getframe().f_back
+                # _update_plan checks the leaves that it pairs
+                if frame is not None and frame.f_code is not update_plan_code:
+                    raise_if_inplace_call(_self, frame)
                 return out
-            # _raise_if_inplace_call adds itself if fun lists such copies
+            # filled by _raise_if_inplace_call if fun lists such copies
             copies = []
             out = fun(_self, *args, **kwargs)
             if key is not None and not isinstance(out, Tensor):
@@ -1138,9 +1134,9 @@ def _cache_while_locked(fun):
                     # these write back what an in-place method changes
                     and not _self._reads_return_copies
                 ):
-                    if type(out) is tuple:
-                        out = _KeysWithCopies(out[0]), out[1]
-                    cache.setdefault("with_copies", {})[key] = copies[0], out
+                    held = copies[0](_self, out)
+                    out = held[0]
+                    cache.setdefault("with_copies", {})[key] = held
                 else:
                     cache[key] = out
         else:

@@ -26,7 +26,7 @@ from itertools import filterfalse
 from pathlib import Path
 from textwrap import indent
 from threading import local, RLock
-from types import EllipsisType
+from types import EllipsisType, FrameType
 from typing import (
     Any,
     Callable,
@@ -4068,7 +4068,9 @@ def _on_copies(fn: Callable, *args, **kwargs) -> Any:
         _ON_COPIES_CALL.running = running
 
 
-def _raise_if_inplace_call(cached: TensorDictBase | None = None) -> None:
+def _raise_if_inplace_call(
+    cached: TensorDictBase | None = None, frame: FrameType | None = None
+) -> None:
     """Raises ``_NestedReadsCopies`` if an in-place method changes the leaves being listed.
 
     Called by a lazy stack whose members read copies, such as h5 files, when
@@ -4081,29 +4083,25 @@ def _raise_if_inplace_call(cached: TensorDictBase | None = None) -> None:
     nothing.
 
     ``cached`` is a locked tensordict that returns such a list from its cache
-    (#4118). It counts only if the method changes it: an operand is only read,
-    and ``_update_plan`` checks the leaves that it pairs.
+    (#4118), to the function of ``frame``. It counts only if the method changes
+    it: an operand is only read.
     """
+    if frame is None:
+        frame = sys._getframe(1)
     running = getattr(_ON_COPIES_CALL, "running", False)
-    frame = sys._getframe(1)
-    if cached is not None:
-        # skip the frame of the cache that returns the list
-        frame = frame.f_back
     while frame is not None:
         code = frame.f_code
         if code is _CACHE_WHILE_LOCKED_CODE:
             # tell the cache that its list holds copies (no "copies": not locked)
             copies = frame.f_locals.get("copies")
             if copies is not None:
-                copies.append(_raise_if_inplace_call)
+                copies.append(_hold_copies)
         elif not running and (
             code is _WRITE_BACK_INPLACE_CODE
             or code is _UPDATE_INPLACE_CODE
             or code is _UPDATE_PLAN_CODE
         ):
-            if cached is not None and (
-                code is _UPDATE_PLAN_CODE or frame.f_locals["self"] is not cached
-            ):
+            if cached is not None and frame.f_locals["self"] is not cached:
                 return
             raise _NestedReadsCopies
         elif cached is not None and id(code) in _READING_OPS:
@@ -4111,22 +4109,24 @@ def _raise_if_inplace_call(cached: TensorDictBase | None = None) -> None:
         frame = frame.f_back
 
 
-def _writes_cached_copies(td: TensorDictBase, keys: list, written: list) -> bool:
-    """Whether a leaf of the locked ``td`` under a key of ``written`` is a copy of an entry of a nested file (#4118).
+class _KeysWithCopies(list):
+    """The keys of a cached ``_items_list`` in which the leaves under the keys ``copies`` are copies of the entries of a nested file."""
 
-    ``keys`` is the ``_KeysWithCopies`` that ``td._items_list(True, True)``
-    returns from the cache.
-    """
-    if getattr(_ON_COPIES_CALL, "running", False):
-        return False
-    if keys.copies is None:
-        # the leaves of one container share their path
+    __slots__ = ("copies",)
+
+
+def _hold_copies(td: TensorDictBase, out: list | tuple) -> tuple:
+    """What the cache of the locked ``td`` holds for ``out``, a list of leaves with copies of the entries of a nested file."""
+    if type(out) is tuple:
+        # from _items_list. The leaves of one container share their path
+        keys = _KeysWithCopies(out[0])
         paths = {key[:-1] for key in keys if type(key) is tuple}
         paths = {path for path in paths if _is_in_file(td, path)}
         keys.copies = frozenset(
             key for key in keys if type(key) is tuple and key[:-1] in paths
         )
-    return not keys.copies.isdisjoint(written)
+        out = keys, out[1]
+    return out, _raise_if_inplace_call, _UPDATE_PLAN_CODE
 
 
 def _is_in_file(td: TensorDictBase, path: tuple[str, ...]) -> bool:
@@ -8627,7 +8627,12 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         other_val = [source[key] for key in new_keys]
         if not new_keys:
             return None
-        if type(keys) is not list and _writes_cached_copies(self, keys, new_keys):
+        if (
+            type(keys) is _KeysWithCopies
+            and not keys.copies.isdisjoint(new_keys)
+            and not getattr(_ON_COPIES_CALL, "running", False)
+        ):
+            # the file must get these values, not its copies in the cache (#4118)
             raise _NestedReadsCopies
         if len(other_val) != len(vals):
             vals = dict(zip(keys, vals))
