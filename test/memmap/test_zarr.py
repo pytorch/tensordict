@@ -2100,6 +2100,15 @@ class TestZarrIndexing:
         write(td, make_index())
         assert (ztd.to_tensordict() == td).all()
 
+    @pytest.mark.parametrize("dtype", [np.int8, np.int16])
+    def test_write_at_small_int_index(self, tmp_path, dtype):
+        # #4126: zarr before 3.4 adds the length of the dim to the index in the
+        # dtype of the index, which cannot hold it
+        td = TensorDict(a=torch.zeros(40_000), batch_size=[40_000])
+        ztd = td.to_zarr(tmp_path / "s.zarr")
+        ztd.set_at_("a", torch.tensor(1.0), np.array([-1], dtype=dtype))
+        assert ztd["a"].nonzero().tolist() == [[39_999]]
+
     def test_setitem_index(self, ztd_and_td):
         ztd, td = ztd_and_td
         value = TensorDict(
