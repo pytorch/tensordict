@@ -5,6 +5,7 @@
 import argparse
 import itertools
 import json
+import operator
 import os
 import pickle
 import subprocess
@@ -19,6 +20,7 @@ import numpy as np
 import pytest
 import tensordict.persistent as tensordict_persistent
 import torch
+from _utils_internal import legacy_lazy_mode
 from tensordict import (
     lazy_stack,
     MemoryMappedTensor,
@@ -36,6 +38,7 @@ from tensordict.base import _is_leaf_nontensor, is_tensor_collection
 from tensordict.nn import TensorDictParams
 from tensordict.utils import is_non_tensor
 from torch import multiprocessing as mp
+from torch.autograd import forward_ad
 from torch.utils._pytree import tree_map
 from torch.utils.data import BatchSampler, DataLoader, SequentialSampler
 
@@ -1342,10 +1345,7 @@ class TestH5Serialization:
     @pytest.mark.parametrize(
         "value",
         [
-            NonTensorStack(MetaData(b"a"), MetaData(b"b\0")),
-            NonTensorStack(MetaData(b"a\0"), MetaData(b"a\0")),
             NonTensorStack(MetaData((1, 2)), MetaData((1, 2))),
-            NonTensorStack.from_list([[b"a", b"a"], [b"b\0", b"b"]]),
         ],
     )
     def test_h5_set_unstorable_values_raises(self, tmp_path, value, write):
@@ -1356,6 +1356,132 @@ class TestH5Serialization:
         with pytest.raises((TypeError, ValueError)):
             getattr(h5td, write)("s", value)
         assert h5td["s"] == 7
+        h5td.close()
+
+    # #4089: h5 dropped the NUL characters at the end of bytes
+    @pytest.mark.parametrize("write", ["to_h5", "set", "set_"])
+    @pytest.mark.parametrize(
+        "value",
+        [
+            NonTensorData(b"\0", batch_size=[2]),
+            NonTensorData(b"a\0b\0\0", batch_size=[2]),
+            NonTensorData(b"x" * 299 + b"\0", batch_size=[2]),
+            NonTensorStack(b"a\0", b"b\0"),
+            NonTensorStack(b"", b"\0"),
+            NonTensorStack(b"a", b"a\0"),
+            NonTensorStack(b"x" * 299 + b"\0", b"\0"),
+            # #4094 made these raise
+            NonTensorStack(MetaData(b"a"), MetaData(b"b\0")),
+            NonTensorStack(MetaData(b"a\0"), MetaData(b"a\0")),
+            NonTensorStack.from_list([[b"a", b"a"], [b"b\0", b"b"]]),
+        ],
+    )
+    def test_h5_bytes_keep_nul(self, tmp_path, value, write):
+        path = tmp_path / "file.h5"
+        td = TensorDict(x=torch.zeros(2), batch_size=[2])
+        if write == "to_h5":
+            h5td = td.set("s", value).to_h5(path)
+        else:
+            h5td = td.to_h5(path)
+            h5td.set("s", NonTensorStack("x", "y"))
+            getattr(h5td, write)("s", value)
+        expected = value.tolist()
+        assert h5td.get("s").tolist() == expected
+        assert h5td.to_tensordict().get("s").tolist() == expected
+        assert [h5td[i].get("s").tolist() for i in range(2)] == expected
+        h5td.rename_key_("s", "t")
+        other = PersistentTensorDict(
+            filename=tmp_path / "other.h5", mode="w", batch_size=[2]
+        )
+        other.update(h5td)
+        assert other.get("t").tolist() == expected
+        other.close()
+        clone = h5td.clone(newfile=tmp_path / "clone.h5")
+        assert clone.get("t").tolist() == expected
+        clone.close()
+        h5td.close()
+        h5td = PersistentTensorDict(filename=path, mode="r", batch_size=[2])
+        assert h5td.get("t").tolist() == expected
+        # a pickle of an np.bytes_ would drop the NUL characters again
+        data = pickle.loads(pickle.dumps(h5td.to_tensordict()))
+        assert data.get("t").tolist() == expected
+        h5td.close()
+
+    # #4089: a file gives b"ab\0" as bytes and b"ab" as np.bytes_; a stack of
+    # both, or of two np.bytes_, is a list of bytes
+    @pytest.mark.parametrize("write", ["to_h5", "set", "set_"])
+    @pytest.mark.parametrize("lazy", [False, True])
+    @pytest.mark.parametrize("values", [[b"ab", b"ab\0"], [b"ab", b"cd"]])
+    def test_h5_bytes_nul_two_files(self, tmp_path, values, lazy, write):
+        files = [
+            TensorDict(s=value, x=torch.zeros(3)).to_h5(tmp_path / f"{i}.h5")
+            for i, value in enumerate(values)
+        ]
+        if lazy:
+            td = lazy_stack(files)
+        else:
+            td = torch.stack([file.to_tensordict() for file in files])
+        if write == "to_h5":
+            h5td = td.to_h5(tmp_path / "out.h5")
+        else:
+            h5td = PersistentTensorDict(
+                filename=tmp_path / "out.h5", mode="w", batch_size=[2]
+            )
+            h5td.set("s", NonTensorStack("x", "y"))
+            getattr(h5td, write)("s", td.get("s"))
+        assert h5td.get("s").tolist() == values
+        for file in (*files, h5td):
+            file.close()
+
+    # #4089: a write in place updates or removes the length of the old value
+    @pytest.mark.parametrize(
+        "values",
+        [
+            [b"ab", b"a\0", b"cd", b"\0\0", np.array(b"a", dtype="S2")],
+            [b"\0", b"", b"\0", b"a", b""],
+        ],
+    )
+    def test_h5_bytes_nul_in_place(self, tmp_path, values):
+        h5td = PersistentTensorDict(filename=tmp_path / "file.h5", mode="w")
+        h5td["s"] = values[0]
+        for value in values:
+            h5td.set_("s", NonTensorData(value))
+            assert h5td["s"] == value
+        assert dict(h5td.file["s"].attrs) == {}
+        h5td.close()
+
+    # #4089: over a string of another tool, of fixed or variable length
+    @pytest.mark.parametrize("old", [np.array(b"wxyz"), "wxyz"])
+    def test_h5_bytes_nul_foreign(self, tmp_path, old):
+        with h5py.File(tmp_path / "file.h5", "w") as f:
+            f["s"] = old
+        h5td = PersistentTensorDict(filename=tmp_path / "file.h5", mode="r+")
+        for value in (b"a\0", b"abc", b"abc\0", b"", b"wxyz"):
+            h5td.set_("s", NonTensorData(value))
+            assert h5td["s"] == value
+        h5td.close()
+
+    # #4089: the file has no room for the lengths of so many values, so the
+    # write raises before the old entry is deleted
+    @pytest.mark.parametrize("write", ["set", "set_"])
+    def test_h5_bytes_nul_long_list(self, tmp_path, write):
+        n = 32_001
+        h5td = PersistentTensorDict(
+            filename=tmp_path / "file.h5", mode="w", batch_size=[2, n]
+        )
+        h5td.set("s", NonTensorData(7, batch_size=[2, n]))
+        value = NonTensorStack(
+            NonTensorData(b"a", batch_size=[n]), NonTensorData(b"a\0", batch_size=[n])
+        )
+        with pytest.raises(ValueError, match="NUL characters at the end of bytes"):
+            getattr(h5td, write)("s", value)
+        assert h5td["s"] == 7
+        # values of one length need no list of lengths
+        value = NonTensorStack(
+            NonTensorData(b"ab", batch_size=[n]), NonTensorData(b"a\0", batch_size=[n])
+        )
+        getattr(h5td, write)("s", value)
+        assert h5td.get("s").tolist() == value.tolist()
         h5td.close()
 
     # #3840: strings still replace datetimes, as the write of one string does
@@ -1423,6 +1549,138 @@ class TestH5Serialization:
             getattr(h5td, write)(key, NonTensorStack(*map(cls, value)))
         assert h5td.get(key).tolist() == ["x", "y"]
         h5td.close()
+
+    # #4090: HDF5 ends a path at its first NUL character, so these writes
+    # replaced the entry "old", or created an entry under a shorter key
+    @pytest.mark.parametrize(
+        "key",
+        ["old\0new", ("g", "old\0new"), ("old\0new", "x"), ("new", "a\0"), "a\0"],
+        ids=repr,
+    )
+    @pytest.mark.parametrize(
+        "write",
+        [
+            lambda td, key: td.set(key, torch.ones(2)),
+            lambda td, key: td.set(key, TensorDict(x=torch.ones(2), batch_size=[2])),
+            lambda td, key: td.update({key: "text"}),
+            lambda td, key: td.setdefault(key, torch.ones(2)),
+            lambda td, key: td.create_nested(key),
+            lambda td, key: td.rename_key_("z", key),
+            lambda td, key: lazy_stack([td, td]).set(key, torch.ones(2, 2)),
+        ],
+        ids=[
+            "set",
+            "set_td",
+            "update",
+            "setdefault",
+            "create_nested",
+            "rename_key_",
+            "lazy_stack",
+        ],
+    )
+    def test_h5_write_key_with_nul_raises(self, tmp_path, write, key):
+        td = TensorDict(old=torch.zeros(2), z=torch.zeros(2), batch_size=[2])
+        td["g"] = td.copy()
+        h5td = td.to_h5(tmp_path / "file.h5")
+        with pytest.raises(ValueError, match="cannot hold a NUL character"):
+            write(h5td, key)
+        assert set(h5td.keys(True)) == set(td.keys(True))
+        assert (h5td == td).all()
+        h5td.close()
+
+    # #4090: these calls read, changed, moved, or deleted the entry "old"
+    @pytest.mark.parametrize("key", ["old\0new", ("g", "old\0new")], ids=repr)
+    def test_h5_key_with_nul_is_missing(self, tmp_path, key):
+        td = TensorDict(old=torch.zeros(2), batch_size=[2])
+        td["g"] = td.copy()
+        h5td = td.to_h5(tmp_path / "file.h5")
+        assert key not in h5td.keys(True)
+        assert h5td.get(key, None) is None
+        assert h5td.pop(key, None) is None
+        for call in (
+            lambda: h5td[key],
+            lambda: h5td.set_(key, torch.ones(2)),
+            lambda: h5td.set_at_(key, 1.0, 0),
+            lambda: h5td.rename_key_(key, "new"),
+            lambda: h5td.del_(key),
+        ):
+            with pytest.raises(KeyError):
+                call()
+        assert set(h5td.keys(True)) == set(td.keys(True))
+        assert (h5td == td).all()
+        h5td.close()
+
+    # #4090: a lazy view creates the first group of a new nested key itself
+    def test_h5_lazy_view_write_key_with_nul_raises(self, tmp_path):
+        td = TensorDict(old={"x": torch.zeros(2)}, batch_size=[2])
+        h5td = td.to_h5(tmp_path / "file.h5")
+        with legacy_lazy_mode():
+            view = h5td.unsqueeze(0)
+        with pytest.raises(ValueError, match="cannot hold a NUL character"):
+            view.set(("old\0new", "x"), torch.ones(1, 2))
+        assert (h5td == td).all()
+        h5td.close()
+
+    # #4090: from_dict, which to_h5 calls, saved one of the two entries. It
+    # raises before it creates a file or empties an existing one
+    @pytest.mark.parametrize(
+        "source",
+        [
+            {"old": torch.zeros(2), "old\0new": torch.ones(2)},
+            {"old": torch.zeros(2), "g": {"old\0new": {}}},
+        ],
+        ids=["leaf", "empty"],
+    )
+    @pytest.mark.parametrize(
+        "cls",
+        [
+            dict,
+            TensorDict,
+            lambda source: lazy_stack([TensorDict(source), TensorDict(source)]),
+            lambda source: {"q": TensorDict(source)._get_sub_tensordict(())},
+        ],
+        ids=["dict", "TensorDict", "lazy_stack", "view"],
+    )
+    def test_h5_save_key_with_nul_keeps_file(self, tmp_path, cls, source):
+        path = tmp_path / "file.h5"
+        with pytest.raises(ValueError, match="cannot hold a NUL character"):
+            PersistentTensorDict.from_dict(cls(source), path)
+        assert not path.exists()
+        TensorDict(kept=torch.ones(2)).to_h5(path).close()
+        with pytest.raises(ValueError, match="cannot hold a NUL character"):
+            PersistentTensorDict.from_dict(cls(source), path)
+        with h5py.File(path, "r") as f:
+            assert list(f) == ["kept"]
+
+    # #4090: a stack does not show a key that some of its members lack
+    def test_h5_save_lazy_stack_member_key_with_nul(self, tmp_path):
+        td = TensorDict(a=torch.ones(2))
+        stack = lazy_stack([td, td.copy().set("a\0b", torch.zeros(2))])
+        h5td = PersistentTensorDict.from_dict({"q": stack}, tmp_path / "file.h5")
+        assert set(h5td.keys(True)) == {"q", ("q", "a")}
+        h5td.close()
+
+    # #4090: the check of the keys read the data of every nested file
+    def test_h5_save_reads_nested_file_once(self, tmp_path, monkeypatch):
+        td = TensorDict(a=torch.ones(2), n={"b": torch.zeros(2)}, batch_size=[2])
+        file = td.to_h5(tmp_path / "file.h5")
+        reads = []
+        for name in ("__getitem__", "read_direct"):
+            read = getattr(h5py.Dataset, name)
+            monkeypatch.setattr(
+                h5py.Dataset,
+                name,
+                lambda self, *args, _read=read, **kwargs: (
+                    reads.append(self.name) or _read(self, *args, **kwargs)
+                ),
+            )
+        PersistentTensorDict.from_dict({"q": file}, tmp_path / "copy.h5").close()
+        assert sorted(reads) == ["/a", "/n/b"]
+        # an indexed file, whose nested keys a TensorDict cannot list
+        copy = PersistentTensorDict.from_dict({"q": file[:1]}, tmp_path / "view.h5")
+        assert (copy["q"] == td[:1]).all()
+        copy.close()
+        file.close()
 
     # #3848: a write of strings that h5py cannot encode raised and left the
     # new key part-written in the file
@@ -1832,6 +2090,18 @@ class TestH5Serialization:
         for sub in (h5td["n", "d", "e"], h5td["n"]["d", "e"], child["e"]):
             assert set(sub.keys()) == {"g"}
         h5td.close()
+
+    @pytest.mark.parametrize("op", ["add", "add_", "mod", "bitwise_and"])
+    def test_locked_operand_written_in_place(self, tmp_path, op):
+        # #4075: a locked file as the right operand gives the values written
+        # since an earlier op listed, and cached, its leaves
+        data = TensorDict(x=torch.ones(3, dtype=torch.int64), batch_size=[3])
+        h5td = PersistentTensorDict.from_dict(data, tmp_path / "file.h5").lock_()
+        h5td * 2
+        h5td.set_("x", torch.full((3,), 5))
+        expected = getattr(data.clone(), op)(data * 5)
+        out = getattr(data.clone(), op)(h5td)
+        assert (out == expected).all()
 
     def test_device_setter(self, tmp_path):
         # as on a TensorDict, the device changes only through to()
@@ -3059,6 +3329,226 @@ def test_sub_td_inplace_methods_tensor_write_nested_file(tmp_path, idx):
     h5td = PersistentTensorDict.from_h5(path)
     torch.testing.assert_close(h5td.to_tensordict(), expected["h"])
     h5td.close()
+
+
+class _FileX(TensorClass):
+    x: torch.Tensor
+
+
+class _TypedNested(TypedTensorDict):
+    a: torch.Tensor
+    n: TensorDict
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize(
+    "layout",
+    [
+        lambda td: td,
+        lambda td: td.lock_(),
+        lambda td: TensorDict(m=td, batch_size=[3]),
+        lambda td: TensorDictParams(td, no_convert=True),
+        lambda td: TensorDict(m=_TypedNested._wrap_td(td), batch_size=[3]),
+        lambda td: _NestedData._from_tensordict(td),
+        lambda td: TensorDict(m=_NestedData._from_tensordict(td), batch_size=[3]),
+        lambda td: lazy_stack([td, td.to_tensordict()], 1),
+        lambda td: TensorDict(m=lazy_stack([td], 1), batch_size=[3]),
+        lambda td: TensorDict(
+            m=lazy_stack([td.to_tensordict()], 1), n=td, batch_size=[3]
+        ),
+    ],
+    ids=[
+        "dense",
+        "locked",
+        "nested",
+        "params",
+        "typed",
+        "tensorclass",
+        "nested-tensorclass",
+        "lazy",
+        "nested-lazy",
+        "next-to-lazy",
+    ],
+)
+def test_inplace_methods_tensor_write_nested_file(tmp_path, layout):
+    # #4106: the in-place math with a tensor operand writes to the h5 file that
+    # a tensordict holds and returns the tensordict, as in memory
+    n = TensorDict(
+        x=torch.arange(1.0, 4.0),
+        g=TensorDict(z=torch.arange(6.0).view(3, 2), batch_size=[3]),
+        batch_size=[3],
+    )
+    path = tmp_path / "file.h5"
+    file = PersistentTensorDict.from_dict(n, filename=path)
+    data, expected = (
+        layout(TensorDict(a=torch.arange(3.0), n=value, batch_size=[3]))
+        for value in (file, n)
+    )
+    w = torch.arange(1.0, 1.0 + data.numel()).view(data.shape)
+    for call in (
+        lambda td: td.add_(w),
+        lambda td: td.sub_(w, alpha=3),
+        lambda td: td.mul_(w),
+        lambda td: td.div_(w * 2),
+        lambda td: td.pow_(torch.full_like(w, 2)),
+        lambda td: td.clamp_min_(w),
+        lambda td: td.lerp_(w, 0.5),
+        lambda td: td.lerp_(w, w / 10),
+        lambda td: td.addcmul_(w, w, value=2),
+        lambda td: td.addcdiv_(w, w + 1),
+        lambda td: operator.iadd(td, w),
+    ):
+        assert call(data) is data
+        call(expected)
+        torch.testing.assert_close(file.to_tensordict(), n)
+        torch.testing.assert_close(data.to_tensordict(), expected.to_tensordict())
+    # the out-of-place math leaves the file as it is
+    data.add(w)
+    file.close()
+    h5td = PersistentTensorDict.from_h5(path)
+    torch.testing.assert_close(h5td.to_tensordict(), n)
+    h5td.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_inplace_methods_tensor_nested_file_once(tmp_path):
+    # #4106: a file that a tensordict holds twice changes once, as with a
+    # number, and a call that raises leaves the file as it is
+    td = TensorDict(x=torch.zeros(3), batch_size=[3])
+    file = PersistentTensorDict.from_dict(td, filename=tmp_path / "file.h5")
+    one = torch.ones(3)
+    data = TensorDict(f=file, g=file, batch_size=[3])
+    assert data.add_(one) is data
+    assert (file["x"] == 1).all()
+    data = TensorDict(f=file, i=torch.zeros(3, dtype=torch.int), batch_size=[3])
+    with pytest.raises(RuntimeError, match="result type Float can't be cast"):
+        data.add_(one)
+    with pytest.raises(RuntimeError):
+        data.add_(torch.ones(2))
+    assert (file["x"] == 1).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.filterwarnings("error")
+def test_inplace_methods_tensor_nested_read_only_file(tmp_path):
+    # #4106: a read-only file can't take the result: the call returns a new
+    # tensordict with it. The writable file next to it is written.
+    td = TensorDict(x=torch.zeros(3), batch_size=[3])
+    PersistentTensorDict.from_dict(td, filename=tmp_path / "0.h5").close()
+    read_only = PersistentTensorDict.from_h5(tmp_path / "0.h5")
+    writable = PersistentTensorDict.from_dict(td, filename=tmp_path / "1.h5")
+    data = TensorDict(f=read_only, g=writable, y=torch.zeros(3), batch_size=[3])
+    result = data.add_(torch.ones(3))
+    assert result is not data
+    for value in result.values(True, True):
+        assert (value == 1).all()
+    assert (data["y"] == 1).all()
+    assert (writable["x"] == 1).all()
+    assert (read_only["x"] == 0).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_inplace_methods_tensor_write_nested_rows(tmp_path):
+    # #4106: the in-place math with a tensor operand writes to the rows of an
+    # h5 file that a tensordict holds, and of a tensordict in memory
+    dense = TensorDict(x=torch.zeros(4), batch_size=[4])
+    file = PersistentTensorDict.from_dict(dense, filename=tmp_path / "file.h5")
+    w = torch.arange(1.0, 4.0)
+    idx = torch.tensor([0, 1, 3])
+    for source, rows in (
+        (file, file[idx]),
+        (dense, dense._get_sub_tensordict(idx)),
+    ):
+        data = TensorDict(y=torch.zeros(3), rows=rows, batch_size=[3])
+        assert data.add_(w) is data
+        assert source["x"].tolist() == [1, 2, 0, 3]
+    # h5py can read some rows that it can't write: as with a number, the call
+    # raises once the tensors in memory have changed
+    for idx, match in (
+        (torch.tensor([3, 1, 0]), "must be in increasing order"),
+        (torch.tensor([[0], [1], [3]]), "Only 1D arrays allowed"),
+    ):
+        rows = file[idx]
+        data = TensorDict(y=torch.zeros(3), rows=rows, batch_size=[3])
+        for other in (1, torch.ones(3)):
+            with pytest.raises(TypeError, match=match):
+                data.add_(other)
+        assert (data["y"] == 2).all()
+        assert file["x"].tolist() == [1, 2, 0, 3]
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.filterwarnings("error")
+def test_inplace_methods_tensor_write_nested_wrapped_file(tmp_path):
+    # #4106: also to a file, or its rows, that a tensorclass or a
+    # TypedTensorDict wraps, without a warning
+    dense = TensorDict(x=torch.zeros(4), batch_size=[4])
+    file = PersistentTensorDict.from_dict(dense, filename=tmp_path / "file.h5")
+    ones = torch.ones(4)
+    for i, entry in enumerate(
+        (
+            _FileX._from_tensordict(file),
+            _FileX._from_tensordict(file[:]),
+            _TypedX._wrap_td(file),
+            _TypedX._wrap_td(_FileX._from_tensordict(file)),
+        ),
+        1,
+    ):
+        data = TensorDict(y=torch.zeros(4), m=entry, batch_size=[4])
+        if i > 2:
+            # rows of a file can't be locked
+            data.lock_()
+        assert data.add_(ones) is data
+        assert (file["x"] == i).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_inplace_methods_grad_tensor_nested_file(tmp_path):
+    # #4106: a file can't hold a gradient, or a tangent of forward AD: the call
+    # returns a new tensordict that has it, and leaves the file as it is
+    dense = TensorDict(x=torch.full((3,), 2.0), batch_size=[3])
+    file = PersistentTensorDict.from_dict(dense, filename=tmp_path / "file.h5")
+    data = TensorDict(f=file, batch_size=[3])
+    w = torch.full((3,), 3.0, requires_grad=True)
+    result = data.mul_(w)
+    assert (result["f", "x"] == 6).all()
+    result["f", "x"].sum().backward()
+    assert (w.grad == 2).all()
+    with forward_ad.dual_level():
+        dual = forward_ad.make_dual(w.detach(), torch.ones(3))
+        result = data.mul_(dual)
+        assert (forward_ad.unpack_dual(result["f", "x"]).tangent == 2).all()
+    torch.testing.assert_close(file.to_tensordict(), dense)
+    with torch.no_grad():
+        assert data.mul_(w) is data
+    assert (file["x"] == 6).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("other", [1, torch.ones(3)], ids=["number", "tensor"])
+@pytest.mark.parametrize(
+    "layout",
+    [
+        lambda td: td,
+        lambda td: TensorDict(m=td, batch_size=[3]),
+        lambda td: TensorDict(m=_TypedNested._wrap_td(td), batch_size=[3]),
+        lambda td: TensorDict(m=_TypedX._wrap_td(td["n"]), batch_size=[3]),
+    ],
+    ids=["dense", "nested", "nested-typed", "typed-over-file"],
+)
+def test_inplace_methods_locked_nested_file_read_again(tmp_path, layout, other):
+    # #4106: a locked tensordict caches the leaves that it has read from a
+    # file. After an in-place method has written the file, it reads them again.
+    dense = TensorDict(x=torch.zeros(3), g={"z": torch.zeros(3)}, batch_size=[3])
+    file = PersistentTensorDict.from_dict(dense, filename=tmp_path / "file.h5")
+    data = layout(TensorDict(a=torch.zeros(3), n=file, batch_size=[3])).lock_()
+    # so does another locked tensordict that holds a group of the file
+    holder = TensorDict(b=file["g"], batch_size=[3]).lock_()
+    for _ in range(3):
+        assert data.add_(other) is data
+        nodes = [data, *(v for v in data.values() if is_tensor_collection(v))]
+        for td in [*nodes, file["g"], holder]:
+            torch.testing.assert_close((td * 1).to_tensordict(), td.to_tensordict())
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")

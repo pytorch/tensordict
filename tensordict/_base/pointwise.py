@@ -30,6 +30,7 @@ from tensordict.base import (
     _has_lazy_stack,
     _is_leaf_or_lazy_stack,
     _is_tensor_collection,
+    _match_stack_dims,
     _maybe_broadcast_other,
     _mixes_lazy_stacks,
     _NESTED_TENSORS_AS_LISTS,
@@ -349,6 +350,7 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         if _is_tensor_collection(type(other)):
             try:
+                (other,) = _match_stack_dims(self, keys, other, default=None)
                 new_keys, other_val = other._items_list(True, True, sorting_keys=keys)
             except KeyError:
                 # a lazy stack nested in a dense tensordict gives keys such as
@@ -1092,6 +1094,7 @@ class _PointwiseOps:
             )
         keys, vals = self._items_list(True, True)
         if _is_tensor_collection(type(other)):
+            (other,) = _match_stack_dims(self, keys, other, default=default)
             keys, vals, other_val = _pair_with_default(keys, vals, other, default)
             vals = [(v1.bitwise_and(v2)) for v1, v2 in zip(vals, other_val)]
         else:
@@ -1134,6 +1137,7 @@ class _PointwiseOps:
             )
         keys, vals = self._items_list(True, True)
         if _is_tensor_collection(type(other)):
+            (other,) = _match_stack_dims(self, keys, other, default=default)
             keys, vals, other_val = _pair_with_default(keys, vals, other, default)
             vals = [(v1.logical_and(v2)) for v1, v2 in zip(vals, other_val)]
         else:
@@ -1201,6 +1205,7 @@ class _PointwiseOps:
                     return self.apply(lambda x: x.add(other, alpha=alpha))
                 return self.apply(lambda x: x + other)
         if _is_tensor_collection(type(other)):
+            (other,) = _match_stack_dims(self, keys, other, default=default)
             keys, vals, other_val = _pair_with_default(keys, vals, other, default)
         else:
             other_val = other
@@ -1237,6 +1242,7 @@ class _PointwiseOps:
         """
         if _is_tensor_collection(type(other)):
             keys, vals = self._items_list(True, True)
+            (other,) = _match_stack_dims(self, keys, other)
             other_val = other._values_list(True, True, sorting_keys=keys)
         else:
             vals = self._values_list(True, True)
@@ -1308,6 +1314,7 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         if not vals:
             return self.copy()
+        end, weight = _match_stack_dims(self, keys, end, weight)
         if _is_tensor_collection(type(end)):
             end_val = _values_by_key(end, keys)
         else:
@@ -1355,6 +1362,7 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         if not vals:
             return self
+        end, weight = _match_stack_dims(self, keys, end, weight)
         try:
             if _is_tensor_collection(type(end)):
                 end_val = _values_by_key(end, keys)
@@ -1407,6 +1415,7 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         if not vals:
             return self.copy()
+        other1, other2 = _match_stack_dims(self, keys, other1, other2)
         if _is_tensor_collection(type(other1)):
             other1_val = _values_by_key(other1, keys)
         else:
@@ -1439,6 +1448,7 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         if not vals:
             return self
+        other1, other2 = _match_stack_dims(self, keys, other1, other2)
         if _is_tensor_collection(type(other1)):
             other1_val = _values_by_key(other1, keys)
         else:
@@ -1492,6 +1502,7 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         if not vals:
             return self.copy()
+        other1, other2 = _match_stack_dims(self, keys, other1, other2)
         if _is_tensor_collection(type(other1)):
             other1_val = _values_by_key(other1, keys)
         else:
@@ -1524,6 +1535,7 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         if not vals:
             return self
+        other1, other2 = _match_stack_dims(self, keys, other1, other2)
         if _is_tensor_collection(type(other1)):
             other1_val = _values_by_key(other1, keys)
         else:
@@ -1578,6 +1590,7 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         no_tensors = not vals
         if _is_tensor_collection(type(other)):
+            (other,) = _match_stack_dims(self, keys, other, default=default)
             keys, vals, other_val = _pair_with_default(keys, vals, other, default)
         else:
             other_val = other
@@ -1612,6 +1625,7 @@ class _PointwiseOps:
         """
         if _is_tensor_collection(type(other)):
             keys, vals = self._items_list(True, True)
+            (other,) = _match_stack_dims(self, keys, other)
             other_val = other._values_list(True, True, sorting_keys=keys)
         else:
             vals = self._values_list(True, True)
@@ -1675,6 +1689,7 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         no_tensors = not vals
         if _is_tensor_collection(type(other)):
+            (other,) = _match_stack_dims(self, keys, other, default=default)
             keys, vals, other_val = _pair_with_default(keys, vals, other, default)
         else:
             other_val = other
@@ -1710,6 +1725,7 @@ class _PointwiseOps:
             return _apply_keyword_tensor(self, "mod", lambda x: x % other, other)
         keys, vals = self._items_list(True, True)
         if _is_tensor_collection(type(other)):
+            (other,) = _match_stack_dims(self, keys, other, default=None)
             new_keys, other_val = other._items_list(True, True, sorting_keys=keys)
         else:
             other_val = other
@@ -1734,6 +1750,7 @@ class _PointwiseOps:
         """
         if _is_tensor_collection(type(other)):
             keys, vals = self._items_list(True, True)
+            (other,) = _match_stack_dims(self, keys, other)
             other_val = other._values_list(True, True, sorting_keys=keys)
         else:
             vals = self._values_list(True, True)
@@ -1790,6 +1807,7 @@ class _PointwiseOps:
             else:
                 return self.apply(lambda x: x * other)
         if _is_tensor_collection(type(other)):
+            (other,) = _match_stack_dims(self, keys, other, default=default)
             keys, vals, other_val = _pair_with_default(keys, vals, other, default)
         else:
             other_val = other
@@ -1819,6 +1837,7 @@ class _PointwiseOps:
         if _is_tensor_collection(type(other)):
             keys, vals = self._items_list(True, True)
             try:
+                (other,) = _match_stack_dims(self, keys, other)
                 other_val = other._values_list(True, True, sorting_keys=keys)
             except KeyError:
                 if not _same_leaf_keys(self, (other,)):
@@ -1886,6 +1905,7 @@ class _PointwiseOps:
             else:
                 return self.apply(lambda x: torch.clamp_min(x, other))
         if _is_tensor_collection(type(other)):
+            (other,) = _match_stack_dims(self, keys, other, default=default)
             keys, vals, other_val = _pair_with_default(keys, vals, other, default)
         else:
             other_val = other
@@ -1915,6 +1935,7 @@ class _PointwiseOps:
         if _is_tensor_collection(type(other)):
             keys, vals = self._items_list(True, True)
             try:
+                (other,) = _match_stack_dims(self, keys, other)
                 other_val = other._values_list(True, True, sorting_keys=keys)
             except KeyError:
                 if not _same_leaf_keys(self, (other,)):
@@ -1982,6 +2003,7 @@ class _PointwiseOps:
             else:
                 return self.apply(lambda x: torch.clamp_max(x, other))
         if _is_tensor_collection(type(other)):
+            (other,) = _match_stack_dims(self, keys, other, default=default)
             keys, vals, other_val = _pair_with_default(keys, vals, other, default)
         else:
             other_val = other
@@ -2009,6 +2031,7 @@ class _PointwiseOps:
         if _is_tensor_collection(type(other)):
             keys, vals = self._items_list(True, True)
             try:
+                (other,) = _match_stack_dims(self, keys, other)
                 other_val = other._values_list(True, True, sorting_keys=keys)
             except KeyError:
                 if not _same_leaf_keys(self, (other,)):
@@ -2082,6 +2105,7 @@ class _PointwiseOps:
             else:
                 return self.apply(lambda x: x.clamp_max(other))
         if _is_tensor_collection(type(other)):
+            (other,) = _match_stack_dims(self, keys, other, default=default)
             keys, vals, other_val = _pair_with_default(keys, vals, other, default)
         else:
             other_val = other
@@ -2117,6 +2141,7 @@ class _PointwiseOps:
         if _is_tensor_collection(type(other)):
             keys, vals = self._items_list(True, True)
             try:
+                (other,) = _match_stack_dims(self, keys, other)
                 other_val = other._values_list(True, True, sorting_keys=keys)
             except KeyError:
                 if not _same_leaf_keys(self, (other,)):
@@ -2188,6 +2213,7 @@ class _PointwiseOps:
             else:
                 return self.apply(lambda x: x.clamp_min(other))
         if _is_tensor_collection(type(other)):
+            (other,) = _match_stack_dims(self, keys, other, default=default)
             keys, vals, other_val = _pair_with_default(keys, vals, other, default)
         else:
             other_val = other
@@ -2290,6 +2316,7 @@ class _PointwiseOps:
         """
         if _is_tensor_collection(type(other)):
             keys, vals = self._items_list(True, True)
+            (other,) = _match_stack_dims(self, keys, other)
             other_val = other._values_list(True, True, sorting_keys=keys)
         else:
             vals = self._values_list(True, True)
@@ -2330,6 +2357,7 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         no_tensors = not vals
         if _is_tensor_collection(type(other)):
+            (other,) = _match_stack_dims(self, keys, other, default=default)
             keys, vals, other_val = _pair_with_default(keys, vals, other, default)
         else:
             other_val = other
@@ -2354,6 +2382,7 @@ class _PointwiseOps:
         """
         if _is_tensor_collection(type(other)):
             keys, vals = self._items_list(True, True)
+            (other,) = _match_stack_dims(self, keys, other)
             other_val = other._values_list(True, True, sorting_keys=keys)
         else:
             vals = self._values_list(True, True)
@@ -2397,6 +2426,7 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         no_tensors = not vals
         if _is_tensor_collection(type(other)):
+            (other,) = _match_stack_dims(self, keys, other, default=default)
             keys, vals, other_val = _pair_with_default(keys, vals, other, default)
         else:
             other_val = other
