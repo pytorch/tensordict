@@ -1518,6 +1518,35 @@ def _raise_if_mapped_elsewhere(td, folder: str) -> None:
             MemoryMappedTensor.from_tensor(value, filename=f"{folder}_")
 
 
+def _raise_if_loaded_from_dense(td, root: Path) -> None:
+    """Raises if a lazy stack in ``td`` took its Packed entries from a dense save in ``root``.
+
+    ``load_memmap_()`` would put a lazy stack in the place of that save: the
+    members can hold copies of the rows, which are mapped to no file elsewhere.
+    """
+    td = _unwrap(td)
+    if not _has_packed(td):
+        return
+    if isinstance(td, LazyStackedTensorDict):
+        folder, values = td._memmap_prefix, td.tensordicts
+        if (
+            folder is not None
+            and folder.is_relative_to(root)
+            and _load_metadata(folder)["_type"] != str(type(td))
+        ):
+            raise RuntimeError(
+                f"The dense save in {str(folder)!r} is loaded, but a lazy stack can't be "
+                "memory-mapped to its files. Call unlock_() before load_memmap_()."
+            )
+    elif isinstance(td, TensorDict):
+        values = td._tensordict.values()
+    else:
+        return  # rows, which hold no lazy stack
+    for value in values:
+        if _is_tensor_collection(type(value)):
+            _raise_if_loaded_from_dense(value, root)
+
+
 class LazyStackedTensorDict(TensorDictBase):
     """A stack of tensordicts that keeps each input as a separate tensordict.
 
@@ -5683,18 +5712,6 @@ class LazyStackedTensorDict(TensorDictBase):
                     root = os.path.join(prefix.absolute(), "")
                     for i, td in enumerate(self.tensordicts):
                         _raise_if_mapped_elsewhere(td, f"{root}{i}{os.sep}")
-                    if (
-                        prefix == self._memmap_prefix
-                        and _has_packed(self)
-                        and (prefix / "meta.json").exists()
-                        and _load_metadata(prefix)["_type"] != str(type(self))
-                    ):
-                        # load_memmap_ gave the members copies of the rows, which
-                        # no file elsewhere stops
-                        raise RuntimeError(
-                            "Cannot save a lazy stack over the dense save that it was "
-                            f"loaded from, in {str(prefix)!r}."
-                        )
                 save_metadata()
             else:
                 futures.append(executor.submit(save_metadata))

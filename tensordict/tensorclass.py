@@ -55,7 +55,12 @@ import torch
 from tensordict import base as _td_base
 from tensordict._base.serialization import _check_flat_state_dict_keys
 from tensordict._deprecation import deprecated, warn_deprecated
-from tensordict._lazy import _GATHER, _where_selects_whole, LazyStackedTensorDict
+from tensordict._lazy import (
+    _GATHER,
+    _raise_if_loaded_from_dense,
+    _where_selects_whole,
+    LazyStackedTensorDict,
+)
 from tensordict._nestedkey import NestedKey
 from tensordict._pytree import _register_td_node
 from tensordict._td import is_tensor_collection, NO_DEFAULT, TensorDict, TensorDictBase
@@ -3813,6 +3818,7 @@ def _load_memmap_(
             f"instance of {type(self).__name__}. load_memmap() returns it."
         )
     if is_memmap and td._memmap_prefix is not None:
+        _raise_if_loaded_from_dense(td, td._memmap_prefix)
         td.memmap_()
     return self
 

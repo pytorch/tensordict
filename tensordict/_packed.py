@@ -327,6 +327,7 @@ _RESIZED = (
     "operation in place changed the number of rows. Build a new entry instead, "
     "Packed(rows, counts=counts)."
 )
+_NOT_SAVED = "The counts of the Packed entry in {} do not fit its rows: {}"
 # Compiled code hands these three to a GPU, which takes at most 254 characters
 _OTHER_COUNTS = (
     "The elements of the two Packed entries have different numbers of rows, so their "
@@ -1360,6 +1361,9 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             fields = _td_method(self.rows, "keys")()
         else:
             fields = [key[1:] for key in keys if key[0] == "rows"]
+        if not fields and not kwargs.get("inplace"):
+            # empty() leaves out the __post_init__ of a class, which would see no fields
+            return self._with_rows(_td_method(self.rows, "empty")())
         rows = self.rows._select(*fields, strict=strict, **kwargs)
         return self if rows is self.rows else self._with_rows(rows)
 
@@ -1429,9 +1433,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             counts = flat.reshape(shape)
             return cls._parse_counts(counts, rows.batch_size[0], _rows_device(rows))
         except ValueError as err:
-            raise RuntimeError(
-                f"The counts of the Packed entry in {where} do not fit its rows: {err}"
-            ) from err
+            raise RuntimeError(_NOT_SAVED.format(where, err)) from err
 
     # Override: writes the rows as a nested tensordict, and the counts beside them.
     def _memmap_(self, *, prefix, inplace, existsok, **kwargs):
@@ -1470,16 +1472,16 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
         shape = {"shape": metadata["shape"], "dtype": "torch.int64"}
         counts = TensorDict._load_memmap(prefix, {"counts": shape}, **kwargs)["counts"]
         counts = counts.as_subclass(Tensor).clone()
-        # the rows are read into those of ``out`` only if their number is the same,
-        # in the files too: a save that stopped half-way can leave another one there
-        old_rows = None
+        # if their number is the same, the rows are read into a copy of those of ``out``
+        into = None
         if out is not None and out.rows.batch_size[:1] == (int(counts.sum()),):
-            saved = TensorDict.load_memmap(prefix / "rows", device="meta", **kwargs)
-            if saved.batch_size[:1] == out.rows.batch_size[:1]:
-                old_rows = out.rows
+            into = _td_method(out.rows, "copy")()
         rows = TensorDict.load_memmap(
-            prefix / "rows", device=device, out=old_rows, **kwargs
+            prefix / "rows", device=device, out=into, **kwargs
         )
+        if into is not None and not rows._check_batch_size(raise_exception=False):
+            # a save that stopped half-way has written other rows, but not the counts
+            raise RuntimeError(_NOT_SAVED.format(prefix, "Got other rows."))
         segments = cls._saved_segments(counts, metadata["shape"], rows, prefix)
         if out is None:
             out, names = cls.__new__(cls), metadata.get("_names")

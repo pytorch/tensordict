@@ -3124,6 +3124,9 @@ class _Serialization:
         # Without a directory (archive, lazy stack, mode="r"), memmap_() would
         # copy every leaf into memory: leave the tensordict unlocked instead.
         if is_memmap and self._memmap_prefix is not None:
+            from tensordict._lazy import _raise_if_loaded_from_dense
+
+            _raise_if_loaded_from_dense(self, self._memmap_prefix)
             self.memmap_()
         return self
 

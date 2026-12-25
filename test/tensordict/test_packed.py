@@ -3987,6 +3987,14 @@ class _Copies(TorchDispatchMode):
         return out
 
 
+class _CheckedRows(TensorClass):
+    x: Tensor
+
+    def __post_init__(self):
+        if not self.x.isfinite().all():
+            raise ValueError("Got values that are not finite.")
+
+
 class TestSaveLoad:
     @_params(_SAVE_LOAD)
     def test_round_trip(self, op, tmp_path):
@@ -4136,6 +4144,21 @@ class TestSaveLoad:
         with pytest.raises(RuntimeError):
             stack.load_memmap_(saved)
         assert files() == before
+        # a stack with other entries can take the place of the save
+        stack.update(make())
+        stack.memmap_(saved)
+        loaded = TensorDict.load_memmap(saved)
+        assert type(loaded["g"] if nested else loaded) is LazyStackedTensorDict
+
+    def test_load_into_a_class_that_checks_its_values(self, tmp_path):
+        batch = TensorDict(
+            a=Packed(_CheckedRows(torch.arange(3.0), batch_size=[3]), counts=[1, 2]),
+            batch_size=[2],
+        )
+        mapped = batch.memmap(tmp_path)
+        out = batch.clone().zero_().load_memmap_(tmp_path)
+        for td in (out, mapped.memmap_refresh_()):
+            assert tensordict.assert_close(td, batch)
 
     def test_read_only_load(self, tmp_path):
         saved = Packed(_atoms(3), counts=[1, 2])
@@ -5218,6 +5241,22 @@ class TestPytree:
 
 
 class TestRows:
+    @_params(
+        {
+            "zero_": lambda batch: batch.zero_(),
+            "clamp": lambda batch: batch.clamp(0, 1),
+            "consolidate": lambda batch: batch.consolidate(),
+            "filter_non_tensor_data": lambda batch: batch.filter_non_tensor_data(),
+            "empty": lambda batch: TensorDict(a=batch["a"].empty(), batch_size=[2]),
+        }
+    )
+    def test_class_that_checks_its_values(self, op):
+        # its __post_init__ does not run before it has its fields
+        rows = _CheckedRows(torch.arange(3.0), batch_size=[3])
+        out = op(TensorDict(a=Packed(rows, counts=[1, 2]), batch_size=[2]))
+        assert type(out["a"].rows) is _CheckedRows
+        assert out["a"].counts.tolist() == [1, 2]
+
     @_params(
         {
             "gather": lambda rows: rows.gather(0, torch.tensor([0, 1]), inplace=True),
