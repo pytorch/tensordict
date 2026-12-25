@@ -6808,8 +6808,8 @@ print("done")
                     assert_allclose_td(item, expected)
 
     def test_maybe_dense_stack_on_tensorclass(self):
-        # #4179: called on a tensorclass, it wrapped the lazy stack in that
-        # class, and then repr(), [0], and unbind() raised.
+        # #4179: called on a tensorclass, it raised an AttributeError, too. A
+        # Data around both items would raise for repr(), [0], and unbind().
         class Data(TensorClass):
             x: torch.Tensor
 
