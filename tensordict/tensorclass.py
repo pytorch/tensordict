@@ -62,6 +62,7 @@ from tensordict._td import is_tensor_collection, NO_DEFAULT, TensorDict, TensorD
 from tensordict._td_memmap import _format_metadata
 from tensordict._tensorcollection import TensorCollection
 from tensordict._torch_func import _POINTWISE_FUNCTIONS, TD_HANDLED_FUNCTIONS
+from tensordict._utils_key_json import json_dumps
 from tensordict._utils_options import (
     _CAPTURE_IN_THREAD,
     _set_capture_non_tensor_stack,
@@ -3615,6 +3616,46 @@ def _load_pickle_file(path, *, allow_pickle: bool | None):
         return pickle.load(pickle_file)
 
 
+def _holds_loaded(td, loaded) -> bool:
+    """Whether ``td`` holds the entries of ``loaded``, which ``load_memmap(out=td)`` returned (#4128).
+
+    A saved lazy stack is loaded into the rows of ``td`` along its dim, which
+    are new tensordicts if ``td`` does not hold them. ``td`` may hold more.
+    """
+    non_tensor = is_non_tensor(td), is_non_tensor(loaded)
+    if not any(non_tensor):
+        td, loaded = _td_base._unwrap(td), _td_base._unwrap(loaded)
+    if td is loaded:
+        return True
+    if not is_tensor_collection(td) or not is_tensor_collection(loaded):
+        # Tensors without elements hold the same data
+        return (
+            isinstance(td, Tensor)
+            and isinstance(loaded, Tensor)
+            and not td.numel()
+            and td.shape == loaded.shape
+            and td.dtype == loaded.dtype
+        )
+    if isinstance(loaded, LazyStackedTensorDict):
+        dim, rows = loaded.stack_dim, loaded.tensordicts
+        return td.batch_size[dim : dim + 1] == (len(rows),) and all(
+            map(_holds_loaded, td.unbind(dim), rows)
+        )
+    if any(non_tensor):
+        old, new = td.tolist(), loaded.tolist()
+        has_json = _is_json_serializable(old), _is_json_serializable(new)
+        return all(non_tensor) and (
+            _check_equal(old, new)
+            # a tuple is saved as a list, and NaN does not equal itself: compare
+            # the JSON forms. Two values without one can't be told apart.
+            or not any(has_json)
+            or (all(has_json) and json_dumps(old) == json_dumps(new))
+        )
+    return set(loaded.keys()).issubset(td.keys()) and all(
+        _holds_loaded(td._get_str(k, None), x) for k, x in loaded.items()
+    )
+
+
 def _load_memmap(
     cls,
     prefix: Path,
@@ -3670,7 +3711,7 @@ def _load_memmap(
         if getattr(current._load_memmap, "__func__", None) is _load_memmap:
             cls = current
     result = cls._from_tensordict(td, non_tensordict, rebuild=False)
-    if tc_out is not None:
+    if tc_out is not None and (td is out or _holds_loaded(out, td)):
         tc_out._non_tensordict.clear()
         tc_out._non_tensordict.update(result._non_tensordict)
         return tc_out
@@ -3725,7 +3766,7 @@ def _load_memmap_(
     if loaded is not self and loaded is not td:
         raise ValueError(
             f"Cannot load a saved {type(loaded).__name__} in place into an "
-            f"instance of {type(self).__name__}."
+            f"instance of {type(self).__name__}. load_memmap() returns it."
         )
     if is_memmap and td._memmap_prefix is not None:
         td.memmap_()
