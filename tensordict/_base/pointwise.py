@@ -128,21 +128,43 @@ def _key_without_index(td: TensorCollection, key: NestedKey) -> tuple[str, ...]:
     return (*names, leaf)
 
 
+def _meets_lazy_stack(td: TensorCollection, path: tuple[str, ...]) -> bool:
+    """Whether ``path`` leads to or through a lazy stack in ``td``, up to where ``td`` has it.
+
+    No data of a file is read: a file cannot hold a lazy stack.
+    """
+    for name in path:
+        if type(td) is _td_base._TENSORDICT_TYPE:
+            td = td._tensordict.get(name)
+        else:
+            td = _unwrap_params(td)
+            if td._members_as_lists() is not None:
+                return True
+            if td._reads_return_copies:
+                return False
+            td = td._get_str(name, None)
+        if not _is_tensor_collection(type(td)):
+            return False
+    return (
+        type(td) is not _td_base._TENSORDICT_TYPE
+        and _unwrap_params(td)._members_as_lists() is not None
+    )
+
+
 def _check_stacks_pair(
-    td: TensorCollection, keys: list, other: TensorCollection, new_keys: list
+    td: TensorCollection, keys: list, other: TensorCollection, extra: list
 ) -> None:
-    """Raises a ``RuntimeError`` if a leaf that only ``other`` lists is in a lazy stack there, or in one of ``td``.
+    """Raises a ``RuntimeError`` if a leaf that only ``other`` lists, under ``extra``, is in a lazy stack there, or in one of ``td``.
 
     Its key, such as ``("0", "a")`` next to ``"a"``, does not pair (#4164).
     """
-    for key in new_keys:
-        # digits sort before letters: only a key like ("0", "a") needs a closer look
-        if type(key) is tuple and min(key) < ":":
+    for path in {key[:-1] if type(key) is tuple else () for key in extra}:
+        if _meets_lazy_stack(td, path) or _meets_lazy_stack(other, path):
             break
     else:
         return
     held = {_key_without_index(td, key) for key in keys}
-    for key in sorted(set(new_keys).difference(keys), key=str):
+    for key in sorted(extra, key=str):
         name = _key_without_index(other, key)
         if name in held or name != _unravel_key_to_tuple(key):
             raise RuntimeError(
@@ -171,13 +193,14 @@ def _pair_with_default(
         # other has no tensors
         other_val = _default_for_leaves(td, keys, vals, default, keep_batch=True)
     elif default is not None:
+        as_dict = dict(zip(keys, vals))
         # without keys, the op continues in _op_without_tensors()
         if 0 < len(keys) < len(new_keys) and isinstance(default, Tensor):
-            _check_stacks_pair(td, keys, other, new_keys)
-            if default.ndim and td.is_locked and _has_lazy_stack(td):
-                # the value for an entry in a member can be wrong
+            if td.is_locked and (_has_lazy_stack(td) or _has_lazy_stack(other)):
+                # the values of a lazy stack can be wrong
                 raise RuntimeError(_LOCK_ERROR)
-        as_dict = dict(zip(keys, vals))
+            extra = [key for key in new_keys if key not in as_dict]
+            _check_stacks_pair(td, keys, other, extra)
         vals = [as_dict.get(key, default) for key in new_keys]
         keys = new_keys
     return keys, vals, other_val
