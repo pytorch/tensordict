@@ -1375,8 +1375,20 @@ class _ZarrBackend(_PersistentBackend):
             )
         return shape
 
+    @classmethod
+    def _copy_int_arrays(cls, idx):
+        """``idx`` with a copy of each array of signed integers in it."""
+        if isinstance(idx, tuple):
+            return tuple(cls._copy_int_arrays(item) for item in idx)
+        if isinstance(idx, np.ndarray) and idx.dtype.kind == "i":
+            return idx.copy()
+        return idx
+
     def write_at(self, node, idx, value) -> None:
-        idx = self._normalize_index(idx)
+        original_idx = self._normalize_index(idx)
+        # zarr before 3.4 adds the length of the dim to the negative entries of
+        # an index array, in place: it gets copies (#4126)
+        idx = self._copy_int_arrays(original_idx)
         strings = None
         if (
             isinstance(value, _ZarrNonTensorPayload)
@@ -1462,7 +1474,7 @@ class _ZarrBackend(_PersistentBackend):
             )
             try:
                 full = node[...]
-                full[idx] = value
+                full[original_idx] = value
                 node[...] = full
             except Exception:
                 raise err
