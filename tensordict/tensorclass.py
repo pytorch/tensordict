@@ -3615,23 +3615,6 @@ def _load_pickle_file(path, *, allow_pickle: bool | None):
         return pickle.load(pickle_file)
 
 
-def _without_tensorclass(td):
-    """The tensordict that an instance can hold for the loaded ``td``.
-
-    A TypedTensorDict that wraps a tensorclass saves the tensorclass, and a load
-    into a lazy stack of tensorclass instances returns that stack (#4128).
-    """
-    if is_tensorclass(td):
-        return td._tensordict
-    if isinstance(td, LazyStackedTensorDict):
-        members = [_without_tensorclass(member) for member in td.tensordicts]
-        if any(new is not old for new, old in zip(members, td.tensordicts)):
-            return LazyStackedTensorDict(
-                *members, stack_dim=td.stack_dim, stack_dim_name=td._td_dim_name
-            )
-    return td
-
-
 def _load_memmap(
     cls,
     prefix: Path,
@@ -3673,7 +3656,9 @@ def _load_memmap(
             robust_key=robust_key,
             allow_pickle=allow_pickle,
         )
-        td = _without_tensorclass(td)
+        if is_tensorclass(td):
+            # a TypedTensorDict that wraps a tensorclass saves the tensorclass
+            td = td._tensordict
     else:
         if not issubclass(cls, NonTensorDataBase):
             raise ValueError("The _tensordict directory seems to be missing.")
@@ -3686,12 +3671,6 @@ def _load_memmap(
             cls = current
     result = cls._from_tensordict(td, non_tensordict, rebuild=False)
     if tc_out is not None:
-        if td is not out:
-            # #4128: a saved lazy stack is loaded as a new stack
-            if tc_out.is_locked:
-                # the tensordict that holds tc_out takes the new instance
-                return result
-            tc_out.__dict__["_tensordict"] = td
         tc_out._non_tensordict.clear()
         tc_out._non_tensordict.update(result._non_tensordict)
         return tc_out

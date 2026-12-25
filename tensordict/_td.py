@@ -2575,7 +2575,19 @@ class TensorDict(TensorDictBase):
                 # of a tensorclass.
                 out = out._tensordict
             result = out
-            device = _load_device(device, out)
+            if out.device is not None:
+                # An unindexed device (e.g. "cuda") matches any index of its type.
+                if device is not None and (
+                    device.type != out.device.type
+                    or device.index is not None
+                    and out.device.index is not None
+                    and device.index != out.device.index
+                ):
+                    raise ValueError(
+                        f"Cannot load a tensordict on device {device} into a "
+                        f"tensordict on device {out.device}."
+                    )
+                device = out.device
 
         paths = []
         loaded_keys = set()
@@ -3550,24 +3562,6 @@ class _StateFromSource:
             object.__setattr__(self, "_cache_view_ref", ref)
         # An old one too: each erase of the source takes it off
         views.add(ref)
-
-
-def _load_device(device: torch.device | None, out) -> torch.device | None:
-    """Returns the device on which to load the leaves of ``out``: its own, if it has one, else ``device``."""
-    if out.device is None:
-        return device
-    # An unindexed device (e.g. "cuda") matches any index of its type.
-    if device is not None and (
-        device.type != out.device.type
-        or device.index is not None
-        and out.device.index is not None
-        and device.index != out.device.index
-    ):
-        raise ValueError(
-            f"Cannot load a tensordict on device {device} into a "
-            f"tensordict on device {out.device}."
-        )
-    return out.device
 
 
 def _memmap_entry_parent(

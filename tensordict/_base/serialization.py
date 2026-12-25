@@ -2749,12 +2749,7 @@ class _Serialization:
                 a ``ValueError``. To write the data into the storage of
                 ``out``, use
                 ``out.update_(TensorDict.load_memmap(prefix, device=device))``.
-                A saved lazy stack is loaded into the members of ``out`` if
-                ``out`` is a lazy stack along the same dim. Any other ``out``
-                gets dense copies in memory, or a ``ValueError`` if the saved
-                tensordicts have different keys or entry shapes (a nested
-                tensordict that differs is loaded as a lazy stack). Defaults
-                to ``None``.
+                Defaults to ``None``.
             robust_key (bool, optional): if ``True``, reads the
                 percent-encoded file names that :meth:`~.memmap` writes by
                 default, and falls back to the legacy names of keys that are
@@ -2795,9 +2790,8 @@ class _Serialization:
 
         Raises:
             ValueError: if ``prefix`` is a file that is not an archive, if
-                ``subpath`` names no saved tensordict, if a saved lazy stack
-                does not fit into ``out``, or if ``mode`` is not ``None``,
-                ``"r"`` or ``"r+"``.
+                ``subpath`` names no saved tensordict, or if ``mode`` is not
+                ``None``, ``"r"`` or ``"r+"``.
 
         .. note::
             Load with ``mode="r"`` data that you only read: on some network
@@ -2999,15 +2993,8 @@ class _Serialization:
             token = _LOAD_COMPLETED_SAVE.set(
                 completed_save if isinstance(completed_save, str) else ""
             )
-        load = other_cls._load_memmap
-        if token is not None and out is not None:
-            from tensordict._lazy import LazyStackedTensorDict
-
-            if issubclass(other_cls, LazyStackedTensorDict):
-                # #4128: nothing holds out here, so a new stack can't replace it
-                load = other_cls._load_memmap_into
         try:
-            out = load(prefix, metadata, **load_kwargs)
+            out = other_cls._load_memmap(prefix, metadata, **load_kwargs)
         finally:
             if token is not None:
                 _LOAD_COMPLETED_SAVE.reset(token)
@@ -3064,10 +3051,8 @@ class _Serialization:
 
         If the tensordict is memory-mapped, it is unlocked for the load, then
         memory-mapped again into the loaded directory, which locks it. If the
-        data has no directory of its own (an archive, ``mode="r"``, or a saved
-        lazy stack), the tensordict stays unlocked and is no longer
-        memory-mapped. See ``out`` in :meth:`~.load_memmap` for how a saved
-        lazy stack is loaded.
+        data has no directory (an archive, or ``mode="r"``), the tensordict
+        stays unlocked and is no longer memory-mapped.
 
         Args:
             prefix (str or Path): the directory, or the ``".tdz"`` archive
@@ -3117,9 +3102,7 @@ class _Serialization:
 
         Use it when another process has changed the files: added or removed
         entries, or written non-tensor data. It calls :meth:`~.load_memmap_`
-        on :attr:`~.saved_path`, then memory-maps the tensordict there again,
-        unless a lazy stack was saved there: the tensordict then has the
-        values of the stack in memory, and is no longer memory-mapped.
+        on :attr:`~.saved_path`, then memory-maps the tensordict there again.
 
         Keyword Args:
             allow_pickle (bool, optional): whether non-tensor data saved with
