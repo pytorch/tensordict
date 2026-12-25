@@ -368,7 +368,10 @@ dims. Its hooks move the elements with their rows, so no code may walk through
 the entry to its leaves and use the batch dims there: `_is_packed(cls)` is the
 test for it. `torch.cat`, `torch.stack`, `torch.gather` and the pointwise
 methods with a tensor operand call three methods that only `Packed` has:
-`_join`, `_gather` and `_with_batch_tensors`.
+`_join`, `_gather` and `_with_batch_tensors`. A piece of an entry has a copy of
+the rows, unless its elements follow one another. So library code must not write
+into a piece that it cuts out, but at the index of the piece, or raise, as
+`map(out=...)` does along any dim but the first.
 
 A lazy stack holds samples that hold `Packed` entries, but no such entry
 itself, and so reading one from it raises: a joined copy would pass for a view,
@@ -383,10 +386,11 @@ methods look for one in `self` with `_holds_packed`, and check that the counts
 of the operands are equal. The writes (`update`, `update_`, `update_at_`,
 `td[index] = value`) look for one in the value with `_check_packed_write`, and
 check that it fits before they write anything. An entry refuses a value of
-another kind itself, when the write reaches it. In `update_` with
-`keys_to_update`, each entry that holds a `Packed` one updates itself, if a key
-selects a part of it (`_update_packed_`). A new operation that would lose the
-counts calls `_refuse_packed`.
+another kind itself, when the write reaches it. The walk of `update_` with
+`keys_to_update` visits every entry of the value, and a `Packed` one pairs up
+only with one of the same counts, so the value first loses those that no key
+selects (`_packed_to_update`). A new operation that would lose the counts calls
+`_refuse_packed`.
 
 Compiled code does the same, at the cost of one guard on `base._PACKED`: a
 function that was compiled before the first entry compiles once more after it.

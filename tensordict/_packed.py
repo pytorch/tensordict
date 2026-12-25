@@ -1128,6 +1128,8 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
         if is_compiling():  # see _parse_counts
             same = other._segments.counts == self._segments.counts
             torch._assert_async(same.all(), _OTHER_COUNTS)
+            # later code may ask whether the rows have equal shapes
+            _same_sizes((other._segments.n,), (self._segments.n,))
         elif other._segments != self._segments:
             raise RuntimeError(_OTHER_COUNTS)
 
@@ -1479,7 +1481,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
         if td._reads_return_copies or td._is_non_tensor:
             return  # a file or a view holds no Packed entry
         if not isinstance(other, dict) and other._members_as_lists() is not None:
-            if not base._holds_packed(other):
+            if not base._holds_packed(other, keys_to_update):
                 return
             if not joins:
                 raise NotImplementedError(_NO_PACKED_MEMBERS)
@@ -1559,7 +1561,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
 
     @staticmethod
     def _check_write(
-        td, value, index=NO_DEFAULT, *, resizes=False, keys_to_update=None
+        td, value, index=NO_DEFAULT, *, resizes=False, keys_to_update=None, joins=True
     ):
         """Raises if a Packed entry of ``value`` does not fit the entry of ``td`` that it would be written into.
 
@@ -1574,7 +1576,9 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             raise NotImplementedError(_NO_PACKED_VIEW)  # a view of a view
         if keys_to_update is not None:
             keys_to_update = [_unravel_key_to_tuple(key) for key in keys_to_update]
-        for old, new, at, keys in Packed._pairs(td, value, keys_to_update, index):
+        for old, new, at, keys in Packed._pairs(
+            td, value, keys_to_update, index, joins
+        ):
             if isinstance(old, Packed) and isinstance(new, Packed):
                 rows = NO_DEFAULT
                 if at is not NO_DEFAULT:
@@ -1587,7 +1591,9 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
                     continue
                 if keys is not None:
                     keys = [key[1:] for key in keys if key[:1] == ("rows",)]
-                Packed._check_write(old.rows, new.rows, rows, keys_to_update=keys)
+                Packed._check_write(
+                    old.rows, new.rows, rows, keys_to_update=keys, joins=joins
+                )
             elif at is not NO_DEFAULT and isinstance(old, Packed):
                 raise RuntimeError(_NOT_ROWS.format(type(new).__name__))
             elif at is not NO_DEFAULT:
