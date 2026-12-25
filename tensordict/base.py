@@ -1565,13 +1565,18 @@ def _is_packed(cls: type) -> bool:
     return getattr(cls, "_leaves_are_rows", False)
 
 
-def _holds_packed(td: Any, firsts: Sequence[tuple[str]] | None = None) -> bool:
+def _holds_packed(td: Any, keys: Sequence[NestedKey] | None = None) -> bool:
     """Whether the tensordict or dict ``td`` is or holds a :class:`~tensordict.Packed` entry; ``False`` for any other value.
 
     Only called once such an entry exists, and before each pointwise method and
-    write, so it is a tight loop. With ``firsts``, such as ``[("a",)]``, it only
-    looks at the entries whose key starts so.
+    write, so it is a tight loop. With ``keys``, compiled code only looks at the
+    entries that hold them, not to guard on the entries that a write leaves alone.
     """
+    firsts = None
+    if keys is not None and is_dynamo_compiling():
+        firsts = [_unravel_key_to_tuple(key)[:1] for key in keys]
+        if () in firsts:  # not a key: update_ takes it for every entry
+            firsts = None
     cls = type(td)
     is_dict = False
     if cls is _TENSORDICT_TYPE:
@@ -1588,7 +1593,7 @@ def _holds_packed(td: Any, firsts: Sequence[tuple[str]] | None = None) -> bool:
     else:
         td = _unwrap(td)
         if type(td) is _TENSORDICT_TYPE:
-            return _holds_packed(td, firsts)
+            return _holds_packed(td, keys)
         if _is_packed(type(td)):
             return True
         if td._is_non_tensor:
@@ -1596,7 +1601,7 @@ def _holds_packed(td: Any, firsts: Sequence[tuple[str]] | None = None) -> bool:
         values = td._members_as_lists()
         if values is not None:
             if firsts is not None:
-                return any(_holds_packed(member, firsts) for member in values)
+                return any(_holds_packed(member, keys) for member in values)
         elif td._reads_return_copies:
             return False
         elif firsts is None:
@@ -1646,11 +1651,7 @@ def _check_packed_write(
     lazy stack does not join the rows of its members, so a dense ``td`` takes a
     dense copy of it.
     """
-    firsts = None
-    if keys_to_update is not None and is_dynamo_compiling():
-        # do not guard on the entries that are not written
-        firsts = [_unravel_key_to_tuple(key)[:1] for key in keys_to_update]
-    if _holds_packed(value, firsts):
+    if _holds_packed(value, keys_to_update):
         if not (isinstance(value, dict) or _is_tensor_collection(type(value))):
             value = dict(value)  # another mapping
         if _unwrap(td)._members_as_lists() is None:
@@ -8548,11 +8549,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             if len(keys_to_update) == 0:
                 return self
             keys_to_update = [_unravel_key_to_tuple(key) for key in keys_to_update]
-            if (
-                _PACKED is not None
-                and () not in keys_to_update  # what is not a key selects all
-                and _holds_packed(input_dict_or_td)
-            ):
+            if _PACKED is not None and _holds_packed(input_dict_or_td):
                 # the walk of _update_ with keys would compare the counts of the
                 # Packed entries that no key selects
                 if len(keys_to_update) > 1:

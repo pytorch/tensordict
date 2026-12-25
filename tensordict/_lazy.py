@@ -5878,7 +5878,9 @@ class LazyStackedTensorDict(TensorDictBase):
                 and _reorders_members(inner.tensordicts, self.tensordicts)
             ):
                 input_dict_or_td = inner
-        if _td_base._has_packed(self):
+        if _td_base._PACKED is not None and _td_base._holds_packed(
+            self, keys_to_update
+        ):
             # the rows of all the elements in a plain tensordict would be split
             # among the members as if they were elements
             _td_base._PACKED._check_write(

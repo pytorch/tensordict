@@ -2271,6 +2271,12 @@ class TestRefusedWrites:
         assert td["b"].tolist() == [1, 1]
         with pytest.raises(KeyError, match="Only NestedKeys"):
             td.update({(): torch.ones(2), "p": packed})
+        td = TensorDict(a=torch.zeros(2), p=packed, batch_size=[2])
+        value = TensorDict(a=torch.ones(2), p=packed.flip(0), batch_size=[2])
+        for write in (td.update, td.update_):
+            with pytest.raises(RuntimeError, match="NestedKey"):
+                write(value, keys_to_update=["a", 3])
+        assert td["a"].tolist() == [0, 0]
 
     def test_dict_of_nested_tuples(self):
         td = TensorDict(g=self.FORMS["nested"](self._value()), batch_size=[6])
@@ -4886,6 +4892,21 @@ class TestCompile:
             lambda lazy: op(lazy)["a"] + 1, fullgraph=True, backend="eager"
         )
         assert compiled(lazy).tolist() == [[2, 2, 2]] * 2
+
+    def test_no_graph_for_unused_entries_of_a_lazy_stack(self):
+        Packed(TensorDict(batch_size=[1]))
+        counter = CompileCounterWithBackend("eager")
+        compiled = torch.compile(
+            lambda lazy, value: lazy.update_(value, keys_to_update=["a"])["a"] + 1,
+            fullgraph=True,
+            backend=counter,
+        )
+        value = TensorDict(a=torch.ones(1, 3), batch_size=[1, 3])
+        for i in range(4):
+            info = TensorDict({f"step{i}": torch.ones(3)}, batch_size=[3])
+            td = TensorDict(a=torch.zeros(3), info=info, batch_size=[3])
+            assert compiled(lazy_stack([td]), value).tolist() == [[2, 2, 2]]
+        assert len(counter.graphs) == 1
 
     @pytest.mark.parametrize("packed", [None, Packed], ids=["never", "entry"])
     @_params(
