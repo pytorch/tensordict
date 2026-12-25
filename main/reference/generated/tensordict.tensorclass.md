@@ -42,8 +42,9 @@ to `False`.
 tensorclass member (`names`, `keys`, ...), and hide that
 member. If `False`, such a name raises an `AttributeError`
 when the class is defined, except for some method names, such as
-`load` or `mean` (see [TensorClass: a dataclass of tensors](../../tensorclass.html#tensorclass-guide)). Defaults to
-`False`.
+`load` or `mean` (see [TensorClass: a dataclass of tensors](../../tensorclass.html#tensorclass-guide)). A tensordict
+with a batch size that stores the object overwrites a field named
+`batch_size`. Defaults to `False`.
 - **tensor_only** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, every field annotation must
 be a tensor type or a tensor collection. Values that can be cast
 to a tensor are cast. Reading a field then skips the lookup in the

@@ -156,6 +156,8 @@ dataclasses.FrozenInstanceError: cannot assign to field 'x'
 (`batch_size`, `device`, `names`, `keys`, `apply`, ...)
 raises an `AttributeError` when the class is defined. `shadow=True`
 allows these names. The field then hides the member of the same name.
+A tensordict with a batch size that stores the object overwrites a
+field named `batch_size`.
 
 ```
 >>> class Foo(TensorClass["shadow"]):
