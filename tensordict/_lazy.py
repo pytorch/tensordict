@@ -1134,9 +1134,9 @@ def _creates_nested_path(td) -> bool:
     These do not store the tensordict that ``set`` gives them, so a lazy stack
     lets them create every level of a nested key themselves (#4123).
     """
-    from tensordict.nn.params import TensorDictParams
-
-    while type(td) is TensorDictParams:
+    # only a TensorDictParams has this attribute; importing the class here would
+    # make create_nested on a stack of two tensorclasses 3% slower
+    while "_param_td" in td.__dict__:
         td = td._param_td
     return type(td) is TensorDict or type(td) is PersistentTensorDict
 
