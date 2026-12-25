@@ -1687,6 +1687,16 @@ class TestH5Serialization:
             assert h5td.file["k"][()] == 1
         h5td.close()
 
+    # #4132: a single string has no dims to compress (#4119)
+    @pytest.mark.parametrize("value", [np.str_("cy"), _Split.TRAIN], ids=repr)
+    def test_h5_set_str_subclass_with_compression(self, tmp_path, value):
+        td = TensorDict(k=["ann", "bob"], batch_size=[2])
+        h5td = td.to_h5(tmp_path / "file.h5", compression="gzip")
+        for key in ("k", "new"):
+            h5td[key] = value
+            assert h5td[key] == str.__str__(value).encode()
+        h5td.close()
+
     # #4132: these options do not fit the list, which h5py says only after the
     # old entry is deleted
     @pytest.mark.parametrize(
