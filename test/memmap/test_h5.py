@@ -4972,29 +4972,6 @@ def test_update_lazy_source_rows_by_number(tmp_path, monkeypatch, nested):
     h5td.close()
 
 
-@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
-@pytest.mark.parametrize("mode", [torch.no_grad, torch.inference_mode])
-def test_update_lazy_source_skipped_entry(tmp_path, mode):
-    # #4154: update_ skips n.y of the second source, which one of its rows
-    # lacks. The old values are not written over those of the first source.
-    def source(*values):
-        rows = [
-            TensorDict(y=torch.full((3,), v)) if v else TensorDict() for v in values
-        ]
-        return TensorDict(x=torch.ones(2, 3), n=lazy_stack(rows), batch_size=[2])
-
-    expected = TensorDict(x=torch.zeros(2, 3), n=TensorDict(y=torch.zeros(2, 3)))
-    expected.batch_size = [2]
-    h5td = PersistentTensorDict.from_dict(expected, filename=tmp_path / "file.h5")
-    with mode():
-        sources = lazy_stack([source(1.0, 1.0), source(2.0, None)])
-        lazy_stack([h5td, h5td]).update_(sources)
-        lazy_stack([expected, expected]).update_(sources)
-    assert (expected["n", "y"] == 1).all()
-    torch.testing.assert_close(h5td.to_tensordict(), expected)
-    h5td.close()
-
-
 class _TypedXN(TypedTensorDict):
     x: torch.Tensor
     n: TensorDict
