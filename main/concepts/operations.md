@@ -117,7 +117,12 @@ RuntimeError: Attempting to broadcast a dimension of length 2 at -1! ...
 ```
 
 To scale the feature dimensions, use `td.apply(lambda x: x * w)`.
-In-place operators, such as `td *= t`, follow the same rules.
+In-place operators, such as `td *= t`, follow the same rules, but they can't
+write a larger result into `td`. If `t` has a larger batch size, a lazy stack
+(see [Stacking and variable-size data](stacking.html#stacking)) keeps its values, and only the result, a copy, has the new
+ones. So does an h5 or zarr file, if `t` only adds dimensions of size 1. This
+gives a `FutureWarning`. Starting with TensorDict 0.18, the default will change
+to raising a `RuntimeError`. Use `td = td * t` to get the larger tensordict.
 
 ### Broadcasting between tensordicts
 
