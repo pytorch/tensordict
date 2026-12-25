@@ -4101,7 +4101,10 @@ def _raise_if_inplace_call(
             or code is _UPDATE_INPLACE_CODE
             or code is _UPDATE_PLAN_CODE
         ):
-            if cached is not None and frame.f_locals["self"] is not cached:
+            if cached is not None and (
+                # it checks the leaves that it pairs
+                code is _UPDATE_PLAN_CODE or frame.f_locals["self"] is not cached
+            ):
                 return
             raise _NestedReadsCopies
         elif cached is not None and id(code) in _READING_OPS:

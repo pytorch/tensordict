@@ -3313,12 +3313,18 @@ def test_update_without_values_for_nested_file(tmp_path, closed, deep):
             # an entry of a lazy stack in memory, and one that data lacks
             lambda v: data.update_(v.clone().set("s", lazy_stack([v, v], 1))),
             lambda v: data.update_(v.clone().set("n", {"y": v["x"]})),
+            # a lazy stack along another dim than that of data
+            lambda v: data.update_(
+                lazy_stack(
+                    [TensorDict(x=v["x"][i], s=v[:2], batch_size=[]) for i in range(3)]
+                )
+            ),
         ),
         1,
     ):
         assert call(ones * i) is data
         assert (data["x"] == i).all()
-    assert (data["s", "x"] == 4).all()
+    assert (data["s", "x"] == 6).all()
     if deep:
         data.update_({"n": {"z": torch.ones(3)}})
         assert (data["n", "z"] == 1).all()
