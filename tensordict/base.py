@@ -4086,7 +4086,7 @@ def _raise_if_inplace_call(
     nothing.
 
     ``lister`` is a tensordict that has listed a copy (#4118): a file at its
-    first leaf, or a locked tensordict that returns a list from its cache to
+    first tensor, or a locked tensordict that returns a list from its cache to
     the function of ``frame``. The caches that wait for the list are told so.
     It counts only if the method changes ``lister``: an operand is only read.
     """
@@ -9273,8 +9273,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     val = self._get_str(k, NO_DEFAULT)
                     cls = type(val)
                     if not leaves_only or is_leaf(cls):
-                        if copies:
-                            # once: a file without tensors lists no copy (#4118)
+                        if copies and isinstance(val, Tensor) and val.numel():
+                            # once: without an element, no copy can change (#4118)
                             _raise_if_inplace_call(self)
                             copies = False
                         yield k, val
@@ -9471,7 +9471,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     val = self._get_str(k, NO_DEFAULT)
                     cls = type(val)
                     if not leaves_only or is_leaf(cls):
-                        if copies:
+                        if copies and isinstance(val, Tensor) and val.numel():
                             # as in items()
                             _raise_if_inplace_call(self)
                             copies = False
