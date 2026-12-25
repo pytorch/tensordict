@@ -8628,7 +8628,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         if not new_keys:
             return None
         if (
-            type(keys) is _KeysWithCopies
+            type(keys) is not list  # _KeysWithCopies
             and not keys.copies.isdisjoint(new_keys)
             and not getattr(_ON_COPIES_CALL, "running", False)
         ):
