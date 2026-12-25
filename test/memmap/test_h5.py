@@ -5183,7 +5183,9 @@ class TestH5Indexing:
                 monkeypatch, h5py.Group, "create_dataset", _bad_utf8()
             )
         with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", "Replacing an array", UserWarning)
+            # a new key warns only if the error can be a garbled "name already exists"
+            action = "error" if call == "new" and not garbled else "ignore"
+            warnings.filterwarnings(action, "Replacing an array", UserWarning)
             if call == "stack":
                 error = UnicodeDecodeError if garbled else error
                 with pytest.raises(error):
