@@ -1421,7 +1421,8 @@ def test_compiled_lazy_stack_update_own_rows(write, kind):
         elif kind == "typed":
             rows = [_RowTyped.from_tensordict(td) for td in rows]
         elif kind == "tensorclass":
-            rows = [_RowTC.from_tensordict(td) for td in rows]
+            # as an entry: torch 2.11 cannot trace the lazy_stack() of tensorclasses
+            rows = [TensorDict(a=_RowTC.from_tensordict(td)) for td in rows]
         elif kind == "exclusive":
             rows = [td.set(f"n{i}", td.clone().lock_()) for i, td in enumerate(rows)]
         return lazy_stack(rows)
