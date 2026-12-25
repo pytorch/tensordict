@@ -401,7 +401,8 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
 
     In compiled code, an index, ``split``, ``chunk`` and ``unbind`` can copy the
     rows too, so a write into ``batch[i]`` may not reach the batch: write
-    ``batch[i] = value``.
+    ``batch[i] = value``. They also break the graph, as a boolean mask does for
+    any tensor, unless you compile with ``fullgraph=True``.
 
     To change the counts, make a new batch with ``batch.replace(atoms=Packed(rows, counts=counts))``,
     or assign the entry: ``batch.atoms = ...`` in a tensorclass, ``td["atoms"] = ...``

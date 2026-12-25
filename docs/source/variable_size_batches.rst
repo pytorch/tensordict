@@ -441,14 +441,17 @@ Limits of packed entries
   (:ref:`cookbook-packed-samples`). For samples with different keys, use
   :func:`~tensordict.lazy_stack`.
 - A lazy stack of samples with packed entries works sample by sample. To read
-  such an entry for all of them, call ``contiguous()`` first. A batch that is no
-  lazy stack does that itself with a lazy value that you write into it, and with
-  a lazy operand of ``+``, ``add_``, ``maximum`` and the like. Then all of the
-  samples must have the same keys, and all of their fields must stack.
-  Comparisons, ``where``, ``apply``, ``lerp_`` and ``maximum_`` raise for a lazy
-  operand, and a write raises for a lazy stack nested in the value. A lazy stack
-  takes a value that is dense, or stacked along the same dimension. The rows
-  themselves cannot be a lazy stack.
+  such an entry for all of them, call ``contiguous()`` first, which gives a dense
+  batch. The rows themselves cannot be a lazy stack.
+- A dense batch joins a lazy stack that you write into it with ``update``,
+  ``update_`` or ``batch[index] = value``, or that you combine it with by ``+``,
+  ``add_``, ``maximum`` and the like. All samples of the lazy stack must then
+  have the same keys, and all of their fields must stack. For other operations,
+  such as comparisons, ``where``, ``apply`` and ``lerp_``, call ``contiguous()``
+  on the lazy stack first, or they can raise. The writes raise if such a lazy
+  stack lies further down in the value, except that ``update`` stores it under a
+  new key.
+- A lazy stack takes a value that is dense, or stacked along the same dimension.
 - A write cannot change the number of rows of a sample. Replace the whole
   entry, as in :ref:`packed-entries`. An operation on the rows with
   ``inplace=True`` that changes their number, such as ``gather``, leaves the
@@ -461,9 +464,12 @@ Limits of packed entries
   its rows. Write ``batch[::2] = 0``.
 - In code under :func:`torch.compile`, any index can copy the rows,
   ``batch[0]`` too. So write ``batch[0] = 0`` instead of ``batch[0].zero_()``.
-  If two operands have different numbers of rows on a GPU, the error is an
-  assertion on the device. As after an index out of range, the process cannot
-  use CUDA afterwards.
+  An index also breaks the graph, as a boolean mask does for any tensor, because
+  the number of rows that it gives depends on the data. With ``fullgraph=True``,
+  there is one graph.
+- If two operands in compiled code have different numbers of rows on a GPU, the
+  error is an assertion on the device. As after an index out of range, the
+  process cannot use CUDA afterwards.
 - :func:`torch.export` fixes the counts of a batch that the module takes as an
   input: build the packed entry inside the module.
 - The rows of all the samples are together. A function that you give to

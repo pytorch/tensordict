@@ -381,9 +381,11 @@ with `torch.stack`, which joins the rows. The writes of a dense tensordict, and
 the pointwise methods that call `_packed_operands` (`add`, `add_`, `maximum`,
 ...), take a lazy value or operand in this form (`_join_packed`, which raises for
 members with different keys: the copy would leave some out). Its other methods
-(comparisons, `where`, `apply`, `lerp_`, ...) raise before they write anything. A lazy
-stack further down in a value is not joined, and raises: `update` would make a
-lazy stack of the tensordict that it merges the value into, with its entries.
+(`where`, `apply`, `lerp_`, ...) do not, and raise before they write anything. So
+does a comparison, unless `_compare` swaps the operands, as for tensorclasses. A
+lazy stack further down in a value is not joined, and raises unless its key is
+new: `update` would make a lazy stack of the tensordict that it merges the value
+into, with its entries.
 `update_` of a lazy stack gives each member the leaves of a value that it cannot
 split. Rows are no such leaves, so a value for an entry then raises.
 The constructor and the writes of a whole `rows` refuse a lazy stack
