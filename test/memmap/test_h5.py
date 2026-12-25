@@ -1772,8 +1772,15 @@ class TestH5Serialization:
         assert h5td.file["sub/names"][()].tolist() == rows
         assert h5td.file["sub/text"][()].tolist() == rows
         # what the message advises
-        h5td.set(key, "long")
-        assert h5td.file[name].asstr()[()] == "long"
+        if isinstance(key, str):
+            h5td.set(key, "long")
+            assert h5td.file[name].asstr()[()] == "long"
+        else:
+            column = h5td[key].astype("S4")
+            column[1] = b"long"
+            h5td.set(key, column)
+            h5td.set_at_(key, "more", 2)
+            assert h5td.file[name][()].tolist() == [b"ann", b"long", b"more"]
         h5td.close()
 
     # #4120: the length counts in the encoding of the file, and a string that
@@ -1790,8 +1797,9 @@ class TestH5Serialization:
                 h5td.set_(key, value)
                 stored = value.encode().rstrip(b"\0")
                 assert h5td.file[key][()].tolist() == [stored, stored]
-            with pytest.raises(ValueError, match="4 bytes"):
-                h5td.set_(key, "abc\0")
+            for value in ("abcd", "abcd\0", "abc\0d", "\0abc", "abc "):
+                with pytest.raises(ValueError, match="4 bytes|5 bytes"):
+                    h5td.set_(key, value)
             assert h5td.file[key][()].tolist() == [b"def", b"def"]
         h5td.set_at_("utf8", "a\u00e9", 0)
         with pytest.raises(ValueError, match="4 bytes"):
@@ -1823,11 +1831,12 @@ class TestH5Serialization:
         with h5py.File(path, "w") as f:
             h5py.h5d.create(f.id, b"names", tid, h5py.h5s.create_simple((2,)))
         h5td = PersistentTensorDict(filename=path, mode="r+", batch_size=[2])
-        for value in ("", "a", "a\0\0", "ab\0", "ab"):
+        # HDF5 ends the string at its first NUL character, in a longer column too
+        for value in ("", "a", "a\0b", "a\0bcd", "ab\0\0\0", "ab"):
             h5td.set_("names", value)
-            stored = value.encode().rstrip(b"\0")
+            stored = value.encode().partition(b"\0")[0]
             assert h5td.file["names"][()].tolist() == [stored, stored]
-        for value in ("abc", "a\0b", "abc\0", "abcd"):
+        for value in ("abc", "ab ", "abc\0", "abc\0d", "abcd"):
             for write in (
                 lambda value: h5td.set_("names", value),
                 lambda value: h5td.set_at_("names", value, 1),
@@ -1841,6 +1850,57 @@ class TestH5Serialization:
             assert h5td.file["names"].asstr()[()].tolist() == ["\u00e9", "ab"]
         else:
             assert h5td.file["names"][()].tolist() == [b"ab", b"ab"]
+        h5td.close()
+
+    # #4120: in a space-padded column, the spaces at the end are the padding
+    def test_h5_long_string_in_place_space_padded(self, tmp_path):
+        path = tmp_path / "file.h5"
+        tid = h5py.h5t.C_S1.copy()
+        tid.set_size(3)
+        tid.set_strpad(h5py.h5t.STR_SPACEPAD)
+        with h5py.File(path, "w") as f:
+            h5py.h5d.create(f.id, b"names", tid, h5py.h5s.create_simple((2,)))
+        h5td = PersistentTensorDict(filename=path, mode="r+", batch_size=[2])
+        h5td.set_("names", "def")
+        for value in ("abcd", "abcd  ", "ab c", "   a", "abcd\0"):
+            with pytest.raises(ValueError, match="at most 3 bytes"):
+                h5td.set_("names", value)
+        assert h5td.file["names"][()].tolist() == [b"def", b"def"]
+        h5td.close()
+
+    # #4120: what an entry of any length would drop does not make a string too long
+    @pytest.mark.parametrize(
+        "entry, value, stored",
+        [
+            ("bytes", "ab\0\0\0", b"ab"),
+            ("bytes", "abc\0", b"abc"),
+            ("bytes", "\0\0\0\0", b""),
+            ("chars", "ab\0\0\0", "ab"),
+            ("chars", "\u00e9bc\0", "\u00e9bc"),
+            ("NULLPAD", "ab\0\0\0", b"ab"),
+            ("NULLPAD", "a\u00e9\0", b"a\xc3\xa9"),
+            ("NULLTERM", "ab\0\0\0", b"ab"),
+            ("NULLTERM", "a\0bcd", b"a"),
+            ("SPACEPAD", "ab\0\0\0", b"ab"),
+            ("SPACEPAD", "abc   ", b"abc"),
+            ("SPACEPAD", "ab  \0 \0", b"ab"),
+        ],
+    )
+    def test_h5_string_in_place_padding(self, tmp_path, entry, value, stored):
+        path = tmp_path / "file.h5"
+        chars = NonTensorData(np.array("xyz"))
+        TensorDict(bytes=b"xyz", chars=chars).to_h5(path).close()
+        with h5py.File(path, "r+") as f:
+            for padding in ("NULLPAD", "NULLTERM", "SPACEPAD"):
+                tid = h5py.h5t.C_S1.copy()
+                tid.set_size(3)
+                tid.set_strpad(getattr(h5py.h5t, f"STR_{padding}"))
+                tid.set_cset(h5py.h5t.CSET_UTF8)
+                space = h5py.h5s.create(h5py.h5s.SCALAR)
+                h5py.h5d.create(f.id, padding.encode(), tid, space)
+        h5td = PersistentTensorDict(filename=path, mode="r+", batch_size=[])
+        h5td.set_(entry, value)
+        assert h5td.file[entry][()] == stored
         h5td.close()
 
     # #4120: the check must not read the entry, which can be larger than memory
