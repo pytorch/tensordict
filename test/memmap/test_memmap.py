@@ -2509,13 +2509,35 @@ class TestLoadMemmapInplaceStack:
         assert TensorDict.load_memmap(tmp_path, out=out) is out
         assert (out.a == 1).all()
 
-    def test_loads_beside_non_tensor_data(self, tmp_path):
-        # One value for all rows of td is saved once per row: this worked before
-        rows = [TensorDict(n=x, s="x") for x in _stack_4128().tensordicts]
+    @pytest.mark.parametrize(
+        "make",
+        [
+            lambda: "x",
+            lambda: float("nan"),
+            lambda: (3, 4),
+            lambda: {"k": torch.arange(2).numpy()},
+        ],
+        ids=["str", "nan", "tuple", "dict_of_array"],
+    )
+    def test_loads_beside_non_tensor_data(self, make, tmp_path):
+        # One value for all rows of td is saved once per row, and it may not equal
+        # its saved copy: this worked before #4128
+        rows = [
+            TensorDict(n=x, s=NonTensorData(make())) for x in _stack_4128().tensordicts
+        ]
         LazyStackedTensorDict(*rows).memmap(tmp_path)
-        td = TensorDict(n=_stack_4128(value=0.0), s="x", batch_size=[2])
-        td.load_memmap_(tmp_path)
-        assert (td["n"] == 1).all() and td["s"] == "x"
+        s = NonTensorData(make(), batch_size=[2])
+        td = TensorDict(n=_stack_4128(value=0.0), s=s, batch_size=[2])
+        td.load_memmap_(tmp_path, allow_pickle=True)
+        assert (td["n", "a"] == 1).all()
+
+    def test_raises_beside_other_string(self, tmp_path):
+        # #4128: td["s"] kept its old value, without an error
+        rows = [TensorDict(n=x, s="new") for x in _stack_4128().tensordicts]
+        LazyStackedTensorDict(*rows).memmap(tmp_path)
+        td = TensorDict(n=_stack_4128(value=0.0), s="old", batch_size=[2])
+        with pytest.raises(RuntimeError, match="can't be loaded in place"):
+            td.load_memmap_(tmp_path)
 
     def test_h5_members(self, tmp_path):
         # #4128: with an entry that td lacks, the load only arrives in part

@@ -3075,7 +3075,8 @@ class _Serialization:
             RuntimeError: if a lazy stack was saved, and the tensordict does
                 not hold its rows, as a lazy stack along the same dim does.
                 The saved files do not change. A memory-mapped tensordict is
-                unlocked, and no longer memory-mapped.
+                unlocked, and no longer memory-mapped, but :meth:`~.memmap_`
+                without a prefix still saves its old entries there.
 
         Examples:
             >>> import tempfile

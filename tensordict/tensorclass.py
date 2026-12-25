@@ -62,6 +62,7 @@ from tensordict._td import is_tensor_collection, NO_DEFAULT, TensorDict, TensorD
 from tensordict._td_memmap import _format_metadata
 from tensordict._tensorcollection import TensorCollection
 from tensordict._torch_func import _POINTWISE_FUNCTIONS, TD_HANDLED_FUNCTIONS
+from tensordict._utils_key_json import json_dumps
 from tensordict._utils_options import (
     _CAPTURE_IN_THREAD,
     _set_capture_non_tensor_stack,
@@ -3634,7 +3635,14 @@ def _holds_loaded(td, loaded) -> bool:
             map(_holds_loaded, td.unbind(dim), rows)
         )
     if any(non_tensor):
-        return all(non_tensor) and _check_equal(td.tolist(), loaded.tolist())
+        old, new = td.tolist(), loaded.tolist()
+        return all(non_tensor) and (
+            _check_equal(old, new)
+            # a tuple is saved as a list, NaN does not equal itself, and pickled
+            # data can't be told apart: raise only if the JSON forms differ
+            or not (_is_json_serializable(old) and _is_json_serializable(new))
+            or json_dumps(old) == json_dumps(new)
+        )
     return set(loaded.keys()).issubset(td.keys()) and all(
         _holds_loaded(td._get_str(k, None), x) for k, x in loaded.items()
     )
