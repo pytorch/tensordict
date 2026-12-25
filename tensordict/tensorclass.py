@@ -95,6 +95,7 @@ from tensordict.utils import (  # @manual=//pytorch/tensordict:_C
     _is_json_serializable,
     _is_tensorclass,
     _is_unbatched,
+    _LIBRARY_DIRS,
     _LOCK_ERROR,
     _pass_through_cls,
     _REPR_OPTIONS,
@@ -1102,8 +1103,9 @@ def tensorclass(
             tensorclass member (``names``, ``keys``, ...), and hide that
             member. If ``False``, such a name raises an ``AttributeError``
             when the class is defined, except for some method names, such as
-            ``load`` or ``mean`` (see :ref:`tensorclass-guide`). Defaults to
-            ``False``.
+            ``load`` or ``mean`` (see :ref:`tensorclass-guide`). A tensordict
+            with a batch size that stores the object overwrites a field named
+            ``batch_size``. Defaults to ``False``.
         tensor_only (bool, optional): if ``True``, every field annotation must
             be a tensor type or a tensor collection. Values that can be cast
             to a tensor are cast. Reading a field then skips the lookup in the
@@ -1933,6 +1935,8 @@ def _tensorclass(
             cls.__setattr__ = _setattr
         else:
             cls.__setattr__ = _setattr_tensor_only
+        if "batch_size" in expected_keys:
+            cls.__setattr__ = _warn_batch_size_lost(cls.__setattr__)
     if "__getitem__" not in cls.__dict__:
         cls.__getitem__ = _getitem
     if "__getitems__" not in cls.__dict__:
@@ -4192,6 +4196,29 @@ def _setattr(self, key: str, value: Any) -> None:
             "Cannot set the attribute on a locked tensorclass, even if "
             "clone_on_set is set to True. Use my_obj.set(...) instead."
         )
+
+
+def _warn_batch_size_lost(setattr_fn: Callable) -> Callable:
+    """The ``__setattr__`` of a class with a field ``batch_size``: warns before tensordict, and not the user, writes the field (#4138)."""
+
+    def __setattr__(self, key: str, value: Any) -> None:
+        if (
+            key == "batch_size"
+            and not is_compiling()
+            and sys._getframe(1).f_code.co_filename.startswith(_LIBRARY_DIRS)
+        ):
+            old = self.batch_size
+            if type(old) is not torch.Size or old != torch.Size(value):
+                warnings.warn(
+                    f"The tensordict that stores this {type(self).__name__} writes "
+                    "its batch size into the field 'batch_size', whose value is "
+                    "lost. Give the field another name.",
+                    UserWarning,
+                    stacklevel=_user_stacklevel(),
+                )
+        setattr_fn(self, key, value)
+
+    return __setattr__
 
 
 def _set_none_field(self, key: str) -> None:
@@ -7131,6 +7158,8 @@ class TensorClass(TensorCollection, metaclass=_TensorClassMeta):
       (``batch_size``, ``device``, ``names``, ``keys``, ``apply``, ...)
       raises an ``AttributeError`` when the class is defined. ``shadow=True``
       allows these names. The field then hides the member of the same name.
+      A tensordict with a batch size that stores the object overwrites a
+      field named ``batch_size``.
 
           >>> class Foo(TensorClass["shadow"]):
           ...     keys: torch.Tensor

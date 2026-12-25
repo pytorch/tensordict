@@ -10895,6 +10895,85 @@ class TestShadow:
         with pytest.raises(AttributeError, match="has no such field"):
             value.y = torch.zeros(2)
 
+    @staticmethod
+    def _batch_size_field(tensor_only=False, name="batch_size", field=(16, 32, 64)):
+        Run = tensorclass(shadow=True, tensor_only=tensor_only)(
+            type(
+                "Run", (), {"__annotations__": {"x": torch.Tensor, name: torch.Tensor}}
+            )
+        )
+        return Run(**{"x": torch.zeros(3, 2), name: torch.tensor(field)})
+
+    @pytest.mark.parametrize("tensor_only", [False, True])
+    @pytest.mark.parametrize(
+        "store",
+        [
+            lambda run: TensorDict(run=run, batch_size=[3]),
+            lambda run: TensorDict(run=run, batch_size=[3], device="cpu"),
+            lambda run: TensorDict(batch_size=[3]).set("run", run),
+            lambda run: TensorDict(batch_size=[3]).set(("a", "run"), run),
+            lambda run: TensorDict(batch_size=[3]).update({"run": run}),
+            lambda run: TensorDict.from_dict({"run": run}, batch_size=[3]),
+            lambda run: TensorDict(run=run).auto_batch_size_(),
+            lambda run: lazy_stack([TensorDict(run=run, batch_size=[3])] * 2),
+        ],
+        ids=[
+            "constructor",
+            "device",
+            "set",
+            "set_nested",
+            "update",
+            "from_dict",
+            "auto_batch_size_",
+            "lazy_stack",
+        ],
+    )
+    def test_shadow_batch_size_field_lost(self, store, tensor_only):
+        # #4138: a tensordict with a batch size overwrites the field
+        run = self._batch_size_field(tensor_only)
+        match = "stores this Run writes its batch size into the field 'batch_size'"
+        with pytest.warns(UserWarning, match=match) as record:
+            store(run)
+        assert [w.filename for w in record] == [__file__]
+        # with warnings as errors, as in this file, the value is not lost
+        run = self._batch_size_field(tensor_only)
+        with pytest.raises(UserWarning, match=match):
+            store(run)
+        assert run.batch_size.tolist() == [16, 32, 64]
+
+    def test_shadow_batch_size_field_lost_setter(self):
+        # #4138: also td.batch_size = ..., which writes into the stored object
+        td = TensorDict(run=self._batch_size_field(field=[16]))
+        with pytest.raises(UserWarning, match="Give the field another name"):
+            td.batch_size = [3, 2]
+        assert td["run"].batch_size.tolist() == [16]
+
+    def test_shadow_batch_size_field_lost_h5(self, tmp_path):
+        # #4138: also in an h5 file
+        pytest.importorskip("h5py")
+        td = TensorDict(y=torch.zeros(3), batch_size=[3])
+        with td.to_h5(tmp_path / "file.h5") as h5:
+            with pytest.raises(UserWarning, match="Give the field another name"):
+                h5["run"] = self._batch_size_field()
+            assert set(h5.keys()) == {"y"}
+
+    def test_shadow_batch_size_field_kept(self):
+        # #4138: no warning (an error in this file) if no value is lost
+        run = self._batch_size_field()
+        assert TensorDict(run=run).clone()["run"].batch_size.tolist() == [16, 32, 64]
+        assert torch.stack([run, run]).batch_size.shape == (2, 3)
+        run.batch_size = torch.Size([5])
+        assert run.batch_size == torch.Size([5])
+        # the value written equals the old one
+        run.batch_size = torch.Size([3])
+        run._tensordict.batch_size = []
+        TensorDict(run=run, batch_size=[3])
+        # the other names are not overwritten, and neither are other classes
+        for name in ("device", "other"):
+            td = TensorDict(run=self._batch_size_field(name=name), batch_size=[3])
+            assert getattr(td["run"], name).tolist() == [16, 32, 64]
+            assert type(td["run"]).__setattr__ is NonTensorData.__setattr__
+
     @set_printoptions(compact=False)
     def test_shadow_repr(self):
         @tensorclass(shadow=True)
