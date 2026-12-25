@@ -8541,9 +8541,11 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 )
             if plan is not None:
                 vals, other_val, finish = plan
-                if vals:
+                if finish is None:
                     _copy_leaves(vals, other_val, non_blocking)
-                if finish is not None:
+                else:
+                    if vals:
+                        _copy_leaves(vals, other_val, non_blocking)
                     finish()
                 return self
             if self._reads_return_copies:
