@@ -82,6 +82,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+          # the full history without the files of older commits, which are 1.6 GB
+          filter: blob:none
 
       - name: Parse version from tag
         id: parse-version
@@ -347,6 +349,7 @@ jobs:
         with:
           ref: gh-pages
           fetch-depth: 0
+          filter: blob:none
 
       - name: Update stable symlink and versions.html
         if: ${{ env.DRY_RUN != 'true' }}
