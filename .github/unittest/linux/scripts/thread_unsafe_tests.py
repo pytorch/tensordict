@@ -177,6 +177,7 @@ THREAD_UNSAFE_TESTS = (
             "test/tensorclass/test_tensorclass.py::TestTensorClass::test_skip_post_init_on_rebuild",
             "test/tensorclass/test_tensorclass.py::TestTensorClass::test_skip_post_init_on_rebuild_new_data",
             "test/tensordict/test_generic.py::TestGeneric::test_mask_expanded_once_per_leaf_shape",
+            "test/tensordict/test_generic.py::TestGeneric::test_norm_one_torch_call",
             "test/tensordict/test_generic.py::TestGeneric::test_operand_with_grad_expanded_per_leaf",
             "test/tensordict/test_repr.py::TestPrintEveryContainer::test_print",
             "test/tensordict/test_repr.py::TestPrintEveryContainer::test_print_from_metadata",

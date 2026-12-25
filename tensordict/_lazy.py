@@ -1134,6 +1134,23 @@ def _sources_as_read(sources, dests, is_leaf, update_batch_size):
         _SKIP_TENSORCLASS_POST_INIT.reset(token)
 
 
+def _creates_nested_path(td, key) -> bool:
+    """Whether ``td``, or each member of a lazy stack, creates every level of ``key`` itself, and replaces nothing in a file.
+
+    Files and ``TensorDictParams`` do not store the tensordict that ``set``
+    gives them, so a lazy stack must hand them the whole key (#4123).
+    """
+    if type(td) is LazyStackedTensorDict:
+        return all(_creates_nested_path(member, key) for member in td.tensordicts)
+    # only a TensorDictParams has this attribute; importing the class here would
+    # make create_nested on a stack of two tensorclasses 3% slower
+    while "_param_td" in td.__dict__:
+        td = td._param_td
+    if type(td) is PersistentTensorDict:
+        return td._only_adds_nested(key)
+    return type(td) is TensorDict
+
+
 def _unwrap_params(td) -> Any:
     """The tensordict behind a tensorclass, a ``TypedTensorDict``, or a ``TensorDictParams``, else ``td``."""
     td = _unwrap(td)
@@ -2517,11 +2534,14 @@ class LazyStackedTensorDict(TensorDictBase):
 
     # Override: each member keeps or replaces its own entry on the path.
     def _create_nested_tuple(self, key):
-        # A stack of plain TensorDicts, or of such stacks, hands the key to
-        # each member, which keeps or replaces its own entry at key[0]. Any
-        # other stack, such as a NonTensorStack or a stack of files, replaces
-        # each level.
-        if len(key) == 1 or not self._hands_nested_key_to_members():
+        # A stack of plain TensorDicts, files, TensorDictParams, or such stacks
+        # hands the key to each member, which keeps or replaces its own entry
+        # at key[0]. Any other stack replaces each level: a NonTensorStack, or a
+        # stack with a view of a file, or with a file that would lose an entry.
+        # There, set() keeps what the file holds.
+        if len(key) == 1 or not (
+            self._hands_nested_key_to_members() or _creates_nested_path(self, key)
+        ):
             return super()._create_nested_tuple(key)
         for td in self.tensordicts:
             td._create_nested_tuple(key)
