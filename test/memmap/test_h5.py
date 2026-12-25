@@ -1999,7 +1999,7 @@ class TestH5Serialization:
                 if entry == "group":
                     assert (file["a", "y"] == 1).all()
 
-    @pytest.mark.parametrize("entry", ["group", "tensor", "link"])
+    @pytest.mark.parametrize("entry", ["group", "tensor", "link", "path"])
     def test_create_nested_lazy_stack_keeps_entries(self, tmp_path, entry):
         # #4123: a lazy stack replaces no entry of a file, neither at the key
         # nor on the path to it
@@ -2014,11 +2014,13 @@ class TestH5Serialization:
         if entry == "link":
             del files[1].file["a/b"]
             files[1].file["a/b"] = h5py.SoftLink("/nowhere")
+        # h5 reads "/a" from the root of the file
+        key = ("n", "/a") if entry == "path" else ("a", "b")
         if entry == "tensor":
             with pytest.raises(RuntimeError, match="in place of a non-tensor"):
-                lazy_stack(files).create_nested(("a", "b"))
+                lazy_stack(files).create_nested(key)
         else:
-            lazy_stack(files).create_nested(("a", "b"))
+            lazy_stack(files).create_nested(key)
         for file in files:
             file.close()
         with h5py.File(tmp_path / "file.h5", "r") as file:

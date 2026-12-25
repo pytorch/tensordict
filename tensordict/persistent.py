@@ -3074,7 +3074,9 @@ class PersistentTensorDict(
 
     def _only_adds_nested(self, key: tuple) -> bool:
         """Whether ``_create_nested_tuple(key)`` replaces nothing in the file, and writes into nothing locked."""
-        if self.is_locked:
+        # a part such as "/a" is a path: h5 reads it from the root of the file,
+        # so it can lead to an entry outside of the levels checked here
+        if self.is_locked or any("/" in part or part == "." for part in key):
             return False
         node = self._get_array(key[0], None)
         if node is None:
