@@ -1168,22 +1168,19 @@ def _whole_rows(td, value, index) -> list[tuple[TensorDictBase, TensorDictBase]]
 
     A member that is a lazy stack too gives the pairs of its own rows.
     """
-    items = index if type(index) is tuple else (index,)
-    if items and items[-1] is Ellipsis:
-        items = items[:-1]
-    if not (
-        isinstance(td, LazyStackedTensorDict)
-        and is_tensor_collection(value)
-        # a write at another index can take another route, or raises
-        and len(items) <= len(td.batch_size)
-        and all(
-            [
-                type(item) is slice or type(item) is int and -size <= item < size
-                for item, size in zip(items, td.batch_size)
-            ]
-        )
-    ):
+    if not (isinstance(td, LazyStackedTensorDict) and is_tensor_collection(value)):
         return None
+    items = index if type(index) is tuple else (index,)
+    # on torch 2.11, "if items" and "is Ellipsis" make constants of the bounds of a slice
+    if len(items) and type(items[-1]) is type(Ellipsis):
+        items = items[:-1]
+    if len(items) > len(td.batch_size) or not all(
+        [
+            type(item) is slice or type(item) is int and -size <= item < size
+            for item, size in zip(items, td.batch_size)
+        ]
+    ):
+        return None  # a write at another index can take another route, or raises
     split, value = td._split_index(index), _unwrap(value)
     pieces = []
     if split.kind == _MEMBER:
@@ -5181,7 +5178,7 @@ class LazyStackedTensorDict(TensorDictBase):
                         f"which differs from the source batch size {value.batch_size}"
                     ) from err
             if _td_base._PACKED is not None:
-                _td_base._check_packed_write(self, value, index)
+                _td_base._check_packed_write(self, value, index, own_keys=False)
             for member, member_index, piece in self._split_value(
                 index, value, own_keys=False
             ):

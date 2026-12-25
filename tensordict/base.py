@@ -1786,7 +1786,7 @@ def _check_packed_write(
     keys_to_update: Sequence[NestedKey] | None = None,
     resizes: bool = False,
     broadcasts: bool = False,
-    own_keys: bool = False,
+    own_keys: bool | None = None,
 ) -> Any:
     """Raises if a :class:`~tensordict.Packed` entry of ``value`` does not fit the entry of ``td`` that it would be written into, and returns ``value``.
 
@@ -1800,7 +1800,8 @@ def _check_packed_write(
         # it would guard on the entries that the write leaves alone
         keys = keys_to_update
         value = _join_packed(value, td)
-        if index is not NO_DEFAULT and keys is None:
+        # not "index is not NO_DEFAULT", which guards on the bounds of a slice
+        if own_keys is not None and keys is None:
             from tensordict._lazy import _whole_rows
 
             rows = _whole_rows(_unwrap(td), value, index)

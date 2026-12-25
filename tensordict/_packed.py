@@ -32,6 +32,7 @@ from tensordict._td_memmap import _save_metadata
 from tensordict._tensorcollection import TensorCollection
 from tensordict.base import (
     _is_tensor_collection,
+    _NoDefault,
     _register_tensor_class,
     NO_DEFAULT,
     TensorDictBase,
@@ -86,6 +87,11 @@ def _same_sizes(sizes: torch.Size, others: torch.Size) -> bool:
             return False
         torch._check(size == other)
     return True
+
+
+def _given(index: Any) -> bool:
+    """Whether there is an index. In compiled code, ``index is not NO_DEFAULT`` makes constants of the bounds of a slice in a tuple, and others compile again."""
+    return type(index) is not _NoDefault
 
 
 def _without_transforms(x: Tensor) -> Tensor:
@@ -1568,11 +1574,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             if type(new) is Tensor and (old is None or type(old) is Tensor):
                 continue
             is_packed = isinstance(old, Packed) or isinstance(new, Packed)
-            if (
-                old is None
-                and index is not NO_DEFAULT
-                and _is_tensor_collection(type(new))
-            ):
+            if old is None and _given(index) and _is_tensor_collection(type(new)):
                 is_packed = base._holds_packed(new, below)
             if not is_packed and not (
                 _is_tensor_collection(type(old))
@@ -1588,7 +1590,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
     def _parts_of_members(td, members, other, index, keys_to_update):
         """Yields ``(member, piece, member_index)`` for what each member of the lazy stack ``td`` takes of ``other``: the same parts as the write gives them."""
         shape, dim = td.batch_size, td.stack_dim
-        if index is not NO_DEFAULT:
+        if _given(index):
             try:
                 shape = _getitem_batch_size(shape, index)
             except ValueError:
@@ -1597,7 +1599,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             # only what can misfit, in a tensordict that the members share out
             other = {key: new for key, new in other.items() if base._holds_packed(new)}
             other = TensorDict(other, batch_size=shape)
-        if index is not NO_DEFAULT:
+        if _given(index):
             if other.batch_size != shape:
                 try:
                     other = other.expand(shape)  # makes a nested lazy stack dense
@@ -1657,7 +1659,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
         """
         if (
             isinstance(td, _SubTensorDict)
-            and (index is not NO_DEFAULT or isinstance(td._source, _SubTensorDict))
+            and (_given(index) or isinstance(td._source, _SubTensorDict))
             and base._holds_packed(value, keys_to_update)
         ):
             raise NotImplementedError(_NO_PACKED_VIEW)  # a view of a view
@@ -1677,7 +1679,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
                     if not keys:
                         continue
                 rows = NO_DEFAULT
-                if at is not NO_DEFAULT:
+                if _given(at):
                     counts, new = old._at_index(at, new)
                     if base._holds_packed(new.rows):
                         rows = old._row_numbers(at, counts, new._segments.n)
@@ -1686,9 +1688,9 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
                 else:
                     continue
                 Packed._check_write(old.rows, new.rows, rows, keys_to_update=keys)
-            elif isinstance(old, Packed) and (splits or at is not NO_DEFAULT):
+            elif isinstance(old, Packed) and (splits or _given(at)):
                 raise RuntimeError(_NOT_ROWS.format(type(new).__name__))
-            elif at is not NO_DEFAULT:
+            elif _given(at):
                 into = "at a new key" if old is None else f"into a {type(old).__name__}"
                 raise RuntimeError(
                     f"Cannot write a Packed entry {into} at an index of the batch. "

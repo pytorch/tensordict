@@ -412,8 +412,10 @@ compares the counts with `torch._assert_async`, which raises when the code runs.
 The search must read only what the operation itself reads: a guard on any other
 value compiles the function again whenever that value changes, and an entry that
 a lazy stack cannot stack breaks the graph. So a compiled `update` compares the
-counts of each entry when it merges it. With `inplace=True`, or called on a
-`_SubTensorDict`, it can raise after it wrote the entries before.
+counts of each entry when it merges it. With `inplace=True`, on a
+`_SubTensorDict`, or after a graph break, it can raise after it wrote the
+entries before. An index is tested by its type (`_given`): a comparison with `is`
+makes constants of the bounds of its slices, and others compile again.
 
 An operation that a backend cannot support raises. The raising bodies are
 written once: private hooks in the mixins of `_base/unsupported.py`

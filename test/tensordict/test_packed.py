@@ -5920,6 +5920,50 @@ class TestCompile:
         # order nor the number of those of the stack matters
         self._compiles_once(op, lambda i: (("ab", "ba", "abc", "cab")[i], "ab"))
 
+    @_params(
+        {
+            "set": lambda td, value, n: td.__setitem__((0, slice(n)), value[0]),
+            "set_all": lambda td, value, n: td.__setitem__(
+                (slice(None), slice(n)), lazy_stack(value)
+            ),
+            "update_at_": lambda td, value, n: td.update_at_(
+                lazy_stack(value), (slice(None), slice(0, n))
+            ),
+        }
+    )
+    @pytest.mark.parametrize("dynamic", [None, True])
+    @pytest.mark.parametrize("entry", [False, True])
+    def test_writes_at_a_size(self, op, dynamic, entry, monkeypatch):
+        # Such as a buffer that fills up. The bounds of the slice must not become
+        # constants, with an entry in the call or only in the process
+        def make(n, x, entry):
+            rows = TensorDict(x=torch.full((n,), x), batch_size=[n])
+            if entry:
+                rows = Packed(rows, counts=[1] * n)
+            return TensorDict(a=rows, y=torch.full((n,), x), batch_size=[n])
+
+        def write(td, value, x):
+            op(td, value, x.shape[0])
+            return x + 1
+
+        def graphs(entry):
+            torch._dynamo.reset()
+            counter = CompileCounterWithBackend("eager")
+            compiled = torch.compile(write, backend=counter, dynamic=dynamic)
+            for n in range(2, 7):
+                td, value = (
+                    [make(m, x, entry) for _ in "ab"] for m, x in ((9, 0.0), (n, 1.0))
+                )
+                compiled(lazy_stack(td), value, torch.zeros(n))
+                assert td[0]["y"].tolist() == [1] * n + [0] * (9 - n)
+                assert not entry or td[0]["a", "rows", "x"].equal(td[0]["y"])
+            return counter.frame_count
+
+        Packed(_atoms(1))
+        got = graphs(entry)
+        monkeypatch.setattr(td_base, "_PACKED", None)
+        assert got <= max(graphs(False), 2)
+
     @staticmethod
     def _compiles_once(op, keys):
         def write(td, value):
