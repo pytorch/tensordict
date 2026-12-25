@@ -28,7 +28,9 @@ from tensordict.base import (
     _apply_pointwise,
     _default_is_leaf,
     _has_lazy_stack,
+    _is_leaf_nontensor,
     _is_leaf_or_lazy_stack,
+    _is_non_tensor,
     _is_tensor_collection,
     _match_stack_dims,
     _maybe_broadcast_other,
@@ -219,9 +221,40 @@ class _PointwiseOps:
             filter_empty=True,
             default=None,
         )
+        if result is None:
+            # no entry is left: an empty tensordict, as td * 2 gives for one
+            result = self._fast_apply(lambda x: None, propagate_lock=True)
         if items:
             result.update(items)
         return result
+
+    def _op_without_tensors(
+        self, op: str, other: Any, default: Any, alpha: float | None = None
+    ) -> Self:
+        """Returns the binary op ``op`` of ``self``, which has no tensors, and ``other``.
+
+        ``default`` stands in for ``self`` next to each tensor of ``other``.
+        Without a tensor to compute, the result is a copy of ``self``.
+        """
+        result = None
+        if (
+            default is not None
+            and not isinstance(default, str)
+            and _is_tensor_collection(type(other))
+        ):
+            fn = getattr(torch, op)
+            kwargs = {} if alpha is None else {"alpha": alpha}
+            default = torch.as_tensor(default)
+            # the ops leave out the non-tensor data that only other has
+            result = other._fast_apply(
+                lambda x: None if _is_non_tensor(type(x)) else fn(default, x, **kwargs),
+                is_leaf=_is_leaf_nontensor,
+                filter_empty=True,
+            )
+        if result is None:
+            return self.copy()
+        # not into a copy of self: that of a file would write into the file
+        return self._fast_apply(lambda x: x).update(result)
 
     def _unary_foreach(self, op: str) -> Self:
         """Returns a new tensordict with the unary op ``op`` (``"abs"``, ``"exp"``...) applied to every leaf by ``_foreach``, or a copy of ``self`` if it has no leaves."""
@@ -1095,7 +1128,10 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         if _is_tensor_collection(type(other)):
             (other,) = _match_stack_dims(self, keys, other, default=default)
+            no_tensors = not vals
             keys, vals, other_val = _pair_with_default(keys, vals, other, default)
+            if no_tensors and vals:
+                return self._op_without_tensors("bitwise_and", other, default)
             vals = [(v1.bitwise_and(v2)) for v1, v2 in zip(vals, other_val)]
         else:
             vals = [v.bitwise_and(other) for v in vals]
@@ -1138,7 +1174,10 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         if _is_tensor_collection(type(other)):
             (other,) = _match_stack_dims(self, keys, other, default=default)
+            no_tensors = not vals
             keys, vals, other_val = _pair_with_default(keys, vals, other, default)
+            if no_tensors and vals:
+                return self._op_without_tensors("logical_and", other, default)
             vals = [(v1.logical_and(v2)) for v1, v2 in zip(vals, other_val)]
         else:
             vals = [v.logical_and(other) for v in vals]
@@ -1192,9 +1231,8 @@ class _PointwiseOps:
             ['a', 'b', 'c']
         """
         keys, vals = self._items_list(True, True)
-        # Empty tensordict (no tensors) - return a copy unchanged
         if not vals:
-            return self.copy()
+            return self._op_without_tensors("add", other, default, alpha)
         if any(_is_unbatched(v) for v in vals):
             if _is_tensor_collection(type(other)):
                 if alpha is not None:
@@ -1594,9 +1632,8 @@ class _PointwiseOps:
             keys, vals, other_val = _pair_with_default(keys, vals, other, default)
         else:
             other_val = other
-        if no_tensors and not vals:
-            # No tensor in self, and default fills none in from other.
-            return self.copy()
+        if no_tensors:
+            return self._op_without_tensors("sub", other, default, alpha)
         if alpha is not None and isinstance(other_val, numbers.Number):
             # The _foreach overloads that take a number have no alpha
             other_val, alpha = other_val * alpha, None
@@ -1693,9 +1730,8 @@ class _PointwiseOps:
             keys, vals, other_val = _pair_with_default(keys, vals, other, default)
         else:
             other_val = other
-        if no_tensors and not vals:
-            # No tensor in self, and default fills none in from other.
-            return self.copy()
+        if no_tensors:
+            return self._op_without_tensors("rsub", other, default, alpha)
         if alpha is not None:
             if _is_tensor_collection(type(other)):
                 # torch.rsub(input, other, alpha=a) is torch.sub(other, input, alpha=a)
@@ -1798,9 +1834,8 @@ class _PointwiseOps:
 
         """
         keys, vals = self._items_list(True, True)
-        # Empty tensordict (no tensors) - return a copy unchanged
         if not vals:
-            return self.copy()
+            return self._op_without_tensors("mul", other, default)
         if any(_is_unbatched(v) for v in vals):
             if _is_tensor_collection(type(other)):
                 return self.apply(lambda x, y: x * y, other)
@@ -1896,9 +1931,8 @@ class _PointwiseOps:
 
         """
         keys, vals = self._items_list(True, True)
-        # Empty tensordict (no tensors) - return a copy unchanged
         if not vals:
-            return self.copy()
+            return self._op_without_tensors("maximum", other, default)
         if any(_is_unbatched(v) for v in vals):
             if _is_tensor_collection(type(other)):
                 return self.apply(lambda x, y: torch.clamp_min(x, y), other)
@@ -1994,9 +2028,8 @@ class _PointwiseOps:
 
         """
         keys, vals = self._items_list(True, True)
-        # Empty tensordict (no tensors) - return a copy unchanged
         if not vals:
-            return self.copy()
+            return self._op_without_tensors("minimum", other, default)
         if any(_is_unbatched(v) for v in vals):
             if _is_tensor_collection(type(other)):
                 return self.apply(lambda x, y: torch.clamp_max(x, y), other)
@@ -2096,9 +2129,8 @@ class _PointwiseOps:
 
         """
         keys, vals = self._items_list(True, True)
-        # Empty tensordict (no tensors) - return a copy unchanged
         if not vals:
-            return self.copy()
+            return self._op_without_tensors("clamp_max", other, default)
         if any(_is_unbatched(v) for v in vals):
             if _is_tensor_collection(type(other)):
                 return self.apply(lambda x, y: x.clamp_max(y), other)
@@ -2204,9 +2236,8 @@ class _PointwiseOps:
 
         """
         keys, vals = self._items_list(True, True)
-        # Empty tensordict (no tensors) - return a copy unchanged
         if not vals:
-            return self.copy()
+            return self._op_without_tensors("clamp_min", other, default)
         if any(_is_unbatched(v) for v in vals):
             if _is_tensor_collection(type(other)):
                 return self.apply(lambda x, y: x.clamp_min(y), other)
@@ -2361,9 +2392,8 @@ class _PointwiseOps:
             keys, vals, other_val = _pair_with_default(keys, vals, other, default)
         else:
             other_val = other
-        if no_tensors and not vals:
-            # No tensor in self, and default fills none in from other.
-            return self.copy()
+        if no_tensors:
+            return self._op_without_tensors("pow", other, default)
         vals = _foreach("pow", vals, other_val)
         return self._rebuild_from_items_pop(keys, vals)
 
@@ -2430,9 +2460,8 @@ class _PointwiseOps:
             keys, vals, other_val = _pair_with_default(keys, vals, other, default)
         else:
             other_val = other
-        if no_tensors and not vals:
-            # No tensor in self, and default fills none in from other.
-            return self.copy()
+        if no_tensors:
+            return self._op_without_tensors("div", other, default)
         vals = _foreach("div", vals, other_val)
         return self._rebuild_from_items_pop(keys, vals)
 

@@ -563,6 +563,89 @@ class TestPointwiseOps:
         assert norm.batch_size == ()
         assert list(norm.keys(True)) == list(td.keys(True))
 
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize(
+        "op",
+        (
+            "add sub rsub mul div pow maximum minimum clamp_max clamp_min "
+            "logical_and bitwise_and"
+        ).split(),
+    )
+    def test_default_no_tensor(self, op, nested):
+        # #4139: default= stands in for the entries of a tensordict that has no
+        # tensors, on either side
+        x = torch.tensor([1, 2, 3])
+        td = TensorDict(a=x, n=TensorDict(b=x + 1, batch_size=[3]), batch_size=[3])
+        empty = TensorDict({"n": TensorDict({}, [3])} if nested else {}, [3])
+        fn = getattr(torch, op)
+        for default in (torch.tensor(2), 2):
+            number = torch.tensor(2)
+            left = getattr(empty, op)(td, default=default)
+            right = getattr(td, op)(empty, default=default)
+            for key in ("a", ("n", "b")):
+                torch.testing.assert_close(left[key], fn(number, td[key]))
+                torch.testing.assert_close(right[key], fn(td[key], number))
+            for result in (left, right):
+                assert set(result.keys(True, True)) == {"a", ("n", "b")}
+                assert result.batch_size == td.batch_size
+            assert getattr(empty, op)(empty, default=default).is_empty()
+        for left, right in [(empty, td), (td, empty), (td, td.select())]:
+            result = getattr(left, op)(right, default="intersection")
+            assert result.is_empty()
+            assert result.batch_size == td.batch_size
+        assert empty.is_empty()
+
+    def test_default_no_tensor_running_sum(self):
+        # #4139: a sum that starts from an empty tensordict stayed empty
+        x = torch.ones(3, requires_grad=True)
+        new = TensorDict(a=x, s="text", batch_size=[3])
+        start = TensorDict(s="kept", batch_size=[3], names=["time"]).lock_()
+        total = start
+        for _ in range(3):
+            total = total.add(new, default=torch.zeros(()), alpha=2)
+        assert (total["a"] == 6).all()
+        assert total["s"] == "kept"
+        assert total.names == ["time"]
+        assert list(start.keys()) == ["s"]
+        total["a"].sum().backward()
+        assert (x.grad == 6).all()
+        # a new tensor, not the entry of the other tensordict
+        zero = torch.zeros(())
+        assert start.add(new, default=zero)["a"] is not x
+        assert start.clamp_min(new, default=zero)["a"].data_ptr() != x.data_ptr()
+
+    @pytest.mark.skipif(not _has_h5py, reason="h5py not available")
+    def test_default_no_tensor_h5(self, tmpdir):
+        # #4139: the result is in memory: the file of an empty operand is not written
+        empty = PersistentTensorDict(
+            filename=tmpdir / "file.h5", mode="w", batch_size=[3]
+        )
+        new = TensorDict(a=torch.ones(3), batch_size=[3])
+        result = empty.add(new, default=torch.zeros(()))
+        assert type(result) is TensorDict
+        assert (result["a"] == 1).all()
+        assert not list(empty.keys())
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_and_mod_no_tensor(self, nested):
+        # #4139: these returned None
+        empty = TensorDict({"n": TensorDict({}, [3])} if nested else {}, [3])
+        td = TensorDict(a=torch.ones(3, dtype=torch.bool), batch_size=[3])
+        for result in [
+            empty % 2,
+            empty % empty,
+            empty & True,
+            empty & empty,
+            empty.logical_and(torch.tensor(True)),
+            empty.bitwise_and(empty),
+            td & empty,
+            td.logical_and(empty),
+        ]:
+            assert type(result) is TensorDict
+            assert result.is_empty()
+            assert result.batch_size == td.batch_size
+        assert list((empty % 2).keys()) == list((empty * 2).keys())
+
     @pytest.mark.parametrize("keyword", [False, True])
     @pytest.mark.parametrize("lazy", [False, True])
     @pytest.mark.parametrize("inplace", [False, True])

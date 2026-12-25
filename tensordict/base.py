@@ -9568,7 +9568,11 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         )
         keys_vals = tuple(zip(*items))
         if not keys_vals:
-            return (), ()
+            if default is None:
+                return (), ()
+            keys_vals = (), ()
+            if not isinstance(default, (str, Tensor)):
+                default = torch.tensor(default)
         keys, vals = keys_vals
         if sorting_keys is None:
             return list(keys), list(vals)
