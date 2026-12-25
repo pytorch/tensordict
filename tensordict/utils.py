@@ -1112,11 +1112,33 @@ def _cache_while_locked(fun):
         cache = cache[fun.__name__]
         key = _make_cache_key(args, kwargs)
         if key not in cache:
+            # The lists with copies of the entries of a nested file are kept
+            # apart: an in-place method must not change them (#4118)
+            with_copies = cache.get("with_copies")
+            if with_copies is not None and (held := with_copies.get(key)) is not None:
+                out, raise_if_inplace_call, update_plan_code = held
+                frame = sys._getframe().f_back
+                # _update_plan checks the leaves that it pairs
+                if frame is not None and frame.f_code is not update_plan_code:
+                    raise_if_inplace_call(_self, frame)
+                return out
+            # filled by _raise_if_inplace_call if fun lists such copies
+            copies = []
             out = fun(_self, *args, **kwargs)
             if key is not None and not isinstance(out, Tensor):
                 # we don't cache tensors to avoid filling the mem and / or
                 # stacking them from their origin
-                cache[key] = out
+                if (
+                    copies
+                    and isinstance(out, (list, tuple))
+                    # these write back what an in-place method changes
+                    and not _self._reads_return_copies
+                ):
+                    held = copies[0](_self, out)
+                    out = held[0]
+                    cache.setdefault("with_copies", {})[key] = held
+                else:
+                    cache[key] = out
         else:
             out = cache[key]
         return out
