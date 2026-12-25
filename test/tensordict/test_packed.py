@@ -2271,12 +2271,22 @@ class TestRefusedWrites:
         assert td["b"].tolist() == [1, 1]
         with pytest.raises(KeyError, match="Only NestedKeys"):
             td.update({(): torch.ones(2), "p": packed})
-        td = TensorDict(a=torch.zeros(2), p=packed, batch_size=[2])
+
+    def test_update_with_what_is_no_key(self):
+        # update_ takes it for every entry until 0.18, and update refuses it
+        packed = Packed(TensorDict(x=torch.ones(3), batch_size=[3]), counts=[1, 2])
+        td = TensorDict(a=torch.zeros(2), p=packed.clone(), batch_size=[2])
         value = TensorDict(a=torch.ones(2), p=packed.flip(0), batch_size=[2])
-        for write in (td.update, td.update_):
-            with pytest.raises(RuntimeError, match="NestedKey"):
-                write(value, keys_to_update=["a", 3])
+        with pytest.raises(RuntimeError, match="NestedKey"):
+            td.update(value, keys_to_update=[3])
+        with pytest.raises(RuntimeError, match="numbers of rows"):
+            td.update_(value, keys_to_update=[3])
         assert td["a"].tolist() == [0, 0]
+        value["p"] = packed * 2
+        with pytest.warns(FutureWarning, match="is not a key"):
+            td.update_(value, keys_to_update=[3])
+        assert td["a"].tolist() == [1, 1]
+        assert td["p", "rows", "x"].tolist() == [2, 2, 2]
 
     def test_dict_of_nested_tuples(self):
         td = TensorDict(g=self.FORMS["nested"](self._value()), batch_size=[6])
@@ -2374,12 +2384,12 @@ class TestRefusedWrites:
         td = TensorDict(n=stacks[dest](batch.clone()), batch_size=[2])
         value = TensorDict(n=stacks[source](new), batch_size=[2])
         want = _flat(batch)
-        if source in ("dense", dest):
+        if keys or source in ("dense", dest):
             td.update_(value, keys_to_update=keys)
             names = ("atoms", "cell") if keys else batch.keys()
             want.update({key: x for key, x in _flat(new).items() if key[0] in names})
         else:
-            # members along another dim, or none, would write into copies
+            # the members would write into copies of the rows
             with pytest.raises(NotImplementedError, match="lazy stack"):
                 td.update_(value, keys_to_update=keys)
         _assert_flat(_flat(td["n"].contiguous()), [want])
@@ -2827,6 +2837,64 @@ class TestKeys:
             for key, x in want.items()
         }
         _assert_flat(_flat(_dense(td)), [want])
+
+    def test_key_beside_an_entry_of_the_rows(self):
+        # Residues of other sizes, in proteins with as many residues
+        batch = _batch(_samples("proteins", ((2, 3), (1, 2)))).to_tensordict()
+        value = _batch(_samples("proteins", ((1, 3), (3, 2)))).to_tensordict()
+        charge, atoms = (("residues", "rows", key) for key in ("charge", "atoms"))
+        want = _flat(batch.clone())
+        with pytest.raises(RuntimeError, match="numbers? of rows"):
+            batch.update_(value, keys_to_update=[charge, (*atoms, "rows", "pos")])
+        _assert_flat(_flat(batch), [want])
+        batch.update_(value, keys_to_update=[charge])
+        _assert_flat(_flat(batch), [{**want, charge: value[charge]}])
+
+    def test_keys_of_a_typed_tensordict(self):
+        class Typed(TypedTensorDict):
+            cell: Tensor
+            atoms: Packed
+
+        batch = _batch(_samples("tensordict")).select("cell", "atoms")
+        td, value = (Typed.from_tensordict(x) for x in (batch.clone(), batch.flip(0)))
+        with pytest.raises(RuntimeError, match="numbers? of rows"):
+            td.update_(value, keys_to_update=["cell", "atoms"])
+        assert td["cell"].equal(batch["cell"])
+        td.update_(value, keys_to_update=["cell"])
+        assert td["cell"].equal(batch["cell"].flip(0))
+        assert td["atoms"].counts.equal(batch["atoms"].counts)
+
+    @pytest.mark.parametrize("key", ["cell", "atoms", ("atoms", "rows", "pos")])
+    def test_update_of_a_stack_from_its_own_members(self, key):
+        # One member is written before another one reads it
+        samples = _samples("tensordict", ((2, 1),) * 3)
+        lazy = lazy_stack([s.clone() for s in samples])
+        lazy.update_(lazy[torch.tensor([2, 0, 1])], keys_to_update=[key])
+        for i, j in enumerate((2, 0, 1)):
+            want = _flat(samples[i])
+            key_ = key if isinstance(key, tuple) else (key,)
+            want.update(
+                {k: x for k, x in _flat(samples[j]).items() if k[: len(key_)] == key_}
+            )
+            _assert_flat(_flat(lazy[i]), [want])
+
+    @pytest.mark.parametrize("lazy", [False, True])
+    @pytest.mark.parametrize("flip", [False, True])
+    def test_key_and_a_key_below_it(self, lazy, flip):
+        # The first key selects the whole entry, as in update_ without an entry
+        batch = _batch(_samples("nested"))
+        want, value = _flat(batch.clone()), batch.apply(lambda x: x.flip(-1))
+        td = lazy_stack(list(batch.unbind(0))) if lazy else batch
+        for keys in (
+            ["system", ("system", "inner", "atoms", "rows", "pos")],
+            [("system", "inner"), ("system", "inner", "bonds")],
+        ):
+            td = td.clone()
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", FutureWarning)  # until 0.17
+                td.update_(value, keys_to_update=keys[::-1] if flip else keys)
+            new = {k: x for k, x in _flat(value).items() if k[0] == "system"}
+            _assert_flat(_flat(_dense(td)), [{**want, **new}])
 
     def test_update_of_the_batch_size(self, batch):
         others = _samples("tensordict", ((1, 2), (4, 0)))

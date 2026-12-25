@@ -383,17 +383,21 @@ methods look for one in `self` with `_holds_packed`, and check that the counts
 of the operands are equal. The writes (`update`, `update_`, `update_at_`,
 `td[index] = value`) look for one in the value with `_check_packed_write`, and
 check that it fits before they write anything. An entry refuses a value of
-another kind itself, when the write reaches it. A new operation that would lose
-the counts calls `_refuse_packed`.
+another kind itself, when the write reaches it. In `update_` with
+`keys_to_update`, each entry that holds a `Packed` one updates itself, if a key
+selects a part of it (`_update_packed_`). A new operation that would lose the
+counts calls `_refuse_packed`.
 
 Compiled code does the same, at the cost of one guard on `base._PACKED`: a
 function that was compiled before the first entry compiles once more after it.
-It compares the counts with `torch._assert_async`, which raises when the code
-runs. The search must read only what the operation itself reads: a guard on any
-other value compiles the function again whenever that value changes, and an
-entry that a lazy stack cannot stack breaks the graph. So a compiled `update`
-compares the counts of each entry when it merges it. With `inplace=True`, or
-called on a `_SubTensorDict`, it can raise after it wrote the entries before.
+The first entry of a process sets the flag, a side effect that a branch of
+`torch.cond` cannot have: there, only a later entry compiles. Compiled code
+compares the counts with `torch._assert_async`, which raises when the code runs.
+The search must read only what the operation itself reads: a guard on any other
+value compiles the function again whenever that value changes, and an entry that
+a lazy stack cannot stack breaks the graph. So a compiled `update` compares the
+counts of each entry when it merges it. With `inplace=True`, or called on a
+`_SubTensorDict`, it can raise after it wrote the entries before.
 
 An operation that a backend cannot support raises. The raising bodies are
 written once: private hooks in the mixins of `_base/unsupported.py`
