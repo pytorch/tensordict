@@ -456,7 +456,9 @@ def _shape(tensor: Tensor, nested_shape=False) -> torch.Size:
         return tensor.shape
     if tensor.is_nested:
         if nested_shape:
-            return tensor._nested_tensor_size()
+            sizes = tensor._nested_tensor_size()
+            # without elements, torch gives a float tensor with no dims
+            return sizes if sizes.dim() else sizes.new_zeros(0, 0, dtype=torch.long)
         shape = []
         for i in range(tensor.ndim):
             try:
