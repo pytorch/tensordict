@@ -1156,6 +1156,31 @@ def _sources_as_read(sources, dests, is_leaf, update_batch_size):
         _SKIP_TENSORCLASS_POST_INIT.reset(token)
 
 
+def _sources_as_read_compiled(sources, dests, is_leaf, update_batch_size):
+    """As :func:`_sources_as_read`, in code that Dynamo compiles: with ``is``, as an ``id()`` would guard on each member."""
+    updated = [None if source is dest else dest for source, dest in zip(sources, dests)]
+    # one map() per distance between the two steps: Dynamo traces it faster
+    # than a loop over the pairs
+    if not any(
+        True in list(map(operator.is_, sources[distance:], updated))
+        for distance in range(1, len(sources))
+    ):
+        return sources
+    result = []
+    uncopied = []
+    for source, own in zip_longest(sources, dests):
+        if source is not own:
+            for dest, written in zip(updated, sources):
+                if source is dest:
+                    source = _copy_before_update(
+                        source, written, is_leaf, update_batch_size, uncopied
+                    )
+                    break
+        result.append(source)
+    # with a copy of only some entries, the update would mix two rows
+    return sources if uncopied else result
+
+
 def _creates_nested_path(td, key) -> bool:
     """Whether ``td``, or each member of a lazy stack, creates every level of ``key`` itself, and replaces nothing in a file.
 
@@ -1180,27 +1205,85 @@ def _unwrap_params(td) -> Any:
     return td if params is None else _unwrap_params(params)
 
 
-def _copy_before_update(td, source, is_leaf, update_batch_size):
+def _copy_compiled(td, recurse, uncopied):
+    """``td.copy()``, in code that Dynamo compiles, for :func:`_copy_before_update`.
+
+    It keeps the non-tensor data as it is, as a copy would guard on its values,
+    and runs no ``__post_init__``. With ``recurse=False``, it keeps the nested
+    tensordicts and the members of a lazy stack too. Other kinds of tensordicts,
+    which Dynamo cannot always copy, are added to the list ``uncopied``.
+    """
+    if type(td) is TensorDict:
+        return td._new_unsafe(
+            {
+                key: _copy_compiled(value, True, uncopied)
+                if recurse
+                and _is_tensor_collection(type(value))
+                and not _is_non_tensor(type(value))
+                else value
+                for key, value in td._tensordict.items()
+            },
+            batch_size=td.batch_size,
+            device=td.device,
+            names=td._maybe_names(),
+        )
+    if type(td) is LazyStackedTensorDict:
+        members = td.tensordicts
+        if not members:
+            return td.copy()
+        if recurse:
+            members = [_copy_compiled(member, True, uncopied) for member in members]
+        return LazyStackedTensorDict(
+            *members, stack_dim=td.stack_dim, stack_dim_name=td._td_dim_name
+        )
+    if _is_tensorclass(type(td)) and not _is_non_tensor(type(td)):
+        result = type(td).__new__(type(td))
+        object.__setattr__(
+            result, "_tensordict", _copy_compiled(td._tensordict, recurse, uncopied)
+        )
+        object.__setattr__(result, "_non_tensordict", dict(td._non_tensordict))
+        return result
+    if getattr(type(td), "_wrapped_attr", None) is not None:
+        # a TypedTensorDict
+        return type(td)._wrap_td(_copy_compiled(_unwrap(td), recurse, uncopied))
+    uncopied.append(td)
+    return td
+
+
+def _copy_before_update(td, source, is_leaf, update_batch_size, uncopied=None):
     """A copy of ``td`` that ``td.update(source)`` does not change.
 
     The update merges the nested tensordicts that both have, and replaces the
     other entries. So the copy holds copies of those tensordicts, and the other
-    entries as they are.
+    entries as they are. In code that Dynamo compiles, ``uncopied`` is a list
+    that gets the tensordicts that it cannot copy.
     """
-    if td._reads_return_copies:
+    compiling = uncopied is not None
+    if not compiling and td._reads_return_copies:
         # an update writes into the arrays of a file
         return td._fast_apply(lambda x: x)
-    result = td.copy()
-    td, source, copy = map(_unwrap_params, (td, source, result))
-    if isinstance(td, LazyStackedTensorDict):
-        # update() pairs the members with those of a dense source too
-        dim = td.stack_dim
-        if source.shape[dim : dim + 1] == td.shape[dim : dim + 1]:
-            copy.tensordicts = [
-                _copy_before_update(member, other, is_leaf, update_batch_size)
-                for member, other in zip(td.tensordicts, source.unbind(dim))
-            ]
-    elif isinstance(td, TensorDict) and isinstance(source, TensorDict):
+    row, td, source = td, _unwrap_params(td), _unwrap_params(source)
+    dim = getattr(td, "stack_dim", None)
+    # update() pairs the members with those of a dense source too
+    stacks = (
+        isinstance(td, LazyStackedTensorDict)
+        and source.shape[dim : dim + 1] == td.shape[dim : dim + 1]
+    )
+    dense = isinstance(td, TensorDict) and isinstance(source, TensorDict)
+    # what follows replaces the members, or each nested tensordict
+    if compiling:
+        result = _copy_compiled(row, not (stacks or dense), uncopied)
+        if uncopied:
+            return result
+    else:
+        result = row.copy()
+    copy = _unwrap_params(result)
+    if stacks:
+        copy.tensordicts = [
+            _copy_before_update(member, other, is_leaf, update_batch_size, uncopied)
+            for member, other in zip(td.tensordicts, source.unbind(dim))
+        ]
+    elif dense:
         for key, value in td._tensordict.items():
             if not _is_tensor_collection(type(value)):
                 continue
@@ -1220,7 +1303,7 @@ def _copy_before_update(td, source, is_leaf, update_batch_size):
             ):
                 # update() does not hand is_leaf to the nested tensordicts
                 value = _copy_before_update(
-                    value, other, _is_leaf_nontensor, update_batch_size
+                    value, other, _is_leaf_nontensor, update_batch_size, uncopied
                 )
             copy._tensordict[key] = value
     return result
@@ -5783,10 +5866,13 @@ class LazyStackedTensorDict(TensorDictBase):
                     "cannot update stacked tensordicts with different shapes when update_batch_size=False."
                 )
             # In place, the tensors would have to be copied too, as update_() does.
-            # In code that Dynamo compiles, the check would guard on the identity
-            # of the members.
-            if len(sources) > 1 and not inplace and not is_dynamo_compiling():
-                sources = _sources_as_read(
+            if len(sources) > 1 and not inplace:
+                as_read = (
+                    _sources_as_read_compiled
+                    if is_dynamo_compiling()
+                    else _sources_as_read
+                )
+                sources = as_read(
                     sources if update_batch_size else sources[:n],
                     self.tensordicts,
                     is_leaf,

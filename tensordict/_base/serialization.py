@@ -2754,6 +2754,8 @@ class _Serialization:
                 a ``ValueError``. To write the data into the storage of
                 ``out``, use
                 ``out.update_(TensorDict.load_memmap(prefix, device=device))``.
+                A saved lazy stack is returned as a new lazy stack, and only
+                the rows that ``out`` holds as tensordicts are loaded in place.
                 Defaults to ``None``.
             robust_key (bool, optional): if ``True``, reads the
                 percent-encoded file names that :meth:`~.memmap` writes by
@@ -3074,6 +3076,14 @@ class _Serialization:
             mode (str, optional): how the files are mapped: ``"r"``, ``"r+"``
                 or ``None``. See :meth:`~.load_memmap`. Defaults to ``None``.
 
+        Raises:
+            RuntimeError: if a lazy stack was saved, and the tensordict does
+                not hold its rows, as a lazy stack along the same dim does.
+                The saved files do not change. A memory-mapped tensordict is
+                unlocked, and no longer memory-mapped, but :meth:`~.memmap_`
+                without a prefix still saves its old entries into its own
+                directory.
+
         Examples:
             >>> import tempfile
             >>> import torch
@@ -3088,7 +3098,7 @@ class _Serialization:
         is_memmap = self.is_memmap()
         if is_memmap:
             self.unlock_()
-        self.load_memmap(
+        loaded = self.load_memmap(
             prefix=prefix,
             device=self.device,
             out=self,
@@ -3096,6 +3106,16 @@ class _Serialization:
             allow_pickle=allow_pickle,
             mode=mode,
         )
+        if loaded is not self:
+            from tensordict.tensorclass import _holds_loaded
+
+            if not _holds_loaded(self, loaded):
+                # #4128: memmap_() would save the old entries over the loaded ones
+                raise RuntimeError(
+                    f"The {type(loaded).__name__} saved in {os.fspath(prefix)!r} can't "
+                    f"be loaded in place into this {type(self).__name__}. "
+                    "TensorDict.load_memmap(path) returns the saved data."
+                )
         # Without a directory (archive, lazy stack, mode="r"), memmap_() would
         # copy every leaf into memory: leave the tensordict unlocked instead.
         if is_memmap and self._memmap_prefix is not None:
@@ -3118,7 +3138,8 @@ class _Serialization:
             RuntimeError: if the tensordict is not memory-mapped in a
                 directory, for example a tensordict returned by
                 :meth:`~.load_memmap` (for which :meth:`~.is_memmap` returns
-                ``False``) or by ``memmap()`` without a prefix.
+                ``False``) or by ``memmap()`` without a prefix. Also if a lazy
+                stack was saved there since, as in :meth:`~.load_memmap_`.
 
         Examples:
             >>> import tempfile
