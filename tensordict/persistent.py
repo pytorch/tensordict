@@ -48,6 +48,7 @@ from tensordict.base import (
     _is_leaf_nontensor,
     _normalize_from_dict_args,
     _register_tensor_class,
+    _unwrap,
     BEST_ATTEMPT_INPLACE,
     is_tensor_collection,
     T,
@@ -61,6 +62,7 @@ from tensordict.utils import (
     _is_unbatched,
     _LOCK_ERROR,
     _NUMPY_TO_TORCH_DTYPE_DICT,
+    _pass_through,
     _TORCH_TO_NUMPY_DTYPE_DICT,
     _UNBATCHED_SAVE,
     _user_stacklevel,
@@ -174,6 +176,10 @@ class _PersistentBackend:
 
     def check_available(self) -> None:
         raise NotImplementedError
+
+    def path(self, key: tuple[str, ...], *, new: bool = False) -> str:
+        """The path of ``key`` in the file. ``new`` says that the call may create the entry."""
+        return "/".join(key)
 
     # -- file / group lifecycle
     def open_file(self, filename, mode):
@@ -506,6 +512,19 @@ class _H5Backend(_PersistentBackend):
     def check_available(self) -> None:
         if not _has_h5:
             raise ModuleNotFoundError("Could not load h5py.")
+
+    def path(self, key, *, new=False):
+        path = "/".join(key)
+        if "\x00" in path:
+            # HDF5 ends a path at its first NUL character: this one would lead
+            # to another entry (#4090)
+            if new:
+                raise ValueError(
+                    f"Cannot write the key {key[0] if len(key) == 1 else key!r}: "
+                    "h5 keys cannot hold a NUL character."
+                )
+            raise KeyError(path)
+        return path
 
     def open_file(self, filename, mode):
         import h5py
@@ -2121,7 +2140,15 @@ class PersistentTensorDict(
         metadata = None
         if _has_batch_size:
             metadata = _attrs_metadata(batch_size, _source_names(input_dict, names))
-        file = backend_cls(locking=cls.LOCKING).open_new_file(filename, metadata)
+        source = input_dict
+        if not is_tensor_collection(source):
+            source = TensorDict(source, batch_size=batch_size)
+        opener = backend_cls(locking=cls.LOCKING)
+        if backend == "h5":
+            # raises before an existing file is emptied (#4090)
+            for key in _nul_keys(source):
+                opener.path(key, new=True)
+        file = opener.open_new_file(filename, metadata)
 
         # let's make a tensordict first
         out = cls(
@@ -2138,10 +2165,7 @@ class PersistentTensorDict(
         if outer is None:
             _UNBATCHED_SAVE.warned = False
         try:
-            if is_tensor_collection(input_dict):
-                out.update(input_dict)
-            else:
-                out.update(TensorDict(input_dict, batch_size=batch_size))
+            out.update(source)
         finally:
             if outer is None:
                 _UNBATCHED_SAVE.warned = None
@@ -2235,9 +2259,8 @@ class PersistentTensorDict(
         """
         self._backend.close(self.file)
 
-    def _process_key(self, key):
-        key = _unravel_key_to_tuple(key)
-        return "/".join(key)
+    def _process_key(self, key, *, new: bool = False) -> str:
+        return self._backend.path(_unravel_key_to_tuple(key), new=new)
 
     def _check_batch_size(self, batch_size) -> None:
         if not len(batch_size):
@@ -2933,7 +2956,7 @@ class PersistentTensorDict(
         old = _unravel_key_to_tuple(old_key)
         new = _unravel_key_to_tuple(new_key)
         old_path = self._process_key(old)
-        new_path = self._process_key(new)
+        new_path = self._process_key(new, new=True)
         if (
             old
             and new
@@ -3013,14 +3036,17 @@ class PersistentTensorDict(
         # The existing entry is replaced. On a read-only file, create_group
         # raises the ValueError it raised before entries were replaced (a
         # delete first would raise a KeyError instead).
-        if not self._storage_is_read_only() and self._backend.contains(self.file, key):
+        path = self._process_key(key, new=True)
+        if not self._storage_is_read_only() and self._backend.contains(self.file, path):
             self._del((key,))
-        self._backend.create_group(self.file, key)
+        self._backend.create_group(self.file, path)
         target_td = self._get_str(key, default=NO_DEFAULT)
         return target_td
 
     # Override: an existing group on the path keeps its entries.
     def _create_nested_tuple(self, key):
+        # raises before a group of the path is created (#4090)
+        self._process_key(key, new=True)
         if self._storage_is_read_only():
             # a read-only file raises from creating the first level, as
             # before, and keeps its cached sub-tensordicts
@@ -3304,6 +3330,8 @@ class PersistentTensorDict(
         key = _unravel_key_to_tuple(key)
         first_key, subkey = key[0], key[1:]
         if is_tensor_collection(value):
+            # raises before a group of the path is created (#4090)
+            self._process_key(key, new=not inplace)
             target_td = self._get_str(first_key, default=None)
             if target_td is None:
                 metadata = None
@@ -3377,7 +3405,7 @@ class PersistentTensorDict(
                 idx = self._process_index(idx, array)
                 self._backend.write_at(array, idx, value)
         else:
-            key = self._process_key(key)
+            key = self._process_key(key, new=True)
             self._backend.check_storable(value)
             if not self._backend.try_create_dataset(
                 self.file, key, value, self._dataset_kwargs
@@ -3397,7 +3425,11 @@ class PersistentTensorDict(
 
     # Override: asks the file, without listing the keys.
     def _contains_str(self, key):
-        return self._backend.contains(self.file, self._process_key(key))
+        try:
+            path = self._process_key(key)
+        except KeyError:
+            return False
+        return self._backend.contains(self.file, path)
 
     def _set_str(
         self,
@@ -3445,7 +3477,7 @@ class PersistentTensorDict(
             )
             return self
         # the path in the file, which a KeyError shows
-        inplace = self._convert_inplace(inplace, self._process_key(key))
+        inplace = self._convert_inplace(inplace, "/".join(key))
         return self._set(
             key, value, inplace=inplace, validated=validated, non_blocking=non_blocking
         )
@@ -3765,6 +3797,35 @@ def _set_max_batch_size(source: PersistentTensorDict):
                 return
         batch_size.append(curr_dim_size)
         curr_dim += 1
+
+
+def _nul_keys(td: TensorDictBase) -> list[tuple[str, ...]]:
+    """The nested keys of ``td`` that end in a part with a NUL character. No file or store is read."""
+    td = _unwrap(td)
+    if isinstance(td, TensorDict):
+        result = []
+        for key, value in td._tensordict.items():
+            if "\0" in key:
+                result.append((key,))
+            elif is_tensor_collection(value) and not _pass_through(value):
+                result.extend((key, *nested) for nested in _nul_keys(value))
+        return result
+    from tensordict._lazy import LazyStackedTensorDict
+
+    if isinstance(td, LazyStackedTensorDict):
+        # a stack has the keys that all its members have
+        return [
+            key
+            for first in td.tensordicts[:1]
+            for key in _nul_keys(first)
+            if all(key in _nul_keys(member) for member in td.tensordicts[1:])
+        ]
+    for name in ("_source", "_param_td"):  # a view, a TensorDictParams
+        if hasattr(td, name):
+            return _nul_keys(getattr(td, name))
+    # h5 and zarr in a local folder can't hold such a key; other stores raise
+    # at the write
+    return []
 
 
 def _leaf_keys(value, prefix=()):
