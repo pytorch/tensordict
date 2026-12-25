@@ -1444,24 +1444,30 @@ def test_compiled_lazy_stack_write_rows_of_two_stacks(first):
         assert (compiled(make(x), make(y)) == fn(make(x), make(y))).all()
 
 
-@pytest.mark.parametrize("change", ["value_keys", "stack_keys", "kept_rows"])
+@pytest.mark.parametrize(
+    "change", ["value_keys", "stack_keys", "stack_keys_at", "kept_rows"]
+)
 def test_compiled_lazy_stack_write_other_rows_compiles_once(change):
     # what the write itself does not read must not make it compile again: the
     # order of the value's keys in update_at_, the stack's other keys and their
-    # order in stack[index] = value, and rows that keep their place
+    # order in stack[index] = value and in update_at_ at an index of the rows,
+    # and rows that keep their place
     def fn(stack, other):
         if change == "value_keys":
             stack.update_at_(other[1:], slice(1, None))
         elif change == "stack_keys":
             stack[1:] = other[1:]
+        elif change == "stack_keys_at":
+            index = (slice(1, None), slice(0, 2))
+            stack.update_at_(other[index], index)
         else:
             stack[:] = lazy_stack([stack[0], other[1], other[2]])
         return stack[1]["a"] + stack[2]["b"]
 
     def make(value, keys="ab", size=2):
         rows = [{key: torch.full((2,), value + i) for key in keys} for i in range(3)]
-        rows[0]["a"] = torch.ones(size)
-        return lazy_stack([TensorDict(row) for row in rows])
+        rows[0]["a"] = torch.ones(2, size)
+        return lazy_stack([TensorDict(row, [2]) for row in rows])
 
     graphs = EagerAndRecordGraphs()
     compiled = torch.compile(fn, backend=graphs, fullgraph=True)
@@ -1470,7 +1476,7 @@ def test_compiled_lazy_stack_write_other_rows_compiles_once(change):
         keys = f"ab{extra}" if i % 2 else f"{extra}ba"
         stack = make(
             0.0,
-            keys if change == "stack_keys" else "ab",
+            keys if change.startswith("stack_keys") else "ab",
             i + 2 if change == "kept_rows" else 2,
         )
         other = make(10.0, ("ab", "ba")[i % 2] if change == "value_keys" else "ab")

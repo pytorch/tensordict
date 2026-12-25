@@ -1115,8 +1115,8 @@ def _overwrites_rows(sources, dests, own_keys: bool | None) -> bool:
     """Whether writing ``sources`` to ``dests``, one after another, reads a tensor that an earlier write changed.
 
     ``own_keys`` tells whose keys the write goes through: ``True`` for those of
-    the ``dests``, as in ``update_at_``, ``False`` for those of the ``sources``,
-    and ``None`` if it writes something else than the rows.
+    the ``dests``, as in ``update_at_`` with whole rows, ``False`` for those of
+    the ``sources``, and ``None`` if it writes something else than the rows.
     """
     writes = [(s, d) for s, d in zip(sources, dests) if s is not d]
     only_kept = own_keys is not None and _reads_no_written_row(writes, own_keys)
@@ -2981,7 +2981,9 @@ class LazyStackedTensorDict(TensorDictBase):
             and _overwrites_rows(
                 value.tensordicts,
                 [self.tensordicts[i] for i, _, _ in split.parts],
-                own_keys,
+                # at an index of the rows, the same for all parts, update_at_
+                # goes through the keys of the value
+                own_keys and all(part is None for _, part, _ in split.parts[:1]),
             )
             and _holds_plain_tensors(value)
         ):
