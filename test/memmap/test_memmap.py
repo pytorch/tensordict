@@ -2518,8 +2518,8 @@ class _TC4158:
     a: torch.Tensor
 
 
-class TestLazyStackErrorKeepsSave:
-    """#4158: a lazy stack that can't be memory-mapped over an earlier save leaves its meta.json as it was."""
+class TestLazyStackMappedElsewhere:
+    """#4158: a lazy stack with a tensor mapped to a file elsewhere raises before it changes a file."""
 
     @staticmethod
     def _files(path):
@@ -2564,18 +2564,51 @@ class TestLazyStackErrorKeepsSave:
         td, saved = self._pair("entry")
         td.memmap_(tmp_path)
         saved.memmap(tmp_path)
+        # the member directories of the older stack stay beside the dense save
+        assert (tmp_path / "n" / "0" / "meta.json").exists()
         self._check(td.memmap_refresh_, saved, tmp_path)
 
     @pytest.mark.parametrize("inplace", [True, False])
-    def test_older_stack(self, tmp_path, inplace):
-        # the older stack has another stack dim, which only its meta.json holds
+    def test_last_member(self, tmp_path, inplace):
+        # only the last tensor is mapped elsewhere: the ones before it are not
+        # written, over an older stack along another dim
         rows = [TensorDict(a=torch.ones(2), batch_size=[2]) for _ in range(2)]
         saved = lazy_stack(rows, 1)
         saved.memmap(tmp_path / "saved")
         td, _ = self._pair("root")
-        td.memmap_(tmp_path / "td")
+        td.tensordicts[1].memmap_(tmp_path / "td")
         save = td.memmap_ if inplace else td.memmap
         self._check(lambda: save(tmp_path / "saved"), saved, tmp_path / "saved")
+        assert not td.tensordicts[0].is_locked
+        td.memmap(tmp_path / "saved", copy_existing=True)
+        assert (TensorDict.load_memmap(tmp_path / "saved") == td).all()
+
+    @pytest.mark.parametrize("relative", [True, False])
+    def test_own_directory(self, tmp_path, monkeypatch, relative):
+        monkeypatch.chdir(tmp_path)
+        path = Path("td") if relative else tmp_path / "td"
+        td = self._pair("nested stacks")[0].memmap_(path)
+        files = self._files(tmp_path)
+        assert td.memmap_(path) is td
+        assert (td.memmap(path) == td).all()
+        assert self._files(tmp_path) == files
+
+    def test_requires_grad(self, tmp_path):
+        # the data of a tensor that requires grad is copied
+        rows = self._pair("root")[0].memmap_(tmp_path / "td").tensordicts
+        td = lazy_stack(
+            [TensorDict(a=row["a"].detach().requires_grad_()) for row in rows]
+        )
+        td.memmap(tmp_path / "saved")
+        assert (TensorDict.load_memmap(tmp_path / "saved") == 0).all()
+
+    def test_key_outside(self, tmp_path):
+        # with robust_key=False, the file of an absolute key is not in the
+        # directory of the member
+        td = lazy_stack([TensorDict({str(tmp_path / "a"): torch.ones(3)})])
+        td.memmap_(tmp_path / "td", robust_key=False)
+        assert (tmp_path / "a.memmap").exists()
+        assert td.memmap_(tmp_path / "td", robust_key=False) is td
 
 
 if __name__ == "__main__":

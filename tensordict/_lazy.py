@@ -1360,8 +1360,9 @@ def _ragged_numel(td, is_compiling: bool) -> int | None:
 def _raise_if_mapped_elsewhere(td, folder: str) -> None:
     """Raises if ``td`` can't be saved in ``folder``, because a tensor is memory-mapped to a file elsewhere (#4158).
 
-    ``from_tensor`` raises the same error, but after the lazy stack that holds
-    ``td`` has overwritten the ``meta.json`` of an earlier save.
+    ``folder`` ends with a separator. The save raises the same error, but after
+    the lazy stack that holds ``td`` has overwritten the ``meta.json`` of an
+    earlier save.
     """
     td = _unwrap(td)
     if isinstance(td, LazyStackedTensorDict):
@@ -1377,11 +1378,11 @@ def _raise_if_mapped_elsewhere(td, folder: str) -> None:
             isinstance(value, MemoryMappedTensor)
             and value._filename is not None
             and not value.requires_grad
-            and not str(value._filename).startswith(folder + os.sep)
+            and not str(value._filename).startswith(folder)
             # a relative path, or another spelling of the same one
             and Path(folder) not in Path(value._filename).absolute().parents
         ):
-            MemoryMappedTensor.from_tensor(value, filename=folder)
+            MemoryMappedTensor.from_tensor(value, filename=f"{folder}_")
 
 
 class LazyStackedTensorDict(TensorDictBase):
@@ -5490,10 +5491,11 @@ class LazyStackedTensorDict(TensorDictBase):
                         f.write(json_str)
 
             if executor is None:
-                if not (copy_existing or like):
-                    root = prefix.absolute()
+                # with robust_key=False, a key can name a file outside of prefix
+                if robust_key and not (copy_existing or like):
+                    root = os.path.join(prefix.absolute(), "")
                     for i, td in enumerate(self.tensordicts):
-                        _raise_if_mapped_elsewhere(td, f"{root}{os.sep}{i}")
+                        _raise_if_mapped_elsewhere(td, f"{root}{i}{os.sep}")
                 save_metadata()
             else:
                 futures.append(executor.submit(save_metadata))
