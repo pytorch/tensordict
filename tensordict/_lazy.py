@@ -5462,9 +5462,7 @@ class LazyStackedTensorDict(TensorDictBase):
                     else:
                         f.write(json_str)
 
-            if executor is None:
-                save_metadata()
-            else:
+            if executor is not None:
                 futures.append(executor.submit(save_metadata))
 
         results = []
@@ -5482,6 +5480,10 @@ class LazyStackedTensorDict(TensorDictBase):
                     robust_key=robust_key,
                 )
             )
+        if prefix is not None and executor is None:
+            # #4158: after the members, so that a member that raises leaves the
+            # meta.json of an earlier save as it was
+            save_metadata()
         if not inplace:
             stacked = LazyStackedTensorDict.lazy_stack(
                 results, dim=self.stack_dim, stack_dim_name=self._td_dim_name
