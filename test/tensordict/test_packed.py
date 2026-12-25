@@ -2424,6 +2424,22 @@ class TestRefusedWrites:
                 write()
             _assert_flat(_flat(batch["bonds"]), [before])
 
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_new_entry_at_an_index(self, nested):
+        td = TensorDict(x=torch.zeros(2), batch_size=[2])
+        new = Packed(_atoms(3), counts=[1, 2])
+        if nested:
+            new = TensorDict(a=new, batch_size=[2])
+        value = TensorDict(x=torch.ones(2), new=new, batch_size=[2])
+        for write in (
+            lambda: operator.setitem(td, slice(None), value),
+            lambda: td.update_at_(value, slice(None)),
+            lambda: td._get_sub_tensordict(torch.tensor([0, 1])).update(value),
+        ):
+            with pytest.raises(RuntimeError, match="at a new key"):
+                write()
+            assert list(td.keys()) == ["x"] and not td["x"].any()
+
     def test_new_tensor_at_an_index(self):
         batch = _batch(_samples("tensordict"))
         value = batch[1:3].clone().set("mass", torch.ones(2))
@@ -5534,25 +5550,39 @@ class TestRows:
     )
     @pytest.mark.parametrize("form", ["file", "nested", "member", "view"])
     def test_write_into_h5(self, op, form, tmp_path):
+        # raises before it changes the file, which cannot hold the entry
         old = TensorDict(x=torch.zeros(2), batch_size=[2])
         file = PersistentTensorDict.from_dict(old, filename=tmp_path / "td.h5")
         value = old + 1
         value["a"] = Packed(_atoms(3), counts=[1, 2])
         td, keys = file, ["x"]
         if form == "nested":
-            td = TensorDict(x=torch.zeros(2), f=file, batch_size=[2])
-            value = TensorDict(x=torch.ones(2), f=value, batch_size=[2])
-            keys = ["x", ("f", "x")]
+            td, value = (TensorDict(f=x, batch_size=[2]) for x in (file, value))
+            keys = [("f", "x")]
         elif form == "member":
-            td, value = lazy_stack([file, old]), torch.stack([value, value])
+            td, value = lazy_stack([old, file]), torch.stack([value, value])
         elif form == "view":
             td = file._get_sub_tensordict(slice(None))
-        with pytest.raises(NotImplementedError):
+        with pytest.raises(RuntimeError, match="a file or a store|view|new key"):
             op(td, value)
-        assert set(file.keys()) == {"x"}
-        assert not any(x.any() for x in td.values(True, True))
+        assert set(file.keys()) == {"x"} and not file["x"].any()
         td.update(value, inplace=True, keys_to_update=keys)
-        assert all(x.all() for x in td.values(True, True))
+        assert file["x"].all()
+
+    @pytest.mark.skipif(not _has_h5py, reason="h5py not found")
+    def test_write_beside_h5(self, tmp_path):
+        # what does not write the entry into the file works
+        old = TensorDict(x=torch.zeros(2), batch_size=[2])
+        file = PersistentTensorDict.from_dict(old, filename=tmp_path / "td.h5")
+        td = TensorDict(f=file, batch_size=[2])
+        value = old + 1
+        value["a"] = Packed(_atoms(3), counts=[1, 2])
+        value = TensorDict(f=value, batch_size=[2])
+        td.update(value, inplace=True, keys_to_update=["f", ("f", "x")])
+        assert file["x"].all() and list(file.keys()) == ["x"]
+        td.update(value, is_leaf=lambda cls: True)
+        assert td["f", "a"].counts.tolist() == [1, 2]
+        assert list(file.keys()) == ["x"]
 
     @pytest.mark.skipif(not _has_h5py, reason="h5py not found")
     def test_entry_as_the_value_for_h5(self, tmp_path):

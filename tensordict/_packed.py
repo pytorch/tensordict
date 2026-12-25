@@ -1507,8 +1507,6 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
     def _pairs(td, other, keys_to_update=None, index=NO_DEFAULT, broadcasts=False):
         """Yields ``(old, new, index, keys)`` for each key of ``other`` where one of the entries ``old`` of ``td`` and ``new`` of ``other`` is Packed; ``old`` is None if ``td`` lacks it.
 
-        Without ``broadcasts``, also where ``old`` is a file or a store and
-        ``new`` holds a Packed entry, which it does not take.
         ``index``, if given, is the index of ``td`` that ``other`` goes to, and
         ``keys`` is what ``keys_to_update`` selects of the entry, or None for all
         of it. A lazy stack gives the pairs of each member, with the index of the
@@ -1545,14 +1543,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
                 )
             return
         if td._reads_return_copies or td._is_non_tensor:
-            # a view holds no Packed entry, and a file neither holds nor takes one
-            if (
-                type(td)._reads_return_copies is True
-                and not broadcasts
-                and base._holds_packed(other, keys_to_update)
-            ):
-                yield td, other, index, keys_to_update
-            return
+            return  # a file or a view holds no Packed entry
         if not isinstance(other, dict) and other._members_as_lists() is not None:
             if base._holds_packed(other, keys_to_update):
                 raise NotImplementedError(_NO_PACKED_MEMBERS)
@@ -1641,9 +1632,8 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             if not _is_tensor_collection(type(other)):
                 continue
             for a, b, *_ in Packed._pairs(td, other):
-                if not isinstance(a, Packed):
-                    a, b = b, a
-                if isinstance(a, Packed) and _is_tensor_collection(type(b)):
+                if _is_tensor_collection(type(a)) and _is_tensor_collection(type(b)):
+                    a, b = (a, b) if isinstance(a, Packed) else (b, a)
                     a._check_same_counts(b)
                     Packed._check_operands(a.rows, (b.rows,))
 
@@ -1673,10 +1663,11 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             raise NotImplementedError(_NO_PACKED_VIEW)  # a view of a view
         if keys_to_update is not None:
             keys_to_update = [_unravel_key_to_tuple(key) for key in keys_to_update]
-        root = base._unwrap(td)
-        is_file = type(root)._reads_return_copies is True
+        elif not broadcasts and type(base._unwrap(td))._reads_return_copies is True:
+            # raises before the first entry is written. update_ compares the shapes
+            base._refuse_packed(value, "A write into a file or a store")
         # update_ would split the rows of a plain tensordict among the members
-        splits = broadcasts and root._members_as_lists() is not None
+        splits = broadcasts and base._unwrap(td)._members_as_lists() is not None
         for old, new, at, keys in Packed._pairs(
             td, value, keys_to_update, index, broadcasts
         ):
@@ -1695,13 +1686,8 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
                 else:
                     continue
                 Packed._check_write(old.rows, new.rows, rows, keys_to_update=keys)
-            elif isinstance(old, Packed):
-                if splits or at is not NO_DEFAULT:
-                    raise RuntimeError(_NOT_ROWS.format(type(new).__name__))
-            elif not broadcasts and (is_file or not isinstance(new, Packed)):
-                # an entry can replace a nested file, but no file can hold one.
-                # update_ compares the shapes
-                base._refuse_packed(new, "A write into a file or a store")
+            elif isinstance(old, Packed) and (splits or at is not NO_DEFAULT):
+                raise RuntimeError(_NOT_ROWS.format(type(new).__name__))
             elif at is not NO_DEFAULT:
                 into = "at a new key" if old is None else f"into a {type(old).__name__}"
                 raise RuntimeError(

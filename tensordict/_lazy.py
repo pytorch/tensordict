@@ -1532,6 +1532,7 @@ def _raise_if_loaded_from_dense(td, root: Path) -> None:
         if (
             folder is not None
             and folder.is_relative_to(root)
+            and (folder / "meta.json").exists()
             and _load_metadata(folder)["_type"] != str(type(td))
         ):
             raise RuntimeError(
