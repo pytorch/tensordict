@@ -11,6 +11,7 @@ import pickle
 import subprocess
 import sys
 import threading
+import tracemalloc
 import warnings
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -1724,7 +1725,8 @@ class TestH5Serialization:
             # writes at an index
             *itertools.product(
                 [("sub", "names"), ("sub", "text")],
-                [1, slice(1, None), ..., torch.tensor([True, False, True])],
+                # h5py reads False as 0
+                [1, False, slice(1, None), ..., torch.tensor([True, False, True])],
             ),
         ],
     )
@@ -1839,6 +1841,24 @@ class TestH5Serialization:
             assert h5td.file["names"].asstr()[()].tolist() == ["\u00e9", "ab"]
         else:
             assert h5td.file["names"][()].tolist() == [b"ab", b"ab"]
+        h5td.close()
+
+    # #4120: the check must not read the entry, which can be larger than memory
+    def test_h5_long_string_in_place_memory(self, tmp_path):
+        path = tmp_path / "file.h5"
+        with h5py.File(path, "w") as f:
+            f.create_dataset("names", (1000, 1000), dtype="S8", chunks=(100, 100))
+        h5td = PersistentTensorDict(filename=path, mode="r+", batch_size=[1000])
+        for idx in (..., slice(1, None)):
+            tracemalloc.start()
+            try:
+                with pytest.raises(ValueError, match="at most 8 bytes"):
+                    h5td.set_at_("names", "too long a name", idx)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            # the entry takes 8 MB
+            assert peak < 1_000_000
         h5td.close()
 
     # #4120: only a string that would be cut raises the new error

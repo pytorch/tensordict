@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import importlib
 import json
 import math
@@ -834,14 +833,28 @@ class _H5Backend(_PersistentBackend):
             # but raises an OSError if h5py accepts the index
             node[idx] = np.zeros((), dtype=np.int8)
         except OSError:
-            with contextlib.suppress(OSError):
-                if node.file.mode != "r" and node[idx].size:
-                    raise ValueError(
-                        f"Cannot write a string of {length} {unit} in place into "
-                        f"{node.name!r}, which holds strings of at most {size} {unit}. "
-                        "Use set(key, value) to replace the whole entry (all rows of "
-                        "a column) instead."
-                    ) from None
+            if node.file.mode == "r":
+                return
+            try:
+                # an array without data: the selection can be larger than memory
+                empty = np.broadcast_to(np.empty((), dtype=bool), node.shape)
+                selected = empty[idx].size
+            except Exception:
+                selected = 0
+            if not selected:
+                # h5py knows more indices than numpy, and reads False as 0
+                try:
+                    selected = node[idx].size
+                except Exception:
+                    # the write itself raises it
+                    return
+            if selected:
+                raise ValueError(
+                    f"Cannot write a string of {length} {unit} in place into "
+                    f"{node.name!r}, which holds strings of at most {size} {unit}. "
+                    "Use set(key, value) to replace the whole entry (all rows of "
+                    "a column) instead."
+                ) from None
         except Exception:
             # the write itself raises it
             pass
