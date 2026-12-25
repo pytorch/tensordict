@@ -987,7 +987,10 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
     # Override: the source has a lock cache and lock parents of its own.
     def _erase_cache_and_parents(self) -> None:
         super()._erase_cache_and_parents()
-        self._source._erase_cache_and_parents()
+        source = self._source
+        if _is_tensorclass(type(source)):
+            source = source._tensordict
+        source._erase_cache_and_parents()
 
     # ------------------------------------------------------------------
     # _select / _exclude: special handling for inplace
