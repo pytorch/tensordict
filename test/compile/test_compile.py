@@ -1403,6 +1403,14 @@ def test_compiled_lazy_stack_write_other_rows_shares():
         assert stack[i + 1]["b"] is other[i]["b"]
 
 
+def _row_values(value):
+    if isinstance(value, torch.Tensor):
+        return value.tolist()
+    if isinstance(value, LazyStackedTensorDict):
+        return [_row_values(member) for member in value.tensordicts]
+    return {key: _row_values(value.get(key)) for key in sorted(value.keys())}
+
+
 def _update_from_own_rows(stack, write):
     if write == "up":
         stack[1:].update(stack[:-1])
@@ -1521,6 +1529,36 @@ def test_compiled_lazy_stack_update_own_rows_post_init(write, equal):
     assert [td["n"].a.item() for td in stack.unbind(0)] == [
         td["n"].a.item() for td in expected.unbind(0)
     ]
+
+
+@pytest.mark.parametrize("kind", ["uneven", "sub"])
+@pytest.mark.parametrize("write", ["up", "rotate"])
+def test_compiled_lazy_stack_update_own_rows_nested(write, kind):
+    # #4064: the copy of a row shares no nested tensordict with it, also where
+    # the update does not pair their members or entries
+    def make_row(i):
+        x = torch.full((1,), float(i))
+        if kind == "uneven":
+            # nested stacks of 3, 2, and 1 members
+            members = [TensorDict(x=x, n=TensorDict(x=x)) for _ in range(3 - i)]
+            return TensorDict(m=LazyStackedTensorDict(*members))
+        td = TensorDict(x=x, n=TensorDict(x=x, batch_size=[1]), batch_size=[1])
+        return td[0] if i == 1 else td._get_sub_tensordict(0)
+
+    def fn(stack):
+        if write == "up":
+            stack[1:].update(stack[:-1], update_batch_size=True)
+        else:
+            rows = LazyStackedTensorDict(*[stack[i] for i in (2, 0, 1)])
+            stack.update(rows, update_batch_size=True)
+
+    stack, expected = (
+        LazyStackedTensorDict(*[make_row(i) for i in range(3)]) for _ in range(2)
+    )
+    torch.compile(fn, backend="eager", fullgraph=True)(stack)
+    fn(expected)
+    for row, expected_row in zip(stack.unbind(0), expected.unbind(0)):
+        assert str(_row_values(row)) == str(_row_values(expected_row))
 
 
 def test_compiled_lazy_stack_update_rows_of_argument():
