@@ -1896,6 +1896,18 @@ def _packed_operands(
 
     Raises if they do not fit the entry.
     """
+    if (
+        kwargs.get("default") is not None
+        and _unwrap(td)._members_as_lists() is None
+        and _has_lazy_stack(td)
+        and any(_unwrap(x)._members_as_lists() is not None for x in others)
+    ):
+        # joined for td, its entries would not pair with the lazy stacks in td, and
+        # "intersection" would leave them out
+        raise NotImplementedError(
+            "With default=, a lazy stack does not pair with a batch that holds Packed "
+            "entries and lazy stacks. Call contiguous() on both first."
+        )
     others = tuple(_packed_operand(td, other) for other in others)
     kwargs = {key: _packed_operand(td, value) for key, value in kwargs.items()}
     operands = [x for x in (*others, *kwargs.values()) if x is not None]
@@ -1911,7 +1923,8 @@ def _packed_operands(
         raise NotImplementedError(
             f"{op.strip('_')}() lines up a tensor given by keyword with the last dims of "
             "each field, which are not those of the batch in the rows of a Packed "
-            f"entry. Pass {'a number' if 'default' in kwargs else 'it by position'}."
+            "entry. Pass "
+            + ("a tensor without dims." if "default" in kwargs else "it by position.")
         )
     return others, kwargs
 

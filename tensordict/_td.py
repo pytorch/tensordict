@@ -2820,14 +2820,13 @@ class TensorDict(TensorDictBase):
                     path_is_dir = True
             if not path_is_dir:
                 continue
-            if (
+            # a lazy stack cannot read its Packed entries: replace them
+            replace = (
                 _has_packed(result)
                 and result._members_as_lists() is not None
                 and _packed_above(result, (key, "rows"))
-            ):
-                existing_elt = None  # a lazy stack cannot read its Packed entries
-            else:
-                existing_elt = result._get_str(key, default=None)
+            )
+            existing_elt = None if replace else result._get_str(key, default=None)
             if existing_elt is not None and not _is_tensor_collection(
                 type(existing_elt)
             ):
@@ -2842,6 +2841,8 @@ class TensorDict(TensorDictBase):
                 mode=mode,
             )
             if loaded is not existing_elt:
+                if replace:
+                    loaded.names = None  # the stack keeps its own
                 result._set_str(key, loaded, inplace=False, validated=False)
             loaded_keys.add(key)
         if out is not None:

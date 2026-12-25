@@ -2053,7 +2053,7 @@ class TestValues:
         # it would line up with the rows, as one value for each
         a, b = self._part("e", 1), self._part("a", 2)
         a, b = (b, a) if swap else (a, b)
-        with pytest.raises(NotImplementedError, match="Pass a number"):
+        with pytest.raises(NotImplementedError, match="without dims"):
             a.add(b, default=torch.arange(3))
 
     @pytest.mark.parametrize("missing", ["a", "x", "m", "inner", "e"])
@@ -2084,13 +2084,26 @@ class TestValues:
             assert got[key].equal(value if missing in key else 2 * value)
 
     def test_default_beside_a_lazy_stack(self):
-        # the members of the stack do not pair with the dense entry of b
-        def make(stack):
-            n = [TensorDict(x=torch.tensor(i), p=Packed(_atoms(i))) for i in (1, 2)]
-            return TensorDict(n=stack(n), batch_size=[2])
+        def sample(i):
+            rows = TensorDict(y=torch.arange(i), batch_size=[i])
+            return TensorDict(x=torch.tensor(i), p=Packed(rows))
 
-        with pytest.raises(NotImplementedError, match="contiguous"):
-            make(lazy_stack).add(make(torch.stack), default=torch.tensor(0))
+        def make(stack):
+            return TensorDict(n=stack([sample(1), sample(2)]), batch_size=[2])
+
+        a, b, default = make(lazy_stack), make(torch.stack), torch.tensor(0)
+        # the members of the stack do not pair with the dense entry of b
+        with pytest.raises(RuntimeError, match="Cannot pair"):
+            a.add(b, default=default)
+        # an entry elsewhere is no obstacle
+        n, p = a["n"].select("x"), b["n", "p"]
+        a, b = (TensorDict(n=n, batch_size=[2]) for _ in range(2))
+        b["p"] = p
+        assert tensordict.assert_close(a.add(b, default=default)["p"], p)
+        # nor do the samples of b, if a joins them
+        b = lazy_stack([TensorDict(n=sample(i)) for i in (1, 2)])
+        with pytest.raises(NotImplementedError, match="lazy stack"):
+            make(lazy_stack).add(b, default="intersection")
 
 
 class TestMask:
@@ -4020,9 +4033,11 @@ class TestSaveLoad:
         out = lazy_stack(list(other.unbind(0)))
         if nested:
             saved, out = (TensorDict(n=td, batch_size=[6]) for td in (saved, out))
+        saved.names, out.names = ["saved"], ["mine"]
         saved.memmap(tmp_path)
         assert out.load_memmap_(tmp_path) is out
         _assert_flat(_flat(out.contiguous()), [_flat(saved)])
+        assert out.names == ["mine"]
 
     @pytest.mark.parametrize("swap", [False, True])
     @pytest.mark.parametrize("kind", ["tensordict", "tensorclass", "lazy stack"])
