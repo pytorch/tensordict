@@ -9394,8 +9394,11 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         ``("a", "b")`` adds ``"b"`` to an existing ``td["a"]``. An indexed view
         of a plain ``TensorDict`` and a typed tensordict that wraps one do the
         same; the view keeps the entries in every row of the tensordict it
-        indexes. A lazy stack of plain ``TensorDict`` instances, or of such
-        stacks, does this in each member, and a tensorclass or a
+        indexes. A lazy stack of plain ``TensorDict`` instances, of files, of
+        ``TensorDictParams``, or of such stacks, does this in each member, but
+        it replaces nothing in a file: if a file has an entry at ``key``, or a
+        tensor on the path, the file keeps it, and the other files get only the
+        first level, or the call raises. A tensorclass or a
         :class:`~tensordict.nn.TensorDictParams` follows the rule of the
         tensordict it wraps. A :class:`~tensordict.PersistentTensorDict` keeps
         the groups already on the path. Any other entry on the path, such as a
@@ -9440,8 +9443,10 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         ``TensorDict`` already on the path, so it keeps its entries, and
         replaces any other entry with a new empty tensordict. Every other
         class replaces each level of the path. ``LazyStackedTensorDict``
-        overrides it: a stack of plain ``TensorDict`` instances, or of such
-        stacks, hands the key to each member. ``_SubTensorDict`` and
+        overrides it: a stack of plain ``TensorDict`` instances, of files, of
+        ``TensorDictParams``, or of such stacks, hands the key to each member,
+        unless that would replace an entry of a file.
+        ``TensorDictParams`` forwards it, and ``_SubTensorDict`` and
         ``TypedTensorDict`` override it to follow the rule of a plain source,
         and ``PersistentTensorDict`` to keep the groups on the path.
         """
