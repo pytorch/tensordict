@@ -162,6 +162,18 @@ def _compose_index(shape, first, second) -> tuple:
     return tuple(index)
 
 
+def _nested_shape(shape):
+    """Returns ``shape``, the shapes of the elements of a nested tensor, in a form that torch can take.
+
+    Without rows, torch crashes (pytorch/pytorch#210755), unless there are no
+    columns either: it then returns early.
+    """
+    size = shape.shape
+    if len(size) < 2 or size[0] or not size[1]:
+        return shape
+    return shape.new_zeros(0, 0)
+
+
 def _raise_if_jagged(tensor: torch.Tensor, key: str | None = None) -> None:
     """Raise a clear error for a jagged nested tensor, which memmap cannot store."""
     if tensor.is_nested and tensor.layout == torch.jagged:
@@ -443,7 +455,12 @@ class MemoryMappedTensor(torch.Tensor):
         if shape is None:
             shape = _shape(input, nested_shape=True)
         if isinstance(shape, torch.Tensor):
+            shape = _nested_shape(shape)
             shape_numel = shape.prod(-1).sum()
+            if copy_data and not shape_numel and input.numel():
+                raise RuntimeError(
+                    f"shape has no values, but the input has {input.numel()}."
+                )
         elif isinstance(shape, torch.Size):
             shape_numel = shape.numel()
         else:
@@ -460,12 +477,13 @@ class MemoryMappedTensor(torch.Tensor):
             )
         if filename is None:
             if isinstance(shape, torch.Tensor):
-                handler = _FileHandler(input.dtype.itemsize * shape_numel)
+                # mmap cannot map 0 bytes: without values, map one element
+                handler = _FileHandler(input.dtype.itemsize * (shape_numel or 1))
                 offsets_strides = torch._nested_compute_contiguous_strides_offsets(
                     shape
                 )
                 result = torch.frombuffer(memoryview(handler.buffer), dtype=input.dtype)
-                if copy_data:
+                if copy_data and shape_numel:
                     result.untyped_storage().copy_(input.untyped_storage())
                 result = torch._nested_view_from_buffer(
                     result,
@@ -512,7 +530,7 @@ class MemoryMappedTensor(torch.Tensor):
                 offsets_strides = torch._nested_compute_contiguous_strides_offsets(
                     shape
                 )
-                if copy_data:
+                if copy_data and shape_numel:
                     result.untyped_storage().copy_(input.untyped_storage())
                 result = torch._nested_view_from_buffer(
                     result,
@@ -604,6 +622,7 @@ class MemoryMappedTensor(torch.Tensor):
         tensor = torch.tensor(storage, dtype=dtype, device=device)
         if shape is not None:
             if isinstance(shape, torch.Tensor):
+                shape = _nested_shape(shape)
                 offsets_strides = torch._nested_compute_contiguous_strides_offsets(
                     shape
                 )
@@ -951,11 +970,12 @@ class MemoryMappedTensor(torch.Tensor):
         dtype = result.dtype
         if isinstance(shape, torch.Tensor):
             # nested tensor
+            shape = _nested_shape(shape)
             shape_numel = shape.prod(-1).sum()
             existsok = kwargs.pop("existsok", False)
 
             if filename is None:
-                handler = _FileHandler(dtype.itemsize * shape_numel)
+                handler = _FileHandler(dtype.itemsize * (shape_numel or 1))
 
                 # buffer
                 offsets_strides = torch._nested_compute_contiguous_strides_offsets(
@@ -1142,6 +1162,7 @@ class MemoryMappedTensor(torch.Tensor):
 
         nested = isinstance(shape, torch.Tensor)
         if nested:
+            shape = _nested_shape(shape)
             # raises for an invalid shape, before the mapping changes the file
             strides_offsets = torch._nested_compute_contiguous_strides_offsets(shape)
             numel = int(shape.prod(-1).sum())
@@ -1208,6 +1229,7 @@ class MemoryMappedTensor(torch.Tensor):
     def _from_handler(cls, handler, dtype, shape, index=None):
         out = torch.frombuffer(memoryview(handler.buffer), dtype=dtype)
         if isinstance(shape, torch.Tensor):
+            shape = _nested_shape(shape)
             offsets_strides = torch._nested_compute_contiguous_strides_offsets(shape)
             out = torch._nested_view_from_buffer(
                 out,

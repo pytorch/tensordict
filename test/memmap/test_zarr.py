@@ -2718,6 +2718,37 @@ class TestZarrWriteOps:
             stack.add_(1.0)
         assert (reopened["a"] == 1).all()
 
+    def test_inplace_methods_write_locked_nested_store(self, ztd):
+        # #4118: a locked tensordict caches the leaves that a read lists, which
+        # are copies for a zarr store. The in-place methods still write to it.
+        expected = ztd.to_tensordict()
+        data = TensorDict(s=ztd, batch_size=[3, 4]).lock_()
+        ones = TensorDict(s=torch.ones_like(expected), batch_size=[3, 4])
+        for read, write in (
+            (lambda: data + 1, lambda td, other: td.add_(other)),
+            (lambda: data.bytes(), lambda td, other: td.mul_(3)),
+        ):
+            read()
+            assert write(data, ones) is data
+            write(expected, ones["s"])
+            torch.testing.assert_close(ztd.to_tensordict(), expected)
+            torch.testing.assert_close((data * 1)["s"], expected)
+
+    def test_inplace_methods_nested_store_without_tensors(self, tmp_path, monkeypatch):
+        # #4118: the in-place methods of a locked tensordict that has cached its
+        # leaves don't access a zarr store without tensors: nothing can change
+        n = TensorDict(s="text", batch_size=[3])
+        store = n.to_zarr(tmp_path / "t.zarr")
+        data = TensorDict(x=torch.zeros(3), n=store, batch_size=[3])
+        other = TensorDict(x=torch.ones(3), n=n, batch_size=[3])
+        data.lock_()
+        data + 1  # caches the list that add_(other) uses
+        data.bytes()  # and add_(1)
+        monkeypatch.delattr(PersistentTensorDict, "_get_str")
+        assert data.add_(other) is data
+        assert data.add_(1) is data
+        assert (data["x"] == 2).all()
+
     def test_inplace_methods_write_nested_lazy_stack(self, ztd, tmp_path):
         # #2592: the in-place methods of a tensordict write to the zarr
         # members of a lazy stack that it holds
@@ -2999,6 +3030,20 @@ class TestZarrWriteOps:
         ztd.create_nested("b")
         assert set(ztd.keys(True)) == {"a", "b"}
 
+    def test_create_nested_lazy_stack(self, ztd):
+        # #4123: a lazy stack of files created only the first level of the key
+        lazy_stack([ztd]).create_nested(("b", "d"))
+        lazy_stack([ztd]).create_nested(("n", "e", "f"))
+        assert set(ztd.keys(True)) == {
+            "a",
+            "b",
+            ("b", "c"),
+            ("b", "d"),
+            "n",
+            ("n", "e"),
+            ("n", "e", "f"),
+        }
+
     def test_create_nested_read_only(self, ztd, tmp_path):
         # a read-only store raises the errors of zarr's create_group at the
         # first level of the key, as before #3008's fix
@@ -3011,6 +3056,17 @@ class TestZarrWriteOps:
         with pytest.raises(ValueError, match="read-only"):
             ro.create_nested(("new", "y"))
         assert set(ro.keys(True)) == {"a", "b", ("b", "c")}
+
+    @pytest.mark.parametrize("key", ["s", ("s", "x"), ("b", "s", "x")])
+    def test_create_nested_view_over_non_tensor(self, ztd, key):
+        # #4127: create_nested on a view of a store did nothing over a string
+        ztd["s"] = "text"
+        ztd["b", "s"] = "text"
+        for view in (ztd[0], ztd[:2]):
+            with pytest.raises(RuntimeError, match="in place of a non-tensor"):
+                view.create_nested(key)
+        assert set(ztd.keys(True)) == {"a", "b", ("b", "c"), "s", ("b", "s")}
+        assert ztd["s"] == ztd["b", "s"] == "text"
 
     @pytest.mark.parametrize("op", ["del_", "pop", "create_nested", "rename_key_"])
     def test_replace_group_through_child(self, tmp_path, op):

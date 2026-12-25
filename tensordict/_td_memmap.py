@@ -16,6 +16,7 @@ from pathlib import Path
 import torch
 from tensordict._tensorcollection import TensorCollection
 from tensordict.memmap import _raise_if_jagged, MemoryMappedTensor
+from tensordict.utils import _shape
 
 __all__ = [
     "_format_metadata",
@@ -250,7 +251,7 @@ def _warn_if_existing_file_smaller(value, key, filename) -> None:
         return
     # The size MemoryMappedTensor.from_tensor maps for this leaf.
     if value.is_nested:
-        numel = int(value._nested_tensor_size().prod(-1).sum())
+        numel = int(_shape(value, nested_shape=True).prod(-1).sum())
     else:
         numel = value.numel()
     nbytes = value.dtype.itemsize * numel
@@ -291,7 +292,7 @@ def _populate_memmap(
     _raise_if_jagged(value, key)
     filename = _memmap_filename(prefix, key, robust_key)
     if value.is_nested:
-        shape = value._nested_tensor_size()
+        shape = _shape(value, nested_shape=True)
         if prefix is not None and filename is not None:
             shape_filename = Path(filename)
             shape_filename = shape_filename.with_suffix(".shape.memmap")
@@ -403,7 +404,7 @@ def _update_metadata(*, metadata, key, value, is_collection):
             "shape": (
                 list(value.shape)
                 if not value.is_nested
-                else list(value._nested_tensor_size().shape)
+                else list(_shape(value, nested_shape=True).shape)
             ),
             "dtype": str(value.dtype),
             "is_nested": value.is_nested,

@@ -1043,6 +1043,122 @@ class TestGeneric:
         assert tc_clone.x.dtype == dtype
         assert torch.equal(tc_clone.x.view(int_dtype), bits)
 
+    @pytest.mark.parametrize("others", [False, True])
+    @pytest.mark.parametrize(
+        "kind",
+        ["nested", "coo", "csr", "csc", "bsr", "bsc", "qtensor", "qchannel", "mkldnn"],
+    )
+    def test_clone_device_layouts_without_add(self, kind, others):
+        # #4149: the clone of a tensordict that has a device raised for a nested,
+        # sparse, quantized, or MKL-DNN leaf
+        eye = torch.eye(4)
+        with warnings.catch_warnings():
+            # torch warns that these kinds are in beta, unchecked, or deprecated
+            warnings.filterwarnings("ignore", category=UserWarning)
+            if kind == "nested":
+                x = torch.nested.nested_tensor([torch.ones(2), torch.ones(3)])
+            elif kind == "coo":
+                # not coalesced: the index 0 is there twice
+                x = torch.sparse_coo_tensor([[0, 0, 2]], [1.0, 2.0, 3.0], (4,))
+            elif kind == "mkldnn":
+                if not torch.backends.mkldnn.is_available():
+                    pytest.skip("this torch has no MKL-DNN")
+                x = eye.to_mkldnn()
+            elif kind in ("qtensor", "qchannel"):
+                if set(torch.backends.quantized.supported_engines) <= {"none"}:
+                    pytest.skip("this torch has no quantization")
+                if kind == "qtensor":
+                    x = torch.quantize_per_tensor(eye, 0.1, 3, torch.qint8)
+                else:
+                    scales = torch.tensor([0.1, 0.2, 0.3, 0.4], dtype=torch.float64)
+                    zeros = torch.zeros(4, dtype=torch.long)
+                    x = torch.quantize_per_channel(eye, scales, zeros, 0, torch.qint8)
+            else:
+                blocks = {"blocksize": (2, 2)} if kind.startswith("b") else {}
+                x = getattr(eye, f"to_sparse_{kind}")(**blocks)
+
+        def parts(value):
+            # the plain tensors that hold the data of value
+            if kind == "nested":
+                return value.unbind()
+            if kind == "coo":
+                return value._indices(), value._values()
+            if kind in ("csr", "bsr"):
+                return value.crow_indices(), value.col_indices(), value.values()
+            if kind in ("csc", "bsc"):
+                return value.ccol_indices(), value.row_indices(), value.values()
+            if kind == "mkldnn":
+                return (value.to_dense(),)
+            return (value.int_repr(),)
+
+        @tensorclass
+        class Data:
+            x: torch.Tensor
+
+        def make():
+            td = TensorDict(x=x, device="cpu")
+            if others:
+                td["f32"] = torch.tensor([-0.0, 1.0])
+                td["i64"] = torch.arange(3)
+            return td
+
+        for clone in (
+            make().clone(),
+            make().lock_().clone(),
+            deepcopy(make()),
+            TensorDict(n=make(), device="cpu").clone()["n"],
+            lazy_stack([make(), make()]).clone()[1],
+            Data(x=x, device="cpu").clone(),
+        ):
+            assert clone.device == torch.device("cpu")
+            assert not clone.is_locked
+            value = clone.get("x")
+            assert value is not x
+            assert value.dtype == x.dtype
+            assert value.layout == x.layout
+            assert value.is_nested == x.is_nested
+            for part, source in zip(parts(value), parts(x)):
+                assert torch.equal(part, source)
+                # the clone does not share memory with its source
+                assert part.data_ptr() != source.data_ptr()
+            if kind == "coo":
+                assert not value.is_coalesced()
+            elif kind == "qtensor":
+                assert (value.q_scale(), value.q_zero_point()) == (0.1, 3)
+            elif kind == "qchannel":
+                assert torch.equal(value.q_per_channel_scales(), scales)
+            if kind in ("qtensor", "qchannel"):
+                # int_repr() returns a copy
+                assert value.data_ptr() != x.data_ptr()
+            if others and not is_tensorclass(clone):
+                assert torch.signbit(clone["f32"]).tolist() == [True, False]
+                assert clone["i64"].tolist() == [0, 1, 2]
+
+    def test_clone_device_out_of_memory(self):
+        # #4149: if torch runs out of memory, clone() does not try again
+        td = TensorDict(x=torch.ones(3), device="cpu")
+        error = torch.OutOfMemoryError("simulated")
+        with (
+            mock.patch.object(torch, "_foreach_add", side_effect=error),
+            mock.patch.object(torch.Tensor, "clone") as clone,
+            pytest.raises(torch.OutOfMemoryError, match="simulated"),
+        ):
+            td.clone()
+        clone.assert_not_called()
+
+    def test_clone_device_jit_trace(self, monkeypatch):
+        # #4149: under torch.jit.trace the clone still raises: the failed add
+        # drops the state of the trace, so a trace that goes on crashes Python.
+        # The newest torch has no torch.jit.trace: patch the test for it.
+        td = TensorDict(x=torch.eye(3).to_sparse(), device="cpu")
+        assert td.clone()["x"].is_sparse
+        monkeypatch.setattr(tensordict_base, "_is_jit_tracing", lambda: True)
+        with pytest.raises(RuntimeError, match="sparse"):
+            td.clone()
+        # a clone that needs no second try works
+        td = TensorDict(x=torch.ones(3), device="cpu")
+        assert torch.equal(td.clone()["x"], td["x"])
+
     @pytest.mark.skipif(
         is_npu_available(), reason="torch.nested_tensor is not adapted on NPU currently"
     )
@@ -5469,6 +5585,27 @@ print("done")
         assert set(td[0].keys(True)) == {"a", ("a", "x"), ("a", "b")}
         assert set(td[1, 0].keys(True)) == {"a", ("a", "x"), ("a", "b")}
         assert set(td[1, 1].keys(True)) == {"a", ("a", "b")}
+
+    @pytest.mark.parametrize("entry", [True, False])
+    def test_create_nested_lazy_stack_of_params(self, entry):
+        # #4123: a lazy stack of TensorDictParams created only the first level
+        # of the key
+        def make():
+            td = TensorDict(x=torch.zeros(3), batch_size=[3])
+            if entry:
+                td["a", "y"] = torch.ones(3)
+            return TensorDictParams(td)
+
+        members = [make() for _ in range(4)]
+        td = lazy_stack([lazy_stack(members[:2]), lazy_stack(members[2:])])
+        assert td.create_nested(("a", "b", "c")) is td
+        expected = {"x", "a", ("a", "b"), ("a", "b", "c")}
+        if entry:
+            expected.add(("a", "y"))
+        for member in members:
+            assert set(member.keys(True)) == expected
+            if entry:
+                assert isinstance(member["a", "y"], nn.Parameter)
 
     @pytest.mark.parametrize("idx", [0, (slice(None), 1)])
     def test_create_nested_sub_tensordict(self, idx):
@@ -22668,6 +22805,37 @@ print("done")
         out = td.norm().zero_()
         assert td.norm(out=out) is out
         assert_allclose_td(out, td.norm())
+
+    @pytest.mark.parametrize("position", range(3))
+    def test_norm_some_on_meta(self, position):
+        # #4135: with one tensor on meta, the norms of all the others were
+        # uninitialized memory
+        keys = ["a", ("b", "c"), ("b", "d", "e")]
+        td = TensorDict(batch_size=[2])
+        for i, key in enumerate(keys):
+            td[key] = torch.full((2, 2), i + 1.5)
+        td[keys[position]] = torch.ones(2, 2, device="meta")
+        for dtype in (None, torch.float64):
+            norms = td.norm(dtype=dtype)
+            for i, key in enumerate(keys):
+                assert norms[key].shape == ()
+                assert norms[key].dtype is (dtype or torch.float32)
+                if i == position:
+                    assert norms[key].is_meta
+                else:
+                    assert norms[key].item() == 2 * (i + 1.5)
+
+    @pytest.mark.parametrize("device", ["cpu", "meta"])
+    def test_norm_one_torch_call(self, device):
+        # #4135: one call for all the tensors, unless only some are on meta
+        td = TensorDict(a=torch.ones(3, device=device), b={"c": torch.ones(2)})
+        td["b", "c"] = td["b", "c"].to(device)
+        with mock.patch.object(
+            torch, "_foreach_norm", wraps=torch._foreach_norm
+        ) as foreach_norm:
+            norms = td.norm()
+        assert foreach_norm.call_count == 1
+        assert norms["a"].device.type == norms["b", "c"].device.type == device
 
     def test_zero_grad_module(self):
         x = torch.randn(3, 3)

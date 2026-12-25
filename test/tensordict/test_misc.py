@@ -563,6 +563,204 @@ class TestPointwiseOps:
         assert norm.batch_size == ()
         assert list(norm.keys(True)) == list(td.keys(True))
 
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize(
+        "op",
+        (
+            "add sub rsub mul div pow maximum minimum clamp_max clamp_min "
+            "logical_and bitwise_and"
+        ).split(),
+    )
+    def test_default_no_tensor(self, op, nested):
+        # #4139: default= stands in for the entries of a tensordict that has no
+        # tensors, on either side
+        x = torch.tensor([1, 2, 3])
+        td = TensorDict(a=x, n=TensorDict(b=x + 1, batch_size=[3]), batch_size=[3])
+        empty = TensorDict({"n": TensorDict({}, [3])} if nested else {}, [3])
+        fn = getattr(torch, op)
+        default = torch.tensor(2)
+        left = getattr(empty, op)(td, default=default)
+        right = getattr(td, op)(empty, default=default)
+        for key in ("a", ("n", "b")):
+            torch.testing.assert_close(left[key], fn(default, td[key]))
+            torch.testing.assert_close(right[key], fn(td[key], default))
+        for result in (left, right):
+            assert set(result.keys(True, True)) == {"a", ("n", "b")}
+            assert result.batch_size == td.batch_size
+        assert getattr(empty, op)(empty, default=default).is_empty()
+        for default in (2, "intersect"):
+            # an error, as if both have tensors
+            for left, right in [(empty, td), (td, empty)]:
+                with pytest.raises(TypeError, match="expected Tensor"):
+                    getattr(left, op)(right, default=default)
+        result = getattr(empty, op)(td, default="intersection")
+        assert result.is_empty()
+        assert result.batch_size == td.batch_size
+        assert empty.is_empty()
+
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize(
+        "op", "add sub rsub mul div pow maximum minimum clamp_max clamp_min".split()
+    )
+    def test_intersection_no_pair(self, op, nested):
+        # #4139: an error, not an empty result, if no tensor of td pairs
+        x = torch.ones(2)
+        td = TensorDict(a=x, batch_size=[2])
+        other = TensorDict(b=x, batch_size=[2])
+        empty = TensorDict(batch_size=[2])
+        for left, right in [(td, other), (td, empty)]:
+            if nested:
+                left = TensorDict(n=left, batch_size=[2])
+                right = TensorDict(n=right, batch_size=[2])
+            with pytest.raises(RuntimeError, match="at least one tensor"):
+                getattr(left, op)(right, default="intersection")
+
+    @pytest.mark.parametrize("alpha", [None, 2])
+    @pytest.mark.parametrize("op", ["add", "sub", "rsub"])
+    def test_no_tensor_no_default(self, op, alpha):
+        # #4139: without default=, still an error: the entries would be lost
+        td = TensorDict(a=torch.ones(2), batch_size=[2])
+        with pytest.raises(RuntimeError, match="Tensor list"):
+            getattr(td, op)(TensorDict(batch_size=[2]), alpha=alpha)
+
+    @pytest.mark.parametrize("alpha", [None, 2])
+    @pytest.mark.parametrize("op", ["add", "sub", "rsub"])
+    def test_default_no_tensor_sparse(self, op, alpha):
+        # #4139: a sparse entry gives what it gives next to another tensor
+        other = TensorDict(a=torch.tensor([1.0, 0.0]).to_sparse(), batch_size=[2])
+        td = TensorDict(s="text", batch_size=[2])
+        default = torch.tensor([1.0, 3.0]).to_sparse()
+        result = getattr(td, op)(other, alpha=alpha, default=default)["a"]
+        td["b"] = other["b"] = torch.ones(2)
+        expected = getattr(td, op)(other, alpha=alpha, default=default)["a"]
+        assert result.to_dense().equal(expected.to_dense())
+        # equal() does not tell -0.0 from 0.0
+        assert result.to_dense().signbit().equal(expected.to_dense().signbit())
+
+    def test_default_no_tensor_running_sum(self):
+        # #4139: a sum that starts from an empty tensordict stayed empty
+        x = torch.ones(3, requires_grad=True)
+        new = TensorDict(a=x, s="text", batch_size=[3])
+        start = TensorDict(s="kept", batch_size=[3], names=["time"]).lock_()
+        total = start
+        for _ in range(3):
+            total = total.add(new, default=torch.zeros(()), alpha=2)
+        assert (total["a"] == 6).all()
+        assert total["s"] == "kept"
+        assert total.names == ["time"]
+        assert list(start.keys()) == ["s"]
+        total["a"].sum().backward()
+        assert (x.grad == 6).all()
+        # a new tensor, not the entry of the other tensordict
+        zero = torch.zeros(())
+        assert start.add(new, default=zero)["a"] is not x
+        assert start.clamp_min(new, default=zero)["a"].data_ptr() != x.data_ptr()
+
+    @pytest.mark.parametrize(
+        "op",
+        (
+            "add sub rsub mul div pow maximum minimum clamp_max clamp_min "
+            "logical_and bitwise_and"
+        ).split(),
+    )
+    @pytest.mark.parametrize("lazy", [False, True])
+    @pytest.mark.parametrize("string", [False, True])
+    def test_default_no_tensor_structure(self, op, string, lazy):
+        # #4139: a tensordict without tensors gets the entries that it gets with
+        # another tensor in it, under the same structure
+        x = torch.ones(2, 3, dtype=torch.long)
+        zero = torch.tensor(0)
+        named = TensorDict(x=x, batch_size=[2, 3], names=["t", "c"])
+        for other_n, self_n in [
+            (named, None),
+            (named, TensorDict(batch_size=[2])),
+            (TensorDict(x=x, batch_size=[2]), TensorDict(batch_size=[2, 3])),
+            (NonTensorData("text", batch_size=[2]), TensorDict(batch_size=[2])),
+        ]:
+            other = TensorDict(a=x, n=other_n, batch_size=[2])
+            td = TensorDict(e=TensorDict(batch_size=[2]), batch_size=[2])
+            if string:
+                td["s"] = "text"
+            if self_n is not None:
+                td["n"] = self_n
+            if lazy:
+                td = LazyStackedTensorDict(*td.unbind(0), stack_dim=0)
+            result = getattr(td, op)(other, default=zero)
+            expected = getattr(td.copy().set("b", x), op)(other, default=zero)
+            assert "b" in expected.keys()
+            del expected["b"]
+            assert (result == expected).all()
+            assert set(result.keys(True)) == set(expected.keys(True))
+            if "n" in expected.keys():
+                assert type(result["n"]) is type(expected["n"])
+                assert result["n"].batch_size == expected["n"].batch_size
+                assert result["n"].names == expected["n"].names
+
+    def test_default_no_tensor_batch_size(self):
+        # #4139: an error, not an entry that does not fit the batch size
+        td = TensorDict(a=torch.ones(1), batch_size=[1])
+        empty = TensorDict(batch_size=[1])
+        for left, right in [(td, empty), (empty, td)]:
+            with pytest.raises(RuntimeError, match="batch dim"):
+                left.add(right, default=torch.ones(2))
+
+    @pytest.mark.parametrize("string", [False, True])
+    def test_default_no_tensor_more_dims(self, string):
+        # #4139: a default with more dims than a nested entry broadcasts with it,
+        # as if both tensordicts have tensors
+        td = TensorDict(s="text") if string else TensorDict()
+        x = torch.tensor([2.0, 4.0])
+        other = TensorDict(n=TensorDict(a=x, batch_size=[2]))
+        result = td.div(other, default=torch.ones(1, 1))
+        assert result["n", "a"].equal(1 / x[None])
+        with pytest.raises(RuntimeError, match="batch dim"):
+            TensorDict(batch_size=[2]).div(
+                TensorDict(n=TensorDict(a=x, batch_size=[2]), batch_size=[2]),
+                default=torch.ones(1, 1),
+            )
+
+    def test_default_no_tensor_view(self):
+        # #4139: a view with a nested entry, and a default with dims
+        x = torch.arange(4.0)
+        source = TensorDict(n=TensorDict(b=x, batch_size=[4]), batch_size=[4])
+        view = source._get_sub_tensordict(slice(0, 2))
+        default = torch.tensor([1.0, 2.0])
+        td = TensorDict(s="text", batch_size=[2])
+        assert td.sub(view, default=default)["n", "b"].equal(default - x[:2])
+        assert view.sub(td, default=default)["n", "b"].equal(x[:2] - default)
+
+    @pytest.mark.skipif(not _has_h5py, reason="h5py not available")
+    def test_default_no_tensor_h5(self, tmpdir):
+        # #4139: the result is in memory: the file of an empty operand is not written
+        empty = PersistentTensorDict(
+            filename=tmpdir / "file.h5", mode="w", batch_size=[3]
+        )
+        new = TensorDict(a=torch.ones(3), batch_size=[3])
+        result = empty.add(new, default=torch.zeros(()))
+        assert type(result) is TensorDict
+        assert (result["a"] == 1).all()
+        assert not list(empty.keys())
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_and_mod_no_tensor(self, nested):
+        # #4139: these returned None
+        empty = TensorDict({"n": TensorDict({}, [3])} if nested else {}, [3])
+        td = TensorDict(a=torch.ones(3, dtype=torch.bool), batch_size=[3])
+        for result in [
+            empty % 2,
+            empty % empty,
+            empty & True,
+            empty & empty,
+            empty.logical_and(torch.tensor(True)),
+            empty.bitwise_and(empty),
+        ]:
+            assert type(result) is TensorDict
+            assert result.is_empty()
+            assert result.batch_size == td.batch_size
+        assert list((empty % 2).keys()) == list((empty * 2).keys())
+        # not an empty tensordict: the entries of td would be lost without a sign
+        assert (td & empty) is None
+
     @pytest.mark.parametrize("keyword", [False, True])
     @pytest.mark.parametrize("lazy", [False, True])
     @pytest.mark.parametrize("inplace", [False, True])

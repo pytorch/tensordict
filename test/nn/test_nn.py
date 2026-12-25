@@ -8052,6 +8052,156 @@ class TestEnsembleModule:
             torch.testing.assert_close(ens.params_td["module", "running_mean"], stats)
         assert (module.module.running_mean == 0).all()
 
+    @pytest.mark.skipif(PYTORCH_TEST_FBCODE, reason="vmap now working in fbcode")
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.cfloat])
+    def test_trains_other_dtypes(self, dtype):
+        # #4140: a bfloat16 or complex parameter became a buffer of the ensemble,
+        # so an optimizer did not train it
+        torch.manual_seed(0)
+        net = nn.Sequential(nn.Linear(2, 3, dtype=dtype), nn.Linear(3, 1, dtype=dtype))
+        net[0].register_buffer("scale", torch.ones(3, dtype=dtype))
+        module = TensorDictModule(net, in_keys=["x"], out_keys=["y"])
+        ens = EnsembleModule(module, num_copies=2)
+        params = ens.params_td
+        for method in ("named_parameters", "named_buffers"):
+            names = [name for name, _ in getattr(params, method)()]
+            assert names == [name for name, _ in getattr(module, method)()]
+        before = params.data.clone()
+        optim = torch.optim.SGD(ens.parameters(), lr=1.0)
+        data = TensorDict(x=torch.ones(5, 2, dtype=dtype), batch_size=[5])
+        ens(data)["y"].abs().sum().backward()
+        optim.step()
+        for name, param in params.named_parameters():
+            key = tuple(name.split("."))
+            assert param.dtype == dtype
+            assert (param != before[key]).any(), name
+
+        # The parameters stay parameters through a pickle and a deep copy
+        for other in (pickle.loads(pickle.dumps(params)), copy.deepcopy(params)):
+            assert all(param.requires_grad for param in other.parameters())
+            assert len(list(other.parameters())) == 4
+
+    def test_other_dtypes_load_buffers(self):
+        # #4140: a state dict of an ensemble whose parameters were buffers loads
+        net = nn.Linear(2, 3, dtype=torch.bfloat16)
+        ens = EnsembleModule(TensorDictModule(net, ["x"], ["y"]), num_copies=2)
+        state_dict = {
+            key: nn.Buffer(torch.full_like(value, 3.0))
+            for key, value in ens.state_dict().items()
+        }
+        assert list(state_dict) == [
+            f"{prefix}.module.{name}"
+            for prefix in ("module", "params_td")
+            for name in ("weight", "bias")
+        ]
+        ens.load_state_dict(state_dict, strict=True)
+        for param in ens.params_td.parameters():
+            assert param.requires_grad
+            assert (param == 3).all()
+        assert not list(ens.params_td.buffers())
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.int8])
+    def test_other_dtypes_frozen(self, dtype):
+        # #4140: a frozen parameter of these dtypes is not trained
+        net = nn.Linear(2, 3)
+        frozen = nn.Parameter(torch.ones(3, dtype=dtype), requires_grad=False)
+        net.register_parameter("frozen", frozen)
+        ens = EnsembleModule(TensorDictModule(net, ["x"], ["y"]), num_copies=2)
+        stacked = ens.params_td["module", "frozen"]
+        assert not stacked.requires_grad
+        assert stacked.dtype == dtype
+        assert (stacked == 1).all()
+        trained = [p for p in ens.params_td.parameters() if p.requires_grad]
+        assert len(trained) == 2
+
+    @pytest.mark.skipif(PYTORCH_TEST_FBCODE, reason="vmap now working in fbcode")
+    @pytest.mark.parametrize(
+        "change", ["freeze", "buffer", "integer", "delete", "lock", "memmap"]
+    )
+    def test_other_dtypes_reset_of_subclass(self, change):
+        # #4140: what the reset of a subclass does to the bfloat16 parameters of a
+        # layer holds, while the ones of the other layer train
+        class Ensemble(EnsembleModule):
+            def reset_parameters_recursive(self, parameters=None):
+                result = super().reset_parameters_recursive(parameters)
+                if parameters.ndim == 0:
+                    return result
+                key = ("module", "0", "bias")
+                bias = parameters[key]
+                if change == "freeze":
+                    parameters[key] = nn.Parameter(bias, requires_grad=False)
+                elif change == "buffer":
+                    parameters[key] = nn.Buffer(bias)
+                elif change == "integer":
+                    parameters[key] = torch.ones_like(bias, dtype=torch.int8)
+                elif change == "delete":
+                    del parameters[key]
+                elif change == "lock":
+                    parameters.lock_()
+                else:
+                    parameters[key] = MemoryMappedTensor.from_tensor(bias.detach())
+                return result
+
+        dtype = torch.bfloat16
+        net = nn.Sequential(nn.Linear(2, 3, dtype=dtype), nn.Linear(3, 1, dtype=dtype))
+        params = Ensemble(TensorDictModule(net, ["x"], ["y"]), num_copies=2).params_td
+        trained = {name for name, p in params.named_parameters() if p.requires_grad}
+        expected = {"module.0.weight", "module.1.weight", "module.1.bias"}
+        if change in ("lock", "memmap"):
+            expected.add("module.0.bias")
+        assert trained == expected
+        assert (("module", "0", "bias") in params.keys(True)) == (change != "delete")
+
+    @pytest.mark.parametrize("dtype", [torch.float, torch.bfloat16])
+    def test_module_overrides_parameters(self, dtype):
+        # #4140: parameters() of the module can return groups for an optimizer
+        class Module(TensorDictModule):
+            def parameters(self, recurse=True):
+                return [{"params": list(super().parameters(recurse)), "lr": 0.1}]
+
+        module = Module(nn.Linear(2, 3, dtype=dtype), ["x"], ["y"])
+        params = EnsembleModule(module, num_copies=2).params_td
+        names = [name for name, _ in params.named_parameters()]
+        assert names == ["module.weight", "module.bias"]
+
+    @pytest.mark.parametrize("dtype", [torch.float, torch.bfloat16])
+    def test_module_overrides_named_modules(self, dtype):
+        # #4140: an override without the argument remove_duplicate of nn.Module
+        class Module(TensorDictModule):
+            def named_modules(self, memo=None, prefix=""):
+                return super().named_modules(memo, prefix)
+
+            def named_buffers(self, prefix="", recurse=True):
+                return iter(())
+
+        module = Module(nn.Linear(2, 3, dtype=dtype), ["x"], ["y"])
+        params = EnsembleModule(module, num_copies=2).params_td
+        names = [name for name, _ in params.named_parameters()]
+        assert names == ["module.weight", "module.bias"]
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.cfloat])
+    def test_other_dtypes_parameter_as_buffer(self, dtype):
+        # #4140: a parameter that the module registers as a buffer stays a buffer
+        net = nn.Linear(2, 3, dtype=dtype)
+        net.register_buffer("scale", nn.Parameter(torch.ones(3, dtype=dtype)))
+        module = TensorDictModule(net, ["x"], ["y"])
+        params = EnsembleModule(module, num_copies=2).params_td
+        assert [name for name, _ in params.named_buffers()] == ["module.scale"]
+        names = [name for name, _ in params.named_parameters()]
+        assert names == ["module.weight", "module.bias"]
+
+    def test_other_dtypes_get_post_hook(self):
+        # #4140: a hook that returns plain tensors does not hide the parameters
+        net = nn.Module()
+        net.params = TensorDictParams(
+            TensorDict(a=nn.Parameter(torch.ones(3, dtype=torch.bfloat16)))
+        )
+        net.params.register_get_post_hook(lambda td, value: value.data)
+        module = TensorDictModule(net, ["x"], ["y"])
+        params = EnsembleModule(module, num_copies=2).params_td
+        names = [name for name, _ in params.named_parameters()]
+        assert names == ["module.params.a"]
+
     def test_same_parameters_and_buffers_as_module(self):
         # #4013: also in the same order, which the state of an optimizer relies on
         net = nn.Sequential(nn.Linear(2, 3), nn.BatchNorm1d(3), nn.Linear(3, 1))

@@ -27,7 +27,12 @@ from warnings import warn
 
 import numpy as np
 import torch
-from tensordict._archive import _file_size, _memmap_tensor_from_path, _td_method
+from tensordict._archive import (
+    _empty_nested_sizes,
+    _file_size,
+    _memmap_tensor_from_path,
+    _td_method,
+)
 from tensordict._base.unsupported import _NoShapeOps
 from tensordict._indexing import (
     _entry_index,
@@ -2610,6 +2615,8 @@ class TensorDict(TensorDictBase):
             memmap_file_size = _file_size(memmap_file)
             memmap_file_exists = memmap_file_size is not None
 
+            is_nested = entry_metadata.get("is_nested", False)
+
             # If robust encoding is requested but file doesn't exist, try legacy filename
             if (
                 not memmap_file_exists
@@ -2626,17 +2633,35 @@ class TensorDict(TensorDictBase):
                     memmap_file = legacy_file
                     memmap_file_size = legacy_file_size
                     memmap_file_exists = True
+                elif (
+                    is_nested
+                    and legacy_file.with_suffix(".shape.memmap").exists()
+                    and not memmap_file.with_suffix(".shape.memmap").exists()
+                ):
+                    # a nested tensor without values has only a shape file
+                    memmap_file = legacy_file
 
             if dtype is None or shape is None:
                 # invalid dict means
                 continue
             shape = torch.Size(shape)
-            if not memmap_file_exists:
+            sizes = None
+            if (
+                is_nested
+                and (not memmap_file_exists or 0 in shape[:1])
+                and dtype in _STR_DTYPE_TO_DTYPE
+            ):
+                # the shapes of the elements, if there are no values (#4134).
+                # Without elements, any file is stale
+                sizes = _empty_nested_sizes(
+                    memmap_file.with_suffix(".shape.memmap"), shape
+                )
+            if not memmap_file_exists and sizes is None:
                 # torch.from_file does not create a backing file for a tensor
                 # with no elements. Such tensors can be reconstructed from
                 # their metadata; a missing non-empty (or nested) tensor is an
                 # incomplete entry and must not be synthesized.
-                if entry_metadata.get("is_nested", False) or shape.numel():
+                if is_nested or shape.numel():
                     continue
                 tensor = torch.empty(
                     shape,
@@ -2654,7 +2679,9 @@ class TensorDict(TensorDictBase):
                 continue
             is_fake = torch._guards.active_fake_mode()
             if (device is None or device != torch.device("meta")) and not is_fake:
-                if entry_metadata.get("is_nested", False):
+                if sizes is not None:
+                    shape = sizes
+                elif is_nested:
                     # The shape is the shape of the shape, get the shape from it
                     shape_file = memmap_file.with_suffix(".shape.memmap")
                     shape_file_size = _file_size(shape_file)
@@ -4407,7 +4434,15 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
             key, out, inplace=False, validated=True, non_blocking=False
         )
         # the id of out changes
-        return self._get_str(key, default=NO_DEFAULT)
+        out = self._get_str(key, default=NO_DEFAULT)
+        # checking the class first adds no guard to compiled code
+        if type(out) is not _SubTensorDict and _is_non_tensor(type(out)):
+            # a file keeps the string: an empty tensordict writes nothing (#4127)
+            raise RuntimeError(
+                f"cannot set a tensor collection in place of a non-tensor collection in {type(self._source).__name__}. "
+                f"Got self.get({key!r})={out}."
+            )
+        return out
 
     # Override: a plain, unlocked TensorDict in a plain source keeps its
     # entries, in every row of the source. Any other path replaces each level.

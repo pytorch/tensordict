@@ -266,7 +266,7 @@ class _PersistentBackend:
         """
         return False
 
-    def encode_non_tensor_stack(self, values, shape):
+    def encode_non_tensor_stack(self, values, shape, kwargs):
         raise NotImplementedError
 
     def read_non_tensor_stack(self, node):
@@ -357,6 +357,15 @@ def _all_of_type(values, ndim, *types) -> bool:
     if ndim == 1:
         return set(map(type, values)).issubset(types)
     return all(_all_of_type(value, ndim - 1, *types) for value in values)
+
+
+def _plain_strings(values, ndim):
+    """The ``ndim``-deep nested list ``values``, with the text of a ``str`` subclass as a plain ``str``."""
+    if isinstance(values, str):
+        return str.__str__(values)
+    if ndim:
+        return [_plain_strings(value, ndim - 1) for value in values]
+    return values
 
 
 def _is_utf8(string) -> bool:
@@ -548,6 +557,13 @@ class _H5Backend(_PersistentBackend):
         return h5py.File(filename, "w", locking=self.locking)
 
     def close(self, file) -> None:
+        if not hasattr(file, "close"):
+            # the group of a nested tensordict: only its file has a close()
+            try:
+                file = file.file
+            except ValueError:
+                # the file is already closed
+                return
         file.close()
 
     def is_array(self, node) -> bool:
@@ -904,6 +920,8 @@ class _H5Backend(_PersistentBackend):
 
     def check_storable(self, value) -> None:
         if isinstance(value, str):
+            # a subclass can override encode(): check the text to be written
+            value = str.__str__(value)
             # h5py raises only after it created the dataset
             value.encode()
             if "\x00" in value:
@@ -950,6 +968,11 @@ class _H5Backend(_PersistentBackend):
         stack_shape = None
         if isinstance(value, _NonTensorStackArray):
             value, stack_shape = value.array, value.shape
+        elif isinstance(value, str) and "dtype" not in kwargs:
+            # #4132: h5py cannot store a subclass, such as np.str_, but converts it
+            # to a dtype. Not str(value): an enum member and other classes give
+            # another text
+            value = str.__str__(value)
         try:
             node = self._create_dataset(file, key, value, kwargs)
             if isinstance(value, str):
@@ -1098,7 +1121,7 @@ class _H5Backend(_PersistentBackend):
         out = out.astype(h5py.opaque_dtype(out.dtype))
         return self._add_lengths(out, [value]) if isinstance(value, bytes) else out
 
-    def encode_non_tensor_stack(self, values, shape):
+    def encode_non_tensor_stack(self, values, shape, kwargs):
         import h5py
 
         if _all_of_type(values, len(shape), str):
@@ -1122,6 +1145,12 @@ class _H5Backend(_PersistentBackend):
                 values = np.array(values, dtype=object).ravel().tolist()
                 array = self._add_lengths(array, values)
         else:
+            # #4132: with options, h5py can refuse the strings after the old entry
+            # is deleted
+            if not kwargs:
+                strings = _plain_strings(values, len(shape))
+                if _all_of_type(strings, len(shape), str):
+                    return self.encode_non_tensor_stack(strings, shape, kwargs)
             raise TypeError(
                 "Cannot write a NonTensorStack to h5 unless its elements are all "
                 "str, bytes, bool, int or float, of a single type. Use zarr, or a "
@@ -1784,7 +1813,7 @@ class _ZarrBackend(_PersistentBackend):
             pass
         return _ZarrNonTensorPayload(pickle.dumps(value), "pickle", value)
 
-    def encode_non_tensor_stack(self, values, shape):
+    def encode_non_tensor_stack(self, values, shape, kwargs):
         if _all_of_type(values, len(shape), str):
             array = np.array(values)
             strings = values
@@ -2468,7 +2497,8 @@ class PersistentTensorDict(
         The file is not closed when the tensordict goes out of scope. After
         ``close()``, reading an entry raises a ``KeyError``. Writing one to
         an HDF5 file raises; whether a zarr store still accepts writes depends
-        on the store (a local directory store does).
+        on the store (a local directory store does). ``close()`` of a nested
+        tensordict closes the whole file or store.
         """
         self._backend.close(self.file)
 
@@ -3293,6 +3323,20 @@ class PersistentTensorDict(
             self._forget_nested(key)
             self._create_nested_str(key[0])
 
+    def _only_adds_nested(self, key: tuple) -> bool:
+        """Whether ``_create_nested_tuple(key)`` replaces nothing in the file, and writes into nothing locked."""
+        # a part such as "/a" is a path: h5 reads it from the root of the file,
+        # so it can lead to an entry outside of the levels checked here
+        if self.is_locked or any("/" in part or part == "." for part in key):
+            return False
+        node = self._get_array(key[0], None)
+        if node is None:
+            # a soft link that leads nowhere is an entry too
+            return not self._contains_str(key[0])
+        if len(key) == 1 or self._backend.is_array(node):
+            return False
+        return self._get_str(key[0], NO_DEFAULT)._only_adds_nested(key[1:])
+
     # Override: one to_tensordict() read, outside the cache that the base
     # keeps while locked: a locked file would keep a copy of its data, and
     # later calls would miss writes from other processes. inplace=True raises.
@@ -3460,7 +3504,9 @@ class PersistentTensorDict(
                 # a stack of different values, or with a MetaData: write one per
                 # element
                 values = value.tolist()
-                out = self._backend.encode_non_tensor_stack(values, value.batch_size)
+                out = self._backend.encode_non_tensor_stack(
+                    values, value.batch_size, self._dataset_kwargs
+                )
             else:
                 out = self._backend.encode_non_tensor(data)
         elif is_tensor_collection(value):
@@ -3608,6 +3654,9 @@ class PersistentTensorDict(
                 # a stack, or a zarr payload over a payload, is written as a
                 # whole: replace the array
                 self._backend.check_storable(value)
+                # drop the open handle first: HDF5 frees a deleted dataset
+                # only once its last reference is closed (#4133)
+                array = None
                 self._backend.delete(self.file, key)
                 self._backend.try_create_dataset(
                     self.file, key, value, self._dataset_kwargs, replaced=True
