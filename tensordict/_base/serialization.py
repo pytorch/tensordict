@@ -3077,6 +3077,11 @@ class _Serialization:
                 or ``None``. See :meth:`~.load_memmap`. Defaults to ``None``.
 
         Raises:
+            RuntimeError: if the files of a dense save are loaded into a lazy
+                stack, and the tensordict that is or holds it is memory-mapped.
+                The data is loaded and the saved files do not change, but the
+                tensordict is left unlocked.
+                Call :meth:`~.unlock_` before the load to avoid the error.
             RuntimeError: if a lazy stack was saved, and the tensordict does
                 not hold its rows, as a lazy stack along the same dim does.
                 The saved files do not change. A memory-mapped tensordict is
