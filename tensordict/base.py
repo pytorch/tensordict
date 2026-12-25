@@ -123,6 +123,7 @@ from tensordict.utils import (
     _unravel_key_to_tuple,
     _UPDATE_IGNORE_LOCK_WARNED,
     _user_stacklevel,
+    _warn_unwritten_copy,
     _warn_update_ignore_lock,
     _zip_strict,
     capture_non_tensor_stack,
@@ -4780,19 +4781,75 @@ def _write_back_inplace(method: Callable) -> Callable:
     lazy stack reads copies, it raises ``_NestedReadsCopies`` before the
     method changes anything, and the method runs through
     ``_inplace_on_nested_copies``.
+
+    Operands with a larger batch size than a lazy stack or a file leave it
+    unchanged: this warns (#4178).
     """
 
     @wraps(method)
     def wrapper(self, *args, **kwargs):
-        if not self._reads_return_copies:
+        if self._reads_return_copies:
+            result = _on_copies(self._inplace_on_copies, method, *args, **kwargs)
+        else:
             try:
-                return method(self, *args, **kwargs)
+                result = method(self, *args, **kwargs)
             except _NestedReadsCopies:
-                pass
-            return _on_copies(self._inplace_on_nested_copies, method, *args, **kwargs)
-        return _on_copies(self._inplace_on_copies, method, *args, **kwargs)
+                result = None
+            if result is None:
+                result = _on_copies(
+                    self._inplace_on_nested_copies, method, *args, **kwargs
+                )
+        if (
+            result is not self
+            and not is_compiling()
+            and result.batch_size != self.batch_size
+            and _keeps_old_values(self, result)
+            # a TypedTensorDict calls the method of the lazy stack: warn once
+            and not getattr(_ON_COPIES_CALL, "running", False)
+        ):
+            _warn_unwritten_copy()
+        return result
 
     return wrapper
+
+
+def _keeps_old_values(td: TensorDictBase, result: TensorDictBase) -> bool:
+    """Whether an in-place op that broadcast ``td`` to ``result`` changed copies of leaves of ``td``.
+
+    ``expand()`` copies the leaves of a file, and those of a lazy stack that it
+    makes dense, and views the others. The leaves of ``td`` are not listed: that
+    would read the files, and a locked ``td`` would cache the copies.
+    """
+    items = None
+    if type(td) is _TENSORDICT_TYPE:
+        # the common case, read without the checks below
+        items = td._tensordict.items()
+    else:
+        td = _unwrap_params(td)
+        members = td._members_as_lists()
+        if members is not None:
+            others = _unwrap_params(result)._members_as_lists()
+            if others is not None:
+                return any(map(_keeps_old_values, members, others))
+        else:
+            from tensordict._td import _SubTensorDict
+
+            if isinstance(td, _SubTensorDict) and td._has_basic_index():
+                # a view of the source, which can be a view itself
+                return _keeps_old_values(td._source, result)
+            if not td._reads_return_copies:
+                items = td.items()
+    if items is not None:
+        for key, value in items:
+            if type(value) is not Tensor and _is_nested_td(value):
+                other = _unwrap_params(result)._get_str(key, None)
+                if other is not None and _keeps_old_values(value, other):
+                    return True
+        return False
+    # a field of a tensorclass can hide values()
+    copies = _unwrap_params(result).values(True, True, is_leaf=_NESTED_TENSORS_AS_LISTS)
+    # without an element, nothing is lost
+    return any(v.numel() for v in copies)
 
 
 # the frame of an in-place method, which _raise_if_inplace_call looks for
