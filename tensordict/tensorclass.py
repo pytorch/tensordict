@@ -3636,12 +3636,13 @@ def _holds_loaded(td, loaded) -> bool:
         )
     if any(non_tensor):
         old, new = td.tolist(), loaded.tolist()
+        has_json = _is_json_serializable(old), _is_json_serializable(new)
         return all(non_tensor) and (
             _check_equal(old, new)
-            # a tuple is saved as a list, NaN does not equal itself, and pickled
-            # data can't be told apart: raise only if the JSON forms differ
-            or not (_is_json_serializable(old) and _is_json_serializable(new))
-            or json_dumps(old) == json_dumps(new)
+            # a tuple is saved as a list, and NaN does not equal itself: compare
+            # the JSON forms. Two values without one can't be told apart.
+            or not any(has_json)
+            or (all(has_json) and json_dumps(old) == json_dumps(new))
         )
     return set(loaded.keys()).issubset(td.keys()) and all(
         _holds_loaded(td._get_str(k, None), x) for k, x in loaded.items()

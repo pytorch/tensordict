@@ -2531,13 +2531,24 @@ class TestLoadMemmapInplaceStack:
         td.load_memmap_(tmp_path, allow_pickle=True)
         assert (td["n", "a"] == 1).all()
 
-    def test_raises_beside_other_string(self, tmp_path):
+    @pytest.mark.parametrize(
+        "old, new",
+        [
+            ("old", "new"),
+            ("old", torch.arange(2).numpy()),
+            (torch.arange(2).numpy(), "new"),
+        ],
+        ids=["str_str", "str_array", "array_str"],
+    )
+    def test_raises_beside_other_value(self, old, new, tmp_path):
         # #4128: td["s"] kept its old value, without an error
-        rows = [TensorDict(n=x, s="new") for x in _stack_4128().tensordicts]
+        new = NonTensorData(new)
+        rows = [TensorDict(n=x, s=new) for x in _stack_4128().tensordicts]
         LazyStackedTensorDict(*rows).memmap(tmp_path)
-        td = TensorDict(n=_stack_4128(value=0.0), s="old", batch_size=[2])
+        s = NonTensorData(old, batch_size=[2])
+        td = TensorDict(n=_stack_4128(value=0.0), s=s, batch_size=[2])
         with pytest.raises(RuntimeError, match="can't be loaded in place"):
-            td.load_memmap_(tmp_path)
+            td.load_memmap_(tmp_path, allow_pickle=True)
 
     def test_h5_members(self, tmp_path):
         # #4128: with an entry that td lacks, the load only arrives in part
