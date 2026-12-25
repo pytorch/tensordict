@@ -6,6 +6,7 @@ import argparse
 import concurrent.futures
 import gc
 import io
+import itertools
 import json
 import os
 import pickle
@@ -2609,6 +2610,265 @@ class TestLazyStackMappedElsewhere:
         td.memmap_(tmp_path / "td", robust_key=False)
         assert (tmp_path / "a.memmap").exists()
         assert td.memmap_(tmp_path / "td", robust_key=False) is td
+
+
+@tensorclass
+class _TC4128:
+    a: torch.Tensor
+
+
+@tensorclass
+class _OtherTC4128:
+    a: torch.Tensor
+
+
+def _stack_4128(cls=TensorDict, value=1.0):
+    return LazyStackedTensorDict(*[cls(a=torch.full((3,), value)) for _ in range(2)])
+
+
+class TestLoadMemmapInplaceStack:
+    """#4128: a load that does not arrive in td raises before td is saved."""
+
+    @staticmethod
+    def _files(path):
+        return {file: file.read_bytes() for file in path.rglob("*") if file.is_file()}
+
+    @pytest.mark.parametrize(
+        "kind, route",
+        [
+            *itertools.product(
+                ["dense", "nested", "nested_other_dim", "nested_and_tensor"],
+                ["load", "archive", "refresh"],
+            ),
+            *itertools.product(["other_dim", "tensorclass"], ["load", "archive"]),
+        ],
+    )
+    def test_raises_before_a_write(self, kind, route, tmp_path):
+        # #4128: td kept its values, and saved them over the stack
+        td = TensorDict(a=torch.zeros(2, 3), batch_size=[2, 3])
+        saved = _stack_4128()
+        path = tmp_path / "td"
+        if kind == "nested":
+            td = TensorDict(n=td, a=torch.zeros(2, 3), batch_size=[2])
+        elif kind == "nested_other_dim":
+            n = LazyStackedTensorDict(*td.unbind(1), stack_dim=1)
+            td = TensorDict(a=n, batch_size=[2])
+            ones = TensorDict(a=torch.ones(3), batch_size=[3])
+            saved = LazyStackedTensorDict(*[TensorDict(a=ones) for _ in range(2)])
+        elif kind == "nested_and_tensor":
+            td = TensorDict(n=LazyStackedTensorDict(*td.unbind(0)), batch_size=[2])
+            saved["n"] = _stack_4128()
+        elif kind == "other_dim":
+            td = LazyStackedTensorDict(*td.unbind(1), stack_dim=1)
+            path = tmp_path / "other"  # the files of td have the same names
+        elif kind == "tensorclass":
+            td = _TC4128(a=torch.zeros(2, 3), batch_size=[2])
+            saved = _TC4128._from_tensordict(saved)
+        td.memmap_(tmp_path / "td")
+        if route == "archive":
+            path = tmp_path / "saved.tdz"
+        saved.save(path)
+        files = self._files(tmp_path)
+        error = ValueError if kind == "tensorclass" else RuntimeError
+        with pytest.raises(error, match="saved .* in"):
+            if route == "refresh":
+                td.memmap_refresh_()
+            else:
+                td.load_memmap_(path)
+        assert self._files(tmp_path) == files
+        assert (TensorDict.load_memmap(path) == 1).all()
+        if kind != "nested_and_tensor":
+            assert (td == 0).all()
+
+    @pytest.mark.parametrize("archive", [False, True])
+    @pytest.mark.parametrize("kind", ["same_dim", "tensorclass", "stack_of_stacks"])
+    def test_same_dim_loads(self, kind, archive, tmp_path):
+        # This worked before #4128
+        path = tmp_path / ("td.tdz" if archive else "td")
+        saved, td = _stack_4128(), _stack_4128(value=0.0)
+        if kind == "tensorclass":
+            saved, td = map(_TC4128._from_tensordict, (saved, td))
+        elif kind == "stack_of_stacks":
+            saved, td = (LazyStackedTensorDict(x, x.clone()) for x in (saved, td))
+        saved.save(path)
+        assert td.load_memmap_(path) is td
+        assert (td == 1).all()
+        if kind == "tensorclass":
+            td = _stack_4128(value=0.0)
+            td.load_memmap_(path)
+            assert (td == 1).all()
+
+    @pytest.mark.parametrize(
+        "saved, td",
+        [
+            (lambda: NonTensorStack("a", "b"), lambda: NonTensorStack("b", "a")),
+            (lambda: NonTensorStack("a", "b"), lambda: _stack_4128()),
+            (_stack_4128, lambda: NonTensorStack("a", "b")),
+            (lambda: _stack_4128(_TC4128), lambda: _stack_4128(_OtherTC4128)),
+            (
+                lambda: LazyStackedTensorDict(_stack_4128(), _stack_4128()),
+                lambda: LazyStackedTensorDict(*[_stack_4128().contiguous()] * 2),
+            ),
+        ],
+        ids=["order", "non_tensor", "tensors", "class", "members"],
+    )
+    def test_raises_if_members_do_not_fit(self, saved, td, tmp_path):
+        # #4128: these returned, and td kept its values
+        saved().memmap(tmp_path)
+        with pytest.raises(RuntimeError, match="can't be loaded in place"):
+            td().load_memmap_(tmp_path)
+
+    @pytest.mark.parametrize("saved", [NonTensorStack("a", "b"), NonTensorData("a")])
+    def test_refresh_keeps_non_tensor_data(self, saved, tmp_path):
+        # #4128: td was saved over it
+        td = TensorDict(a=torch.zeros(2), batch_size=[2]).memmap(tmp_path)
+        saved.memmap(tmp_path)
+        with pytest.raises(RuntimeError, match="can't be loaded in place"):
+            td.memmap_refresh_()
+        assert TensorDict.load_memmap(tmp_path).tolist() == saved.tolist()
+
+    @pytest.mark.parametrize("route", ["load_memmap", "memmap_refresh_"])
+    def test_tensorclass_entry(self, route, tmp_path):
+        # #4128: td["n"] kept its values, and was saved over the stack
+        td = TensorDict(n=_TC4128(a=torch.zeros(2, 3), batch_size=[2]), batch_size=[2])
+        if route == "memmap_refresh_":
+            td.memmap_(tmp_path)
+        saved = _TC4128._from_tensordict(_stack_4128())
+        TensorDict(n=saved, batch_size=[2]).memmap(tmp_path)
+        if route == "memmap_refresh_":
+            td.memmap_refresh_()
+        else:
+            assert TensorDict.load_memmap(tmp_path, out=td) is td
+        for x in (td, TensorDict.load_memmap(tmp_path)):
+            assert type(x["n"]) is _TC4128
+            assert (x["n"].a == 1).all()
+
+    def test_tensorclass_out(self, tmp_path):
+        # #4128: load_memmap returned out with its old values
+        _TC4128._from_tensordict(_stack_4128()).memmap(tmp_path)
+        out = _TC4128(a=torch.zeros(2, 3), batch_size=[2])
+        assert (TensorDict.load_memmap(tmp_path, out=out).a == 1).all()
+        # if the data arrives in out, it still returns out
+        out = _TC4128._from_tensordict(_stack_4128(value=0.0))
+        assert TensorDict.load_memmap(tmp_path, out=out) is out
+        assert (out.a == 1).all()
+
+    @pytest.mark.parametrize(
+        "make",
+        [
+            lambda: "x",
+            lambda: float("nan"),
+            lambda: (3, 4),
+            lambda: {"k": torch.arange(2).numpy()},
+        ],
+        ids=["str", "nan", "tuple", "dict_of_array"],
+    )
+    def test_loads_beside_non_tensor_data(self, make, tmp_path):
+        # One value for all rows of td is saved once per row, and it may not equal
+        # its saved copy: this worked before #4128
+        rows = [
+            TensorDict(n=x, s=NonTensorData(make())) for x in _stack_4128().tensordicts
+        ]
+        LazyStackedTensorDict(*rows).memmap(tmp_path)
+        s = NonTensorData(make(), batch_size=[2])
+        td = TensorDict(n=_stack_4128(value=0.0), s=s, batch_size=[2])
+        td.load_memmap_(tmp_path, allow_pickle=True)
+        assert (td["n", "a"] == 1).all()
+
+    def test_loads_beside_tensor_without_elements(self, tmp_path):
+        # This worked before #4128
+        rows = [TensorDict(n=x, e=torch.zeros(0)) for x in _stack_4128().tensordicts]
+        LazyStackedTensorDict(*rows).memmap(tmp_path)
+        e = torch.zeros(2, 0)
+        td = TensorDict(n=_stack_4128(value=0.0), e=e, batch_size=[2])
+        td.load_memmap_(tmp_path)
+        assert (td["n", "a"] == 1).all()
+
+    @pytest.mark.parametrize(
+        "old, new",
+        [
+            ("old", "new"),
+            ("old", torch.arange(2).numpy()),
+            (torch.arange(2).numpy(), "new"),
+        ],
+        ids=["str_str", "str_array", "array_str"],
+    )
+    def test_raises_beside_other_value(self, old, new, tmp_path):
+        # #4128: td["s"] kept its old value, without an error
+        new = NonTensorData(new)
+        rows = [TensorDict(n=x, s=new) for x in _stack_4128().tensordicts]
+        LazyStackedTensorDict(*rows).memmap(tmp_path)
+        s = NonTensorData(old, batch_size=[2])
+        td = TensorDict(n=_stack_4128(value=0.0), s=s, batch_size=[2])
+        with pytest.raises(RuntimeError, match="can't be loaded in place"):
+            td.load_memmap_(tmp_path, allow_pickle=True)
+
+    def test_h5_members(self, tmp_path):
+        # #4128: with an entry that td lacks, the load only arrives in part
+        pytest.importorskip("h5py")
+        rows = [TensorDict(n=x) for x in _stack_4128().tensordicts]
+        LazyStackedTensorDict(*rows).memmap(tmp_path / "right")
+        rows = [TensorDict(n=x, t=torch.ones(())) for x in _stack_4128().tensordicts]
+        LazyStackedTensorDict(*rows).memmap(tmp_path / "more")
+        h5 = [
+            x.to_h5(tmp_path / f"{i}.h5")
+            for i, x in enumerate(_stack_4128(value=0.0).tensordicts)
+        ]
+        td = TensorDict(n=LazyStackedTensorDict(*h5), batch_size=[2])
+        td.load_memmap_(tmp_path / "right")
+        assert (td["n", "a"] == 1).all()
+        with pytest.raises(RuntimeError, match="can't be loaded in place"):
+            td.load_memmap_(tmp_path / "more")
+        for x in h5:
+            x.close()
+
+    @pytest.mark.parametrize("h5", [False, True])
+    def test_keeps_other_entries(self, h5, tmp_path):
+        # All that was saved arrives in td, which has more: this returned before
+        # #4128 too. An h5 file keeps such an entry with a dense save as well
+        rows = [TensorDict(n=x) for x in _stack_4128().tensordicts]
+        LazyStackedTensorDict(*rows).memmap(tmp_path / "saved")
+        members = _stack_4128(value=0.0).tensordicts
+        if h5:
+            pytest.importorskip("h5py")
+            for x in members:
+                x["b"] = torch.zeros(3)
+            members = [x.to_h5(tmp_path / f"{i}.h5") for i, x in enumerate(members)]
+        n = LazyStackedTensorDict(*members)
+        td = TensorDict(n=n, other=torch.zeros(2), batch_size=[2])
+        td.load_memmap_(tmp_path / "saved")
+        assert (td["n", "a"] == 1).all()
+        assert (td["other"] == 0).all()
+        for x in members if h5 else ():
+            x.close()
+
+    @pytest.mark.parametrize("kind", ["entry", "nested_entry", "stack_of_stacks"])
+    def test_loads_into_stacks_in_td(self, kind, tmp_path):
+        # The rows of td are tensordicts in it: this worked before #4128
+        def make(value):
+            if kind == "stack_of_stacks":
+                stacks = [_stack_4128(value=value) for _ in range(3)]
+                return LazyStackedTensorDict(*stacks, stack_dim=1)
+            td = TensorDict(n=_stack_4128(value=value), batch_size=[2])
+            return td if kind == "entry" else TensorDict(m=td, batch_size=[2])
+
+        rows = [row.to_tensordict() for row in make(1.0).unbind(0)]
+        LazyStackedTensorDict(*rows).memmap(tmp_path)
+        td = make(0.0)
+        td.load_memmap_(tmp_path)
+        assert (td == 1).all()
+
+    @pytest.mark.parametrize("sizes", [(3, 3), (3, 4)])
+    def test_nested_stack_loads(self, sizes, tmp_path):
+        # An entry of td is replaced by the saved stack: this worked before #4128
+        path = tmp_path / "td"
+        td = TensorDict(n=TensorDict(a=torch.zeros(2, 3)), batch_size=[2]).memmap(path)
+        members = [TensorDict(a=torch.ones(n)) for n in sizes]
+        TensorDict(n=LazyStackedTensorDict(*members), batch_size=[2]).memmap(path)
+        td.memmap_refresh_()
+        assert [x["a"].tolist() for x in td["n"].tensordicts] == [
+            [1.0] * n for n in sizes
+        ]
 
 
 if __name__ == "__main__":
