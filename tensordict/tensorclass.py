@@ -1570,18 +1570,17 @@ def _collate_tensor_collection(batch, *, collate_fn_map=None):
                 "Cannot collate a batch of tensordicts or tensorclasses with "
                 f"different numbers of batch dims: got {sorted(batch_dims)}."
             )
+    kinds = {_is_tensorclass(cls) for cls in types if is_tensor_collection(cls)}
+    if len(kinds) > 1 and not all(_pass_through_cls(cls) for cls in types):
+        raise TypeError(
+            "Cannot collate a batch that mixes tensorclass instances with "
+            f"tensordicts: got {sorted(cls.__name__ for cls in types)}."
+        )
     try:
         return LazyStackedTensorDict.maybe_dense_stack(batch)
     except torch.OutOfMemoryError:
         raise
     except (AttributeError, RuntimeError) as err:
-        types = {type(item) for item in batch}
-        kinds = {_is_tensorclass(cls) for cls in types if is_tensor_collection(cls)}
-        if len(kinds) > 1:
-            raise TypeError(
-                "Cannot collate a batch that mixes tensorclass instances with "
-                f"tensordicts: got {sorted(cls.__name__ for cls in types)}."
-            ) from err
         if not all(is_tensor_collection(cls) for cls in types):
             raise TypeError(
                 "Cannot collate a batch that mixes tensordicts or tensorclasses "
