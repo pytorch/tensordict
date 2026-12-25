@@ -457,6 +457,10 @@ class MemoryMappedTensor(torch.Tensor):
         if isinstance(shape, torch.Tensor):
             shape = _nested_shape(shape)
             shape_numel = shape.prod(-1).sum()
+            if copy_data and not shape_numel and input.numel():
+                raise RuntimeError(
+                    f"shape has no values, but the input has {input.numel()}."
+                )
         elif isinstance(shape, torch.Size):
             shape_numel = shape.numel()
         else:

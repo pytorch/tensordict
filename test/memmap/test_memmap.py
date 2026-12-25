@@ -2068,6 +2068,25 @@ class TestNestedTensor:
                     archive.write(file, file.name)
         assert list(TensorDict.load_memmap(tmp_path / name).keys()) == []
 
+    @pytest.mark.parametrize("filename", [None, "file"])
+    @pytest.mark.parametrize(
+        "tensor",
+        [
+            torch.ones(6),
+            torch.ones(1),
+            torch.nested.nested_tensor([torch.ones(2), torch.ones(3)]),
+        ],
+        ids=["plain", "one_value", "nested"],
+    )
+    def test_from_tensor_shape_without_values(self, tmp_path, tensor, filename):
+        # #4134: the values must not be lost without an error
+        if filename is not None:
+            filename = tmp_path / filename
+        for shape in (torch.zeros(2, 1, dtype=torch.long), torch.zeros(0, 0).long()):
+            with pytest.raises(RuntimeError, match="shape has no values"):
+                MemoryMappedTensor.from_tensor(tensor, shape=shape, filename=filename)
+        assert not list(tmp_path.iterdir())
+
     @pytest.mark.parametrize("shape", [(0, 0), (0, 1), (0, 3)])
     def test_shape_without_rows(self, tmp_path, shape):
         # #4134: torch crashes for such a shape with columns
