@@ -1574,6 +1574,29 @@ def test_compiled_lazy_stack_update_own_rows_nested(write, kind):
         assert str(_row_values(row)) == str(_row_values(expected_row))
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_compiled_lazy_stack_update_own_rows_params(nested):
+    # #4064: an entry that only one row holds is not copied, as Dynamo cannot
+    # write a TensorDictParams that it built into a view of a tensordict
+    def make():
+        x = torch.ones(1, 2)
+        view = TensorDict(x=x, batch_size=[1])._get_sub_tensordict(0)
+        params = TensorDictParams(TensorDict(x=x[0]), no_convert=True)
+        rows = [view, TensorDict(x=x[0], n=params)]
+        if nested:
+            rows = [TensorDict(m=row) for row in rows]
+        return LazyStackedTensorDict(*rows)
+
+    def fn(stack):
+        stack.update(LazyStackedTensorDict(*stack.tensordicts[::-1]))
+
+    stack, expected = make(), make()
+    torch.compile(fn, backend="eager", fullgraph=True)(stack)
+    fn(expected)
+    for row, expected_row in zip(stack.unbind(0), expected.unbind(0)):
+        assert str(_row_values(row)) == str(_row_values(expected_row))
+
+
 def test_compiled_lazy_stack_update_rows_of_argument():
     # #4064: a source that shares rows with the stack, or does not, in turn
     def fn(stack, source):

@@ -1238,7 +1238,11 @@ def _copy_before_update(td, source, is_leaf, update_batch_size):
         isinstance(td, LazyStackedTensorDict)
         and source.shape[dim : dim + 1] == td.shape[dim : dim + 1]
     )
-    dense = isinstance(td, TensorDict) and isinstance(source, TensorDict)
+    # compiled code cannot write the copy of some entries into a view, and so
+    # hands over those that the view lacks, as for a TensorDict
+    dense = isinstance(td, TensorDict) and isinstance(
+        source, (TensorDict, _SubTensorDict) if compiling else TensorDict
+    )
     # what follows replaces the members, or each nested tensordict
     result = _copy_compiled(row, not (stacks or dense)) if compiling else row.copy()
     copy = _unwrap_params(result)
@@ -1251,7 +1255,7 @@ def _copy_before_update(td, source, is_leaf, update_batch_size):
         for key, value in td._tensordict.items():
             if not _is_tensor_collection(type(value)):
                 continue
-            other = source._tensordict.get(key)
+            other = source._get_str(key, None)
             if (
                 other is not value
                 and _is_tensor_collection(type(other))
