@@ -80,7 +80,9 @@ when an existing `test/<area>/test_*.py` covers the area — extend it.
   every new public class. Cite paper + arXiv link if applicable.
 - `tensordict/.agents/skills/tensordict/SKILL.md` is the guide that users' coding
   agents read, shipped in the wheel. Update it with any change that makes it
-  untrue; `test_agent_skill` runs its code.
+  untrue; `test_agent_skill` runs its code. Claude Code and Codex also install it
+  from `main`, for users of the latest release: name the version that a new
+  feature needs, and say what to use before it.
 - No emojis anywhere (code, docs, commits, PRs).
 
 ## Tutorials
