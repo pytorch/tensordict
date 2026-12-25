@@ -3619,7 +3619,7 @@ def _holds_loaded(td, loaded) -> bool:
     """Whether ``td`` holds the entries of ``loaded``, which ``load_memmap(out=td)`` returned (#4128).
 
     A saved lazy stack is loaded into the rows of ``td`` along its dim, which
-    are new tensordicts if ``td`` does not hold them.
+    are new tensordicts if ``td`` does not hold them. ``td`` may hold more.
     """
     non_tensor = is_non_tensor(td), is_non_tensor(loaded)
     if not any(non_tensor):
@@ -3635,7 +3635,7 @@ def _holds_loaded(td, loaded) -> bool:
         )
     if any(non_tensor):
         return all(non_tensor) and _check_equal(td.tolist(), loaded.tolist())
-    return set(td.keys()) == set(loaded.keys()) and all(
+    return set(loaded.keys()).issubset(td.keys()) and all(
         _holds_loaded(td._get_str(k, None), x) for k, x in loaded.items()
     )
 

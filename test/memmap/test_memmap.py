@@ -2471,7 +2471,7 @@ class TestLoadMemmapInplaceStack:
     def test_raises_if_members_do_not_fit(self, saved, td, tmp_path):
         # #4128: these returned, and td kept its values
         saved().memmap(tmp_path)
-        with pytest.raises(RuntimeError, match="which still has old entries"):
+        with pytest.raises(RuntimeError, match="can't be loaded in place"):
             td().load_memmap_(tmp_path)
 
     @pytest.mark.parametrize("saved", [NonTensorStack("a", "b"), NonTensorData("a")])
@@ -2479,7 +2479,7 @@ class TestLoadMemmapInplaceStack:
         # #4128: td was saved over it
         td = TensorDict(a=torch.zeros(2), batch_size=[2]).memmap(tmp_path)
         saved.memmap(tmp_path)
-        with pytest.raises(RuntimeError, match="which still has old entries"):
+        with pytest.raises(RuntimeError, match="can't be loaded in place"):
             td.memmap_refresh_()
         assert TensorDict.load_memmap(tmp_path).tolist() == saved.tolist()
 
@@ -2531,9 +2531,29 @@ class TestLoadMemmapInplaceStack:
         td = TensorDict(n=LazyStackedTensorDict(*h5), batch_size=[2])
         td.load_memmap_(tmp_path / "right")
         assert (td["n", "a"] == 1).all()
-        with pytest.raises(RuntimeError, match="which still has old entries"):
+        with pytest.raises(RuntimeError, match="can't be loaded in place"):
             td.load_memmap_(tmp_path / "more")
         for x in h5:
+            x.close()
+
+    @pytest.mark.parametrize("h5", [False, True])
+    def test_keeps_other_entries(self, h5, tmp_path):
+        # All that was saved arrives in td, which has more: this returned before
+        # #4128 too. An h5 file keeps such an entry with a dense save as well
+        rows = [TensorDict(n=x) for x in _stack_4128().tensordicts]
+        LazyStackedTensorDict(*rows).memmap(tmp_path / "saved")
+        members = _stack_4128(value=0.0).tensordicts
+        if h5:
+            pytest.importorskip("h5py")
+            for x in members:
+                x["b"] = torch.zeros(3)
+            members = [x.to_h5(tmp_path / f"{i}.h5") for i, x in enumerate(members)]
+        n = LazyStackedTensorDict(*members)
+        td = TensorDict(n=n, other=torch.zeros(2), batch_size=[2])
+        td.load_memmap_(tmp_path / "saved")
+        assert (td["n", "a"] == 1).all()
+        assert (td["other"] == 0).all()
+        for x in members if h5 else ():
             x.close()
 
     @pytest.mark.parametrize("kind", ["entry", "nested_entry", "stack_of_stacks"])

@@ -3106,8 +3106,8 @@ class _Serialization:
                 # #4128: memmap_() would save the old entries over the loaded ones
                 raise RuntimeError(
                     f"The {type(loaded).__name__} saved in {os.fspath(prefix)!r} can't "
-                    f"be loaded into this {type(self).__name__}, which still has old "
-                    "entries. TensorDict.load_memmap(path) returns the saved data."
+                    f"be loaded in place into this {type(self).__name__}. "
+                    "TensorDict.load_memmap(path) returns the saved data."
                 )
         # Without a directory (archive, lazy stack, mode="r"), memmap_() would
         # copy every leaf into memory: leave the tensordict unlocked instead.
