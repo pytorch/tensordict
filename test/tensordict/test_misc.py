@@ -599,6 +599,38 @@ class TestPointwiseOps:
             assert result.batch_size == td.batch_size
         assert empty.is_empty()
 
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize(
+        "op", "add sub rsub mul div pow maximum minimum clamp_max clamp_min".split()
+    )
+    def test_intersection_no_pair(self, op, nested):
+        # #4139: an error if both tensordicts have tensors and none pairs, also
+        # if a lazy stack lists the same entry under the index of each member
+        x = torch.ones(2)
+        td = TensorDict(a=x, batch_size=[2])
+        other = TensorDict(b=x, batch_size=[2])
+        stack = LazyStackedTensorDict(*td.unbind(0), stack_dim=0)
+        for left, right in [(td, other), (td, stack), (stack, td)]:
+            if nested:
+                left = TensorDict(n=left, batch_size=[2])
+                right = TensorDict(n=right, batch_size=[2])
+            with pytest.raises(RuntimeError, match="at least one tensor"):
+                getattr(left, op)(right, default="intersection")
+
+    @pytest.mark.parametrize("alpha", [None, 2])
+    @pytest.mark.parametrize("op", ["add", "sub", "rsub"])
+    def test_default_no_tensor_sparse(self, op, alpha):
+        # #4139: a sparse entry gives what it gives next to another tensor
+        other = TensorDict(a=torch.tensor([1.0, 0.0]).to_sparse(), batch_size=[2])
+        td = TensorDict(s="text", batch_size=[2])
+        default = torch.tensor([1.0, 3.0]).to_sparse()
+        result = getattr(td, op)(other, alpha=alpha, default=default)["a"]
+        td["b"] = other["b"] = torch.ones(2)
+        expected = getattr(td, op)(other, alpha=alpha, default=default)["a"]
+        assert result.to_dense().equal(expected.to_dense())
+        # equal() does not tell -0.0 from 0.0
+        assert result.to_dense().signbit().equal(expected.to_dense().signbit())
+
     def test_default_no_tensor_running_sum(self):
         # #4139: a sum that starts from an empty tensordict stayed empty
         x = torch.ones(3, requires_grad=True)

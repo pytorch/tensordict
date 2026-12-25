@@ -122,7 +122,10 @@ def _pair_with_default(
     Returns the keys of the result, the leaves of ``td`` under them and the
     leaves of ``other`` under them. When ``default`` is not ``None``, the keys
     are those that ``other._items_list`` returns for it, and ``default``
-    stands in for the leaves that ``td`` lacks.
+    stands in for the leaves that ``td`` lacks. With ``"intersection"``, the
+    three are empty tuples if ``other`` has no tensors, for which ``_foreach``
+    has nothing to compute, and empty lists if no leaf pairs, for which it
+    raises.
     """
     new_keys, other_val = other._items_list(
         True, True, sorting_keys=keys, default=default
@@ -130,6 +133,8 @@ def _pair_with_default(
     if new_keys and not other_val:
         # other has no tensors
         other_val = _default_for_leaves(td, keys, vals, default)
+    elif default is not None and isinstance(new_keys, tuple):
+        keys = vals = new_keys
     elif default is not None:
         as_dict = dict(zip(keys, vals))
         vals = [as_dict.get(key, default) for key in new_keys]
@@ -292,10 +297,18 @@ class _PointwiseOps:
         keys, vals = other._items_list(True, True)
         if not vals:
             return self.copy()
-        fn = getattr(torch, op)
-        kwargs = {} if alpha is None else {"alpha": alpha}
         defaults = _default_for_leaves(other, keys, vals, default)
-        items = {k: fn(d, v, **kwargs) for k, d, v in zip(keys, defaults, vals)}
+        if op == "rsub":
+            # as rsub() computes it: torch.rsub has no sparse kernel
+            vals = [
+                torch.sub(d, v).neg() if alpha is None else torch.sub(v, d, alpha=alpha)
+                for d, v in zip(defaults, vals)
+            ]
+        else:
+            fn = getattr(torch, op)
+            kwargs = {} if alpha is None else {"alpha": alpha}
+            vals = [fn(d, v, **kwargs) for d, v in zip(defaults, vals)]
+        items = dict(zip(keys, vals))
         tree = other._fast_apply(
             lambda name, val: items.get(name),
             named=True,

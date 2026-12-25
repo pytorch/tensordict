@@ -3934,9 +3934,10 @@ def _foreach(name: str, tensors, *args, **kwargs):
     ``sub`` and ``sub_`` with one tensor and ``alpha``, for which
     ``torch._foreach_sub`` has no overload.
     """
-    if not tensors and not any(args):
-        # no tensor on either side: torch._foreach_<name> would raise
-        return []
+    if not tensors and isinstance(tensors, tuple):
+        # _pair_with_default: an operand has no tensors. An empty list, of two
+        # operands that share no entry, raises in torch.
+        return tensors
     # Dynamo folds this check to a constant when it traces, also inside a
     # traced vmap. Other checks fail on some supported torch: Dynamo traces
     # ``get_dynamic_layer_stack_depth()`` only from torch 2.13, and evaluates
