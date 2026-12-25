@@ -3412,8 +3412,9 @@ def _copy_of_entries(
     A lazy stack in ``sources`` has the entries of all its members, and
     without ``names`` also each member under its index: ``update_`` pairs the
     first one with a nested tensordict ``"0"`` of ``td``. No other entry of
-    ``td`` is read. Of the entries that ``names`` leaves out, only the nested
-    tensordicts are kept, without their leaves, which are not read.
+    ``td`` is read, except in a nested tensordict that a source has a tensor
+    for. Of the entries that ``names`` leaves out, only the nested tensordicts
+    are kept, without their leaves, which are not read.
     """
     from tensordict._lazy import LazyStackedTensorDict
     from tensordict._td import TensorDict
@@ -3455,7 +3456,7 @@ def _copy_of_entries(
                 source._get_str(name, NO_DEFAULT) for source in held.get(name, ())
             ]
             if copied and any(isinstance(entry, Tensor) for entry in entries):
-                # a tensor for a nested tensordict: update_ raises, as in memory
+                # a tensor for a nested tensordict: update_ can raise, as in memory
                 value = value.to_tensordict()
             else:
                 nested = list(filter(_is_nested_td, entries + rows.get(name, [])))
