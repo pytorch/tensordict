@@ -265,7 +265,7 @@ class _PersistentBackend:
         """
         return False
 
-    def encode_non_tensor_stack(self, values, shape):
+    def encode_non_tensor_stack(self, values, shape, kwargs):
         raise NotImplementedError
 
     def read_non_tensor_stack(self, node):
@@ -356,6 +356,15 @@ def _all_of_type(values, ndim, *types) -> bool:
     if ndim == 1:
         return set(map(type, values)).issubset(types)
     return all(_all_of_type(value, ndim - 1, *types) for value in values)
+
+
+def _plain_strings(values, ndim):
+    """The ``ndim``-deep nested list ``values``, with the text of a ``str`` subclass as a plain ``str``."""
+    if isinstance(values, str):
+        return str.__str__(values)
+    if ndim:
+        return [_plain_strings(value, ndim - 1) for value in values]
+    return values
 
 
 def _is_utf8(string) -> bool:
@@ -910,6 +919,8 @@ class _H5Backend(_PersistentBackend):
 
     def check_storable(self, value) -> None:
         if isinstance(value, str):
+            # a subclass can override encode(): check the text to be written
+            value = str.__str__(value)
             # h5py raises only after it created the dataset
             value.encode()
             if "\x00" in value:
@@ -956,6 +967,11 @@ class _H5Backend(_PersistentBackend):
         stack_shape = None
         if isinstance(value, _NonTensorStackArray):
             value, stack_shape = value.array, value.shape
+        elif isinstance(value, str) and "dtype" not in kwargs:
+            # #4132: h5py cannot store a subclass, such as np.str_, but converts it
+            # to a dtype. Not str(value): an enum member and other classes give
+            # another text
+            value = str.__str__(value)
         try:
             node = self._create_dataset(file, key, value, kwargs)
             if isinstance(value, str):
@@ -1104,7 +1120,7 @@ class _H5Backend(_PersistentBackend):
         out = out.astype(h5py.opaque_dtype(out.dtype))
         return self._add_lengths(out, [value]) if isinstance(value, bytes) else out
 
-    def encode_non_tensor_stack(self, values, shape):
+    def encode_non_tensor_stack(self, values, shape, kwargs):
         import h5py
 
         if _all_of_type(values, len(shape), str):
@@ -1128,6 +1144,12 @@ class _H5Backend(_PersistentBackend):
                 values = np.array(values, dtype=object).ravel().tolist()
                 array = self._add_lengths(array, values)
         else:
+            # #4132: with options, h5py can refuse the strings after the old entry
+            # is deleted
+            if not kwargs:
+                strings = _plain_strings(values, len(shape))
+                if _all_of_type(strings, len(shape), str):
+                    return self.encode_non_tensor_stack(strings, shape, kwargs)
             raise TypeError(
                 "Cannot write a NonTensorStack to h5 unless its elements are all "
                 "str, bytes, bool, int or float, of a single type. Use zarr, or a "
@@ -1790,7 +1812,7 @@ class _ZarrBackend(_PersistentBackend):
             pass
         return _ZarrNonTensorPayload(pickle.dumps(value), "pickle", value)
 
-    def encode_non_tensor_stack(self, values, shape):
+    def encode_non_tensor_stack(self, values, shape, kwargs):
         if _all_of_type(values, len(shape), str):
             array = np.array(values)
             strings = values
@@ -3473,7 +3495,9 @@ class PersistentTensorDict(
                 # a stack of different values, or with a MetaData: write one per
                 # element
                 values = value.tolist()
-                out = self._backend.encode_non_tensor_stack(values, value.batch_size)
+                out = self._backend.encode_non_tensor_stack(
+                    values, value.batch_size, self._dataset_kwargs
+                )
             else:
                 out = self._backend.encode_non_tensor(data)
         elif is_tensor_collection(value):
