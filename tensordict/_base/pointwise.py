@@ -38,7 +38,6 @@ from tensordict.base import (
     _NESTED_TENSORS_AS_LISTS_NONTENSOR,
     _same_leaf_keys,
     _unwrap,
-    _unwrap_params,
     _warn_unsupported_operand,
     _write_back_inplace,
     CompatibleType,
@@ -117,8 +116,11 @@ def _key_without_index(td: TensorCollection, key: NestedKey) -> tuple[str, ...]:
     """The ``key`` of a leaf from ``td._items_list(True, True)``, without the indices of the members of lazy stacks."""
     *path, leaf = _unravel_key_to_tuple(key)
     names = []
-    for name in path:
-        td = _unwrap_params(td)
+    for i, name in enumerate(path):
+        td = _unwrap(td)
+        if isinstance(td, torch.nn.Module):
+            # a TensorDictParams lists the lazy stacks in it whole
+            return (*names, *path[i:], leaf)
         members = td._members_as_lists()
         if members is None:
             names.append(name)
@@ -137,7 +139,10 @@ def _meets_lazy_stack(td: TensorCollection, paths: set[tuple[str, ...]]) -> bool
             if type(node) is not dense:
                 if not _is_tensor_collection(type(node)):
                     break
-                node = _unwrap_params(node)
+                node = _unwrap(node)
+                if isinstance(node, torch.nn.Module):
+                    # a TensorDictParams lists the lazy stacks in it whole
+                    break
                 if node._members_as_lists() is not None:
                     return True
                 if node._reads_return_copies:

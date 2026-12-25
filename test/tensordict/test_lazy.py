@@ -3823,6 +3823,30 @@ class TestLazyStackedTensorDict:
         assert result["0", "a"].equal(2 * x)
         assert result["0", "b"].equal(x)
 
+    def test_arithmetic_default_params_over_stack(self):
+        # #4164: still no error for a TensorDictParams, which lists a lazy
+        # stack in a tensorclass whole, next to a key such as "0"
+        @tensorclass
+        class Held:
+            n: TensorDict
+
+        x = torch.tensor([1.0, 2.0])
+        zero = torch.tensor(0.0)
+        stack = lazy_stack([TensorDict(n=TensorDict(a=value)) for value in x])
+        held = TensorDict(m=Held.from_tensordict(stack), batch_size=[2])
+        td = TensorDict({"p": TensorDictParams(held), "0": {"q": x}}, batch_size=[2])
+        nested = {"m": {"n": {"a": 10 * x, "b": x}}}
+        other = TensorDict({"p": nested, "0": {"w": x}}, batch_size=[2])
+        result = td.add(other, default=zero)
+        assert result["p", "m", "n", "a"].equal(11 * x)
+        assert result["p", "m", "n", "b"].equal(x)
+        assert result["0", "q"].equal(x)
+        assert result["0", "w"].equal(x)
+        dense = TensorDict({"0": {"q": x}}, batch_size=[2])
+        result = dense.add(td, default=zero)
+        assert result["p", "m", "n", "a"].equal(x)
+        assert result["0", "q"].equal(2 * x)
+
     def test_arithmetic_other_stack_dim_grad(self):
         # #4075: the gradients reach the entry that was used
         a = self._stack_of_values(torch.zeros(2, 2), 1, "nested")
