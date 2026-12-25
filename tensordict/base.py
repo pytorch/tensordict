@@ -1192,6 +1192,11 @@ def _apply_on_members(
     )
 
 
+# the ids of the code of the ops below that are not in place: they only read
+# the leaves that they list (see _raise_if_inplace_call)
+_READING_OPS = set()
+
+
 def _maybe_broadcast_other(
     op: str, n_other: int = 1, keywords: tuple = ()
 ) -> Callable[[Callable], Callable]:
@@ -1222,6 +1227,8 @@ def _maybe_broadcast_other(
 
     def wrap_func(func):
         names = None
+        if not inplace:
+            _READING_OPS.add(id(func.__code__))
 
         def by_keyword(n, kwargs):
             # The names of the tensordict operands passed by keyword after the
@@ -4074,11 +4081,14 @@ def _raise_if_inplace_call(cached: TensorDictBase | None = None) -> None:
     nothing.
 
     ``cached`` is a locked tensordict that returns such a list from its cache
-    (#4118). It counts only if the method changes it: an operand is only read.
+    (#4118). It counts only if the method changes it: an operand is only read,
+    and ``_update_plan`` checks the leaves that it pairs.
     """
     running = getattr(_ON_COPIES_CALL, "running", False)
-    # skip the frame of the cache that returns the list
-    frame = sys._getframe(1 if cached is None else 2)
+    frame = sys._getframe(1)
+    if cached is not None:
+        # skip the frame of the cache that returns the list
+        frame = frame.f_back
     while frame is not None:
         code = frame.f_code
         if code is _CACHE_WHILE_LOCKED_CODE:
@@ -4091,10 +4101,43 @@ def _raise_if_inplace_call(cached: TensorDictBase | None = None) -> None:
             or code is _UPDATE_INPLACE_CODE
             or code is _UPDATE_PLAN_CODE
         ):
-            if cached is not None and frame.f_locals["self"] is not cached:
+            if cached is not None and (
+                code is _UPDATE_PLAN_CODE or frame.f_locals["self"] is not cached
+            ):
                 return
             raise _NestedReadsCopies
+        elif cached is not None and id(code) in _READING_OPS:
+            return
         frame = frame.f_back
+
+
+def _writes_cached_copies(td: TensorDictBase, keys: list, written: list) -> bool:
+    """Whether a leaf of the locked ``td`` under a key of ``written`` is a copy of an entry of a nested file (#4118).
+
+    ``keys`` is the ``_KeysWithCopies`` that ``td._items_list(True, True)``
+    returns from the cache.
+    """
+    if getattr(_ON_COPIES_CALL, "running", False):
+        return False
+    if keys.copies is None:
+        # the leaves of one container share their path
+        paths = {key[:-1] for key in keys if type(key) is tuple}
+        paths = {path for path in paths if _is_in_file(td, path)}
+        keys.copies = frozenset(
+            key for key in keys if type(key) is tuple and key[:-1] in paths
+        )
+    return not keys.copies.isdisjoint(written)
+
+
+def _is_in_file(td: TensorDictBase, path: tuple[str, ...]) -> bool:
+    """Whether ``path``, as ``_items_list`` gives it, leads into a nested tensordict that reads copies, such as a file."""
+    for part in path:
+        members = td._members_as_lists()
+        td = td._get_str(part, None) if members is None else members[int(part)]
+        td = _unwrap_params(td)
+        if td._reads_return_copies and td._members_as_lists() is None:
+            return True
+    return False
 
 
 def _write_back_inplace(method: Callable) -> Callable:
@@ -8584,6 +8627,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         other_val = [source[key] for key in new_keys]
         if not new_keys:
             return None
+        if type(keys) is not list and _writes_cached_copies(self, keys, new_keys):
+            raise _NestedReadsCopies
         if len(other_val) != len(vals):
             vals = dict(zip(keys, vals))
             vals = [vals[k] for k in new_keys]

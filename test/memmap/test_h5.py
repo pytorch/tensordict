@@ -3288,6 +3288,57 @@ def test_inplace_methods_grad_operand_nested_file(tmp_path, locked):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("closed", [False, True])
+@pytest.mark.parametrize("deep", [False, True])
+def test_update_without_values_for_nested_file(tmp_path, closed, deep):
+    # #4118: update_ and copy_ of a locked tensordict don't access the h5 file
+    # that it holds if the input has nothing for it. A read-only file would
+    # warn, and a closed one would raise.
+    n = TensorDict(x=torch.zeros(3), batch_size=[3])
+    PersistentTensorDict.from_dict(n, filename=tmp_path / "file.h5").close()
+    file = PersistentTensorDict.from_h5(tmp_path / "file.h5")
+    entry = TensorDict(f=file, z=torch.zeros(3), batch_size=[3]) if deep else file
+    stack = lazy_stack([n.clone(), n.clone()], 1)
+    data = TensorDict(x=torch.zeros(3), n=entry, s=stack, batch_size=[3]).lock_()
+    data + 1
+    if closed:
+        file.close()
+    ones = TensorDict(x=torch.ones(3), batch_size=[3])
+    for i, call in enumerate(
+        (
+            lambda v: data.update_({"x": v["x"]}),
+            lambda v: data.update_(v),
+            lambda v: data.copy_(v),
+            # an entry of a lazy stack in memory, and one that data lacks
+            lambda v: data.update_(v.clone().set("s", lazy_stack([v, v], 1))),
+            lambda v: data.update_(v.clone().set("n", {"y": v["x"]})),
+        ),
+        1,
+    ):
+        assert call(ones * i) is data
+        assert (data["x"] == i).all()
+    assert (data["s", "x"] == 4).all()
+    if deep:
+        data.update_({"n": {"z": torch.ones(3)}})
+        assert (data["n", "z"] == 1).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_compiled_update_without_values_for_nested_file(tmp_path):
+    # #4118: also in compiled code, which can't trace the access to the file
+    n = TensorDict(x=torch.zeros(3), batch_size=[3])
+    file = PersistentTensorDict.from_dict(n, filename=tmp_path / "file.h5")
+    data = TensorDict(x=torch.zeros(3), n=file, batch_size=[3]).lock_()
+    data + 1
+    update = torch.compile(lambda td, x: td.update_({"x": x}), backend="eager")
+    for i in range(1, 3):
+        update(data, torch.full((3,), float(i)))
+        assert (data["x"] == i).all()
+    assert (file["x"] == 0).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 @pytest.mark.parametrize("idx", [1, slice(1, 3), (slice(1, 3), 0)])
 def test_sub_td_inplace_methods_tensor_write_nested_file(tmp_path, idx):
     # #3049: through a sub-tensordict, the in-place math with a tensor operand

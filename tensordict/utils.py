@@ -1076,6 +1076,13 @@ def _make_cache_key(args, kwargs):
             return None
 
 
+class _KeysWithCopies(list):
+    """The keys of a cached ``_items_list`` in which some leaves are copies of the entries of a nested file."""
+
+    # the keys of these copies, once _writes_cached_copies in base.py needs them
+    copies = None
+
+
 def _cache_while_locked(fun):
     """A cache for TensorDictBase subclasses.
 
@@ -1131,6 +1138,8 @@ def _cache_while_locked(fun):
                     # these write back what an in-place method changes
                     and not _self._reads_return_copies
                 ):
+                    if type(out) is tuple:
+                        out = _KeysWithCopies(out[0]), out[1]
                     cache.setdefault("with_copies", {})[key] = copies[0], out
                 else:
                     cache[key] = out
