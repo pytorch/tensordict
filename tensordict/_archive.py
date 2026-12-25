@@ -724,6 +724,17 @@ class _ArchiveReader:
         nested-tensor view is returned, mirroring
         :meth:`~tensordict.MemoryMappedTensor.from_filename`.
         """
+        if (
+            isinstance(shape, torch.Tensor)
+            and name not in self.entries
+            and not shape.prod(-1).any()
+        ):
+            # a nested tensor without values has no entry (#4134)
+            return torch._nested_view_from_buffer(
+                torch.empty(0, dtype=dtype, device="cpu"),
+                shape,
+                *torch._nested_compute_contiguous_strides_offsets(shape),
+            )
         flat = self.flat_view(name, dtype)
         if isinstance(shape, torch.Tensor):
             if self.writable:
@@ -840,6 +851,30 @@ def _file_size(path) -> int | None:
     except (OSError, ValueError):
         # path.exists() raises or returns False, as it does for these errors
         return os.stat(path).st_size if path.exists() else None
+
+
+def _empty_nested_sizes(path, shape: torch.Size) -> torch.Tensor | None:
+    """Returns the shapes of the elements of a nested tensor without values.
+
+    ``path`` is the file that holds them, and ``shape`` their shape. Returns
+    ``None`` if the tensor has values, or if the file does not tell.
+    """
+    nbytes = 8 * shape.numel()
+    data = b""
+    if nbytes:
+        try:
+            with path.open("rb") as f:
+                data = f.read(nbytes)
+        except Exception:
+            # no file, or one that cannot be read
+            return None
+        if len(data) < nbytes:
+            return None
+    sizes = np.frombuffer(data, dtype=np.int64).reshape(shape)
+    if (sizes.min(-1, initial=1) != 0).any():
+        return None
+    # a copy on the CPU, whatever the default device
+    return torch.tensor(sizes, device="cpu")
 
 
 def _memmap_tensor_from_path(
