@@ -3800,6 +3800,11 @@ class TestLazyStackedTensorDict:
         x = torch.tensor([1.0, 2.0])
         zero = torch.tensor(0.0)
         stack = lazy_stack([TensorDict(x=x[0]), TensorDict(x=x[1])])
+        # td has no tensors
+        for td in [TensorDict(batch_size=[2]), lazy_stack([TensorDict()] * 2)]:
+            for op in "add sub mul div pow maximum".split():
+                result = getattr(td, op)(stack, default=zero)
+                assert result["x"].equal(getattr(torch, op)(zero, x))
         result = stack.add(TensorDict(y=x, batch_size=[2]), default=zero)
         assert result["x"].equal(x)
         assert result["y"].equal(x)

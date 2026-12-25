@@ -170,7 +170,8 @@ def _pair_with_default(
         # other has no tensors
         other_val = _default_for_leaves(td, keys, vals, default, keep_batch=True)
     elif default is not None:
-        if len(new_keys) > len(keys) and isinstance(default, Tensor):
+        # without keys, the op continues in _op_without_tensors()
+        if 0 < len(keys) < len(new_keys) and isinstance(default, Tensor):
             _check_stacks_pair(td, keys, other, new_keys)
         as_dict = dict(zip(keys, vals))
         vals = [as_dict.get(key, default) for key in new_keys]
