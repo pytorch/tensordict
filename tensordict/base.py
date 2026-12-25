@@ -3451,11 +3451,15 @@ def _copy_of_entries(
                 continue
         value = td._get_str(name, NO_DEFAULT)
         if _is_nested_td(value):
-            nested = [
+            entries = [
                 source._get_str(name, NO_DEFAULT) for source in held.get(name, ())
             ]
-            nested = list(filter(_is_nested_td, nested + rows.get(name, [])))
-            value = _copy_of_entries(value, nested, None if copied else set())
+            if copied and any(isinstance(entry, Tensor) for entry in entries):
+                # a tensor for a nested tensordict: update_ raises, as in memory
+                value = value.to_tensordict()
+            else:
+                nested = list(filter(_is_nested_td, entries + rows.get(name, [])))
+                value = _copy_of_entries(value, nested, None if copied else set())
         copies[name] = value
     return TensorDict._new_unsafe(copies, batch_size=td.batch_size, device=td.device)
 
