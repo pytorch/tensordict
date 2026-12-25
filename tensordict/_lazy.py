@@ -871,6 +871,8 @@ def _collect_memory(data, memory: set, exporting: bool = False) -> None:
             _collect_memory(td, memory, exporting)
     elif is_tensorclass(data) and not is_non_tensor(data):
         _collect_memory(data._tensordict, memory, exporting)
+    elif _is_packed(type(data)):
+        _collect_memory(data.rows, memory, exporting)
     else:
         memory.add(id(data))
 
@@ -1117,7 +1119,7 @@ def _holds_plain_tensors(td) -> bool:
     td = _unwrap(td)
     if isinstance(td, LazyStackedTensorDict):
         return all(_holds_plain_tensors(member) for member in td.tensordicts)
-    return type(td) is TensorDict and all(
+    return (type(td) is TensorDict or _is_packed(type(td))) and all(
         # the type of a Buffer is Tensor too
         not isinstance(value, torch.nn.Buffer)
         if type(value) is Tensor
@@ -1246,6 +1248,8 @@ def _copy_compiled(td, recurse, uncopied):
     if getattr(type(td), "_wrapped_attr", None) is not None:
         # a TypedTensorDict
         return type(td)._wrap_td(_copy_compiled(_unwrap(td), recurse, uncopied))
+    if _is_packed(type(td)):
+        return td._with_rows(_copy_compiled(td.rows, recurse, uncopied))
     uncopied.append(td)
     return td
 

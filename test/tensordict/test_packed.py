@@ -4705,6 +4705,21 @@ class TestLazyStack:
             op(batch, lazy_stack(value))
         _assert_flat(_flat(batch), [before])
 
+    @pytest.mark.parametrize("index", [slice(1, None), slice(None, -1), slice(None)])
+    def test_write_of_its_own_memory(self, index):
+        # The value is read before the stack is written. Its samples are other
+        # objects, and hold no tensor but those of the entry
+        def sample(i):
+            return TensorDict(
+                a=Packed(TensorDict(x=torch.full((2,), i), batch_size=[2]))
+            )
+
+        stack, ids = lazy_stack([sample(i) for i in range(3)]), torch.arange(3)
+        order = [1, 2, 0][: len(ids[index])] if index.start is None else [0, 1]
+        stack[index] = lazy_stack([stack.tensordicts[i].copy() for i in order])
+        ids[index] = torch.tensor(order)
+        assert [td["a", "rows", "x"][0] for td in stack.tensordicts] == ids.tolist()
+
     def test_nested_lazy_stack_with_other_keys(self):
         # A dense copy leaves out what only some of its samples have, as without the
         # entry beside it. A write of the stack raises
@@ -5568,6 +5583,30 @@ class TestCompile:
             with pytest.raises(RuntimeError, match="numbers? of rows"):
                 call(lazy, lazy_stack([make(1, 2), make(1, 3)]))
             assert lazy[0]["a", "rows", "x"].tolist() == [10, 20, 30]
+
+    @_params(
+        {
+            "update": lambda td, other: td.update(other),
+            "setitem": lambda td, other: td.__setitem__(slice(None), other),
+        }
+    )
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("order", [[1, 2, 0], [2, 1, 0]])
+    def test_write_its_own_samples(self, op, order, nested):
+        # each sample is copied before it is written, with its entry
+        def sample(i):
+            rows = TensorDict(x=torch.full((2,), i), batch_size=[2])
+            td = TensorDict(e=torch.tensor(i), a=Packed(rows))
+            return TensorDict(n=td) if nested else td
+
+        def reorder(stack):
+            op(stack, lazy_stack([stack.tensordicts[i] for i in order]))
+
+        stack = lazy_stack([sample(i) for i in range(3)])
+        torch.compile(reorder, backend="eager", fullgraph=True)(stack)
+        for i, td in zip(order, stack.tensordicts):
+            td = td["n"] if nested else td
+            assert td["e"] == i and td["a", "rows", "x"].tolist() == [i, i]
 
     @_params(
         {
