@@ -30,7 +30,8 @@ Parameters:
 
 Raises:
 
-[**RuntimeError**](https://docs.python.org/3/builtins/exceptions.html#RuntimeError) - if the tensordict is locked.
+[**RuntimeError**](https://docs.python.org/3/builtins/exceptions.html#RuntimeError) - if the tensordict is locked, or if it is an indexed view
+ of a file and an entry on the path is a tensor or non-tensor data.
 
 Examples
 
