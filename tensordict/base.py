@@ -11701,7 +11701,11 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             ['a_norm', ('b_norm', 'c_norm')]
         """
         keys, vals = self._items_list(True, True, collapse=True)
-        if vals:
+        if any(val.is_meta for val in vals):
+            # With a tensor on meta, torch._foreach_norm runs its meta kernel
+            # and returns uninitialized memory for the other tensors.
+            vals = [_foreach("norm", [val], dtype=dtype)[0] for val in vals]
+        elif vals:
             vals = _foreach("norm", vals, dtype=dtype)
         items = dict(zip(keys, vals))
 

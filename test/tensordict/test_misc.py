@@ -563,6 +563,20 @@ class TestPointwiseOps:
         assert norm.batch_size == ()
         assert list(norm.keys(True)) == list(td.keys(True))
 
+    def test_norm_meta(self):
+        # A leaf on meta must not change the norm of the other leaves.
+        td = TensorDict(
+            a=torch.full((3,), 2.0),
+            b=TensorDict(c=torch.ones(3, device="meta")),
+            d=torch.ones(4, dtype=torch.float64),
+        )
+        norm = td.norm()
+        assert norm["a"] == torch.full((3,), 2.0).norm()
+        assert norm["d"] == 2.0
+        assert norm["b", "c"].device.type == "meta"
+        assert norm["b", "c"].shape == ()
+        assert norm.norm(dtype=torch.float64)["a"].dtype == torch.float64
+
     @pytest.mark.parametrize("keyword", [False, True])
     @pytest.mark.parametrize("lazy", [False, True])
     @pytest.mark.parametrize("inplace", [False, True])
