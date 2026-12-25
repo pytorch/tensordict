@@ -128,40 +128,43 @@ def _key_without_index(td: TensorCollection, key: NestedKey) -> tuple[str, ...]:
     return (*names, leaf)
 
 
-def _meets_lazy_stack(td: TensorCollection, path: tuple[str, ...]) -> bool:
-    """Whether ``path`` leads to or through a lazy stack in ``td``, up to where ``td`` has it.
-
-    No data of a file is read: a file cannot hold a lazy stack.
-    """
-    for name in path:
-        if type(td) is _td_base._TENSORDICT_TYPE:
-            td = td._tensordict.get(name)
-        else:
-            td = _unwrap_params(td)
-            if td._members_as_lists() is not None:
-                return True
-            if td._reads_return_copies:
-                return False
-            td = td._get_str(name, None)
-        if not _is_tensor_collection(type(td)):
-            return False
-    return (
-        type(td) is not _td_base._TENSORDICT_TYPE
-        and _unwrap_params(td)._members_as_lists() is not None
-    )
+def _meets_lazy_stack(td: TensorCollection, paths: set[tuple[str, ...]]) -> bool:
+    """Whether one of ``paths`` leads to or through a lazy stack in ``td``, up to where ``td`` has it."""
+    dense = _td_base._TENSORDICT_TYPE
+    for path in paths:
+        node = td
+        for name in (*path, None):
+            if type(node) is not dense:
+                if not _is_tensor_collection(type(node)):
+                    break
+                node = _unwrap_params(node)
+                if node._members_as_lists() is not None:
+                    return True
+                if node._reads_return_copies:
+                    # a file cannot hold a lazy stack: read none of its data
+                    break
+            if name is not None:
+                node = node._get_str(name, None)
+    return False
 
 
 def _check_stacks_pair(
-    td: TensorCollection, keys: list, other: TensorCollection, extra: list
+    td: TensorCollection, keys: dict, other: TensorCollection, new_keys: list
 ) -> None:
-    """Raises a ``RuntimeError`` if a leaf that only ``other`` lists, under ``extra``, is in a lazy stack there, or in one of ``td``.
+    """Raises a ``RuntimeError`` if a leaf that only ``other`` lists is in a lazy stack there, or in one of ``td``.
 
     Its key, such as ``("0", "a")`` next to ``"a"``, does not pair (#4164).
     """
-    for path in {key[:-1] if type(key) is tuple else () for key in extra}:
-        if _meets_lazy_stack(td, path) or _meets_lazy_stack(other, path):
+    for key in new_keys:
+        # digits sort before letters: only a key like ("0", "a") needs a closer look
+        if type(key) is tuple and min(key) < ":":
             break
     else:
+        return
+    extra = [key for key in new_keys if key not in keys]
+    # one lookup for all the leaves of a node: a module can have a name such as "0"
+    paths = {key[:-1] if type(key) is tuple else () for key in extra}
+    if not (_meets_lazy_stack(td, paths) or _meets_lazy_stack(other, paths)):
         return
     held = {_key_without_index(td, key) for key in keys}
     for key in sorted(extra, key=str):
@@ -199,8 +202,7 @@ def _pair_with_default(
             if td.is_locked and (_has_lazy_stack(td) or _has_lazy_stack(other)):
                 # the values of a lazy stack can be wrong
                 raise RuntimeError(_LOCK_ERROR)
-            extra = [key for key in new_keys if key not in as_dict]
-            _check_stacks_pair(td, keys, other, extra)
+            _check_stacks_pair(td, as_dict, other, new_keys)
         vals = [as_dict.get(key, default) for key in new_keys]
         keys = new_keys
     return keys, vals, other_val
