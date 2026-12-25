@@ -1548,7 +1548,8 @@ def _collate_tensor_collection(batch, *, collate_fn_map=None):
     # tensorclasses, unless one is a base of the others and has their fields.
     # Non-tensor data of any class stack together.
     types = {type(item) for item in batch}
-    if len(types) > 1 and not all(_pass_through_cls(cls) for cls in types):
+    mixed = len(types) > 1 and not all(_pass_through_cls(cls) for cls in types)
+    if mixed:
         tc_types = [cls for cls in types if _is_tensorclass(cls)]
         if len(tc_types) > 1 and not any(
             all(
@@ -1570,8 +1571,11 @@ def _collate_tensor_collection(batch, *, collate_fn_map=None):
                 "Cannot collate a batch of tensordicts or tensorclasses with "
                 f"different numbers of batch dims: got {sorted(batch_dims)}."
             )
-    kinds = {_is_tensorclass(cls) for cls in types if is_tensor_collection(cls)}
-    if len(kinds) > 1 and not all(_pass_through_cls(cls) for cls in types):
+    if (
+        mixed
+        and len({_is_tensorclass(cls) for cls in types if is_tensor_collection(cls)})
+        > 1
+    ):
         raise TypeError(
             "Cannot collate a batch that mixes tensorclass instances with "
             f"tensordicts: got {sorted(cls.__name__ for cls in types)}."
@@ -5160,6 +5164,13 @@ def _wrap_classmethod(td_cls, cls, func):
         res = func.__get__(td_cls)(*args, **kwargs)
         # res = func(*args, **kwargs)
         if isinstance(res, TensorDictBase):
+            if (
+                func.__name__ == "maybe_dense_stack"
+                and type(res) is LazyStackedTensorDict
+                and not all(isinstance(td, TensorDictBase) for td in res.tensordicts)
+            ):
+                # a cls cannot hold a stack of tensorclasses and tensordicts (#4179)
+                return res
             # create a new tensorclass from res and copy the metadata from self
             return cls._from_tensordict(res, rebuild=rebuild)
         return res

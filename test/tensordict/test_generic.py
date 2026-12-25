@@ -6807,6 +6807,23 @@ print("done")
                 else:
                     assert_allclose_td(item, expected)
 
+    def test_maybe_dense_stack_on_tensorclass(self):
+        # #4179: called on a tensorclass, it wrapped the lazy stack in that
+        # class, and then repr(), [0], and unbind() raised.
+        class Data(TensorClass):
+            x: torch.Tensor
+
+        data, td = Data(x=torch.ones(3)), TensorDict(x=torch.zeros(3))
+        for items in ([data, td], [td, data]):
+            out = Data.maybe_dense_stack(items)
+            assert type(out) is LazyStackedTensorDict
+            assert [type(item) for item in out.unbind(0)] == [type(i) for i in items]
+        # only tensordicts: still a Data, dense or lazy
+        for other in (td, TensorDict(x=torch.zeros(4))):
+            out = Data.maybe_dense_stack([td, other])
+            assert type(out) is Data
+            assert [type(item) for item in out.unbind(0)] == [Data, Data]
+
     @pytest.mark.parametrize("nested", [False, True])
     def test_maybe_dense_stack_warns_lost_data(self, nested):
         # #4179: next to a tensorclass, a string was lost without a warning, or
