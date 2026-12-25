@@ -1129,11 +1129,13 @@ def _sources_as_read(sources, dests, is_leaf, update_batch_size):
 
 
 def _creates_nested_path(td, key) -> bool:
-    """Whether ``td`` is a file to which ``key`` only adds groups, or a ``TensorDictParams`` over one or over a plain ``TensorDict``.
+    """Whether ``td``, or each member of a lazy stack, creates every level of ``key`` itself, and replaces nothing in a file.
 
-    These do not store the tensordict that ``set`` gives them, so a lazy stack
-    lets them create every level of ``key`` themselves (#4123).
+    Files and ``TensorDictParams`` do not store the tensordict that ``set``
+    gives them, so a lazy stack must hand them the whole key (#4123).
     """
+    if type(td) is LazyStackedTensorDict:
+        return all(_creates_nested_path(member, key) for member in td.tensordicts)
     # only a TensorDictParams has this attribute; importing the class here would
     # make create_nested on a stack of two tensorclasses 3% slower
     while "_param_td" in td.__dict__:
@@ -2531,19 +2533,17 @@ class LazyStackedTensorDict(TensorDictBase):
         # at key[0]. Any other stack replaces each level: a NonTensorStack, or a
         # stack with a view of a file, or with a file that would lose an entry.
         # There, set() keeps what the file holds.
-        if len(key) == 1 or not self._hands_nested_key_to_members(key):
+        if len(key) == 1 or not (
+            self._hands_nested_key_to_members() or _creates_nested_path(self, key)
+        ):
             return super()._create_nested_tuple(key)
         for td in self.tensordicts:
             td._create_nested_tuple(key)
 
-    def _hands_nested_key_to_members(self, key) -> bool:
+    def _hands_nested_key_to_members(self) -> bool:
         return all(
             type(td) is TensorDict
-            or (
-                type(td) is LazyStackedTensorDict
-                and td._hands_nested_key_to_members(key)
-            )
-            or _creates_nested_path(td, key)
+            or (type(td) is LazyStackedTensorDict and td._hands_nested_key_to_members())
             for td in self.tensordicts
         )
 
