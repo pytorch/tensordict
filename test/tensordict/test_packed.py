@@ -2431,7 +2431,9 @@ class TestRefusedWrites:
         assert batch["mass"].tolist() == [0, 1, 1, 0, 0, 0]
 
     @pytest.mark.parametrize("lazy_value", [False, True])
-    @pytest.mark.parametrize("form", ["dense", "lazy", "lazy_of_lazy"])
+    @pytest.mark.parametrize(
+        "form", ["dense", "index_tensor", "mask", "lazy", "lazy_of_lazy"]
+    )
     @pytest.mark.parametrize("name", _WRITE_NAMES)
     def test_sub_tensordict_writes(self, name, form, lazy_value):
         # A write of a view reaches the rows too, or changes nothing
@@ -2446,13 +2448,16 @@ class TestRefusedWrites:
             if not fits:  # the bonds come after the cell and the atoms
                 bonds = value["bonds"].rows
                 value["bonds"] = Packed(bonds, counts=[[len(bonds), 0], [0, 0]])
-            td = batch
-            if form != "dense":
+            td, index = batch, slice(1, 3)
+            if form.startswith("lazy"):
                 rows = [lazy_stack(list(row)) if "of" in form else row for row in batch]
                 td = lazy_stack(rows)
+            elif form != "dense":
+                index = torch.tensor([1, 2] if form == "index_tensor" else [0, 1, 1])
+                index = index if form == "index_tensor" else index.bool()
             if lazy_value:
                 value = lazy_stack(list(value.unbind(1)), 1)
-            view = td._get_sub_tensordict(slice(1, 3))
+            view = td._get_sub_tensordict(index)
             if works and fits:
                 _writes_of(view, value)[name]()
                 _assert_flat(_flat(td.contiguous()), want)
@@ -4110,11 +4115,18 @@ class TestSaveLoad:
             with pytest.raises(RuntimeError, match="can't be loaded in place"):
                 out.load_memmap_(tmp_path / name)
 
-    def test_load_of_a_save_that_stopped(self, tmp_path):
-        old, new = (Packed(_atoms(sum(c)), counts=c) for c in ([1, 2], [2, 3]))
+    @_params(
+        {
+            "tensors": _atoms,
+            "string": lambda n: TensorDict(s="text", batch_size=[n]),
+            "no_fields": lambda n: TensorDict(batch_size=[n]),
+        }
+    )
+    def test_load_of_a_save_that_stopped(self, op, tmp_path):
+        old, new = (Packed(op(sum(c)), counts=c) for c in ([1, 2], [2, 3]))
         batch = TensorDict(a=old, batch_size=[2]).memmap(tmp_path)
         new.rows.memmap(tmp_path / "a" / "rows")  # but not the counts
-        other = TensorDict(a=Packed(_atoms(3), counts=[2, 1]), batch_size=[2])
+        other = TensorDict(a=Packed(op(3), counts=[2, 1]), batch_size=[2])
         for load in (
             batch.memmap_refresh_,
             lambda: other.load_memmap_(tmp_path),
@@ -4124,7 +4136,40 @@ class TestSaveLoad:
                 load()
         for td, counts in ((batch, [1, 2]), (other, [2, 1])):
             assert td["a"].counts.tolist() == counts
-            assert td["a"].rows.pos.shape == old.rows.pos.shape
+            assert td["a"].rows.batch_size == (3,)
+            assert all(x.shape[0] == 3 for x in td["a"].rows.values(True, True))
+
+    @pytest.mark.parametrize("old", [(3, 5), (3,)], ids=str)
+    @pytest.mark.parametrize("cls", [TensorDict, _CheckedRows])
+    def test_load_of_rows_with_other_dims(self, cls, old, tmp_path):
+        def make(shape):
+            rows = cls(x=torch.ones(shape), batch_size=shape)
+            return TensorDict(a=Packed(rows, counts=[1, 2]), batch_size=[2])
+
+        saved = make((3, 2)).memmap(tmp_path)
+        out = make(old).load_memmap_(tmp_path)
+        assert out["a"].rows.batch_size == (3, 2)
+        assert tensordict.assert_close(out, saved)
+
+    @pytest.mark.parametrize("cls", [TensorDict, _CheckedRows, TensorDictParams])
+    def test_load_reuses_the_rows(self, cls, tmp_path):
+        # as it reuses a nested tensordict
+        def make(x):
+            rows = TensorDict(x=x, batch_size=[3])
+            if cls is not TensorDict:
+                rows = (
+                    cls(rows) if cls is TensorDictParams else cls.from_tensordict(rows)
+                )
+            return TensorDict(a=Packed(rows, counts=[1, 2]), batch_size=[2])
+
+        path = tmp_path / "td.tdz"
+        make(torch.arange(3.0)).save(path)
+        out = make(torch.zeros(3))
+        rows = out["a"].rows
+        out.load_memmap_(path)
+        x = rows.get("x")
+        assert out["a"].rows is rows and x.tolist() == [0, 1, 2]
+        assert isinstance(x, torch.nn.Parameter) is (cls is TensorDictParams)
 
     @pytest.mark.parametrize("dim", [0, 1])
     @pytest.mark.parametrize("nested", [False, True])
@@ -5487,15 +5532,42 @@ class TestRows:
             "setitem": lambda file, value: operator.setitem(file, slice(None), value),
         }
     )
-    def test_write_into_h5(self, op, tmp_path):
-        value = TensorDict(x=torch.ones(2), batch_size=[2])
-        file = PersistentTensorDict.from_dict(value * 0, filename=tmp_path / "td.h5")
+    @pytest.mark.parametrize("form", ["file", "nested", "member", "view"])
+    def test_write_into_h5(self, op, form, tmp_path):
+        old = TensorDict(x=torch.zeros(2), batch_size=[2])
+        file = PersistentTensorDict.from_dict(old, filename=tmp_path / "td.h5")
+        value = old + 1
         value["a"] = Packed(_atoms(3), counts=[1, 2])
+        td, keys = file, ["x"]
+        if form == "nested":
+            td = TensorDict(x=torch.zeros(2), f=file, batch_size=[2])
+            value = TensorDict(x=torch.ones(2), f=value, batch_size=[2])
+            keys = ["x", ("f", "x")]
+        elif form == "member":
+            td, value = lazy_stack([file, old]), torch.stack([value, value])
+        elif form == "view":
+            td = file._get_sub_tensordict(slice(None))
+        with pytest.raises(NotImplementedError):
+            op(td, value)
+        assert set(file.keys()) == {"x"}
+        assert not any(x.any() for x in td.values(True, True))
+        td.update(value, inplace=True, keys_to_update=keys)
+        assert all(x.all() for x in td.values(True, True))
+
+    @pytest.mark.skipif(not _has_h5py, reason="h5py not found")
+    def test_entry_as_the_value_for_h5(self, tmp_path):
+        # one row per element fits the batch size, but the file cannot hold the counts
+        value = Packed(_atoms(2), counts=[1, 1])
+        file = PersistentTensorDict(
+            filename=tmp_path / "td.h5", mode="w", batch_size=[2]
+        )
         with pytest.raises(NotImplementedError, match="a file or a store"):
-            op(file, value)
-        assert set(file.keys()) == {"x"} and not file["x"].any()
-        file.update(value, inplace=True, keys_to_update=["x"])
-        assert file["x"].all()
+            file.update(value)
+        assert not list(file.keys())
+        # it can replace a nested file
+        td = TensorDict(f=file, batch_size=[2])
+        td.update({"f": value})
+        assert td["f"].counts.tolist() == [1, 1]
 
     @pytest.mark.skipif(not _has_h5py, reason="h5py not found")
     def test_h5(self, tmp_path):
