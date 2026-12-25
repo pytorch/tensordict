@@ -653,6 +653,8 @@ class _H5Backend(_PersistentBackend):
     def write_at(self, node, idx, value) -> None:
         if type(value) is np.ndarray and value.size == 0:
             self._check_empty_fits(node, idx, value)
+        elif isinstance(value, str):
+            self._check_str_fits(node, idx, value)
         try:
             node[idx] = value
         except TypeError as err:
@@ -796,6 +798,82 @@ class _H5Backend(_PersistentBackend):
             )
         ):
             raise TypeError(f"Can't broadcast {value.shape} -> {target}")
+
+    @staticmethod
+    def _check_str_fits(node, idx, value) -> None:
+        """Raises if ``value`` is longer than the fixed length of the strings in ``node``.
+
+        numpy, which converts it for h5py, cuts such a string without an error
+        (#4120). What an entry of any length would drop, such as the NUL
+        characters at the end, does not count. A write that h5py refuses for
+        another reason, or that selects nothing, goes to h5py as before.
+        """
+        # perf: node.dtype takes h5py's lock once more
+        dtype = getattr(node.id, "dtype", None)
+        if dtype is None:
+            # a group
+            return
+        text = value.rstrip("\0")
+        if dtype.kind == "S":
+            size, unit = dtype.itemsize, "bytes"
+            length = len(text if text.isascii() else text.encode(errors="replace"))
+            if length < size:
+                return
+            import h5py
+
+            # the bytes that tensordict wrote have no padding
+            if not h5py.check_opaque_dtype(dtype):
+                padding = node.id.get_type().get_strpad()
+                if padding != h5py.h5t.STR_NULLPAD:
+                    # HDF5 ends the string at its first NUL character
+                    text = text.partition("\0")[0]
+                if padding == h5py.h5t.STR_NULLTERM:
+                    # as in C, HDF5 keeps the last byte for a NUL character
+                    size -= 1
+                elif padding == h5py.h5t.STR_SPACEPAD:
+                    text = text.rstrip(" ")
+                length = len(text.encode(errors="replace"))
+            if length > size:
+                # raises as h5py does for a string that it cannot encode
+                encoding = h5py.check_string_dtype(dtype).encoding
+                value.encode(encoding if type(value) is str else "ascii")
+        elif dtype.kind == "U":
+            size, unit = dtype.itemsize // 4, "characters"
+            length = len(text)
+        else:
+            return
+        if length <= size:
+            return
+        try:
+            # HDF5 cannot convert a number to a string: this writes nothing,
+            # but raises an OSError if h5py accepts the index
+            node[idx] = np.zeros((), dtype=np.int8)
+        except OSError:
+            if node.file.mode == "r":
+                return
+            try:
+                # an array without data: the selection can be larger than memory
+                empty = np.broadcast_to(np.empty((), dtype=bool), node.shape)
+                selected = empty[idx].size
+            except Exception:
+                selected = 0
+            if not selected:
+                # h5py knows more indices than numpy, and reads False as 0
+                try:
+                    selected = node[idx].size
+                except Exception:
+                    # the write itself raises it
+                    return
+            if selected:
+                raise ValueError(
+                    f"Cannot write a string of {length} {unit} in place into "
+                    f"{node.name!r}, which holds strings of at most {size} {unit}. "
+                    "To store it, replace the whole entry with set(key, value). "
+                    "For a column, value must hold all rows."
+                ) from None
+        except Exception:
+            # the write itself raises it
+            pass
 
     def write_masked(self, node, mask, value) -> None:
         node[mask] = value
