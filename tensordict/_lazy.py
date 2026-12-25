@@ -1090,8 +1090,13 @@ def _reads_no_written_row(sources, dests, own_keys: bool) -> bool:
         # the write does not read a row that is its own source
         return False
     keyed, others = (dests, sources) if own_keys else (sources, dests)
-    entries, other = keyed[0]._tensordict.items(), others[0]._tensordict
-    key = next((k for k, v in entries if k in other and type(v) is Tensor), None)
+    other = others[0]._tensordict
+    # not next() of a generator: on torch 2.11, that reads the first entry of other
+    for key, value in keyed[0]._tensordict.items():
+        if key in other and type(value) is Tensor:
+            break
+    else:
+        return False
     tensors = []
     for rows in (keyed, others):
         tensors.append([td._tensordict.get(key) for td in rows])
