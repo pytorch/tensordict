@@ -911,6 +911,38 @@ class _H5Backend(_PersistentBackend):
                     "TensorDict saved with memmap."
                 )
 
+    @staticmethod
+    def _create_dataset(file, key, value, kwargs):
+        try:
+            return file.create_dataset(key, data=value, **kwargs)
+        except TypeError as err:
+            # h5py refuses these options for a dataset without dims (#4119)
+            if not str(err).startswith("Scalar datasets"):
+                raise
+        refused = (
+            "chunks",
+            "compression",
+            "compression_opts",
+            "shuffle",
+            "fletcher32",
+            "scaleoffset",
+            "maxshape",
+        )
+        kwargs = {name: kwargs[name] for name in kwargs if name not in refused}
+        # name it last: a value that does not fit the other options leaves no
+        # entry, and an old one stays. HDF5 cannot link it across files: make it
+        # in the group of the entry, which can lie behind an external link
+        parent, _, name = key.rpartition("/")
+        if parent:
+            file, key = file.require_group(parent), name
+        node = file.create_dataset(None, data=value, **kwargs)
+        try:
+            file[key] = node
+        except OSError as err:
+            # create_dataset raises a ValueError for a name that is taken
+            raise ValueError(str(err)) from err
+        return node
+
     def try_create_dataset(
         self, file, key, value, kwargs, *, replaced: bool = False
     ) -> bool:
@@ -918,7 +950,7 @@ class _H5Backend(_PersistentBackend):
         if isinstance(value, _NonTensorStackArray):
             value, stack_shape = value.array, value.shape
         try:
-            node = file.create_dataset(key, data=value, **kwargs)
+            node = self._create_dataset(file, key, value, kwargs)
             if isinstance(value, str):
                 # marks the strings that tensordict wrote, to read them as str
                 node.attrs[_H5_STR_ATTR] = True
@@ -941,7 +973,7 @@ class _H5Backend(_PersistentBackend):
                 # failed to write its data, this says that the name exists too:
                 # the caller deletes it, and the next call raises the error
                 try:
-                    file.create_dataset(key, data=value, **kwargs)
+                    self._create_dataset(file, key, value, kwargs)
                 except ValueError as again:
                     if "name already exists" in str(again):
                         return False
@@ -949,7 +981,7 @@ class _H5Backend(_PersistentBackend):
             raise
 
     def copy_dataset(self, dest_file, key, src_node, kwargs) -> None:
-        node = dest_file.create_dataset(key, data=src_node, **kwargs)
+        node = self._create_dataset(dest_file, key, src_node, kwargs)
         for attr in (_H5_STR_ATTR, _STACK_ATTR, _H5_LENGTHS_ATTR):
             if attr in src_node.attrs:
                 node.attrs[attr] = src_node.attrs[attr]
