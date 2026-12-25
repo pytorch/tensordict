@@ -361,7 +361,6 @@ def _all_of_type(values, ndim, *types) -> bool:
 def _plain_strings(values, ndim):
     """The ``ndim``-deep nested list ``values``, with the text of a ``str`` subclass as a plain ``str``."""
     if isinstance(values, str):
-        # not str(values): an enum member and other classes give another text
         return str.__str__(values)
     if ndim:
         return [_plain_strings(value, ndim - 1) for value in values]
@@ -835,6 +834,8 @@ class _H5Backend(_PersistentBackend):
 
     def check_storable(self, value) -> None:
         if isinstance(value, str):
+            # a subclass can override encode(): check the text to be written
+            value = str.__str__(value)
             # h5py raises only after it created the dataset
             value.encode()
             if "\x00" in value:
@@ -849,6 +850,10 @@ class _H5Backend(_PersistentBackend):
         stack_shape = None
         if isinstance(value, _NonTensorStackArray):
             value, stack_shape = value.array, value.shape
+        elif isinstance(value, str):
+            # #4132: h5py cannot store a subclass, such as np.str_. Not str(value):
+            # an enum member and other classes give another text
+            value = str.__str__(value)
         try:
             node = file.create_dataset(key, data=value, **kwargs)
             if isinstance(value, str):
@@ -990,8 +995,7 @@ class _H5Backend(_PersistentBackend):
 
     def encode_non_tensor(self, value):
         if isinstance(value, str):
-            # #4132: h5py cannot store a subclass, such as np.str_
-            return _plain_strings(value, 0)
+            return value
         import h5py
 
         out = np.array(value)

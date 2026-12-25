@@ -61,6 +61,17 @@ class _Split(str, enum.Enum):
     TEST = "test"
 
 
+class _Level(str, enum.Enum):
+    LOW = "low"
+    HIGH = "high"
+
+    def __int__(self):
+        return ["low", "high"].index(self.value)
+
+    def __float__(self):
+        return float(int(self))
+
+
 class _LyingStr(str):
     def __str__(self):
         return "lie"
@@ -1642,6 +1653,26 @@ class TestH5Serialization:
         with pytest.raises(error):
             getattr(h5td, write)("k", value)
         assert h5td.get("k").tolist() == ["x", "y"]
+        h5td.close()
+
+    # #4132: over a number entry, h5py asks the object for its number
+    @pytest.mark.parametrize(
+        "write, rows",
+        [
+            (lambda td, value: td.__setitem__("k", value), [1, 1]),
+            (lambda td, value: td.set_("k", value), [1, 1]),
+            (lambda td, value: td.update({"k": value}, inplace=True), [1, 1]),
+            (lambda td, value: td.set_at_("k", value, 0), [1, 0]),
+            (lambda td, value: td.__setitem__(0, TensorDict(k=value)), [1, 0]),
+        ],
+        ids=["setitem", "set_", "update_inplace", "set_at_", "setitem_index"],
+    )
+    @pytest.mark.parametrize("dtype", [torch.int64, torch.float32], ids=str)
+    def test_h5_set_str_subclass_over_numbers(self, tmp_path, dtype, write, rows):
+        td = TensorDict(k=torch.zeros(2, dtype=dtype), batch_size=[2])
+        h5td = td.to_h5(tmp_path / "file.h5")
+        write(h5td, _Level.HIGH)
+        assert h5td["k"].tolist() == rows
         h5td.close()
 
     # #4090: HDF5 ends a path at its first NUL character, so these writes
