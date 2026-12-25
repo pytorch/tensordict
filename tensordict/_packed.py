@@ -1658,10 +1658,17 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             and base._holds_packed(value, keys_to_update)
         ):
             raise NotImplementedError(_NO_PACKED_VIEW)  # a view of a view
+        is_stack = base._unwrap(td)._members_as_lists() is not None
+        if (
+            not (broadcasts or is_stack)  # update_ compares the shapes first
+            and base._unwrap(td)._reads_return_copies
+            and base._holds_packed(value, keys_to_update)
+        ):
+            base._refuse_packed(value, "A write into a file or a store")
         if keys_to_update is not None:
             keys_to_update = [_unravel_key_to_tuple(key) for key in keys_to_update]
         # update_ would split the rows of a plain tensordict among the members
-        splits = broadcasts and base._unwrap(td)._members_as_lists() is not None
+        splits = broadcasts and is_stack
         for old, new, at, keys in Packed._pairs(
             td, value, keys_to_update, index, broadcasts
         ):

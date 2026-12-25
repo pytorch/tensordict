@@ -5479,6 +5479,25 @@ class TestRows:
             assert found[0] == found[1]
 
     @pytest.mark.skipif(not _has_h5py, reason="h5py not found")
+    @_params(
+        {
+            "update": lambda file, value: file.update(value),
+            "update_inplace": lambda file, value: file.update(value, inplace=True),
+            "update_at_": lambda file, value: file.update_at_(value, slice(None)),
+            "setitem": lambda file, value: operator.setitem(file, slice(None), value),
+        }
+    )
+    def test_write_into_h5(self, op, tmp_path):
+        value = TensorDict(x=torch.ones(2), batch_size=[2])
+        file = PersistentTensorDict.from_dict(value * 0, filename=tmp_path / "td.h5")
+        value["a"] = Packed(_atoms(3), counts=[1, 2])
+        with pytest.raises(NotImplementedError, match="a file or a store"):
+            op(file, value)
+        assert set(file.keys()) == {"x"} and not file["x"].any()
+        file.update(value, inplace=True, keys_to_update=["x"])
+        assert file["x"].all()
+
+    @pytest.mark.skipif(not _has_h5py, reason="h5py not found")
     def test_h5(self, tmp_path):
         # In-place operations would write into copies of the rows
         rows = TensorDict(x=torch.arange(9), batch_size=[9])
