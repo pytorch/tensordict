@@ -10975,6 +10975,15 @@ class TestShadow:
         run.batch_size = torch.Size([3])
         run._tensordict.batch_size = []
         TensorDict(run=run, batch_size=[3])
+        # also where the field reads as a tensor
+        run = self._batch_size_field(tensor_only=True, field=[3])
+        for _ in range(2):
+            run = TensorDict(run=run, batch_size=[3])["run"]
+            assert isinstance(run.batch_size, torch.Tensor)
+            assert run.batch_size.tolist() == [3]
+        # a value that is no batch size does not come from tensordict
+        torch.utils._pytree.tree_map(functools.partial(setattr, run, "batch_size"), [7])
+        assert run.batch_size.tolist() == 7
         # the other names are not overwritten, and neither are other classes
         for name in ("device", "other"):
             td = TensorDict(run=self._batch_size_field(name=name), batch_size=[3])

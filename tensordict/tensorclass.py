@@ -4198,28 +4198,33 @@ def _setattr(self, key: str, value: Any) -> None:
         )
 
 
+def _holds_sizes(field: Any, sizes: tuple | list) -> bool:
+    """Whether ``field``, such as a ``torch.Size``, a list, or a tensor, holds the numbers ``sizes``."""
+    try:
+        return len(field) == len(sizes) and torch.Size(field) == torch.Size(sizes)
+    except Exception:
+        # not a list of sizes, or a tensor whose values cannot be read
+        return False
+
+
 def _warn_batch_size_lost(setattr_fn: Callable) -> Callable:
-    """The ``__setattr__`` of a class with a field ``batch_size``: warns before tensordict, and not the user, writes the field (#4138)."""
+    """The ``__setattr__`` of a class with a field ``batch_size``: warns before tensordict, and not the user, overwrites the field (#4138)."""
 
     def __setattr__(self, key: str, value: Any) -> None:
         if (
             key == "batch_size"
             and not is_compiling()
+            and isinstance(value, (tuple, list))
             and sys._getframe(1).f_code.co_filename.startswith(_LIBRARY_DIRS)
+            and not _holds_sizes(self.batch_size, value)
         ):
-            old = self.batch_size
-            if not (
-                isinstance(old, (tuple, list))
-                and all(type(size) is int for size in old)
-                and tuple(old) == tuple(value)
-            ):
-                warnings.warn(
-                    f"The tensordict that stores this {type(self).__name__} writes "
-                    "its batch size into the field 'batch_size', whose value is "
-                    "lost. Give the field another name.",
-                    UserWarning,
-                    stacklevel=_user_stacklevel(),
-                )
+            warnings.warn(
+                f"The tensordict that stores this {type(self).__name__} writes "
+                "its batch size into the field 'batch_size', whose value is "
+                "lost. Give the field another name.",
+                UserWarning,
+                stacklevel=_user_stacklevel(),
+            )
         setattr_fn(self, key, value)
 
     return __setattr__
