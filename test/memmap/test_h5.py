@@ -4193,6 +4193,21 @@ def test_pickle_nested_loads_after_close(tmp_path, mode):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_close_nested_closes_file(tmp_path):
+    # #4136: a nested tensordict holds an h5py.Group, which has no close()
+    path = tmp_path / "x.h5"
+    TensorDict(train=dict(x=torch.ones(2))).to_h5(path).close()
+    file = PersistentTensorDict.from_h5(path)
+    train = file["train"]
+    train.close()
+    assert not file.file
+    # closing again, from either tensordict, is a no-op
+    train.close()
+    file.close()
+    PersistentTensorDict.from_h5(path, mode="r+").close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_pickle_nested_loads_moved_group(tmp_path):
     # #3678: a cached nested tensordict follows its group when the group is
     # moved in the file. The copy holds that group, as before pickling, and
