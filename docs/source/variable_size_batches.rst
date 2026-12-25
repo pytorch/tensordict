@@ -441,7 +441,9 @@ Limits of packed entries
   (:ref:`cookbook-packed-samples`). For samples with different keys, use
   :func:`~tensordict.lazy_stack`.
 - A lazy stack of samples with packed entries works sample by sample. To read
-  such an entry for all of them, call ``contiguous()`` first.
+  such an entry for all of them, call ``contiguous()`` first. A batch that is no
+  lazy stack does the same with the value of a write, or with an operand: so all
+  of its fields must stack. The rows themselves cannot be a lazy stack.
 - A write cannot change the number of rows of a sample. Replace the whole
   entry, as in :ref:`packed-entries`.
 - Arithmetic on the batch acts on every field of the rows, atom numbers

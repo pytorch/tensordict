@@ -3367,7 +3367,7 @@ class TensorDict(TensorDictBase):
                 value = leaves
             elif _is_packed(type(value)):
                 # raises for a file that was put into the rows
-                value._check_in_memory(value.rows)
+                value._check_rows(value.rows)
             source[key] = value
         return self._new_unsafe(
             source=source,
@@ -4054,11 +4054,23 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
             # the key must be a string by now. Let's check if it is present
             if firstkey in keys:
                 target_class = self.entry_class(firstkey)
-                if _is_tensor_collection(target_class) and not (
-                    # a Packed entry is written at the index, as a tensor is
-                    _td_base._PACKED is not None
+                is_nested = _is_tensor_collection(target_class)
+                if (
+                    is_nested
+                    and _td_base._PACKED is not None
                     and _packed_above(_view_root(self), (firstkey, "rows"))
                 ):
+                    # a Packed entry is written at the index, as a tensor is
+                    is_nested = False
+                    if keys_to_update is not None:
+                        value = _select_entry(
+                            key,
+                            value,
+                            [_unravel_key_to_tuple(k) for k in keys_to_update],
+                        )
+                        if value is None:
+                            continue
+                if is_nested:
                     source = self._source
                     target = None
                     if isinstance(source, _SubTensorDict):

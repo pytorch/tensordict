@@ -126,6 +126,14 @@ class Residues(TensorClass):
     charge: Tensor  # [*batch]
 
 
+class Checked(TensorClass):
+    atoms: Packed
+    energy: Tensor  # [*batch]
+
+    def __post_init__(self):
+        assert self.atoms.batch_size == self.batch_size
+
+
 class Protein(TensorClass):
     residues: Packed[Residues]
     energy: Tensor  # [*batch]
@@ -2397,6 +2405,49 @@ class TestRefusedWrites:
                 td.update_(value, keys_to_update=keys)
         _assert_flat(_flat(td["n"].contiguous()), [want])
 
+    @pytest.mark.parametrize("dim", [0, 1])
+    @pytest.mark.parametrize("keys", [None, ["n"]], ids=str)
+    def test_strings_in_a_nested_lazy_stack(self, keys, dim):
+        # They are written after the tensors, and must not raise then
+        def make(value, dim=None):
+            rows = TensorDict(x=torch.full((8,), value), batch_size=[8])
+            rows["tag"] = NonTensorData(f"rows{value}", batch_size=[8])
+            n = TensorDict(p=Packed(rows, counts=[[1, 0, 2], [3, 1, 1]]), s=f"s{value}")
+            n.batch_size = [2, 3]
+            if dim is not None:
+                n = lazy_stack(list(n.unbind(dim)), dim)
+            return TensorDict(n=n, y=torch.full((2, 3), value), batch_size=[2, 3])
+
+        td = make(0.0, dim)
+        td.update_(make(1.0), keys_to_update=keys)
+        assert td["y"].unique().tolist() == [1.0 if keys is None else 0.0]
+        for member in td["n"].tensordicts:
+            rows = member["p"].rows
+            assert (rows["x"] == 1).all() and member["s"] == "s1.0"
+            assert rows.get("tag").tolist() in ("rows1.0", ["rows1.0"] * len(rows))
+
+    @_params(
+        {
+            "add": lambda td, other: td + other,
+            "add_": lambda td, other: td.add_(other),
+            "maximum": lambda td, other: td.maximum(other),
+            "copy_": lambda td, other: td.copy_(other),
+            "update_": lambda td, other: td.update_(other),
+        }
+    )
+    def test_beside_lazy_stacks_along_other_dims(self, op):
+        batch = _batch(_samples("tensordict"), (2, 3)).select("energy", "atoms")
+        batch = batch.apply(lambda x: x.double())
+
+        def make(batch, dim):
+            n = TensorDict(x=batch["energy"].clone(), batch_size=[2, 3])
+            n = lazy_stack(list(n.unbind(dim)), dim)
+            return TensorDict(n=n, batch=batch.clone(), batch_size=[2, 3])
+
+        got = op(make(batch, 0), make(batch * 3, 1)).contiguous()
+        _assert_flat(_flat(got["batch"]), [_flat(op(batch.clone(), batch * 3))])
+        assert got["n", "x"].equal(got["batch", "energy"])
+
     def test_load_into_a_lazy_stack(self, tmp_path):
         self._value().zero_().memmap(tmp_path)
         lazy = lazy_stack(list(self._value().unbind(0)))
@@ -2857,23 +2908,27 @@ class TestKeys:
     )
     def test_keys_as_without_an_entry(self, op, dest, source):
         # The other entries are written, or raise, as if there were no Packed one
-        def make(form, value, counts, **new):
-            n = TensorDict(x=torch.arange(3.0) * value, y=torch.ones(3), **new)
-            n.batch_size = [3]
-            td = TensorDict(e=torch.arange(3.0) * value, n=n, s=f"s{value}", **new)
+        def make(form, value, counts, new=False, new_nodes=False):
+            n = TensorDict(x=torch.arange(3.0) * value, y=torch.ones(3), batch_size=[3])
+            td = TensorDict(e=torch.arange(3.0) * value, n=n, s=f"s{value}")
             td.batch_size = [3]
+            if new:
+                td["new"] = td["n", "new"] = torch.ones(3)
+            if new_nodes:
+                td["m"] = td["n", "m"] = TensorDict(u=torch.ones(3), v=torch.ones(3))
             if counts:
                 rows = TensorDict(z=torch.ones(6) * value, batch_size=[6])
-                td["a"] = td["n", "a"] = Packed(rows, counts=counts)
+                for node in (td, td["n"], *([td["m"]] if new_nodes else [])):
+                    node["a"] = Packed(rows, counts=counts)
             if form == "nested_lazy":
                 td["n"] = lazy_stack(list(td["n"].unbind(0)))
             elif form == "lazy":
                 td = lazy_stack(list(td.unbind(0)))
             return dict(td.items()) if form == "dict" else td
 
-        def outcome(keys, *counts):
+        def outcome(keys, *counts, **new):
             td = make(dest, 1, counts and counts[0])
-            value = make(source, 2, counts and counts[1], new=torch.ones(3))
+            value = make(source, 2, counts and counts[1], new=True, **new)
             error = None
             try:
                 with warnings.catch_warnings():
@@ -2882,6 +2937,11 @@ class TestKeys:
                     op(td, value, keys)
             except Exception as err:
                 error = type(err)
+            if counts and dest == "dense":
+                # nor does one become a part of a lazy stack, which cannot read it
+                for key in ("a", ("n", "a")):
+                    assert td[key].counts.tolist() == [1, 2, 3]
+                    assert td[key].rows["z"].unique().numel() == 1
             leaves = td.contiguous().items(True, True, is_leaf=is_leaf_nontensor)
             leaves = {
                 key: x.tolist() if isinstance(x, Tensor) else str(x)
@@ -2893,12 +2953,76 @@ class TestKeys:
         beside = [
             *(["e"], [("n", "x")], ["e", ("n", "x")], [("n", "y"), ("n", "x")], ["s"]),
             *(["zz"], [("n", "zz"), "e"], ["new"], [("n", "new")], ["e", ("n", "new")]),
+            *(
+                ["e", ("m", "u")],
+                [("n", "m", "u")],
+                ["e", ("a", "z"), ("a", "zz", "z")],
+            ),
         ]
         for keys in beside:
-            assert outcome(keys, [1, 2, 3], [3, 2, 1]) == outcome(keys), keys
+            got = outcome(keys, [1, 2, 3], [3, 2, 1], new_nodes=True)
+            assert got == outcome(keys, new_nodes=True), keys
         if source in ("dense", "dict"):
             for keys in (["n"], ["n", ("n", "x")], [("n", "x"), "n"], [None], ["e", 3]):
                 assert outcome(keys, [1, 2, 3], [1, 2, 3]) == outcome(keys), keys
+
+    def test_keys_beside_an_entry_of_a_tensorclass(self):
+        # Nothing builds a Checked without its atoms, which it needs
+        batch = _batch(_samples("tensordict"))
+        td = TensorDict(
+            c=Checked(atoms=batch["atoms"], energy=batch["energy"], batch_size=[6]),
+            batch_size=[6],
+        )
+        value = td.flip(0)
+        for lazy in (False, True):
+            for write in (td.update, td.update_):
+                td["c"].energy = batch["energy"].clone()
+                other = lazy_stack(list(value.unbind(0))) if lazy else value
+                write(other, keys_to_update=[("c", "energy")])
+                assert type(td["c"]) is Checked
+                assert td["c"].energy.equal(batch["energy"].flip(0))
+                assert td["c"].atoms.counts.equal(batch["atoms"].counts)
+
+    @pytest.mark.parametrize("keys", [None, ["energy"], ["energy", "atoms"]], ids=str)
+    def test_lazy_value_at_an_ellipsis(self, keys):
+        # An index with an Ellipsis is read on the dims of each entry
+        batch = _batch(_samples("tensordict"), (2, 3)).select("energy", "atoms")
+        for index in ((..., 0), (..., slice(1, 3))):
+            td, want = (lazy_stack(list(batch.clone().unbind(0))) for _ in range(2))
+            value = batch.apply(lambda x: x.flip(-1))[index]
+            want.update_at_(value, (slice(None), *index[1:]), keys_to_update=keys)
+            value = lazy_stack(list(value.unbind(0)))
+            td.update_at_(value, index, keys_to_update=keys)
+            _assert_flat(_flat(td.contiguous()), [_flat(want.contiguous())])
+
+    @pytest.mark.parametrize("form", ["dense", "lazy", "view", "view_of_lazy"])
+    @pytest.mark.parametrize("name", ["update", "update_", "update_at_"])
+    def test_fields_that_keys_select(self, name, form):
+        # Only these fields of the rows are written
+        if name == "update_at_" and form.startswith("view"):
+            pytest.skip("not for a view")
+        value = _batch(_samples("nested"))
+        entry, args = ("system", "inner", "atoms"), (_ALL,) * (name == "update_at_")
+        for keys in (
+            [(*entry, "rows", "pos")],
+            [(*entry, "rows", "pos"), (*entry, "rows", "kind"), ("energy",)],
+            [(*entry, "rows")],
+            [entry],
+            [entry[:2]],
+        ):
+            root = td = value.apply(torch.zeros_like)
+            if form.endswith("lazy"):
+                root = td = lazy_stack(list(td.unbind(0)))
+            if form.startswith("view"):
+                td = td._get_sub_tensordict(_ALL)
+            getattr(td, name)(value, *args, keys_to_update=keys)
+            want = {
+                key: x
+                for key, x in _flat(value).items()
+                if any(key[: len(k)] == k for k in keys)
+            }
+            want = {**_flat(value.apply(torch.zeros_like)), **want}
+            _assert_flat(_flat(root.contiguous()), [want])
 
     def test_whole_entry_with_a_new_field(self):
         # update_ writes the entries that a key selects, or raises
@@ -4424,10 +4548,6 @@ class TestRows:
         rows = TensorDict(x=torch.arange(n) + 10 * i, batch_size=[n])
         return rows.set("extra", UnbatchedTensor(self.VALUES))
 
-    def _lazy(self, i, n):
-        n = max(n, 1)
-        return lazy_stack([TensorDict(x=torch.tensor(10 * i + k)) for k in range(n)])
-
     @staticmethod
     def _read(rows):
         n, extra = rows.batch_size[0], rows.get("extra", None)
@@ -4439,9 +4559,7 @@ class TestRows:
                 extra = [extra] * n
         return rows["x"].tolist(), extra if n else None
 
-    @pytest.mark.parametrize(
-        "make", ["non_tensor", "same_non_tensor", "unbatched", "lazy"]
-    )
+    @pytest.mark.parametrize("make", ["non_tensor", "same_non_tensor", "unbatched"])
     def test_rows(self, make):
         samples = [
             TensorDict(atoms=Packed(getattr(self, f"_{make}")(i, n)))
@@ -4523,16 +4641,21 @@ class TestRows:
             assert got == [want[i] for i in torch.arange(4).roll(*args).tolist()]
             assert [self._read(s["atoms"].rows) for s in samples] == want
 
-    def test_locks_of_lazy_rows(self):
-        members = [TensorDict(x=torch.tensor(float(i))) for i in range(3)]
-        rows = lazy_stack([member.lock_() for member in members])
-        batch = TensorDict(a=Packed(rows, counts=[2, 1]), batch_size=[2])
-        for td in (batch, batch.lock_()):
-            for index in (0, 1, slice(1, None), slice(0, 1), torch.tensor([1, 0])):
-                assert td[index]["a"].rows["x"].numel() in (1, 2, 3)
-            for part in (*td.split(1), *td.unbind(0)):
-                assert part["a"].rows["x"].numel() in (1, 2)
-            assert all(member.is_locked for member in members)
+    def test_lazy_stack(self):
+        # One tensordict for each row, and none to tell the keys of no rows
+        rows = lazy_stack([TensorDict(x=torch.tensor(float(i))) for i in range(3)])
+        packed = Packed(rows.contiguous(), counts=[2, 1])
+        typed = Readings.from_tensordict(TensorDict(values=torch.ones(3)))
+        for lazy in (
+            rows,
+            TensorDict(a=TensorDict(b=rows, batch_size=[3]), batch_size=[3]),
+            lazy_stack([typed] * 3),
+        ):
+            with pytest.raises(NotImplementedError, match="lazy stack"):
+                Packed(lazy, counts=[2, 1])
+            with pytest.raises(NotImplementedError, match="lazy stack"):
+                packed.set("rows", lazy)
+        assert packed.rows["x"].tolist() == [0, 1, 2]
 
     def test_locks_of_strings_in_shared_memory(self):
         # The slice starts at the first row, as the element before has none
@@ -4588,7 +4711,7 @@ class TestRows:
         nested = TensorDict(file=file, batch_size=[9])
         packed = Packed(file.to_tensordict())
         assert packed.rows["x"].equal(rows["x"])
-        for stored in (file, lazy_stack([file, file], 1), nested):
+        for stored in (file, nested):
             with pytest.raises(NotImplementedError, match="HDF5"):
                 Packed(stored)
             with pytest.raises(NotImplementedError, match="HDF5"):
@@ -5020,13 +5143,14 @@ class TestCompile:
         }
     )
     def test_writes_between_a_lazy_stack_and_a_batch(self, op, lazy_value):
-        # Each member takes a piece, whose number of rows depends on the data
+        # Each member takes a piece, whose number of rows depends on the data: so
+        # they need a graph break
         def make(batch, lazy):
             batch = batch.clone()
             return lazy_stack(list(batch.unbind(0))) if lazy else batch
 
         batch = _batch(_samples("tensordict", ((3, 1), (1, 2), (2, 1))))
-        compiled = torch.compile(op, fullgraph=True, backend="eager")
+        compiled = torch.compile(op, backend="eager")
         for value in (batch.apply(lambda x: x.flip(-1)), batch.flip(0)):
             want, td = (make(batch, not lazy_value) for _ in range(2))
             if value["atoms"].counts.equal(batch["atoms"].counts):
@@ -5034,7 +5158,8 @@ class TestCompile:
                 compiled(td, make(value, lazy_value))
                 assert td["cell"].equal(value["cell"])
             else:
-                with pytest.raises(RuntimeError):
+                # torch 2.11 fails to raise the error again after a graph break
+                with pytest.raises((RuntimeError, AssertionError)):
                     compiled(td, make(value, lazy_value))
             _assert_flat(_flat(_dense(td)), [_flat(_dense(want))])
 

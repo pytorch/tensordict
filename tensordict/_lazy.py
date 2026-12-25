@@ -6092,6 +6092,8 @@ class LazyStackedTensorDict(TensorDictBase):
     ) -> Self:
         if isinstance(idx, tuple) and any(element is Ellipsis for element in idx[:-1]):
             # each entry reads the Ellipsis on its own dims, as in set_at_
+            if _td_base._PACKED is not None:
+                input_dict_or_td = _td_base._join_packed(input_dict_or_td)
             return TensorDictBase._update_at_(
                 self,
                 input_dict_or_td,

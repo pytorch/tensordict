@@ -379,7 +379,9 @@ and a stack of the rows would lose the counts. What a stack does member by
 member works. `contiguous`, `to_tensordict` and `densify` stack the members
 with `torch.stack`, which joins the rows. The writes and the arithmetic methods
 of a dense tensordict take a lazy value or operand in this form
-(`_join_packed`). Its other methods raise before they write anything.
+(`_join_packed`), whole: to join only a part of it lost entries more than once.
+Its other methods raise before they write anything. The rows of an entry are
+never a lazy stack (`_check_rows`).
 
 `base._PACKED` is set once the process has made an entry. Then the pointwise
 methods look for one in `self` with `_holds_packed`, and check that the counts

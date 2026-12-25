@@ -371,8 +371,8 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
     the samples.
 
     The rows are an ordinary tensordict or tensorclass, :attr:`rows`, so a model
-    computes on plain tensors. They can hold ``Packed`` entries themselves. A
-    field is ``batch.atoms.rows.pos`` in a tensorclass, and
+    computes on plain tensors. They can hold ``Packed`` entries themselves, but
+    no lazy stack. A field is ``batch.atoms.rows.pos`` in a tensorclass, and
     ``td["atoms", "rows", "pos"]`` in a TensorDict. Arithmetic on the batch acts
     on every field of the rows, atom numbers included, and ``apply`` calls its
     function on the rows of all the samples at once. Reductions such as
@@ -416,6 +416,8 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             counts are not integers.
         ValueError: if ``rows`` has no batch dimension, or if the counts are
             negative or do not add up to the number of rows.
+        NotImplementedError: if ``rows`` is or holds a lazy stack, or an open
+            HDF5 file, zarr file or store.
 
     .. seealso:: :func:`~tensordict.pad_sequence` pads the samples to one length.
         :meth:`TensorDict.pack` joins the fields of a tensordict into the columns
@@ -489,7 +491,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
                 f"got batch_size=[]. Pass it, as in {type(rows).__name__}(..., "
                 "batch_size=[n])."
             )
-        self._check_in_memory(rows)
+        self._check_rows(rows)
         n, device = rows.batch_size[0], _rows_device(rows)
         if counts is None:
             segments = _Segments(n, host=[n], device=device)
@@ -498,20 +500,26 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
         self._fill(rows, segments, rows.device, None)
 
     @staticmethod
-    def _check_in_memory(rows: Any) -> None:
-        """Raises if the tensordict ``rows``, or one in it, lies in a file or a store."""
+    def _check_rows(rows: Any) -> None:
+        """Raises if the tensordict ``rows``, or one in it, lies in a file or a store, or is a lazy stack."""
         rows = base._unwrap(rows)
+        if rows._is_non_tensor:
+            return  # one of strings may be a stack of them
         if rows._reads_return_copies:
             raise NotImplementedError(
                 "The rows of a Packed entry cannot lie in an HDF5 or zarr file or in a "
                 "store: writes in place would not reach them. Load them with "
                 "to_tensordict(), or save the batch with memmap()."
             )
-        # of a lazy stack, the members, as it would join their entries
-        parts = rows._members_as_lists()
-        for part in rows.values() if parts is None else parts:
+        if rows._members_as_lists() is not None:
+            raise NotImplementedError(
+                "The rows of a Packed entry cannot be or hold a lazy stack, which has "
+                "one tensordict for each row. Join them with contiguous(), and wrap "
+                "what differs in size in a Packed entry of the rows."
+            )
+        for part in rows.values():
             if type(part) is not Tensor and _is_tensor_collection(type(part)):
-                Packed._check_in_memory(part)
+                Packed._check_rows(part)
 
     @staticmethod
     def _parse_counts(counts, n: int, device) -> _Segments:
@@ -1080,10 +1088,12 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
         if batch_size is not None:
             raise NotImplementedError(_NO_BATCH_DIMS.format(_called_method()))
         if kwargs.get("default", NO_DEFAULT) is not NO_DEFAULT:
-            # the base stands in for an entry that is missing with an empty tensordict
+            # the base stands in for an entry that is missing with an empty
+            # tensordict, which keeps its nodes in the walk of update_
+            is_update = kwargs.get("is_leaf") is base._is_leaf_written
             others = [
                 self._with_rows(_td_method(self.rows, "empty")())
-                if type(other) is TensorDict and not len(other.keys())
+                if type(other) is TensorDict and (is_update or not len(other.keys()))
                 else other
                 for other in others
             ]
@@ -1128,8 +1138,6 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
         if is_compiling():  # see _parse_counts
             same = other._segments.counts == self._segments.counts
             torch._assert_async(same.all(), _OTHER_COUNTS)
-            # later code may ask whether the rows have equal shapes
-            _same_sizes((other._segments.n,), (self._segments.n,))
         elif other._segments != self._segments:
             raise RuntimeError(_OTHER_COUNTS)
 
@@ -1282,7 +1290,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             raise TypeError(
                 f"The rows of a Packed entry must be a tensordict, got a {type(value).__name__}."
             )
-        self._check_in_memory(value)
+        self._check_rows(value)
         if value.batch_size[:1] != (self._segments.n,):
             raise RuntimeError(
                 f"Expected {self._segments.n} rows, got a batch size of "
@@ -1511,7 +1519,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
                 and index is not NO_DEFAULT
                 and _is_tensor_collection(type(new))
             ):
-                is_packed = base._holds_packed(new)
+                is_packed = base._holds_packed(new, below)
             if not is_packed and not (
                 _is_tensor_collection(type(old))
                 and (isinstance(new, dict) or _is_tensor_collection(type(new)))
@@ -1580,6 +1588,10 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             td, value, keys_to_update, index, joins
         ):
             if isinstance(old, Packed) and isinstance(new, Packed):
+                if keys is not None:
+                    keys = [key[1:] for key in keys if key[:1] in ((), ("rows",))]
+                    if not keys:
+                        continue
                 rows = NO_DEFAULT
                 if at is not NO_DEFAULT:
                     counts, new = old._at_index(at, new)
@@ -1589,8 +1601,6 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
                     old._check_same_counts(new)
                 else:
                     continue
-                if keys is not None:
-                    keys = [key[1:] for key in keys if key[:1] == ("rows",)]
                 Packed._check_write(
                     old.rows, new.rows, rows, keys_to_update=keys, joins=joins
                 )
