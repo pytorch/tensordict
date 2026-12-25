@@ -1139,13 +1139,14 @@ def _sources_as_read_compiled(sources, dests, is_leaf, update_batch_size):
     ):
         return sources
     result = []
-    for source in sources:
-        for dest, written in zip(updated, sources):
-            if source is dest:
-                source = _copy_before_update(
-                    source, written, is_leaf, update_batch_size
-                )
-                break
+    for source, own in zip_longest(sources, dests):
+        if source is not own:
+            for dest, written in zip(updated, sources):
+                if source is dest:
+                    source = _copy_before_update(
+                        source, written, is_leaf, update_batch_size
+                    )
+                    break
         result.append(source)
     return result
 
