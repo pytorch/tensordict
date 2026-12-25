@@ -2236,6 +2236,84 @@ class TestZarrIndexing:
         ztd[index] = 0.0
         assert (ztd["a"] == td["a"]).all()
 
+    @pytest.mark.parametrize(
+        "index",
+        [
+            torch.tensor([-4]),
+            torch.tensor([-1, -6]),
+            np.array([-4]),
+            [-4],
+            (torch.tensor([-4]), slice(None)),
+            (torch.tensor([-1]), torch.tensor([-5])),
+            (torch.tensor(-1), torch.tensor(-5)),
+        ],
+        ids=["tensor", "two", "numpy", "list", "slice", "coordinates", "0d"],
+    )
+    @pytest.mark.parametrize("method", ["set_at_", "update_at_", "setitem"])
+    def test_write_at_negative_out_of_range_raises(self, ztd_and_td, index, method):
+        # #4126: zarr before 3.4 adds the length of the dim to the index in
+        # place, and the second try, with numpy, wrote another row
+        ztd, td = ztd_and_td
+        expected = str(index)
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "Indexing a zarr.Array with this index")
+            with pytest.raises(IndexError):
+                if method == "set_at_":
+                    ztd.set_at_("a", torch.tensor(-1.0), index)
+                elif method == "update_at_":
+                    ztd.update_at_({"a": torch.tensor(-1.0)}, index)
+                else:
+                    ztd[index] = -1.0
+        assert (ztd.to_tensordict() == td).all()
+        assert str(index) == expected
+
+    @pytest.mark.parametrize(
+        "write",
+        [
+            lambda td, index: td.set_at_("a", torch.tensor(-1.0), index),
+            lambda td, index: td.update_at_(td[index].to_tensordict() + 1, index),
+            lambda td, index: td.__setitem__(index, td[index].to_tensordict() + 1),
+            lambda td, index: td.__setitem__(index, 7),
+            # what an index of a file gives
+            lambda td, index: td._get_sub_tensordict(index).add_(1),
+            lambda td, index: td._get_sub_tensordict(index).fill_("a", 7.0),
+        ],
+        ids=["set_at_", "update_at_", "setitem", "setitem_scalar", "add_", "fill_"],
+    )
+    @pytest.mark.parametrize(
+        "make_index",
+        [
+            lambda: torch.tensor([-1]),
+            lambda: torch.tensor([0, -1], dtype=torch.int32),
+            lambda: np.array([-3, -1]),
+            lambda: (torch.tensor([-1, 0]), torch.tensor([-4, -1])),
+            lambda: (torch.tensor(-1), torch.tensor(-1)),
+            lambda: (slice(None), torch.tensor([-1])),
+            # the same array for both dims, of different lengths
+            lambda: (torch.tensor([-1]),) * 2,
+        ],
+        ids=["1d", "int32", "numpy", "coordinates", "0d", "slice", "shared"],
+    )
+    def test_write_at_keeps_index(self, ztd_and_td, make_index, write):
+        # #4126: zarr before 3.4 changed the caller's index in place
+        ztd, td = ztd_and_td
+        index = make_index()
+        write(ztd, index)
+        assert str(index) == str(make_index())
+        write(td, make_index())
+        assert (ztd.to_tensordict() == td).all()
+
+    @pytest.mark.parametrize(
+        "index", [np.array([-1], np.int8), np.array([-1], np.int16), np.uint8([1])]
+    )
+    def test_write_at_small_int_index(self, tmp_path, index):
+        # #4126: zarr before 3.4 adds the length of the dim to the index in the
+        # dtype of the index, which cannot hold it
+        td = TensorDict(a=torch.zeros(40_000), batch_size=[40_000])
+        ztd = td.to_zarr(tmp_path / "s.zarr")
+        ztd.set_at_("a", torch.tensor(1.0), index)
+        assert ztd["a"].nonzero().tolist() == [[int(index[0]) % 40_000]]
+
     def test_setitem_index(self, ztd_and_td):
         ztd, td = ztd_and_td
         value = TensorDict(
