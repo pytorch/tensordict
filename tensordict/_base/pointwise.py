@@ -75,14 +75,13 @@ def _default_for_leaves(
 ) -> list:
     """What stands in for the missing operand of each leaf ``vals`` of ``td``, under ``keys``.
 
-    A number gets the dtype that ``leaf + number`` has. A tensor with dims
-    broadcasts from the right with each leaf, as in torch: the leaves of a
-    lazy stack's members get their part of it. It raises a ``RuntimeError`` if
-    the result would lose the batch size.
+    A ``default`` with dims broadcasts from the right with each leaf, as in
+    torch: the leaves of a lazy stack's members get their part of it. It raises
+    a ``RuntimeError`` if the result would lose the batch size.
     """
     if not isinstance(default, Tensor):
-        # not torch.result_type, which breaks the graph of compiled code
-        return [val.new_ones(()) * default for val in vals]
+        # as torch does if both operands have tensors
+        raise TypeError(f"expected Tensor as default, but got {type(default).__name__}")
     if not default.ndim:
         return [default] * len(vals)
     parts = []
@@ -286,7 +285,7 @@ class _PointwiseOps:
         """
         if (
             default is None
-            or isinstance(default, str)
+            or (isinstance(default, str) and default == "intersection")
             or not _is_tensor_collection(type(other))
         ):
             return self.copy()
@@ -308,7 +307,7 @@ class _PointwiseOps:
         # not a copy of self: that of a file would write into the file.
         result = self._fast_apply(lambda x: x, filter_empty=True)
         if result is None:
-            result = self._fast_apply(lambda x: x)
+            result = self.empty()
         # A lazy stack goes in whole: items has the index of each member.
         return result.update(tree if _has_lazy_stack(tree) else items)
 

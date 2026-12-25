@@ -578,17 +578,21 @@ class TestPointwiseOps:
         td = TensorDict(a=x, n=TensorDict(b=x + 1, batch_size=[3]), batch_size=[3])
         empty = TensorDict({"n": TensorDict({}, [3])} if nested else {}, [3])
         fn = getattr(torch, op)
-        for default in (torch.tensor(2), 2):
-            number = torch.tensor(2)
-            left = getattr(empty, op)(td, default=default)
-            right = getattr(td, op)(empty, default=default)
-            for key in ("a", ("n", "b")):
-                torch.testing.assert_close(left[key], fn(number, td[key]))
-                torch.testing.assert_close(right[key], fn(td[key], number))
-            for result in (left, right):
-                assert set(result.keys(True, True)) == {"a", ("n", "b")}
-                assert result.batch_size == td.batch_size
-            assert getattr(empty, op)(empty, default=default).is_empty()
+        default = torch.tensor(2)
+        left = getattr(empty, op)(td, default=default)
+        right = getattr(td, op)(empty, default=default)
+        for key in ("a", ("n", "b")):
+            torch.testing.assert_close(left[key], fn(default, td[key]))
+            torch.testing.assert_close(right[key], fn(td[key], default))
+        for result in (left, right):
+            assert set(result.keys(True, True)) == {"a", ("n", "b")}
+            assert result.batch_size == td.batch_size
+        assert getattr(empty, op)(empty, default=default).is_empty()
+        for default in (2, "intersect"):
+            # an error, as if both have tensors
+            for left, right in [(empty, td), (td, empty)]:
+                with pytest.raises(TypeError, match="expected Tensor"):
+                    getattr(left, op)(right, default=default)
         for left, right in [(empty, td), (td, empty), (td, td.select())]:
             result = getattr(left, op)(right, default="intersection")
             assert result.is_empty()
@@ -621,9 +625,11 @@ class TestPointwiseOps:
             "logical_and bitwise_and"
         ).split(),
     )
-    def test_default_no_tensor_structure(self, op):
-        # #4139: a tensordict that holds a string but no tensor gets the entries
-        # that it gets with another tensor in it, under the same structure
+    @pytest.mark.parametrize("lazy", [False, True])
+    @pytest.mark.parametrize("string", [False, True])
+    def test_default_no_tensor_structure(self, op, string, lazy):
+        # #4139: a tensordict without tensors gets the entries that it gets with
+        # another tensor in it, under the same structure
         x = torch.ones(2, 3, dtype=torch.long)
         zero = torch.tensor(0)
         named = TensorDict(x=x, batch_size=[2, 3], names=["t", "c"])
@@ -634,9 +640,13 @@ class TestPointwiseOps:
             (NonTensorData("text", batch_size=[2]), TensorDict(batch_size=[2])),
         ]:
             other = TensorDict(a=x, n=other_n, batch_size=[2])
-            td = TensorDict(s="text", e=TensorDict(batch_size=[2]), batch_size=[2])
+            td = TensorDict(e=TensorDict(batch_size=[2]), batch_size=[2])
+            if string:
+                td["s"] = "text"
             if self_n is not None:
                 td["n"] = self_n
+            if lazy:
+                td = LazyStackedTensorDict(*td.unbind(0), stack_dim=0)
             result = getattr(td, op)(other, default=zero)
             expected = getattr(td.copy().set("b", x), op)(other, default=zero)
             assert "b" in expected.keys()
@@ -647,24 +657,6 @@ class TestPointwiseOps:
                 assert type(result["n"]) is type(expected["n"])
                 assert result["n"].batch_size == expected["n"].batch_size
                 assert result["n"].names == expected["n"].names
-
-    def test_default_no_tensor_number(self):
-        # #4139: a number has the precision of the entry that it stands next to
-        empty = TensorDict(batch_size=[2])
-        x = torch.ones(2, dtype=torch.float64)
-        td = TensorDict(a=x, i=x.long(), batch_size=[2])
-        for result in (empty.add(td, default=0.1), td.add(empty, default=0.1)):
-            assert result["a"].dtype == torch.float64
-            assert (result["a"] == x + 0.1).all()
-            assert (result["i"] == x.long() + 0.1).all()
-        for result in (
-            empty.maximum(td, default=1e39),
-            td.maximum(empty, default=1e39),
-        ):
-            assert (result["a"] == 1e39).all()
-        scalar = TensorDict(a=torch.tensor(1.0, dtype=torch.float16))
-        assert TensorDict().add(scalar, default=0.1)["a"].dtype == torch.float16
-        assert scalar.add(TensorDict(), default=0.1)["a"].dtype == torch.float16
 
     def test_default_no_tensor_batch_size(self):
         # #4139: an error, not an entry that does not fit the batch size
