@@ -158,6 +158,12 @@ THREAD_UNSAFE_TESTS = (
         ),
     ),
     (
+        "measures memory with tracemalloc, which counts the allocations of every thread",
+        (
+            "test/memmap/test_h5.py::TestH5Serialization::test_h5_long_string_in_place_memory",
+        ),
+    ),
+    (
         "counts calls through a mock or spy that every thread shares",
         (
             "test/nn/test_nn.py::TestTDModule::test_dispatch_deactivate_function",
