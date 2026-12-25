@@ -11701,7 +11701,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             ['a_norm', ('b_norm', 'c_norm')]
         """
         keys, vals = self._items_list(True, True, collapse=True)
-        if is_compiling():
+        if is_dynamo_compiling():
             # Dynamo would add a node to the graph for each is_meta
             on_meta = {val.device.type == "meta" for val in vals}
         else:
