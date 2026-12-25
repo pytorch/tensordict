@@ -3076,7 +3076,8 @@ class _Serialization:
                 not hold its rows, as a lazy stack along the same dim does.
                 The saved files do not change. A memory-mapped tensordict is
                 unlocked, and no longer memory-mapped, but :meth:`~.memmap_`
-                without a prefix still saves its old entries there.
+                without a prefix still saves its old entries into its own
+                directory.
 
         Examples:
             >>> import tempfile

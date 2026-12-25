@@ -2531,6 +2531,15 @@ class TestLoadMemmapInplaceStack:
         td.load_memmap_(tmp_path, allow_pickle=True)
         assert (td["n", "a"] == 1).all()
 
+    def test_loads_beside_tensor_without_elements(self, tmp_path):
+        # This worked before #4128
+        rows = [TensorDict(n=x, e=torch.zeros(0)) for x in _stack_4128().tensordicts]
+        LazyStackedTensorDict(*rows).memmap(tmp_path)
+        e = torch.zeros(2, 0)
+        td = TensorDict(n=_stack_4128(value=0.0), e=e, batch_size=[2])
+        td.load_memmap_(tmp_path)
+        assert (td["n", "a"] == 1).all()
+
     @pytest.mark.parametrize(
         "old, new",
         [

@@ -3628,7 +3628,14 @@ def _holds_loaded(td, loaded) -> bool:
     if td is loaded:
         return True
     if not is_tensor_collection(td) or not is_tensor_collection(loaded):
-        return False
+        # Tensors without elements hold the same data
+        return (
+            isinstance(td, Tensor)
+            and isinstance(loaded, Tensor)
+            and not td.numel()
+            and td.shape == loaded.shape
+            and td.dtype == loaded.dtype
+        )
     if isinstance(loaded, LazyStackedTensorDict):
         dim, rows = loaded.stack_dim, loaded.tensordicts
         return td.batch_size[dim : dim + 1] == (len(rows),) and all(
