@@ -2450,6 +2450,15 @@ class TestLoadMemmapInplaceStack:
             td.load_memmap_(tmp_path)
 
     @pytest.mark.parametrize("archive", [False, True])
+    def test_non_tensor_loads(self, archive, tmp_path):
+        # This worked before #4128
+        path = tmp_path / ("td.tdz" if archive else "td")
+        NonTensorData("a").save(path)
+        td = NonTensorData("b")
+        assert td.load_memmap_(path) is td
+        assert td.data == "a"
+
+    @pytest.mark.parametrize("archive", [False, True])
     @pytest.mark.parametrize("kind", ["same_dim", "tensorclass", "stack_of_stacks"])
     def test_same_dim_loads(self, kind, archive, tmp_path):
         # This worked before #4128

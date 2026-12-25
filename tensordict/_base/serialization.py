@@ -141,7 +141,8 @@ def _check_load_memmap_(td, prefix: Any, mode: str | None) -> Any:
     path: Any = Path(prefix)
     if is_memmap_archive(path):
         path = prefix = _ArchivePath.root(path, writable=mode == "r+")
-    with contextlib.suppress(OSError):  # load_memmap() raises if a file is missing
+    # a missing file (a KeyError in an archive) is an error of load_memmap(), if any
+    with contextlib.suppress(OSError, KeyError):
         if _is_tensorclass(type(td)) and _load_metadata(path)["_type"] != str(type(td)):
             return prefix  # load_memmap_() raises
         if _is_load_dropped(td, path):
