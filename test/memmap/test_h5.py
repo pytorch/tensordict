@@ -3295,7 +3295,8 @@ def test_update_without_values_for_nested_file(tmp_path, closed, deep):
     # #4118: update_ and copy_ of a locked tensordict don't access the h5 file
     # that it holds if the input has nothing for it. A read-only file would
     # warn, and a closed one would raise.
-    n = TensorDict(x=torch.zeros(3), batch_size=[3])
+    empty = {"e": torch.zeros(3, 0)}
+    n = TensorDict(x=torch.zeros(3), **empty, batch_size=[3])
     PersistentTensorDict.from_dict(n, filename=tmp_path / "file.h5").close()
     file = PersistentTensorDict.from_h5(tmp_path / "file.h5")
     entry = TensorDict(f=file, z=torch.zeros(3), batch_size=[3]) if deep else file
@@ -3313,6 +3314,8 @@ def test_update_without_values_for_nested_file(tmp_path, closed, deep):
             # an entry of a lazy stack in memory, and one that data lacks
             lambda v: data.update_(v.clone().set("s", lazy_stack([v, v], 1))),
             lambda v: data.update_(v.clone().set("n", {"y": v["x"]})),
+            # no elements for the file
+            lambda v: data.update_(v.clone().set("n", {"f": empty} if deep else empty)),
             # a lazy stack along another dim than that of data
             lambda v: data.update_(
                 lazy_stack(
@@ -3324,7 +3327,7 @@ def test_update_without_values_for_nested_file(tmp_path, closed, deep):
     ):
         assert call(ones * i) is data
         assert (data["x"] == i).all()
-    assert (data["s", "x"] == 6).all()
+    assert (data["s", "x"] == 7).all()
     if deep:
         data.update_({"n": {"z": torch.ones(3)}})
         assert (data["n", "z"] == 1).all()

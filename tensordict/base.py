@@ -4130,7 +4130,11 @@ def _hold_copies(td: TensorDictBase, out: list | tuple) -> tuple:
         paths = {key[:-1] for key in keys if type(key) is tuple}
         paths = {path for path in paths if _is_in_file(td, path)}
         keys.copies = frozenset(
-            key for key in keys if type(key) is tuple and key[:-1] in paths
+            key
+            for key, val in zip(keys, out[1])
+            if type(key) is tuple and key[:-1] in paths
+            # without an element, no copy can change
+            if isinstance(val, Tensor) and val.numel()
         )
         out = keys, out[1]
     return out, _raise_if_inplace_call, _UPDATE_PLAN_CODE
