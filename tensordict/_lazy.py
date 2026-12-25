@@ -82,6 +82,7 @@ from tensordict.base import (
     _is_tensor_collection,
     _keep,
     _KeyThroughLeafError,
+    _load_metadata,
     _NESTED_TENSORS_AS_LISTS,
     _NESTED_TENSORS_AS_LISTS_NONTENSOR,
     _NestedReadsCopies,
@@ -5682,6 +5683,18 @@ class LazyStackedTensorDict(TensorDictBase):
                     root = os.path.join(prefix.absolute(), "")
                     for i, td in enumerate(self.tensordicts):
                         _raise_if_mapped_elsewhere(td, f"{root}{i}{os.sep}")
+                    if (
+                        prefix == self._memmap_prefix
+                        and _has_packed(self)
+                        and (prefix / "meta.json").exists()
+                        and _load_metadata(prefix)["_type"] != str(type(self))
+                    ):
+                        # load_memmap_ gave the members copies of the rows, which
+                        # no file elsewhere stops
+                        raise RuntimeError(
+                            "Cannot save a lazy stack over the dense save that it was "
+                            f"loaded from, in {str(prefix)!r}."
+                        )
                 save_metadata()
             else:
                 futures.append(executor.submit(save_metadata))

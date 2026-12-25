@@ -473,6 +473,9 @@ Limits of packed entries
   process cannot use CUDA afterwards.
 - :func:`torch.export` fixes the counts of a batch that the module takes as an
   input: build the packed entry inside the module.
+- Under a ``FakeTensorMode``, :class:`~tensordict.Packed` and the load of a saved
+  batch raise, because they read the counts. To get the shapes of a saved batch
+  without its data, load it with ``device="meta"``.
 - The rows of all the samples are together. A function that you give to
   ``apply``, and an operation along the rows such as ``diff`` or ``cumsum``, go
   from the last row of a sample to the first one of the next.

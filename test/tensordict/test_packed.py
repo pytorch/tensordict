@@ -4091,6 +4091,52 @@ class TestSaveLoad:
         with pytest.raises(RuntimeError, match="can't be loaded in place"):
             TensorDict(a="text", batch_size=[2]).load_memmap_(tmp_path / "stack")
 
+    def test_load_of_other_counts_without_fields(self, tmp_path):
+        def make(counts):
+            rows = TensorDict(batch_size=[sum(counts)])
+            return TensorDict(a=Packed(rows, counts=counts), batch_size=[len(counts)])
+
+        lazy_stack(list(make([2, 1]).unbind(0))).memmap(tmp_path / "stack")
+        make([0, 0, 0])["a"].memmap(tmp_path / "entry")
+        for out, name in ((make([1, 2]), "stack"), (make([0, 0])["a"], "entry")):
+            with pytest.raises(RuntimeError, match="can't be loaded in place"):
+                out.load_memmap_(tmp_path / name)
+
+    def test_load_of_a_save_that_stopped(self, tmp_path):
+        old, new = (Packed(_atoms(sum(c)), counts=c) for c in ([1, 2], [2, 3]))
+        batch = TensorDict(a=old, batch_size=[2]).memmap(tmp_path)
+        new.rows.memmap(tmp_path / "a" / "rows")  # but not the counts
+        other = TensorDict(a=Packed(_atoms(3), counts=[2, 1]), batch_size=[2])
+        for load in (
+            batch.memmap_refresh_,
+            lambda: other.load_memmap_(tmp_path),
+            lambda: TensorDict.load_memmap(tmp_path),
+        ):
+            with pytest.raises(RuntimeError, match="do not fit its rows"):
+                load()
+        for td, counts in ((batch, [1, 2]), (other, [2, 1])):
+            assert td["a"].counts.tolist() == counts
+            assert td["a"].rows.pos.shape == old.rows.pos.shape
+
+    @pytest.mark.parametrize("dim", [0, 1])
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_load_of_a_dense_save_into_a_mapped_stack(self, dim, nested, tmp_path):
+        def make():
+            td = TensorDict(a=Packed(_atoms(3), counts=[1, 2]), batch_size=[2])
+            stack = lazy_stack([td, td.clone()], dim)
+            return TensorDict(g=stack, batch_size=[2, 2]) if nested else stack
+
+        def files():
+            paths = [path for path in sorted(saved.rglob("*")) if path.is_file()]
+            return {path: path.read_bytes() for path in paths}
+
+        saved, stack = tmp_path / "dense", make().memmap(tmp_path / "stack")
+        make().contiguous().memmap(saved)
+        before = files()
+        with pytest.raises(RuntimeError):
+            stack.load_memmap_(saved)
+        assert files() == before
+
     def test_read_only_load(self, tmp_path):
         saved = Packed(_atoms(3), counts=[1, 2])
         saved.memmap(tmp_path)

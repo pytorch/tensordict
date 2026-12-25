@@ -1451,8 +1451,12 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
         shape = {"shape": metadata["shape"], "dtype": "torch.int64"}
         counts = TensorDict._load_memmap(prefix, {"counts": shape}, **kwargs)["counts"]
         counts = counts.as_subclass(Tensor).clone()
-        # the rows are read into those of ``out`` only if their number is the same
+        # the rows are read into those of ``out`` only if their number is the same,
+        # in the files too: a save that stopped half-way can leave another one there
         same = out is not None and out._segments.n == int(counts.sum())
+        if same:
+            saved = TensorDict.load_memmap(prefix / "rows", device="meta", **kwargs)
+            same = saved.batch_size[0] == out._segments.n
         rows = TensorDict.load_memmap(
             prefix / "rows", device=device, out=out.rows if same else None, **kwargs
         )
