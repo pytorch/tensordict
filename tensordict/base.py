@@ -4242,6 +4242,69 @@ _WRITE_BACK_INPLACE_CODE = _write_back_inplace(lambda self: self).__code__
 _CACHE_WHILE_LOCKED_CODE = _cache_while_locked(lambda self: self).__code__
 
 
+class _Written(list):
+    """The ``(td, leaves)`` pairs that ``_write_back_members`` writes back after an in-place method.
+
+    ``opens_wrappers`` is ``False`` for the methods that list the leaves before
+    they broadcast a tensor. The broadcast writes the files in tensorclasses and
+    ``TypedTensorDict``s itself, and returns a new tensordict where it can't
+    (see ``_holds_leaves_of``), so ``_nested_copies`` leaves these as they are.
+
+    While the tree of copies is built, ``path`` leads to the tensordict that is
+    being copied, with an ``int`` for a member of a lazy stack, ``in_wrapper``
+    is whether it is in a tensorclass or a ``TypedTensorDict``, and
+    ``n_unwritten`` counts the files whose copies aren't written back.
+    """
+
+    def __init__(self, method: str, operands: Sequence) -> None:
+        self.opens_wrappers = method not in (
+            "clamp_max_",
+            "clamp_min_",
+            "maximum_",
+            "minimum_",
+        ) or not any(isinstance(x, Tensor) and x.ndim for x in operands)
+        self.update_input = operands[0] if method == "update_" else None
+        self.path = []
+        self.in_wrapper = False
+        self.n_unwritten = 0
+
+
+def _has_input(value: Any, path: Sequence[str | int]) -> bool:
+    """Whether ``value``, an input of ``update_``, has a leaf other than ``None`` below ``path`` (see ``_Written``).
+
+    One member of a lazy stack with such a leaf is enough.
+    """
+    if not _is_nested_td(value):
+        # no leaf fits in the place of a tensordict
+        return False
+    value = _unwrap_params(value)
+    members = value._members_as_lists()
+    if members is not None:
+        if any(_has_input(member, path) for member in members):
+            return True
+        # a number as a name also names a member
+        if not path or type(path[0]) is int or not path[0].isdecimal():
+            return False
+        index = int(path[0])
+        return index < len(members) and _has_input(members[index], path[1:])
+    if not path:
+        if not isinstance(value, _TENSORDICT_TYPE):
+            return any(True for _ in value.keys(True, True, is_leaf=_is_leaf_nontensor))
+        return any(
+            _has_input(v, ())
+            if _is_nested_td(v)
+            # a NonTensorStack of different values has no data
+            else not (is_non_tensor(v) and getattr(v, "data", v) is None)
+            for v in value.values()
+        )
+    key, path = path[0], path[1:]
+    if type(key) is int:
+        if _has_input(value, path):
+            return True
+        key = str(key)
+    return key in value.keys() and _has_input(value._get_str(key, None), path)
+
+
 def _write_back_members(written: list, method: str) -> None:
     """Writes back the copies of the leaves that the in-place ``method`` changed.
 
@@ -9659,9 +9722,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
         Called by the in-place methods when a tensordict that ``self`` holds
         raises ``_NestedReadsCopies``: a lazy stack whose members read
-        copies, or a file. ``TensorDict`` and ``LazyStackedTensorDict``
-        override it. Here the method runs on ``self``, which leaves the
-        copies unchanged.
+        copies, or a file. ``TensorDict``, ``TypedTensorDict`` and
+        ``LazyStackedTensorDict`` override it. Here the method runs on
+        ``self``, which leaves the copies unchanged.
         """
         return method(self, *args, **kwargs)
 

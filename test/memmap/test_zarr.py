@@ -2802,6 +2802,19 @@ class TestZarrWriteOps:
         assert result["n", "s", "a"].requires_grad
         torch.testing.assert_close(reopened.to_tensordict(), expected)
 
+    def test_inplace_methods_write_store_in_nested_tensorclass(self, ztd, tmp_path):
+        # #4117: the in-place methods write to the zarr store that a nested
+        # tensorclass holds
+        expected = ztd.to_tensordict()
+        tc = _NestedData(a=torch.zeros(3, 4), n=ztd, batch_size=[3, 4])
+        data = TensorDict(tc=tc, batch_size=[3, 4])
+        assert data.add_(1) is data
+        assert data.update_(data.to_tensordict() * 2) is data
+        expected.add_(1).mul_(2)
+        reopened = PersistentTensorDict.from_zarr(tmp_path / "s.zarr")
+        torch.testing.assert_close(reopened.to_tensordict(), expected)
+        assert (tc.a == 2).all()
+
     @pytest.mark.parametrize("other", [1, torch.ones(4)], ids=["number", "tensor"])
     @pytest.mark.parametrize("nested", [False, True])
     def test_inplace_methods_locked_nested_store_read_again(self, ztd, nested, other):
