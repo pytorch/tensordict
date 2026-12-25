@@ -1146,6 +1146,19 @@ class TestGeneric:
             td.clone()
         clone.assert_not_called()
 
+    def test_clone_device_jit_trace(self, monkeypatch):
+        # #4149: under torch.jit.trace the clone still raises: the failed add
+        # drops the state of the trace, so a trace that goes on crashes Python.
+        # The newest torch has no torch.jit.trace: patch the test for it.
+        td = TensorDict(x=torch.eye(3).to_sparse(), device="cpu")
+        assert td.clone()["x"].is_sparse
+        monkeypatch.setattr(tensordict_base, "_is_jit_tracing", lambda: True)
+        with pytest.raises(RuntimeError, match="sparse"):
+            td.clone()
+        # a clone that needs no second try works
+        td = TensorDict(x=torch.ones(3), device="cpu")
+        assert torch.equal(td.clone()["x"], td["x"])
+
     @pytest.mark.skipif(
         is_npu_available(), reason="torch.nested_tensor is not adapted on NPU currently"
     )
