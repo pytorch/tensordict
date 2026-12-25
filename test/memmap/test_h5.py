@@ -3822,6 +3822,11 @@ def test_update_nested_file_input_forms(tmp_path):
     with TensorDict(m=ones * 3).to_h5(tmp_path / "in.h5") as source:
         data.update_(source)
     assert [file["x"][0].item() for file in files] == [1, 1, 3]
+    # a string isn't written into the file, so it isn't read either
+    files[2].close()
+    data = TensorDict(q=torch.zeros(3), m=member(2), batch_size=[3])
+    data.update_({"q": torch.ones(3), "m": {"n": {"s": "text"}}})
+    assert (data["q"] == 1).all()
     # under two keys, a file keeps what is written under one of them
     data = TensorDict(p=files[0], q=files[0], batch_size=[3])
     data.update_({"p": {"x": torch.full((3,), 7.0)}})

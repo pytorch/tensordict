@@ -45,6 +45,7 @@ from tensordict.base import (
     _foreach_copy_,
     _foreach_copy_compiled,
     _get_eval_frame_callback,
+    _has_leaf,
     _holds_its_tensors,
     _in_dense_is_empty,
     _InplaceWriteError,
@@ -232,8 +233,13 @@ def _nested_copies(
     ):
         return td
     if is_file:
-        copies = wrapped._copy_of_leaves()
-        written.append((td, copies))
+        if written.inputs is None or any(_has_leaf(t, False) for t in written.inputs):
+            copies = wrapped._copy_of_leaves()
+            written.append((td, copies))
+        else:
+            # the copy has no string, so update_ has nothing to write here
+            copies = TensorDict(batch_size=wrapped.batch_size, device=wrapped.device)
+            written.left_out += 1
         return _wrap_as(td, copies) if _is_tensorclass(type(td)) else copies
     copies = td
     changes = len(written) + written.left_out

@@ -4166,15 +4166,24 @@ def _input_parts(values: Sequence) -> list | None:
     return parts
 
 
-def _has_leaf(td: TensorDictBase) -> bool:
-    """Whether ``td`` has a leaf, also one that only some members of a lazy stack hold. Reads no data of a file."""
+def _has_leaf(td: TensorDictBase, non_tensor: bool = True) -> bool:
+    """Whether ``td`` has a leaf, also one that only some members of a lazy stack hold. Reads no data of a file.
+
+    With ``non_tensor=False``, strings and other non-tensor leaves don't count.
+    """
     td = _unwrap_params(td)
     values = td._members_as_lists()
     if values is None:
         if not isinstance(td, _TENSORDICT_TYPE):
-            return any(True for _ in td.keys(True, True, is_leaf=_is_leaf_nontensor))
+            is_leaf = _is_leaf_nontensor if non_tensor else None
+            return any(True for _ in td.keys(True, True, is_leaf=is_leaf))
         values = td.values()
-    return any(not _is_nested_td(value) or _has_leaf(value) for value in values)
+    return any(
+        _has_leaf(value, non_tensor)
+        if _is_nested_td(value)
+        else non_tensor or not _is_non_tensor(type(value))
+        for value in values
+    )
 
 
 def _inputs_under(inputs: list | None, key: str) -> list | None:
