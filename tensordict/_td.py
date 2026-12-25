@@ -3778,12 +3778,12 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
         # the entries are views only for a basic index of the tensors that the
         # source holds: an index tensor or a mask, or a source that builds its
         # entries on each read (a lazy stack, a file), gives copies
-        return not (
-            _holds_its_tensors(self._source)
-            and all(
-                (type(idx) is int) or idx is None or isinstance(idx, slice)
-                for idx in self.idx
-            )
+        return not (_holds_its_tensors(self._source) and self._has_basic_index())
+
+    def _has_basic_index(self) -> bool:
+        return all(
+            (type(idx) is int) or idx is None or isinstance(idx, slice)
+            for idx in self.idx
         )
 
     # Override: the names come from the source, at the index of the view.

@@ -11,6 +11,7 @@ import importlib.util
 import io
 import json
 import math
+import operator
 import os
 import pickle
 import re
@@ -445,6 +446,18 @@ class _PostInit4064(TensorClass):
 
     def __post_init__(self):
         self.a = self.a + 1
+
+
+class _Class4178(TensorClass):
+    x: torch.Tensor
+
+
+class _Typed4178(TypedTensorDict):
+    x: torch.Tensor
+
+
+class _Values4178(TensorClass, shadow=True):
+    values: torch.Tensor
 
 
 class _SubTensor(torch.Tensor):
@@ -3864,6 +3877,74 @@ class TestLazyStackedTensorDict:
         a.data = b
         for dest, source in zip(a["m", "n"].tensordicts, b["m", "n"].tensordicts):
             assert dest["x"].data_ptr() == source["x"].data_ptr()
+
+    @pytest.mark.parametrize("kind", ["stack", "nested", "tensorclass", "typed"])
+    @pytest.mark.parametrize("shape", [(1, 3), (2, 3)])
+    def test_inplace_op_larger_batch_warns(self, kind, shape):
+        # #4178: an operand with a larger batch size leaves the stack as it is,
+        # and the result is a copy: one warning, as this raises from 0.18
+        values = torch.arange(1.0, 4.0)
+        stack = lazy_stack([TensorDict(x=v) for v in values.clone()])
+        td, key = stack, "x"
+        if kind == "nested":
+            td, key = TensorDict(n=stack, batch_size=[3]), ("n", "x")
+        elif kind == "tensorclass":
+            td = _Class4178.from_tensordict(stack)
+        elif kind == "typed":
+            td = _Typed4178.from_tensordict(stack)
+        x = torch.arange(1.0, 1.0 + math.prod(shape)).view(shape)
+        ops = {
+            "add_": (lambda td: td.add_(x), values + x),
+            "+=": (lambda td: operator.iadd(td, x), values + x),
+            "maximum_": (lambda td: td.maximum_(x), values.maximum(x)),
+            "lerp_": (lambda td: td.lerp_(x, 0.5), (values + x) / 2),
+        }
+        for op, expected in ops.values():
+            with pytest.warns(FutureWarning, match="TensorDict 0.18") as record:
+                result = op(td)
+            assert len(record) == 1
+            assert record[0].filename == __file__
+            assert result.shape == shape
+            assert result.get(key).equal(expected)
+            assert stack["x"].equal(values)
+
+    def test_inplace_op_larger_batch_partly_written(self):
+        # #4178: beside the stack, a tensor is written
+        x = torch.ones(1, 3)
+        stack = lazy_stack([TensorDict(x=torch.tensor(0.0)) for _ in range(3)])
+        td = TensorDict(y=torch.zeros(3), n=stack, batch_size=[3])
+        with pytest.warns(FutureWarning, match="TensorDict 0.18"):
+            td.add_(x)
+        assert (td["y"] == 1).all()
+        assert (stack["x"] == 0).all()
+
+    def test_inplace_op_larger_batch_shadowed_values(self):
+        # #4178: a field that hides values() does not break the check
+        members = [_Values4178(values=torch.tensor(float(i))) for i in range(3)]
+        td = TensorDict(n=LazyStackedTensorDict(*members), batch_size=[3])
+        with pytest.warns(FutureWarning, match="TensorDict 0.18"):
+            result = td.add_(torch.ones(1, 3))
+        assert result["n"].get("values").tolist() == [[1, 2, 3]]
+
+    def test_inplace_op_larger_batch_no_warning(self):
+        # #4178: no warning if the call raises, if it writes every entry, or if
+        # there is no element to write
+        ragged = lazy_stack([TensorDict(x=torch.zeros(i)) for i in (1, 2)])
+        with pytest.raises(RuntimeError, match="unsupported operation"):
+            ragged.add_(torch.ones(2, 2))
+        ragged.add_(torch.ones(1, 2))
+        assert all((td["x"] == 1).all() for td in ragged.tensordicts)
+        empty = lazy_stack([TensorDict(), TensorDict()])
+        assert empty.add_(torch.ones(3, 2)).shape == (3, 2)
+        # also beside a tensor, which is written
+        empty = lazy_stack([TensorDict(x=torch.zeros(0)) for _ in range(2)])
+        td = TensorDict(y=torch.zeros(2), n=empty, batch_size=[2])
+        td.add_(torch.ones(1, 2))
+        assert (td["y"] == 1).all()
+        # a view of a view writes into the tensordict
+        td = TensorDict(x=torch.zeros(2, 2, 3), batch_size=[2, 2, 3])
+        td._get_sub_tensordict(0)._get_sub_tensordict(1).add_(torch.ones(1, 3))
+        assert (td["x"][0, 1] == 1).all()
 
     def test_auto_device(self):
         # The device of a lazy stack is read from its members, so auto_device_

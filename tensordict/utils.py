@@ -5453,6 +5453,21 @@ def _warn_lazy_shape_args(op: str, what: str) -> None:
     )
 
 
+def _warn_unwritten_copy() -> None:
+    """Warns that an in-place op broadcast a lazy stack or a file to a larger batch size and changed only a copy of it, which raises from 0.18 (#4178)."""
+    warnings.warn(
+        "An in-place operation got an operand with a larger batch size than the "
+        "lazy stack or the file that it changes: the lazy stack or file keeps its "
+        "values, and only the result, a copy, has the new ones. Starting with "
+        "TensorDict 0.18, the default will change to raising a RuntimeError. For "
+        "the larger result, use the operation that isn't in-place, such as "
+        "stack + x for stack.add_(x). To change the stack, pass an operand with "
+        "its batch size.",
+        FutureWarning,
+        stacklevel=_user_stacklevel(),
+    )
+
+
 # Check if the new shape is a flatten / unflatten version of the current one
 def _check_is_flatten(new_shape, old_shape, return_flatten_dim=False):
     if not new_shape or not old_shape:

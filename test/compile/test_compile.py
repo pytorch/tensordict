@@ -459,6 +459,19 @@ def test_setitem_compiles(value, non_tensor, lazy):
     assert out.tolist() == [expected, expected, 1.0]
 
 
+@pytest.mark.parametrize("n", [1, 2])
+def test_lazy_inplace_op_larger_batch_compiles(n):
+    # The FutureWarning for a larger batch size (#4178) is skipped under
+    # compile, which traces no warnings.warn
+    stack = lazy_stack([TensorDict(a=torch.tensor(float(i))) for i in range(3)])
+    fn = torch.compile(lambda td, x: td.add_(x), fullgraph=True, backend="eager")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        out = fn(stack, torch.ones(n, 3))
+    assert out["a"].tolist() == [[1, 2, 3]] * n
+    assert stack["a"].tolist() == [0, 1, 2]
+
+
 @pytest.mark.parametrize("stack_dim", [0, 1])
 @pytest.mark.parametrize("dim", [0, 1, 2])
 def test_lazy_softmax_compiles(stack_dim, dim):
