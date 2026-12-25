@@ -4106,6 +4106,8 @@ def test_update_lazy_source_raises(tmp_path):
         h5td.update_(_lazy_source("dim0"))
     torch.testing.assert_close(h5td.to_tensordict(), old)
     h5td.close()
+    # the source has no x: nothing is written, so the file can be closed
+    assert h5td.update_(_lazy_source("held"), keys_to_update=["x"]) is h5td
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")

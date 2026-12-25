@@ -3401,20 +3401,27 @@ def _copy_of_entries(
         else:
             for name in source.keys():
                 held.setdefault(name, []).append(source)
-    copies = {}
+    names = held.keys() if names is None else held.keys() & names
     # a file that gets nothing is not accessed: it can be closed
-    for name in td.keys() if held else ():
-        if name not in held:
-            continue
-        copied = names is None or name in names
-        if not copied:
+    keys = set(td.keys()) if names else ()
+    copies = {}
+    for name, holders in held.items():
+        copied = name in names
+        if copied:
+            if name not in keys:
+                continue
+        else:
             # the class of an entry of a file is known without reading the data
-            cls = _unwrap(td).entry_class(name)
+            try:
+                cls = _unwrap(td).entry_class(name)
+            except KeyError:
+                # td lacks the entry, or is closed
+                continue
             if not _is_tensor_collection(cls) or _is_non_tensor(cls):
                 continue
         value = td._get_str(name, NO_DEFAULT)
         if _is_nested_td(value):
-            nested = [source._get_str(name, NO_DEFAULT) for source in held[name]]
+            nested = [source._get_str(name, NO_DEFAULT) for source in holders]
             nested = list(filter(_is_nested_td, nested))
             value = _copy_of_entries(value, nested, None if copied else set())
         copies[name] = value
