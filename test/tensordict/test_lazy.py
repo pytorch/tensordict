@@ -11462,6 +11462,42 @@ class TestLazyStackedTensorDict:
             assert (td[key, "only_self"] == 0).all()
 
     @pytest.mark.parametrize("op", ["update_", "copy_"])
+    @pytest.mark.parametrize("other", ["tensor", "lazy"])
+    def test_update__partial_lazy_source_beside_other_entry(self, op, other):
+        # #4198: a partially present key in a lazy source is written to the
+        # corresponding member, regardless of the other entries being updated.
+        source = lazy_stack(
+            [
+                TensorDict(a=torch.tensor(1.0), b=torch.tensor(1.0)),
+                TensorDict(b=torch.tensor(2.0)),
+            ]
+        )
+
+        dest = TensorDict(
+            a=torch.zeros(2),
+            b=torch.zeros(2, 2),
+            batch_size=[2],
+        )
+        if other == "tensor":
+            source = TensorDict(q=source, x=torch.ones(2), batch_size=[2])
+            dest = TensorDict(q=dest, x=torch.zeros(2), batch_size=[2])
+        else:
+            dest.set(
+                "other",
+                lazy_stack([TensorDict(c=torch.tensor(0.0)) for _ in range(2)]),
+            )
+        target = dest["q"] if other == "tensor" else dest
+        a_ptr = target["a"].data_ptr()
+        b_ptr = target["b"].data_ptr()
+
+        getattr(dest, op)(source)
+
+        assert target["a"].data_ptr() == a_ptr
+        assert target["b"].data_ptr() == b_ptr
+        assert torch.equal(target["a"], torch.tensor([1.0, 0.0]))
+        assert torch.equal(target["b"], torch.tensor([[1.0, 1.0], [2.0, 2.0]]))
+
+    @pytest.mark.parametrize("op", ["update_", "copy_"])
     def test_update__entry_named_as_member_index(self, op):
         # #4091: an entry named "0" is not member 0 of a lazy stack
         def lazy(**entries):

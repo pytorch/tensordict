@@ -8492,6 +8492,30 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             input_dict_or_td = TensorDict.from_dict(
                 input_dict_or_td, batch_dims=self.batch_dims
             )
+        if (
+            getattr(type(input_dict_or_td), "_lazy", False)
+            and input_dict_or_td.batch_size == self.batch_size
+            and _has_lazy_stack(self)
+            and any(
+                set(member.keys(True, True))
+                != set(input_dict_or_td.tensordicts[0].keys(True, True))
+                for member in input_dict_or_td.tensordicts[1:]
+            )
+        ):
+            # A dense destination can hold an unrelated lazy stack. In that
+            # case, update the destination through views of its rows so a
+            # lazy source is paired member by member (#4198).
+            stack_dim = input_dict_or_td.stack_dim
+            stacked_self = type(input_dict_or_td).lazy_stack(
+                list(self.unbind(stack_dim)), dim=stack_dim
+            )
+            stacked_self._update_(
+                input_dict_or_td,
+                clone=clone,
+                non_blocking=non_blocking,
+                keys_to_update=keys_to_update,
+            )
+            return self
         check_narrowed = keys_to_update is not None and len(keys_to_update) > 1
         entries = None
         if (
@@ -8795,6 +8819,37 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             input_dict_or_td = restacked
             source = dict(zip(*input_dict_or_td._items_list(True, True)))
             new_keys = [key for key in keys if key in source]
+        if new_keys and _has_lazy_stack(input_dict_or_td):
+            member_keys = {}
+            for key in source:
+                if type(key) is not tuple:
+                    continue
+                stack, _ = _find_stack(input_dict_or_td, self, key)
+                if stack is None:
+                    continue
+                stack_td = input_dict_or_td._get_tuple(stack, None)
+                if stack_td is None or len(key) <= len(stack):
+                    continue
+                member = key[len(stack)]
+                if not member.isdigit():
+                    continue
+                by_member = member_keys.setdefault(
+                    stack,
+                    {str(index): set() for index in range(len(stack_td.tensordicts))},
+                )
+                by_member[member].add(key[: len(stack)] + key[len(stack) + 1 :])
+            if any(
+                member_keys_for_stack
+                and any(
+                    leaves != next(iter(member_keys_for_stack.values()))
+                    for leaves in member_keys_for_stack.values()
+                )
+                for member_keys_for_stack in member_keys.values()
+            ):
+                # A matching leaf can be beside a lazy source whose other
+                # leaves are present in only some members. Pairing that leaf
+                # fast would skip those leaves (#4198).
+                return None
         unmatched = len(new_keys) < min(len(keys), len(source))
         # the keys to look up at the members of the lazy stacks of self
         missing = keys if unmatched else []
