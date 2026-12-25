@@ -4215,7 +4215,9 @@ def _warn_batch_size_lost(setattr_fn: Callable) -> Callable:
             key == "batch_size"
             and not is_compiling()
             and isinstance(value, (tuple, list))
-            and sys._getframe(1).f_code.co_filename.startswith(_LIBRARY_DIRS)
+            # None for a write from C, such as _thread.start_new_thread(setattr, ...)
+            and (frame := sys._getframe().f_back) is not None
+            and frame.f_code.co_filename.startswith(_LIBRARY_DIRS)
             and not _holds_sizes(self.batch_size, value)
         ):
             warnings.warn(

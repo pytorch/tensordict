@@ -4,6 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 from __future__ import annotations
 
+import _thread
 import argparse
 import ast
 import collections
@@ -10987,6 +10988,13 @@ class TestShadow:
         # a value that is no batch size does not come from tensordict
         torch.utils._pytree.tree_map(functools.partial(setattr, run, "batch_size"), [7])
         assert run.batch_size.tolist() == 7
+        # a write that no Python code calls
+        run = self._batch_size_field()
+        _thread.start_new_thread(setattr, (run, "batch_size", torch.Size([7])))
+        deadline = time.monotonic() + 30
+        while run.batch_size != torch.Size([7]) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert run.batch_size == torch.Size([7])
         # the other names are not overwritten, and neither are other classes
         for name in ("device", "other"):
             td = TensorDict(run=self._batch_size_field(name=name), batch_size=[3])
