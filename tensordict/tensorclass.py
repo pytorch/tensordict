@@ -53,7 +53,10 @@ from typing import (
 import numpy as np
 import torch
 from tensordict import base as _td_base
-from tensordict._base.serialization import _check_flat_state_dict_keys
+from tensordict._base.serialization import (
+    _check_flat_state_dict_keys,
+    _check_load_memmap_,
+)
 from tensordict._deprecation import deprecated, warn_deprecated
 from tensordict._lazy import _GATHER, _where_selects_whole, LazyStackedTensorDict
 from tensordict._nestedkey import NestedKey
@@ -3708,6 +3711,7 @@ def _load_memmap_(
     """
     # Lock and memmap state live on the tensordict, but loading through the
     # tensorclass also refreshes the non-tensor fields.
+    prefix = _check_load_memmap_(self, prefix, mode)
     td = self._tensordict
     is_memmap = td.is_memmap()
     if is_memmap:

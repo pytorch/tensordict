@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import collections
 import concurrent.futures
+import contextlib
 import itertools
 import json
 import os.path
@@ -96,6 +97,54 @@ def _is_saved_tensorclass(prefix: Path) -> bool:
         str(cls) == type_name and _is_tensorclass(cls)
         for cls in tensordict.base._ACCEPTED_CLASSES
     )
+
+
+def _is_load_dropped(td, path: Path) -> bool:
+    """Whether a load of ``path`` into ``td`` leaves ``td`` as it is: a saved lazy stack only goes into the members of one along the same dim."""
+    from tensordict.base import _unwrap
+
+    saved = _load_metadata(path)
+    if "shape" in saved:  # a TensorDict
+        return False
+    if "stack_dim" in saved:
+        td = _unwrap(td)
+        if "data" in saved or getattr(td, "stack_dim", None) != saved["stack_dim"]:
+            return True  # "data" is that of a NonTensorStack
+        return all(
+            _is_load_dropped(member, path / str(i))
+            for i, member in enumerate(td.tensordicts)
+        )
+    if _is_tensorclass(type(td)):
+        if str(type(td)) != saved["_type"]:
+            return True
+    elif "_is_non_tensor" in saved:  # a NonTensorData
+        return True
+    return _is_load_dropped(td, path / "_tensordict")
+
+
+def _check_load_memmap_(td, prefix: str | Path, mode: str | None) -> str | Path:
+    """Raises if ``td.load_memmap_(prefix)`` would drop the data (#4128). Returns ``prefix``, opened if it is an archive."""
+    for name in ("meta.json", "_tensordict/meta.json"):
+        with contextlib.suppress(OSError), open(f"{prefix}/{name}", "rb") as f:
+            # perf: tells a TensorDict, or a tensorclass of one, without parsing
+            if b'"shape"' in (saved := f.read()):
+                return prefix
+            if b'"stack_dim"' in saved:
+                break
+    path = Path(prefix)
+    if is_memmap_archive(path):
+        path = prefix = _ArchivePath.root(path, writable=mode == "r+")
+    with contextlib.suppress(OSError):  # load_memmap() raises if a file is missing
+        if _is_tensorclass(type(td)) and _load_metadata(path)["_type"] != str(type(td)):
+            return prefix  # load_memmap_() raises
+        if _is_load_dropped(td, path):
+            raise RuntimeError(
+                f"Cannot load {str(path)!r} into this {type(td).__name__}, which was "
+                "not changed: a saved lazy stack only loads into a lazy stack along "
+                "the same dim, with members of the same classes. "
+                "TensorDict.load_memmap(path) returns the saved data."
+            )
+    return prefix
 
 
 # Windows cannot rename a directory that holds open (memory-mapped) files.
@@ -2749,6 +2798,9 @@ class _Serialization:
                 a ``ValueError``. To write the data into the storage of
                 ``out``, use
                 ``out.update_(TensorDict.load_memmap(prefix, device=device))``.
+                A saved lazy stack is returned as a new lazy stack, and only
+                the members of a lazy stack ``out`` along the same dim are
+                loaded in place.
                 Defaults to ``None``.
             robust_key (bool, optional): if ``True``, reads the
                 percent-encoded file names that :meth:`~.memmap` writes by
@@ -3069,6 +3121,12 @@ class _Serialization:
             mode (str, optional): how the files are mapped: ``"r"``, ``"r+"``
                 or ``None``. See :meth:`~.load_memmap`. Defaults to ``None``.
 
+        Raises:
+            RuntimeError: if a lazy stack was saved, and the tensordict is not
+                a lazy stack along the same dim. Neither the tensordict nor
+                the files change. :meth:`~.load_memmap` returns the saved
+                stack.
+
         Examples:
             >>> import tempfile
             >>> import torch
@@ -3080,6 +3138,7 @@ class _Serialization:
             ...     print(out is td, list(td.keys()), td["a"])
             True ['a'] MemoryMappedTensor([1., 1., 1.])
         """
+        prefix = _check_load_memmap_(self, prefix, mode)
         is_memmap = self.is_memmap()
         if is_memmap:
             self.unlock_()
@@ -3113,7 +3172,8 @@ class _Serialization:
             RuntimeError: if the tensordict is not memory-mapped in a
                 directory, for example a tensordict returned by
                 :meth:`~.load_memmap` (for which :meth:`~.is_memmap` returns
-                ``False``) or by ``memmap()`` without a prefix.
+                ``False``) or by ``memmap()`` without a prefix. Also if a lazy
+                stack was saved there since, as in :meth:`~.load_memmap_`.
 
         Examples:
             >>> import tempfile
