@@ -7,6 +7,7 @@ import concurrent.futures
 import gc
 import io
 import itertools
+import json
 import os
 import pickle
 import stat
@@ -14,6 +15,7 @@ import sys
 import time
 import warnings
 import weakref
+import zipfile
 from contextlib import nullcontext
 from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
@@ -32,6 +34,7 @@ from tensordict import (
 from tensordict._base import serialization as td_serialization
 from tensordict.memmap import _is_writable, MemoryMappedTensor
 from torch import multiprocessing as mp
+from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
 TIMEOUT = 100
 # Windows has no os.getuid, and no root that can write to read-only files
@@ -1973,6 +1976,148 @@ class TestNestedTensor:
         assert tensor.dtype == torch.complex64
         assert tensor._handler is not None
         assert (tensor._nested_tensor_size() == self.shape).all()
+
+    no_values = {
+        "one_dim": [torch.zeros(0), torch.zeros(0)],
+        "two_dims": [torch.zeros(0, 3), torch.zeros(2, 0)],
+        "no_elements": [],
+    }
+
+    @staticmethod
+    def _check_no_values(tensor, elements, cls=MemoryMappedTensor):
+        assert type(tensor) is cls
+        assert tensor.is_nested
+        assert tensor.layout == torch.strided
+        assert tensor.dtype == torch.int16
+        assert tensor.dim() == (elements[0].dim() + 1 if elements else 1)
+        assert tensor.size(0) == len(elements)
+        assert [t.shape for t in tensor.unbind(0)] == [t.shape for t in elements]
+
+    @pytest.mark.parametrize("elements", no_values.values(), ids=no_values)
+    @pytest.mark.parametrize("name", ["save", "save.tdz"])
+    @pytest.mark.parametrize("mode", [None, "r", "r+"])
+    def test_load_no_values(self, tmp_path, elements, name, mode):
+        # #4134: load_memmap left out a nested tensor whose elements are all
+        # empty, and memmap raised a TypeError for one without elements
+        nt = torch.nested.nested_tensor(elements, dtype=torch.int16)
+        path = tmp_path / name
+        # the key takes another file name with robust_key=False
+        TensorDict({"a b": nt, "y": torch.ones(2)}).memmap(path)
+        cls = torch.Tensor if name.endswith(".tdz") else MemoryMappedTensor
+        loaded = TensorDict.load_memmap(path, mode=mode)
+        self._check_no_values(loaded["a b"], elements, cls)
+        assert (loaded["y"] == 1).all()
+        self._check_no_values(pickle.loads(pickle.dumps(loaded))["a b"], elements, cls)
+        self._check_no_values(loaded.memmap()["a b"], elements)
+        self._check_no_values(loaded.memmap_like()["a b"], elements)
+        with torch.device("meta"):
+            loaded = TensorDict.load_memmap(path, mode=mode)
+        self._check_no_values(loaded["a b"], elements, cls)
+
+    @pytest.mark.parametrize("elements", no_values.values(), ids=no_values)
+    @pytest.mark.parametrize("name", ["save", "save.tdz"])
+    def test_load_no_values_meta(self, tmp_path, elements, name):
+        # #4134: torch has no nested tensor there. The entry is a placeholder,
+        # as for a nested tensor with values
+        nt = torch.nested.nested_tensor(elements)
+        TensorDict(x=nt, y=torch.ones(2)).memmap(tmp_path / name)
+        loaded = TensorDict.load_memmap(tmp_path / name, device="meta")
+        assert loaded["x"].device.type == loaded["y"].device.type == "meta"
+        with FakeTensorMode():
+            loaded = TensorDict.load_memmap(tmp_path / name)
+        assert isinstance(loaded["x"], FakeTensor)
+
+    @pytest.mark.parametrize("elements", no_values.values(), ids=no_values)
+    def test_load_no_values_directory(self, tmp_path, elements):
+        # #4134: the other ways to load, over a save that has values
+        nt = torch.nested.nested_tensor(elements, dtype=torch.int16)
+        with_values = torch.nested.nested_tensor([torch.ones(2), torch.ones(3)])
+        path = tmp_path / "save"
+        TensorDict({"a b": with_values}).memmap(path)
+        td = TensorDict({"a b": nt}).memmap(path)
+        for loaded in (
+            TensorDict.load_memmap(path),
+            TensorDict({"a b": with_values}).load_memmap_(path),
+            td.memmap_refresh_(),
+        ):
+            self._check_no_values(loaded["a b"], elements)
+        path = tmp_path / "legacy"
+        TensorDict({"a b": nt}).memmap(path, robust_key=False)
+        self._check_no_values(TensorDict.load_memmap(path)["a b"], elements)
+
+    @pytest.mark.parametrize("name", ["save", "save.tdz"])
+    def test_load_missing_values(self, tmp_path, name):
+        # #4134: a missing file of a nested tensor that has values, or whose
+        # metadata or shapes are damaged, is still an incomplete save
+        x = torch.nested.nested_tensor([torch.zeros(0), torch.ones(3)])
+        empty = torch.nested.nested_tensor([torch.zeros(0), torch.zeros(0)])
+        scalars = torch.nested.nested_tensor([torch.tensor(1.0), torch.tensor(2.0)])
+        path = tmp_path / "save"
+        td = TensorDict(x=x, short=empty, missing=empty, scalars=scalars)
+        td.update({"bad_dtype": empty, "bad_shape": empty}).memmap(path)
+        metadata = json.loads((path / "meta.json").read_text())
+        metadata["bad_dtype"]["dtype"] = "torch.unknown"
+        metadata["bad_shape"]["shape"] = [2]
+        (path / "meta.json").write_text(json.dumps(metadata))
+        os.remove(path / "x.memmap")
+        os.remove(path / "scalars.memmap")
+        os.remove(path / "missing.shape.memmap")
+        os.truncate(path / "short.shape.memmap", 8)
+        if name.endswith(".tdz"):
+            with zipfile.ZipFile(tmp_path / name, "w") as archive:
+                for file in path.iterdir():
+                    archive.write(file, file.name)
+        assert list(TensorDict.load_memmap(tmp_path / name).keys()) == []
+
+    @pytest.mark.parametrize("filename", [None, "file"])
+    @pytest.mark.parametrize(
+        "tensor",
+        [
+            torch.ones(6),
+            torch.ones(1),
+            torch.nested.nested_tensor([torch.ones(2), torch.ones(3)]),
+        ],
+        ids=["plain", "one_value", "nested"],
+    )
+    def test_from_tensor_shape_without_values(self, tmp_path, tensor, filename):
+        # #4134: the values must not be lost without an error
+        if filename is not None:
+            filename = tmp_path / filename
+        for shape in (torch.zeros(2, 1, dtype=torch.long), torch.zeros(0, 0).long()):
+            with pytest.raises(RuntimeError, match="shape has no values"):
+                MemoryMappedTensor.from_tensor(tensor, shape=shape, filename=filename)
+        assert not list(tmp_path.iterdir())
+
+    @pytest.mark.parametrize("shape", [(0, 0), (0, 1), (0, 3)])
+    def test_shape_without_rows(self, tmp_path, shape):
+        # #4134: torch crashes for such a shape with columns
+        shape = torch.zeros(shape, dtype=torch.long)
+        kwargs = {"shape": shape, "dtype": torch.int16}
+        file = tmp_path / "file"
+        file.write_bytes(b"12")
+        td = TensorDict().memmap_(tmp_path / "td")
+        nt = torch.nested.nested_tensor([], dtype=torch.int16)
+        # narrow keeps the columns of the shape: (0, 1)
+        narrow = torch.nested.nested_tensor([torch.ones(2)], dtype=torch.int16)
+        narrow = narrow.narrow(0, 0, 0)
+        for name in ("narrow", "narrow.tdz"):
+            TensorDict(x=narrow).memmap(tmp_path / name)
+            loaded = TensorDict.load_memmap(tmp_path / name)["x"]
+            self._check_no_values(loaded, [], type(loaded))
+        for tensor in (
+            td.make_memmap("x", **kwargs),
+            TensorDict.load_memmap(tmp_path / "td")["x"],
+            MemoryMappedTensor.empty(**kwargs),
+            MemoryMappedTensor.zeros(filename=tmp_path / "zeros", **kwargs),
+            MemoryMappedTensor.from_filename(file, **kwargs),
+            pickle.loads(
+                pickle.dumps(MemoryMappedTensor.from_filename(file, **kwargs))
+            ),
+            MemoryMappedTensor.from_tensor(nt, shape=shape, filename=tmp_path / "nt"),
+            MemoryMappedTensor.from_storage(torch.ones(1).untyped_storage(), **kwargs),
+        ):
+            self._check_no_values(tensor, [])
+        assert file.read_bytes() == b"12"
 
 
 class TestReadWrite:
