@@ -4676,6 +4676,34 @@ class TestH5Indexing:
         assert isinstance(h5td.file.get("dangling", getlink=True), h5py.SoftLink)
         h5td.close()
 
+    @pytest.mark.parametrize("garbled", [True, False])
+    @pytest.mark.parametrize("call", ["new", "over", "stack"])
+    def test_failed_write_raises(self, tmp_path, monkeypatch, call, garbled):
+        # #4116: h5py makes the dataset before it writes the data. If the write
+        # fails, the name exists, but the entry must not count as written
+        path = tmp_path / "file.h5"
+        td = TensorDict(over=torch.ones(3), stack=NonTensorStack("p", "q", "r"))
+        td.to_h5(path).close()
+        dtype = h5py.string_dtype("ascii")
+        h5td = PersistentTensorDict(filename=path, mode="r+", dtype=dtype)
+        error = UnicodeEncodeError
+        left = []
+        if garbled:
+            left = _garble_next_error(
+                monkeypatch, h5py.Group, "create_dataset", _bad_utf8()
+            )
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "Replacing an array", UserWarning)
+            if call == "stack":
+                error = UnicodeDecodeError if garbled else error
+                with pytest.raises(error):
+                    h5td.set_("stack", NonTensorStack("h\xe9", "b", "c"))
+            else:
+                with pytest.raises(error):
+                    h5td.set(call, "h\xe9")
+        assert not left
+        h5td.close()
+
     def test_garbled_error_of_other_calls(self, tmp_path, monkeypatch):
         # #4116: reads of non-tensors, writes of strings, clone, and from_h5
         # raised if h5py garbled an error that they handle

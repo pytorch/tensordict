@@ -233,8 +233,13 @@ class _PersistentBackend:
     def check_storable(self, value) -> None:
         """Raises if a new array cannot hold ``value``, before an old one is deleted for it (#3848)."""
 
-    def try_create_dataset(self, file, key, value, kwargs) -> bool:
-        """Creates the array ``key`` with ``value``, or returns ``False`` if ``key`` exists."""
+    def try_create_dataset(
+        self, file, key, value, kwargs, *, replaced: bool = False
+    ) -> bool:
+        """Creates the array ``key`` with ``value``, or returns ``False`` if ``key`` exists.
+
+        ``replaced`` says that the caller has just deleted ``key``.
+        """
         raise NotImplementedError
 
     def copy_dataset(self, dest_file, key, src_node, kwargs) -> None:
@@ -756,7 +761,9 @@ class _H5Backend(_PersistentBackend):
                     "TensorDict saved with memmap."
                 )
 
-    def try_create_dataset(self, file, key, value, kwargs) -> bool:
+    def try_create_dataset(
+        self, file, key, value, kwargs, *, replaced: bool = False
+    ) -> bool:
         stack_shape = None
         if isinstance(value, _NonTensorStackArray):
             value, stack_shape = value.array, value.shape
@@ -771,9 +778,11 @@ class _H5Backend(_PersistentBackend):
         except (ValueError, OSError) as err:
             if "name already exists" in str(err):
                 return False
-            if isinstance(err, ValueError) and key in file:
+            if isinstance(err, ValueError) and not replaced and key in file:
                 # #4116: the text can be garbled. Ask again: any other error
-                # must not replace the entry
+                # must not replace the entry. If h5py made the array and then
+                # failed to write its data, this says that the name exists too:
+                # the caller deletes it, and the next call raises the error
                 try:
                     file.create_dataset(key, data=value, **kwargs)
                 except ValueError as again:
@@ -1427,7 +1436,9 @@ class _ZarrBackend(_PersistentBackend):
             create_kwargs["chunks"] = tuple(max(1, int(c)) for c in chunks)
         return create_kwargs
 
-    def try_create_dataset(self, file, key, value, kwargs) -> bool:
+    def try_create_dataset(
+        self, file, key, value, kwargs, *, replaced: bool = False
+    ) -> bool:
         from zarr.errors import ContainsArrayError, ContainsGroupError
 
         attributes = {}
@@ -3319,7 +3330,7 @@ class PersistentTensorDict(
                 self._backend.check_storable(value)
                 self._backend.delete(self.file, key)
                 self._backend.try_create_dataset(
-                    self.file, key, value, self._dataset_kwargs
+                    self.file, key, value, self._dataset_kwargs, replaced=True
                 )
             elif idx is None:
                 try:
@@ -3346,7 +3357,7 @@ class PersistentTensorDict(
                 )
                 self._backend.delete(self.file, key)
                 self._backend.try_create_dataset(
-                    self.file, key, value, self._dataset_kwargs
+                    self.file, key, value, self._dataset_kwargs, replaced=True
                 )
             # If we have a nested key, let's make sure we have the corresponding TD registered
             if subkey:
