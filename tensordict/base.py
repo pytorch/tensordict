@@ -1572,11 +1572,8 @@ def _holds_packed(td: Any, keys: Sequence[NestedKey] | None = None) -> bool:
     write, so it is a tight loop. With ``keys``, compiled code only looks at the
     entries that hold them, not to guard on the entries that a write leaves alone.
     """
-    firsts = None
     if keys is not None and is_dynamo_compiling():
-        firsts = [_unravel_key_to_tuple(key)[:1] for key in keys]
-        if () in firsts:  # not a key: update_ takes it for every entry
-            firsts = None
+        return any([_holds_packed(entry) for entry in _entries_at(td, keys)])
     cls = type(td)
     is_dict = False
     if cls is _TENSORDICT_TYPE:
@@ -1593,28 +1590,16 @@ def _holds_packed(td: Any, keys: Sequence[NestedKey] | None = None) -> bool:
     else:
         td = _unwrap(td)
         if type(td) is _TENSORDICT_TYPE:
-            return _holds_packed(td, keys)
+            return _holds_packed(td)
         if _is_packed(type(td)):
             return True
         if td._is_non_tensor:
             return False
         values = td._members_as_lists()
-        if values is not None:
-            if firsts is not None:
-                return any(_holds_packed(member, keys) for member in values)
-        elif td._reads_return_copies:
-            return False
-        elif firsts is None:
+        if values is None:
+            if td._reads_return_copies:
+                return False
             values = td.values()
-    if firsts is not None:
-        if is_dict:
-            values = [
-                value
-                for key, value in td.items()
-                if _unravel_key_to_tuple(key)[:1] in firsts
-            ]
-        else:
-            values = [td._get_str(first, None) for (first,) in firsts]
     for value in values:
         cls = type(value)
         if cls is Tensor:
@@ -1630,6 +1615,32 @@ def _holds_packed(td: Any, keys: Sequence[NestedKey] | None = None) -> bool:
         if _holds_packed(value):
             return True
     return False
+
+
+def _entries_at(td: Any, keys: Sequence[NestedKey]) -> list:
+    """The entries of the tensordict or dict ``td`` that hold ``keys``, without a look at the others.
+
+    A lazy stack gives those of its members, as reading an entry stacks it.
+    ``[td]`` where all of ``td`` counts.
+    """
+    firsts = [_unravel_key_to_tuple(key)[:1] for key in keys]
+    if () in firsts:  # not a key: update_ takes it for every entry
+        return [td]
+    if not _is_tensor_collection(type(td)):
+        return [
+            value
+            for key, value in td.items()
+            if _unravel_key_to_tuple(key)[:1] in firsts
+        ]
+    td = _unwrap(td)
+    if _is_packed(type(td)) or td._is_non_tensor:
+        return [td]
+    members = td._members_as_lists()
+    if members is not None:
+        return [entry for member in members for entry in _entries_at(member, keys)]
+    if td._reads_return_copies:
+        return []
+    return [td._get_str(first, None) for (first,) in firsts]
 
 
 def _has_packed(td: Any) -> bool:
@@ -4604,9 +4615,7 @@ def _flatten_nested_dicts(source: dict) -> dict:
     return result
 
 
-def _select_to_update(
-    td: TensorDictBase, value: TensorDictBase, keys_to_update: list[tuple]
-) -> TensorDictBase:
+def _select_to_update(td: TensorDictBase, value: Any, keys_to_update: list) -> Any:
     """The entries of ``value`` that ``td.update_(value, keys_to_update=keys_to_update)`` writes, for the route of ``update_`` without keys.
 
     A listed entry that ``td`` lacks raises ``KeyError``, as on the route with
@@ -8557,7 +8566,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                         "update_", input_dict_or_td, keys_to_update, dest=self
                     )
                 if not _is_tensor_collection(type(input_dict_or_td)):
-                    input_dict_or_td = _TENSORDICT_TYPE.from_dict(
+                    from tensordict import TensorDict
+
+                    input_dict_or_td = TensorDict.from_dict(
                         dict(input_dict_or_td), batch_dims=self.batch_dims
                     )
                 input_dict_or_td = _select_to_update(
