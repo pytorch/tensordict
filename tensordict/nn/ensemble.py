@@ -114,14 +114,19 @@ class EnsembleModule(TensorDictModuleBase):
             buffers.difference_update(module.parameters())
         # The trainable parameters that TensorDictParams would make buffers, by their
         # dtype. A parameter that the module registers only as a buffer stays a buffer.
-        keys = {
-            key
-            for key, param in module_td.items(True, True)
-            if isinstance(param, nn.Parameter)
-            and param.requires_grad
-            and param.dtype not in (torch.float, torch.double, torch.half)
-            and param not in buffers
-        }
+        # items() would give what a hook of a TensorDictParams returns instead.
+        keys = set()
+
+        def add_key(key, param):
+            if (
+                isinstance(param, nn.Parameter)
+                and param.requires_grad
+                and param.dtype not in (torch.float, torch.double, torch.half)
+                and param not in buffers
+            ):
+                keys.add(key)
+
+        module_td._fast_apply(add_key, named=True, nested_keys=True, filter_empty=True)
         params_td = module_td.expand(num_copies).to_tensordict()
 
         self.module = module

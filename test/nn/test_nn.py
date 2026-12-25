@@ -8190,6 +8190,18 @@ class TestEnsembleModule:
         names = [name for name, _ in params.named_parameters()]
         assert names == ["module.weight", "module.bias"]
 
+    def test_other_dtypes_get_post_hook(self):
+        # #4140: a hook that returns plain tensors does not hide the parameters
+        net = nn.Module()
+        net.params = TensorDictParams(
+            TensorDict(a=nn.Parameter(torch.ones(3, dtype=torch.bfloat16)))
+        )
+        net.params.register_get_post_hook(lambda td, value: value.data)
+        module = TensorDictModule(net, ["x"], ["y"])
+        params = EnsembleModule(module, num_copies=2).params_td
+        names = [name for name, _ in params.named_parameters()]
+        assert names == ["module.params.a"]
+
     def test_same_parameters_and_buffers_as_module(self):
         # #4013: also in the same order, which the state of an optimizer relies on
         net = nn.Sequential(nn.Linear(2, 3), nn.BatchNorm1d(3), nn.Linear(3, 1))
