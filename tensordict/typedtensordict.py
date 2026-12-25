@@ -14,12 +14,13 @@ from typing import Any, ClassVar
 import torch
 from tensordict._lazy import LazyStackedTensorDict
 from tensordict._pytree import _register_td_node
-from tensordict._td import _StateFromSource, TensorDict
+from tensordict._td import _nested_copies, _StateFromSource, TensorDict
 from tensordict._td_memmap import _TOP_LEVEL_SAVE
 from tensordict.base import (
     _is_packed,
     _is_tensor_collection,
     _register_tensor_class,
+    _Written,
     NO_DEFAULT,
     TensorDictBase,
 )
@@ -1141,6 +1142,20 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
         keys, values = leaves._items_list(True, True)
         self._write_back(keys, values, name)
         return self
+
+    # Override: as in TensorDict, the method runs on a copy of self in which
+    # each file that the source holds is a copy of its leaves (#4117). Over a
+    # file, update_ writes the leaves that it changes itself.
+    def _inplace_on_nested_copies(self, method, *args, **kwargs):
+        if self._reads_return_copies:
+            return super()._inplace_on_nested_copies(method, *args, **kwargs)
+        return TensorDict._inplace_on_nested_copies(self, method, *args, **kwargs)
+
+    def _tree_of_copies(self, written: _Written) -> TypedTensorDict:
+        if not written.opens_wrappers:
+            return self
+        written.in_wrapper = True
+        return self._wrap_td(_nested_copies(self._source, written))
 
     # Override: a lazy source indexes its members, so the result holds views of
     # them, as indexing the stack does; the base method would stack copies of

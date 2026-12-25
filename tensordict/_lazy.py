@@ -57,6 +57,7 @@ from tensordict._indexing import (
     _slices_ragged_dim,
 )
 from tensordict._td import (
+    _nested_copies,
     _NO_PACKED_MEMBERS,
     _SubTensorDict,
     _TensorDictKeysView,
@@ -102,6 +103,7 @@ from tensordict.base import (
     _warn_set_at_cast,
     _warn_stack_dim_name_taken,
     _write_back_members,
+    _Written,
     CompatibleType,
     is_tensor_collection,
     NO_DEFAULT,
@@ -4441,7 +4443,7 @@ class LazyStackedTensorDict(TensorDictBase):
     def _inplace_on_copies(self, method: Callable, *args, **kwargs) -> Self:
         # the public name of a hook such as _zero_
         name = method.__name__.lstrip("_")
-        written = []
+        written = _Written(name, (*args, *kwargs.values()))
         copies = self._stack_of_copies(written)
         result = method(copies, *args, **kwargs)
         if result is not copies:
@@ -4467,25 +4469,17 @@ class LazyStackedTensorDict(TensorDictBase):
         ``written``, for the member to write the copy back.
         """
         members = []
-        for td in self.tensordicts:
-            if isinstance(td, TensorDict):
-                # a member that holds files (#2775)
-                members.append(td._tree_of_copies(written))
-            elif isinstance(td, LazyStackedTensorDict) and not td._is_non_tensor:
-                members.append(td._stack_of_copies(written))
-            elif isinstance(td, _SubTensorDict) and not td._reads_return_copies:
-                # a view of a tensordict that holds a lazy stack (#3048)
-                members.append(td._tree_of_copies(written))
-            elif not td._reads_return_copies:
-                members.append(td)
-            elif _has_lazy_stack(td):
-                # a TypedTensorDict over a lazy stack, whose copy would split
-                # the keys over the members of that stack: changed as before
-                members.append(td)
+        for i, td in enumerate(self.tensordicts):
+            if isinstance(td, LazyStackedTensorDict):
+                stays = td._is_non_tensor
             else:
-                leaves = td._copy_of_leaves()
-                written.append((td, leaves))
-                members.append(leaves)
+                # a TypedTensorDict over a lazy stack of files changes them as before
+                stays = _is_non_tensor(type(td)) or (
+                    td._reads_return_copies and _has_lazy_stack(td)
+                )
+            written.path.append(i)
+            members.append(td if stays else _nested_copies(td, written, in_stack=True))
+            written.path.pop()
         return self._new_lazy_unsafe(*members, stack_dim=self.stack_dim)
 
     # Override: applies fn to each member in place, which is faster than
@@ -6052,6 +6046,9 @@ class LazyStackedTensorDict(TensorDictBase):
                     if (
                         type(td)._inplace_on_nested_copies
                         is TensorDictBase._inplace_on_nested_copies
+                        # a TypedTensorDict over a file
+                        or type(td)._wrapped_attr is not None
+                        and td._reads_return_copies
                     ):
                         # a file, which update_ writes on its fast route
                         # too, once it has raised so
