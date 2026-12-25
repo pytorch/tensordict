@@ -1444,7 +1444,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
     # Override: reads the counts into memory, and maps the rows.
     @classmethod
     def _load_memmap(cls, prefix, metadata, device=None, out=None, **kwargs):
-        if type(out) is not cls or out.batch_size != torch.Size(metadata["shape"]):
+        if not isinstance(out, cls) or out.batch_size != torch.Size(metadata["shape"]):
             out = None  # the loaded entry replaces one of another type or size
         elif out.is_locked:
             raise RuntimeError(_LOCK_ERROR)
