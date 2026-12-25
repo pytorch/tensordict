@@ -379,9 +379,12 @@ and a stack of the rows would lose the counts. What a stack does member by
 member works. `contiguous`, `to_tensordict` and `densify` stack the members
 with `torch.stack`, which joins the rows. The writes and the arithmetic methods
 of a dense tensordict take a lazy value or operand in this form
-(`_join_packed`), and its other methods raise before they write anything. A lazy
+(`_join_packed`, which raises for members with different keys: the copy would
+leave some out), and its other methods raise before they write anything. A lazy
 stack further down in a value is not joined, and raises: `update` would make a
 lazy stack of the tensordict that it merges the value into, with its entries.
+`update_` of a lazy stack gives each member the leaves of a value that it cannot
+split. Rows are no such leaves, so a value for an entry then raises.
 The constructor and the writes of a whole `rows` refuse a lazy stack
 (`_check_rows`), but nothing stops a user from putting one into the rows later.
 
@@ -389,13 +392,14 @@ The constructor and the writes of a whole `rows` refuse a lazy stack
 methods look for one in `self` with `_holds_packed`, and check that the counts
 of the operands are equal. The writes (`update`, `update_`, `update_at_`,
 `td[index] = value`) look for one in the value with `_check_packed_write`, and
-check that it fits before they write anything. An entry refuses a value of
-another kind itself, when the write reaches it, and so does `update` at a lazy
-stack without an entry for a tensordict that holds one. The walk of `update_` with
-`keys_to_update` visits every entry of the value, and a `Packed` one pairs up
-only with one of the same counts, so the value first loses those that no key
-selects (`_packed_to_update`). A new operation that would lose the counts calls
-`_refuse_packed`.
+check that it fits before they write anything. The check splits a value among
+the members of a lazy stack exactly as the write does (`Packed._pairs`). An
+entry refuses a value of another kind itself, when the write reaches it, and so
+does `update` at a lazy stack without an entry for a tensordict that holds one.
+The walk of `update_` with `keys_to_update` visits every entry of the value, and
+a `Packed` one pairs up only with one of the same counts, so the value first
+loses those that no key selects (`_packed_to_update`). A new operation that would
+lose the counts calls `_refuse_packed`.
 
 Compiled code does the same, at the cost of one guard on `base._PACKED`: a
 function that was compiled before the first entry compiles once more after it.

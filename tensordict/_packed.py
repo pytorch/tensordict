@@ -336,6 +336,11 @@ _NEW_BATCH = (
     "A write cannot change the number of rows of an element. Build a new batch "
     "instead, for example with torch.cat([batch[keep], new])."
 )
+_NO_BROADCAST = (
+    "update_() gives each member of a lazy stack the leaves of a value that has not one "
+    "part for each, and the rows of a Packed entry do not broadcast as leaves do. Give "
+    "the value the batch size of the stack, for example with expand()."
+)
 _NOT_ROWS = (
     "Expected a number or a Packed entry to write into a Packed entry, got a {}. Wrap "
     "its rows, as in Packed(rows, counts=counts), or write into the rows."
@@ -706,7 +711,9 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             out = out.unflatten(0, (numel, slots))
             out = getattr(out, {"max": "amax", "min": "amin"}.get(reduce, "sum"))(1)
         if reduce == "mean":
-            out = out / segments.counts.reshape(-1, *[1] * (x.ndim - 1))
+            counts = segments.counts.reshape(-1, *[1] * (x.ndim - 1))
+            # a new tensor, as autograd cannot save counts made in inference mode
+            out = out / (counts.to(out.dtype) if inexact else counts)
             dtype = dtype if inexact else out.dtype
         return out.to(dtype).reshape(segments.shape + x.shape[1:])
 
@@ -800,7 +807,8 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
         n, device = self._batch_size.numel(), self._segments.counts.device
         whole = torch.arange(n, device=device).reshape(self._batch_size)
         ids = fn(whole)
-        return ids, _run_of(ids, whole)
+        # an index with gaps, as that of transpose(), fails with backend="aot_eager"
+        return ids.contiguous(), _run_of(ids, whole)
 
     def _by_position(self, fn: Callable[[Tensor], Tensor], names=None) -> Packed:
         """Moves, repeats or selects elements as ``fn`` does with a tensor of their numbers.
@@ -1453,13 +1461,14 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
     # The base calls them on base._PACKED, which is this class once one exists.
 
     @staticmethod
-    def _pairs(td, other, keys_to_update=None, index=NO_DEFAULT):
+    def _pairs(td, other, keys_to_update=None, index=NO_DEFAULT, broadcasts=False):
         """Yields ``(old, new, index, keys)`` for each key of ``other`` where one of the entries ``old`` of ``td`` and ``new`` of ``other`` is Packed; ``old`` is None if ``td`` lacks it.
 
         ``index``, if given, is the index of ``td`` that ``other`` goes to, and
         ``keys`` is what ``keys_to_update`` selects of the entry, or None for all
         of it. A lazy stack gives the pairs of each member, with the index of the
         member. Next to a dense tensordict, one that holds a Packed entry raises.
+        ``broadcasts`` is that of ``_check_write``.
         """
         td, other = (x if isinstance(x, dict) else base._unwrap(x) for x in (td, other))
         if td is other:
@@ -1469,10 +1478,26 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             return
         members = td._members_as_lists()
         if members is not None:
+            if not base._holds_packed(other, keys_to_update) and (
+                not base._holds_packed(td, keys_to_update)
+            ):
+                return  # what the keys select can broadcast as it does on its own
+            if (
+                broadcasts
+                and not isinstance(other, dict)
+                and other.batch_size[td.stack_dim : td.stack_dim + 1] != (len(members),)
+            ):
+                for member in members:
+                    pairs = Packed._pairs(member, other, keys_to_update, index, True)
+                    if any(old is not None for old, *_ in pairs):
+                        raise RuntimeError(_NO_BROADCAST)
+                return
             for member, piece, member_index in Packed._parts_of_members(
                 td, members, other, index
             ):
-                yield from Packed._pairs(member, piece, keys_to_update, member_index)
+                yield from Packed._pairs(
+                    member, piece, keys_to_update, member_index, broadcasts
+                )
             return
         if td._reads_return_copies or td._is_non_tensor:
             return  # a file or a view holds no Packed entry
@@ -1514,12 +1539,12 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             if is_packed:
                 yield old, new, index, below
             else:
-                yield from Packed._pairs(old, new, below, index)
+                yield from Packed._pairs(old, new, below, index, broadcasts)
 
     @staticmethod
     def _parts_of_members(td, members, other, index):
-        """Yields ``(member, piece, member_index)`` for what each member of the lazy stack ``td`` takes of ``other``."""
-        shape = td.batch_size
+        """Yields ``(member, piece, member_index)`` for what each member of the lazy stack ``td`` takes of ``other``: the same parts as the write gives them."""
+        shape, dim = td.batch_size, td.stack_dim
         if index is not NO_DEFAULT:
             try:
                 shape = _getitem_batch_size(shape, index)
@@ -1535,13 +1560,17 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             for i, member_index, piece in td._split_value(index, other):
                 yield members[i], piece, () if member_index is None else member_index
             return
-        if other.batch_size[: len(shape)] != shape:
-            other = other.copy()
-            try:
-                other.batch_size = shape  # as update() does
-            except RuntimeError:
-                return  # the write itself says that the sizes differ
-        for member, piece in _zip_strict(members, other.unbind(td.stack_dim)):
+        if getattr(other, "stack_dim", None) == dim:
+            pieces = other.tensordicts  # a longer stack has more than update() reads
+        else:
+            if other.batch_size[dim : dim + 1] != (len(members),):
+                other = other.copy()
+                try:
+                    other.batch_size = shape  # as update() does
+                except RuntimeError:
+                    return  # the write itself says that the sizes differ
+            pieces = other.unbind(dim)
+        for member, piece in zip(members, pieces):
             yield member, piece, index
 
     @staticmethod
@@ -1567,16 +1596,16 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
         index=NO_DEFAULT,
         *,
         resizes=False,
-        splits=False,
+        broadcasts=False,
         keys_to_update=None,
     ):
         """Raises if a Packed entry of ``value`` does not fit the entry of ``td`` that it would be written into.
 
         ``index`` is the index of the batch that the write goes to. Without it,
-        the write is ``update`` or ``update_``, which take a value of another
-        kind too, unless it ``splits`` the value among the members of the lazy
-        stack ``td``. With ``resizes``, one of another batch size replaces the
-        entry.
+        the write is ``update`` or, with ``broadcasts``, ``update_``. A dense
+        ``td`` then takes a value of another kind too: ``update`` replaces the
+        entry, and ``update_`` skips it. With ``resizes``, an entry of another
+        batch size replaces that of ``td``.
         """
         if (
             isinstance(td, _SubTensorDict)
@@ -1586,22 +1615,11 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             raise NotImplementedError(_NO_PACKED_VIEW)  # a view of a view
         if keys_to_update is not None:
             keys_to_update = [_unravel_key_to_tuple(key) for key in keys_to_update]
-        if splits and value.batch_size[: td.batch_dims] != td.batch_size:
-            # update_ broadcasts each leaf to the members, which rows do not do
-            for key in value.keys(True):
-                key = (*_unravel_key_to_tuple(key), "rows")
-                for above in base._packed_above(td, key):
-                    if keys_to_update is None or any(
-                        above[: len(k)] == k[: len(above)] for k in keys_to_update
-                    ):
-                        raise RuntimeError(
-                            f"update_() cannot write a value of batch size "
-                            f"{list(value.batch_size)} into the Packed entry {above} of a "
-                            f"lazy stack of batch size {list(td.batch_size)}. Give the "
-                            "value this batch size, for example with expand()."
-                        )
-            return
-        for old, new, at, keys in Packed._pairs(td, value, keys_to_update, index):
+        # update_ would split the rows of a plain tensordict among the members
+        splits = broadcasts and base._unwrap(td)._members_as_lists() is not None
+        for old, new, at, keys in Packed._pairs(
+            td, value, keys_to_update, index, broadcasts
+        ):
             if isinstance(old, Packed) and isinstance(new, Packed):
                 if keys is not None:
                     keys = [key[1:] for key in keys if key[:1] in ((), ("rows",))]

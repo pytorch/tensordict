@@ -4045,6 +4045,8 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
                 self.idx,
                 keys_to_update=keys_to_update,
             )
+            if _td_base._stacks_packed(input_dict_or_td, keys_to_update):
+                raise NotImplementedError(_NO_PACKED_MEMBERS)
         keys = set(self.keys(False))
         # whether keys_to_update has a deeper key, under which an entry that
         # self lacks is written whole (#3360): set at the first such entry

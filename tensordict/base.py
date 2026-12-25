@@ -1715,12 +1715,19 @@ def _packed_to_update(td: TensorDictBase, value: Any, keys: list[tuple]) -> Any:
     from tensordict import TensorDict
 
     if _holds_packed(value, keys):
-        value = _check_packed_write(td, value, keys_to_update=keys)
-    if type(_unwrap(td))._update_ is not TensorDictBase._update_:
-        # a lazy stack calls update_ on its members, a view writes key by key
-        return value
+        value = _check_packed_write(td, value, keys_to_update=keys, broadcasts=True)
+    td = _unwrap(td)
+    members = td._members_as_lists()
+    if members is None and type(td)._update_ is not TensorDictBase._update_:
+        return value  # a view writes key by key
     if not _is_tensor_collection(type(value)):
         value = TensorDict.from_dict(dict(value), batch_dims=td.batch_dims)
+    if members is not None:
+        dim = td.stack_dim  # ty: ignore[unresolved-attribute]
+        if value.batch_size[dim : dim + 1] == (len(members),):
+            # update_ of each member leaves them out of its part. A new stack would
+            # hide that this one holds members of td in another order (#3444).
+            return value
     return _without_unselected(value, keys)
 
 
@@ -1736,6 +1743,7 @@ def _check_packed_write(
     *,
     keys_to_update: Sequence[NestedKey] | None = None,
     resizes: bool = False,
+    broadcasts: bool = False,
 ) -> Any:
     """Raises if a :class:`~tensordict.Packed` entry of ``value`` does not fit the entry of ``td`` that it would be written into, and returns ``value``.
 
@@ -1745,16 +1753,20 @@ def _check_packed_write(
     """
     keys = None
     if is_dynamo_compiling():
-        # it would guard on the entries that the write leaves alone. But the write
-        # reads every entry of a lazy stack, so that is joined first
+        # it would guard on the entries that the write leaves alone
         keys = keys_to_update
         value = _join_packed(value, td)
     if _holds_packed(value, keys):
         if not (isinstance(value, dict) or _is_tensor_collection(type(value))):
             value = dict(value)  # another mapping
-        value = _join_packed(value, td)
+        value = _join_packed(value, td, _holds_packed)
         _PACKED._check_write(
-            td, value, index, keys_to_update=keys_to_update, resizes=resizes
+            td,
+            value,
+            index,
+            keys_to_update=keys_to_update,
+            resizes=resizes,
+            broadcasts=broadcasts,
         )
     return value
 
@@ -1765,28 +1777,79 @@ def _check_packed_operands(td: TensorDictBase, others: Sequence[Any]) -> None:
         _PACKED._check_operands(td, others)
 
 
-def _stacks_packed(td: TensorDictBase) -> bool:
-    """Whether a lazy stack in ``td`` holds a :class:`~tensordict.Packed` entry, which the stack does not read."""
-    td = _unwrap(td)
-    if td._members_as_lists() is not None:
-        return _holds_packed(td)
-    return not td._reads_return_copies and any(
-        _stacks_packed(value) for value in td.values() if _is_nested_td(value)
-    )
+def _stacks_packed(td: Any, keys: Sequence[NestedKey] | None = None) -> bool:
+    """Whether a lazy stack in the tensordict or dict ``td`` holds a :class:`~tensordict.Packed` entry, which the stack does not read.
+
+    With ``keys``, only an entry of which one of them selects a part counts.
+    """
+    if not isinstance(td, dict):
+        td = _unwrap(td)
+        if td._members_as_lists() is not None:
+            return _holds_packed(td, keys)
+        if td._reads_return_copies:
+            return False
+    if keys is not None:
+        keys = [_unravel_key_to_tuple(key) for key in keys]
+    for name, value in td.items():
+        name, below = _unravel_key_to_tuple(name), None
+        if keys is not None:
+            below = [k[len(name) :] for k in keys if k[: len(name)] == name[: len(k)]]
+        if (isinstance(value, dict) or _is_nested_td(value)) and below != []:
+            if _stacks_packed(value, below):
+                return True
+    return False
 
 
-def _join_packed(value: Any, td: TensorDictBase | None = None) -> Any:
+def _check_shared_keys(td: TensorDictBase) -> None:
+    """Raises if only some members of a lazy stack in ``td`` hold an entry, which ``contiguous()`` would leave out."""
+    members = td._members_as_lists()
+    if members is None:
+        nodes = [value for value in td.values() if _is_nested_td(value)]
+    else:
+        nodes = members
+        keys = [set(member.keys(True)) for member in members]
+        if any([k != keys[0] for k in keys]):
+            key = min(set.union(*keys) - set.intersection(*keys), key=str)
+            raise RuntimeError(
+                "Cannot join the samples of a lazy stack with a Packed entry: only some "
+                f"of them have the key {key!r}."
+            )
+    for node in nodes:
+        _check_shared_keys(_unwrap(node))
+
+
+def _reads_packed(stack: TensorDictBase) -> bool:
+    """Whether one of the entries that the lazy ``stack`` has at the top is a :class:`~tensordict.Packed` one: a loop over its items would read it."""
+    members = _unwrap(stack)._members_as_lists()
+    if members is None:
+        return any([_is_packed(type(value)) for value in _unwrap(stack).values()])
+    return any([_reads_packed(member) for member in members])
+
+
+def _join_packed(
+    value: Any,
+    td: TensorDictBase | None = None,
+    holds: Callable[[Any], bool] | None = None,
+) -> Any:
     """The dense copy of a lazy stack that holds a :class:`~tensordict.Packed` entry, as the stack does not join the rows of its members, or ``value`` itself.
 
-    Also ``value`` itself if ``td``, which takes it, is a lazy stack too.
+    Also ``value`` itself if ``td``, which takes it, is a lazy stack too. Raises
+    if the members have different keys, rather than leave an entry out.
+    Compiled code would guard on all that it looks at, so it only looks for the
+    entries that a write of the stack reads, and leaves those below for the write
+    of the nested tensordict. ``holds`` replaces this look.
     """
+    if holds is None:
+        holds = _reads_packed if is_dynamo_compiling() else _holds_packed
     if (
         _is_tensor_collection(type(value))
         and _unwrap(value)._members_as_lists() is not None
         and (td is None or _unwrap(td)._members_as_lists() is None)
-        and _holds_packed(value)
+        and holds(value)
     ):
-        return _unwrap(value).contiguous()
+        value = _unwrap(value)
+        _check_shared_keys(value)
+        return value.contiguous()
     return value
 
 
@@ -1798,7 +1861,7 @@ def _packed_operand(td: TensorDictBase, value: Any) -> Any:
     if not _is_tensor_collection(type(value)) or not _holds_packed(value):
         return value
     stack, shape = _unwrap(td), td.batch_size
-    value = _join_packed(value, td)
+    value = _join_packed(value, td, _holds_packed)
     if value.batch_size != shape:
         # rows do not broadcast as tensors do
         value = value.expand(torch.broadcast_shapes(shape, value.batch_size))
@@ -1835,32 +1898,20 @@ def _packed_operands(
     return others, kwargs
 
 
-def _first_member(td: Any) -> Any:
-    """The first tensordict that a lazy stack ``td`` stacks, else ``td`` itself."""
-    while type(td) is not _TENSORDICT_TYPE and not isinstance(td, dict):
-        members = td._members_as_lists()
-        if not members:
-            break
-        td = _unwrap(members[0])
-    return td
-
-
 def _packed_above(td: TensorDictBase, key: tuple[str, ...]) -> list[tuple[str, ...]]:
     """The keys of the :class:`~tensordict.Packed` entries of ``td`` that ``key`` passes through, the outermost first."""
-    found = []
-    for i in range(1, len(key)):
-        td = _first_member(_unwrap(td))
-        if (
-            td._members_as_lists() is not None  # a lazy stack without members
-            or type(td)._reads_return_copies is True  # a file, which holds none
-        ):
-            break
-        td = td._get_str(key[i - 1], None)
-        if not _is_tensor_collection(type(td)):
-            break
-        if _is_packed(type(td)):
-            found.append(key[:i])
-    return found
+    td = _unwrap(td)
+    members = td._members_as_lists()
+    if members is not None:
+        # a member can have an entry that another one lacks
+        return sorted({k for td in members for k in _packed_above(td, key)}, key=len)
+    if len(key) < 2 or type(td)._reads_return_copies is True:  # a file holds none
+        return []
+    entry = td._get_str(key[0], None)
+    if not _is_tensor_collection(type(entry)):
+        return []
+    found = [key[:1]] if _is_packed(type(entry)) else []
+    return found + [(key[0], *k) for k in _packed_above(entry, key[1:])]
 
 
 def _check_packed_above(
@@ -2647,16 +2698,14 @@ def _stand_in(
     """What ``_apply_nest`` pairs the nested tensordict ``item`` of ``td`` with if the other tensordict lacks it.
 
     A stand-in with no entries pairs every leaf below with the default (#3630).
-    ``update_`` keeps the non-tensor entries of the parent ``td``, which
-    ``_skip_non_tensor_dest`` skips (#3605). A Packed entry only pairs up with one
-    of the same counts, so it gets one, and those of ``td`` are left out.
+    ``update_`` keeps the entries of the parent ``td`` that are no tensors, of
+    which ``_skip_non_tensor_dest`` skips the non-tensor ones (#3605). A Packed
+    entry only pairs up with one of the same counts: it gets one, and no entry of
+    the parent that has its name.
     """
     if _PACKED is not None and _is_packed(type(item)):
         return item.empty()
-    out = td.empty(recurse=is_update)
-    if is_update and _has_packed(out):
-        out = _without_unselected(out, [])
-    return out
+    return td.empty(recurse=is_update and not _has_packed(item))
 
 
 def _skip_non_tensor_dest(fn: Callable) -> Callable:
@@ -8996,7 +9045,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     if vals:
                         return vals, other_val, None
         if _PACKED is not None:
-            input_dict_or_td = _check_packed_write(self, input_dict_or_td)
+            input_dict_or_td = _check_packed_write(
+                self, input_dict_or_td, broadcasts=True
+            )
         keys, vals = self._items_list(True, True)
         source = dict(zip(*input_dict_or_td._items_list(True, True)))
         new_keys = [key for key in keys if key in source]

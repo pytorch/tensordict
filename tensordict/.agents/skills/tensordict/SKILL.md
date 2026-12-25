@@ -14,7 +14,7 @@ description: Use when PyTorch code keeps several tensors together as one object,
 | Fixed, named fields, and methods that act on them (a state, a particle set, a sample) | `TensorClass` |
 | Names known only at run time, or nested groups (variables from a config file, a state dict) | `TensorDict` |
 | Samples with different keys, or of different sizes that you edit one by one | `lazy_stack` of either |
-| Samples of different sizes, to compute on together or to save (molecules, meshes, graphs, time series, token sequences) | a `Packed` field (below) |
+| Samples of different sizes, to compute on together or to save (molecules, meshes, graphs, time series, token sequences) | a `Packed` field (0.17 or later, below) |
 | A dataset or trajectory larger than memory | files that you fill step by step (below) |
 | One or two tensors that are never indexed, stacked, or saved together, or a tight loop over tiny tensors | plain tensors or a dataclass: each operation on a container adds tens of microseconds |
 | Tables to filter, group, and join, or code outside PyTorch | something else (pandas, Polars, xarray) |
@@ -90,6 +90,8 @@ length = (pos[ends[:, 0]] - pos[ends[:, 1]]).norm(dim=-1)
 energy = batch.bonds.segment_reduce((length - 1) ** 2, "sum")  # [2]
 large = batch[batch.atoms.counts > 4]  # a Crystal of batch_size [1], with its atoms and bonds
 ```
+
+Before 0.17, there is no `Packed`: put the items of all samples in one `TensorClass`, with a field that holds the index of the sample, and sum them with `index_add`, as in [this example](https://docs.pytorch.org/tensordict/0.16/variable_size_batches.html#packed-layout-with-offsets).
 
 Always read bonds, edges, and mesh elements through `global_index`: the stored numbers start at 0 in each sample, so without it you get rows of other samples, and no error. It does not check the range: subtract 1 from numbers that start at 1. Write each method for a batch: it also runs on a single sample. `Packed` is experimental. Nested tensors and padding are [other layouts](https://docs.pytorch.org/tensordict/stable/variable_size_batches.html).
 

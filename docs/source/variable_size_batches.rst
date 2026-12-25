@@ -443,10 +443,13 @@ Limits of packed entries
 - A lazy stack of samples with packed entries works sample by sample. To read
   such an entry for all of them, call ``contiguous()`` first. A batch that is no
   lazy stack does that itself with the value of a write and with an operand, so
-  all of their fields must stack. It raises for a lazy stack nested in a value.
-  The rows themselves cannot be a lazy stack.
+  all of their samples must have the same keys, and all of their fields must
+  stack. It raises for a lazy stack nested in a value. The rows themselves
+  cannot be a lazy stack.
 - A write cannot change the number of rows of a sample. Replace the whole
-  entry, as in :ref:`packed-entries`.
+  entry, as in :ref:`packed-entries`. An operation on the rows with
+  ``inplace=True`` that changes their number, such as ``gather``, leaves the
+  counts as they are, and nothing notices.
 - Arithmetic on the batch acts on every field of the rows, atom numbers
   included.
 - A slice that skips samples, such as ``batch[::2]`` or ``batch[:, 0]``, copies

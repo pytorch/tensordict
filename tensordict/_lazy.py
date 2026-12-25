@@ -3253,7 +3253,9 @@ class LazyStackedTensorDict(TensorDictBase):
             if _has_packed(self):
                 # before a member is written: the next one may not fit
                 for source, tensordict_dest in _zip_strict(list_item, self.tensordicts):
-                    _td_base._check_packed_write(tensordict_dest, source)
+                    _td_base._check_packed_write(
+                        tensordict_dest, source, broadcasts=True
+                    )
             for source, tensordict_dest in _zip_strict(list_item, self.tensordicts):
                 tensordict_dest.update_(source)
         else:
@@ -3293,18 +3295,21 @@ class LazyStackedTensorDict(TensorDictBase):
             return out
         return TensorDictBase._to_tensordict(self, retain_none=retain_none)
 
-    def _dense_if_packed(self, dense: Callable, like: Any) -> Any:
+    def _dense_if_packed(
+        self, dense: Callable, like: Any, names: Sequence[str] | None = None
+    ) -> Any:
         """The dense stack of the ``dense`` members if ``like`` holds ``Packed`` entries, which the stack does not join when it reads them, else ``None``.
 
         ``like`` is the first member for a result with the keys that all the
-        members share, and else the stack.
+        members share, and else the stack. Without ``names``, the result has those
+        of the stack if its members have names.
         """
         if not _has_packed(like):
             return None
         # where() can give members of a tensorclass and plain ones
         members = [_unwrap(dense(td)) for td in self.tensordicts]
         out = torch.stack(members, self.stack_dim)
-        names = self._maybe_names()
+        names = names or self._maybe_names()
         if names != out._maybe_names():
             out._set_names(names)
         return out
@@ -4003,9 +4008,6 @@ class LazyStackedTensorDict(TensorDictBase):
 
     # Override: stack the entries of the members, padding the exclusive keys.
     def _densify(self, layout: torch.layout) -> TensorDictBase:
-        out = self._dense_if_packed(lambda td: td.densify(layout=layout), self)
-        if out is not None:
-            return out
         try:
             names = self.names
         except ValueError:
@@ -4018,6 +4020,9 @@ class LazyStackedTensorDict(TensorDictBase):
             if self._td_dim_name is not None:
                 names = [None] * self.batch_dims
                 names[self.stack_dim] = self._td_dim_name
+        out = self._dense_if_packed(lambda td: td.densify(layout=layout), self, names)
+        if out is not None:
+            return out
         result = TensorDict._new_unsafe(
             batch_size=self.batch_size, device=self.device, names=names
         )
@@ -5903,10 +5908,9 @@ class LazyStackedTensorDict(TensorDictBase):
         if _td_base._PACKED is not None and _td_base._holds_packed(
             self, keys_to_update
         ):
-            # the rows of all the elements in a plain tensordict would be split
-            # among the members as if they were elements
+            # before a member is written, and also for a value without such an entry
             _td_base._PACKED._check_write(
-                self, input_dict_or_td, keys_to_update=keys_to_update, splits=True
+                self, input_dict_or_td, keys_to_update=keys_to_update, broadcasts=True
             )
         reorders = isinstance(
             input_dict_or_td, LazyStackedTensorDict
