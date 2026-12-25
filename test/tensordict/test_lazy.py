@@ -3708,7 +3708,7 @@ class TestLazyStackedTensorDict:
         assert isinstance(
             results[0]["n"] if nested else results[0], LazyStackedTensorDict
         )
-        assert (wrap(stack) > 0).bitwise_and(wrap(empty)).is_empty()
+        assert (wrap(empty) % 2).is_empty()
 
     @pytest.mark.parametrize("nested", [False, True])
     @pytest.mark.parametrize("stack_dim", [0, 1])

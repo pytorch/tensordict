@@ -268,8 +268,9 @@ class _PointwiseOps:
             filter_empty=True,
             default=None,
         )
-        if result is None:
-            # no entry is left: an empty tensordict, as td * 2 gives for one
+        # not is_empty(), which is True for a lazy stack whose members share no key
+        if result is None and not self._items_list(True, True)[0]:
+            # self has no entry: an empty tensordict, as td * 2 gives for one
             result = self._fast_apply(lambda x: None, propagate_lock=True)
         if items:
             result.update(items)

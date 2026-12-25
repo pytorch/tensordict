@@ -730,13 +730,13 @@ class TestPointwiseOps:
             empty & empty,
             empty.logical_and(torch.tensor(True)),
             empty.bitwise_and(empty),
-            td & empty,
-            td.logical_and(empty),
         ]:
             assert type(result) is TensorDict
             assert result.is_empty()
             assert result.batch_size == td.batch_size
         assert list((empty % 2).keys()) == list((empty * 2).keys())
+        # not an empty tensordict: the entries of td would be lost without a sign
+        assert (td & empty) is None
 
     @pytest.mark.parametrize("keyword", [False, True])
     @pytest.mark.parametrize("lazy", [False, True])
