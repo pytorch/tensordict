@@ -232,11 +232,10 @@ def _nested_copies(
         return td
     in_wrapper = written.in_wrapper
     written.in_wrapper = in_wrapper or opens
-    n_files = written.n_files
+    n_copies = len(written) + written.n_unwritten
     copies = td
     if is_file:
         copies = wrapped._copy_of_leaves()
-        written.n_files += 1
         if not written.in_wrapper or (
             copies._tensordict
             and (
@@ -245,12 +244,14 @@ def _nested_copies(
             )
         ):
             written.append((td, copies))
+        else:
+            written.n_unwritten += 1
     elif is_stack:
         copies = wrapped._stack_of_copies(written)
     elif isinstance(wrapped, (TensorDict, _SubTensorDict)):
         copies = wrapped._tree_of_copies(written)
     written.in_wrapper = in_wrapper
-    if written.n_files == n_files:
+    if len(written) + written.n_unwritten == n_copies:
         return td
     if is_file and not is_tensorclass:
         return copies

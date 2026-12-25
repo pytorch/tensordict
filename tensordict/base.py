@@ -4126,8 +4126,8 @@ class _Written(list):
 
     While the tree of copies is built, ``path`` leads to the tensordict that is
     being copied, with an ``int`` for a member of a lazy stack, ``in_wrapper``
-    is whether it is in a tensorclass or a ``TypedTensorDict``, and ``n_files``
-    counts the files that have been replaced.
+    is whether it is in a tensorclass or a ``TypedTensorDict``, and
+    ``n_unwritten`` counts the files whose copies aren't written back.
     """
 
     def __init__(self, method: str, operands: Sequence) -> None:
@@ -4140,7 +4140,7 @@ class _Written(list):
         self.update_input = operands[0] if method == "update_" else None
         self.path = []
         self.in_wrapper = False
-        self.n_files = 0
+        self.n_unwritten = 0
 
 
 def _has_input(value: Any, path: Sequence[str | int]) -> bool:
