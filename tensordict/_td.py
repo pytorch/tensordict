@@ -78,6 +78,7 @@ from tensordict.base import (
     _warn_update_keys_narrowed,
     _wrap_extra_state,
     _write_back_members,
+    _Written,
     BEST_ATTEMPT_INPLACE,
     CompatibleType,
     is_tensor_collection,
@@ -103,6 +104,7 @@ from tensordict.utils import (
     _infer_size_impl,
     _is_non_tensor,
     _is_safe_legacy_key,
+    _is_tensorclass,
     _is_unbatched,
     _jagged_split,
     _KEY_ERROR,
@@ -207,7 +209,7 @@ def _nested_members_hold_leaf(td: TensorDict) -> bool:
     return False
 
 
-def _nested_copies(td: TensorDictBase, written: list) -> TensorDictBase:
+def _nested_copies(td: TensorDictBase, written: _Written) -> TensorDictBase:
     """What replaces ``td``, a nested tensordict or a member of a lazy stack, in the tree of ``_tree_of_copies``.
 
     ``td`` itself if nothing in it reads copies. A tensorclass or a
@@ -218,10 +220,18 @@ def _nested_copies(td: TensorDictBase, written: list) -> TensorDictBase:
 
     copies = td
     wrapped = _unwrap(td)
+    is_stack = isinstance(wrapped, LazyStackedTensorDict)
+    is_file = wrapped._reads_return_copies and not is_stack
+    if (
+        wrapped is not td
+        and not written.opens_wrappers
+        and (_is_tensorclass(type(td)) or not is_file)
+    ):
+        return td
     n_written = len(written)
-    if isinstance(wrapped, LazyStackedTensorDict):
+    if is_stack:
         copies = wrapped._stack_of_copies(written)
-    elif wrapped._reads_return_copies:
+    elif is_file:
         copies = wrapped._copy_of_leaves()
         written.append((td, copies))
     elif isinstance(wrapped, (TensorDict, _SubTensorDict)):
@@ -3333,7 +3343,7 @@ class TensorDict(TensorDictBase):
     def _inplace_on_nested_copies(self, method: Callable, *args, **kwargs) -> Self:
         # the public name of a hook such as _zero_
         name = method.__name__.lstrip("_")
-        written = []
+        written = _Written(name, (*args, *kwargs.values()))
         copies = self._tree_of_copies(written)
         result = method(copies, *args, **kwargs)
         if result is not copies:

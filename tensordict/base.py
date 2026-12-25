@@ -4116,6 +4116,24 @@ def _write_back_inplace(method: Callable) -> Callable:
 _WRITE_BACK_INPLACE_CODE = _write_back_inplace(lambda self: self).__code__
 
 
+class _Written(list):
+    """The ``(td, leaves)`` pairs that ``_write_back_members`` writes back after an in-place method.
+
+    ``opens_wrappers`` is ``False`` for the methods that list the leaves before
+    they broadcast a tensor. The broadcast writes the files in tensorclasses and
+    ``TypedTensorDict``s itself, and returns a new tensordict where it can't
+    (see ``_holds_leaves_of``), so ``_nested_copies`` leaves these as they are.
+    """
+
+    def __init__(self, method: str, operands: Sequence) -> None:
+        self.opens_wrappers = method not in (
+            "clamp_max_",
+            "clamp_min_",
+            "maximum_",
+            "minimum_",
+        ) or not any(isinstance(x, Tensor) and x.ndim for x in operands)
+
+
 def _write_back_members(written: list, method: str) -> None:
     """Writes back the copies of the leaves that the in-place ``method`` changed.
 

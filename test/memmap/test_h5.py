@@ -3677,6 +3677,46 @@ def test_inplace_methods_lazy_stack_of_wrappers_write_file(tmp_path, layout):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("method", ["clamp_max_", "clamp_min_", "maximum_", "minimum_"])
+@pytest.mark.parametrize(
+    "layout",
+    [
+        lambda file: TensorDict(m=_FileN(n=file, batch_size=[3]), batch_size=[3]),
+        lambda file: _TypedNested(a=torch.zeros(3), n=file, batch_size=[3]),
+    ],
+    ids=["nested-tensorclass", "typed"],
+)
+def test_inplace_clamp_tensor_nested_wrapper(tmp_path, layout, method):
+    # #4117: with a tensor operand, these methods write to a file in a
+    # tensorclass or a TypedTensorDict too, and return a new tensordict where
+    # the file can't take the result
+    td = TensorDict(x=torch.arange(3.0), batch_size=[3])
+    file = PersistentTensorDict.from_dict(td, filename=tmp_path / "file.h5")
+    w = torch.ones(3)
+    data = layout(file)
+    result = getattr(data, method)(w.clone().requires_grad_())
+    assert result is not data
+    (key,) = [key for key in data.keys(True, True) if key[-1] == "x"]
+    expected = td["x"].clamp(
+        **{"max" if method in ("clamp_max_", "minimum_") else "min": 1.0}
+    )
+    assert result[key].requires_grad
+    torch.testing.assert_close(result[key].detach(), expected)
+    torch.testing.assert_close(file["x"], td["x"])
+    file.close()
+    file = PersistentTensorDict.from_h5(tmp_path / "file.h5")
+    result = getattr(layout(file), method)(w)
+    torch.testing.assert_close(result[key], expected)
+    torch.testing.assert_close(file["x"], td["x"])
+    file.close()
+    file = PersistentTensorDict.from_h5(tmp_path / "file.h5", mode="r+")
+    data = layout(file)
+    assert getattr(data, method)(w) is data
+    torch.testing.assert_close(file["x"], expected)
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_update_keys_to_update_writes_nested_file(tmp_path):
     # #2780: update_ with keys_to_update writes the h5 files that a tensordict
     # holds, as without keys_to_update, also for a key that names a

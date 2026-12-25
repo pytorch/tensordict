@@ -97,6 +97,7 @@ from tensordict.base import (
     _warn_set_at_cast,
     _warn_stack_dim_name_taken,
     _write_back_members,
+    _Written,
     CompatibleType,
     is_tensor_collection,
     NO_DEFAULT,
@@ -4325,7 +4326,7 @@ class LazyStackedTensorDict(TensorDictBase):
     def _inplace_on_copies(self, method: Callable, *args, **kwargs) -> Self:
         # the public name of a hook such as _zero_
         name = method.__name__.lstrip("_")
-        written = []
+        written = _Written(name, (*args, *kwargs.values()))
         copies = self._stack_of_copies(written)
         result = method(copies, *args, **kwargs)
         if result is not copies:

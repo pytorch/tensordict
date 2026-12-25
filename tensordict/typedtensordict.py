@@ -19,6 +19,7 @@ from tensordict._td_memmap import _TOP_LEVEL_SAVE
 from tensordict.base import (
     _is_tensor_collection,
     _register_tensor_class,
+    _Written,
     NO_DEFAULT,
     TensorDictBase,
 )
@@ -1145,7 +1146,9 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
     # each file that the source holds is a copy of its leaves (#4117).
     _inplace_on_nested_copies = TensorDict._inplace_on_nested_copies
 
-    def _tree_of_copies(self, written: list) -> TypedTensorDict:
+    def _tree_of_copies(self, written: _Written) -> TypedTensorDict:
+        if not written.opens_wrappers:
+            return self
         return self._wrap_td(_nested_copies(self._source, written))
 
     # Override: a lazy source indexes its members, so the result holds views of
