@@ -17,6 +17,10 @@ batch size `[num_copies]`. A call runs the module once per copy with
 can train. It also returns the parameters of the original `module`,
 which the call does not use.
 
+A deep copy of an ensemble has its own parameters, but still runs the module
+of the original: `eval()` on the copy, for example, has no effect. For an
+independent copy, use `pickle.loads(pickle.dumps(ensemble))`.
+
 Parameters:
 
 - **module** ([*TensorDictModuleBase*](tensordict.nn.TensorDictModuleBase.html#tensordict.nn.TensorDictModuleBase)) - the module to copy. Its `in_keys` and

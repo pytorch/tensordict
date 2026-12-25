@@ -11,8 +11,11 @@ plain, unlocked `TensorDict` already on the path with its entries:
 `("a", "b")` adds `"b"` to an existing `td["a"]`. An indexed view
 of a plain `TensorDict` and a typed tensordict that wraps one do the
 same; the view keeps the entries in every row of the tensordict it
-indexes. A lazy stack of plain `TensorDict` instances, or of such
-stacks, does this in each member, and a tensorclass or a
+indexes. A lazy stack of plain `TensorDict` instances, of files, of
+`TensorDictParams`, or of such stacks, does this in each member, but
+it replaces nothing in a file: if a file has an entry at `key`, or a
+tensor on the path, the file keeps it, and the other files get only the
+first level, or the call raises. A tensorclass or a
 `TensorDictParams` follows the rule of the
 tensordict it wraps. A [`PersistentTensorDict`](tensordict.PersistentTensorDict.html#tensordict.PersistentTensorDict) keeps
 the groups already on the path. Any other entry on the path, such as a
@@ -27,7 +30,8 @@ Parameters:
 
 Raises:
 
-[**RuntimeError**](https://docs.python.org/3/builtins/exceptions.html#RuntimeError) - if the tensordict is locked.
+[**RuntimeError**](https://docs.python.org/3/builtins/exceptions.html#RuntimeError) - if the tensordict is locked, or if it is an indexed view
+ of a file and an entry on the path is a tensor or non-tensor data.
 
 Examples
 

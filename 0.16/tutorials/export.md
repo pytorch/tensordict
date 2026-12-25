@@ -175,7 +175,7 @@ class GraphModule(torch.nn.Module):
  getitem: "f32[1, 2]" = chunk[0]
  getitem_1: "f32[1, 2]" = chunk[1]; chunk = None
 
- # File: /__w/tensordict/tensordict/env/lib/python3.12/site-packages/tensordict/nn/utils.py:96 in forward, code: return torch.nn.functional.softplus(x + self.bias) + self.min_val
+ # File: /__w/tensordict/tensordict/env/lib/python3.12/site-packages/tensordict/nn/utils.py:112 in forward, code: return torch.nn.functional.softplus(x + self.bias) + self.min_val
  add: "f32[1, 2]" = torch.ops.aten.add.Tensor(getitem_1, 0.5254586935043335); getitem_1 = None
  softplus: "f32[1, 2]" = torch.ops.aten.softplus.default(add); add = None
  add_1: "f32[1, 2]" = torch.ops.aten.add.Tensor(softplus, 0.01); softplus = None
@@ -345,7 +345,7 @@ built on `torch.export`.
 [AOTInductor](https://pytorch.org/docs/main/torch.compiler_aot_inductor.html)
 documentation.
 
-**Total running time of the script:** (0 minutes 0.140 seconds)
+**Total running time of the script:** (0 minutes 0.127 seconds)
 
 [`Download Jupyter notebook: export.ipynb`](../_downloads/4e8ac58ef63f1e596d49d1b7366ef9bc/export.ipynb)
 
