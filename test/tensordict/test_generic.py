@@ -22669,6 +22669,21 @@ print("done")
         assert td.norm(out=out) is out
         assert_allclose_td(out, td.norm())
 
+    def test_norm_meta_device(self):
+        # torch._foreach_norm returns uninitialized memory for the tensors that
+        # are not on meta when one of the tensors is on meta.
+        td = TensorDict(
+            a=torch.ones(2, 2),
+            b=torch.ones(3, device="meta"),
+            c={"d": torch.full((3,), 2.0)},
+            batch_size=[],
+        )
+        norms = td.norm()
+        assert norms["a"].item() == pytest.approx(2.0)
+        assert norms["c", "d"].item() == pytest.approx(12.0**0.5)
+        assert norms["b"].device.type == "meta"
+        assert norms.batch_size == torch.Size([])
+
     def test_zero_grad_module(self):
         x = torch.randn(3, 3)
         linear = nn.Linear(3, 4)

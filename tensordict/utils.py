@@ -3933,6 +3933,10 @@ def _foreach(name: str, tensors, *args, **kwargs):
     every output in an unbatched tensor of one batch size. It is also taken for
     ``sub`` and ``sub_`` with one tensor and ``alpha``, for which
     ``torch._foreach_sub`` has no overload.
+
+    For ``norm``, the per-tensor path is also taken when one of ``tensors`` is
+    on the ``meta`` device: ``torch._foreach_norm`` then returns uninitialized
+    memory for the tensors that are not on ``meta``.
     """
     # Dynamo folds this check to a constant when it traces, also inside a
     # traced vmap. Other checks fail on some supported torch: Dynamo traces
@@ -3941,6 +3945,7 @@ def _foreach(name: str, tensors, *args, **kwargs):
     if not torch._C._are_functorch_transforms_active() and not (
         _any_unbatched(tensors)
         or any(isinstance(arg, (list, tuple)) and _any_unbatched(arg) for arg in args)
+        or (name == "norm" and any(tensor.is_meta for tensor in tensors))
     ):
         if (
             name in _FOREACH_ADD_TENSOR
