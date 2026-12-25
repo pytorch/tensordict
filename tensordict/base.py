@@ -9568,11 +9568,14 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         )
         keys_vals = tuple(zip(*items))
         if not keys_vals:
-            if default is None:
+            if (
+                default is None
+                or not sorting_keys
+                or (isinstance(default, str) and default == "intersection")
+            ):
                 return (), ()
-            keys_vals = (), ()
-            if not isinstance(default, (str, Tensor)):
-                default = torch.tensor(default)
+            # _pair_with_default puts default next to each entry
+            return sorting_keys, None
         keys, vals = keys_vals
         if sorting_keys is None:
             return list(keys), list(vals)

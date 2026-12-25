@@ -614,6 +614,66 @@ class TestPointwiseOps:
         assert start.add(new, default=zero)["a"] is not x
         assert start.clamp_min(new, default=zero)["a"].data_ptr() != x.data_ptr()
 
+    @pytest.mark.parametrize(
+        "op",
+        (
+            "add sub rsub mul div pow maximum minimum clamp_max clamp_min "
+            "logical_and bitwise_and"
+        ).split(),
+    )
+    def test_default_no_tensor_structure(self, op):
+        # #4139: a tensordict that holds a string but no tensor gets the entries
+        # that it gets with another tensor in it, under the same structure
+        x = torch.ones(2, 3, dtype=torch.long)
+        zero = torch.tensor(0)
+        named = TensorDict(x=x, batch_size=[2, 3], names=["t", "c"])
+        for other_n, self_n in [
+            (named, None),
+            (named, TensorDict(batch_size=[2])),
+            (TensorDict(x=x, batch_size=[2]), TensorDict(batch_size=[2, 3])),
+            (NonTensorData("text", batch_size=[2]), TensorDict(batch_size=[2])),
+        ]:
+            other = TensorDict(a=x, n=other_n, batch_size=[2])
+            td = TensorDict(s="text", e=TensorDict(batch_size=[2]), batch_size=[2])
+            if self_n is not None:
+                td["n"] = self_n
+            result = getattr(td, op)(other, default=zero)
+            expected = getattr(td.copy().set("b", x), op)(other, default=zero)
+            assert "b" in expected.keys()
+            del expected["b"]
+            assert (result == expected).all()
+            assert set(result.keys(True)) == set(expected.keys(True))
+            if "n" in expected.keys():
+                assert type(result["n"]) is type(expected["n"])
+                assert result["n"].batch_size == expected["n"].batch_size
+                assert result["n"].names == expected["n"].names
+
+    def test_default_no_tensor_number(self):
+        # #4139: a number has the precision of the entry that it stands next to
+        empty = TensorDict(batch_size=[2])
+        x = torch.ones(2, dtype=torch.float64)
+        td = TensorDict(a=x, i=x.long(), batch_size=[2])
+        for result in (empty.add(td, default=0.1), td.add(empty, default=0.1)):
+            assert result["a"].dtype == torch.float64
+            assert (result["a"] == x + 0.1).all()
+            assert (result["i"] == x.long() + 0.1).all()
+        for result in (
+            empty.maximum(td, default=1e39),
+            td.maximum(empty, default=1e39),
+        ):
+            assert (result["a"] == 1e39).all()
+        scalar = TensorDict(a=torch.tensor(1.0, dtype=torch.float16))
+        assert TensorDict().add(scalar, default=0.1)["a"].dtype == torch.float16
+        assert scalar.add(TensorDict(), default=0.1)["a"].dtype == torch.float16
+
+    def test_default_no_tensor_batch_size(self):
+        # #4139: an error, not an entry that does not fit the batch size
+        td = TensorDict(a=torch.ones(1), batch_size=[1])
+        empty = TensorDict(batch_size=[1])
+        for left, right in [(td, empty), (empty, td)]:
+            with pytest.raises(RuntimeError, match="does not broadcast"):
+                left.add(right, default=torch.ones(2))
+
     @pytest.mark.skipif(not _has_h5py, reason="h5py not available")
     def test_default_no_tensor_h5(self, tmpdir):
         # #4139: the result is in memory: the file of an empty operand is not written
