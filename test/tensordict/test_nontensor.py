@@ -5234,6 +5234,174 @@ os.kill(os.getpid(), signal.SIGKILL)
         finally:
             os.kill(manager_pid, signal.SIGKILL)
 
+    @pytest.mark.parametrize("cls", [NonTensorData, MetaData])
+    @pytest.mark.parametrize("locked", [False, True])
+    @pytest.mark.parametrize("value", ["a", torch.arange(2.0)], ids=["str", "tensor"])
+    def test_from_tensordict_keeps_entry(self, cls, locked, value):
+        # #4192: the entry was deleted from the tensordict of the caller
+        td = TensorDict({"data": value}, batch_size=[2], names=["t"])
+        if locked:
+            td.lock_()
+        for _ in range(2):
+            result = cls.from_tensordict(td)
+            assert type(result) is cls
+            assert result.batch_size == td.batch_size
+            assert result.names == ["t"]
+            assert not result._tensordict.keys()
+            for data in (result.data, td["data"]):
+                if isinstance(value, str):
+                    assert data == value
+                else:
+                    assert (data == value).all()
+
+    @pytest.mark.parametrize("cls", [NonTensorData, MetaData])
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_from_tensordict_lazy_stack(self, cls, nested):
+        # #4192: the members lost their values, and the result held None
+        stack = lazy_stack([TensorDict(data="a"), TensorDict(data="b")])
+        expected = ["a", "b"]
+        if nested:
+            stack = lazy_stack([stack, stack.clone()])
+            expected = [expected, expected]
+        result = cls.from_tensordict(stack)
+        assert result.data == expected
+        assert result.data == cls.from_tensordict(stack.to_tensordict()).data
+        assert result.batch_size == stack.batch_size
+        assert stack["data"] == expected
+
+        tensors = lazy_stack([TensorDict(data=torch.ones(1) * i) for i in range(2)])
+        assert cls.from_tensordict(tensors).data.tolist() == [[0.0], [1.0]]
+        assert tensors["data"].tolist() == [[0.0], [1.0]]
+
+    @pytest.mark.parametrize(
+        "values",
+        [
+            (torch.ones(1), torch.ones(2)),
+            ("a", torch.ones(2)),
+            (torch.ones(1), "b"),
+        ],
+        ids=["ragged", "str-tensor", "tensor-str"],
+    )
+    def test_from_tensordict_values_do_not_stack(self, values):
+        # #4192: the members lost their values, and the result held None. The
+        # result is the list of the values, also in a batch, where an error
+        # would stop the read of the other entries.
+        def check(data):
+            assert isinstance(data, list)
+            assert [str(value) for value in data] == [str(value) for value in values]
+
+        stack = lazy_stack([TensorDict(data=value) for value in values])
+        nested = lazy_stack([stack, stack.clone()])
+        for _ in range(2):
+            check(NonTensorData.from_tensordict(stack).data)
+            for data in NonTensorData.from_tensordict(nested).data:
+                check(data)
+
+        @tensorclass
+        class Sample:
+            data: object
+
+        text = NonTensorData("a", batch_size=[2])
+        sample = lazy_stack([Sample(data=value) for value in values])
+        with pytest.warns(UserWarning, match="loses data here"):
+            batch = torch.utils.data.default_collate(
+                [
+                    TensorDict(n=text, obs=torch.zeros(2), batch_size=[2]),
+                    TensorDict(n=sample, obs=torch.ones(2), batch_size=[2]),
+                ]
+            )
+        for row in (batch[1], list(batch)[1]):
+            assert (row["obs"] == 1).all()
+            check(row["n"])
+        for rows in (batch[1:], batch.split(1)[1]):
+            assert (rows["obs"] == 1).all()
+            check(rows["n"][0])
+
+    @pytest.mark.parametrize("lazy", [False, True])
+    def test_from_tensordict_subclass_fields(self, lazy):
+        # #4192: the other fields of a subclass go to the result, and the
+        # tensordict of the caller keeps them too
+        class WithField(NonTensorData):
+            x: torch.Tensor = None
+
+        td = TensorDict(data="a", x=torch.ones(2), batch_size=[2])
+        if lazy:
+            td = lazy_stack([td, td.clone()])
+        result = WithField.from_tensordict(td)
+        assert result.data == "a"
+        assert (result.x == td["x"]).all()
+        if not lazy:
+            assert result.x is td["x"]
+        assert set(td.keys()) == {"data", "x"}
+
+    def test_from_tensordict_subclass_ragged_field(self):
+        # #4192: a field of uneven shape doesn't stop the read of the value
+        class WithField(NonTensorData):
+            x: torch.Tensor = None
+
+        stack = lazy_stack([TensorDict(data="a", x=torch.ones(i)) for i in (1, 2)])
+        result = WithField.from_tensordict(stack)
+        assert result.data == "a"
+        for td in (result._tensordict, stack):
+            assert [len(x) for x in td.get("x", as_list=True)] == [1, 2]
+        assert set(stack.keys()) == {"data", "x"}
+
+    def test_from_tensordict_exclusive_key(self):
+        # #4192: a key that only some members have isn't in the stack, and
+        # stopped the read of the rows of the result
+        stack = lazy_stack([TensorDict(data="a", other=1), TensorDict(data="b")])
+        result = NonTensorData.from_tensordict(stack)
+        assert result.tolist() == [["a", "b"], ["a", "b"]]
+        assert "other" in stack.tensordicts[0].keys()
+
+    def test_from_tensordict_vmap_lazy_stack(self):
+        # #4192: the result has its own tensordict, which must hide the stack
+        # dim as the one of the caller does
+        class WithField(NonTensorData):
+            x: torch.Tensor = None
+
+        def func(td):
+            result = WithField.from_tensordict(td)
+            assert result.batch_size == td.batch_size
+            assert result.data == ["a", "b"]
+            return result.x + 1
+
+        stack = lazy_stack([TensorDict(data=s, x=torch.ones(3)) for s in "ab"])
+        assert (torch.vmap(func)(stack) == 2).all()
+
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize(
+        "read",
+        [
+            lambda batch: batch[1],
+            lambda batch: batch.unbind(0)[1],
+            lambda batch: list(batch)[1],
+        ],
+        ids=["index", "unbind", "iter"],
+    )
+    def test_read_mixed_batch_keeps_samples(self, nested, read):
+        # #4192: reading the row of a tensorclass whose only field is "data"
+        # took the value out of the sample
+        @tensorclass
+        class Text:
+            data: str
+
+        samples = [NonTensorData("a"), Text(data="b")]
+        if nested:
+            samples = [TensorDict(n=sample) for sample in samples]
+        collate = (
+            torch.utils.data.default_collate if nested else TensorDict.maybe_dense_stack
+        )
+        for _ in range(2):
+            # the row is a str, not a Text
+            with pytest.warns(UserWarning, match="loses data here"):
+                batch = collate(samples)
+            for _ in range(2):
+                row = read(batch)
+                assert (row["n"] if nested else row.data) == "b"
+        sample = samples[1].get("n") if nested else samples[1]
+        assert sample.data == "b"
+
 
 class _ClampedMetaData(MetaData[int]):
     # A user subclass of MetaData[T] that overrides set()

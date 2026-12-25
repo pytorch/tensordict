@@ -3342,10 +3342,13 @@ def _from_tensordict(
         and not (rebuild and cls._skip_post_init_on_rebuild)
         and (is_compiling() or not _SKIP_TENSORCLASS_POST_INIT.get())
     ):
-        if isinstance(tensordict, LazyStackedTensorDict):
+        if isinstance(tensordict, LazyStackedTensorDict) and (
+            none_is_missing or "data" not in tensor_keys
+        ):
             # Run it on each stacked instance, which sees its own fields: on
             # the stack, reading a field of uneven shape would raise. The
-            # fields it sets go to the members, which the stack holds.
+            # fields it sets go to the members, which the stack holds. The
+            # exception is non-tensor data that takes its value from the stack.
             _post_init_members(cls, tensordict, non_tensordict)
         else:
             tc.__post_init__(*_post_init_args(cls))
@@ -7392,6 +7395,43 @@ def _compares_by_element(non_tensor, other) -> bool:
     )
 
 
+def _read_data(tensordict: TensorDictBase, by_member: bool = False) -> Any:
+    """The value that non-tensor data takes from the entry "data" of ``tensordict``.
+
+    With ``by_member``, a lazy stack gives the list of the values of its members.
+    """
+    if by_member and isinstance(tensordict, LazyStackedTensorDict):
+        return [_read_data(member, True) for member in tensordict.tensordicts]
+    data = tensordict._get_str("data", NO_DEFAULT)
+    value = getattr(data, "data", None)
+    # tolist: support for stacks
+    return data.tolist() if value is None else value
+
+
+def _set_other_fields(cls, dest: TensorDictBase, source: TensorDictBase) -> None:
+    """Set the fields of ``cls`` that ``source`` holds, except "data", in ``dest``, its ``empty()``."""
+    if isinstance(source, LazyStackedTensorDict):
+        # by member: the stack cannot read a field of uneven shape
+        for dest_member, member in _zip_strict(dest.tensordicts, source.tensordicts):
+            _set_other_fields(cls, dest_member, member)
+        if source._is_vmapped:
+            # torch.vmap over the stack dim, which empty() does not hide
+            dest._hook_out, dest._hook_in = source._hook_out, source._hook_in
+            dest._is_vmapped, dest._vmap_mark = True, source._vmap_mark
+            dest._batch_size = source._batch_size
+        return
+    for key in source.keys():
+        # a member can have keys that the stack and the class don't have
+        if key != "data" and key in cls.__expected_keys__:
+            dest._set_str(
+                key,
+                source._get_str(key, NO_DEFAULT),
+                validated=True,
+                inplace=False,
+                non_blocking=False,
+            )
+
+
 class NonTensorDataBase(TensorClass):
     """A base class for tensordict entries that hold a Python object instead of a tensor.
 
@@ -7449,12 +7489,20 @@ class NonTensorDataBase(TensorClass):
         _non_tensordict = self.__dict__["_non_tensordict"]
         data = _non_tensordict.get("data", NO_DEFAULT)
         if data is NO_DEFAULT:
-            data = _tensordict._get_str("data", default=NO_DEFAULT)
-            data_inner = getattr(data, "data", None)
-            if data_inner is None:
-                # Support for stacks
-                data_inner = data.tolist()
-            del _tensordict["data"]
+            if isinstance(_tensordict, LazyStackedTensorDict):
+                try:
+                    data_inner = _read_data(_tensordict)
+                except Exception:
+                    # The values do not stack, e.g. tensors of different shapes.
+                    # Raising would also stop the read of the other entries of a
+                    # batch that holds them.
+                    data_inner = _read_data(_tensordict, by_member=True)
+            else:
+                data_inner = _read_data(_tensordict)
+            # _tensordict can belong to the caller, who keeps the entry
+            others = _tensordict.empty()
+            _set_other_fields(type(self), others, _tensordict)
+            object.__setattr__(self, "_tensordict", others)
             _non_tensordict["data"] = data_inner
 
     @classmethod
