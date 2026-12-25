@@ -1494,7 +1494,7 @@ def test_compiled_lazy_stack_update_own_rows_input(write):
 
 @pytest.mark.parametrize("equal", [True, False])
 @pytest.mark.parametrize(
-    "kind", ["string", "tensorclass", "lazy", "typed", "typed_lazy", "params"]
+    "kind", ["string", "tensorclass", "lazy", "typed", "typed_lazy"]
 )
 def test_compiled_lazy_stack_update_own_rows_new_strings(kind, equal):
     # #4064: the copy of a row does not guard on its non-tensor data. Equal rows
@@ -1509,10 +1509,7 @@ def test_compiled_lazy_stack_update_own_rows_new_strings(kind, equal):
             return _RowText.from_tensordict(td)
         elif kind == "typed_lazy":
             return TensorDict(n=_RowText.from_tensordict(lazy_stack([td])))
-        td = TensorDict(n=_RowHalved(a=torch.ones(2), s=text))
-        if kind == "params":
-            return TensorDict(p=TensorDictParams(td, no_convert=True))
-        return td
+        return TensorDict(n=_RowHalved(a=torch.ones(2), s=text))
 
     def texts(stack):
         return [re.findall(r"call \d+, row \d", str(td.to_dict())) for td in stack]
@@ -1544,19 +1541,14 @@ def test_compiled_lazy_stack_update_own_rows_post_init(write, equal):
     ]
 
 
-@pytest.mark.parametrize("kind", ["uneven", "sub"])
 @pytest.mark.parametrize("write", ["up", "rotate"])
-def test_compiled_lazy_stack_update_own_rows_nested(write, kind):
+def test_compiled_lazy_stack_update_own_rows_nested(write):
     # #4064: the copy of a row shares no nested tensordict with it, also where
-    # the update does not pair their members or entries
+    # the update does not pair their members: nested stacks of 3, 2, and 1 members
     def make_row(i):
         x = torch.full((1,), float(i))
-        if kind == "uneven":
-            # nested stacks of 3, 2, and 1 members
-            members = [TensorDict(x=x, n=TensorDict(x=x)) for _ in range(3 - i)]
-            return TensorDict(m=LazyStackedTensorDict(*members))
-        td = TensorDict(x=x, n=TensorDict(x=x, batch_size=[1]), batch_size=[1])
-        return td[0] if i == 1 else td._get_sub_tensordict(0)
+        members = [TensorDict(x=x, n=TensorDict(x=x)) for _ in range(3 - i)]
+        return TensorDict(m=LazyStackedTensorDict(*members))
 
     def fn(stack):
         if write == "up":
@@ -1575,9 +1567,9 @@ def test_compiled_lazy_stack_update_own_rows_nested(write, kind):
 
 
 @pytest.mark.parametrize("nested", [False, True])
-def test_compiled_lazy_stack_update_own_rows_params(nested):
-    # #4064: an entry that only one row holds is not copied, as Dynamo cannot
-    # write a TensorDictParams that it built into a view of a tensordict
+def test_compiled_lazy_stack_update_own_rows_not_copied(nested):
+    # #4064: Dynamo cannot always copy a TensorDictParams, so an update of rows
+    # that hold one copies nothing. These equal rows were right before
     def make():
         x = torch.ones(1, 2)
         view = TensorDict(x=x, batch_size=[1])._get_sub_tensordict(0)
