@@ -518,6 +518,13 @@ class _H5Backend(_PersistentBackend):
         return h5py.File(filename, "w", locking=self.locking)
 
     def close(self, file) -> None:
+        if not hasattr(file, "close"):
+            # the group of a nested tensordict: only its file has a close()
+            try:
+                file = file.file
+            except ValueError:
+                # the file is already closed
+                return
         file.close()
 
     def is_array(self, node) -> bool:
@@ -2314,7 +2321,8 @@ class PersistentTensorDict(
         The file is not closed when the tensordict goes out of scope. After
         ``close()``, reading an entry raises a ``KeyError``. Writing one to
         an HDF5 file raises; whether a zarr store still accepts writes depends
-        on the store (a local directory store does).
+        on the store (a local directory store does). ``close()`` of a nested
+        tensordict closes the whole file or store.
         """
         self._backend.close(self.file)
 
