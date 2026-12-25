@@ -35,7 +35,12 @@ or `None`. See [`load_memmap()`](tensordict.TensorDictBase.load_memmap.html#tens
 
 Raises:
 
-[**RuntimeError**](https://docs.python.org/3/builtins/exceptions.html#RuntimeError) - if a lazy stack was saved, and the tensordict does
+- [**RuntimeError**](https://docs.python.org/3/builtins/exceptions.html#RuntimeError) - if the files of a dense save are loaded into a lazy
+ stack, and the tensordict that is or holds it is memory-mapped.
+ The data is loaded and the saved files do not change, but the
+ tensordict is left unlocked.
+ Call [`unlock_()`](tensordict.TensorDictBase.unlock_.html#tensordict.TensorDictBase.unlock_) before the load to avoid the error.
+- [**RuntimeError**](https://docs.python.org/3/builtins/exceptions.html#RuntimeError) - if a lazy stack was saved, and the tensordict does
  not hold its rows, as a lazy stack along the same dim does.
  The saved files do not change. A memory-mapped tensordict is
  unlocked, and no longer memory-mapped, but [`memmap_()`](tensordict.TensorDictBase.memmap_.html#tensordict.TensorDictBase.memmap_)
