@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 import tensordict.persistent as tensordict_persistent
 import torch
+from _utils_internal import legacy_lazy_mode
 from tensordict import (
     lazy_stack,
     MemoryMappedTensor,
@@ -1545,6 +1546,138 @@ class TestH5Serialization:
             getattr(h5td, write)(key, NonTensorStack(*map(cls, value)))
         assert h5td.get(key).tolist() == ["x", "y"]
         h5td.close()
+
+    # #4090: HDF5 ends a path at its first NUL character, so these writes
+    # replaced the entry "old", or created an entry under a shorter key
+    @pytest.mark.parametrize(
+        "key",
+        ["old\0new", ("g", "old\0new"), ("old\0new", "x"), ("new", "a\0"), "a\0"],
+        ids=repr,
+    )
+    @pytest.mark.parametrize(
+        "write",
+        [
+            lambda td, key: td.set(key, torch.ones(2)),
+            lambda td, key: td.set(key, TensorDict(x=torch.ones(2), batch_size=[2])),
+            lambda td, key: td.update({key: "text"}),
+            lambda td, key: td.setdefault(key, torch.ones(2)),
+            lambda td, key: td.create_nested(key),
+            lambda td, key: td.rename_key_("z", key),
+            lambda td, key: lazy_stack([td, td]).set(key, torch.ones(2, 2)),
+        ],
+        ids=[
+            "set",
+            "set_td",
+            "update",
+            "setdefault",
+            "create_nested",
+            "rename_key_",
+            "lazy_stack",
+        ],
+    )
+    def test_h5_write_key_with_nul_raises(self, tmp_path, write, key):
+        td = TensorDict(old=torch.zeros(2), z=torch.zeros(2), batch_size=[2])
+        td["g"] = td.copy()
+        h5td = td.to_h5(tmp_path / "file.h5")
+        with pytest.raises(ValueError, match="cannot hold a NUL character"):
+            write(h5td, key)
+        assert set(h5td.keys(True)) == set(td.keys(True))
+        assert (h5td == td).all()
+        h5td.close()
+
+    # #4090: these calls read, changed, moved, or deleted the entry "old"
+    @pytest.mark.parametrize("key", ["old\0new", ("g", "old\0new")], ids=repr)
+    def test_h5_key_with_nul_is_missing(self, tmp_path, key):
+        td = TensorDict(old=torch.zeros(2), batch_size=[2])
+        td["g"] = td.copy()
+        h5td = td.to_h5(tmp_path / "file.h5")
+        assert key not in h5td.keys(True)
+        assert h5td.get(key, None) is None
+        assert h5td.pop(key, None) is None
+        for call in (
+            lambda: h5td[key],
+            lambda: h5td.set_(key, torch.ones(2)),
+            lambda: h5td.set_at_(key, 1.0, 0),
+            lambda: h5td.rename_key_(key, "new"),
+            lambda: h5td.del_(key),
+        ):
+            with pytest.raises(KeyError):
+                call()
+        assert set(h5td.keys(True)) == set(td.keys(True))
+        assert (h5td == td).all()
+        h5td.close()
+
+    # #4090: a lazy view creates the first group of a new nested key itself
+    def test_h5_lazy_view_write_key_with_nul_raises(self, tmp_path):
+        td = TensorDict(old={"x": torch.zeros(2)}, batch_size=[2])
+        h5td = td.to_h5(tmp_path / "file.h5")
+        with legacy_lazy_mode():
+            view = h5td.unsqueeze(0)
+        with pytest.raises(ValueError, match="cannot hold a NUL character"):
+            view.set(("old\0new", "x"), torch.ones(1, 2))
+        assert (h5td == td).all()
+        h5td.close()
+
+    # #4090: from_dict, which to_h5 calls, saved one of the two entries. It
+    # raises before it creates a file or empties an existing one
+    @pytest.mark.parametrize(
+        "source",
+        [
+            {"old": torch.zeros(2), "old\0new": torch.ones(2)},
+            {"old": torch.zeros(2), "g": {"old\0new": {}}},
+        ],
+        ids=["leaf", "empty"],
+    )
+    @pytest.mark.parametrize(
+        "cls",
+        [
+            dict,
+            TensorDict,
+            lambda source: lazy_stack([TensorDict(source), TensorDict(source)]),
+            lambda source: {"q": TensorDict(source)._get_sub_tensordict(())},
+        ],
+        ids=["dict", "TensorDict", "lazy_stack", "view"],
+    )
+    def test_h5_save_key_with_nul_keeps_file(self, tmp_path, cls, source):
+        path = tmp_path / "file.h5"
+        with pytest.raises(ValueError, match="cannot hold a NUL character"):
+            PersistentTensorDict.from_dict(cls(source), path)
+        assert not path.exists()
+        TensorDict(kept=torch.ones(2)).to_h5(path).close()
+        with pytest.raises(ValueError, match="cannot hold a NUL character"):
+            PersistentTensorDict.from_dict(cls(source), path)
+        with h5py.File(path, "r") as f:
+            assert list(f) == ["kept"]
+
+    # #4090: a stack does not show a key that some of its members lack
+    def test_h5_save_lazy_stack_member_key_with_nul(self, tmp_path):
+        td = TensorDict(a=torch.ones(2))
+        stack = lazy_stack([td, td.copy().set("a\0b", torch.zeros(2))])
+        h5td = PersistentTensorDict.from_dict({"q": stack}, tmp_path / "file.h5")
+        assert set(h5td.keys(True)) == {"q", ("q", "a")}
+        h5td.close()
+
+    # #4090: the check of the keys read the data of every nested file
+    def test_h5_save_reads_nested_file_once(self, tmp_path, monkeypatch):
+        td = TensorDict(a=torch.ones(2), n={"b": torch.zeros(2)}, batch_size=[2])
+        file = td.to_h5(tmp_path / "file.h5")
+        reads = []
+        for name in ("__getitem__", "read_direct"):
+            read = getattr(h5py.Dataset, name)
+            monkeypatch.setattr(
+                h5py.Dataset,
+                name,
+                lambda self, *args, _read=read, **kwargs: (
+                    reads.append(self.name) or _read(self, *args, **kwargs)
+                ),
+            )
+        PersistentTensorDict.from_dict({"q": file}, tmp_path / "copy.h5").close()
+        assert sorted(reads) == ["/a", "/n/b"]
+        # an indexed file, whose nested keys a TensorDict cannot list
+        copy = PersistentTensorDict.from_dict({"q": file[:1]}, tmp_path / "view.h5")
+        assert (copy["q"] == td[:1]).all()
+        copy.close()
+        file.close()
 
     # #3848: a write of strings that h5py cannot encode raised and left the
     # new key part-written in the file
