@@ -25,6 +25,7 @@ from tensordict._archive import _td_method
 from tensordict._nestedkey import NestedKey
 from tensordict._tensorcollection import TensorCollection
 from tensordict.base import (
+    _add_packed_above,
     _apply_pointwise,
     _check_packed_operands,
     _default_is_leaf,
@@ -117,15 +118,21 @@ def _default_for_leaves(
     return parts
 
 
-def _like(td: TensorDictBase, items: dict) -> TensorDictBase | None:
-    """The leaves ``items``, by their keys in ``td``, in nested tensordicts of the types and batch sizes of ``td``."""
-    return td._fast_apply(
-        lambda name, val: items.get(name),
-        named=True,
-        nested_keys=True,
-        is_leaf=_NESTED_TENSORS_AS_LISTS_NONTENSOR,
-        filter_empty=True,
-    )
+def _add_items(result: TensorDictBase, items: dict, other: Any) -> TensorDictBase:
+    """Gives ``result`` the leaves ``items`` that it lacks, whose keys come from ``other``."""
+    if not _has_packed(other):
+        return result.update(items)
+    if _has_lazy_stack(result) or _has_lazy_stack(other):
+        # the leaves of a lazy stack do not pair with those of a dense entry
+        raise NotImplementedError(
+            "With default=, a batch with lazy stacks cannot take an entry that only "
+            "the other one has, if that one holds Packed entries. Call contiguous() "
+            "on both batches first."
+        )
+    for key, value in items.items():
+        _add_packed_above(result, other, key)
+        result.update({key: value})
+    return result
 
 
 def _pair_with_default(
@@ -289,7 +296,7 @@ class _PointwiseOps:
             # self has no entry: an empty tensordict, as td * 2 gives for one
             result = self._fast_apply(lambda x: None, propagate_lock=True)
         if items:
-            result.update(_like(other, items) if _has_packed(other) else items)
+            _add_items(result, items, other)
         return result
 
     def _op_without_tensors(
@@ -322,16 +329,22 @@ class _PointwiseOps:
             kwargs = {} if alpha is None else {"alpha": alpha}
             vals = [fn(d, v, **kwargs) for d, v in zip(defaults, vals)]
         items = dict(zip(keys, vals))
-        tree = _like(other, items)
+        tree = other._fast_apply(
+            lambda name, val: items.get(name),
+            named=True,
+            nested_keys=True,
+            is_leaf=_NESTED_TENSORS_AS_LISTS_NONTENSOR,
+            filter_empty=True,
+        )
         # Without its empty nested tensordicts, as for a td with tensors, and
         # not a copy of self: that of a file would write into the file.
         result = self._fast_apply(lambda x: x, filter_empty=True)
         if result is None:
             result = self.empty()
-        # A lazy stack goes in whole: items has the index of each member. So does a
-        # Packed entry, which has counts.
-        whole = _has_lazy_stack(tree) or _has_packed(tree)
-        return result.update(tree if whole else items)
+        # A lazy stack goes in whole: items has the index of each member.
+        if _has_lazy_stack(tree):
+            return result.update(tree)
+        return _add_items(result, items, other)
 
     def _unary_foreach(self, op: str) -> Self:
         """Returns a new tensordict with the unary op ``op`` (``"abs"``, ``"exp"``...) applied to every leaf by ``_foreach``, or a copy of ``self`` if it has no leaves."""

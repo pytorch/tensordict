@@ -1911,7 +1911,7 @@ def _packed_operands(
         raise NotImplementedError(
             f"{op.strip('_')}() lines up a tensor given by keyword with the last dims of "
             "each field, which are not those of the batch in the rows of a Packed "
-            "entry. Pass it by position."
+            f"entry. Pass {'a number' if 'default' in kwargs else 'it by position'}."
         )
     return others, kwargs
 
@@ -1966,12 +1966,10 @@ def _add_packed_above(
     """
     for above in _packed_above(source, key) if type(key) is tuple else ():
         if out._get_tuple(above, None) is None:
+            entry = source._get_tuple(above, NO_DEFAULT).empty()
+            entry.names = None  # it takes those of out
             out._set_tuple(
-                above,
-                source._get_tuple(above, NO_DEFAULT).empty(),
-                inplace=False,
-                validated=False,
-                non_blocking=False,
+                above, entry, inplace=False, validated=False, non_blocking=False
             )
 
 

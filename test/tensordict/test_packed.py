@@ -2053,8 +2053,44 @@ class TestValues:
         # it would line up with the rows, as one value for each
         a, b = self._part("e", 1), self._part("a", 2)
         a, b = (b, a) if swap else (a, b)
-        with pytest.raises(NotImplementedError, match="lines up a tensor"):
+        with pytest.raises(NotImplementedError, match="Pass a number"):
             a.add(b, default=torch.arange(3))
+
+    @pytest.mark.parametrize("missing", ["a", "x", "m", "inner", "e"])
+    def test_default_names(self, missing):
+        # what only b has takes the names of a, as an ordinary entry does
+        def make(name):
+            inner = TensorDict(z=torch.arange(2), batch_size=[2])
+            rows = TensorDict(
+                x=torch.arange(3),
+                m=TensorDict(y=torch.arange(3)),
+                inner=Packed(inner, counts=[2, 0, 0]),
+                batch_size=[3],
+                names=[name],
+            )
+            a = Packed(rows, counts=[1, 0, 2])
+            return TensorDict(a=a, e=torch.arange(3), batch_size=[3], names=[name])
+
+        a, b = make("mine"), make("other")
+        del a[missing if missing in "ae" else ("a", "rows", missing)]
+        got = a.add(b, default=torch.tensor(0))
+        assert got.names == got["a"].names == ["mine"]
+        rows = got["a"].rows
+        assert rows.names == ["other" if missing == "a" else "mine"]
+        assert rows["m"].names == rows["inner"].names == rows.names
+        got, want = (dict(_plain(td).items(True, True)) for td in (got, b))
+        assert got.keys() == want.keys()
+        for key, value in want.items():
+            assert got[key].equal(value if missing in key else 2 * value)
+
+    def test_default_beside_a_lazy_stack(self):
+        # the members of the stack do not pair with the dense entry of b
+        def make(stack):
+            n = [TensorDict(x=torch.tensor(i), p=Packed(_atoms(i))) for i in (1, 2)]
+            return TensorDict(n=stack(n), batch_size=[2])
+
+        with pytest.raises(NotImplementedError, match="contiguous"):
+            make(lazy_stack).add(make(torch.stack), default=torch.tensor(0))
 
 
 class TestMask:
@@ -2609,14 +2645,6 @@ class TestRefusedWrites:
         got = op(make(batch, 0), make(batch * 3, 1)).contiguous()
         _assert_flat(_flat(got["batch"]), [_flat(op(batch.clone(), batch * 3))])
         assert got["n", "x"].equal(got["batch", "energy"])
-
-    def test_load_into_a_lazy_stack(self, tmp_path):
-        self._value().zero_().memmap(tmp_path)
-        lazy = lazy_stack(list(self._value().unbind(0)))
-        before = _flat(lazy.contiguous())
-        with pytest.raises(NotImplementedError, match="lazy stack"):
-            lazy.load_memmap_(tmp_path)
-        _assert_flat(_flat(lazy.contiguous()), [before])
 
     def test_view_of_a_view(self):
         batch = self._value()
@@ -3985,6 +4013,16 @@ class TestSaveLoad:
         # 3 atoms with 3 coordinates, and two cells of 9 numbers
         assert copies.largest == 18
         _assert_batch(out, samples, torch.tensor([3, 5]))
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_load_into_a_lazy_stack(self, nested, tmp_path):
+        saved, other = (_batch(_samples("tensordict", x)) for x in (SIZES, SIZES[::-1]))
+        out = lazy_stack(list(other.unbind(0)))
+        if nested:
+            saved, out = (TensorDict(n=td, batch_size=[6]) for td in (saved, out))
+        saved.memmap(tmp_path)
+        assert out.load_memmap_(tmp_path) is out
+        _assert_flat(_flat(out.contiguous()), [_flat(saved)])
 
     def test_stack_mapped_elsewhere(self, tmp_path):
         # the stack raises before it changes a file of the batch that is there

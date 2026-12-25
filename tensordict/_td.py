@@ -2660,8 +2660,6 @@ class TensorDict(TensorDictBase):
                 # refreshed by ``memmap_refresh_``, loads into the tensordict
                 # of a tensorclass.
                 out = out._tensordict
-            if _has_packed(out) and out._members_as_lists() is not None:
-                raise NotImplementedError(_NO_PACKED_MEMBERS)
             result = out
             if out.device is not None:
                 # An unindexed device (e.g. "cuda") matches any index of its type.
@@ -2821,7 +2819,14 @@ class TensorDict(TensorDictBase):
                     path_is_dir = True
             if not path_is_dir:
                 continue
-            existing_elt = result._get_str(key, default=None)
+            if (
+                _has_packed(result)
+                and result._members_as_lists() is not None
+                and _packed_above(result, (key, "rows"))
+            ):
+                existing_elt = None  # a lazy stack cannot read its Packed entries
+            else:
+                existing_elt = result._get_str(key, default=None)
             if existing_elt is not None and not _is_tensor_collection(
                 type(existing_elt)
             ):
