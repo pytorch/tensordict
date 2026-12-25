@@ -44,6 +44,7 @@ from tensordict._td_memmap import (
 from tensordict._tensorcollection import TensorCollection
 from tensordict.base import (
     _default_is_leaf,
+    _has_lazy_stack,
     _InplaceWriteError,
     _is_leaf_nontensor,
     _normalize_from_dict_args,
@@ -2956,6 +2957,14 @@ class PersistentTensorDict(
 
     def _storage_is_read_only(self) -> bool:
         return self._backend.is_read_only(self.file)
+
+    # Override: with a lazy stack in the input, only the entries that some member
+    # has are read. Their copies are updated here, so that an error comes before
+    # a write, also into the other files of a lazy stack (#4154).
+    def _update_plan(self, input_dict_or_td, *, non_blocking):
+        if _has_lazy_stack(input_dict_or_td):
+            return [], [], self._update_copies(input_dict_or_td, non_blocking, None)
+        return super()._update_plan(input_dict_or_td, non_blocking=non_blocking)
 
     def _write_back_to(self, result: TensorDictBase) -> None:
         """Writes the dense copy of a ``with self.to(...)`` block back into the file, on exit.

@@ -3942,6 +3942,137 @@ def test_update_keys_to_update_writes_nested_file(tmp_path):
                 assert (file["x"] == 6).all()
 
 
+def _lazy_source(name):
+    """A lazy stack, or a tensordict that holds one, with a batch size of [2, 3]."""
+    n = TensorDict(y=torch.arange(1.0, 13).view(2, 3, 2), batch_size=[2, 3])
+    td = TensorDict(x=torch.arange(1.0, 7).view(2, 3), n=n, batch_size=[2, 3])
+    rows = td.unbind(0)
+    if name == "dim0":
+        return lazy_stack(rows, 0)
+    if name == "dim1":
+        return lazy_stack(td.unbind(1), 1)
+    if name == "stacks":
+        return lazy_stack([lazy_stack(row.unbind(0), 0) for row in rows], 0)
+    if name == "held":
+        return TensorDict(n=lazy_stack(n.unbind(1), 1), batch_size=[2, 3])
+    # only some rows have the entries
+    if name == "ragged":
+        return lazy_stack([rows[0].select("x"), rows[1].select("n")], 0)
+    empty = TensorDict(batch_size=[3])
+    return TensorDict(n=lazy_stack([n[0], empty], 0), batch_size=[2, 3])
+
+
+def _lazy_dest():
+    n = TensorDict(y=-torch.ones(2, 3, 2), batch_size=[2, 3])
+    x = -torch.ones(2, 3)
+    return TensorDict(x=x, n=n, other=x - 1, batch_size=[2, 3])
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("keys", [None, ["n"]], ids=["all", "keys"])
+@pytest.mark.parametrize(
+    "name", ["dim0", "dim1", "stacks", "held", "ragged", "ragged-held"]
+)
+def test_update_lazy_source(tmp_path, monkeypatch, name, keys):
+    # #4154: update_ from a lazy stack wrote nothing into the file, without an
+    # error. The entries that no row of the stack has are not read or written.
+    source = _lazy_source(name)
+    expected = _lazy_dest()
+    h5td = PersistentTensorDict.from_dict(expected, filename=tmp_path / "file.h5")
+    backend = h5td._backend
+    used = set()
+
+    def recorded(method):
+        def wrapper(node, *args):
+            used.add(node.name)
+            return method(node, *args)
+
+        return wrapper
+
+    with monkeypatch.context() as patch:
+        for method in ("read_full", "write_full"):
+            patch.setattr(backend, method, recorded(getattr(backend, method)))
+        assert h5td.update_(source, keys_to_update=keys) is h5td
+    assert used == ({"/n/y"} if keys or "held" in name else {"/x", "/n/y"})
+    expected.update_(source, keys_to_update=keys)
+    assert (expected["n", "y"] > 0).any()
+    torch.testing.assert_close(h5td.to_tensordict(), expected)
+    h5td.close()
+
+
+class _TypedXN(TypedTensorDict):
+    x: torch.Tensor
+    n: TensorDict
+    other: torch.Tensor
+
+
+class _ClassXN(TensorClass):
+    x: torch.Tensor
+    n: TensorDict
+    other: torch.Tensor
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        lambda file, _: file,
+        lambda file, _: _ClassXN._from_tensordict(file),
+        lambda file, _: _TypedXN.from_tensordict(file),
+        lambda *files: lazy_stack(files, 1),
+    ],
+    ids=["file", "tensorclass", "typed", "lazy-dim1"],
+)
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda td, source: td.copy_(source),
+        lambda td, source: source.clamp(2, 5, out=td),
+    ],
+    ids=["copy_", "clamp"],
+)
+def test_copy_lazy_source(tmp_path, wrap, call):
+    # #4154: also copy_, out=, and the containers over files
+    source = _lazy_source("dim0")
+    source["other"] = source["x"] * 2
+    tds = _lazy_dest(), _lazy_dest()
+    if wrap(*tds).ndim == 3:
+        # one file per column
+        tds = tuple(td[:, 0].clone() for td in tds)
+        source = source[:, :2]
+    h5tds = [
+        PersistentTensorDict.from_dict(td, filename=tmp_path / f"{i}.h5")
+        for i, td in enumerate(tds)
+    ]
+    call(wrap(*tds), source)
+    assert (tds[0]["other"] > 0).all()
+    call(wrap(*h5tds), source)
+    for h5td, td in zip(h5tds, tds):
+        torch.testing.assert_close(h5td.to_tensordict(), td)
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_update_lazy_source_raises(tmp_path):
+    # #4154: a call that raises or warns writes nothing, as with a dense source
+    old = _lazy_dest()
+    h5td = PersistentTensorDict.from_dict(old, filename=tmp_path / "file.h5")
+    source = _lazy_source("dim0")
+    source.tensordicts[1]["x"] = torch.zeros(3, 4)
+    with pytest.raises(RuntimeError, match="shape"):
+        h5td.update_(source)
+    source = _lazy_source("dim0")
+    source.tensordicts[1]["new"] = torch.zeros(3)
+    with pytest.raises(KeyError, match="new was not found in the dest"):
+        h5td.update_(source)
+    torch.testing.assert_close(h5td.to_tensordict(), old)
+    h5td.close()
+    h5td = PersistentTensorDict.from_h5(tmp_path / "file.h5")
+    with pytest.warns(FutureWarning, match="update_.*leaves the file unchanged"):
+        h5td.update_(_lazy_source("dim0"))
+    torch.testing.assert_close(h5td.to_tensordict(), old)
+    h5td.close()
+
+
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_inplace_read_only_warns(tmp_path):
     # from_h5 opens files read-only by default: the in-place methods leave the

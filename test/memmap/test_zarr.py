@@ -2737,6 +2737,23 @@ class TestZarrWriteOps:
             data.add_(1.0)
         torch.testing.assert_close(reopened["a"], expected["a"] + 1)
 
+    @pytest.mark.parametrize("dim", [0, 1])
+    @pytest.mark.parametrize("keys", [None, ["a"]], ids=["all", "keys"])
+    def test_update_lazy_source(self, ztd, tmp_path, dim, keys):
+        # #4154: update_ and copy_ from a lazy stack wrote nothing into the store
+        expected = ztd.to_tensordict()
+        rows = list((expected + 1).unbind(dim))
+        # an entry that only some rows have
+        del rows[0]["a"]
+        source = lazy_stack(rows, dim)
+        assert ztd.update_(source, keys_to_update=keys) is ztd
+        expected.update_(source, keys_to_update=keys)
+        reopened = PersistentTensorDict.from_zarr(tmp_path / "s.zarr")
+        torch.testing.assert_close(reopened.to_tensordict(), expected)
+        ztd.copy_(source * 2)
+        expected.copy_(source * 2)
+        torch.testing.assert_close(reopened.to_tensordict(), expected)
+
     def test_inplace_methods_tensor_write_nested_store(self, ztd, tmp_path):
         # #4106: the in-place math with a tensor operand writes to the zarr
         # store that a tensordict holds and returns the tensordict

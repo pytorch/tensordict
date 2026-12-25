@@ -21,7 +21,7 @@ import warnings
 import weakref
 from collections.abc import Iterable, Mapping, MutableMapping
 from concurrent.futures import Future, ThreadPoolExecutor
-from functools import lru_cache, wraps
+from functools import lru_cache, partial, wraps
 from itertools import filterfalse
 from pathlib import Path
 from textwrap import indent
@@ -3379,6 +3379,38 @@ def _has_lazy_stack(td: TensorDictBase) -> bool:
         for value in td.values()
         if _is_tensor_collection(type(value)) and not _is_non_tensor(type(value))
     )
+
+
+def _copy_of_entries(
+    td: TensorDictBase, sources: list, names: set[str] | None = None
+) -> TensorDictBase:
+    """A ``TensorDict`` of the entries of ``td``, such as a file, that a tensordict of ``sources`` has.
+
+    A lazy stack in ``sources`` has the entries of all its members. No other
+    entry of ``td`` is read, nor one that ``names`` leaves out.
+    """
+    from tensordict._lazy import LazyStackedTensorDict
+    from tensordict._td import TensorDict
+
+    held = {}
+    while sources:
+        source = _unwrap(sources.pop())
+        if isinstance(source, LazyStackedTensorDict):
+            sources.extend(source.tensordicts)
+        else:
+            for name in source.keys():
+                if names is None or name in names:
+                    held.setdefault(name, []).append(source)
+    copies = {}
+    # a file that gets nothing is not accessed: it can be closed
+    for name in td.keys() if held else ():
+        if name in held:
+            value = td._get_str(name, NO_DEFAULT)
+            if _is_nested_td(value):
+                nested = [source._get_str(name, NO_DEFAULT) for source in held[name]]
+                value = _copy_of_entries(value, list(filter(_is_nested_td, nested)))
+            copies[name] = value
+    return TensorDict._new_unsafe(copies, batch_size=td.batch_size, device=td.device)
 
 
 def _has_nested_copies(td: TensorDictBase) -> bool:
@@ -8321,16 +8353,19 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     )
             keys_to_update = None
         # The tensor leaves of self that the copy_ calls of _apply_nest below
-        # change, to write back where they are copies of the stored data. A
-        # lazy stack in the input splits self into its elements: those leaves
-        # are not recorded, and stay unchanged.
+        # change, to write back where they are copies of the stored data
         written = None
         # The keys of the non-tensor values that a shared or memory-mapped
         # leaf of self cannot store: they are skipped on every route (#2487).
         skipped = []
 
         if keys_to_update is not None:
-            if self._reads_return_copies and not _has_lazy_stack(input_dict_or_td):
+            if self._reads_return_copies:
+                if _has_lazy_stack(input_dict_or_td):
+                    self._update_copies(
+                        input_dict_or_td, non_blocking, keys_to_update
+                    )()
+                    return self
                 written = []
 
             named = True
@@ -8412,11 +8447,15 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 )
             if plan is not None:
                 vals, other_val, finish = plan
-                _copy_leaves(vals, other_val, non_blocking)
+                if vals:
+                    _copy_leaves(vals, other_val, non_blocking)
                 if finish is not None:
                     finish()
                 return self
-            if self._reads_return_copies and not _has_lazy_stack(input_dict_or_td):
+            if self._reads_return_copies:
+                if _has_lazy_stack(input_dict_or_td):
+                    self._update_copies(input_dict_or_td, non_blocking, None)()
+                    return self
                 written = []
 
             def inplace_update(name, source, dest):
@@ -8451,6 +8490,30 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         if skipped:
             _warn_update_skipped(skipped)
         return self
+
+    def _update_copies(
+        self,
+        input_dict_or_td: TensorDictBase,
+        non_blocking: bool,
+        keys_to_update: list[tuple[str, ...]] | None,
+    ) -> Callable[[], None]:
+        """Updates copies of the entries of ``self``, such as a file, from an input with a lazy stack, and returns the function that writes them back.
+
+        A lazy stack writes into the elements of its destination: those of
+        ``self`` are copies that ``self`` cannot write back (#4154).
+        """
+        names = None
+        if keys_to_update is not None and () not in keys_to_update:
+            # no key leads into a nested tensordict of self here
+            names = {key[0] for key in keys_to_update if len(key) == 1}
+        copies = _copy_of_entries(self, [input_dict_or_td], names)
+        copies._update_(
+            input_dict_or_td,
+            clone=False,
+            non_blocking=non_blocking,
+            keys_to_update=keys_to_update,
+        )
+        return partial(self._write_back, *copies._items_list(True, True), "update_")
 
     def _update_plan(
         self, input_dict_or_td: TensorDictBase, *, non_blocking: bool
