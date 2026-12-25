@@ -8681,14 +8681,27 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # update walks the nested tensordicts of the input next to those
             # of the copies, and splits both where the input is a lazy stack.
             names = {key[0] for key in keys_to_update if len(key) == 1}
-        copies = _copy_of_entries(self, [input_dict_or_td], names)
+        # an inference tensor has no version counter
+        with torch.inference_mode(False):
+            copies = _copy_of_entries(self, [input_dict_or_td], names)
+        keys, values = copies._items_list(True, True)
+        versions = [value._version for value in values]
         copies._update_(
             input_dict_or_td,
             clone=False,
             non_blocking=non_blocking,
             keys_to_update=keys_to_update,
         )
-        return partial(self._write_back, *copies._items_list(True, True), "update_")
+        # update_ can skip an entry that only some rows of the input have. Its
+        # copy is not written back: that would undo what another member of a
+        # lazy stack, or another thread, wrote after the read.
+        changed = [i for i, value in enumerate(values) if value._version != versions[i]]
+        return partial(
+            self._write_back,
+            [keys[i] for i in changed],
+            [values[i] for i in changed],
+            "update_",
+        )
 
     def _update_plan(
         self, input_dict_or_td: TensorDictBase, *, non_blocking: bool
