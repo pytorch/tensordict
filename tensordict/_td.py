@@ -3911,6 +3911,11 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
         tensor_out = _set_item(
             tensor_in, idx, value, validated=validated, non_blocking=non_blocking
         )
+        if isinstance(tensor_out, _SubTensorDict) and _has_packed(
+            _view_root(tensor_out)
+        ):
+            # this view has written into the source, and cannot read the entry
+            return self
         # make sure that the value is updated
         self._source._set_at_str(
             key, tensor_out, self.idx, validated=validated, non_blocking=non_blocking
@@ -4073,9 +4078,16 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
                     )
                     if value is None:
                         continue
-                # A Packed entry is written at the index, as a tensor is. Any other
-                # value raises here, as there is no view of the entry.
+                # a Packed entry is written at the index, as a tensor is
                 if not is_packed and _is_tensor_collection(self.entry_class(firstkey)):
+                    if _td_base._PACKED is not None and _packed_above(
+                        _view_root(self), (firstkey, "rows")
+                    ):
+                        raise RuntimeError(
+                            f"Expected a Packed entry to write into {firstkey!r} of a "
+                            f"sub-tensordict, got a {type(value).__name__}. Wrap its rows, "
+                            "as in Packed(rows, counts=counts)."
+                        )
                     source = self._source
                     target = None
                     if isinstance(source, _SubTensorDict):

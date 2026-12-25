@@ -1087,15 +1087,6 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
     ):
         if batch_size is not None:
             raise NotImplementedError(_NO_BATCH_DIMS.format(_called_method()))
-        if kwargs.get("default", NO_DEFAULT) is not NO_DEFAULT:
-            # the base stands in for an entry that is missing with an empty
-            # tensordict, which in the walk of update_ has the nodes of the parent
-            others = [
-                self._with_rows(_td_method(self.rows, "empty")())
-                if type(other) is TensorDict and "rows" not in other.keys()
-                else other
-                for other in others
-            ]
         for other in others if out is None else [*others, out]:
             self._check_same_counts(other)
         kwargs.update(device=device, inplace=inplace)
@@ -1543,10 +1534,15 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
                 other = other.expand(shape)
             for i, member_index, piece in td._split_value(index, other):
                 yield members[i], piece, () if member_index is None else member_index
-        elif other.batch_size[: len(shape)] == shape:
-            for member, piece in _zip_strict(members, other.unbind(td.stack_dim)):
-                yield member, piece, index
-        # else the write itself says that the sizes differ
+            return
+        if other.batch_size[: len(shape)] != shape:
+            other = other.copy()
+            try:
+                other.batch_size = shape  # as update() does
+            except RuntimeError:
+                return  # the write itself says that the sizes differ
+        for member, piece in _zip_strict(members, other.unbind(td.stack_dim)):
+            yield member, piece, index
 
     @staticmethod
     def _check_operands(td, others) -> None:
@@ -1566,13 +1562,20 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
 
     @staticmethod
     def _check_write(
-        td, value, index=NO_DEFAULT, *, resizes=False, keys_to_update=None
+        td,
+        value,
+        index=NO_DEFAULT,
+        *,
+        resizes=False,
+        splits=False,
+        keys_to_update=None,
     ):
         """Raises if a Packed entry of ``value`` does not fit the entry of ``td`` that it would be written into.
 
         ``index`` is the index of the batch that the write goes to. Without it,
         the write is ``update`` or ``update_``, which take a value of another
-        kind too. With ``resizes``, one of another batch size replaces the
+        kind too, unless it ``splits`` the value among the members of the lazy
+        stack ``td``. With ``resizes``, one of another batch size replaces the
         entry.
         """
         if (
@@ -1583,6 +1586,21 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             raise NotImplementedError(_NO_PACKED_VIEW)  # a view of a view
         if keys_to_update is not None:
             keys_to_update = [_unravel_key_to_tuple(key) for key in keys_to_update]
+        if splits and value.batch_size[: td.batch_dims] != td.batch_size:
+            # update_ broadcasts each leaf to the members, which rows do not do
+            for key in value.keys(True):
+                key = (*_unravel_key_to_tuple(key), "rows")
+                for above in base._packed_above(td, key):
+                    if keys_to_update is None or any(
+                        above[: len(k)] == k[: len(above)] for k in keys_to_update
+                    ):
+                        raise RuntimeError(
+                            f"update_() cannot write a value of batch size "
+                            f"{list(value.batch_size)} into the Packed entry {above} of a "
+                            f"lazy stack of batch size {list(td.batch_size)}. Give the "
+                            "value this batch size, for example with expand()."
+                        )
+            return
         for old, new, at, keys in Packed._pairs(td, value, keys_to_update, index):
             if isinstance(old, Packed) and isinstance(new, Packed):
                 if keys is not None:
@@ -1599,7 +1617,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
                 else:
                     continue
                 Packed._check_write(old.rows, new.rows, rows, keys_to_update=keys)
-            elif at is not NO_DEFAULT and isinstance(old, Packed):
+            elif isinstance(old, Packed) and (splits or at is not NO_DEFAULT):
                 raise RuntimeError(_NOT_ROWS.format(type(new).__name__))
             elif at is not NO_DEFAULT:
                 into = "at a new key" if old is None else f"into a {type(old).__name__}"

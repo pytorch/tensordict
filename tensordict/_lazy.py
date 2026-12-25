@@ -3284,7 +3284,9 @@ class LazyStackedTensorDict(TensorDictBase):
         # where() can give members of a tensorclass and plain ones
         members = [_unwrap(dense(td)) for td in self.tensordicts]
         out = torch.stack(members, self.stack_dim)
-        out._set_names(self._maybe_names())
+        names = self._maybe_names()
+        if names != out._maybe_names():
+            out._set_names(names)
         return out
 
     # Override: see _dense_if_packed.
@@ -5884,7 +5886,7 @@ class LazyStackedTensorDict(TensorDictBase):
             # the rows of all the elements in a plain tensordict would be split
             # among the members as if they were elements
             _td_base._PACKED._check_write(
-                self, input_dict_or_td, (), keys_to_update=keys_to_update
+                self, input_dict_or_td, keys_to_update=keys_to_update, splits=True
             )
         reorders = isinstance(
             input_dict_or_td, LazyStackedTensorDict
