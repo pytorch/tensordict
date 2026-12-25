@@ -112,6 +112,12 @@ class EnsembleModule(TensorDictModuleBase):
         buffers = set(module.buffers())
         if buffers:
             buffers.difference_update(module.parameters())
+        params = {
+            param
+            for param in module.parameters()
+            if param.requires_grad
+            and param.dtype not in (torch.float, torch.double, torch.half)
+        }
         params_td = module_td.expand(num_copies).to_tensordict()
 
         self.module = module
@@ -121,12 +127,15 @@ class EnsembleModule(TensorDictModuleBase):
             self.vmapped_forward = _VmappedMethod(self._func_module_call, 0)
 
         self.reset_parameters_recursive(params_td)
-        if buffers:
+        if buffers or params:
             # The stacked tensors are plain tensors, and TensorDictParams makes a
-            # parameter of each plain float tensor: mark the buffers of the module.
+            # parameter of each plain float16, float32, and float64 tensor, and a
+            # buffer of each other one: mark the other parameters and the buffers.
             module_td._fast_apply(
                 lambda orig, x: (
-                    nn.Buffer(x)
+                    nn.Parameter(x)
+                    if orig in params
+                    else nn.Buffer(x)
                     if orig in buffers and not isinstance(orig, nn.Parameter)
                     else x
                 ),
