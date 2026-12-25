@@ -11701,7 +11701,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             ['a_norm', ('b_norm', 'c_norm')]
         """
         keys, vals = self._items_list(True, True, collapse=True)
-        if is_dynamo_compiling():
+        if is_compiling():
             # Dynamo would add a node to the graph for each is_meta
             on_meta = {val.device.type == "meta" for val in vals}
         else:
@@ -11714,11 +11714,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             vals = _foreach("norm", vals, dtype=dtype)
         items = dict(zip(keys, vals))
 
-        def get(name, val):
-            return items.get(name, val)
-
         result = self._fast_apply(
-            get,
+            items.get,
             named=True,
             nested_keys=True,
             batch_size=torch.Size([]),
