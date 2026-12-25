@@ -4440,6 +4440,47 @@ with h5py.File(path, "r") as f:
     ]
 
 
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("key", ["n", ("n", "m")])
+@pytest.mark.parametrize("keep_root", [True, False])
+def test_close_nested(tmp_path, key, keep_root):
+    # #4136: close() of a nested tensordict raised an AttributeError and left
+    # the file open
+    path = tmp_path / "x.h5"
+    TensorDict(n=TensorDict(m=TensorDict(x=torch.ones(2)))).to_h5(path).close()
+    root = PersistentTensorDict.from_h5(path, batch_size=[])
+    nested, tds = root[key], [root, root["n"]]
+    if not keep_root:
+        del root, tds[0]
+    nested.close()
+    for td in (nested, *tds):
+        assert not td.file
+        # closing a closed file does nothing
+        td.close()
+    # raises if the file is still open for reading
+    root = PersistentTensorDict.from_h5(path, mode="r+", batch_size=[])
+    nested = root[key]
+    root.close()
+    nested.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_close_runs_close_of_file_subclass(tmp_path):
+    # #4136: close() of the tensordict of a whole file still calls the close()
+    # of the object that it was given
+    closed = []
+
+    class File(h5py.File):
+        def close(self):
+            closed.append(True)
+            super().close()
+
+    td = PersistentTensorDict(group=File(tmp_path / "x.h5", "w"), batch_size=[])
+    td.close()
+    assert closed
+    assert not td.file
+
+
 def _garble_next_error(monkeypatch, owner, name, error):
     """Makes the next error that ``owner.name`` raises an ``error``, as h5py can (#4116, h5py/h5py#3070).
 
