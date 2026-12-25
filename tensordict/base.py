@@ -2339,14 +2339,17 @@ def _normalize_from_dict_args(input_dict, *, batch_size, batch_dims):
     return batch_size
 
 
-def _check_member_as_lists(td: TensorDictBase, is_leaf) -> None:
+def _check_member_as_lists(td: TensorDictBase, is_leaf) -> bool:
     """Raises if an in-place method walks the copies that ``td`` reads (#2592).
 
     ``td`` is a member of a lazy stack, or a tensordict that reads copies,
-    such as a file, which a tensordict holds (#2775).
+    such as a file, which a tensordict holds (#2775). Returns whether the
+    leaves that ``td`` lists are such copies.
     """
-    if td._reads_return_copies and is_leaf is _NESTED_TENSORS_AS_LISTS:
+    copies = td._reads_return_copies and is_leaf is _NESTED_TENSORS_AS_LISTS
+    if copies:
         _raise_if_inplace_call()
+    return copies
 
 
 def _raise_on_exclusive_keys(method: str) -> None:
@@ -4069,7 +4072,7 @@ def _on_copies(fn: Callable, *args, **kwargs) -> Any:
 
 
 def _raise_if_inplace_call(
-    cached: TensorDictBase | None = None, frame: FrameType | None = None
+    lister: TensorDictBase | None = None, frame: FrameType | None = None
 ) -> None:
     """Raises ``_NestedReadsCopies`` if an in-place method changes the leaves being listed.
 
@@ -4082,9 +4085,10 @@ def _raise_if_inplace_call(
     that the in-place methods of the tensordicts that hold no such stack pay
     nothing.
 
-    ``cached`` is a locked tensordict that returns such a list from its cache
-    (#4118), to the function of ``frame``. It counts only if the method changes
-    it: an operand is only read.
+    ``lister`` is a tensordict that has listed a copy (#4118): a file at its
+    first leaf, or a locked tensordict that returns a list from its cache to
+    the function of ``frame``. The caches that wait for the list are told so.
+    It counts only if the method changes ``lister``: an operand is only read.
     """
     if frame is None:
         frame = sys._getframe(1)
@@ -4092,22 +4096,22 @@ def _raise_if_inplace_call(
     while frame is not None:
         code = frame.f_code
         if code is _CACHE_WHILE_LOCKED_CODE:
-            # tell the cache that its list holds copies (no "copies": not locked)
+            # no "copies": the tensordict is not locked
             copies = frame.f_locals.get("copies")
-            if copies is not None:
+            if lister is not None and copies is not None:
                 copies.append(_hold_copies)
         elif not running and (
             code is _WRITE_BACK_INPLACE_CODE
             or code is _UPDATE_INPLACE_CODE
             or code is _UPDATE_PLAN_CODE
         ):
-            if cached is not None and (
+            if lister is not None and (
                 # it checks the leaves that it pairs
-                code is _UPDATE_PLAN_CODE or frame.f_locals["self"] is not cached
+                code is _UPDATE_PLAN_CODE or frame.f_locals["self"] is not lister
             ):
                 return
             raise _NestedReadsCopies
-        elif cached is not None and id(code) in _READING_OPS:
+        elif lister is not None and id(code) in _READING_OPS:
             return
         frame = frame.f_back
 
@@ -9243,7 +9247,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                             yield (str(i), *key), val
                 return
             # a file nested in a tensordict, also in a member of a lazy stack
-            _check_member_as_lists(self, is_leaf)
+            copies = _check_member_as_lists(self, is_leaf)
+        else:
+            copies = False
         if sort:
 
             def keyfunc(item):
@@ -9267,6 +9273,10 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     val = self._get_str(k, NO_DEFAULT)
                     cls = type(val)
                     if not leaves_only or is_leaf(cls):
+                        if copies:
+                            # once: a file without tensors lists no copy (#4118)
+                            _raise_if_inplace_call(self)
+                            copies = False
                         yield k, val
                     if _is_tensor_collection(cls):
                         # Don't recurse into pass-through values (e.g., UnbatchedTensor)
@@ -9445,7 +9455,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     yield from values
                 return
             # a file nested in a tensordict, also in a member of a lazy stack
-            _check_member_as_lists(self, is_leaf)
+            copies = _check_member_as_lists(self, is_leaf)
+        else:
+            copies = False
         if sort:
             for _, value in self.items(include_nested, leaves_only, is_leaf, sort=sort):
                 yield value
@@ -9459,6 +9471,10 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     val = self._get_str(k, NO_DEFAULT)
                     cls = type(val)
                     if not leaves_only or is_leaf(cls):
+                        if copies:
+                            # as in items()
+                            _raise_if_inplace_call(self)
+                            copies = False
                         yield val
                     if include_nested and _is_tensor_collection(cls):
                         # Don't recurse into pass-through values (e.g., UnbatchedTensor)

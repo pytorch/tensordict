@@ -2453,6 +2453,21 @@ class TestZarrWriteOps:
             torch.testing.assert_close(ztd.to_tensordict(), expected)
             torch.testing.assert_close((data * 1)["s"], expected)
 
+    def test_inplace_methods_nested_store_without_tensors(self, tmp_path, monkeypatch):
+        # #4118: the in-place methods of a locked tensordict that has cached its
+        # leaves don't access a zarr store without tensors: nothing can change
+        n = TensorDict(s="text", batch_size=[3])
+        store = n.to_zarr(tmp_path / "t.zarr")
+        data = TensorDict(x=torch.zeros(3), n=store, batch_size=[3])
+        other = TensorDict(x=torch.ones(3), n=n, batch_size=[3])
+        data.lock_()
+        data + 1  # caches the list that add_(other) uses
+        data.bytes()  # and add_(1)
+        monkeypatch.delattr(PersistentTensorDict, "_get_str")
+        assert data.add_(other) is data
+        assert data.add_(1) is data
+        assert (data["x"] == 2).all()
+
     def test_inplace_methods_write_nested_lazy_stack(self, ztd, tmp_path):
         # #2592: the in-place methods of a tensordict write to the zarr
         # members of a lazy stack that it holds

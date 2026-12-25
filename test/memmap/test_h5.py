@@ -3331,6 +3331,26 @@ def test_update_without_values_for_nested_file(tmp_path, closed, deep):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.filterwarnings("error")
+def test_inplace_methods_nested_file_without_tensors(tmp_path):
+    # #4118: nothing in a file without tensors can change, so the in-place
+    # methods of a locked tensordict that has cached its leaves don't access the
+    # file: a closed one would raise
+    n = TensorDict(s="text", g={"t": "text"}, batch_size=[3])
+    file = PersistentTensorDict.from_dict(n, filename=tmp_path / "file.h5")
+    data = TensorDict(x=torch.zeros(3), n=file, batch_size=[3]).lock_()
+    other = TensorDict(x=torch.ones(3), n=n, batch_size=[3])
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "The h5 backend", FutureWarning)
+        data + 1  # caches the list that add_(other) uses
+        data.bytes()  # and add_(1)
+    file.close()
+    assert data.add_(other) is data
+    assert data.add_(1) is data
+    assert (data["x"] == 2).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_compiled_update_without_values_for_nested_file(tmp_path):
     # #4118: also in compiled code, which can't trace the access to the file
     n = TensorDict(x=torch.zeros(3), batch_size=[3])
