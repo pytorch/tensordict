@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import bisect
+import contextlib
 import functools
 import math
 import numbers
@@ -39,6 +40,7 @@ from typing import (
 import numpy as np
 import torch
 from tensordict._archive import _td_method
+from tensordict._base.serialization import _members
 from tensordict._deprecation import deprecated, warn_deprecated
 from tensordict._indexing import (
     _advanced_ndim,
@@ -55,7 +57,12 @@ from tensordict._indexing import (
     _SLICE,
     _slices_ragged_dim,
 )
-from tensordict._td import _SubTensorDict, _TensorDictKeysView, TensorDict
+from tensordict._td import (
+    _load_device,
+    _SubTensorDict,
+    _TensorDictKeysView,
+    TensorDict,
+)
 from tensordict._td_memmap import (
     _format_metadata,
     _LOAD_COMPLETED_SAVE,
@@ -70,6 +77,7 @@ from tensordict.base import (
     _has_lazy_stack,
     _is_leaf_nontensor,
     _is_leaf_written,
+    _is_nested_td,
     _is_tensor_collection,
     _keep,
     _KeyThroughLeafError,
@@ -121,6 +129,7 @@ from tensordict.utils import (
     _is_unbatched,
     _KEY_ERROR,
     _lock_blocked,
+    _LOCK_ERROR,
     _maybe_correct_neg_dim,
     _parse_to,
     _pass_through,
@@ -1211,6 +1220,74 @@ def _same_leaf_meta(vals_by_key) -> bool:
         elif not _same_leaf_meta(vals[1]):
             return False
     return True
+
+
+def _members_differ_in_keys(td) -> bool:
+    """Whether ``td`` is, or holds at any depth, a lazy stack whose members have different keys."""
+    td = _unwrap(td)
+    if isinstance(td, LazyStackedTensorDict):
+        return len({frozenset(member.keys(True)) for member in td.tensordicts}) > 1 or (
+            any(_members_differ_in_keys(member) for member in td.tensordicts)
+        )
+    return any(
+        _members_differ_in_keys(value) for value in td.values() if _is_nested_td(value)
+    )
+
+
+def _stack_entries(stack: LazyStackedTensorDict) -> TensorDict:
+    """Returns a TensorDict with the stacked entries of the members of ``stack``.
+
+    It raises if the members have different keys or entry shapes. A nested
+    tensordict whose members do is left a lazy stack.
+    """
+    if len({frozenset(member.keys()) for member in _members(stack)}) > 1:
+        raise ValueError("the saved tensordicts have different keys")
+    entries = {}
+    for key in stack.keys():
+        value = stack._get_str(key, None)
+        if _is_nested_td(value) and not _members_differ_in_keys(value):
+            # raises if the entries have different shapes
+            with contextlib.suppress(RuntimeError):
+                value = value.contiguous()
+        entries[key] = value
+    return TensorDict(entries, batch_size=stack.batch_size)
+
+
+def _load_entries(out, source) -> None:
+    """Replaces the entries of ``out`` by those of ``source``, as a load of ``source`` from a directory does.
+
+    The nested tensordicts of ``out`` are reused, unless they are locked or
+    have another batch size, or the source has a lazy stack there.
+    """
+    for key in source.keys():
+        value = source._get_str(key, None)
+        existing = out._get_str(key, None) if _is_nested_td(value) else None
+        if (
+            existing is not None
+            and _is_nested_td(existing)
+            and not existing.is_locked
+            and not isinstance(_unwrap(value), LazyStackedTensorDict)
+            and existing.batch_size == value.batch_size
+            and (
+                type(existing) is type(value)
+                or not (_is_tensorclass(type(existing)) or is_tensorclass(value))
+            )
+        ):
+            if is_tensorclass(value):
+                existing._non_tensordict.clear()
+                existing._non_tensordict.update(value._non_tensordict)
+                existing, value = existing._tensordict, value._tensordict
+            _load_entries(existing, value)
+        else:
+            if existing is not None and _is_nested_td(existing):
+                # an h5 file would keep the other entries of existing
+                out.del_(key)
+            out._set_str(key, value, inplace=False, validated=False)
+    for key in list(out.keys()):
+        if key not in source.keys():
+            out.del_(key)
+    # The entries are in memory, not in the files that out was mapped to
+    out._memmap_prefix = None
 
 
 def _dense_stack_members(tds, dim):
@@ -5551,6 +5628,78 @@ class LazyStackedTensorDict(TensorDictBase):
         if stack_dim_name is not None:
             result._td_dim_name = stack_dim_name
         return result
+
+    @classmethod
+    def _load_memmap_into(
+        cls, prefix, metadata: dict, *, out, device: torch.device | None, **kwargs
+    ) -> Any:
+        """Loads a saved lazy stack into ``out``, and returns ``out`` (#4128).
+
+        Only for the root of a load: :meth:`_load_memmap` may return another
+        stack than ``out``, and a nested call puts it into the tensordict that
+        holds ``out``. Here, the members of a lazy stack along the saved dim
+        are loaded in place, and any other ``out`` gets the stacked entries of
+        the saved members, or an error before it changes.
+        """
+        if out.is_locked:
+            raise RuntimeError(_LOCK_ERROR)
+        target = _unwrap(out)
+        in_place = (
+            isinstance(target, LazyStackedTensorDict)
+            and target.stack_dim == metadata["stack_dim"]
+            and is_non_tensor(target) == _is_non_tensor(cls)
+        )
+        loaded = cls._load_memmap(
+            prefix,
+            metadata,
+            device=_load_device(device, out),
+            out=out if in_place else None,
+            **kwargs,
+        )
+        stack_dim = loaded.stack_dim
+        num_saved = len(loaded.tensordicts)
+        if stack_dim < out.batch_dims and num_saved != out.batch_size[stack_dim]:
+            raise ValueError(
+                f"Cannot load {num_saved} stacked tensordicts into a stack "
+                f"of {out.batch_size[stack_dim]} tensordicts."
+            )
+        if in_place and loaded.batch_size == target.batch_size:
+            for i, member in enumerate(loaded.tensordicts):
+                # a member that is itself a lazy stack, for example, is not
+                # loaded into another kind of tensordict
+                if _unwrap(member) is not _unwrap(target.tensordicts[i]):
+                    # a tensorclass over a lazy stack holds plain members
+                    target.tensordicts[i] = member if target is out else _unwrap(member)
+            return out
+        msg = (
+            f"Cannot load the lazy stack saved in {prefix} into a "
+            f"{type(out).__name__} of batch size {out.batch_size}: {{}}. Load it "
+            f"without `out` to get the lazy stack."
+        )
+        if is_non_tensor(loaded) or is_non_tensor(out):
+            raise ValueError(
+                msg.format(
+                    "a NonTensorStack is only loaded into a NonTensorStack of the "
+                    "same batch size and stack dim"
+                )
+            )
+        if isinstance(target, _SubTensorDict):
+            raise ValueError(msg.format("its entries can't be replaced"))
+        try:
+            source = _stack_entries(loaded)
+            if source.batch_size[: out.batch_dims] != out.batch_size:
+                # raises if the entries do not have this batch size
+                source.batch_size = out.batch_size
+        except Exception as err:
+            raise ValueError(msg.format(err)) from err
+        if not isinstance(target, (TensorDict, LazyStackedTensorDict)) and any(
+            _is_nested_td(value) and isinstance(_unwrap(value), LazyStackedTensorDict)
+            for value in source.values()
+        ):
+            # an h5 file, for example
+            raise ValueError(msg.format("it can't hold a nested lazy stack"))
+        _load_entries(out._tensordict if is_tensorclass(out) else out, source)
+        return out
 
     # Override: expand each member, which keeps the stack lazy when the
     # expanded members differ. The names come from the members and the stack

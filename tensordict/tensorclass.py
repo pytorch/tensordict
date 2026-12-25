@@ -3671,6 +3671,9 @@ def _load_memmap(
             cls = current
     result = cls._from_tensordict(td, non_tensordict, rebuild=False)
     if tc_out is not None:
+        if td is not out:
+            # #4128: a saved lazy stack is loaded as a new stack
+            tc_out.__dict__["_tensordict"] = td
         tc_out._non_tensordict.clear()
         tc_out._non_tensordict.update(result._non_tensordict)
         return tc_out
