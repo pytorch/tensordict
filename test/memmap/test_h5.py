@@ -4324,6 +4324,40 @@ def test_inplace_methods_tensor_nested_read_only_file(tmp_path):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("where", ["file", "nested", "lazy_stack"])
+def test_inplace_methods_larger_batch_warn(tmp_path, where):
+    # #4178: an operand that adds a batch dim leaves the file as it is, and the
+    # result is a copy: one warning, as this raises from 0.18
+    td = TensorDict(x=torch.zeros(3), batch_size=[3])
+    file = PersistentTensorDict.from_dict(td, filename=tmp_path / "file.h5")
+    data = file
+    if where == "nested":
+        data = TensorDict(f=file, batch_size=[3])
+    elif where == "lazy_stack":
+        data = lazy_stack([file])
+    with pytest.warns(FutureWarning, match="TensorDict 0.18") as record:
+        result = data.add_(torch.ones(1, *data.shape))
+    assert len(record) == 1
+    assert record[0].filename == __file__
+    assert result.shape == (1, *data.shape)
+    assert all((value == 1).all() for value in result.values(True, True))
+    assert (file["x"] == 0).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_inplace_methods_larger_batch_keep_no_copy(tmp_path):
+    # #4178: a locked tensordict caches its leaves for td + 0: the check for the
+    # warning must not leave the old values of the file there
+    td = TensorDict(x=torch.zeros(3), batch_size=[3])
+    file = PersistentTensorDict.from_dict(td, filename=tmp_path / "file.h5")
+    data = TensorDict(f=file, batch_size=[3]).lock_()
+    with pytest.warns(FutureWarning, match="TensorDict 0.18"):
+        data.add_(torch.ones(1, 3))
+    data.set_(("f", "x"), torch.full((3,), 9.0))
+    assert ((data + 0)["f", "x"] == 9).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_inplace_methods_tensor_write_nested_rows(tmp_path):
     # #4106: the in-place math with a tensor operand writes to the rows of an
     # h5 file that a tensordict holds, and of a tensordict in memory
