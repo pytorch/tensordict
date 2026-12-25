@@ -3,6 +3,7 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 import argparse
+import enum
 import itertools
 import json
 import operator
@@ -5070,6 +5071,49 @@ class TestH5Indexing:
         assert h5td.entry_class("s") is NonTensorData
         for key in h5td.keys(True):
             assert h5td.entry_class(key) is type(h5td.get(key)), key
+
+
+class _Split(str, enum.Enum):
+    TRAIN = "train"
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda td, value: td.__setitem__("name", value),
+        lambda td, value: td.set("name", value),
+        lambda td, value: td.set_("name", value),
+        lambda td, value: td.update({"name": value}, inplace=True),
+    ],
+    ids=["setitem", "set", "set_", "update"],
+)
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("cy", "cy"),
+        (np.str_("cy"), "cy"),
+        (_Split.TRAIN, "train"),
+        ([_Split.TRAIN] * 2, ["train", "train"]),
+        ([np.str_("cy")] * 2, ["cy", "cy"]),
+    ],
+    ids=["str", "np.str_", "str enum", "list of str enums", "list of np.str_"],
+)
+def test_h5_set_str_subclass_replaces_entry(tmp_path, write, value, expected):
+    # #4132: a str subclass replaces a list of strings as a str does; h5py
+    # could not store it, and the old entry was deleted before the error
+    td = TensorDict(x=torch.zeros(2), name=["ann", "bob"], batch_size=[2])
+    file = td.to_h5(tmp_path / "file.h5")
+    try:
+        write(file, value)
+        stored = file.get("name").tolist()
+        assert stored == expected
+        for item in [stored] if isinstance(stored, str) else stored:
+            assert type(item) is str
+        assert sorted(file.keys()) == ["name", "x"]
+        assert file.get("x").tolist() == [0.0, 0.0]
+    finally:
+        file.close()
 
 
 if __name__ == "__main__":

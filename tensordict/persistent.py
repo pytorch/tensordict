@@ -351,6 +351,24 @@ def _all_of_type(values, ndim, *types) -> bool:
     return all(_all_of_type(value, ndim - 1, *types) for value in values)
 
 
+def _all_of_str(values, ndim) -> bool:
+    """Whether every element of the ``ndim``-deep nested list ``values`` is a str, of any subclass."""
+    if ndim == 1:
+        return all(isinstance(value, str) for value in values)
+    return all(_all_of_str(value, ndim - 1) for value in values)
+
+
+def _plain_str_values(values, ndim):
+    """The ``ndim``-deep nested list ``values`` of str, each one as the plain str it holds (#4132).
+
+    ``str.__str__`` gives the text of a subclass, such as ``np.str_`` or a
+    member of a ``str`` enum, where ``str()`` would give the enum's name.
+    """
+    if ndim == 1:
+        return [str.__str__(value) for value in values]
+    return [_plain_str_values(value, ndim - 1) for value in values]
+
+
 def _is_utf8(string) -> bool:
     """Whether UTF-8 can hold ``string``: it cannot hold a lone surrogate, such as U+DCFF."""
     try:
@@ -954,7 +972,8 @@ class _H5Backend(_PersistentBackend):
 
     def encode_non_tensor(self, value):
         if isinstance(value, str):
-            return value
+            # h5py cannot store a subclass (np.str_, a str enum) (#4132)
+            return str.__str__(value)
         import h5py
 
         out = np.array(value)
@@ -964,7 +983,8 @@ class _H5Backend(_PersistentBackend):
     def encode_non_tensor_stack(self, values, shape):
         import h5py
 
-        if _all_of_type(values, len(shape), str):
+        if _all_of_str(values, len(shape)):
+            values = _plain_str_values(values, len(shape))
             array = np.array(values, dtype=h5py.string_dtype())
             if array.ndim != len(shape):
                 # h5py would raise after it created the dataset
