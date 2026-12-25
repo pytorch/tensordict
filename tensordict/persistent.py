@@ -164,6 +164,8 @@ class _PersistentBackend:
     metadata_on_create = False
     # Pickles made before the zarr read policy retain the warning default.
     allow_pickle: bool | None = None
+    # what the storage library raises for a missing key
+    missing_errors: tuple[type[Exception], ...] = (KeyError,)
 
     def __init__(self, locking=None):
         self.locking = locking
@@ -228,13 +230,17 @@ class _PersistentBackend:
     def is_read_only(self, file) -> bool:
         raise NotImplementedError
 
-    def try_create_dataset(self, file, key, value, kwargs, *, new=False) -> bool:
+    def try_create_dataset(
+        self, file, key, value, kwargs, *, new=False, replaced: bool = False
+    ) -> bool:
         """Creates the array ``key`` with ``value``, or returns ``False`` if ``key`` exists.
 
         With ``new=True``, if the write of ``value`` raises after this call
         created the array, the h5 backend deletes the dataset before the error
         propagates (#3848); a failed delete leaves the dataset, and the error,
         as they are. The zarr backend ignores ``new``.
+
+        ``replaced`` says that the caller has just deleted ``key``.
         """
         raise NotImplementedError
 
@@ -489,6 +495,9 @@ class _H5Backend(_PersistentBackend):
     """h5py storage dialect."""
 
     name = "h5"
+    # #4116: on Python 3.10 and 3.11, h5py can garble the text of an error, or
+    # raise a UnicodeDecodeError instead of it (h5py/h5py#3070)
+    missing_errors = (KeyError, UnicodeDecodeError)
 
     @staticmethod
     def available() -> bool:
@@ -530,7 +539,7 @@ class _H5Backend(_PersistentBackend):
 
     def read_non_tensor(self, node):
         value = node[()]
-        if isinstance(value, bytes) and node.attrs.get(_H5_STR_ATTR, False):
+        if isinstance(value, bytes) and self._has_attr(node, _H5_STR_ATTR):
             warnings.warn(
                 f"The h5 backend of PersistentTensorDict reads the string "
                 f"{node.name!r}, which tensordict wrote, as bytes. Starting with "
@@ -541,6 +550,19 @@ class _H5Backend(_PersistentBackend):
                 stacklevel=_user_stacklevel(),
             )
         return value
+
+    @staticmethod
+    def _has_attr(node, name) -> bool:
+        """The same as ``name in node.attrs``, but faster."""
+        import h5py
+
+        return h5py.h5a.exists(node.id, name.encode())
+
+    def non_tensor_stack_shape(self, node):
+        # most entries are no stack: h5py is slow to look up a missing attribute
+        if self._has_attr(node, _STACK_ATTR):
+            return super().non_tensor_stack_shape(node)
+        return None
 
     def read_at(self, node, idx, device):
         try:
@@ -729,7 +751,9 @@ class _H5Backend(_PersistentBackend):
             stop = min(start + rows, node.shape[0])
             node[start:stop] = block[: stop - start]
 
-    def try_create_dataset(self, file, key, value, kwargs, *, new=False) -> bool:
+    def try_create_dataset(
+        self, file, key, value, kwargs, *, new=False, replaced: bool = False
+    ) -> bool:
         stack_shape = None
         if isinstance(value, _NonTensorStackArray):
             value, stack_shape = value.array, value.shape
@@ -749,6 +773,20 @@ class _H5Backend(_PersistentBackend):
                 # that UTF-8 cannot hold, such as a lone surrogate (#3848)
                 with contextlib.suppress(Exception):
                     del file[key]
+            if (
+                type(err) in (ValueError, UnicodeDecodeError)
+                and not replaced
+                and key in file
+            ):
+                # #4116: the text can be garbled. Ask again: any other error
+                # must not replace the entry. If h5py made the array and then
+                # failed to write its data, this says that the name exists too:
+                # the caller deletes it, and the next call raises the error
+                try:
+                    file.create_dataset(key, data=value, **kwargs)
+                except ValueError as again:
+                    if "name already exists" in str(again):
+                        return False
             # e.g. a closed or read-only file: the write cannot be made
             raise
 
@@ -935,7 +973,13 @@ class _H5Backend(_PersistentBackend):
         return key in file
 
     def delete(self, file, key) -> None:
-        del file[key]
+        try:
+            del file[key]
+        except UnicodeDecodeError as err:
+            # #4116
+            if not file or key in file:
+                raise
+            raise KeyError(f"key {key} not found in {file}") from err
 
     def move(self, file, old_key, new_key) -> None:
         try:
@@ -1390,7 +1434,9 @@ class _ZarrBackend(_PersistentBackend):
             create_kwargs["chunks"] = tuple(max(1, int(c)) for c in chunks)
         return create_kwargs
 
-    def try_create_dataset(self, file, key, value, kwargs, *, new=False) -> bool:
+    def try_create_dataset(
+        self, file, key, value, kwargs, *, new=False, replaced: bool = False
+    ) -> bool:
         # new is ignored: deleting the array would delete every file under key/
         from zarr.errors import ContainsArrayError, ContainsGroupError
 
@@ -2089,7 +2135,7 @@ class PersistentTensorDict(
             nested = self._process_array((name,), node)
             try:
                 nested_group = group[name]
-            except KeyError:
+            except self._backend.missing_errors:
                 # an empty group has no leaf to copy (#3412)
                 metadata = _attrs_metadata(nested.batch_size, nested._td_dim_names)
                 self._backend.create_group(group, name, metadata)
@@ -2168,7 +2214,7 @@ class PersistentTensorDict(
             key = self._process_key(key)
             array = self.file[key]
             return array
-        except KeyError:
+        except self._backend.missing_errors:
             if default is not NO_DEFAULT:
                 return default
             # name the file, not the tensordict: its repr can read the file
@@ -3239,12 +3285,12 @@ class PersistentTensorDict(
                 # whole: replace the array
                 self._backend.delete(self.file, key)
                 self._backend.try_create_dataset(
-                    self.file, key, value, self._dataset_kwargs
+                    self.file, key, value, self._dataset_kwargs, replaced=True
                 )
             elif idx is None:
                 try:
                     self._backend.write_at(array, (), value)
-                except OSError:
+                except (OSError, UnicodeDecodeError):  # #4116
                     # #3823: a string dataset that h5py wrote takes the strings
                     if not (
                         non_tensor
@@ -3275,7 +3321,7 @@ class PersistentTensorDict(
                 )
                 self._backend.delete(self.file, key)
                 self._backend.try_create_dataset(
-                    self.file, key, value, self._dataset_kwargs
+                    self.file, key, value, self._dataset_kwargs, replaced=True
                 )
             # If we have a nested key, let's make sure we have the corresponding TD registered
             if subkey:
@@ -3463,7 +3509,7 @@ class PersistentTensorDict(
         backend = state["_backend"]
         try:
             state["file"] = backend.setstate(state)
-        except OSError:
+        except (OSError, UnicodeDecodeError):  # #4116
             if not (
                 isinstance(backend, _H5Backend)
                 and state["mode"] in ("a", "r+")
@@ -3543,7 +3589,7 @@ def _auto_batch_size_kept(group, size, batch_dims):
     for name in names:
         try:
             dataset = h5py.h5d.open(gid, name)
-        except KeyError:
+        except _H5Backend.missing_errors:
             # a nested group
             continue
         if dataset.get_type().get_class() in (h5py.h5t.INTEGER, h5py.h5t.FLOAT):
