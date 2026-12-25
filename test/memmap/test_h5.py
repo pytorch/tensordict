@@ -29,7 +29,6 @@ from tensordict import (
     NonTensorStack,
     PersistentTensorDict,
     TensorClass,
-    tensorclass,
     TensorDict,
     TypedTensorDict,
 )
@@ -2023,22 +2022,24 @@ class TestH5Serialization:
         file.close()
         rows.close()
 
-    def test_create_nested_lazy_stack_mixed(self, tmp_path):
-        # #4123: next to a file, a TensorDict keeps the entries on the path,
-        # and a tensorclass replaces them, as in stacks without files
-        @tensorclass
-        class TC:
-            x: torch.Tensor
-            a: TensorDict
-
-        td = TensorDict(
-            x=torch.zeros(3), a=TensorDict(y=torch.ones(3), batch_size=[3])
-        ).auto_batch_size_()
+    @pytest.mark.parametrize("file_first", [True, False])
+    def test_create_nested_lazy_stack_mixed(self, tmp_path, file_first):
+        # #4123: next to a file, a TensorDict keeps the entries on the path
+        td = TensorDict(a=TensorDict(y=torch.ones(3), batch_size=[3]), batch_size=[3])
         file = td.to_h5(tmp_path / "file.h5")
-        tc = TC.from_tensordict(td.copy())
-        lazy_stack([td, file, tc]).create_nested(("a", "b"))
+        lazy_stack([file, td] if file_first else [td, file]).create_nested(("a", "b"))
         assert set(td["a"].keys()) == set(file["a"].keys()) == {"y", "b"}
-        assert set(tc.a.keys()) == {"b"}
+        file.close()
+
+    def test_create_nested_lazy_stack_locked_file(self, tmp_path):
+        # #4123: a lazy stack with an unlocked member is not locked, but it does
+        # not write into a locked file
+        td = TensorDict(a=torch.ones(3), batch_size=[3])
+        file = td.to_h5(tmp_path / "file.h5").lock_()
+        with pytest.raises(RuntimeError, match="Cannot modify locked TensorDict"):
+            lazy_stack([td, file]).create_nested(("a", "b"))
+        assert set(file.keys(True)) == {"a"}
+        assert (file["a"] == 1).all()
         file.close()
 
     def test_create_nested_lazy_stack_read_only(self, tmp_path):

@@ -3045,6 +3045,10 @@ class PersistentTensorDict(
 
     # Override: an existing group on the path keeps its entries.
     def _create_nested_tuple(self, key):
+        # a lazy stack of a locked file and an unlocked member calls this hook
+        # without the lock check of create_nested
+        if self.is_locked:
+            raise RuntimeError(_LOCK_ERROR)
         # raises before a group of the path is created (#4090)
         self._process_key(key, new=True)
         if self._storage_is_read_only():

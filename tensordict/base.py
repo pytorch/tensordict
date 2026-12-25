@@ -8864,19 +8864,16 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         ``("a", "b")`` adds ``"b"`` to an existing ``td["a"]``. An indexed view
         of a plain ``TensorDict`` and a typed tensordict that wraps one do the
         same; the view keeps the entries in every row of the tensordict it
-        indexes. A lazy stack of plain ``TensorDict`` instances, or of such
-        stacks, does this in each member, and a tensorclass or a
-        :class:`~tensordict.nn.TensorDictParams` follows the rule of the
-        tensordict it wraps. A :class:`~tensordict.PersistentTensorDict` keeps
-        the groups already on the path. Any other entry on the path, such as a
+        indexes. A lazy stack of plain ``TensorDict`` instances, of files, of
+        ``TensorDictParams``, or of such stacks, does this in each member, and
+        a tensorclass or a :class:`~tensordict.nn.TensorDictParams` follows the
+        rule of the tensordict it wraps. A
+        :class:`~tensordict.PersistentTensorDict` keeps the groups already on
+        the path. Any other entry on the path, such as a
         tensor, a lazy stack, a tensorclass, a typed tensordict or a locked
         tensordict, is replaced by a new empty tensordict, and so is every
         level of the path when the tensordict is of any other type, such as a
-        lazy view or a store. In a lazy stack, files, ``TensorDictParams``, and
-        indexed views of a ``TensorDict`` do the same as outside of the stack.
-        But if the stack also holds a store or an indexed view of a file,
-        such as ``file[0]``, the levels after the first can be lost: create the
-        path in each file before indexing it.
+        lazy view or a store.
 
         Args:
             key (NestedKey): the key of the new tensordict.
@@ -8914,13 +8911,11 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         ``TensorDict`` already on the path, so it keeps its entries, and
         replaces any other entry with a new empty tensordict. Every other
         class replaces each level of the path. ``LazyStackedTensorDict``
-        overrides it: a stack of plain ``TensorDict`` instances, or of such
-        stacks, hands the key to each member. Any other stack hands it to the
-        members that must create the path themselves, such as files, unless a
-        member can fail to do so without an error, such as a view of a file.
-        ``_SubTensorDict`` and ``TypedTensorDict`` override it to follow the
-        rule of a plain source, and ``PersistentTensorDict`` to keep the
-        groups on the path.
+        overrides it: a stack of plain ``TensorDict`` instances, of files, of
+        ``TensorDictParams``, or of such stacks, hands the key to each member.
+        ``TensorDictParams`` forwards it, and ``_SubTensorDict`` and
+        ``TypedTensorDict`` override it to follow the rule of a plain source,
+        and ``PersistentTensorDict`` to keep the groups on the path.
         """
         from tensordict._td import TensorDict
 

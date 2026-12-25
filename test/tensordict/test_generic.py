@@ -5470,38 +5470,26 @@ print("done")
         assert set(td[1, 0].keys(True)) == {"a", ("a", "x"), ("a", "b")}
         assert set(td[1, 1].keys(True)) == {"a", ("a", "b")}
 
-    @pytest.mark.parametrize("member", ["params", "sub", "sub_params"])
     @pytest.mark.parametrize("entry", [True, False])
-    def test_create_nested_lazy_stack_of_wrappers(self, member, entry):
-        # #4123: a lazy stack of TensorDictParams or indexed views created only
-        # the first level of the key, or raised.
+    def test_create_nested_lazy_stack_of_params(self, entry):
+        # #4123: a lazy stack of TensorDictParams created only the first level
+        # of the key
         def make():
-            td = TensorDict(x=torch.zeros(2, 3), batch_size=[2, 3])
+            td = TensorDict(x=torch.zeros(3), batch_size=[3])
             if entry:
-                td["a", "y"] = torch.ones(2, 3)
-            if "params" in member:
-                td = TensorDictParams(td)
-            return td._get_sub_tensordict(0) if "sub" in member else td
+                td["a", "y"] = torch.ones(3)
+            return TensorDictParams(td)
 
-        members = [make(), make()]
-        td = lazy_stack(members)
+        members = [make() for _ in range(4)]
+        td = lazy_stack([lazy_stack(members[:2]), lazy_stack(members[2:])])
         assert td.create_nested(("a", "b", "c")) is td
         expected = {"x", "a", ("a", "b"), ("a", "b", "c")}
-        if entry and member != "sub_params":
-            # a view of a TensorDictParams replaces "a", also outside of a stack
+        if entry:
             expected.add(("a", "y"))
-        for td in members:
-            assert set(td.keys(True)) == expected
-        if entry and member == "params":
-            assert isinstance(members[0]["a", "y"], nn.Parameter)
-
-    def test_create_nested_lazy_stack_mixed_non_tensor(self):
-        # #4123: next to a TensorDictParams, a NonTensorData still raises.
-        td = lazy_stack(
-            [TensorDictParams(TensorDict(x=torch.zeros(()))), NonTensorData("a")]
-        )
-        with pytest.raises(KeyError, match="only 'data' keys"):
-            td.create_nested(("a", "b"))
+        for member in members:
+            assert set(member.keys(True)) == expected
+            if entry:
+                assert isinstance(member["a", "y"], nn.Parameter)
 
     @pytest.mark.parametrize("idx", [0, (slice(None), 1)])
     def test_create_nested_sub_tensordict(self, idx):

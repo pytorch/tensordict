@@ -1706,6 +1706,11 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
     @_unlock_and_set
     def create_nested(self, key): ...
 
+    # Override: the wrapped tensordict creates every level of the path, also for
+    # a lazy stack that holds this instance (#4123)
+    def _create_nested_tuple(self, key):
+        self.create_nested(key)
+
     def __repr__(self):
         return f"TensorDictParams(params={self._param_td})"
 

@@ -68,7 +68,6 @@ from tensordict.base import (
     _default_is_leaf,
     _empty_misfit,
     _has_lazy_stack,
-    _holds_its_tensors,
     _is_leaf_nontensor,
     _is_leaf_written,
     _is_tensor_collection,
@@ -1129,32 +1128,16 @@ def _sources_as_read(sources, dests, is_leaf, update_batch_size):
         _SKIP_TENSORCLASS_POST_INIT.reset(token)
 
 
-def _creates_nested_itself(td) -> bool:
-    """Whether a nested path must be created by ``td.create_nested``, or by that of a member if ``td`` is a lazy stack.
-
-    True for a file, a ``TensorDictParams``, and an indexed view. They do not
-    store the empty tensordict that ``set`` gives them, so what is added to it
-    afterwards is lost (#4123).
-    """
+def _keeps_nested_path(td) -> bool:
+    """Whether a lazy stack hands a nested key to its member ``td``, which creates every level itself."""
+    cls = type(td)
+    if cls is TensorDict or cls is PersistentTensorDict:
+        return True
+    if cls is LazyStackedTensorDict:
+        return td._hands_nested_key_to_members()
     from tensordict.nn.params import TensorDictParams
 
-    td = _unwrap(td)
-    if isinstance(td, LazyStackedTensorDict):
-        return any(map(_creates_nested_itself, td.tensordicts))
-    return isinstance(td, (_SubTensorDict, PersistentTensorDict, TensorDictParams))
-
-
-def _creates_nested_or_raises(td) -> bool:
-    """Whether ``td.create_nested``, or that of each member of a lazy stack, never fails without an error.
-
-    False for a store and for a view of a file, among others.
-    """
-    td = _unwrap(td)
-    if isinstance(td, LazyStackedTensorDict):
-        return all(map(_creates_nested_or_raises, td.tensordicts))
-    return isinstance(td, PersistentTensorDict) or _holds_its_tensors(
-        getattr(td, "_source", td)
-    )
+    return cls is TensorDictParams and _keeps_nested_path(td._param_td)
 
 
 def _unwrap_params(td) -> Any:
@@ -2540,35 +2523,17 @@ class LazyStackedTensorDict(TensorDictBase):
 
     # Override: each member keeps or replaces its own entry on the path.
     def _create_nested_tuple(self, key):
-        # A stack of plain TensorDicts, or of such stacks, hands the key to
-        # each member, which keeps or replaces its own entry at key[0]. Any
-        # other stack, such as a NonTensorStack or a stack of tensorclasses,
-        # replaces each level, except in members such as files, which must
-        # create the path themselves. If a member can't do that reliably, such
-        # as a view of a file, the whole stack replaces each level.
-        if len(key) > 1 and self._hands_nested_key_to_members():
-            for td in self.tensordicts:
-                td._create_nested_tuple(key)
-        elif (
-            len(key) > 1
-            and _creates_nested_itself(self)
-            and _creates_nested_or_raises(self)
-        ):
-            for td in self.tensordicts:
-                if _creates_nested_itself(td):
-                    # a TypedTensorDict would replace each level itself
-                    _unwrap(td).create_nested(key)
-                else:
-                    LazyStackedTensorDict(td)._create_nested_tuple(key)
-        else:
-            super()._create_nested_tuple(key)
+        # A stack of plain TensorDicts, files, TensorDictParams, or such stacks
+        # hands the key to each member, which keeps or replaces its own entry
+        # at key[0]. Any other stack, such as a NonTensorStack or a stack with
+        # a view of a file, replaces each level.
+        if len(key) == 1 or not self._hands_nested_key_to_members():
+            return super()._create_nested_tuple(key)
+        for td in self.tensordicts:
+            td._create_nested_tuple(key)
 
     def _hands_nested_key_to_members(self) -> bool:
-        return all(
-            type(td) is TensorDict
-            or (type(td) is LazyStackedTensorDict and td._hands_nested_key_to_members())
-            for td in self.tensordicts
-        )
+        return all(map(_keeps_nested_path, self.tensordicts))
 
     def _unbatched_member_values(self, value: Tensor) -> list[Tensor]:
         """The ``UnbatchedTensor`` ``value`` for each member, as ``unbind`` gives it.
