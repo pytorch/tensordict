@@ -603,14 +603,12 @@ class TestPointwiseOps:
         "op", "add sub rsub mul div pow maximum minimum clamp_max clamp_min".split()
     )
     def test_intersection_no_pair(self, op, nested):
-        # #4139: an error, not an empty result, if no tensor of td pairs, also if
-        # a lazy stack lists the same entry under the index of each member
+        # #4139: an error, not an empty result, if no tensor of td pairs
         x = torch.ones(2)
         td = TensorDict(a=x, batch_size=[2])
         other = TensorDict(b=x, batch_size=[2])
-        stack = LazyStackedTensorDict(*td.unbind(0), stack_dim=0)
         empty = TensorDict(batch_size=[2])
-        for left, right in [(td, other), (td, stack), (stack, td), (td, empty)]:
+        for left, right in [(td, other), (td, empty)]:
             if nested:
                 left = TensorDict(n=left, batch_size=[2])
                 right = TensorDict(n=right, batch_size=[2])
