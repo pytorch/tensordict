@@ -3726,7 +3726,8 @@ class TestLazyStackedTensorDict:
             assert stack.sub(empty, default=default)[key].equal(dense["x"] - default)
             assert empty.sub(stack, default=default)[key].equal(default - dense["x"])
         for left, right in [(stack, empty), (empty, stack)]:
-            with pytest.raises(RuntimeError, match="does not broadcast"):
+            # the error names the stacked entry, not that of a member
+            with pytest.raises(RuntimeError, match=r"'x'\)? of shape \[2, 2, 3\]"):
                 left.sub(right, default=torch.ones(2, 1, 1, 1))
 
     def test_arithmetic_other_stack_dim_grad(self):

@@ -87,12 +87,14 @@ def _default_for_leaves(
         return [default] * len(vals)
     parts = []
     for key, val in zip(keys, vals):
-        node, path = _unwrap(td), ()
-        for name in _unravel_key_to_tuple(key)[:-1]:
+        *parents, entry = _unravel_key_to_tuple(key)
+        node, path, names = _unwrap(td), (), ()
+        for name in parents:
             if node._lazy:
                 path += ((node.stack_dim, int(name), len(node.tensordicts)),)
                 node = _unwrap(node.tensordicts[int(name)])
             else:
+                names += (name,)
                 node = _unwrap(node._get_str(name, NO_DEFAULT))
         part = _keyword_operand(default, val.shape, path) if path else default
         if part is None or not (
@@ -101,9 +103,13 @@ def _default_for_leaves(
             or torch.broadcast_shapes(part.shape, val.shape)[: node.batch_dims]
             == node.batch_size
         ):
+            shape = list(val.shape)
+            for stack_dim, _, size in reversed(path):
+                shape.insert(stack_dim, size)
             raise RuntimeError(
-                f"The default of shape {default.shape} does not broadcast with "
-                f"the entry {key!r} of batch size {node.batch_size}."
+                f"The default of shape {list(default.shape)} does not broadcast with "
+                f"the entry {(*names, entry) if names else entry!r} of shape {shape}, "
+                "or the result would not keep its batch dims."
             )
         parts.append(part)
     return parts
