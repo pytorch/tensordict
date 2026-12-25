@@ -3265,6 +3265,29 @@ def test_inplace_methods_write_locked_nested_file(tmp_path, layout, read, write)
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("locked", [False, True])
+def test_inplace_methods_grad_operand_nested_file(tmp_path, locked):
+    # #4118: a file can't hold a gradient. The in-place methods with a
+    # tensordict that requires grad raise for a locked tensordict too, also
+    # after a read, instead of leaving the file as it is without an error.
+    n = TensorDict(w=torch.ones(3), batch_size=[3])
+    file = PersistentTensorDict.from_dict(n, filename=tmp_path / "file.h5")
+    data = TensorDict(n=file, batch_size=[3])
+    other = TensorDict(n=n + 1, batch_size=[3]).requires_grad_()
+    if locked:
+        data.lock_()
+    data + 1
+    for call in (data.update_, data.mul_):
+        with pytest.raises(RuntimeError, match="Cannot set a tensor that has requires"):
+            call(other)
+        torch.testing.assert_close((data * 1)["n"].to_tensordict(), n)
+    with torch.no_grad():
+        data.mul_(other)
+    assert (file["w"] == 2).all()
+    assert ((data * 1)["n", "w"] == 2).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 @pytest.mark.parametrize("idx", [1, slice(1, 3), (slice(1, 3), 0)])
 def test_sub_td_inplace_methods_tensor_write_nested_file(tmp_path, idx):
     # #3049: through a sub-tensordict, the in-place math with a tensor operand
