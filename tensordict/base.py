@@ -21,7 +21,7 @@ import warnings
 import weakref
 from collections.abc import Iterable, Mapping, MutableMapping
 from concurrent.futures import Future, ThreadPoolExecutor
-from functools import lru_cache, partial, wraps
+from functools import lru_cache, wraps
 from itertools import filterfalse
 from pathlib import Path
 from textwrap import indent
@@ -8533,9 +8533,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         if keys_to_update is not None:
             if self._reads_return_copies:
                 if _has_lazy_stack(input_dict_or_td):
-                    self._update_copies(
-                        input_dict_or_td, non_blocking, keys_to_update
-                    )()
+                    self._update_copies(input_dict_or_td, non_blocking, keys_to_update)
                     return self
                 written = []
 
@@ -8618,16 +8616,13 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 )
             if plan is not None:
                 vals, other_val, finish = plan
-                if finish is None:
-                    _copy_leaves(vals, other_val, non_blocking)
-                else:
-                    if vals:
-                        _copy_leaves(vals, other_val, non_blocking)
+                _copy_leaves(vals, other_val, non_blocking)
+                if finish is not None:
                     finish()
                 return self
             if self._reads_return_copies:
                 if _has_lazy_stack(input_dict_or_td):
-                    self._update_copies(input_dict_or_td, non_blocking, None)()
+                    self._update_copies(input_dict_or_td, non_blocking, None)
                     return self
                 written = []
 
@@ -8669,8 +8664,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         input_dict_or_td: TensorDictBase,
         non_blocking: bool,
         keys_to_update: list[tuple[str, ...]] | None,
-    ) -> Callable[[], None]:
-        """Updates copies of the entries of ``self``, such as a file, from an input with a lazy stack, and returns the function that writes them back.
+    ) -> None:
+        """Updates ``self``, such as a file, from an input with a lazy stack, through a copy of its entries.
 
         A lazy stack writes into the elements of its destination: those of
         ``self`` are copies that ``self`` cannot write back (#4154).
@@ -8688,7 +8683,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             non_blocking=non_blocking,
             keys_to_update=keys_to_update,
         )
-        return partial(self._write_back, *copies._items_list(True, True), "update_")
+        self._write_back(*copies._items_list(True, True), "update_")
 
     def _update_plan(
         self, input_dict_or_td: TensorDictBase, *, non_blocking: bool

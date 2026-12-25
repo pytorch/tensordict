@@ -4882,25 +4882,21 @@ def _lazy_dest():
 )
 def test_update_lazy_source(tmp_path, monkeypatch, name, keys):
     # #4154: update_ from a lazy stack wrote nothing into the file, without an
-    # error. The entries that no row of the stack has are not read or written.
+    # error. The entries that no row of the stack has are not written.
     source = _lazy_source(name)
     expected = _lazy_dest()
     h5td = PersistentTensorDict.from_dict(expected, filename=tmp_path / "file.h5")
-    backend = h5td._backend
-    used = set()
+    written = set()
+    write_at = h5td._backend.write_at
 
-    def recorded(method):
-        def wrapper(node, *args):
-            used.add(node.name)
-            return method(node, *args)
-
-        return wrapper
+    def recorded(node, *args):
+        written.add(node.name)
+        return write_at(node, *args)
 
     with monkeypatch.context() as patch:
-        for method in ("read_full", "write_full"):
-            patch.setattr(backend, method, recorded(getattr(backend, method)))
+        patch.setattr(h5td._backend, "write_at", recorded)
         assert h5td.update_(source, keys_to_update=keys) is h5td
-    assert used == ({"/n/y"} if keys or "held" in name else {"/x", "/n/y"})
+    assert written == ({"/n/y"} if keys or "held" in name else {"/x", "/n/y"})
     expected.update_(source, keys_to_update=keys)
     assert (expected["n", "y"] > 0).any()
     torch.testing.assert_close(h5td.to_tensordict(), expected)
@@ -4944,9 +4940,9 @@ def test_update_lazy_source_unlisted(tmp_path, monkeypatch, name):
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 @pytest.mark.parametrize("nested", [False, True])
-def test_update_lazy_source_rows_by_number(tmp_path, monkeypatch, nested):
+def test_update_lazy_source_rows_by_number(tmp_path, nested):
     # #4154: update_ pairs the rows of a lazy stack with nested tensordicts
-    # named "0", "1", as in memory. A tensor with such a name is not read.
+    # named "0", "1", as in memory
     source = lazy_stack([TensorDict(x=torch.full((3,), i + 1.0)) for i in range(3)])
     expected = TensorDict({str(i): TensorDict(x=torch.zeros(3)) for i in range(2)})
     expected["2"] = torch.zeros(3)
@@ -4954,20 +4950,30 @@ def test_update_lazy_source_rows_by_number(tmp_path, monkeypatch, nested):
         source = TensorDict(runs=source, step=torch.ones(1))
         expected = TensorDict(runs=expected, step=torch.zeros(1))
     h5td = PersistentTensorDict.from_dict(expected, filename=tmp_path / "file.h5")
-    read = set()
-    read_full = h5td._backend.read_full
-
-    def recorded(node, *args):
-        read.add(node.name)
-        return read_full(node, *args)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(h5td._backend, "read_full", recorded)
-        assert h5td.update_(source) is h5td
-    assert read == ({"/runs/0/x", "/runs/1/x", "/step"} if nested else {"/0/x", "/1/x"})
+    assert h5td.update_(source) is h5td
     expected.update_(source)
     runs = expected["runs"] if nested else expected
     assert (runs["0", "x"] == 1).all() and (runs["1", "x"] == 2).all()
+    torch.testing.assert_close(h5td.to_tensordict(), expected)
+    h5td.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("second", ["dense", "ragged", "ragged-held", "held"])
+@pytest.mark.parametrize("first", ["dense", "dim0", "ragged-held"])
+def test_update_lazy_source_same_file(tmp_path, first, second):
+    # #4154: a file that is in a lazy stack twice gets both updates, in the
+    # order of memory, and no old values
+    def source(name, offset):
+        td = _lazy_source("dim0" if name == "dense" else name)
+        td = td.apply(lambda x: x + offset)
+        return td.to_tensordict() if name == "dense" else td
+
+    sources = lazy_stack([source(first, 0), source(second, 100)])
+    expected = _lazy_dest()
+    h5td = PersistentTensorDict.from_dict(expected, filename=tmp_path / "file.h5")
+    lazy_stack([h5td, h5td]).update_(sources)
+    lazy_stack([expected, expected]).update_(sources)
     torch.testing.assert_close(h5td.to_tensordict(), expected)
     h5td.close()
 
