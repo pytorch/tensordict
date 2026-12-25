@@ -3471,6 +3471,141 @@ def test_inplace_methods_locked_nested_file_read_again(tmp_path, layout, other):
             torch.testing.assert_close((td * 1).to_tensordict(), td.to_tensordict())
 
 
+class _FileN(TensorClass):
+    n: TensorDict
+
+
+class _HidesMethods(TensorClass["shadow"]):
+    keys: torch.Tensor
+    s: str
+    none: torch.Tensor | None
+    file: TensorDict
+
+    def __post_init__(self):
+        # a copy of an instance that has changed would raise
+        assert (self.keys == 0).all()
+
+
+def _check_inplace_methods_write_nested_file(tmp_path, layout):
+    """Runs in-place methods on ``layout(td)``, where ``td`` holds an h5 file, and on the same tree in memory."""
+    n = TensorDict(
+        x=torch.arange(1.0, 4.0),
+        g=TensorDict(z=torch.arange(6.0).view(3, 2), batch_size=[3]),
+        batch_size=[3],
+    )
+    file = PersistentTensorDict.from_dict(n, filename=tmp_path / "file.h5")
+    data, expected = (
+        layout(TensorDict(a=torch.arange(3.0), n=value, batch_size=[3]))
+        for value in (file, n)
+    )
+
+    def same_layout(td):
+        return td.apply(lambda x: x * 0 + 3)
+
+    def flat(td):
+        return same_layout(td).to_tensordict()
+
+    for call in (
+        lambda td: td.add_(1),
+        lambda td: td.add_(torch.tensor(0.5)),
+        lambda td: td.exp_(),
+        lambda td: td.update_(same_layout(td)),
+        lambda td: td.mul_(same_layout(td)),
+        lambda td: td.sub_(flat(td), alpha=0.5),
+        lambda td: td.lerp_(flat(td), 0.25),
+        lambda td: td.addcmul_(flat(td), same_layout(td)),
+        lambda td: td.copy_(flat(td)),
+        lambda td: td.clamp_max_(2.5),
+        lambda td: operator.imul(td, 2),
+    ):
+        assert call(data) is data
+        call(expected)
+        torch.testing.assert_close(file.to_tensordict(), n)
+        torch.testing.assert_close(data.to_tensordict(), expected.to_tensordict())
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize(
+    "layout",
+    [
+        lambda td: TensorDict(m=_NestedData._from_tensordict(td), batch_size=[3]),
+        lambda td: TensorDict(m=_TypedNested._wrap_td(td), batch_size=[3]),
+        lambda td: TensorDict(
+            m=_TypedNested._wrap_td(_NestedData._from_tensordict(td)), batch_size=[3]
+        ),
+        lambda td: TensorDict(
+            m=_FileN(n=_NestedData._from_tensordict(td), batch_size=[3]),
+            batch_size=[3],
+        ),
+        lambda td: TensorDict(
+            m=_FileN._from_tensordict(td.select("n")), y=td["a"], batch_size=[3]
+        ).lock_(),
+    ],
+    ids=["tensorclass", "typed", "typed-over-tc", "tc-in-tc", "locked"],
+)
+def test_inplace_methods_write_file_in_nested_wrapper(tmp_path, layout):
+    # #4117: the in-place methods write to the h5 file that a nested
+    # tensorclass or TypedTensorDict holds
+    _check_inplace_methods_write_nested_file(tmp_path, layout)
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_inplace_methods_nested_wrapper_fields(tmp_path):
+    # #4117: the tree stays the same objects, a None field, a string, and a
+    # field that hides a method included, and __post_init__ doesn't run
+    td = TensorDict(x=torch.zeros(3), batch_size=[3])
+    file = PersistentTensorDict.from_dict(td, filename=tmp_path / "file.h5")
+
+    def make(value):
+        return _HidesMethods(
+            keys=torch.zeros(3), s="a", none=None, file=value, batch_size=[3]
+        )
+
+    data = TensorDict(m=make(file), other=make(td.clone()), batch_size=[3])
+    held = [data["m"], data["other"], data["m"]._tensordict, data["m"].keys]
+    assert data.add_(1) is data
+    assert data.update_(data.to_tensordict() * 3) is data
+    now = [data["m"], data["other"], data["m"]._tensordict, data["m"].keys]
+    assert all(a is b for a, b in zip(held, now))
+    assert (file["x"] == 3).all()
+    for tc in (data["m"], data["other"]):
+        assert (tc.keys == 3).all()
+        assert tc.s == "a"
+        assert tc.none is None
+        assert (tc.file["x"] == 3).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_inplace_methods_nested_wrapper_limits(tmp_path):
+    # #4117: as for a file that a TensorDict holds, a file can't hold a
+    # gradient, and a read-only file is left unchanged with one warning
+    td = TensorDict(x=torch.zeros(3), batch_size=[3])
+    file = PersistentTensorDict.from_dict(td, filename=tmp_path / "file.h5")
+    data = TensorDict(m=_FileN(n=file, batch_size=[3]), batch_size=[3])
+    w = torch.ones(3, requires_grad=True)
+    other = TensorDict(m={"n": {"x": w}}, batch_size=[3])
+    with pytest.raises(RuntimeError, match="requires_grad=True"):
+        data.add_(other)
+    result = data.add_(w)
+    assert result is not data
+    assert result["m", "n", "x"].requires_grad
+    assert (file["x"] == 0).all()
+    with torch.no_grad():
+        assert data.add_(other) is data
+    assert (file["x"] == 1).all()
+    file.close()
+    file = PersistentTensorDict.from_h5(tmp_path / "file.h5")
+    data = TensorDict(
+        m=_FileN(n=file, batch_size=[3]), y=torch.zeros(3), batch_size=[3]
+    )
+    with pytest.warns(FutureWarning, match="leaves the file unchanged") as record:
+        assert data.add_(1) is data
+    assert len(record) == 1
+    assert record[0].filename == __file__
+    assert (data["y"] == 1).all()
+    assert (file["x"] == 1).all()
+
+
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_update_keys_to_update_writes_nested_file(tmp_path):
     # #2780: update_ with keys_to_update writes the h5 files that a tensordict

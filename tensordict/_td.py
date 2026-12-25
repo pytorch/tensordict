@@ -45,7 +45,6 @@ from tensordict.base import (
     _foreach_copy_,
     _foreach_copy_compiled,
     _get_eval_frame_callback,
-    _has_lazy_stack,
     _holds_its_tensors,
     _in_dense_is_empty,
     _InplaceWriteError,
@@ -69,6 +68,7 @@ from tensordict.base import (
     _set_tensordict_type,
     _SetMissingEntryError,
     _UNSET,
+    _unwrap,
     _warn_empty_names,
     _warn_lazy_is_empty,
     _warn_scalar_over_non_tensor,
@@ -205,6 +205,28 @@ def _nested_members_hold_leaf(td: TensorDict) -> bool:
         elif _members_hold_leaf([item]):
             return True
     return False
+
+
+def _nested_copies(td: TensorDictBase, written: list) -> TensorDictBase:
+    """What replaces ``td``, a nested tensordict or a member of a lazy stack, in the tree of ``_tree_of_copies``.
+
+    ``td`` itself if nothing in it reads copies. A tensorclass or a
+    ``TypedTensorDict`` is replaced by the copy of the tensordict that it wraps,
+    which has the same leaves (#4117).
+    """
+    from tensordict._lazy import LazyStackedTensorDict
+
+    copies = td
+    wrapped = _unwrap(td)
+    n_written = len(written)
+    if isinstance(wrapped, LazyStackedTensorDict):
+        copies = wrapped._stack_of_copies(written)
+    elif wrapped._reads_return_copies:
+        copies = wrapped._copy_of_leaves()
+        written.append((td, copies))
+    elif isinstance(wrapped, (TensorDict, _SubTensorDict)):
+        copies = wrapped._tree_of_copies(written)
+    return copies if len(written) > n_written else td
 
 
 def _clone_value(value, recurse: bool):
@@ -3328,27 +3350,10 @@ class TensorDict(TensorDictBase):
         tensordict or member and its copy to ``written``, for it to write the
         copy back.
         """
-        from tensordict._lazy import LazyStackedTensorDict
-
         source = {}
         for key, value in self._tensordict.items():
-            if isinstance(value, TensorDict):
-                value = value._tree_of_copies(written)
-            elif isinstance(value, LazyStackedTensorDict):
-                if not _is_non_tensor(type(value)):
-                    # also for members that hold files
-                    value = value._stack_of_copies(written)
-            elif (
-                isinstance(value, TensorDictBase)
-                and value._reads_return_copies
-                and not _has_lazy_stack(value)
-            ):
-                # a TypedTensorDict over a lazy stack, whose copy would split
-                # the keys over the members of that stack, is left out, as in
-                # _stack_of_copies
-                leaves = value._copy_of_leaves()
-                written.append((value, leaves))
-                value = leaves
+            if _is_tensor_collection(type(value)) and not _is_non_tensor(type(value)):
+                value = _nested_copies(value, written)
             source[key] = value
         return self._new_unsafe(
             source=source,
