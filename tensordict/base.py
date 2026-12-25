@@ -1627,6 +1627,15 @@ def _holds_packed(td: Any, firsts: Sequence[tuple[str]] | None = None) -> bool:
     return False
 
 
+def _firsts(keys_to_update: Sequence[NestedKey] | None) -> list[tuple[str]] | None:
+    """The ``firsts`` with which ``_holds_packed`` looks at a value that is written at ``keys_to_update``, for compiled code: it must not guard on the other entries."""
+    if keys_to_update is None or not is_dynamo_compiling():
+        return None
+    firsts = [_unravel_key_to_tuple(key)[:1] for key in keys_to_update]
+    # what is not a key unravels to (), which selects every entry
+    return None if () in firsts else firsts
+
+
 def _has_packed(td: Any) -> bool:
     """``_holds_packed``, behind the test that a process without such an entry pays."""
     return _PACKED is not None and _holds_packed(td)
@@ -1639,45 +1648,21 @@ def _check_packed_write(
     *,
     keys_to_update: Sequence[NestedKey] | None = None,
     resizes: bool = False,
-    selects: bool = False,
 ) -> Any:
     """Raises if a :class:`~tensordict.Packed` entry of ``value`` does not fit the entry of ``td`` that it would be written into, and returns ``value``.
 
     Called before anything is written, and only once such an entry exists. A
     lazy stack does not join the rows of its members, so a dense ``td`` takes a
-    dense copy of it. With ``selects``, returns only the entries at
-    ``keys_to_update``, a list of tuples: ``update_`` walks over every entry of
-    ``value``, and a Packed one compares its counts before it asks for a key.
+    dense copy of it.
     """
-    firsts = None
-    if keys_to_update is not None and is_dynamo_compiling():
-        # do not guard on the entries that are not written
-        firsts = [_unravel_key_to_tuple(key)[:1] for key in keys_to_update]
-        if () in firsts:  # no key: it selects every entry
-            firsts = None
-    if not _holds_packed(value, firsts):
-        return value
-    if not (isinstance(value, dict) or _is_tensor_collection(type(value))):
-        value = dict(value)  # another mapping
-    if _unwrap(td)._members_as_lists() is None:
-        value = _join_packed(value)
-    _PACKED._check_write(
-        td, value, index, keys_to_update=keys_to_update, resizes=resizes
-    )
-    if selects and () not in keys_to_update:
-        if isinstance(value, dict):
-            value = _TENSORDICT_TYPE.from_dict(value, batch_dims=td.batch_dims)
-        # a key selects all that is below it, whatever other keys there are
-        keys = [
-            key
-            for key in keys_to_update
-            if not any(key[:i] in keys_to_update for i in range(1, len(key)))
-        ]
-        try:
-            value = value.select(*keys, strict=False)
-        except NotImplementedError:
-            # a file cannot select its entries
-            value = value.to_tensordict().select(*keys, strict=False)
+    if _holds_packed(value, _firsts(keys_to_update)):
+        if not (isinstance(value, dict) or _is_tensor_collection(type(value))):
+            value = dict(value)  # another mapping
+        if _unwrap(td)._members_as_lists() is None:
+            value = _join_packed(value)
+        _PACKED._check_write(
+            td, value, index, keys_to_update=keys_to_update, resizes=resizes
+        )
     return value
 
 
@@ -3972,7 +3957,7 @@ def _read_at_members(td: TensorDictBase, source: TensorDictBase, key: tuple) -> 
         if not _is_tensor_collection(type(source)):
             return None
         td, source = td._get_str(part, None), source._get_str(part, None)
-        if td is None:
+        if td is None or source is None:
             return None
         if members and type(td) is not Tensor and _is_packed(type(td)):
             # its rows lack the stack dims: read those of the element
@@ -4621,6 +4606,28 @@ def _flatten_nested_dicts(source: dict) -> dict:
         else:
             result[key] = value
     return result
+
+
+def _select_to_update(
+    td: TensorDictBase, value: TensorDictBase, keys_to_update: list[tuple]
+) -> TensorDictBase:
+    """The entries of ``value`` that ``td.update_(value, keys_to_update=keys_to_update)`` writes, for the route of ``update_`` without keys.
+
+    A listed entry that ``td`` lacks raises ``KeyError``, as on the route with
+    keys, but before anything is written.
+    """
+    try:
+        value = value.select(*keys_to_update, strict=False)
+    except NotImplementedError:
+        # a file cannot select its entries
+        value = value.to_tensordict().select(*keys_to_update, strict=False)
+    dest_keys = td.keys(True, True, is_leaf=_is_leaf_nontensor)
+    for key in value.keys(True, True, is_leaf=_is_leaf_nontensor):
+        if key not in dest_keys:
+            raise KeyError(
+                f"The key {_unravel_key_to_tuple(key)} was not found in the dest tensordict."
+            )
+    return value
 
 
 def _select_entry(key: tuple, value: Any, keys_to_update: list[tuple]) -> Any:
@@ -8546,10 +8553,25 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             if len(keys_to_update) == 0:
                 return self
             keys_to_update = [_unravel_key_to_tuple(key) for key in keys_to_update]
-            if _PACKED is not None:
-                input_dict_or_td = _check_packed_write(
-                    self, input_dict_or_td, keys_to_update=keys_to_update, selects=True
+            if (
+                _PACKED is not None
+                and () not in keys_to_update
+                and _holds_packed(input_dict_or_td, _firsts(keys_to_update))
+            ):
+                # the walk of _update_ with keys would compare the counts of the
+                # Packed entries that no key selects
+                if len(keys_to_update) > 1:
+                    _warn_update_keys_narrowed(
+                        "update_", input_dict_or_td, keys_to_update, dest=self
+                    )
+                if not _is_tensor_collection(type(input_dict_or_td)):
+                    input_dict_or_td = _TENSORDICT_TYPE.from_dict(
+                        dict(input_dict_or_td), batch_dims=self.batch_dims
+                    )
+                input_dict_or_td = _select_to_update(
+                    self, input_dict_or_td, keys_to_update
                 )
+                keys_to_update = None
         try:
             result = self._update_(
                 input_dict_or_td,
@@ -8662,23 +8684,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # the _apply_nest route below would write into the copies that a
             # nested lazy stack or file reads: write the listed entries on the
             # route without keys_to_update instead, which writes the stored
-            # data (#2780). A listed entry that self lacks raises KeyError, as
-            # on the _apply_nest route, but before anything is written.
-            try:
-                input_dict_or_td = input_dict_or_td.select(
-                    *keys_to_update, strict=False
-                )
-            except NotImplementedError:
-                # a file cannot select its entries
-                input_dict_or_td = input_dict_or_td.to_tensordict().select(
-                    *keys_to_update, strict=False
-                )
-            dest_keys = self.keys(True, True, is_leaf=_is_leaf_nontensor)
-            for key in input_dict_or_td.keys(True, True, is_leaf=_is_leaf_nontensor):
-                if key not in dest_keys:
-                    raise KeyError(
-                        f"The key {_unravel_key_to_tuple(key)} was not found in the dest tensordict."
-                    )
+            # data (#2780).
+            input_dict_or_td = _select_to_update(self, input_dict_or_td, keys_to_update)
             keys_to_update = None
         # The tensor leaves of self that the copy_ calls of _apply_nest below
         # change, to write back where they are copies of the stored data. A

@@ -209,7 +209,9 @@ class _LazyStackedTensorDictKeysView(_TensorDictKeysView):
                 return data_type
             return self.tensordict.entry_class(key)
         except RuntimeError as err:
-            if not str(err).startswith(_STACK_ERROR):
+            # a stack in the first member does not read its Packed entries
+            packed = str(err) == _NO_PACKED_MEMBERS
+            if not packed and not str(err).startswith(_STACK_ERROR):
                 raise
             # Both read the class with get(), which cannot stack the leaves of
             # a lazy stack on the path of the key when their shapes differ.
@@ -224,7 +226,7 @@ class _LazyStackedTensorDictKeysView(_TensorDictKeysView):
                     # the key goes through a leaf
                     raise
                 td = td._get_str(subkey, None)
-            if td is None or _is_tensor_collection(type(td)):
+            if td is None or not packed and _is_tensor_collection(type(td)):
                 # not a leaf
                 raise
             return type(td)
@@ -248,12 +250,20 @@ class _LazyStackedTensorDictKeysView(_TensorDictKeysView):
                 # class of the full key
                 for tensordict in self.tensordict.tensordicts:
                     sub = tensordict
-                    for key in item[:-1]:
-                        sub = sub._get_str(key, None)
+                    for i, key in enumerate(item[:-1]):
+                        try:
+                            sub = sub._get_str(key, None)
+                        except NotImplementedError:
+                            # a stack does not read the Packed entries of its
+                            # members, but lists their keys
+                            if item[i:] not in sub.keys(True, True, self.is_leaf):
+                                return False
+                            break
                         if not _is_tensor_collection(type(sub)) or is_non_tensor(sub):
                             return False
-                    if item[-1] not in sub.keys():
-                        return False
+                    else:
+                        if item[-1] not in sub.keys():
+                            return False
                 return self.is_leaf(self._entry_class(item))
             has_first_key = True
         else:
@@ -262,11 +272,15 @@ class _LazyStackedTensorDictKeysView(_TensorDictKeysView):
             return has_first_key
         # otherwise take the long way
         for tensordict in self.tensordict.tensordicts:
-            sub = tensordict._get_str(item[0], None)
+            try:
+                sub, subitem = tensordict._get_str(item[0], None), item[1:]
+            except NotImplementedError:
+                # a member that is a stack: see above
+                sub, subitem = tensordict, item
             # As in TensorDict, a nested key that goes through a tensor is absent
             if not _is_tensor_collection(type(sub)):
                 return False
-            if item[1:] not in sub.keys(self.include_nested, self.leaves_only):
+            if subitem not in sub.keys(self.include_nested, self.leaves_only):
                 return False
         if not self.include_nested:
             _warn_nested_key_in_flat_keys(item, self.tensordict)

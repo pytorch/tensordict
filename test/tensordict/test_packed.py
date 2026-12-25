@@ -2353,6 +2353,31 @@ class TestRefusedWrites:
         _assert_flat(_flat(td), before[0])
         _assert_flat(_flat(lazy.contiguous()), before[1])
 
+    @pytest.mark.parametrize("keys", [None, [("n", "atoms"), ("n", "cell")]], ids=str)
+    @pytest.mark.parametrize("source", ["dense", "rows", "columns", "both"])
+    @pytest.mark.parametrize("dest", ["dense", "rows", "columns", "both"])
+    def test_update_of_nested_lazy_stacks(self, dest, source, keys):
+        stacks = {
+            "dense": lambda td: td.clone(),
+            "rows": lambda td: lazy_stack(list(td.unbind(0))),
+            "columns": lambda td: lazy_stack(list(td.unbind(1)), 1),
+            "both": lambda td: lazy_stack([lazy_stack(list(row)) for row in td]),
+        }
+        batch = self._value().reshape(2, 3)
+        new = batch.apply(lambda x: x.flip(-1))
+        td = TensorDict(n=stacks[dest](batch.clone()), batch_size=[2])
+        value = TensorDict(n=stacks[source](new), batch_size=[2])
+        want = _flat(batch)
+        if source in ("dense", dest):
+            td.update_(value, keys_to_update=keys)
+            names = ("atoms", "cell") if keys else batch.keys()
+            want.update({key: x for key, x in _flat(new).items() if key[0] in names})
+        else:
+            # members along another dim, or none, would write into copies
+            with pytest.raises(NotImplementedError, match="lazy stack"):
+                td.update_(value, keys_to_update=keys)
+        _assert_flat(_flat(td["n"].contiguous()), [want])
+
     def test_load_into_a_lazy_stack(self, tmp_path):
         self._value().zero_().memmap(tmp_path)
         lazy = lazy_stack(list(self._value().unbind(0)))
@@ -2592,6 +2617,20 @@ class TestKeys:
         assert batch["atoms", "rows"] is rows
         assert batch["atoms"]["rows", "pos"] is rows["pos"]
         assert batch.get(("atoms", "rows", "pos")) is rows["pos"]
+
+    @pytest.mark.parametrize("leaves_only", [False, True])
+    def test_keys_of_lazy_stacks(self, leaves_only):
+        # A lazy stack does not read the entries of its members, but has their keys
+        samples = _samples("tensordict")
+        lazy = lazy_stack([lazy_stack(samples[:3]), lazy_stack(samples[3:])])
+        nested = TensorDict(n=lazy, batch_size=[2])
+        for td in (lazy, lazy.to_tensordict(), nested, nested.to_tensordict()):
+            keys = td.keys(True, leaves_only)
+            prefix = ("n",) if "n" in td.keys() else ()
+            for key in _batch(samples).keys(True, True):
+                key = prefix + (key if isinstance(key, tuple) else (key,))
+                assert key in keys and (*key[:-1], "missing") not in keys
+        assert set(lazy.keys(leaves_only=True)) == {"cell", "energy"}
 
     def test_field_of_the_rows(self, batch):
         batch = batch.clone()
