@@ -2420,7 +2420,7 @@ class TestLoadMemmapInplaceStack:
             path = tmp_path / "saved.tdz"
         saved.save(path)
         files = self._files(tmp_path)
-        with pytest.raises(RuntimeError, match="Cannot load the lazy stack saved in"):
+        with pytest.raises(RuntimeError, match="a lazy stack along dim 0, into"):
             if route == "refresh":
                 td.memmap_refresh_()
             else:

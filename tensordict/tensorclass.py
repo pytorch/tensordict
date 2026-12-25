@@ -3712,14 +3712,7 @@ def _load_memmap_(
     # Lock and memmap state live on the tensordict, but loading through the
     # tensorclass also refreshes the non-tensor fields.
     td = self._tensordict
-    prefix = _check_load_memmap_(
-        self,
-        prefix,
-        device=td.device,
-        robust_key=robust_key,
-        allow_pickle=allow_pickle,
-        mode=mode,
-    )
+    prefix = _check_load_memmap_(self, prefix, robust_key, allow_pickle, mode)
     is_memmap = td.is_memmap()
     if is_memmap:
         td.unlock_()

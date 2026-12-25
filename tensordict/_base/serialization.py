@@ -99,13 +99,12 @@ def _is_saved_tensorclass(prefix: Path) -> bool:
 
 
 def _entry_ids(value) -> set[int]:
-    """The ids of the entries of a tensordict at any depth, where the tensors and non-tensor data are."""
+    """The ids of the tensors and non-tensor data in a tensordict, at any depth."""
     from tensordict._lazy import LazyStackedTensorDict
     from tensordict._td import TensorDict
     from tensordict.base import _unwrap
 
-    if not _is_non_tensor(type(value)):
-        value = _unwrap(value)
+    value = value if _is_non_tensor(type(value)) else _unwrap(value)
     if isinstance(value, LazyStackedTensorDict):
         return set().union(*map(_entry_ids, value.tensordicts))
     if isinstance(value, TensorDict):
@@ -113,19 +112,18 @@ def _entry_ids(value) -> set[int]:
     return {id(value)}
 
 
-def _check_load_memmap_(td, prefix: Any, *, mode: str | None, **kwargs) -> Any:
+def _check_load_memmap_(td, prefix: Any, robust_key, allow_pickle, mode) -> Any:
     """Raises if ``td.load_memmap_(prefix)`` would drop entries of a saved lazy stack, and then save ``td`` over it (#4128).
 
-    A stack is loaded into the rows of ``td`` along its dim. They must be
-    tensordicts that ``td`` holds, and not new ones. Returns ``prefix``, opened
-    if it is an archive.
+    The load changes the rows of ``td`` along the stack dim, which ``td`` must
+    hold. Returns ``prefix``, opened if it is an archive.
     """
     from tensordict._td import TensorDict
     from tensordict.base import _unwrap
 
     try:
         # a tensorclass saves its tensordict in a subdirectory
-        for path in (f"{prefix}", f"{prefix}/_tensordict"):
+        for path in (str(prefix), f"{prefix}/_tensordict"):
             with open(f"{path}/meta.json", "rb") as file:
                 data = file.read()
             if b'"stack_dim"' in data:
@@ -137,26 +135,32 @@ def _check_load_memmap_(td, prefix: Any, *, mode: str | None, **kwargs) -> Any:
         if not is_memmap_archive(prefix):
             return prefix  # load_memmap() raises
         path = prefix = _ArchivePath.root(prefix, writable=mode == "r+")
-        if (path / "_tensordict" / "meta.json").exists():
+        if "shape" not in _load_metadata(path) and (path / "_tensordict").exists():
             path = path / "_tensordict"
-    metadata = _load_metadata(path)
-    stack_dim = metadata.get("stack_dim")
-    cls = type(td)
-    td = _unwrap(td)
+    metadata, td = _load_metadata(path), _unwrap(td)
+    dim = metadata.get("stack_dim")
+    # "data" is that of a NonTensorStack
     if (
-        type(stack_dim) is not int  # another save
-        or "data" in metadata  # a NonTensorStack
-        or getattr(td, "stack_dim", None) == stack_dim
+        type(dim) is not int
+        or "data" in metadata
+        or getattr(td, "stack_dim", -1) == dim
     ):
         return prefix
-    # Try the load on a copy, which shares only the tensors
+    # try the load on a copy, which shares only the tensors
     copy = td.clone(recurse=False)
-    loaded = TensorDict.load_memmap(path, out=copy, mode=mode, **kwargs)
+    loaded = TensorDict.load_memmap(
+        path,
+        td.device,
+        out=copy,
+        robust_key=robust_key,
+        allow_pickle=allow_pickle,
+        mode=mode,
+    )
     if _entry_ids(loaded) != _entry_ids(copy):
         raise RuntimeError(
-            f"Cannot load the lazy stack saved in {str(prefix)!r} into this "
-            f"{cls.__name__}, which was not changed: it is not a lazy stack "
-            f"along dim {stack_dim}. TensorDict.load_memmap(path) returns the saved stack."
+            f"Cannot load {str(prefix)!r}, a lazy stack along dim {dim}, into a "
+            "tensordict that is not one. The tensordict was not changed. "
+            "TensorDict.load_memmap(path) returns the saved stack."
         )
     return prefix
 
@@ -3152,14 +3156,7 @@ class _Serialization:
             ...     print(out is td, list(td.keys()), td["a"])
             True ['a'] MemoryMappedTensor([1., 1., 1.])
         """
-        prefix = _check_load_memmap_(
-            self,
-            prefix,
-            device=self.device,
-            robust_key=robust_key,
-            allow_pickle=allow_pickle,
-            mode=mode,
-        )
+        prefix = _check_load_memmap_(self, prefix, robust_key, allow_pickle, mode)
         is_memmap = self.is_memmap()
         if is_memmap:
             self.unlock_()
