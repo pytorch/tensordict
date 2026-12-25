@@ -3677,6 +3677,30 @@ def test_inplace_methods_lazy_stack_of_wrappers_write_file(tmp_path, layout):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_inplace_methods_lazy_stack_of_wrappers_keep_class(tmp_path):
+    # #4117: an operand with one more batch dim gives a new tensordict, which
+    # keeps the class of the members
+    td = TensorDict(x=torch.zeros(3), batch_size=[3])
+    files = [
+        PersistentTensorDict.from_dict(td, filename=tmp_path / f"{i}.h5")
+        for i in range(4)
+    ]
+    other = TensorDict(x=torch.ones(2, 2, 3), batch_size=[2, 2, 3])
+    data = LazyStackedTensorDict(*map(_FileX._from_tensordict, files[:2]))
+    result = data.add_(other)
+    assert type(result) is _FileX
+    assert (result.x == 1).all()
+    data = LazyStackedTensorDict(
+        *(_TypedX._wrap_td(lazy_stack([f, f.to_tensordict()])) for f in files[2:])
+    )
+    result = data.add_(other.unsqueeze(2).expand(2, 2, 2, 3))
+    assert type(result) is _TypedX
+    assert (result["x"] == 1).all()
+    for file in files:
+        assert (file["x"] == 0).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 @pytest.mark.filterwarnings("error")
 @pytest.mark.parametrize("method", ["clamp_max_", "clamp_min_", "maximum_", "minimum_"])
 @pytest.mark.parametrize(

@@ -213,30 +213,46 @@ def _nested_copies(td: TensorDictBase, written: _Written) -> TensorDictBase:
     """What replaces ``td``, a nested tensordict or a member of a lazy stack, in the tree of ``_tree_of_copies``.
 
     ``td`` itself if nothing in it reads copies. A tensorclass or a
-    ``TypedTensorDict`` is replaced by the copy of the tensordict that it wraps,
-    which has the same leaves (#4117).
+    ``TypedTensorDict`` is replaced by one that wraps the copy of the tensordict
+    in it (#4117).
     """
     from tensordict._lazy import LazyStackedTensorDict
 
-    copies = td
     wrapped = _unwrap(td)
+    is_tensorclass = _is_tensorclass(type(td))
     is_stack = isinstance(wrapped, LazyStackedTensorDict)
     is_file = wrapped._reads_return_copies and not is_stack
     if (
         wrapped is not td
         and not written.opens_wrappers
-        and (_is_tensorclass(type(td)) or not is_file)
+        and (is_tensorclass or not is_file)
     ):
         return td
+    if is_file:
+        copies = wrapped._copy_of_leaves()
+        written.append((td, copies))
+        return _wrap_as(td, copies) if is_tensorclass else copies
+    copies = td
     n_written = len(written)
     if is_stack:
         copies = wrapped._stack_of_copies(written)
-    elif is_file:
-        copies = wrapped._copy_of_leaves()
-        written.append((td, copies))
     elif isinstance(wrapped, (TensorDict, _SubTensorDict)):
         copies = wrapped._tree_of_copies(written)
-    return copies if len(written) > n_written else td
+    return _wrap_as(td, copies) if len(written) > n_written else td
+
+
+def _wrap_as(td: TensorDictBase, copies: TensorDictBase) -> TensorDictBase:
+    """Wraps ``copies`` in the tensorclasses and ``TypedTensorDict``s that ``td`` is made of, without their ``__post_init__``."""
+    cls = type(td)
+    if _is_tensorclass(cls):
+        result = cls.__new__(cls)
+        object.__setattr__(result, "_tensordict", _wrap_as(td._tensordict, copies))
+        object.__setattr__(result, "_non_tensordict", td._non_tensordict)
+        return result
+    if cls._wrapped_attr is not None:
+        # a TypedTensorDict
+        return td._wrap_td(_wrap_as(getattr(td, cls._wrapped_attr), copies))
+    return copies
 
 
 def _clone_value(value, recurse: bool):
