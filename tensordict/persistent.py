@@ -1470,6 +1470,54 @@ class _ZarrBackend(_PersistentBackend):
                     # method set kind to the column's
                     data = np.ascontiguousarray(data)
                 value = data
+        if (
+            isinstance(value, _ZarrNonTensorPayload)
+            and (dtype := self.node_dtype(node)).kind in ("b", "S", "T", "U", "O", "V")
+            and self._non_tensor_marker(node) is None
+            and not node.read_only
+        ):
+            # zarr would store the str() of the payload object, or True in a
+            # bool column (#3851)
+            raw_value = (
+                json.loads(value.payload) if value.encoding == "json" else value.raw
+            )
+            if (dtype.kind == "b" and isinstance(raw_value, (bool, np.bool_))) or (
+                dtype.kind == "S"
+                and isinstance(raw_value, bytes)
+                # not cut, and no NUL dropped at its end
+                and np.array(raw_value, dtype=dtype).item() == raw_value
+            ):
+                value = raw_value
+            else:
+                try:
+                    size = np.broadcast_to(False, node.shape)[idx].size
+                except IndexError:
+                    size = None
+                if not size:
+                    # zarr selects elements with some indices that numpy
+                    # refuses, such as a mask and a list, or calls empty
+                    try:
+                        if not (size := np.size(node[idx])):
+                            return
+                    except (TypeError, IndexError, ValueError):
+                        if size is None:
+                            raise
+                if size:
+                    kind = type(raw_value).__name__
+                    if isinstance(raw_value, np.ndarray):
+                        kind = f"{kind} ({raw_value.dtype})"
+                    cut = ""
+                    if dtype.kind == "S" and isinstance(raw_value, bytes):
+                        cut = np.array(raw_value, dtype=dtype).item()
+                        cut = f", which would store {cut!r}"
+                    raise TypeError(
+                        f"Cannot write a value of type {kind} in place into the "
+                        f"zarr array {node.name!r} of dtype {dtype}{cut}. To replace "
+                        "the whole entry, set it with inplace=False."
+                    )
+                # numpy selects nothing with an index that zarr refuses: the
+                # write below raises for it, or stores nothing
+                value = np.zeros((), dtype=dtype)
         shape = self._check_fits(node, idx, value)
         if strings is not None:
             # zarr writes the str() of an array of shape (1,) into a single
