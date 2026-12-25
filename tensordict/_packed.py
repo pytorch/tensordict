@@ -1089,11 +1089,10 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             raise NotImplementedError(_NO_BATCH_DIMS.format(_called_method()))
         if kwargs.get("default", NO_DEFAULT) is not NO_DEFAULT:
             # the base stands in for an entry that is missing with an empty
-            # tensordict, which keeps its nodes in the walk of update_
-            is_update = kwargs.get("is_leaf") is base._is_leaf_written
+            # tensordict, which in the walk of update_ has the nodes of the parent
             others = [
                 self._with_rows(_td_method(self.rows, "empty")())
-                if type(other) is TensorDict and (is_update or not len(other.keys()))
+                if type(other) is TensorDict and "rows" not in other.keys()
                 else other
                 for other in others
             ]
@@ -1463,13 +1462,13 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
     # The base calls them on base._PACKED, which is this class once one exists.
 
     @staticmethod
-    def _pairs(td, other, keys_to_update=None, index=NO_DEFAULT, joins=True):
+    def _pairs(td, other, keys_to_update=None, index=NO_DEFAULT):
         """Yields ``(old, new, index, keys)`` for each key of ``other`` where one of the entries ``old`` of ``td`` and ``new`` of ``other`` is Packed; ``old`` is None if ``td`` lacks it.
 
         ``index``, if given, is the index of ``td`` that ``other`` goes to, and
         ``keys`` is what ``keys_to_update`` selects of the entry, or None for all
         of it. A lazy stack gives the pairs of each member, with the index of the
-        member. Next to a dense ``td`` it is joined, or raises without ``joins``.
+        member. Next to a dense tensordict, one that holds a Packed entry raises.
         """
         td, other = (x if isinstance(x, dict) else base._unwrap(x) for x in (td, other))
         if td is other:
@@ -1482,18 +1481,14 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             for member, piece, member_index in Packed._parts_of_members(
                 td, members, other, index
             ):
-                yield from Packed._pairs(
-                    member, piece, keys_to_update, member_index, joins
-                )
+                yield from Packed._pairs(member, piece, keys_to_update, member_index)
             return
         if td._reads_return_copies or td._is_non_tensor:
             return  # a file or a view holds no Packed entry
         if not isinstance(other, dict) and other._members_as_lists() is not None:
-            if not base._holds_packed(other, keys_to_update):
-                return
-            if not joins:
+            if base._holds_packed(other, keys_to_update):
                 raise NotImplementedError(_NO_PACKED_MEMBERS)
-            other = other.contiguous()
+            return
         entries = td._tensordict if type(td) is TensorDict else None
         for name, new in other.items():
             key = (name,) if type(name) is str else _unravel_key_to_tuple(name)
@@ -1528,7 +1523,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             if is_packed:
                 yield old, new, index, below
             else:
-                yield from Packed._pairs(old, new, below, index, joins)
+                yield from Packed._pairs(old, new, below, index)
 
     @staticmethod
     def _parts_of_members(td, members, other, index):
@@ -1544,7 +1539,9 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             other = {key: new for key, new in other.items() if base._holds_packed(new)}
             other = TensorDict(other, batch_size=shape)
         if index is not NO_DEFAULT:
-            for i, member_index, piece in td._split_value(index, other.expand(shape)):
+            if other.batch_size != shape:  # expand() makes a nested lazy stack dense
+                other = other.expand(shape)
+            for i, member_index, piece in td._split_value(index, other):
                 yield members[i], piece, () if member_index is None else member_index
         elif other.batch_size[: len(shape)] == shape:
             for member, piece in _zip_strict(members, other.unbind(td.stack_dim)):
@@ -1561,7 +1558,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
         for other in others:
             if not _is_tensor_collection(type(other)):
                 continue
-            for a, b, *_ in Packed._pairs(td, other, joins=False):
+            for a, b, *_ in Packed._pairs(td, other):
                 if _is_tensor_collection(type(a)) and _is_tensor_collection(type(b)):
                     a, b = (a, b) if isinstance(a, Packed) else (b, a)
                     a._check_same_counts(b)
@@ -1569,7 +1566,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
 
     @staticmethod
     def _check_write(
-        td, value, index=NO_DEFAULT, *, resizes=False, keys_to_update=None, joins=True
+        td, value, index=NO_DEFAULT, *, resizes=False, keys_to_update=None
     ):
         """Raises if a Packed entry of ``value`` does not fit the entry of ``td`` that it would be written into.
 
@@ -1578,15 +1575,15 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
         kind too. With ``resizes``, one of another batch size replaces the
         entry.
         """
-        if isinstance(td, _SubTensorDict) and (
-            index is not NO_DEFAULT or isinstance(td._source, _SubTensorDict)
+        if (
+            isinstance(td, _SubTensorDict)
+            and (index is not NO_DEFAULT or isinstance(td._source, _SubTensorDict))
+            and base._holds_packed(value, keys_to_update)
         ):
             raise NotImplementedError(_NO_PACKED_VIEW)  # a view of a view
         if keys_to_update is not None:
             keys_to_update = [_unravel_key_to_tuple(key) for key in keys_to_update]
-        for old, new, at, keys in Packed._pairs(
-            td, value, keys_to_update, index, joins
-        ):
+        for old, new, at, keys in Packed._pairs(td, value, keys_to_update, index):
             if isinstance(old, Packed) and isinstance(new, Packed):
                 if keys is not None:
                     keys = [key[1:] for key in keys if key[:1] in ((), ("rows",))]
@@ -1601,9 +1598,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
                     old._check_same_counts(new)
                 else:
                     continue
-                Packed._check_write(
-                    old.rows, new.rows, rows, keys_to_update=keys, joins=joins
-                )
+                Packed._check_write(old.rows, new.rows, rows, keys_to_update=keys)
             elif at is not NO_DEFAULT and isinstance(old, Packed):
                 raise RuntimeError(_NOT_ROWS.format(type(new).__name__))
             elif at is not NO_DEFAULT:

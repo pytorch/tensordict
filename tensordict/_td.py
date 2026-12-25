@@ -4031,6 +4031,15 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
             raise RuntimeError(
                 "Cannot use _SubTensorDict.update with a LazyStackedTensorDict that has exclusive keys."
             )
+        if not is_dynamo_compiling() and _td_base._PACKED is not None:
+            # before anything is written. Joined for a source that is a lazy stack
+            # too: the loop reads the entries. Compiled code: see update().
+            input_dict_or_td = _td_base._check_packed_write(
+                self._source,
+                _td_base._join_packed(input_dict_or_td),
+                self.idx,
+                keys_to_update=keys_to_update,
+            )
         keys = set(self.keys(False))
         # whether keys_to_update has a deeper key, under which an entry that
         # self lacks is written whole (#3360): set at the first such entry
@@ -4053,24 +4062,20 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
                 raise ValueError(_SELF_NESTING_ERROR.format(input_key))
             # the key must be a string by now. Let's check if it is present
             if firstkey in keys:
-                target_class = self.entry_class(firstkey)
-                is_nested = _is_tensor_collection(target_class)
-                if (
-                    is_nested
-                    and _td_base._PACKED is not None
+                is_packed = (
+                    _td_base._PACKED is not None
+                    and _is_packed(type(value))
                     and _packed_above(_view_root(self), (firstkey, "rows"))
-                ):
-                    # a Packed entry is written at the index, as a tensor is
-                    is_nested = False
-                    if keys_to_update is not None:
-                        value = _select_entry(
-                            key,
-                            value,
-                            [_unravel_key_to_tuple(k) for k in keys_to_update],
-                        )
-                        if value is None:
-                            continue
-                if is_nested:
+                )
+                if is_packed and keys_to_update is not None:
+                    value = _select_entry(
+                        key, value, [_unravel_key_to_tuple(k) for k in keys_to_update]
+                    )
+                    if value is None:
+                        continue
+                # A Packed entry is written at the index, as a tensor is. Any other
+                # value raises here, as there is no view of the entry.
+                if not is_packed and _is_tensor_collection(self.entry_class(firstkey)):
                     source = self._source
                     target = None
                     if isinstance(source, _SubTensorDict):
@@ -4195,8 +4200,12 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
         if isinstance(input_dict, dict):
             input_dict = _flatten_nested_dicts(input_dict)
         if _td_base._PACKED is not None:
+            # as in _update_entries
             input_dict = _td_base._check_packed_write(
-                self._source, input_dict, idx, keys_to_update=keys_to_update
+                self._source,
+                _td_base._join_packed(input_dict),
+                idx,
+                keys_to_update=keys_to_update,
             )
         for key, value in input_dict.items():
             key = _unravel_key_to_tuple(key)

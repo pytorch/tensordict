@@ -1715,7 +1715,7 @@ def _packed_to_update(td: TensorDictBase, value: Any, keys: list[tuple]) -> Any:
     from tensordict import TensorDict
 
     if _holds_packed(value, keys):
-        value = _check_packed_write(td, value, keys_to_update=keys, joins=False)
+        value = _check_packed_write(td, value, keys_to_update=keys)
     if type(_unwrap(td))._update_ is not TensorDictBase._update_:
         # a lazy stack calls update_ on its members, a view writes key by key
         return value
@@ -1736,14 +1736,12 @@ def _check_packed_write(
     *,
     keys_to_update: Sequence[NestedKey] | None = None,
     resizes: bool = False,
-    joins: bool = True,
 ) -> Any:
     """Raises if a :class:`~tensordict.Packed` entry of ``value`` does not fit the entry of ``td`` that it would be written into, and returns ``value``.
 
     Called before anything is written, and only once such an entry exists. A
     lazy stack does not join the rows of its members, so a dense ``td`` takes a
-    dense copy of it. Without ``joins``, one below the first level raises: the
-    write would split the entry of ``td`` in its place, which copies rows.
+    dense copy of it. One nested in ``value`` raises.
     """
     # compiled code would guard on the entries that the write leaves alone
     if _holds_packed(value, keys_to_update if is_dynamo_compiling() else None):
@@ -1752,12 +1750,7 @@ def _check_packed_write(
         if _unwrap(td)._members_as_lists() is None:
             value = _join_packed(value)
         _PACKED._check_write(
-            td,
-            value,
-            index,
-            keys_to_update=keys_to_update,
-            resizes=resizes,
-            joins=joins,
+            td, value, index, keys_to_update=keys_to_update, resizes=resizes
         )
     return value
 
@@ -1766,6 +1759,16 @@ def _check_packed_operands(td: TensorDictBase, others: Sequence[Any]) -> None:
     """Raises if ``td`` and one of ``others`` hold a :class:`~tensordict.Packed` entry with other numbers of rows, or if one of ``others`` is a lazy stack whose entry a dense ``td`` cannot read."""
     if _PACKED is not None and _holds_packed(td):
         _PACKED._check_operands(td, others)
+
+
+def _stacks_packed(td: TensorDictBase) -> bool:
+    """Whether a lazy stack in ``td`` holds a :class:`~tensordict.Packed` entry, which the stack does not read."""
+    td = _unwrap(td)
+    if td._members_as_lists() is not None:
+        return _holds_packed(td)
+    return not td._reads_return_copies and any(
+        _stacks_packed(value) for value in td.values() if _is_nested_td(value)
+    )
 
 
 def _join_packed(value: Any) -> Any:
@@ -8388,24 +8391,21 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
                         value_is_lazy_stack = isinstance(value, LazyStackedTensorDict)
                         target_is_lazy_stack = isinstance(target, LazyStackedTensorDict)
-                        if (
-                            _PACKED is not None
-                            and value_is_lazy_stack
-                            and not target_is_lazy_stack
-                            and (
-                                _holds_packed(target)
-                                or not is_dynamo_compiling()
-                                and _holds_packed(value)
-                            )
-                        ):
-                            # target must stay dense: a lazy stack cannot read a
-                            # Packed entry of its members
-                            value = value.contiguous()
-                            value_is_lazy_stack = False
                         if value_is_lazy_stack and not target_is_lazy_stack:
                             sub_keys_to_update = _prune_selected_keys(
                                 keys_to_update, firstkey
                             )
+                            if _PACKED is not None and (
+                                _is_packed(type(self))
+                                or _holds_packed(target)
+                                or _holds_packed(value, sub_keys_to_update)
+                            ):
+                                raise NotImplementedError(
+                                    f"update() would make a lazy stack of the entry {firstkey!r}, "
+                                    "as the new value is one, and a lazy stack does not join "
+                                    "the rows of Packed entries. Call contiguous() on the "
+                                    "value first."
+                                )
                             self._set_tuple(
                                 key,
                                 LazyStackedTensorDict(
@@ -9053,6 +9053,10 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         has_non_tensor = input_dict_or_td._has_non_tensor
         if not self._reads_return_copies and not has_non_tensor:
             return vals, other_val, None
+        if has_non_tensor and _PACKED is not None and _stacks_packed(self):
+            # finish() cannot read a Packed entry from a lazy stack: pair the
+            # members, which can raise, before anything is written
+            input_dict_or_td = _restack_like(self, input_dict_or_td, drop=True)
 
         def finish():
             if self._reads_return_copies:
@@ -9082,11 +9086,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     else:
                         dest.copy_(source, non_blocking=non_blocking)
 
-            source = input_dict_or_td
-            if _PACKED is not None and _holds_packed(self) and _has_lazy_stack(self):
-                # a lazy stack cannot read a Packed entry: pair its members
-                source = _restack_like(self, source, drop=True)
-            source._apply_nest(
+            input_dict_or_td._apply_nest(
                 inplace_update,
                 self,
                 nested_keys=True,
