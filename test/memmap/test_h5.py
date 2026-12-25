@@ -1675,6 +1675,41 @@ class TestH5Serialization:
         assert h5td["k"].tolist() == rows
         h5td.close()
 
+    # #4132: h5py converts the object itself to the dtype of the file's options
+    def test_h5_set_str_subclass_with_dtype(self, tmp_path):
+        h5td = PersistentTensorDict(
+            filename=tmp_path / "file.h5", mode="w", batch_size=[], dtype="f4"
+        )
+        for _ in range(2):
+            h5td["k"] = _Level.HIGH
+            assert h5td.file["k"].dtype == np.float32
+            assert h5td.file["k"][()] == 1
+        h5td.close()
+
+    # #4132: these options do not fit the list, which h5py says only after the
+    # old entry is deleted
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {"chunks": (9, 9, 9)},
+            {"dtype": "f4"},
+            {"fletcher32": True},
+            {"maxshape": (None,)},
+        ],
+        ids=str,
+    )
+    def test_h5_set_str_subclass_list_with_options(self, tmp_path, options):
+        path = tmp_path / "file.h5"
+        TensorDict(k=["x", "y"], batch_size=[2]).to_h5(path).close()
+        h5td = PersistentTensorDict(filename=path, mode="r+", batch_size=[2], **options)
+        value = [[_Split.TRAIN, "a"], ["b", np.str_("c")]]
+        for key in ("k", "new"):
+            with pytest.raises(TypeError, match="Cannot write a NonTensorStack"):
+                h5td[key] = value
+        assert list(h5td.keys()) == ["k"]
+        assert h5td.get("k").tolist() == ["x", "y"]
+        h5td.close()
+
     # #4090: HDF5 ends a path at its first NUL character, so these writes
     # replaced the entry "old", or created an entry under a shorter key
     @pytest.mark.parametrize(
