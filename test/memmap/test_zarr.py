@@ -2785,6 +2785,20 @@ class TestZarrWriteOps:
         expected.copy_(source * 2)
         torch.testing.assert_close(reopened.to_tensordict(), expected)
 
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_update_lazy_source_rows_by_number(self, tmp_path, nested):
+        # #4154: the rows of a lazy stack go into the groups "0" and "1"
+        source = lazy_stack([TensorDict(x=torch.full((3,), i + 1.0)) for i in range(2)])
+        expected = TensorDict({str(i): TensorDict(x=torch.zeros(3)) for i in range(2)})
+        if nested:
+            source, expected = TensorDict(runs=source), TensorDict(runs=expected)
+        ztd = expected.to_zarr(tmp_path / "rows.zarr")
+        assert ztd.update_(source) is ztd
+        expected.update_(source)
+        runs = expected["runs"] if nested else expected
+        assert (runs["1", "x"] == 2).all()
+        torch.testing.assert_close(ztd.to_tensordict(), expected)
+
     def test_inplace_methods_tensor_write_nested_store(self, ztd, tmp_path):
         # #4106: the in-place math with a tensor operand writes to the zarr
         # store that a tensordict holds and returns the tensordict

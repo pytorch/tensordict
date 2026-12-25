@@ -3409,13 +3409,21 @@ def _copy_of_entries(
 ) -> TensorDictBase:
     """A ``TensorDict`` of the entries of ``td``, such as a file, that a tensordict of ``sources`` has.
 
-    A lazy stack in ``sources`` has the entries of all its members. No other
-    entry of ``td`` is read. Of the entries that ``names`` leaves out, only the
-    nested tensordicts are kept, without their leaves, which are not read.
+    A lazy stack in ``sources`` has the entries of all its members, and
+    without ``names`` also each member under its index: ``update_`` pairs the
+    first one with a nested tensordict ``"0"`` of ``td``. No other entry of
+    ``td`` is read. Of the entries that ``names`` leaves out, only the nested
+    tensordicts are kept, without their leaves, which are not read.
     """
     from tensordict._lazy import LazyStackedTensorDict
     from tensordict._td import TensorDict
 
+    rows = {}
+    if names is None:
+        for source in map(_unwrap, sources):
+            if isinstance(source, LazyStackedTensorDict):
+                for i, row in enumerate(source.tensordicts):
+                    rows.setdefault(str(i), []).append(row)
     held = {}
     while sources:
         source = _unwrap(sources.pop())
@@ -3426,14 +3434,13 @@ def _copy_of_entries(
                 held.setdefault(name, []).append(source)
     names = held.keys() if names is None else held.keys() & names
     # a file that gets nothing is not accessed: it can be closed
-    keys = set(td.keys()) if names else ()
+    keys = set(td.keys()) if names or rows else ()
     copies = {}
-    for name, holders in held.items():
-        copied = name in names
-        if copied:
-            if name not in keys:
-                continue
-        else:
+    for name in held | rows:
+        copied = name in names or name in rows
+        if copied and name not in keys:
+            continue
+        if name not in names:
             # the class of an entry of a file is known without reading the data
             try:
                 cls = _unwrap(td).entry_class(name)
@@ -3444,8 +3451,10 @@ def _copy_of_entries(
                 continue
         value = td._get_str(name, NO_DEFAULT)
         if _is_nested_td(value):
-            nested = [source._get_str(name, NO_DEFAULT) for source in holders]
-            nested = list(filter(_is_nested_td, nested))
+            nested = [
+                source._get_str(name, NO_DEFAULT) for source in held.get(name, ())
+            ]
+            nested = list(filter(_is_nested_td, nested + rows.get(name, [])))
             value = _copy_of_entries(value, nested, None if copied else set())
         copies[name] = value
     return TensorDict._new_unsafe(copies, batch_size=td.batch_size, device=td.device)

@@ -4942,6 +4942,36 @@ def test_update_lazy_source_unlisted(tmp_path, monkeypatch, name):
     h5td.close()
 
 
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("nested", [False, True])
+def test_update_lazy_source_rows_by_number(tmp_path, monkeypatch, nested):
+    # #4154: update_ pairs the rows of a lazy stack with nested tensordicts
+    # named "0", "1", as in memory. A tensor with such a name is not read.
+    source = lazy_stack([TensorDict(x=torch.full((3,), i + 1.0)) for i in range(3)])
+    expected = TensorDict({str(i): TensorDict(x=torch.zeros(3)) for i in range(2)})
+    expected["2"] = torch.zeros(3)
+    if nested:
+        source = TensorDict(runs=source, step=torch.ones(1))
+        expected = TensorDict(runs=expected, step=torch.zeros(1))
+    h5td = PersistentTensorDict.from_dict(expected, filename=tmp_path / "file.h5")
+    read = set()
+    read_full = h5td._backend.read_full
+
+    def recorded(node, *args):
+        read.add(node.name)
+        return read_full(node, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(h5td._backend, "read_full", recorded)
+        assert h5td.update_(source) is h5td
+    assert read == ({"/runs/0/x", "/runs/1/x", "/step"} if nested else {"/0/x", "/1/x"})
+    expected.update_(source)
+    runs = expected["runs"] if nested else expected
+    assert (runs["0", "x"] == 1).all() and (runs["1", "x"] == 2).all()
+    torch.testing.assert_close(h5td.to_tensordict(), expected)
+    h5td.close()
+
+
 class _TypedXN(TypedTensorDict):
     x: torch.Tensor
     n: TensorDict
