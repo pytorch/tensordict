@@ -1660,10 +1660,9 @@ class TestZarrNonTensor:
                 # so does one that is empty for numpy and that zarr refuses
                 with pytest.raises(IndexError):
                     td.set_at_("names", value, [])
-                # and a tensor that is out of bounds, which zarr before 3.4
-                # changes in place while it reads
-                with pytest.raises(IndexError):
-                    td.set_at_("names", value, torch.tensor(-4))
+            # zarr before 3.4 changes this index to -1 while it reads
+            with pytest.raises(IndexError):
+                td.set_at_("names", None, torch.tensor(-4))
         td.close()
         reopened = zarr.open_group(str(path), mode="r", use_consolidated=False)
         assert reopened["names"][:].tolist() == old
