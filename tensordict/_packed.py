@@ -1453,12 +1453,13 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
         counts = counts.as_subclass(Tensor).clone()
         # the rows are read into those of ``out`` only if their number is the same,
         # in the files too: a save that stopped half-way can leave another one there
-        same = out is not None and out._segments.n == int(counts.sum())
-        if same:
+        old_rows = None
+        if out is not None and out._segments.n == int(counts.sum()):
             saved = TensorDict.load_memmap(prefix / "rows", device="meta", **kwargs)
-            same = saved.batch_size[0] == out._segments.n
+            if saved.batch_size[0] == out._segments.n:
+                old_rows = out.rows
         rows = TensorDict.load_memmap(
-            prefix / "rows", device=device, out=out.rows if same else None, **kwargs
+            prefix / "rows", device=device, out=old_rows, **kwargs
         )
         segments = cls._saved_segments(counts, metadata["shape"], rows, prefix)
         if out is None:
