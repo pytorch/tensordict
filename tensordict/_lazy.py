@@ -72,6 +72,7 @@ from tensordict.base import (
     _copy_leaves,
     _default_is_leaf,
     _empty_misfit,
+    _has_lazy_stack,
     _is_leaf_nontensor,
     _is_leaf_written,
     _is_tensor_collection,
@@ -4351,10 +4352,16 @@ class LazyStackedTensorDict(TensorDictBase):
         ``_inplace_on_copies``. Appends each such member and its copy to
         ``written``, for the member to write the copy back.
         """
-        members = [
-            td if _is_non_tensor(type(td)) else _nested_copies(td, written)
-            for td in self.tensordicts
-        ]
+        members = []
+        for td in self.tensordicts:
+            if isinstance(td, LazyStackedTensorDict):
+                stays = td._is_non_tensor
+            else:
+                # a TypedTensorDict over a lazy stack of files changes them as before
+                stays = _is_non_tensor(type(td)) or (
+                    td._reads_return_copies and _has_lazy_stack(td)
+                )
+            members.append(td if stays else _nested_copies(td, written))
         return self._new_lazy_unsafe(*members, stack_dim=self.stack_dim)
 
     # Override: applies fn to each member in place, which is faster than

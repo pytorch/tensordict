@@ -3698,6 +3698,10 @@ def test_inplace_methods_lazy_stack_of_wrappers_keep_class(tmp_path):
     assert (result["x"] == 1).all()
     for file in files:
         assert (file["x"] == 0).all()
+    # a member that wraps a lazy stack of files writes to them itself, as before
+    data.addcmul_(other[0].unsqueeze(1).expand(2, 2, 3), torch.ones(2, 2, 3))
+    for file in files[2:]:
+        assert (file["x"] == 1).all()
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
