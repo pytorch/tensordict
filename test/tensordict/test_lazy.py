@@ -3679,6 +3679,56 @@ class TestLazyStackedTensorDict:
         b = TensorDict(n=b, batch_size=[3, 3])
         assert (a + b)["n", "x"].equal(expected)
 
+    @pytest.mark.parametrize("ragged", [False, True])
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_arithmetic_default_no_tensor(self, nested, ragged):
+        # #4139: default= stands in for the entries of a lazy stack that has no
+        # tensors, and the entries of a lazy stack that only the other has are
+        # still stacked, not listed under the index of their member
+        tds = [TensorDict(x=torch.full((1 + ragged * i,), i + 1.0)) for i in range(2)]
+        stack = lazy_stack(tds)
+        empty = lazy_stack([TensorDict(), TensorDict()])
+        zero = torch.zeros(())
+
+        def wrap(td):
+            return TensorDict(n=td, batch_size=[2]) if nested else td
+
+        results = [
+            wrap(empty).sub(wrap(stack), default=zero),
+            wrap(stack).sub(wrap(empty), default=zero),
+        ]
+        if nested or not ragged:
+            # a dense tensordict cannot hold the ragged entry at its root
+            results.append(TensorDict(batch_size=[2]).sub(wrap(stack), default=zero))
+        for sign, result in zip((-1, 1, -1), results):
+            result = result["n"] if nested else result
+            assert list(result.keys()) == ["x"]
+            for i, td in enumerate(tds):
+                assert (result[i]["x"] == sign * td["x"]).all()
+        assert isinstance(
+            results[0]["n"] if nested else results[0], LazyStackedTensorDict
+        )
+        assert (wrap(empty) % 2).is_empty()
+
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    def test_arithmetic_default_no_tensor_dims(self, stack_dim, nested):
+        # #4139: a default with dims broadcasts with the stacked entry, not with
+        # that of each member
+        dense = TensorDict(x=torch.arange(12.0).view(2, 2, 3), batch_size=[2, 2])
+        stack = lazy_stack(list(dense.unbind(stack_dim)), stack_dim)
+        empty = TensorDict(batch_size=[2, 2])
+        if nested:
+            stack = TensorDict(n=stack, batch_size=[2, 2])
+        key = ("n", "x") if nested else "x"
+        for shape in [(3,), (2, 1), (2, 2, 3), (1, 2, 1)]:
+            default = torch.randn(shape)
+            assert stack.sub(empty, default=default)[key].equal(dense["x"] - default)
+            assert empty.sub(stack, default=default)[key].equal(default - dense["x"])
+        for left, right in [(stack, empty), (empty, stack)]:
+            with pytest.raises(RuntimeError, match="does not broadcast"):
+                left.sub(right, default=torch.ones(2, 1, 1, 1))
+
     def test_arithmetic_other_stack_dim_grad(self):
         # #4075: the gradients reach the entry that was used
         a = self._stack_of_values(torch.zeros(2, 2), 1, "nested")

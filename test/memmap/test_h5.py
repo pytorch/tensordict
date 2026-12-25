@@ -3979,6 +3979,176 @@ def test_inplace_methods_write_nested_file(tmp_path):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize(
+    "layout",
+    [
+        lambda td: td,
+        lambda td: TensorDict(m=td, batch_size=[3]),
+        lambda td: TensorDict(m=lazy_stack([td], 1), batch_size=[3]),
+    ],
+    ids=["dense", "nested", "nested-lazy"],
+)
+@pytest.mark.parametrize(
+    "read, write",
+    [
+        # fills the cache of _items_list
+        (lambda td: td + 1, lambda td, other: td.update_(other)),
+        (lambda td: td + 1, lambda td, other: td.mul_(other)),
+        # fills the cache of _values_list
+        (lambda td: td.bytes(), lambda td, other: td.add_(1)),
+        (lambda td: td.param_count(), lambda td, other: td.exp_()),
+    ],
+    ids=["update_", "mul_", "add_", "exp_"],
+)
+def test_inplace_methods_write_locked_nested_file(tmp_path, layout, read, write):
+    # #4118: a locked tensordict caches the leaves that a read lists, which are
+    # copies for an h5 file. An in-place method still writes to the file, and
+    # the next read has the new values.
+    n = TensorDict(w=torch.ones(3), batch_size=[3])
+    file = PersistentTensorDict.from_dict(n, filename=tmp_path / "file.h5")
+    data, expected = (
+        layout(TensorDict(x=torch.ones(3), n=value, batch_size=[3]))
+        for value in (file, n)
+    )
+    other = expected.to_tensordict() + 1
+    data.lock_()
+    for _ in range(2):
+        read(data)
+        assert write(data, other) is data
+        write(expected, other)
+        torch.testing.assert_close(file.to_tensordict(), n)
+        for td in (data * 1, other.clone().update_(data)):
+            torch.testing.assert_close(
+                td.to_tensordict(), (expected * 1).to_tensordict()
+            )
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("locked", [False, True])
+def test_inplace_methods_grad_operand_nested_file(tmp_path, locked):
+    # #4118: a file can't hold a gradient. The in-place methods with a
+    # tensordict that requires grad raise for a locked tensordict too, also
+    # after a read, instead of leaving the file as it is without an error.
+    n = TensorDict(w=torch.ones(3), batch_size=[3])
+    file = PersistentTensorDict.from_dict(n, filename=tmp_path / "file.h5")
+    data = TensorDict(n=file, batch_size=[3])
+    other = TensorDict(n=n + 1, batch_size=[3]).requires_grad_()
+    if locked:
+        data.lock_()
+    data + 1
+    for call in (data.update_, data.mul_):
+        with pytest.raises(RuntimeError, match="Cannot set a tensor that has requires"):
+            call(other)
+        torch.testing.assert_close((data * 1)["n"].to_tensordict(), n)
+    with torch.no_grad():
+        data.mul_(other)
+    assert (file["w"] == 2).all()
+    assert ((data * 1)["n", "w"] == 2).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize("closed", [False, True])
+@pytest.mark.parametrize("deep", [False, True])
+def test_update_without_values_for_nested_file(tmp_path, closed, deep):
+    # #4118: update_ and copy_ of a locked tensordict don't access the h5 file
+    # that it holds if the input has nothing for it. A read-only file would
+    # warn, and a closed one would raise.
+    empty = {"e": torch.zeros(3, 0)}
+    n = TensorDict(x=torch.zeros(3), **empty, batch_size=[3])
+    PersistentTensorDict.from_dict(n, filename=tmp_path / "file.h5").close()
+    file = PersistentTensorDict.from_h5(tmp_path / "file.h5")
+    entry = TensorDict(f=file, z=torch.zeros(3), batch_size=[3]) if deep else file
+    stack = lazy_stack([n.clone(), n.clone()], 1)
+    data = TensorDict(x=torch.zeros(3), n=entry, s=stack, batch_size=[3]).lock_()
+    data + 1
+    if closed:
+        file.close()
+    ones = TensorDict(x=torch.ones(3), batch_size=[3])
+    for i, call in enumerate(
+        (
+            lambda v: data.update_({"x": v["x"]}),
+            lambda v: data.update_(v),
+            lambda v: data.copy_(v),
+            # an entry of a lazy stack in memory, and one that data lacks
+            lambda v: data.update_(v.clone().set("s", lazy_stack([v, v], 1))),
+            lambda v: data.update_(v.clone().set("n", {"y": v["x"]})),
+            # no elements for the file
+            lambda v: data.update_(v.clone().set("n", {"f": empty} if deep else empty)),
+            # a lazy stack along another dim than that of data
+            lambda v: data.update_(
+                lazy_stack(
+                    [TensorDict(x=v["x"][i], s=v[:2], batch_size=[]) for i in range(3)]
+                )
+            ),
+        ),
+        1,
+    ):
+        assert call(ones * i) is data
+        assert (data["x"] == i).all()
+    assert (data["s", "x"] == 7).all()
+    if deep:
+        data.update_({"n": {"z": torch.ones(3)}})
+        assert (data["n", "z"] == 1).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("method", ["update_", "copy_"])
+@pytest.mark.parametrize("dim", [0, 1])
+@pytest.mark.parametrize("values", ["all", "one member", "none"])
+def test_update_nested_file_from_lazy_stack(tmp_path, method, dim, values):
+    # #4118: a lazy stack lists its leaves under the index of each member, so
+    # none matches the cached leaves of a locked tensordict
+    file = TensorDict(w=torch.zeros(3, 2), batch_size=[3, 2]).to_h5(tmp_path / "f.h5")
+    data = TensorDict(x=torch.zeros(3, 2), n=file, batch_size=[3, 2]).lock_()
+    data + 1
+    rows = TensorDict(x=torch.ones(3, 2), batch_size=[3, 2]).unbind(dim)
+    held = {"all": len(rows), "one member": 1, "none": 0}[values]
+    for row in rows[:held]:
+        row["n"] = TensorDict(w=row["x"], batch_size=row.batch_size)
+    expected = torch.zeros(3, 2)
+    expected.narrow(dim, 0, held).fill_(1)
+    assert getattr(data, method)(lazy_stack(rows, dim)) is data
+    assert (data["x"] == 1).all()
+    assert (file["w"] == expected).all()
+    assert ((data + 0)["n", "w"] == expected).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.filterwarnings("error")
+def test_inplace_methods_nested_file_without_tensors(tmp_path):
+    # #4118: nothing in a file without tensors, or with tensors that have no
+    # elements, can change, so the in-place methods of a locked tensordict that
+    # has cached its leaves don't access the file: a closed one would raise
+    n = TensorDict(s="text", g={"e": torch.zeros(3, 0)}, batch_size=[3])
+    file = PersistentTensorDict.from_dict(n, filename=tmp_path / "file.h5")
+    data = TensorDict(x=torch.zeros(3), n=file, batch_size=[3]).lock_()
+    other = TensorDict(x=torch.ones(3), n=n, batch_size=[3])
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "The h5 backend", FutureWarning)
+        data + 1  # caches the list that add_(other) uses
+        data.bytes()  # and add_(1)
+    file.close()
+    assert data.add_(other) is data
+    assert data.add_(1) is data
+    assert (data["x"] == 2).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_compiled_update_without_values_for_nested_file(tmp_path):
+    # #4118: also in compiled code, which can't trace the access to the file
+    n = TensorDict(x=torch.zeros(3), batch_size=[3])
+    file = PersistentTensorDict.from_dict(n, filename=tmp_path / "file.h5")
+    data = TensorDict(x=torch.zeros(3), n=file, batch_size=[3]).lock_()
+    data + 1
+    update = torch.compile(lambda td, x: td.update_({"x": x}), backend="eager")
+    for i in range(1, 3):
+        update(data, torch.full((3,), float(i)))
+        assert (data["x"] == i).all()
+    assert (file["x"] == 0).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 @pytest.mark.parametrize("idx", [1, slice(1, 3), (slice(1, 3), 0)])
 def test_sub_td_inplace_methods_tensor_write_nested_file(tmp_path, idx):
     # #3049: through a sub-tensordict, the in-place math with a tensor operand

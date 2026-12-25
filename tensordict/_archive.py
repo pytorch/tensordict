@@ -35,7 +35,11 @@ from pathlib import Path, PurePosixPath
 
 import numpy as np
 import torch
-from tensordict.memmap import _raise_if_jagged, MemoryMappedTensor
+from tensordict.memmap import (
+    _nested_shape,
+    _raise_if_jagged,
+    MemoryMappedTensor,
+)
 from tensordict.utils import (
     _is_tensorclass,
     _is_unbatched,
@@ -724,6 +728,15 @@ class _ArchiveReader:
         nested-tensor view is returned, mirroring
         :meth:`~tensordict.MemoryMappedTensor.from_filename`.
         """
+        if isinstance(shape, torch.Tensor):
+            shape = _nested_shape(shape)
+            if name not in self.entries and not shape.prod(-1).any():
+                # a nested tensor without values has no entry (#4134)
+                return torch._nested_view_from_buffer(
+                    torch.empty(0, dtype=dtype, device="cpu"),
+                    shape,
+                    *torch._nested_compute_contiguous_strides_offsets(shape),
+                )
         flat = self.flat_view(name, dtype)
         if isinstance(shape, torch.Tensor):
             if self.writable:
@@ -840,6 +853,28 @@ def _file_size(path) -> int | None:
     except (OSError, ValueError):
         # path.exists() raises or returns False, as it does for these errors
         return os.stat(path).st_size if path.exists() else None
+
+
+def _empty_nested_sizes(path, shape: torch.Size) -> torch.Tensor | None:
+    """Returns the shapes of the elements of a nested tensor without values.
+
+    ``path`` is the file that holds them, and ``shape`` their shape. Returns
+    ``None`` if the tensor has values, or if the save does not tell.
+    """
+    data = b""
+    try:
+        if shape.numel():
+            with path.open("rb") as f:
+                data = f.read(8 * shape.numel())
+        sizes = np.frombuffer(data, dtype=np.int64).reshape(shape)
+    except Exception:
+        # no file, one that cannot be read, or one too short for the shape
+        return None
+    # reshape takes a -1
+    if sizes.shape != shape or sizes.ndim != 2 or (sizes.min(1, initial=1) != 0).any():
+        return None
+    # a copy on the CPU, whatever the default device
+    return torch.tensor(sizes, device="cpu")
 
 
 def _memmap_tensor_from_path(

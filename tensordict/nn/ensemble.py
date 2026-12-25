@@ -112,6 +112,21 @@ class EnsembleModule(TensorDictModuleBase):
         buffers = set(module.buffers())
         if buffers:
             buffers.difference_update(module.parameters())
+        # The trainable parameters that TensorDictParams would make buffers, by their
+        # dtype. A parameter that the module registers only as a buffer stays a buffer.
+        # items() would give what a hook of a TensorDictParams returns instead.
+        keys = set()
+
+        def add_key(key, param):
+            if (
+                isinstance(param, nn.Parameter)
+                and param.requires_grad
+                and param.dtype not in (torch.float, torch.double, torch.half)
+                and param not in buffers
+            ):
+                keys.add(key)
+
+        module_td._fast_apply(add_key, named=True, nested_keys=True, filter_empty=True)
         params_td = module_td.expand(num_copies).to_tensordict()
 
         self.module = module
@@ -133,6 +148,24 @@ class EnsembleModule(TensorDictModuleBase):
                 params_td,
                 out=params_td,
             )
+        if keys:
+            # The reset of a subclass has the last word: it can delete entries, lock
+            # them, or replace them, for example with a frozen parameter. nn.Parameter
+            # rejects a memory-mapped tensor, but not the plain tensor of its detach().
+            with params_td.unlock_():
+                params_td._fast_apply(
+                    lambda key, x: (
+                        nn.Parameter(x.detach())
+                        if key in keys
+                        and isinstance(x, torch.Tensor)
+                        and not isinstance(x, (nn.Parameter, nn.Buffer))
+                        and (x.is_floating_point() or x.is_complex())
+                        else x
+                    ),
+                    named=True,
+                    nested_keys=True,
+                    out=params_td,
+                )
         self.params_td = TensorDictParams(params_td)
 
     def _func_module_call(self, input, params):

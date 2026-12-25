@@ -26,7 +26,7 @@ from itertools import filterfalse
 from pathlib import Path
 from textwrap import indent
 from threading import local, RLock
-from types import EllipsisType
+from types import EllipsisType, FrameType
 from typing import (
     Any,
     Callable,
@@ -211,7 +211,7 @@ except ImportError:
 # torch.jit.trace records the stack that update_ from a lazy stack makes;
 # a torch without TorchScript tracing has nothing to record.
 try:
-    from torch.jit import is_tracing as _is_jit_tracing
+    from torch._C import _is_tracing as _is_jit_tracing
 except ImportError:
 
     def _is_jit_tracing() -> bool:
@@ -1198,6 +1198,11 @@ def _apply_on_members(
     )
 
 
+# the ids of the code of the ops below that are not in place: they only read
+# the leaves that they list (see _raise_if_inplace_call)
+_READING_OPS = set()
+
+
 def _maybe_broadcast_other(
     op: str, n_other: int = 1, keywords: tuple = ()
 ) -> Callable[[Callable], Callable]:
@@ -1228,6 +1233,8 @@ def _maybe_broadcast_other(
 
     def wrap_func(func):
         names = None
+        if not inplace:
+            _READING_OPS.add(id(func.__code__))
 
         def by_keyword(n, kwargs):
             # The names of the tensordict operands passed by keyword after the
@@ -2818,14 +2825,30 @@ def _normalize_from_dict_args(input_dict, *, batch_size, batch_dims):
     return batch_size
 
 
-def _check_member_as_lists(td: TensorDictBase, is_leaf) -> None:
+def _check_member_as_lists(td: TensorDictBase, is_leaf) -> bool:
     """Raises if an in-place method walks the copies that ``td`` reads (#2592).
 
     ``td`` is a member of a lazy stack, or a tensordict that reads copies,
-    such as a file, which a tensordict holds (#2775).
+    such as a file, which a tensordict holds (#2775). Returns whether the
+    leaves that ``td`` lists are such copies.
     """
     if td._reads_return_copies and is_leaf is _NESTED_TENSORS_AS_LISTS:
         _raise_if_inplace_call()
+        return True
+    return False
+
+
+def _tell_of_copies(td: TensorDictBase, leaves: Iterator, items: bool) -> Iterator:
+    """``leaves``, the values or items of ``td``, which are copies: tells an in-place method or a cache that waits for them (#4118)."""
+    for leaf in leaves:
+        value = leaf[1] if items else leaf
+        if isinstance(value, Tensor) and value.numel():
+            # once: without an element, no copy can change
+            _raise_if_inplace_call(td)
+            yield leaf
+            break
+        yield leaf
+    yield from leaves
 
 
 def _raise_on_exclusive_keys(td: TensorDictBase, method: str) -> None:
@@ -4567,7 +4590,9 @@ def _on_copies(fn: Callable, *args, **kwargs) -> Any:
         _ON_COPIES_CALL.running = running
 
 
-def _raise_if_inplace_call() -> None:
+def _raise_if_inplace_call(
+    lister: TensorDictBase | None = None, frame: FrameType | None = None
+) -> None:
     """Raises ``_NestedReadsCopies`` if an in-place method changes the leaves being listed.
 
     Called by a lazy stack whose members read copies, such as h5 files, when
@@ -4578,19 +4603,71 @@ def _raise_if_inplace_call() -> None:
     ``TensorDictBase._update_`` does. The frames are only searched here, so
     that the in-place methods of the tensordicts that hold no such stack pay
     nothing.
+
+    ``lister`` is a tensordict that has listed a copy (#4118): a file at its
+    first tensor, or a locked tensordict that returns a list from its cache to
+    the function of ``frame``. The caches that wait for the list are told so.
+    It counts only if the method changes ``lister``: an operand is only read.
     """
-    if getattr(_ON_COPIES_CALL, "running", False):
-        return
-    frame = sys._getframe(1)
+    if frame is None:
+        frame = sys._getframe(1)
+    running = getattr(_ON_COPIES_CALL, "running", False)
     while frame is not None:
         code = frame.f_code
-        if (
+        if code is _CACHE_WHILE_LOCKED_CODE:
+            # no "copies": the tensordict is not locked
+            copies = frame.f_locals.get("copies")
+            if lister is not None and copies is not None:
+                copies.append(_hold_copies)
+        elif not running and (
             code is _WRITE_BACK_INPLACE_CODE
             or code is _UPDATE_INPLACE_CODE
             or code is _UPDATE_PLAN_CODE
         ):
+            if lister is not None and (
+                # it checks the leaves that it pairs
+                code is _UPDATE_PLAN_CODE or frame.f_locals["self"] is not lister
+            ):
+                return
             raise _NestedReadsCopies
+        elif lister is not None and id(code) in _READING_OPS:
+            return
         frame = frame.f_back
+
+
+class _KeysWithCopies(list):
+    """The keys of a cached ``_items_list`` in which the leaves under the keys ``copies`` are copies of the entries of a nested file."""
+
+    __slots__ = ("copies",)
+
+
+def _hold_copies(td: TensorDictBase, out: list | tuple) -> tuple:
+    """What the cache of the locked ``td`` holds for ``out``, a list of leaves with copies of the entries of a nested file."""
+    if type(out) is tuple:
+        # from _items_list. The leaves of one container share their path
+        keys = _KeysWithCopies(out[0])
+        paths = {key[:-1] for key in keys if type(key) is tuple}
+        paths = {path for path in paths if _is_in_file(td, path)}
+        keys.copies = frozenset(
+            key
+            for key, val in zip(keys, out[1])
+            if type(key) is tuple and key[:-1] in paths
+            # without an element, no copy can change
+            if isinstance(val, Tensor) and val.numel()
+        )
+        out = keys, out[1]
+    return out, _raise_if_inplace_call, _UPDATE_PLAN_CODE
+
+
+def _is_in_file(td: TensorDictBase, path: tuple[str, ...]) -> bool:
+    """Whether ``path``, as ``_items_list`` gives it, leads into a nested tensordict that reads copies, such as a file."""
+    for part in path:
+        members = td._members_as_lists()
+        td = td._get_str(part, None) if members is None else members[int(part)]
+        td = _unwrap_params(td)
+        if td._reads_return_copies and td._members_as_lists() is None:
+            return True
+    return False
 
 
 def _write_back_inplace(method: Callable) -> Callable:
@@ -4620,6 +4697,8 @@ def _write_back_inplace(method: Callable) -> Callable:
 
 # the frame of an in-place method, which _raise_if_inplace_call looks for
 _WRITE_BACK_INPLACE_CODE = _write_back_inplace(lambda self: self).__code__
+# the frame of a method that caches its result while the tensordict is locked
+_CACHE_WHILE_LOCKED_CODE = _cache_while_locked(lambda self: self).__code__
 
 
 def _write_back_members(written: list, method: str) -> None:
@@ -9128,7 +9207,23 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             new_keys = [key for key in keys if key in source]
         other_val = [source[key] for key in new_keys]
         if not new_keys:
+            if (
+                keys  # an empty tuple without tensors
+                and type(keys) is not list  # _KeysWithCopies
+                and not getattr(_ON_COPIES_CALL, "running", False)
+                # a lazy stack lists its leaves under the index of each member
+                and not _named_leaves(keys.copies).isdisjoint(_named_leaves(source))
+            ):
+                # the general route would write into the copies (#4118)
+                raise _NestedReadsCopies
             return None
+        if (
+            type(keys) is not list  # _KeysWithCopies
+            and not keys.copies.isdisjoint(new_keys)
+            and not getattr(_ON_COPIES_CALL, "running", False)
+        ):
+            # the file must get these values, not its copies in the cache (#4118)
+            raise _NestedReadsCopies
         if len(other_val) != len(vals):
             vals = dict(zip(keys, vals))
             vals = [vals[k] for k in new_keys]
@@ -9771,7 +9866,15 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                             yield (str(i), *key), val
                 return
             # a file nested in a tensordict, also in a member of a lazy stack
-            _check_member_as_lists(self, is_leaf)
+            if _check_member_as_lists(self, is_leaf):
+                yield from _tell_of_copies(
+                    self,
+                    self.items(
+                        include_nested, leaves_only, _default_is_leaf, sort=sort
+                    ),
+                    items=True,
+                )
+                return
         if sort:
 
             def keyfunc(item):
@@ -9973,7 +10076,15 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     yield from values
                 return
             # a file nested in a tensordict, also in a member of a lazy stack
-            _check_member_as_lists(self, is_leaf)
+            if _check_member_as_lists(self, is_leaf):
+                yield from _tell_of_copies(
+                    self,
+                    self.values(
+                        include_nested, leaves_only, _default_is_leaf, sort=sort
+                    ),
+                    items=False,
+                )
+                return
         if sort:
             for _, value in self.items(include_nested, leaves_only, is_leaf, sort=sort):
                 yield value
@@ -10161,7 +10272,14 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         )
         keys_vals = tuple(zip(*items))
         if not keys_vals:
-            return (), ()
+            if (
+                default is None
+                or not sorting_keys
+                or (isinstance(default, str) and default == "intersection")
+            ):
+                return (), ()
+            # keys without values: _pair_with_default puts default next to each
+            return sorting_keys, []
         keys, vals = keys_vals
         if sorting_keys is None:
             return list(keys), list(vals)
@@ -12338,8 +12456,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         foreach_vals = {}
         all_float = True
         iter_vals = {}
+        compiling = is_compiling()
         per_leaf = (
-            _CLONE_PER_LEAF_DTYPES_TRACED if is_compiling() else _CLONE_PER_LEAF_DTYPES
+            _CLONE_PER_LEAF_DTYPES_TRACED if compiling else _CLONE_PER_LEAF_DTYPES
         )
         for key, val in zip(keys, vals):
             if (
@@ -12362,10 +12481,22 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # makes, without its scans for unbatched tensors: every leaf here
             # is an exact Tensor.
             other = -0.0 if all_float else 0
-            if torch._C._are_functorch_transforms_active():
-                clones = [leaf.add(other) for leaf in leaves]
-            else:
-                clones = torch._foreach_add(leaves, other)
+            jit_tracing = not compiling and _is_jit_tracing()
+            try:
+                if torch._C._are_functorch_transforms_active():
+                    clones = [leaf.add(other) for leaf in leaves]
+                else:
+                    clones = torch._foreach_add(leaves, other)
+            except torch.OutOfMemoryError:
+                raise
+            except RuntimeError:
+                # torch has no such add for a nested, sparse, quantized, or
+                # MKL-DNN leaf (#4149). A test per leaf would slow each clone.
+                if jit_tracing:
+                    # The failed add dropped the state of torch.jit.trace,
+                    # which crashes Python if its function then returns.
+                    raise
+                clones = [leaf.clone() for leaf in leaves]
             foreach_vals = dict(_zip_strict(foreach_vals.keys(), clones))
         if iter_vals:
             iter_vals = dict(
