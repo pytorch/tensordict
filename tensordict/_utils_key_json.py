@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import functools
 import importlib
 import json
 
@@ -36,7 +37,13 @@ def _encode_key_for_filesystem(key: str, *, robust: bool = True) -> str:
     """Encode a TensorDict key to be safe for filesystem paths."""
     if not robust:
         return key
+    # a subclass of str can have an __eq__ of its own, which would mix up keys
+    encode = _encode_key if type(key) is str else _encode_key.__wrapped__
+    return encode(key)
 
+
+@functools.lru_cache(maxsize=4096)
+def _encode_key(key: str) -> str:
     # These values do not name a child when used as a path component. A bare
     # "%" cannot be produced by the encoder (literal percent signs become
     # "%25"), so it is an unambiguous representation for the empty key.
