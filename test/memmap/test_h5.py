@@ -4673,6 +4673,30 @@ with h5py.File(path, "r") as f:
     ]
 
 
+def _garble_next_error(monkeypatch, owner, name, error):
+    """Makes the next error that ``owner.name`` raises an ``error``, as h5py can (#4116, h5py/h5py#3070).
+
+    Returns a list that holds ``error`` until it is raised.
+    """
+    call = getattr(owner, name)
+    left = [error]
+
+    def garbled(*args, **kwargs):
+        try:
+            return call(*args, **kwargs)
+        except Exception:
+            if left:
+                raise left.pop() from None
+            raise
+
+    monkeypatch.setattr(owner, name, garbled)
+    return left
+
+
+def _bad_utf8():
+    return UnicodeDecodeError("utf-8", b"\xd7", 0, 1, "invalid continuation byte")
+
+
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 class TestH5Indexing:
     @pytest.fixture
@@ -5303,6 +5327,152 @@ class TestH5Indexing:
         assert h5td.entry_class("s") is NonTensorData
         for key in h5td.keys(True):
             assert h5td.entry_class(key) is type(h5td.get(key)), key
+
+    @pytest.mark.parametrize("error", [_bad_utf8(), KeyError("")], ids=["utf8", "text"])
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda td: td.get("missing", None) is None,
+            lambda td: td.get(("nested", "missing"), None) is None,
+            lambda td: td.get(("a", "missing"), None) is None,
+            lambda td: td.get("dangling", None) is None,
+            lambda td: td.pop("missing", None) is None,
+            lambda td: "missing" not in td.keys(),
+            lambda td: td.update({"new": {"x": torch.ones(10)}}) is td,
+        ],
+        ids=["get", "nested", "under_tensor", "dangling", "pop", "in", "update"],
+    )
+    def test_garbled_error_of_missing_key(self, data, monkeypatch, call, error):
+        # #4116: h5py can garble the error of a failed lookup, and get()
+        # then raised a UnicodeDecodeError instead of returning the default
+        _, h5td = data
+        h5td.file["dangling"] = h5py.SoftLink("/nowhere")
+        left = _garble_next_error(monkeypatch, h5py.Group, "__getitem__", error)
+        assert call(h5td)
+        assert not left
+
+    def test_garbled_error_of_missing_key_raises(self, data, monkeypatch):
+        # #4116: these raised a UnicodeDecodeError instead of a KeyError
+        _, h5td = data
+        left = _garble_next_error(monkeypatch, h5py.Group, "__getitem__", _bad_utf8())
+        with pytest.raises(KeyError, match="key missing not found"):
+            h5td["missing"]
+        assert not left
+        left = _garble_next_error(monkeypatch, h5py.Group, "__delitem__", _bad_utf8())
+        with pytest.raises(KeyError, match="key missing not found"):
+            h5td.del_("missing")
+        assert not left
+
+    @pytest.mark.parametrize(
+        "error", [_bad_utf8(), ValueError("Hr\x05 ()")], ids=["utf8", "text"]
+    )
+    @pytest.mark.parametrize("key", ["a", ("nested", "c")])
+    def test_garbled_error_of_set_over_entry(self, data, monkeypatch, key, error):
+        # #4116: set() raised if h5py garbled "name already exists"
+        _, h5td = data
+        left = _garble_next_error(monkeypatch, h5py.Group, "create_dataset", error)
+        assert h5td.set(key, torch.ones(10, 4)) is h5td
+        assert not left
+        assert (h5td[key] == torch.ones(10, 4)).all()
+
+    @pytest.mark.parametrize("garbled", [True, False])
+    def test_failed_set_keeps_entry(self, tmp_path, monkeypatch, garbled):
+        # #4116: an entry is replaced only if its name is why h5py raised
+        path = tmp_path / "file.h5"
+        with h5py.File(path, "w") as file:
+            file["a"] = np.arange(3.0)
+            file["dangling"] = h5py.SoftLink("/nowhere")
+        h5td = PersistentTensorDict(filename=path, mode="r+", chunks=(9,))
+        for key, text in (("a", "Chunk shape"), ("dangling", "not found")):
+            value = torch.ones(3 if key == "a" else 9)
+            with monkeypatch.context() as patch:
+                left = [None]
+                if garbled:
+                    left = _garble_next_error(
+                        patch, h5py.Group, "create_dataset", _bad_utf8()
+                    )
+                    text = "invalid continuation byte"
+                with pytest.raises(ValueError, match=text):
+                    h5td.set(key, value)
+                assert len(left) == (not garbled)
+        assert h5td["a"].tolist() == [0, 1, 2]
+        assert isinstance(h5td.file.get("dangling", getlink=True), h5py.SoftLink)
+        h5td.close()
+
+    @pytest.mark.parametrize("garbled", [True, False])
+    @pytest.mark.parametrize("call", ["new", "over", "stack"])
+    def test_failed_write_raises(self, tmp_path, monkeypatch, call, garbled):
+        # #4116: h5py makes the dataset before it writes the data. If the write
+        # fails, the name exists, but the entry must not count as written
+        path = tmp_path / "file.h5"
+        td = TensorDict(over=torch.ones(3), stack=NonTensorStack("p", "q", "r"))
+        td.to_h5(path).close()
+        dtype = h5py.string_dtype("ascii")
+        h5td = PersistentTensorDict(filename=path, mode="r+", dtype=dtype)
+        error = UnicodeEncodeError
+        left = []
+        if garbled:
+            left = _garble_next_error(
+                monkeypatch, h5py.Group, "create_dataset", _bad_utf8()
+            )
+        with warnings.catch_warnings():
+            # a new key warns only if the error can be a garbled "name already exists"
+            action = "error" if call == "new" and not garbled else "ignore"
+            warnings.filterwarnings(action, "Replacing an array", UserWarning)
+            if call == "stack":
+                error = UnicodeDecodeError if garbled else error
+                with pytest.raises(error):
+                    h5td.set_("stack", NonTensorStack("h\xe9", "b", "c"))
+            else:
+                with pytest.raises(error):
+                    h5td.set(call, "h\xe9")
+        assert not left
+        h5td.close()
+
+    def test_garbled_error_of_other_calls(self, tmp_path, monkeypatch):
+        # #4116: reads of non-tensors, writes of strings, clone, and from_h5
+        # raised if h5py garbled an error that they handle
+        path = tmp_path / "file.h5"
+        td = TensorDict(b=b"bytes", x=torch.ones(3), n=TensorDict(e=TensorDict()))
+        td.to_h5(path).close()
+        with h5py.File(path, "r+") as file:
+            file["s"] = "text"
+            file["w"] = np.array([b"ann", b"bob"])
+        h5td = PersistentTensorDict.from_h5(path, mode="r+")
+        attributes = h5py.AttributeManager
+        with monkeypatch.context() as patch:
+            left = _garble_next_error(patch, attributes, "__getitem__", _bad_utf8())
+            assert h5td["b"] == b"bytes"
+            left.clear()
+            _garble_next_error(patch, attributes, "__getitem__", _bad_utf8())
+            assert h5td._backend.read_non_tensor(h5td.file["s"]) == b"text"
+        with monkeypatch.context() as patch:
+            left = _garble_next_error(patch, h5py.Dataset, "__setitem__", _bad_utf8())
+            # the encoding of the strings doesn't fit the dataset (#3823)
+            h5td.set_("w", np.array([b"cy", b"dan"]))
+            assert not left
+        assert h5td["w"].tolist() == [b"cy", b"dan"]
+        with monkeypatch.context() as patch:
+            left = _garble_next_error(patch, h5py.Group, "__getitem__", _bad_utf8())
+            copy = h5td.clone(newfile=tmp_path / "copy.h5")
+            assert not left
+        assert list(copy["n"].keys()) == ["e"]
+        copy.close()
+        with monkeypatch.context() as patch:
+            left = _garble_next_error(patch, h5py.h5d, "open", _bad_utf8())
+            group = h5td["n"].file
+            assert tensordict_persistent._auto_batch_size_kept(group, [3], 1) is None
+            assert not left
+        h5td.close()
+
+    def test_garbled_error_of_load(self, tmp_path, monkeypatch):
+        # #4116: the first open fails, as in #3678
+        payload = _h5_nested_pickled_and_closed(tmp_path / "x.h5", "a")
+        left = _garble_next_error(monkeypatch, h5py, "File", _bad_utf8())
+        loaded = pickle.loads(payload)
+        assert not left
+        assert (loaded["n", "b"] == 1).all()
+        loaded.close()
 
 
 if __name__ == "__main__":
