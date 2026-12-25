@@ -1499,6 +1499,8 @@ def _raise_if_mapped_elsewhere(td, folder: str) -> None:
         values = td.tensordicts
     elif isinstance(td, TensorDict):
         values = td._tensordict.values()
+    elif _is_packed(type(td)):
+        values = (td.rows,)
     else:
         return
     for value in values:

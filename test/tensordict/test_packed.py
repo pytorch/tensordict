@@ -3986,6 +3986,18 @@ class TestSaveLoad:
         assert copies.largest == 18
         _assert_batch(out, samples, torch.tensor([3, 5]))
 
+    def test_stack_mapped_elsewhere(self, tmp_path):
+        # the stack raises before it changes a file of the batch that is there
+        samples = [TensorDict(a=Packed(_atoms(n))) for n in (1, 2)]
+        torch.stack(samples).memmap(tmp_path / "batch")
+        stack = lazy_stack(
+            [td.memmap_(tmp_path / str(i)) for i, td in enumerate(samples)]
+        )
+        with pytest.raises(RuntimeError, match="already has a file associated"):
+            stack.memmap(tmp_path / "batch")
+        loaded = TensorDict.load_memmap(tmp_path / "batch")
+        assert tensordict.assert_close(loaded, torch.stack(samples))
+
     def test_memmap_like(self, batch, tmp_path):
         for out in (batch.memmap_like(tmp_path), TensorDict.load_memmap(tmp_path)):
             assert out["atoms"].counts.equal(batch["atoms"].counts)
