@@ -1163,11 +1163,10 @@ def _overwrites_rows(sources, dests, own_keys: bool | None) -> bool:
     return False
 
 
-def _moved_rows(td, value, index) -> list[tuple[TensorDictBase, TensorDictBase]] | None:
+def _whole_rows(td, value, index) -> list[tuple[TensorDictBase, TensorDictBase]] | None:
     """The ``(member, row)`` pairs of a write of ``value`` at ``index`` of the lazy stack ``td`` if it writes whole rows, else ``None``.
 
-    Without the rows that are written into themselves, which the write does not
-    read. A member that is a lazy stack too can take whole rows at its index.
+    A member that is a lazy stack too gives the pairs of its own rows.
     """
     items = index if type(index) is tuple else (index,)
     if items and items[-1] is Ellipsis:
@@ -1196,13 +1195,10 @@ def _moved_rows(td, value, index) -> list[tuple[TensorDictBase, TensorDictBase]]
     rows = []
     for (i, part, _), piece in zip(split.parts, pieces):
         member, piece = _unwrap(td.tensordicts[i]), _unwrap(piece)
-        if part is not None:
-            below = _moved_rows(member, piece, part)
-            if below is None:
-                return None
-            rows.extend(below)
-        elif member is not piece:
-            rows.append((member, piece))
+        below = _whole_rows(member, piece, () if part is None else part)
+        if below is None and part is not None:
+            return None
+        rows.extend([(member, piece)] if below is None else below)
     return rows
 
 

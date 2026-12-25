@@ -706,11 +706,31 @@ def _leaves_on(td: TensorDictBase, device: torch.device) -> bool:
     return True
 
 
-def _hold_the_same_tensors(td: TensorDictBase, source: TensorDictBase) -> bool:
-    """Whether two ``TensorDict`` have the same keys, with plain tensors or such tensordicts. Traced code reads ``source`` in the order of ``td``, as ``td.update_(source)`` does."""
-    return type(td) is type(source) is _TENSORDICT_TYPE and _pair_dense_leaves(
-        td._tensordict, source._tensordict, [], []
-    )
+def _may_misfit(
+    rows: list[tuple[TensorDictBase, TensorDictBase]], own_keys: bool
+) -> bool:
+    """Whether a write of whole rows, as ``(member, row)`` pairs, needs the check of ``_check_packed_write``.
+
+    Traced code reads here only what the write reads: no row that is written into
+    itself, and of the others the keys that the write goes through, in their order.
+    For ``own_keys``, see ``_overwrites_rows`` in ``_lazy.py``.
+    """
+    moved = [(old, new) for old, new in rows if old is not new]
+    for old, new in moved:
+        if (
+            own_keys
+            and type(old) is type(new) is _TENSORDICT_TYPE
+            and _pair_dense_leaves(old._tensordict, new._tensordict, [], [])
+        ):
+            continue  # the same keys, with plain tensors
+        if _holds_packed(new):
+            return True
+        # An entry in a row that stays is one of the value, whose other rows need one too
+        if len(moved) < len(rows) and (
+            _holds_packed(old) if own_keys else list(_PACKED._pairs(old, new, None, ()))
+        ):
+            return True
+    return False
 
 
 def _pair_dense_leaves(
@@ -1781,16 +1801,10 @@ def _check_packed_write(
         keys = keys_to_update
         value = _join_packed(value, td)
         if index is not NO_DEFAULT and keys is None:
-            from tensordict._lazy import _moved_rows
+            from tensordict._lazy import _whole_rows
 
-            rows = _moved_rows(_unwrap(td), value, index)
-            if rows is not None and not any(
-                [
-                    not (own_keys and _hold_the_same_tensors(old, new))
-                    and _holds_packed(new)
-                    for old, new in rows
-                ]
-            ):
+            rows = _whole_rows(_unwrap(td), value, index)
+            if rows is not None and not _may_misfit(rows, own_keys):
                 return value
     if _holds_packed(value, keys):
         if not (isinstance(value, dict) or _is_tensor_collection(type(value))):

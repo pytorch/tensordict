@@ -2245,12 +2245,12 @@ class TestInPlace:
     @_params(_IN_PLACE)
     def test_in_step(self, op, form):
         # The rows get what the other entries get, or the call raises, and then
-        # nothing has changed
+        # nothing has changed. Or it warns that a lazy stack stays as it was (#4178)
         td = _FORMS[form]()
         before = _in_step(td)
         try:
             op(td)
-        except (NotImplementedError, RuntimeError):
+        except (NotImplementedError, RuntimeError, FutureWarning):
             assert _in_step(td) == before
         _in_step(td)
 
@@ -5891,15 +5891,37 @@ class TestCompile:
             "kept_row": lambda td, value: td.update_at_(
                 lazy_stack([td[0], value[1]]), slice(None)
             ),
-            "only_a_kept_row": lambda td, value: td.__setitem__(0, td[0]),
+            "only_a_kept_row": lambda td, value: td.update_at_(td[0], 0),
             "stack_of_stacks": lambda td, value: lazy_stack([td]).update_at_(
                 lazy_stack([value[1:]]), (slice(None), slice(1, None))
             ),
         }
     )
-    def test_ordinary_lazy_writes_compile_once(self, op):
+    def test_ordinary_update_at_compiles_once(self, op):
         # The check for an entry reads only what the write reads: neither the order
         # of the keys of the value, nor a row that keeps its place
+        self._compiles_once(op, lambda i: ("ab", ("ab", "ba")[i % 2]))
+
+    @_params(
+        {
+            "rows": lambda td, value: td.__setitem__(slice(1, None), value[1:]),
+            "one_row": lambda td, value: td.__setitem__(1, value[1]),
+            "kept_row": lambda td, value: td.__setitem__(
+                slice(None), lazy_stack([td[0], value[1]])
+            ),
+            "only_a_kept_row": lambda td, value: td.__setitem__(0, td[0]),
+            "stack_of_stacks": lambda td, value: lazy_stack([td]).__setitem__(
+                slice(None), lazy_stack([lazy_stack([td[0], value[1]])])
+            ),
+        }
+    )
+    def test_ordinary_setitem_compiles_once(self, op):
+        # As above, but this write goes through the keys of the value: neither the
+        # order nor the number of those of the stack matters
+        self._compiles_once(op, lambda i: (("ab", "ba", "abc", "cab")[i], "ab"))
+
+    @staticmethod
+    def _compiles_once(op, keys):
         def write(td, value):
             op(td, value)
             return td[1]["a"] + 1
@@ -5913,9 +5935,9 @@ class TestCompile:
         graphs = CompileCounterWithBackend("eager")
         compiled = torch.compile(write, backend=graphs, fullgraph=True)
         for i in range(4):
-            keys = ("ab", "ba")[i % 2]
             args, copies = (
-                (make(0.0, "ab", 2 + i), make(1.0, keys, 2)) for _ in range(2)
+                [make(x, k, n) for x, k, n in zip((0.0, 1.0), keys(i), (2 + i, 2))]
+                for _ in range(2)
             )
             assert compiled(*args).equal(write(*copies))
         assert graphs.frame_count == 1
@@ -6064,6 +6086,27 @@ class TestCompile:
             with pytest.raises(RuntimeError, match="numbers? of rows"):
                 call(lazy, lazy_stack([make(1, 2), make(1, 3)]))
             assert lazy[0]["a", "rows", "x"].tolist() == [10, 20, 30]
+
+    @_params(
+        {
+            "write": lambda td, value: td.__setitem__(slice(0, 2), value),
+            "update_at_": lambda td, value: td.update_at_(value, slice(0, 2)),
+        }
+    )
+    @pytest.mark.parametrize("other", [torch.ones(()), "text"], ids=["tensor", "text"])
+    def test_no_entry_beside_a_row_that_stays(self, op, other):
+        # The write skips the first row, which is the stack's own. The second has
+        # something else than an entry, and must not write its other fields
+        def write(td, row):
+            op(td, lazy_stack([td[0], row]))
+
+        td = lazy_stack(
+            [TensorDict(x=torch.zeros(()), a=Packed(_atoms(2))) for _ in range(2)]
+        )
+        for call in (write, torch.compile(write, backend="eager")):
+            with pytest.raises((RuntimeError, AssertionError)):
+                call(td, TensorDict(x=torch.ones(()), a=other))
+            assert [sample["x"].item() for sample in td.tensordicts] == [0, 0]
 
     @_params(
         {
