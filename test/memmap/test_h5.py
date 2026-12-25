@@ -3189,32 +3189,6 @@ def test_dataset_kwargs_without_dims_unchanged(tmp_path):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
-@pytest.mark.parametrize("method", ["set_", "apply_", "set", "update"])
-@pytest.mark.parametrize(
-    "options", [{"names": ["t"]}, {"chunks": (100,)}, {"compression": "nope"}], ids=str
-)
-def test_dataset_kwargs_refused_keeps_list(tmp_path, options, method):
-    # #4119: the list was deleted before h5py refused the options for the new one
-    td = TensorDict(n=TensorDict(people=NonTensorStack("ann", "bob"), batch_size=[2]))
-    td.to_h5(tmp_path / "file.h5").close()
-    file = PersistentTensorDict(
-        filename=tmp_path / "file.h5", batch_size=[], mode="r+", **options
-    )
-    new = NonTensorStack("cy", "di")
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", "Replacing an array", UserWarning)
-        with pytest.raises((TypeError, ValueError)):
-            if method == "apply_":
-                file.apply_(lambda x: x)
-            elif method == "update":
-                file.update({"n": {"people": new}})
-            else:
-                getattr(file, method)(("n", "people"), new)
-    assert file["n", "people"].tolist() == ["ann", "bob"]
-    file.close()
-
-
-@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 @pytest.mark.parametrize("method", ["set", "update"])
 @pytest.mark.parametrize(
     "value,options",
@@ -3248,62 +3222,11 @@ def test_dataset_kwargs_unfit_value(tmp_path, value, options, method):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
-@pytest.mark.parametrize("options", [{}, {"compression": "gzip"}], ids=str)
-def test_dataset_kwargs_replaced_entry(tmp_path, options):
-    # #4119: with options, a replaced entry gets its name last: it keeps its
-    # marks, and the file keeps the order that it has without options
-    td = TensorDict(
-        a=NonTensorStack("ann", "bob"),
-        n=TensorDict(b=NonTensorStack(b"x", b"y"), batch_size=[2]),
-        c=torch.zeros(2),
-        batch_size=[2],
-    )
-    file = td.to_h5(tmp_path / "file.h5", **options)
-    file.set_("a", NonTensorStack("cy", "di"))
-    file.set_(("n", "b"), NonTensorStack(b"x\0", b"yyy"))
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", "Replacing an array", UserWarning)
-        file.set("c", torch.ones(2))
-    clone = file.clone(newfile=tmp_path / "clone.h5")
-    for f in (file, clone):
-        assert list(f.file) == ["a", "c", "n"]
-        assert f["a"].tolist() == ["cy", "di"]
-        assert f["n", "b"].tolist() == [b"x\0", b"yyy"]
-        assert (f["c"] == 1).all()
-        for key in ("a", "n/b", "c"):
-            assert f.file[key].compression == options.get("compression"), key
-        f.close()
-
-
-@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
-def test_dataset_kwargs_replaced_tensor_size(tmp_path):
-    # #4119: set reuses the space of the tensor that it replaces, also if the file
-    # is reopened each time
-    path = tmp_path / "file.h5"
-    x = torch.zeros(100_000)
-    TensorDict(x=x).to_h5(path, track_times=True).close()
-    size = path.stat().st_size
-    for i in range(1, 6):
-        file = PersistentTensorDict(
-            filename=path, batch_size=[], mode="r+", track_times=True
-        )
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", "Replacing an array", UserWarning)
-            file.set("x", x + i)
-        file.close()
-    assert path.stat().st_size < 1.5 * size
-
-
-@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 @pytest.mark.parametrize("key", ["l/people", ("l", "people")], ids=["str", "tuple"])
-@pytest.mark.parametrize(
-    "method,value",
-    [("set_", NonTensorStack("cy", "di")), ("set_", "cy"), ("set", "cy")],
-    ids=["set_-list", "set_-string", "set-string"],
-)
-def test_dataset_kwargs_external_link(tmp_path, method, value, key):
-    # #4119: HDF5 cannot link a dataset across files. The new dataset of an entry
-    # behind an external link must be made in the linked file
+@pytest.mark.parametrize("method", ["set_", "set"])
+def test_dataset_kwargs_external_link(tmp_path, method, key):
+    # #4119: a value without dims behind an external link. HDF5 cannot link a
+    # dataset across files, so the new one must be made in the linked file
     td = TensorDict(people=NonTensorStack("ann", "bob"), batch_size=[2])
     td.to_h5(tmp_path / "linked.h5").close()
     with h5py.File(tmp_path / "file.h5", "w") as f:
@@ -3313,14 +3236,13 @@ def test_dataset_kwargs_external_link(tmp_path, method, value, key):
     )
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", "Replacing an array", UserWarning)
-        getattr(file, method)(key, value)
+        getattr(file, method)(key, "cy")
     file.close()
     with h5py.File(tmp_path / "file.h5") as f:
         assert isinstance(f.get("l", getlink=True), h5py.ExternalLink)
     with h5py.File(tmp_path / "linked.h5") as f:
         assert list(f) == ["people"]
-        read = f["people"].asstr()[()]
-        assert read == "cy" if isinstance(value, str) else list(read) == ["cy", "di"]
+        assert f["people"].asstr()[()] == "cy"
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")

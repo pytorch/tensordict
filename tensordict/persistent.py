@@ -248,11 +248,6 @@ class _PersistentBackend:
         """
         raise NotImplementedError
 
-    def replace_dataset(self, file, key, value, kwargs) -> None:
-        """Replaces the array at ``key`` with a new one that holds ``value``."""
-        self.delete(file, key)
-        self.try_create_dataset(file, key, value, kwargs)
-
     def copy_dataset(self, dest_file, key, src_node, kwargs) -> None:
         raise NotImplementedError
 
@@ -839,18 +834,7 @@ class _H5Backend(_PersistentBackend):
                 )
 
     @staticmethod
-    def _parent(file, key):
-        """The group that holds ``key``, and the name of ``key`` in it.
-
-        It can be in another file, behind an external link. HDF5 cannot link a
-        dataset across files.
-        """
-        if "/" not in key:
-            return file, key
-        parent, name = key.rsplit("/", 1)
-        return file.require_group(parent or "/"), name
-
-    def _create_dataset(self, file, key, value, kwargs):
+    def _create_dataset(file, key, value, kwargs):
         try:
             return file.create_dataset(key, data=value, **kwargs)
         except TypeError as err:
@@ -867,51 +851,36 @@ class _H5Backend(_PersistentBackend):
             "maxshape",
         )
         kwargs = {name: kwargs[name] for name in kwargs if name not in refused}
-        if key is not None:
-            file, key = self._parent(file, key)
-        # name it last: a value that does not fit the other options leaves no entry
+        # name it last: a value that does not fit the other options leaves no
+        # entry, and an old one stays. HDF5 cannot link it across files: make it
+        # in the group of the entry, which can lie behind an external link
+        parent, _, name = key.rpartition("/")
+        if parent:
+            file, key = file.require_group(parent), name
         node = file.create_dataset(None, data=value, **kwargs)
-        if key is not None:
-            try:
-                file[key] = node
-            except OSError as err:
-                # create_dataset raises a ValueError for a name that is taken
-                raise ValueError(str(err)) from err
+        try:
+            file[key] = node
+        except OSError as err:
+            # create_dataset raises a ValueError for a name that is taken
+            raise ValueError(str(err)) from err
         return node
-
-    def _new_dataset(self, file, key, value, kwargs):
-        """Creates the dataset ``key`` with ``value``, or one without a name if ``key`` is ``None``."""
-        stack_shape = None
-        if isinstance(value, _NonTensorStackArray):
-            value, stack_shape = value.array, value.shape
-        node = self._create_dataset(file, key, value, kwargs)
-        if isinstance(value, str):
-            # marks the strings that tensordict wrote, to read them as str
-            node.attrs[_H5_STR_ATTR] = True
-        else:
-            if stack_shape is not None:
-                node.attrs[_STACK_ATTR] = list(stack_shape)
-            if _H5_LENGTHS_ATTR in (value.dtype.metadata or ()):
-                self._write_lengths(node, value)
-        return node
-
-    def replace_dataset(self, file, key, value, kwargs) -> None:
-        if not kwargs:
-            self.delete(file, key)
-            self._new_dataset(file, key, value, kwargs)
-            return
-        # h5py can refuse the options: delete the old dataset only once the new
-        # one exists (#4119)
-        file, key = self._parent(file, key)
-        node = self._new_dataset(file, None, value, kwargs)
-        self.delete(file, key)
-        file[key] = node
 
     def try_create_dataset(
         self, file, key, value, kwargs, *, replaced: bool = False
     ) -> bool:
+        stack_shape = None
+        if isinstance(value, _NonTensorStackArray):
+            value, stack_shape = value.array, value.shape
         try:
-            self._new_dataset(file, key, value, kwargs)
+            node = self._create_dataset(file, key, value, kwargs)
+            if isinstance(value, str):
+                # marks the strings that tensordict wrote, to read them as str
+                node.attrs[_H5_STR_ATTR] = True
+            else:
+                if stack_shape is not None:
+                    node.attrs[_STACK_ATTR] = list(stack_shape)
+                if _H5_LENGTHS_ATTR in (value.dtype.metadata or ()):
+                    self._write_lengths(node, value)
             return True
         except (ValueError, OSError) as err:
             if "name already exists" in str(err):
@@ -926,8 +895,8 @@ class _H5Backend(_PersistentBackend):
                 # failed to write its data, this says that the name exists too:
                 # the caller deletes it, and the next call raises the error
                 try:
-                    self._new_dataset(file, key, value, kwargs)
-                except Exception as again:
+                    self._create_dataset(file, key, value, kwargs)
+                except ValueError as again:
                     if "name already exists" in str(again):
                         return False
             # e.g. a closed or read-only file: the write cannot be made
@@ -3484,11 +3453,9 @@ class PersistentTensorDict(
                 # a stack, or a zarr payload over a payload, is written as a
                 # whole: replace the array
                 self._backend.check_storable(value)
-                # drop the open handle first: HDF5 frees a deleted dataset only
-                # once its last reference is closed (#4133)
-                array = None
-                self._backend.replace_dataset(
-                    self.file, key, value, self._dataset_kwargs
+                self._backend.delete(self.file, key)
+                self._backend.try_create_dataset(
+                    self.file, key, value, self._dataset_kwargs, replaced=True
                 )
             elif idx is None:
                 try:
