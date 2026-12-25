@@ -1357,6 +1357,33 @@ def _ragged_numel(td, is_compiling: bool) -> int | None:
     return total
 
 
+def _raise_if_mapped_elsewhere(td, folder: str) -> None:
+    """Raises if ``td`` can't be saved in ``folder``, because a tensor is memory-mapped to a file elsewhere (#4158).
+
+    ``from_tensor`` raises the same error, but after the lazy stack that holds
+    ``td`` has overwritten the ``meta.json`` of an earlier save.
+    """
+    td = _unwrap(td)
+    if isinstance(td, LazyStackedTensorDict):
+        values = td.tensordicts
+    elif isinstance(td, TensorDict):
+        values = td._tensordict.values()
+    else:
+        return
+    for value in values:
+        if _is_tensor_collection(type(value)):
+            _raise_if_mapped_elsewhere(value, folder)
+        elif (
+            isinstance(value, MemoryMappedTensor)
+            and value._filename is not None
+            and not value.requires_grad
+            and not str(value._filename).startswith(folder + os.sep)
+            # a relative path, or another spelling of the same one
+            and Path(folder) not in Path(value._filename).absolute().parents
+        ):
+            MemoryMappedTensor.from_tensor(value, filename=folder)
+
+
 class LazyStackedTensorDict(TensorDictBase):
     """A stack of tensordicts that keeps each input as a separate tensordict.
 
@@ -5462,7 +5489,13 @@ class LazyStackedTensorDict(TensorDictBase):
                     else:
                         f.write(json_str)
 
-            if executor is not None:
+            if executor is None:
+                if not (copy_existing or like):
+                    root = prefix.absolute()
+                    for i, td in enumerate(self.tensordicts):
+                        _raise_if_mapped_elsewhere(td, f"{root}{os.sep}{i}")
+                save_metadata()
+            else:
                 futures.append(executor.submit(save_metadata))
 
         results = []
@@ -5480,10 +5513,6 @@ class LazyStackedTensorDict(TensorDictBase):
                     robust_key=robust_key,
                 )
             )
-        if prefix is not None and executor is None:
-            # #4158: after the members, so that a member that raises leaves the
-            # meta.json of an earlier save as it was
-            save_metadata()
         if not inplace:
             stacked = LazyStackedTensorDict.lazy_stack(
                 results, dim=self.stack_dim, stack_dim_name=self._td_dim_name
