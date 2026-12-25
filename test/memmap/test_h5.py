@@ -5,6 +5,7 @@
 import argparse
 import itertools
 import json
+import operator
 import os
 import pickle
 import subprocess
@@ -36,6 +37,7 @@ from tensordict.base import _is_leaf_nontensor, is_tensor_collection
 from tensordict.nn import TensorDictParams
 from tensordict.utils import is_non_tensor
 from torch import multiprocessing as mp
+from torch.autograd import forward_ad
 from torch.utils._pytree import tree_map
 from torch.utils.data import BatchSampler, DataLoader, SequentialSampler
 
@@ -3249,6 +3251,226 @@ def test_sub_td_inplace_methods_tensor_write_nested_file(tmp_path, idx):
     h5td.close()
 
 
+class _FileX(TensorClass):
+    x: torch.Tensor
+
+
+class _TypedNested(TypedTensorDict):
+    a: torch.Tensor
+    n: TensorDict
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize(
+    "layout",
+    [
+        lambda td: td,
+        lambda td: td.lock_(),
+        lambda td: TensorDict(m=td, batch_size=[3]),
+        lambda td: TensorDictParams(td, no_convert=True),
+        lambda td: TensorDict(m=_TypedNested._wrap_td(td), batch_size=[3]),
+        lambda td: _NestedData._from_tensordict(td),
+        lambda td: TensorDict(m=_NestedData._from_tensordict(td), batch_size=[3]),
+        lambda td: lazy_stack([td, td.to_tensordict()], 1),
+        lambda td: TensorDict(m=lazy_stack([td], 1), batch_size=[3]),
+        lambda td: TensorDict(
+            m=lazy_stack([td.to_tensordict()], 1), n=td, batch_size=[3]
+        ),
+    ],
+    ids=[
+        "dense",
+        "locked",
+        "nested",
+        "params",
+        "typed",
+        "tensorclass",
+        "nested-tensorclass",
+        "lazy",
+        "nested-lazy",
+        "next-to-lazy",
+    ],
+)
+def test_inplace_methods_tensor_write_nested_file(tmp_path, layout):
+    # #4106: the in-place math with a tensor operand writes to the h5 file that
+    # a tensordict holds and returns the tensordict, as in memory
+    n = TensorDict(
+        x=torch.arange(1.0, 4.0),
+        g=TensorDict(z=torch.arange(6.0).view(3, 2), batch_size=[3]),
+        batch_size=[3],
+    )
+    path = tmp_path / "file.h5"
+    file = PersistentTensorDict.from_dict(n, filename=path)
+    data, expected = (
+        layout(TensorDict(a=torch.arange(3.0), n=value, batch_size=[3]))
+        for value in (file, n)
+    )
+    w = torch.arange(1.0, 1.0 + data.numel()).view(data.shape)
+    for call in (
+        lambda td: td.add_(w),
+        lambda td: td.sub_(w, alpha=3),
+        lambda td: td.mul_(w),
+        lambda td: td.div_(w * 2),
+        lambda td: td.pow_(torch.full_like(w, 2)),
+        lambda td: td.clamp_min_(w),
+        lambda td: td.lerp_(w, 0.5),
+        lambda td: td.lerp_(w, w / 10),
+        lambda td: td.addcmul_(w, w, value=2),
+        lambda td: td.addcdiv_(w, w + 1),
+        lambda td: operator.iadd(td, w),
+    ):
+        assert call(data) is data
+        call(expected)
+        torch.testing.assert_close(file.to_tensordict(), n)
+        torch.testing.assert_close(data.to_tensordict(), expected.to_tensordict())
+    # the out-of-place math leaves the file as it is
+    data.add(w)
+    file.close()
+    h5td = PersistentTensorDict.from_h5(path)
+    torch.testing.assert_close(h5td.to_tensordict(), n)
+    h5td.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_inplace_methods_tensor_nested_file_once(tmp_path):
+    # #4106: a file that a tensordict holds twice changes once, as with a
+    # number, and a call that raises leaves the file as it is
+    td = TensorDict(x=torch.zeros(3), batch_size=[3])
+    file = PersistentTensorDict.from_dict(td, filename=tmp_path / "file.h5")
+    one = torch.ones(3)
+    data = TensorDict(f=file, g=file, batch_size=[3])
+    assert data.add_(one) is data
+    assert (file["x"] == 1).all()
+    data = TensorDict(f=file, i=torch.zeros(3, dtype=torch.int), batch_size=[3])
+    with pytest.raises(RuntimeError, match="result type Float can't be cast"):
+        data.add_(one)
+    with pytest.raises(RuntimeError):
+        data.add_(torch.ones(2))
+    assert (file["x"] == 1).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.filterwarnings("error")
+def test_inplace_methods_tensor_nested_read_only_file(tmp_path):
+    # #4106: a read-only file can't take the result: the call returns a new
+    # tensordict with it. The writable file next to it is written.
+    td = TensorDict(x=torch.zeros(3), batch_size=[3])
+    PersistentTensorDict.from_dict(td, filename=tmp_path / "0.h5").close()
+    read_only = PersistentTensorDict.from_h5(tmp_path / "0.h5")
+    writable = PersistentTensorDict.from_dict(td, filename=tmp_path / "1.h5")
+    data = TensorDict(f=read_only, g=writable, y=torch.zeros(3), batch_size=[3])
+    result = data.add_(torch.ones(3))
+    assert result is not data
+    for value in result.values(True, True):
+        assert (value == 1).all()
+    assert (data["y"] == 1).all()
+    assert (writable["x"] == 1).all()
+    assert (read_only["x"] == 0).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_inplace_methods_tensor_write_nested_rows(tmp_path):
+    # #4106: the in-place math with a tensor operand writes to the rows of an
+    # h5 file that a tensordict holds, and of a tensordict in memory
+    dense = TensorDict(x=torch.zeros(4), batch_size=[4])
+    file = PersistentTensorDict.from_dict(dense, filename=tmp_path / "file.h5")
+    w = torch.arange(1.0, 4.0)
+    idx = torch.tensor([0, 1, 3])
+    for source, rows in (
+        (file, file[idx]),
+        (dense, dense._get_sub_tensordict(idx)),
+    ):
+        data = TensorDict(y=torch.zeros(3), rows=rows, batch_size=[3])
+        assert data.add_(w) is data
+        assert source["x"].tolist() == [1, 2, 0, 3]
+    # h5py can read some rows that it can't write: as with a number, the call
+    # raises once the tensors in memory have changed
+    for idx, match in (
+        (torch.tensor([3, 1, 0]), "must be in increasing order"),
+        (torch.tensor([[0], [1], [3]]), "Only 1D arrays allowed"),
+    ):
+        rows = file[idx]
+        data = TensorDict(y=torch.zeros(3), rows=rows, batch_size=[3])
+        for other in (1, torch.ones(3)):
+            with pytest.raises(TypeError, match=match):
+                data.add_(other)
+        assert (data["y"] == 2).all()
+        assert file["x"].tolist() == [1, 2, 0, 3]
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.filterwarnings("error")
+def test_inplace_methods_tensor_write_nested_wrapped_file(tmp_path):
+    # #4106: also to a file, or its rows, that a tensorclass or a
+    # TypedTensorDict wraps, without a warning
+    dense = TensorDict(x=torch.zeros(4), batch_size=[4])
+    file = PersistentTensorDict.from_dict(dense, filename=tmp_path / "file.h5")
+    ones = torch.ones(4)
+    for i, entry in enumerate(
+        (
+            _FileX._from_tensordict(file),
+            _FileX._from_tensordict(file[:]),
+            _TypedX._wrap_td(file),
+            _TypedX._wrap_td(_FileX._from_tensordict(file)),
+        ),
+        1,
+    ):
+        data = TensorDict(y=torch.zeros(4), m=entry, batch_size=[4])
+        if i > 2:
+            # rows of a file can't be locked
+            data.lock_()
+        assert data.add_(ones) is data
+        assert (file["x"] == i).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_inplace_methods_grad_tensor_nested_file(tmp_path):
+    # #4106: a file can't hold a gradient, or a tangent of forward AD: the call
+    # returns a new tensordict that has it, and leaves the file as it is
+    dense = TensorDict(x=torch.full((3,), 2.0), batch_size=[3])
+    file = PersistentTensorDict.from_dict(dense, filename=tmp_path / "file.h5")
+    data = TensorDict(f=file, batch_size=[3])
+    w = torch.full((3,), 3.0, requires_grad=True)
+    result = data.mul_(w)
+    assert (result["f", "x"] == 6).all()
+    result["f", "x"].sum().backward()
+    assert (w.grad == 2).all()
+    with forward_ad.dual_level():
+        dual = forward_ad.make_dual(w.detach(), torch.ones(3))
+        result = data.mul_(dual)
+        assert (forward_ad.unpack_dual(result["f", "x"]).tangent == 2).all()
+    torch.testing.assert_close(file.to_tensordict(), dense)
+    with torch.no_grad():
+        assert data.mul_(w) is data
+    assert (file["x"] == 6).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("other", [1, torch.ones(3)], ids=["number", "tensor"])
+@pytest.mark.parametrize(
+    "layout",
+    [
+        lambda td: td,
+        lambda td: TensorDict(m=td, batch_size=[3]),
+        lambda td: TensorDict(m=_TypedNested._wrap_td(td), batch_size=[3]),
+        lambda td: TensorDict(m=_TypedX._wrap_td(td["n"]), batch_size=[3]),
+    ],
+    ids=["dense", "nested", "nested-typed", "typed-over-file"],
+)
+def test_inplace_methods_locked_nested_file_read_again(tmp_path, layout, other):
+    # #4106: a locked tensordict caches the leaves that it has read from a
+    # file. After an in-place method has written the file, it reads them again.
+    dense = TensorDict(x=torch.zeros(3), g={"z": torch.zeros(3)}, batch_size=[3])
+    file = PersistentTensorDict.from_dict(dense, filename=tmp_path / "file.h5")
+    data = layout(TensorDict(a=torch.zeros(3), n=file, batch_size=[3])).lock_()
+    # so does another locked tensordict that holds a group of the file
+    holder = TensorDict(b=file["g"], batch_size=[3]).lock_()
+    for _ in range(3):
+        assert data.add_(other) is data
+        nodes = [data, *(v for v in data.values() if is_tensor_collection(v))]
+        for td in [*nodes, file["g"], holder]:
+            torch.testing.assert_close((td * 1).to_tensordict(), td.to_tensordict())
+
+
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_update_keys_to_update_writes_nested_file(tmp_path):
     # #2780: update_ with keys_to_update writes the h5 files that a tensordict
@@ -4218,6 +4440,30 @@ with h5py.File(path, "r") as f:
     ]
 
 
+def _garble_next_error(monkeypatch, owner, name, error):
+    """Makes the next error that ``owner.name`` raises an ``error``, as h5py can (#4116, h5py/h5py#3070).
+
+    Returns a list that holds ``error`` until it is raised.
+    """
+    call = getattr(owner, name)
+    left = [error]
+
+    def garbled(*args, **kwargs):
+        try:
+            return call(*args, **kwargs)
+        except Exception:
+            if left:
+                raise left.pop() from None
+            raise
+
+    monkeypatch.setattr(owner, name, garbled)
+    return left
+
+
+def _bad_utf8():
+    return UnicodeDecodeError("utf-8", b"\xd7", 0, 1, "invalid continuation byte")
+
+
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 class TestH5Indexing:
     @pytest.fixture
@@ -4848,6 +5094,152 @@ class TestH5Indexing:
         assert h5td.entry_class("s") is NonTensorData
         for key in h5td.keys(True):
             assert h5td.entry_class(key) is type(h5td.get(key)), key
+
+    @pytest.mark.parametrize("error", [_bad_utf8(), KeyError("")], ids=["utf8", "text"])
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda td: td.get("missing", None) is None,
+            lambda td: td.get(("nested", "missing"), None) is None,
+            lambda td: td.get(("a", "missing"), None) is None,
+            lambda td: td.get("dangling", None) is None,
+            lambda td: td.pop("missing", None) is None,
+            lambda td: "missing" not in td.keys(),
+            lambda td: td.update({"new": {"x": torch.ones(10)}}) is td,
+        ],
+        ids=["get", "nested", "under_tensor", "dangling", "pop", "in", "update"],
+    )
+    def test_garbled_error_of_missing_key(self, data, monkeypatch, call, error):
+        # #4116: h5py can garble the error of a failed lookup, and get()
+        # then raised a UnicodeDecodeError instead of returning the default
+        _, h5td = data
+        h5td.file["dangling"] = h5py.SoftLink("/nowhere")
+        left = _garble_next_error(monkeypatch, h5py.Group, "__getitem__", error)
+        assert call(h5td)
+        assert not left
+
+    def test_garbled_error_of_missing_key_raises(self, data, monkeypatch):
+        # #4116: these raised a UnicodeDecodeError instead of a KeyError
+        _, h5td = data
+        left = _garble_next_error(monkeypatch, h5py.Group, "__getitem__", _bad_utf8())
+        with pytest.raises(KeyError, match="key missing not found"):
+            h5td["missing"]
+        assert not left
+        left = _garble_next_error(monkeypatch, h5py.Group, "__delitem__", _bad_utf8())
+        with pytest.raises(KeyError, match="key missing not found"):
+            h5td.del_("missing")
+        assert not left
+
+    @pytest.mark.parametrize(
+        "error", [_bad_utf8(), ValueError("Hr\x05 ()")], ids=["utf8", "text"]
+    )
+    @pytest.mark.parametrize("key", ["a", ("nested", "c")])
+    def test_garbled_error_of_set_over_entry(self, data, monkeypatch, key, error):
+        # #4116: set() raised if h5py garbled "name already exists"
+        _, h5td = data
+        left = _garble_next_error(monkeypatch, h5py.Group, "create_dataset", error)
+        assert h5td.set(key, torch.ones(10, 4)) is h5td
+        assert not left
+        assert (h5td[key] == torch.ones(10, 4)).all()
+
+    @pytest.mark.parametrize("garbled", [True, False])
+    def test_failed_set_keeps_entry(self, tmp_path, monkeypatch, garbled):
+        # #4116: an entry is replaced only if its name is why h5py raised
+        path = tmp_path / "file.h5"
+        with h5py.File(path, "w") as file:
+            file["a"] = np.arange(3.0)
+            file["dangling"] = h5py.SoftLink("/nowhere")
+        h5td = PersistentTensorDict(filename=path, mode="r+", chunks=(9,))
+        for key, text in (("a", "Chunk shape"), ("dangling", "not found")):
+            value = torch.ones(3 if key == "a" else 9)
+            with monkeypatch.context() as patch:
+                left = [None]
+                if garbled:
+                    left = _garble_next_error(
+                        patch, h5py.Group, "create_dataset", _bad_utf8()
+                    )
+                    text = "invalid continuation byte"
+                with pytest.raises(ValueError, match=text):
+                    h5td.set(key, value)
+                assert len(left) == (not garbled)
+        assert h5td["a"].tolist() == [0, 1, 2]
+        assert isinstance(h5td.file.get("dangling", getlink=True), h5py.SoftLink)
+        h5td.close()
+
+    @pytest.mark.parametrize("garbled", [True, False])
+    @pytest.mark.parametrize("call", ["new", "over", "stack"])
+    def test_failed_write_raises(self, tmp_path, monkeypatch, call, garbled):
+        # #4116: h5py makes the dataset before it writes the data. If the write
+        # fails, the name exists, but the entry must not count as written
+        path = tmp_path / "file.h5"
+        td = TensorDict(over=torch.ones(3), stack=NonTensorStack("p", "q", "r"))
+        td.to_h5(path).close()
+        dtype = h5py.string_dtype("ascii")
+        h5td = PersistentTensorDict(filename=path, mode="r+", dtype=dtype)
+        error = UnicodeEncodeError
+        left = []
+        if garbled:
+            left = _garble_next_error(
+                monkeypatch, h5py.Group, "create_dataset", _bad_utf8()
+            )
+        with warnings.catch_warnings():
+            # a new key warns only if the error can be a garbled "name already exists"
+            action = "error" if call == "new" and not garbled else "ignore"
+            warnings.filterwarnings(action, "Replacing an array", UserWarning)
+            if call == "stack":
+                error = UnicodeDecodeError if garbled else error
+                with pytest.raises(error):
+                    h5td.set_("stack", NonTensorStack("h\xe9", "b", "c"))
+            else:
+                with pytest.raises(error):
+                    h5td.set(call, "h\xe9")
+        assert not left
+        h5td.close()
+
+    def test_garbled_error_of_other_calls(self, tmp_path, monkeypatch):
+        # #4116: reads of non-tensors, writes of strings, clone, and from_h5
+        # raised if h5py garbled an error that they handle
+        path = tmp_path / "file.h5"
+        td = TensorDict(b=b"bytes", x=torch.ones(3), n=TensorDict(e=TensorDict()))
+        td.to_h5(path).close()
+        with h5py.File(path, "r+") as file:
+            file["s"] = "text"
+            file["w"] = np.array([b"ann", b"bob"])
+        h5td = PersistentTensorDict.from_h5(path, mode="r+")
+        attributes = h5py.AttributeManager
+        with monkeypatch.context() as patch:
+            left = _garble_next_error(patch, attributes, "__getitem__", _bad_utf8())
+            assert h5td["b"] == b"bytes"
+            left.clear()
+            _garble_next_error(patch, attributes, "__getitem__", _bad_utf8())
+            assert h5td._backend.read_non_tensor(h5td.file["s"]) == b"text"
+        with monkeypatch.context() as patch:
+            left = _garble_next_error(patch, h5py.Dataset, "__setitem__", _bad_utf8())
+            # the encoding of the strings doesn't fit the dataset (#3823)
+            h5td.set_("w", np.array([b"cy", b"dan"]))
+            assert not left
+        assert h5td["w"].tolist() == [b"cy", b"dan"]
+        with monkeypatch.context() as patch:
+            left = _garble_next_error(patch, h5py.Group, "__getitem__", _bad_utf8())
+            copy = h5td.clone(newfile=tmp_path / "copy.h5")
+            assert not left
+        assert list(copy["n"].keys()) == ["e"]
+        copy.close()
+        with monkeypatch.context() as patch:
+            left = _garble_next_error(patch, h5py.h5d, "open", _bad_utf8())
+            group = h5td["n"].file
+            assert tensordict_persistent._auto_batch_size_kept(group, [3], 1) is None
+            assert not left
+        h5td.close()
+
+    def test_garbled_error_of_load(self, tmp_path, monkeypatch):
+        # #4116: the first open fails, as in #3678
+        payload = _h5_nested_pickled_and_closed(tmp_path / "x.h5", "a")
+        left = _garble_next_error(monkeypatch, h5py, "File", _bad_utf8())
+        loaded = pickle.loads(payload)
+        assert not left
+        assert (loaded["n", "b"] == 1).all()
+        loaded.close()
 
 
 if __name__ == "__main__":
