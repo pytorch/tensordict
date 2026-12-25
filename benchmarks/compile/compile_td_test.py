@@ -6,7 +6,13 @@ import argparse
 
 import pytest
 import torch
-from tensordict import LazyStackedTensorDict, tensorclass, TensorDict, TypedTensorDict
+from tensordict import (
+    lazy_stack,
+    LazyStackedTensorDict,
+    tensorclass,
+    TensorDict,
+    TypedTensorDict,
+)
 from torch.utils._pytree import tree_map
 
 
@@ -556,6 +562,24 @@ def test_compile_build_and_set_cold(benchmark):
         return (torch.compile(build_and_set, backend="eager", fullgraph=True), x), {}
 
     benchmark.pedantic(lambda func, x: func(x), setup=setup, rounds=10)
+
+
+def update_rows(stack, other):
+    return stack.update_at_(other[1:], slice(1, None))
+
+
+def test_compile_update_rows_cold(benchmark):
+    # as above, for the search of rows that the write would read after changing
+    # them (#4043): n^2 / 2 pairs of rows
+    def stack():
+        return lazy_stack([TensorDict(a=torch.zeros(3)) for _ in range(100)])
+
+    def setup():
+        torch._dynamo.reset()
+        func = torch.compile(update_rows, backend="eager", fullgraph=True)
+        return (func, stack(), stack()), {}
+
+    benchmark.pedantic(lambda func, *stacks: func(*stacks), setup=setup, rounds=3)
 
 
 if __name__ == "__main__":

@@ -18,7 +18,7 @@ import weakref
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import copy, deepcopy
-from itertools import islice, zip_longest
+from itertools import islice, repeat, zip_longest
 from pathlib import Path
 from textwrap import indent
 from typing import (
@@ -1102,17 +1102,64 @@ def _reorders_members(sources, dests) -> bool:
     )
 
 
-def _overwrites_rows(sources, dests) -> bool:
-    """Whether writing ``sources`` to ``dests``, one after another, reads a tensor that an earlier write changed."""
+def _reads_no_written_row(writes, own_keys: bool) -> bool:
+    """Whether one entry of each row shows that no source is a dest of an earlier one of the ``(source, dest)`` writes.
+
+    Dynamo traces each step of a loop: there is one per row here, and one per
+    pair of rows in :func:`_overwrites_rows`. It cannot hash a tensordict, and
+    compiles again if anything that was read changes, such as an ``id()`` or
+    the order of keys. So this reads only what the writes read as well.
+    """
+    if not writes:
+        return True
+    sources, dests = zip(*writes)
+    if {*map(type, [*sources, *dests])} != {TensorDict}:
+        return False
+    keyed, others = (dests, sources) if own_keys else (sources, dests)
+    other = others[0]._tensordict
+    # not next() of a generator: on torch 2.11, that reads the first entry of other
+    for key, value in keyed[0]._tensordict.items():
+        if key in other and type(value) is Tensor:
+            break
+    else:
+        return False
+    tensors = []
+    for rows in (keyed, others):
+        tensors.append([td._tensordict.get(key) for td in rows])
+        if {*map(type, tensors[-1])} != {Tensor}:
+            return False
+    dest_tensors, source_tensors = tensors if own_keys else tensors[::-1]
+    written = set()
+    for source, dest in zip(source_tensors, dest_tensors):
+        if source in written:
+            return False
+        written.add(dest)
+    return True
+
+
+def _overwrites_rows(sources, dests, own_keys: bool | None) -> bool:
+    """Whether writing ``sources`` to ``dests``, one after another, reads a tensor that an earlier write changed.
+
+    ``own_keys`` tells whose keys the write goes through: ``True`` for those of
+    the ``dests``, as in ``update_at_`` with whole rows, ``False`` for those of
+    the ``sources``, and ``None`` if it writes something else than the rows.
+    """
+    writes = [(s, d) for s, d in zip(sources, dests) if s is not d]
+    only_kept = own_keys is not None and _reads_no_written_row(writes, own_keys)
+    if only_kept and len(writes) == len(sources):
+        return False
     is_leaf = _NESTED_TENSORS_AS_LISTS
-    for i, source in enumerate(sources):
-        for dest, written in zip(dests[:i], sources):
-            if source is dest and source is not written:
-                old = dict(dest.items(True, True, is_leaf=is_leaf))
-                for key, new in written.items(True, True, is_leaf=is_leaf):
-                    # an entry that dest lacks is added, and changes no tensor
-                    if old.get(key, new) is not new:
-                        return True
+    # from the last write to the first: the rows that a later step holds
+    later = []
+    for source, dest in zip(sources[::-1], dests[::-1]):
+        if source is not dest and True in list(map(operator.is_, later, repeat(dest))):
+            old = dict(dest.items(True, True, is_leaf=is_leaf))
+            for key, new in source.items(True, True, is_leaf=is_leaf):
+                # an entry that dest lacks is added, and changes no tensor
+                if old.get(key, new) is not new:
+                    return True
+        if source is dest or not only_kept:
+            later.append(source)
     return False
 
 
@@ -2975,12 +3022,20 @@ class LazyStackedTensorDict(TensorDictBase):
             parts.append((member, tuple(member_index), member_positions))
         return _SplitIndex(_GATHER, parts, dim=dim, shape=shape, block=True)
 
-    def _split_value(self, index: IndexType, value, keys_to_update=None):
+    def _split_value(
+        self,
+        index: IndexType,
+        value,
+        keys_to_update=None,
+        *,
+        own_keys: bool | None = None,
+    ):
         """Yield the ``(member, member_index, piece)`` that writing ``value`` at ``index`` writes, as ``member[member_index] = piece``.
 
         ``value`` has the batch dims of the result of ``index``. See
         :meth:`_split_index`. If only the entries of ``keys_to_update`` are
-        written, code that Dynamo traces does not copy the value.
+        written, code that Dynamo traces does not copy the value. For
+        ``own_keys``, see :func:`_overwrites_rows`.
         """
         split = self._split_index(index)
         if (
@@ -3014,7 +3069,11 @@ class LazyStackedTensorDict(TensorDictBase):
             and isinstance(value, LazyStackedTensorDict)
             and value.stack_dim == split.dim
             and _overwrites_rows(
-                value.tensordicts, [self.tensordicts[i] for i, _, _ in split.parts]
+                value.tensordicts,
+                [self.tensordicts[i] for i, _, _ in split.parts],
+                # at an index of the rows, the same for all parts, update_at_
+                # goes through the keys of the value
+                own_keys and all(part is None for _, part, _ in split.parts[:1]),
             )
             and _holds_plain_tensors(value)
         ):
@@ -5084,7 +5143,9 @@ class LazyStackedTensorDict(TensorDictBase):
                     ) from err
             if _td_base._PACKED is not None:
                 _td_base._check_packed_write(self, value, index)
-            for member, member_index, piece in self._split_value(index, value):
+            for member, member_index, piece in self._split_value(
+                index, value, own_keys=False
+            ):
                 if member_index is None:
                     self.tensordicts[member].update(piece, inplace=True)
                 else:
@@ -6402,7 +6463,7 @@ class LazyStackedTensorDict(TensorDictBase):
         # the members of a NonTensorStack take no keys_to_update
         kwargs = {} if keys_to_update is None else {"keys_to_update": keys_to_update}
         for member, member_index, piece in self._split_value(
-            idx, input_dict_or_td, keys_to_update
+            idx, input_dict_or_td, keys_to_update, own_keys=True
         ):
             self.tensordicts[member].update_at_(
                 piece,
