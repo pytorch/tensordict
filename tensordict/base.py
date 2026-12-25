@@ -4157,7 +4157,7 @@ def _has_input(value: Any, path: Sequence[str | int]) -> bool:
         if any(_has_input(member, path) for member in members):
             return True
         # a number as a name also names a member
-        if not path or type(path[0]) is int or not path[0].isdigit():
+        if not path or type(path[0]) is int or not path[0].isdecimal():
             return False
         index = int(path[0])
         return index < len(members) and _has_input(members[index], path[1:])
