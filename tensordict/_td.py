@@ -217,8 +217,8 @@ def _nested_copies(
 
     ``td`` itself if nothing in it reads copies. A tensorclass or a
     ``TypedTensorDict`` is replaced by one that wraps the copy of the tensordict
-    in it (#4117). The copy of a file in one of these isn't written back if
-    ``update_`` has nothing for the file, or if it holds no tensor.
+    in it (#4117). A file in one of these stays as it is if ``update_`` has
+    nothing for it, and its copy isn't written back if it holds no tensor.
     """
     from tensordict._lazy import LazyStackedTensorDict
 
@@ -230,31 +230,33 @@ def _nested_copies(
     opens = wrapped is not td and not (is_file and (in_stack or not is_tensorclass))
     if opens and not written.opens_wrappers:
         return td
-    in_wrapper = written.in_wrapper
-    written.in_wrapper = in_wrapper or opens
-    n_copies = len(written) + written.n_unwritten
-    copies = td
+    outer = written.in_wrapper
+    in_wrapper = outer or opens
     if is_file:
-        copies = wrapped._copy_of_leaves()
-        if not written.in_wrapper or (
-            copies._tensordict
-            and (
-                written.update_input is None
-                or _has_input(written.update_input, written.path)
-            )
+        if (
+            in_wrapper
+            and written.update_input is not None
+            and not _has_input(written.update_input, written.path)
         ):
-            written.append((td, copies))
-        else:
+            return td
+        copies = wrapped._copy_of_leaves()
+        if in_wrapper and not copies._tensordict:
             written.n_unwritten += 1
-    elif is_stack:
-        copies = wrapped._stack_of_copies(written)
-    elif isinstance(wrapped, (TensorDict, _SubTensorDict)):
-        copies = wrapped._tree_of_copies(written)
-    written.in_wrapper = in_wrapper
-    if len(written) + written.n_unwritten == n_copies:
-        return td
-    if is_file and not is_tensorclass:
-        return copies
+        else:
+            written.append((td, copies))
+        if not is_tensorclass:
+            return copies
+    else:
+        copies = td
+        n_copies = len(written) + written.n_unwritten
+        written.in_wrapper = in_wrapper
+        if is_stack:
+            copies = wrapped._stack_of_copies(written)
+        elif isinstance(wrapped, (TensorDict, _SubTensorDict)):
+            copies = wrapped._tree_of_copies(written)
+        written.in_wrapper = outer
+        if len(written) + written.n_unwritten == n_copies:
+            return td
     return _wrap_as(td, copies)
 
 
@@ -3395,7 +3397,11 @@ class TensorDict(TensorDictBase):
         """
         source = {}
         for key, value in self._tensordict.items():
-            if _is_tensor_collection(type(value)) and not _is_non_tensor(type(value)):
+            if isinstance(value, TensorDict):
+                written.path.append(key)
+                value = value._tree_of_copies(written)
+                written.path.pop()
+            elif _is_tensor_collection(type(value)) and not _is_non_tensor(type(value)):
                 written.path.append(key)
                 value = _nested_copies(value, written)
                 written.path.pop()
