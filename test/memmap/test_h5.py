@@ -1689,6 +1689,114 @@ class TestH5Serialization:
         assert set(h5td["a"].keys()) == {"x", "b"}
         h5td.close()
 
+    @pytest.mark.parametrize("entry", ["missing", "group"])
+    @pytest.mark.parametrize("key", [("a", "b"), ("a", "b", "c")])
+    def test_create_nested_lazy_stack(self, tmp_path, entry, key):
+        # #4123: a lazy stack of files created only the first level of the key
+        td = TensorDict(x=torch.zeros(3), batch_size=[3])
+        expected = {"x", "a", ("a", "b"), key}
+        if entry == "group":
+            td["a", "y"] = torch.ones(3)
+            expected.add(("a", "y"))
+        files = [td.to_h5(tmp_path / f"{i}.h5") for i in range(4)]
+        stack = lazy_stack(files[:2], 1)
+        assert stack.create_nested(key) is stack
+        assert set(stack.keys(True)) == expected
+        assert stack[key].batch_size == (3, 2)
+        lazy_stack([lazy_stack(files[2:])]).create_nested(key)
+        for i, file in enumerate(files):
+            file.close()
+            with PersistentTensorDict(
+                filename=tmp_path / f"{i}.h5", mode="r", batch_size=[3]
+            ) as file:
+                assert set(file.keys(True)) == expected
+                if entry == "group":
+                    assert (file["a", "y"] == 1).all()
+
+    @pytest.mark.parametrize("entry", ["group", "tensor", "link", "path"])
+    def test_create_nested_lazy_stack_keeps_entries(self, tmp_path, entry):
+        # #4123: a lazy stack replaces no entry of a file, neither at the key
+        # nor on the path to it
+        if entry == "tensor":
+            td = TensorDict(a=torch.ones(3), batch_size=[3])
+        else:
+            td = TensorDict(a={"b": {"z": torch.ones(3)}}, batch_size=[3])
+        files = [
+            TensorDict(batch_size=[3]).to_h5(tmp_path / "empty.h5"),
+            td.to_h5(tmp_path / "file.h5"),
+        ]
+        if entry == "link":
+            del files[1].file["a/b"]
+            files[1].file["a/b"] = h5py.SoftLink("/nowhere")
+        # h5 reads "/a" from the root of the file
+        key = ("n", "/a") if entry == "path" else ("a", "b")
+        if entry == "tensor":
+            with pytest.raises(RuntimeError, match="in place of a non-tensor"):
+                lazy_stack(files).create_nested(key)
+        else:
+            lazy_stack(files).create_nested(key)
+        for file in files:
+            file.close()
+        with h5py.File(tmp_path / "file.h5", "r") as file:
+            if entry == "link":
+                assert file["a"].get("b", getlink=True).path == "/nowhere"
+            else:
+                assert (file["a" if entry == "tensor" else "a/b/z"][()] == 1).all()
+
+    @pytest.mark.parametrize("view_first", [True, False])
+    def test_create_nested_lazy_stack_view_of_file(self, tmp_path, view_first):
+        # #4123: create_nested on a view of a file can do nothing without an
+        # error, so a lazy stack with such a view must still raise
+        td = TensorDict(x=torch.zeros(3), a=torch.ones(3), batch_size=[3])
+        rows = TensorDict(
+            x=torch.zeros(2, 3),
+            a=NonTensorData("a", batch_size=[2, 3]),
+            batch_size=[2, 3],
+        )
+        file = td.to_h5(tmp_path / "file.h5")
+        rows = rows.to_h5(tmp_path / "rows.h5")
+        members = [rows[0], file] if view_first else [file, rows[0]]
+        for stack in (lazy_stack(members), lazy_stack([lazy_stack(members)])):
+            with pytest.raises(RuntimeError):
+                stack.create_nested(("a", "b"))
+        assert set(file.keys(True)) == set(rows.keys(True)) == {"x", "a"}
+        assert (file["a"] == 1).all()
+        file.close()
+        rows.close()
+
+    @pytest.mark.parametrize("file_first", [True, False])
+    def test_create_nested_lazy_stack_mixed(self, tmp_path, file_first):
+        # #4123: next to a file, a TensorDict keeps the entries on the path
+        td = TensorDict(a=TensorDict(y=torch.ones(3), batch_size=[3]), batch_size=[3])
+        file = td.to_h5(tmp_path / "file.h5")
+        lazy_stack([file, td] if file_first else [td, file]).create_nested(("a", "b"))
+        assert set(td["a"].keys()) == set(file["a"].keys()) == {"y", "b"}
+        file.close()
+
+    def test_create_nested_lazy_stack_locked_file(self, tmp_path):
+        # #4123: a lazy stack with an unlocked member is not locked, but it does
+        # not write into a locked file
+        td = TensorDict(a={"y": torch.ones(3)}, batch_size=[3])
+        file = td.to_h5(tmp_path / "file.h5").lock_()
+        with pytest.raises(RuntimeError, match="Cannot modify locked TensorDict"):
+            lazy_stack([td, file]).create_nested(("a", "b"))
+        assert set(file.keys(True)) == {"a", ("a", "y")}
+        file.close()
+
+    def test_create_nested_lazy_stack_read_only(self, tmp_path):
+        # #4123: a lazy stack of read-only files that have only the first level
+        # of the key did nothing. It raises, as one file does.
+        td = TensorDict(a=TensorDict(y=torch.ones(3), batch_size=[3]), batch_size=[3])
+        td.to_h5(tmp_path / "file.h5").close()
+        with PersistentTensorDict(
+            filename=tmp_path / "file.h5", mode="r", batch_size=[3]
+        ) as file:
+            with pytest.raises(ValueError):
+                lazy_stack([td, file]).create_nested(("a", "b"))
+            assert set(file.keys(True)) == {"a", ("a", "y")}
+        # the members before the file were written
+        assert set(td.keys(True)) == {"a", ("a", "y"), ("a", "b")}
+
     @pytest.mark.parametrize("op", ["del_", "pop", "create_nested", "rename_key_"])
     @pytest.mark.parametrize("source", ["file", "pickle", "clone"])
     def test_replace_group_through_child(self, tmp_path, op, source):
