@@ -3607,6 +3607,23 @@ def test_inplace_methods_nested_wrapper_limits(tmp_path):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize(
+    "layout",
+    [
+        lambda td: _TypedNested._wrap_td(td),
+        lambda td: _TypedNested._wrap_td(_TypedNested._wrap_td(td)),
+        lambda td: _TypedNested._wrap_td(_NestedData._from_tensordict(td)),
+        lambda td: _NestedData._from_tensordict(_TypedNested._wrap_td(td)),
+    ],
+    ids=["typed", "typed-over-typed", "typed-over-tc", "tc-over-typed"],
+)
+def test_inplace_methods_typed_write_nested_file(tmp_path, layout):
+    # #4117: the in-place methods of a TypedTensorDict write to the h5 file
+    # that it holds
+    _check_inplace_methods_write_nested_file(tmp_path, layout)
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_update_keys_to_update_writes_nested_file(tmp_path):
     # #2780: update_ with keys_to_update writes the h5 files that a tensordict
     # holds, as without keys_to_update, also for a key that names a

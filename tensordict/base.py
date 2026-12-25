@@ -9460,9 +9460,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
         Called by the in-place methods when a tensordict that ``self`` holds
         raises ``_NestedReadsCopies``: a lazy stack whose members read
-        copies, or a file. ``TensorDict`` and ``LazyStackedTensorDict``
-        override it. Here the method runs on ``self``, which leaves the
-        copies unchanged.
+        copies, or a file. ``TensorDict``, ``TypedTensorDict`` and
+        ``LazyStackedTensorDict`` override it. Here the method runs on
+        ``self``, which leaves the copies unchanged.
         """
         return method(self, *args, **kwargs)
 
