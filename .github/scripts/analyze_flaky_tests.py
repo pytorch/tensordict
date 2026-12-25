@@ -191,8 +191,8 @@ def collect_test_data(
 ) -> tuple[dict[tuple[str, str], dict], dict]:
     """Download artifacts of recent runs and aggregate the results in their JUnit XML.
 
-    Each file is aggregated at once, because the runner's memory cannot hold
-    the results of 30 runs, about 30 million.
+    Each file is aggregated at once: 30 runs have about 30 million results,
+    more than the runner's memory can hold.
     """
     print(f"Fetching last {num_runs} runs of {workflow_name} on main...")
     runs = list_workflow_runs(repo, workflow_name, "main", num_runs)
@@ -251,7 +251,7 @@ def aggregate_test_stats(
     """
     if stats_map is None:
         stats_map = {}
-    # Equal attempts are one object, which all tests of a file share
+    # All tests of a file with the same outcome share one attempt, to save memory
     attempts: dict[tuple, dict] = {}
 
     for t in tests:
@@ -661,7 +661,6 @@ def main():
         print(f"Processing workflow: {workflow}")
         print("=" * 60)
 
-        # The keys name the workflow, so they do not clash
         stats, run_metadata = collect_test_data(repo, workflow, args.runs)
         test_stats.update(stats)
         all_run_metadata.update(run_metadata)
