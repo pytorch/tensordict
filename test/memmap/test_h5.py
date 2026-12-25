@@ -4000,6 +4000,41 @@ def test_update_lazy_source(tmp_path, monkeypatch, name, keys):
     h5td.close()
 
 
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("name", ["batch0", "batch1", "deep", "rows"])
+def test_update_lazy_source_unlisted(tmp_path, monkeypatch, name):
+    # #4154: the update walks a nested lazy stack that no key lists, also where
+    # the batch size of its parent does not have the stack dim
+    n = TensorDict(y=torch.ones(2, 3, 2), batch_size=[2, 3])
+    source = TensorDict(x=torch.ones(2, 3), n=lazy_stack(n.unbind(0), 0))
+    if name == "batch1":
+        source.batch_size = [2]
+        source["n"] = lazy_stack(n.unbind(1), 1)
+    elif name == "deep":
+        source["n"] = TensorDict(m=source["n"], y=torch.ones(2))
+    elif name == "rows":
+        rows = [TensorDict(x=torch.ones(3), n=lazy_stack(m.unbind(0))) for m in n]
+        source = lazy_stack(rows, 0)
+    expected = source.to_tensordict().zero_()
+    h5td = PersistentTensorDict.from_dict(expected, filename=tmp_path / "file.h5")
+    read = set()
+    read_full = h5td._backend.read_full
+
+    def recorded(node, *args):
+        read.add(node.name)
+        return read_full(node, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(h5td._backend, "read_full", recorded)
+        assert h5td.update_(source, keys_to_update=["absent"]) is h5td
+        assert not read
+        assert h5td.update_(source, keys_to_update=["x"]) is h5td
+        assert read == {"/x"}
+    expected["x"].fill_(1)
+    torch.testing.assert_close(h5td.to_tensordict(), expected)
+    h5td.close()
+
+
 class _TypedXN(TypedTensorDict):
     x: torch.Tensor
     n: TensorDict

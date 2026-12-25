@@ -3387,7 +3387,8 @@ def _copy_of_entries(
     """A ``TensorDict`` of the entries of ``td``, such as a file, that a tensordict of ``sources`` has.
 
     A lazy stack in ``sources`` has the entries of all its members. No other
-    entry of ``td`` is read, nor one that ``names`` leaves out.
+    entry of ``td`` is read. Of the entries that ``names`` leaves out, only the
+    nested tensordicts are kept, without their leaves, which are not read.
     """
     from tensordict._lazy import LazyStackedTensorDict
     from tensordict._td import TensorDict
@@ -3399,17 +3400,24 @@ def _copy_of_entries(
             sources.extend(source.tensordicts)
         else:
             for name in source.keys():
-                if names is None or name in names:
-                    held.setdefault(name, []).append(source)
+                held.setdefault(name, []).append(source)
     copies = {}
     # a file that gets nothing is not accessed: it can be closed
     for name in td.keys() if held else ():
-        if name in held:
-            value = td._get_str(name, NO_DEFAULT)
-            if _is_nested_td(value):
-                nested = [source._get_str(name, NO_DEFAULT) for source in held[name]]
-                value = _copy_of_entries(value, list(filter(_is_nested_td, nested)))
-            copies[name] = value
+        if name not in held:
+            continue
+        copied = names is None or name in names
+        if not copied:
+            # the class of an entry of a file is known without reading the data
+            cls = _unwrap(td).entry_class(name)
+            if not _is_tensor_collection(cls) or _is_non_tensor(cls):
+                continue
+        value = td._get_str(name, NO_DEFAULT)
+        if _is_nested_td(value):
+            nested = [source._get_str(name, NO_DEFAULT) for source in held[name]]
+            nested = list(filter(_is_nested_td, nested))
+            value = _copy_of_entries(value, nested, None if copied else set())
+        copies[name] = value
     return TensorDict._new_unsafe(copies, batch_size=td.batch_size, device=td.device)
 
 
@@ -8504,7 +8512,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         """
         names = None
         if keys_to_update is not None and () not in keys_to_update:
-            # no key leads into a nested tensordict of self here
+            # No key leads into a nested tensordict of self here, but the
+            # update walks the nested tensordicts of the input next to those
+            # of the copies, and splits both where the input is a lazy stack.
             names = {key[0] for key in keys_to_update if len(key) == 1}
         copies = _copy_of_entries(self, [input_dict_or_td], names)
         copies._update_(
