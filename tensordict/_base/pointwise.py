@@ -48,6 +48,7 @@ from tensordict.base import (
 from tensordict.utils import (
     _expand_as_right_by_shape,
     _foreach,
+    _is_non_tensor,
     _is_unbatched,
     _LOCK_ERROR,
     _maybe_correct_neg_dim,
@@ -184,6 +185,21 @@ def _check_stacks_pair(
             )
 
 
+def _meets_another_entry(td: TensorCollection, key: NestedKey) -> bool:
+    """Whether the new entry ``key`` meets one of another kind in ``td``, or no field of a tensorclass: one of them would be lost."""
+    for name in _unravel_key_to_tuple(key):
+        if (
+            not _is_tensor_collection(type(td))
+            or _is_non_tensor(type(td))
+            or (is_tensorclass(td) and name not in td.__expected_keys__)
+        ):
+            return True
+        td = td._get_str(name, None)
+        if td is None:
+            return False
+    return True
+
+
 def _pair_with_default(
     td: TensorDictBase, keys: list, vals: list, other: TensorCollection, default: Any
 ) -> tuple[list, list, list]:
@@ -204,8 +220,16 @@ def _pair_with_default(
         as_dict = dict(zip(keys, vals))
         # without keys, the op continues in _op_without_tensors()
         if 0 < len(keys) < len(new_keys) and isinstance(default, Tensor):
-            if td.is_locked and (_has_lazy_stack(td) or _has_lazy_stack(other)):
-                # the values of a lazy stack can be wrong
+            # still an error where the result can be wrong
+            if td.is_locked and (
+                _has_lazy_stack(td)
+                or _has_lazy_stack(other)
+                or any(
+                    _meets_another_entry(td, key)
+                    for key in new_keys
+                    if key not in as_dict
+                )
+            ):
                 raise RuntimeError(_LOCK_ERROR)
             _check_stacks_pair(td, as_dict, other, new_keys)
         vals = [as_dict.get(key, default) for key in new_keys]

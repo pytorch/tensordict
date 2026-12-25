@@ -703,6 +703,34 @@ class TestPointwiseOps:
             # nothing is added
             assert (td.add(td, default=default) == td * 2).all()
 
+    def test_default_locked_other_kind(self):
+        # #4159: still an error if an entry would be lost, because td has one of
+        # another kind there, or a tensorclass has no such field
+        @tensorclass
+        class Data:
+            c: torch.Tensor
+
+        x = torch.tensor([1.0, 2.0])
+        nested = TensorDict(c=x, batch_size=[2])
+        deeper = TensorDict(d=x, batch_size=[2])
+        for entry, other_entry in [
+            (nested, x),
+            ("text", nested),
+            (None, nested),
+            (Data(c=x, batch_size=[2]), deeper),
+            (TensorDict(c=nested, batch_size=[2]), nested),
+        ]:
+            td = TensorDict(a=x, n=entry, batch_size=[2]).lock_()
+            other = TensorDict(a=x, n=other_entry, batch_size=[2])
+            with pytest.raises(RuntimeError, match="Cannot modify locked TensorDict"):
+                td.add(other, default=torch.tensor(0.0))
+        td = TensorDict(n=Data(c=x, batch_size=[2]), batch_size=[2]).lock_()
+        other = TensorDict(n=nested, r=x, batch_size=[2])
+        result = td.add(other, default=torch.tensor(0.0))
+        assert result["n"].c.equal(2 * x)
+        assert result["r"].equal(x)
+        assert result.is_locked
+
     def test_default_no_tensor_running_sum(self):
         # #4139: a sum that starts from an empty tensordict stayed empty
         x = torch.ones(3, requires_grad=True)
