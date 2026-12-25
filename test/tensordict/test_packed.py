@@ -5885,6 +5885,42 @@ class TestCompile:
         assert graphs[1:] == graphs[1:2] * 3
 
     @_params(
+        {
+            "rows": lambda td, value: td.update_at_(value[1:], slice(1, None)),
+            "one_row": lambda td, value: td.update_at_(value[1], 1),
+            "kept_row": lambda td, value: td.update_at_(
+                lazy_stack([td[0], value[1]]), slice(None)
+            ),
+            "only_a_kept_row": lambda td, value: td.__setitem__(0, td[0]),
+            "stack_of_stacks": lambda td, value: lazy_stack([td]).update_at_(
+                lazy_stack([value[1:]]), (slice(None), slice(1, None))
+            ),
+        }
+    )
+    def test_ordinary_lazy_writes_compile_once(self, op):
+        # The check for an entry reads only what the write reads: neither the order
+        # of the keys of the value, nor a row that keeps its place
+        def write(td, value):
+            op(td, value)
+            return td[1]["a"] + 1
+
+        def make(x, keys, size):
+            rows = [{key: torch.full((2,), x) for key in keys} for _ in range(2)]
+            rows[0]["b"] = torch.zeros(size)
+            return lazy_stack([TensorDict(row) for row in rows])
+
+        Packed(_atoms(1))
+        graphs = CompileCounterWithBackend("eager")
+        compiled = torch.compile(write, backend=graphs, fullgraph=True)
+        for i in range(4):
+            keys = ("ab", "ba")[i % 2]
+            args, copies = (
+                (make(0.0, "ab", 2 + i), make(1.0, keys, 2)) for _ in range(2)
+            )
+            assert compiled(*args).equal(write(*copies))
+        assert graphs.frame_count == 1
+
+    @_params(
         {"zero_": lambda batch: batch.zero_(), "clamp": lambda batch: batch.clamp(0, 1)}
     )
     def test_class_that_checks_its_shapes(self, op):

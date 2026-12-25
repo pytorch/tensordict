@@ -705,6 +705,13 @@ def _leaves_on(td: TensorDictBase, device: torch.device) -> bool:
     return True
 
 
+def _hold_the_same_tensors(td: TensorDictBase, source: TensorDictBase) -> bool:
+    """Whether two ``TensorDict`` have the same keys, with plain tensors or such tensordicts. Traced code reads ``source`` in the order of ``td``, as ``td.update_(source)`` does."""
+    return type(td) is type(source) is _TENSORDICT_TYPE and _pair_dense_leaves(
+        td._tensordict, source._tensordict, [], []
+    )
+
+
 def _pair_dense_leaves(
     dests: dict, sources: dict, vals: list, other_vals: list
 ) -> bool:
@@ -1758,18 +1765,32 @@ def _check_packed_write(
     keys_to_update: Sequence[NestedKey] | None = None,
     resizes: bool = False,
     broadcasts: bool = False,
+    own_keys: bool = False,
 ) -> Any:
     """Raises if a :class:`~tensordict.Packed` entry of ``value`` does not fit the entry of ``td`` that it would be written into, and returns ``value``.
 
     Called before anything is written, and only once such an entry exists. A
     lazy stack does not join the rows of its members, so a dense ``td`` takes a
-    dense copy of it. One nested in ``value`` raises.
+    dense copy of it. One nested in ``value`` raises. For ``own_keys``, see
+    ``_overwrites_rows`` in ``_lazy.py``.
     """
     keys = None
     if is_dynamo_compiling():
         # it would guard on the entries that the write leaves alone
         keys = keys_to_update
         value = _join_packed(value, td)
+        if index is not NO_DEFAULT and keys is None:
+            from tensordict._lazy import _moved_rows
+
+            rows = _moved_rows(_unwrap(td), value, index)
+            if rows is not None and not any(
+                [
+                    not (own_keys and _hold_the_same_tensors(old, new))
+                    and _holds_packed(new)
+                    for old, new in rows
+                ]
+            ):
+                return value
     if _holds_packed(value, keys):
         if not (isinstance(value, dict) or _is_tensor_collection(type(value))):
             value = dict(value)  # another mapping
@@ -9531,7 +9552,11 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         idx = _entry_index(idx)
         if _PACKED is not None:
             input_dict_or_td = _check_packed_write(
-                self, input_dict_or_td, idx, keys_to_update=keys_to_update
+                self,
+                input_dict_or_td,
+                idx,
+                keys_to_update=keys_to_update,
+                own_keys=True,
             )
         return self._update_at_(
             input_dict_or_td,

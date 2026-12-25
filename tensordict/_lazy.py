@@ -1163,6 +1163,49 @@ def _overwrites_rows(sources, dests, own_keys: bool | None) -> bool:
     return False
 
 
+def _moved_rows(td, value, index) -> list[tuple[TensorDictBase, TensorDictBase]] | None:
+    """The ``(member, row)`` pairs of a write of ``value`` at ``index`` of the lazy stack ``td`` if it writes whole rows, else ``None``.
+
+    Without the rows that are written into themselves, which the write does not
+    read. A member that is a lazy stack too can take whole rows at its index.
+    """
+    items = index if type(index) is tuple else (index,)
+    if items and items[-1] is Ellipsis:
+        items = items[:-1]
+    if not (
+        isinstance(td, LazyStackedTensorDict)
+        and is_tensor_collection(value)
+        # a write at another index can take another route, or raises
+        and len(items) <= len(td.batch_size)
+        and all(
+            [
+                type(item) is slice or type(item) is int and -size <= item < size
+                for item, size in zip(items, td.batch_size)
+            ]
+        )
+    ):
+        return None
+    split, value = td._split_index(index), _unwrap(value)
+    pieces = []
+    if split.kind == _MEMBER:
+        pieces = [value]
+    elif isinstance(value, LazyStackedTensorDict) and value.stack_dim == split.dim:
+        pieces = value.tensordicts
+    if len(pieces) != len(split.parts):  # one row can be written into them all
+        return None
+    rows = []
+    for (i, part, _), piece in zip(split.parts, pieces):
+        member, piece = _unwrap(td.tensordicts[i]), _unwrap(piece)
+        if part is not None:
+            below = _moved_rows(member, piece, part)
+            if below is None:
+                return None
+            rows.extend(below)
+        elif member is not piece:
+            rows.append((member, piece))
+    return rows
+
+
 def _holds_plain_tensors(td) -> bool:
     """Whether Dynamo can clone the tensors of ``td`` and keep the types of all entries."""
     td = _unwrap(td)
