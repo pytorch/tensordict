@@ -8651,7 +8651,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         other_val = [source[key] for key in new_keys]
         if not new_keys:
             if (
-                type(keys) is not list  # _KeysWithCopies
+                keys  # an empty tuple without tensors
+                and type(keys) is not list  # _KeysWithCopies
                 and not getattr(_ON_COPIES_CALL, "running", False)
                 # a lazy stack lists its leaves under the index of each member
                 and not _named_leaves(keys.copies).isdisjoint(_named_leaves(source))
