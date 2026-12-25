@@ -10896,11 +10896,12 @@ class TestShadow:
             value.y = torch.zeros(2)
 
     @staticmethod
-    def _batch_size_field(tensor_only=False, name="batch_size", field=(16, 32, 64)):
+    def _batch_size_field(
+        tensor_only=False, name="batch_size", field=(16, 32, 64), cls_name="Run"
+    ):
+        annotations = {"x": torch.Tensor, name: torch.Tensor}
         Run = tensorclass(shadow=True, tensor_only=tensor_only)(
-            type(
-                "Run", (), {"__annotations__": {"x": torch.Tensor, name: torch.Tensor}}
-            )
+            type(cls_name, (), {"__annotations__": annotations})
         )
         return Run(**{"x": torch.zeros(3, 2), name: torch.tensor(field)})
 
@@ -10959,8 +10960,10 @@ class TestShadow:
 
     def test_shadow_batch_size_field_lost_memmap(self, tmp_path):
         # #4138: loading the object writes the equal batch size without a warning
+        # a load finds the class by its name
+        run = self._batch_size_field(cls_name="SavedRun")
         with pytest.warns(UserWarning, match="Give the field another name"):
-            td = TensorDict(run=self._batch_size_field(), batch_size=[3])
+            td = TensorDict(run=run, batch_size=[3])
         td.memmap(tmp_path)
         assert TensorDict.load_memmap(tmp_path)["run"].batch_size == torch.Size([3])
 
