@@ -859,7 +859,11 @@ class _H5Backend(_PersistentBackend):
         # name it last: a value that does not fit the other options leaves no entry
         node = file.create_dataset(None, data=value, **kwargs)
         if key is not None:
-            file[key] = node
+            try:
+                file[key] = node
+            except OSError as err:
+                # create_dataset raises a ValueError for a name that is taken
+                raise ValueError(str(err)) from err
         return node
 
     def _new_dataset(self, file, key, value, kwargs):

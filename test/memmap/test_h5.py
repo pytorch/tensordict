@@ -5429,6 +5429,34 @@ class TestH5Indexing:
         assert not left
         h5td.close()
 
+    @pytest.mark.parametrize(
+        "error", [None, _bad_utf8(), OSError("Hr\x05 ()")], ids=["none", "utf8", "text"]
+    )
+    def test_garbled_error_of_link(self, tmp_path, monkeypatch, error):
+        # #4119: with compression, a value without dims gets its name last. h5py
+        # can garble that error too (#4116)
+        path = tmp_path / "file.h5"
+        with h5py.File(path, "w") as file:
+            file["a"] = 1.0
+            file["dangling"] = h5py.SoftLink("/nowhere")
+        h5td = PersistentTensorDict(filename=path, mode="r+", compression="gzip")
+        for key in ("a", "dangling"):
+            with monkeypatch.context() as patch, warnings.catch_warnings():
+                warnings.filterwarnings("ignore", "Replacing an array", UserWarning)
+                left = []
+                if error is not None:
+                    left = _garble_next_error(patch, h5py.Group, "__setitem__", error)
+                if key == "a":
+                    h5td.set(key, torch.tensor(2.0))
+                else:
+                    # h5py raises for another reason: the link stays
+                    with pytest.raises(ValueError):
+                        h5td.set(key, torch.tensor(2.0))
+                assert not left
+        assert h5td["a"] == 2
+        assert isinstance(h5td.file.get("dangling", getlink=True), h5py.SoftLink)
+        h5td.close()
+
     def test_garbled_error_of_other_calls(self, tmp_path, monkeypatch):
         # #4116: reads of non-tensors, writes of strings, clone, and from_h5
         # raised if h5py garbled an error that they handle
