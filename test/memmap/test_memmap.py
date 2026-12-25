@@ -2053,10 +2053,10 @@ class TestNestedTensor:
         scalars = torch.nested.nested_tensor([torch.tensor(1.0), torch.tensor(2.0)])
         path = tmp_path / "save"
         td = TensorDict(x=x, short=empty, missing=empty, scalars=scalars)
-        td.update({"dtype": empty, "shape": empty}).memmap(path)
+        td.update({"bad_dtype": empty, "bad_shape": empty}).memmap(path)
         metadata = json.loads((path / "meta.json").read_text())
-        metadata["dtype"]["dtype"] = "torch.unknown"
-        metadata["shape"]["shape"] = [2]
+        metadata["bad_dtype"]["dtype"] = "torch.unknown"
+        metadata["bad_shape"]["shape"] = [2]
         (path / "meta.json").write_text(json.dumps(metadata))
         os.remove(path / "x.memmap")
         os.remove(path / "scalars.memmap")
