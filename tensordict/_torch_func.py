@@ -22,6 +22,7 @@ from tensordict.base import (
     _is_leaf_nontensor,
     _is_tensor_collection,
     _TD_HANDLED_FUNCTIONS,
+    _unwrap_params,
     NO_DEFAULT,
     TensorDictBase,
 )
@@ -272,6 +273,12 @@ def _gather(
             names=names,
             device=device,
         )
+    # a lazy stack or a file reads its entries as copies: write each one back
+    write_back = None
+    if type(out) is not TensorDict:
+        source = _unwrap_params(out)
+        if isinstance(source, LazyStackedTensorDict) or source._reads_return_copies:
+            write_back = source.set_
     for key, value in input.items(is_leaf=_is_leaf_nontensor):
         if _is_unbatched(value):
             out._set_str(
@@ -288,6 +295,8 @@ def _gather(
                 # write into the destination stack, as tensors are written into
                 # the destination storage
                 dest.update_(gathered)
+                if write_back is not None:
+                    write_back(key, gathered)
             else:
                 out._set_str(
                     key,
@@ -297,7 +306,9 @@ def _gather(
                     non_blocking=False,
                 )
         else:
-            _gather_tensor(value, out, key)
+            gathered = _gather_tensor(value, out, key)
+            if write_back is not None and isinstance(value, Tensor):
+                write_back(key, gathered)
     return out
 
 

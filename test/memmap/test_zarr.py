@@ -3156,6 +3156,69 @@ class TestZarrWriteOps:
         root = zarr.open_group(str(tmp_path / "s.zarr"), mode="r")
         assert root["a"].compressors
 
+    @pytest.mark.parametrize("locked", [False, True])
+    @pytest.mark.parametrize("kind", ["file", "params", "nested", "stack"])
+    def test_gather_out_file(self, tmp_path, kind, locked):
+        # #4155: a file reads its entries as copies, and the result was written
+        # into the copies only: the file kept its old values
+        def case(tag, offset):
+            return TensorDict(
+                a=torch.arange(3.0) + offset,
+                n=TensorDict(b=torch.arange(3) + offset, batch_size=[3]),
+                s=NonTensorStack(*[f"{tag}{i}" for i in range(3)]),
+                batch_size=[3],
+            )
+
+        td, old = case("new", 0), case("old", 7)
+        if kind == "stack":
+            del td["s"], old["s"]
+            files = [row.to_zarr(tmp_path / f"{i}.zarr") for i, row in enumerate(old)]
+            file = out = lazy_stack(files)
+        else:
+            files = [old.to_zarr(tmp_path / "file.zarr")]
+            file = out = files[0]
+        if kind == "params":
+            out = TensorDictParams(file, no_convert=True)
+        elif kind == "nested":
+            td = TensorDict(a=td["a"], m=td, batch_size=[3])
+            out = TensorDict(a=old["a"], m=file, batch_size=[3])
+        if locked:
+            out.lock_()
+        try:
+            assert torch.gather(td, 0, torch.tensor([2, 0, 1]), out=out) is out
+            if kind == "nested":
+                assert out["a"].tolist() == [2.0, 0.0, 1.0]
+            assert file["a"].tolist() == [2.0, 0.0, 1.0]
+            assert file["n", "b"].tolist() == [2, 0, 1]
+            if kind != "stack":
+                assert file.get("s").tolist() == ["new2", "new0", "new1"]
+        finally:
+            for file in files:
+                file.close()
+
+    def test_gather_out_view_of_file(self, tmp_path):
+        # #4155: a view writes its rows into the file, and nothing else
+        td = TensorDict(a=torch.arange(3.0), batch_size=[3])
+        index = torch.tensor([2, 0, 1])
+        old = TensorDict(a=-torch.ones(5), batch_size=[5])
+        file = old.to_zarr(tmp_path / "file.zarr")
+        try:
+            torch.gather(td, 0, index, out=file[1:4])
+            assert file["a"].tolist() == [-1.0, 2.0, 0.0, 1.0, -1.0]
+            # it raises for another dtype, as a dense out, and writes nothing
+            with pytest.raises(RuntimeError, match="dtype"):
+                torch.gather(td.int(), 0, index, out=file[1:4])
+            assert file["a"].tolist() == [-1.0, 2.0, 0.0, 1.0, -1.0]
+            # a view of a file cannot write different strings: it raises, as in
+            # torch.cat, instead of keeping the old strings next to new tensors
+            file["s"] = NonTensorStack(*"abcde")
+            td["s"] = NonTensorStack(*"xyz")
+            with pytest.raises(RuntimeError, match="Cannot write 's' in place"):
+                torch.gather(td, 0, index, out=file[1:4])
+            assert file.get("s").tolist() == list("abcde")
+        finally:
+            file.close()
+
 
 @pytest.mark.skipif(not _has_zarr, reason="zarr>=3.0 not found.")
 class TestZarrStores:

@@ -13601,6 +13601,125 @@ print("done")
         for key in expected.keys(include_nested=True, leaves_only=True):
             assert torch.equal(result[key], expected[key]), key
 
+    @staticmethod
+    def _gather_out_case(b, s):
+        # integers, a nested tensordict, and strings that follow the integers
+        return TensorDict(
+            a=b.clone(),
+            n=TensorDict(b=b.unsqueeze(-1).repeat(1, 1, 2), batch_size=b.shape),
+            s=NonTensorStack.from_list([[f"{s}{i}" for i in r] for r in b.tolist()]),
+            batch_size=b.shape,
+        )
+
+    @pytest.mark.parametrize("locked", [False, True])
+    @pytest.mark.parametrize("method", ["torch.gather", "td.gather"])
+    @pytest.mark.parametrize(
+        "kind", ["dim0", "dim1", "stack_of_stacks", "typed", "nested", "view"]
+    )
+    def test_gather_out_lazy_stack(self, kind, method, locked):
+        # #4155: a lazy stack reads its tensors as copies, and the result was
+        # written into the copies only: out kept its old tensors
+        class Typed(TypedTensorDict):
+            a: torch.Tensor
+            n: TensorDict
+            s: Any
+
+        def stack(td, dim=0):
+            return lazy_stack([row.clone() for row in td.unbind(dim)], dim)
+
+        td = self._gather_out_case(torch.arange(6).view(2, 3), "new")
+        old = self._gather_out_case(torch.arange(6).view(2, 3) - 9, "old")
+        index = torch.tensor([[2, 0, 1], [1, 1, 0]])
+        if kind == "stack_of_stacks":
+            stacked = lazy_stack([stack(row) for row in old.unbind(0)])
+        elif kind == "view":
+            stacked = stack(torch.cat([old[:1], old]))
+        else:
+            stacked = stack(old, 1 if kind == "dim1" else 0)
+        out = stacked
+        if kind == "typed":
+            out = Typed.from_tensordict(stacked)
+        elif kind == "nested":
+            td = TensorDict(a=td["a"], m=td, batch_size=[2, 3])
+            out = TensorDict(a=old["a"], m=stacked, batch_size=[2, 3])
+        elif kind == "view":
+            out = stacked._get_sub_tensordict(slice(1, None))
+        if locked and kind != "view":
+            out.lock_()
+        members = stacked.tensordicts
+        if kind == "stack_of_stacks":
+            members = [td for member in members for td in member.tensordicts]
+        pointers = [
+            (member["a"].data_ptr(), member["n", "b"].data_ptr()) for member in members
+        ]
+
+        if method == "torch.gather":
+            result = torch.gather(td, 1, index, out=out)
+        else:
+            result = td.gather(1, index, out=out)
+
+        assert result is out
+        expected = td.gather(1, index)
+        for key in expected.keys(True, True, is_leaf=is_leaf_nontensor):
+            assert out.get(key).tolist() == expected.get(key).tolist(), key
+        # the tensors are written into the storage of the members
+        assert pointers == [
+            (member["a"].data_ptr(), member["n", "b"].data_ptr()) for member in members
+        ]
+        if kind == "view":
+            assert stacked[0]["a"].tolist() == [-9, -8, -7]
+
+    def test_gather_out_lazy_stack_shares_members(self):
+        # #4155: each entry is read as a whole before it is written
+        td = self._gather_out_case(torch.arange(6).view(2, 3), "new")
+        index = torch.tensor([[1, 0, 1], [0, 1, 0]])
+        expected = td.gather(0, index)
+        source = lazy_stack([row.clone() for row in td.unbind(0)])
+        rows = td.clone()
+        for input, out in (
+            (source.clone(), None),
+            (source, lazy_stack(source.tensordicts[::-1])),
+            (rows, lazy_stack(list(rows.unbind(0)))),
+        ):
+            out = input if out is None else out
+            assert torch.gather(input, 0, index, out=out) is out
+            for key in expected.keys(True, True, is_leaf=is_leaf_nontensor):
+                assert out.get(key).tolist() == expected.get(key).tolist(), key
+
+    def test_gather_out_lazy_stack_raises(self):
+        # #4155: a lazy out raises as a dense one for another dtype and for a
+        # missing key, and for another batch size, and keeps its values
+        td = TensorDict(a=torch.arange(3.0), batch_size=[3])
+        index = torch.tensor([2, 0, 1])
+
+        def check(error, match, **entries):
+            old = TensorDict(entries, batch_size=[len(next(iter(entries.values())))])
+            out = lazy_stack([row.clone() for row in old.unbind(0)])
+            with pytest.raises(error, match=match):
+                torch.gather(td, 0, index, out=out)
+            assert (out == old).all()
+
+        check(RuntimeError, "dtype", a=torch.full((3,), -1))
+        check(KeyError, '"a" not found', b=-torch.ones(3))
+        with warnings.catch_warnings():
+            # torch resizes the copy that the lazy stack reads, and warns
+            warnings.filterwarnings("ignore", "An output with one or more elements")
+            check(RuntimeError, "batch dimension mismatch", a=-torch.ones(4))
+
+    def test_gather_out_view_of_index(self):
+        # #4155: the entries of a view at an index tensor are copies too, and a
+        # view of a slice still writes straight into its source
+        td = TensorDict(a=torch.arange(3.0), batch_size=[3])
+        source = TensorDict(a=-torch.ones(5), batch_size=[5])
+        out = source._get_sub_tensordict(torch.tensor([4, 0, 2]))
+        torch.gather(td, 0, torch.tensor([2, 0, 1]), out=out)
+        assert source["a"].tolist() == [0.0, -1.0, 1.0, -1.0, 2.0]
+        pointer = source["a"].data_ptr()
+        out = source._get_sub_tensordict(slice(1, 4))
+        torch.gather(td, 0, torch.tensor([2, 0, 1]), out=out)
+        assert source["a"].tolist() == [0.0, 2.0, 0.0, 1.0, 2.0]
+        assert source["a"].data_ptr() == pointer
+
     @pytest.mark.parametrize("inplace", [True, False])
     def test_reshape_inplace(self, inplace):
         td = self._build_nested_td(batch_size=(3, 4))
