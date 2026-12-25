@@ -3751,6 +3751,85 @@ def test_inplace_clamp_tensor_nested_wrapper(tmp_path, layout, method):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize(
+    "layout",
+    [
+        lambda td: td,
+        lambda td: TensorDict(m=td, batch_size=[3]),
+        lambda td: TensorDict(m=_NestedData._from_tensordict(td), batch_size=[3]),
+        lambda td: _TypedNested._wrap_td(td),
+        lambda td: TensorDict(m=_TypedNested._wrap_td(td), batch_size=[3]),
+        lambda td: TensorDict(m=lazy_stack([_NestedData._from_tensordict(td)])),
+    ],
+    ids=["td", "nested", "tensorclass", "typed", "nested-typed", "lazy-tensorclass"],
+)
+def test_update_leaves_out_nested_file(tmp_path, layout):
+    # #4117: update_ neither reads nor writes a nested file for which its input
+    # has nothing: the file can be closed, and a read-only one gives no warning
+    td = TensorDict(x=torch.zeros(3), batch_size=[3])
+    PersistentTensorDict.from_dict(td, filename=tmp_path / "file.h5").close()
+    for mode in ("r", "r+"):
+        file = PersistentTensorDict.from_h5(tmp_path / "file.h5", mode=mode)
+        data = layout(TensorDict(a=torch.zeros(3), n=file, batch_size=[3]))
+        source = data.to_tensordict().apply(lambda x: x * 0 + 5)
+        path = next(key for key in source.keys(True, True) if key[-1] == "a")
+        without = source.exclude((*path[:-1], "n"))
+        empty = source.clone()
+        del empty[(*path[:-1], "n")]["x"]
+        inputs = [without, without * 2, (empty * 3).to_dict()]
+        if data.batch_dims:
+            inputs.append(lazy_stack(list((without * 4).unbind(0))))
+        # an entry for the file writes it
+        if mode == "r":
+            with pytest.warns(FutureWarning, match="leaves the file unchanged"):
+                data.update_(source)
+        else:
+            data.update_(source)
+        assert (file["x"] == (0 if mode == "r" else 5)).all()
+        file.close()
+        for i, value in enumerate(inputs, 1):
+            assert data.update_(value) is data
+            assert (data[path] == 5 * i).all()
+        # a name that data lacks still raises
+        with pytest.raises(KeyError, match="The key zz was not found in the dest"):
+            data.update_({"zz": torch.ones(3)})
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_update_nested_file_input_forms(tmp_path):
+    # #4117: what an input has for a file is found in each of these forms: an
+    # entry that only some members of a lazy stack have, a file, and a number
+    # that names a member of a lazy stack
+    td = TensorDict(x=torch.zeros(3), y=torch.zeros(3), batch_size=[3])
+    files = [
+        PersistentTensorDict.from_dict(td, filename=tmp_path / f"{i}.h5")
+        for i in range(3)
+    ]
+
+    def member(i):
+        return _FileN(n=files[i], batch_size=[3])
+
+    ones = TensorDict(n=TensorDict(x=torch.ones(3), batch_size=[3]), batch_size=[3])
+    data = TensorDict(
+        s=LazyStackedTensorDict(member(0), member(1)), m=member(2), batch_size=[]
+    )
+    # only the second member has the entry
+    data.update_({"s": LazyStackedTensorDict(TensorDict(batch_size=[3]), ones)})
+    assert [file["x"][0].item() for file in files] == [0, 1, 0]
+    data.update_(TensorDict(s=TensorDict({"0": ones})))
+    assert [file["x"][0].item() for file in files] == [1, 1, 0]
+    with TensorDict(m=ones * 3).to_h5(tmp_path / "in.h5") as source:
+        data.update_(source)
+    assert [file["x"][0].item() for file in files] == [1, 1, 3]
+    # under two keys, a file keeps what is written under one of them
+    data = TensorDict(p=files[0], q=files[0], batch_size=[3])
+    data.update_({"p": {"x": torch.full((3,), 7.0)}})
+    assert (files[0]["x"] == 7).all()
+    assert (files[0]["y"] == 0).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_update_keys_to_update_writes_nested_file(tmp_path):
     # #2780: update_ with keys_to_update writes the h5 files that a tensordict
     # holds, as without keys_to_update, also for a key that names a

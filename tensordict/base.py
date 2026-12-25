@@ -4161,9 +4161,20 @@ def _input_parts(values: Sequence) -> list | None:
             parts.extend(members)
         elif any(key.isdigit() for key in value.keys()):
             return None
-        elif any(True for _ in value.keys(True, True, is_leaf=_is_leaf_nontensor)):
+        elif _has_leaf(value):
             parts.append(value)
     return parts
+
+
+def _has_leaf(td: TensorDictBase) -> bool:
+    """Whether ``td`` has a leaf, also one that only some members of a lazy stack hold. Reads no data of a file."""
+    td = _unwrap_params(td)
+    values = td._members_as_lists()
+    if values is None:
+        if not isinstance(td, _TENSORDICT_TYPE):
+            return any(True for _ in td.keys(True, True, is_leaf=_is_leaf_nontensor))
+        values = td.values()
+    return any(not _is_nested_td(value) or _has_leaf(value) for value in values)
 
 
 def _inputs_under(inputs: list | None, key: str) -> list | None:
