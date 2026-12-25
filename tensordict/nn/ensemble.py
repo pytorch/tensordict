@@ -109,9 +109,8 @@ class EnsembleModule(TensorDictModuleBase):
         # What the module registers decides, not the type of the tensor: to_module
         # and torch.func.functional_call register plain tensors as parameters. The
         # reset below can change where a plain tensor is registered.
-        buffers = set(module.buffers())
-        if buffers:
-            buffers.difference_update(module.parameters())
+        params = set(module.parameters())
+        buffers = set(module.buffers()) - params
         params_td = module_td.expand(num_copies).to_tensordict()
 
         self.module = module
@@ -121,18 +120,20 @@ class EnsembleModule(TensorDictModuleBase):
             self.vmapped_forward = _VmappedMethod(self._func_module_call, 0)
 
         self.reset_parameters_recursive(params_td)
-        if buffers:
-            # The stacked tensors are plain tensors, and TensorDictParams makes a
-            # parameter of each plain float tensor: mark the buffers of the module.
-            module_td._fast_apply(
-                lambda orig, x: (
-                    nn.Buffer(x)
-                    if orig in buffers and not isinstance(orig, nn.Parameter)
-                    else x
-                ),
-                params_td,
-                out=params_td,
-            )
+        # The stacked tensors are plain tensors, and TensorDictParams makes a
+        # parameter of each plain float tensor and a buffer of any other: mark
+        # what the module registers, with the requires_grad of its parameters.
+        module_td._fast_apply(
+            lambda orig, x: (
+                nn.Parameter(x, requires_grad=orig.requires_grad)
+                if orig in params
+                else nn.Buffer(x)
+                if orig in buffers and not isinstance(orig, nn.Parameter)
+                else x
+            ),
+            params_td,
+            out=params_td,
+        )
         self.params_td = TensorDictParams(params_td)
 
     def _func_module_call(self, input, params):

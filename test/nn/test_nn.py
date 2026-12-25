@@ -7984,6 +7984,33 @@ class TestEnsembleModule:
         for other in (pickle.loads(pickle.dumps(params)), params.to(torch.double)):
             assert [name for name, _ in other.named_buffers()] == [prefix + "scale"]
 
+    @pytest.mark.skipif(PYTORCH_TEST_FBCODE, reason="vmap now working in fbcode")
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.complex64])
+    def test_parameters_keep_dtype_and_requires_grad(self, dtype):
+        # #4140: bfloat16 and complex parameters became buffers, and frozen
+        # parameters required a gradient in the ensemble.
+        net = nn.Sequential(nn.Linear(2, 2, dtype=dtype), nn.Linear(2, 1, dtype=dtype))
+        net[0].requires_grad_(False)
+        ens = EnsembleModule(TensorDictModule(net, ["x"], ["y"]), num_copies=2)
+        params = ens.params_td
+        assert [name for name, _ in params.named_parameters()] == [
+            "module.0.weight",
+            "module.0.bias",
+            "module.1.weight",
+            "module.1.bias",
+        ]
+        assert not params["module", "0", "weight"].requires_grad
+        assert not params["module", "0", "bias"].requires_grad
+
+        before = params.data.clone()
+        optim = torch.optim.SGD(ens.parameters(), lr=0.1)
+        y = ens(TensorDict(x=torch.ones(3, 2, dtype=dtype), batch_size=[3]))["y"]
+        y.abs().sum().backward()
+        optim.step()
+        assert (params["module", "0"].data == before["module", "0"]).all()
+        weight = params["module", "1", "weight"].data
+        assert (weight != before["module", "1", "weight"]).all()
+
     @pytest.mark.parametrize("requires_grad", [False, True])
     @pytest.mark.parametrize("swap", ["to_module", "functional_call"])
     def test_plain_tensor_parameters(self, swap, requires_grad):
