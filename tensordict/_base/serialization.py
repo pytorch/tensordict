@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import collections
 import concurrent.futures
-import contextlib
 import itertools
 import json
 import os.path
@@ -99,59 +98,66 @@ def _is_saved_tensorclass(prefix: Path) -> bool:
     )
 
 
-def _is_load_dropped(td, path: Path) -> bool:
-    """Whether a load of ``path`` into ``td`` leaves ``td`` as it is: a saved lazy stack only goes into the members of one along the same dim."""
-    from tensordict.base import _has_lazy_stack, _is_nested_td, _unwrap
+def _entry_ids(value) -> set[int]:
+    """The ids of the entries of a tensordict at any depth, where the tensors and non-tensor data are."""
+    from tensordict._lazy import LazyStackedTensorDict
+    from tensordict._td import TensorDict
+    from tensordict.base import _unwrap
 
-    saved = _load_metadata(path)
-    if "shape" in saved:  # a TensorDict
-        return _is_non_tensor(type(td))
-    if "stack_dim" in saved:
-        stack: Any = _unwrap(td)
-        if "data" in saved:  # a NonTensorStack
-            return True
-        if getattr(stack, "stack_dim", None) != saved["stack_dim"]:
-            # the load reaches td if all the saved entries are lazy stacks in it
-            keys = [k for k, v in _load_metadata(path / "0").items() if type(v) is dict]
-            entries = (stack._get_str(key, None) for key in keys)
-            return not keys or not all(
-                _is_nested_td(entry) and _has_lazy_stack(entry) for entry in entries
-            )
-        return all(
-            _is_load_dropped(member, path / str(i))
-            for i, member in enumerate(stack.tensordicts)
-        )
-    if _is_tensorclass(type(td)):
-        if str(type(td)) != saved["_type"]:
-            return True
-    elif "_is_non_tensor" in saved:  # a NonTensorData
-        return True
-    return _is_load_dropped(td, path / "_tensordict")
+    if not _is_non_tensor(type(value)):
+        value = _unwrap(value)
+    if isinstance(value, LazyStackedTensorDict):
+        return set().union(*map(_entry_ids, value.tensordicts))
+    if isinstance(value, TensorDict):
+        return set().union(*map(_entry_ids, value.values()))
+    return {id(value)}
 
 
-def _check_load_memmap_(td, prefix: Any, mode: str | None) -> Any:
-    """Raises if ``td.load_memmap_(prefix)`` would drop the data (#4128). Returns ``prefix``, opened if it is an archive."""
-    for name in ("meta.json", "_tensordict/meta.json"):
-        with contextlib.suppress(OSError), open(f"{prefix}/{name}", "rb") as f:
-            # perf: tells a TensorDict, or a tensorclass of one, without parsing
-            if b'"shape"' in (saved := f.read()):
-                return prefix
-            if b'"stack_dim"' in saved:
+def _check_load_memmap_(td, prefix: Any, *, mode: str | None, **kwargs) -> Any:
+    """Raises if ``td.load_memmap_(prefix)`` would drop entries of a saved lazy stack, and then save ``td`` over it (#4128).
+
+    A stack is loaded into the rows of ``td`` along its dim. They must be
+    tensordicts that ``td`` holds, and not new ones. Returns ``prefix``, opened
+    if it is an archive.
+    """
+    from tensordict._td import TensorDict
+    from tensordict.base import _unwrap
+
+    try:
+        # a tensorclass saves its tensordict in a subdirectory
+        for path in (f"{prefix}", f"{prefix}/_tensordict"):
+            with open(f"{path}/meta.json", "rb") as file:
+                data = file.read()
+            if b'"stack_dim"' in data:
                 break
-    path: Any = Path(prefix)
-    if is_memmap_archive(path):
-        path = prefix = _ArchivePath.root(path, writable=mode == "r+")
-    # a missing file (a KeyError in an archive) is an error of load_memmap(), if any
-    with contextlib.suppress(OSError, KeyError):
-        if _is_tensorclass(type(td)) and _load_metadata(path)["_type"] != str(type(td)):
-            return prefix  # load_memmap_() raises
-        if _is_load_dropped(td, path):
-            raise RuntimeError(
-                f"Cannot load {str(path)!r} into this {type(td).__name__}, which was "
-                "not changed: a saved lazy stack only loads into a lazy stack along "
-                "the same dim, with members of the same classes. "
-                "TensorDict.load_memmap(path) returns the saved data."
-            )
+            if b'"shape"' in data:  # perf: a TensorDict, told without parsing
+                return prefix
+        path = Path(path)
+    except OSError:
+        if not is_memmap_archive(prefix):
+            return prefix  # load_memmap() raises
+        path = prefix = _ArchivePath.root(prefix, writable=mode == "r+")
+        if (path / "_tensordict" / "meta.json").exists():
+            path = path / "_tensordict"
+    metadata = _load_metadata(path)
+    stack_dim = metadata.get("stack_dim")
+    cls = type(td)
+    td = _unwrap(td)
+    if (
+        type(stack_dim) is not int  # another save
+        or "data" in metadata  # a NonTensorStack
+        or getattr(td, "stack_dim", None) == stack_dim
+    ):
+        return prefix
+    # Try the load on a copy, which shares only the tensors
+    copy = td.clone(recurse=False)
+    loaded = TensorDict.load_memmap(path, out=copy, mode=mode, **kwargs)
+    if _entry_ids(loaded) != _entry_ids(copy):
+        raise RuntimeError(
+            f"Cannot load the lazy stack saved in {str(prefix)!r} into this "
+            f"{cls.__name__}, which was not changed: it is not a lazy stack "
+            f"along dim {stack_dim}. TensorDict.load_memmap(path) returns the saved stack."
+        )
     return prefix
 
 
@@ -3131,9 +3137,9 @@ class _Serialization:
 
         Raises:
             RuntimeError: if a lazy stack was saved, and the tensordict is not
-                a lazy stack along the same dim. Neither the tensordict nor
-                the files change. :meth:`~.load_memmap` returns the saved
-                stack.
+                a lazy stack along the same dim (nor are all its entries).
+                Neither the tensordict nor the files change.
+                :meth:`~.load_memmap` returns the saved stack.
 
         Examples:
             >>> import tempfile
@@ -3146,7 +3152,14 @@ class _Serialization:
             ...     print(out is td, list(td.keys()), td["a"])
             True ['a'] MemoryMappedTensor([1., 1., 1.])
         """
-        prefix = _check_load_memmap_(self, prefix, mode)
+        prefix = _check_load_memmap_(
+            self,
+            prefix,
+            device=self.device,
+            robust_key=robust_key,
+            allow_pickle=allow_pickle,
+            mode=mode,
+        )
         is_memmap = self.is_memmap()
         if is_memmap:
             self.unlock_()
