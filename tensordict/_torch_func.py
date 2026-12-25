@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import itertools
+import operator
 import warnings
 from functools import partial
 from typing import Any, Callable, Sequence, Tuple, TypeVar
@@ -24,6 +25,7 @@ from tensordict.base import (
     _is_leaf_nontensor,
     _is_packed,
     _is_tensor_collection,
+    _members_hold_leaf,
     _TD_HANDLED_FUNCTIONS,
     _unwrap_params,
     NO_DEFAULT,
@@ -60,6 +62,7 @@ from torch.utils._pytree import tree_leaves
 TD_HANDLED_FUNCTIONS: dict[Callable, Callable] = _TD_HANDLED_FUNCTIONS
 LAZY_TD_HANDLED_FUNCTIONS: dict[Callable, Callable] = {}
 T = TypeVar("T", bound="TensorDictBase")
+_get_non_tensordict = operator.attrgetter("_non_tensordict")
 
 
 def implements_for_td(torch_function: Callable) -> Callable[[Callable], Callable]:
@@ -727,6 +730,71 @@ def _lazy_stack_result(list_of_tensordicts, dim, clz, is_tc):
     return out
 
 
+def _needs_lazy_stack(items, dim) -> bool:
+    """Return whether only a lazy stack can hold these items.
+
+    A dense one cannot hold a tensorclass, or non-tensor data, next to a
+    tensordict. Not even a lazy one can hold tensors, or items with different
+    devices or numbers of batch dims.
+    """
+    first = items[0]
+    is_tc = _is_tensorclass(type(first))
+    return (
+        any(_is_tensorclass(type(item)) != is_tc for item in items)
+        and all(
+            _is_tensor_collection(type(item))
+            and item.batch_dims == first.batch_dims
+            and item.device == first.device
+            for item in items
+        )
+        and -first.batch_dims - 1 <= dim <= first.batch_dims
+    )
+
+
+def _warn_lost_data(items, is_tc: bool, check_leaves: bool) -> None:
+    """Warn if a stack of the class of the first item cannot give back the data of all items.
+
+    Non-tensor data keeps its payload outside of the keys, where no other class
+    has a place for it, and has no place for the keys of another class. ``None``
+    counts as no data. ``check_leaves`` tells whether an item can hold leaves.
+    """
+    if is_dynamo_compiling():
+        # warnings cannot be traced
+        return
+    if is_tc:
+        lost = False
+        # perf: only non-tensor data has entries in there, and reading .data
+        # takes 20 times as long
+        for payload in filter(None, map(_get_non_tensordict, items)):
+            if payload.get("data") is not None:
+                lost = True
+                break
+        if not lost and check_leaves and type(items[0])._is_non_tensor:
+            lost = _members_hold_leaf([i for i in items if not _pass_through(i)])
+    else:
+        # tensordicts without keys: only a lazy stack can hold something
+        lost = False
+        for item in items:
+            if item._lazy and (
+                getattr(item, "data", item) is not None
+                if _pass_through(item)
+                else _members_hold_leaf([item])
+            ):
+                lost = True
+                break
+    if not lost:
+        return
+    # a stack of different non-tensor data has no .data
+    values = [getattr(i, "data", i) if _pass_through(i) else i for i in items]
+    names = dict.fromkeys(type(value).__name__ for value in values)
+    warnings.warn(
+        "maybe_dense_stack() loses data here, because the items have different "
+        f"classes ({', '.join(names)}). Use lazy_stack() to keep each item as it is.",
+        UserWarning,
+        stacklevel=_user_stacklevel(),
+    )
+
+
 @implements_for_td(torch.stack)
 def _stack(
     list_of_tensordicts: Sequence[TensorDictBase],
@@ -761,9 +829,29 @@ def _stack(
         if packed is not None and len(types) > 1:
             # raises: another item is no Packed entry
             return packed._join(list_of_tensordicts, dim, torch.stack)
+    # Read lazy_legacy
+    _lazy_legacy = lazy_legacy()
+    keep_items = False
     if is_tc:
-        list_of_tensordicts = [tc._tensordict for tc in list_of_tensordicts]
-        all_exact = all(type(td) is TensorDict for td in list_of_tensordicts)
+        # An item that is not a tensorclass has a dict in there, or nothing
+        may_keep_items = maybe_dense_stack and not _lazy_legacy and out is None
+        try:
+            list_of_tensordicts = [tc._tensordict for tc in list_of_tensordicts]
+        except AttributeError:
+            keep_items = may_keep_items and _needs_lazy_stack(list_of_tensordicts, dim)
+            if not keep_items:
+                raise
+        else:
+            all_exact = True
+            # perf: a loop costs less than all()
+            for td in list_of_tensordicts:
+                if type(td) is not TensorDict:
+                    all_exact = False
+                    break
+            if not all_exact and may_keep_items:
+                keep_items = _needs_lazy_stack(list_of_tensordicts_orig, dim)
+                if keep_items:
+                    list_of_tensordicts = list_of_tensordicts_orig
     elif not (all_exact or issubclass(clz, TensorDict) or hasattr(clz, "_wrap_td")):
         clz = TensorDict
 
@@ -774,9 +862,6 @@ def _stack(
         _warn_dim_past_batch_dims("stack")
 
     # check that all tensordict match
-    # Read lazy_legacy
-    _lazy_legacy = lazy_legacy()
-
     if not _lazy_legacy:
         for i, td in enumerate(list_of_tensordicts[1:]):
             if td.batch_size != list_of_tensordicts[0].batch_size:
@@ -800,6 +885,9 @@ def _stack(
                         f"got td[{i + 1}].batch_dims={td.batch_dims} and td[0].batch_dims="
                         f"{list_of_tensordicts[0].batch_dims}"
                     )
+
+    if keep_items:
+        return LazyStackedTensorDict(*list_of_tensordicts, stack_dim=dim)
 
     if out is None:
         # We need to handle tensordicts with exclusive keys and tensordicts with
@@ -826,7 +914,10 @@ def _stack(
             except KeyError:
                 if not _lazy_legacy and not contiguous:
                     if maybe_dense_stack:
-                        return _lazy_stack_result(list_of_tensordicts, dim, clz, is_tc)
+                        out = _lazy_stack_result(list_of_tensordicts, dim, clz, is_tc)
+                        if is_tc:
+                            _warn_lost_data(list_of_tensordicts_orig, is_tc, True)
+                        return out
                     else:
                         raise RuntimeError(
                             "The sets of keys in the tensordicts to stack are exclusive. "
@@ -1052,6 +1143,13 @@ def _stack(
                 else:
                     names = None
 
+            if (
+                not keys
+                and (is_tc or not all_exact)
+                and maybe_dense_stack
+                and not _lazy_legacy
+            ):
+                _warn_lost_data(list_of_tensordicts_orig, is_tc, not all_exact)
             result = clz._new_unsafe(
                 out,
                 batch_size=result_batch_size,

@@ -2067,6 +2067,7 @@ class _Serialization:
                 result, save = _memmap_top_level(
                     self,
                     prefix,
+                    return_early=return_early,
                     copy_existing=copy_existing,
                     executor=executor,
                     futures=futures,
@@ -2421,6 +2422,7 @@ class _Serialization:
                 result, save = _memmap_top_level(
                     self,
                     prefix,
+                    return_early=return_early,
                     copy_existing=copy_existing,
                     executor=executor,
                     futures=futures,

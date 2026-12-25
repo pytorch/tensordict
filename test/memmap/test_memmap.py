@@ -19,6 +19,7 @@ import zipfile
 from contextlib import nullcontext
 from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
@@ -34,6 +35,7 @@ from tensordict import (
 )
 from tensordict._base import serialization as td_serialization
 from tensordict.memmap import _is_writable, MemoryMappedTensor
+from tensordict.nn import TensorDictParams
 from torch import multiprocessing as mp
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
@@ -2610,6 +2612,178 @@ class TestLazyStackMappedElsewhere:
         td.memmap_(tmp_path / "td", robust_key=False)
         assert (tmp_path / "a.memmap").exists()
         assert td.memmap_(tmp_path / "td", robust_key=False) is td
+
+
+@tensorclass
+class _TC4183:
+    a: torch.Tensor
+    b: torch.Tensor
+    s: str = "x"
+
+
+class _Typed4183(TypedTensorDict):
+    a: Any
+    b: Any
+
+
+class TestFailedSaveKeepsOlderSave:
+    # #4183: a save that raises for a tensor mapped to another file wrote the
+    # entries before that tensor, so an older save loaded as a mix of values
+
+    KINDS = ["dense", "nested", "tensorclass", "held", "typed", "typed_tc", "lazy"]
+
+    @staticmethod
+    def _td(kind, value, b=None):
+        """A tensordict filled with ``value``, except for its last tensor ``b``."""
+        a = torch.full((2, 3), value)
+        b = a.clone() if b is None else b
+        td = TensorDict(a=a, b=b, batch_size=[2])
+        if kind == "nested":
+            return TensorDict(a=a, n=TensorDict(m=td), batch_size=[2])
+        if kind == "tensorclass":
+            return _TC4183(a=a, b=b, s=str(value), batch_size=[2])
+        if kind == "held":
+            tc = _TC4183(a=a, b=b, s=str(value), batch_size=[2])
+            return TensorDict(a=a, n=tc, batch_size=[2])
+        if kind == "typed":
+            return _Typed4183.from_tensordict(td)
+        if kind == "typed_tc":
+            tc = _TC4183(a=a, b=b, batch_size=[2])
+            return TensorDict(a=a, n=_Typed4183.from_tensordict(tc))
+        if kind == "lazy":
+            rows = [TensorDict(a=a, b=a.clone()), TensorDict(a=a, b=b)]
+            return TensorDict(a=a, n=lazy_stack(rows))
+        return td
+
+    @staticmethod
+    def _files(path):
+        return {
+            str(file.relative_to(path)): file.read_bytes() if file.is_file() else None
+            for file in Path(path).rglob("*")
+        }
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("method", ["memmap", "memmap_", "save"])
+    @pytest.mark.parametrize("kind", KINDS)
+    def test_older_save(self, tmp_path, kind, method, num_threads):
+        self._td(kind, 0.0).memmap(tmp_path / "td")
+        b = MemoryMappedTensor.from_tensor(torch.ones(2, 3), filename=tmp_path / "b")
+        td = self._td(kind, 1.0, b)
+        before = self._files(tmp_path)
+        for path in ("td", "new"):
+            with pytest.raises(RuntimeError, match="already has a file associated"):
+                getattr(td, method)(tmp_path / path, num_threads=num_threads)
+            assert self._files(tmp_path) == before
+        assert not td.is_memmap()
+        assert not td.is_locked
+        loaded = TensorDict.load_memmap(tmp_path / "td")
+        assert (loaded == 0).all()
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("held", [False, True])
+    @pytest.mark.parametrize("kind", ["view", "params", "params_lazy"])
+    def test_wrapped(self, tmp_path, kind, held, num_threads):
+        # a view of another tensordict saves its source, and a TensorDictParams
+        # the tensordict in it
+        def wrapped(value, b=None):
+            td = self._td("dense" if kind == "params" else "lazy", value, b)
+            if kind == "view":
+                td = td["n"]._get_sub_tensordict(slice(0, 2))
+            else:
+                td = TensorDictParams(td, no_convert="skip")
+            return TensorDict(a=torch.full((2,), value), n=td) if held else td
+
+        wrapped(0.0).memmap(tmp_path / "td")
+        b = MemoryMappedTensor.from_tensor(torch.ones(2, 3), filename=tmp_path / "b")
+        before = self._files(tmp_path)
+        with pytest.raises(RuntimeError, match="already has a file associated"):
+            wrapped(1.0, b).memmap(tmp_path / "td", num_threads=num_threads)
+        assert self._files(tmp_path) == before
+        td = wrapped(1.0).memmap(tmp_path / "new", num_threads=num_threads)
+        td.memmap(tmp_path / "new", num_threads=num_threads)
+        loaded = TensorDict.load_memmap(tmp_path / "new")
+        assert all((leaf == 1).all() for leaf in loaded.values(True, True))
+
+    def test_own_memmap(self, tmp_path):
+        # a subclass that saves in its own way is left to do so
+        class Copied(TensorDict):
+            def _memmap_(self, **kwargs):
+                return super()._memmap_(**{**kwargs, "copy_existing": True})
+
+        a = MemoryMappedTensor.from_tensor(torch.ones(3), filename=tmp_path / "a")
+        td = TensorDict(n=Copied(a=a)).memmap(tmp_path / "td")
+        assert (td["n", "a"] == 1).all()
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("kind", KINDS)
+    def test_saves_again(self, tmp_path, kind, num_threads):
+        # each tensor is mapped to its own file: no error
+        td = self._td(kind, 1.0).memmap_(tmp_path)
+        before = self._files(tmp_path)
+        assert td.memmap_(tmp_path, num_threads=num_threads) is td
+        td.memmap(tmp_path, num_threads=num_threads)
+        assert self._files(tmp_path) == before
+        loaded = TensorDict.load_memmap(tmp_path)
+        assert loaded.memmap_(tmp_path, num_threads=num_threads) is loaded
+        assert (TensorDict.load_memmap(tmp_path) == 1).all()
+
+    @pytest.mark.parametrize("robust_key", [True, None])
+    @pytest.mark.parametrize("key", ["", ".", "a/b", "\u00e9", "%2F"])
+    def test_keys(self, tmp_path, monkeypatch, key, robust_key):
+        monkeypatch.chdir(tmp_path)
+        td = TensorDict({key: torch.zeros(3), "n": {key: {key: torch.zeros(3)}}})
+        td.memmap_("td", robust_key=robust_key)
+        for path in ("td", "./td/", tmp_path / "td"):
+            assert td.memmap_(path, robust_key=robust_key) is td
+        before = self._files(tmp_path)
+        td = TensorDict(a=torch.ones(3), n=td["n"])
+        with pytest.raises(RuntimeError, match="already has a file associated"):
+            td.memmap(tmp_path / "td" / "n", robust_key=robust_key)
+        assert self._files(tmp_path) == before
+
+    def test_copied_tensors(self, tmp_path):
+        # a mapped tensor that is copied still saves
+        self._td("dense", 0.0).memmap(tmp_path / "td")
+        b = MemoryMappedTensor.from_tensor(torch.ones(2, 3), filename=tmp_path / "b")
+        td = self._td("dense", 1.0, b)
+        td.memmap(tmp_path / "td", copy_existing=True)
+        assert (TensorDict.load_memmap(tmp_path / "td") == 1).all()
+        td.memmap_like(tmp_path / "like")
+        td = self._td("dense", 2.0, b.detach().requires_grad_())
+        gc.collect()  # Windows cannot truncate a file that is mapped
+        td.memmap(tmp_path / "td")
+        assert (TensorDict.load_memmap(tmp_path / "td")["b"] == 1).all()
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("method", ["memmap_", "memmap", "save"])
+    def test_tensorclass_without_path(self, tmp_path, method, num_threads):
+        # #4174: the call raises, and the save still loads
+        self._td("tensorclass", 1.0).memmap(tmp_path)
+        before = self._files(tmp_path)
+        tc = _TC4183.load_memmap(tmp_path)
+        with pytest.raises(RuntimeError, match="already has a file associated"):
+            getattr(tc, method)(num_threads=num_threads)
+        assert self._files(tmp_path) == before
+        assert tc.memmap_(tmp_path) is tc
+        assert self._files(tmp_path) == before
+
+    def test_lazy_stack_over_dense(self, tmp_path):
+        # the tensor before the lazy stack was new, and the stack was not
+        dense = TensorDict(a=torch.zeros(2), batch_size=[2])
+        TensorDict(b=torch.zeros(2), n=dense).memmap(tmp_path / "td")
+        rows = [TensorDict(a=torch.tensor(1.0)) for _ in range(2)]
+        td = TensorDict(b=torch.ones(2), n=lazy_stack(rows).memmap_(tmp_path / "n"))
+        with pytest.raises(RuntimeError, match="already has a file associated"):
+            td.memmap(tmp_path / "td")
+        assert (TensorDict.load_memmap(tmp_path / "td") == 0).all()
+
+    def test_return_early(self, tmp_path):
+        # the future raises the error
+        b = MemoryMappedTensor.from_tensor(torch.ones(2, 3), filename=tmp_path / "b")
+        td = self._td("dense", 1.0, b)
+        future = td.memmap(tmp_path / "td", num_threads=2, return_early=True)
+        with pytest.raises(RuntimeError, match="already has a file associated"):
+            future.result()
 
 
 @tensorclass

@@ -124,6 +124,7 @@ from tensordict.utils import (
     _check_is_unflatten,
     _convert_list_to_stack,
     _disable_compile,
+    _encode_key_for_filesystem,
     _erase_cache_first,
     _GENERIC_NESTED_ERR,
     _has_minus_one,
@@ -1489,33 +1490,39 @@ def _refuse_packed_members(tds: Sequence[TensorDictBase]) -> None:
 
 
 def _raise_if_mapped_elsewhere(td, folder: str) -> None:
-    """Raises if ``td`` can't be saved in ``folder``, because a tensor is memory-mapped to a file elsewhere (#4158).
+    """Raises if ``td`` can't be saved in ``folder``, because a tensor is memory-mapped to another file (#4183).
 
-    ``folder`` ends with a separator. The save raises the same error, but after
-    the lazy stack that holds ``td`` has overwritten the ``meta.json`` of an
-    earlier save.
+    ``folder`` is an absolute path that ends with a separator. The save raises
+    the same error, but after it has written the entries before that tensor.
     """
-    td = _unwrap(td)
-    if isinstance(td, LazyStackedTensorDict):
-        values = td.tensordicts
-    elif isinstance(td, TensorDict):
-        values = td._tensordict.values()
+    if type(td)._memmap_ is TensorDict._memmap_:  # also a TensorDictParams
+        for key, value in td.items():
+            if isinstance(value, MemoryMappedTensor):
+                name = _encode_key_for_filesystem(key)
+                filename = f"{folder}{name}.memmap"
+                if (
+                    value._filename != filename
+                    and value._filename is not None
+                    # its data is copied
+                    and not value.requires_grad
+                    # another spelling of the same path is rare, and slower to compare
+                    and Path(value._filename).absolute() != Path(filename)
+                ):
+                    MemoryMappedTensor.from_tensor(value, filename=filename)
+            elif _is_tensor_collection(type(value)):
+                name = _encode_key_for_filesystem(key)
+                _raise_if_mapped_elsewhere(value, f"{folder}{name}{os.sep}")
+    elif _is_tensorclass(type(td)):
+        _raise_if_mapped_elsewhere(td._tensordict, f"{folder}_tensordict{os.sep}")
+    elif type(td)._wrapped_attr is not None:  # a TypedTensorDict
+        _raise_if_mapped_elsewhere(getattr(td, type(td)._wrapped_attr), folder)
     elif _is_packed(type(td)):
-        values = (td.rows,)
-    else:
-        return
-    for value in values:
-        if _is_tensor_collection(type(value)):
-            _raise_if_mapped_elsewhere(value, folder)
-        elif (
-            isinstance(value, MemoryMappedTensor)
-            and value._filename is not None
-            and not value.requires_grad
-            and not str(value._filename).startswith(folder)
-            # a relative path, or another spelling of the same one
-            and Path(folder) not in Path(value._filename).absolute().parents
-        ):
-            MemoryMappedTensor.from_tensor(value, filename=f"{folder}_")
+        _raise_if_mapped_elsewhere(td.rows, f"{folder}rows{os.sep}")
+    elif isinstance(td, LazyStackedTensorDict):
+        for i, member in enumerate(td.tensordicts):
+            _raise_if_mapped_elsewhere(member, f"{folder}{i}{os.sep}")
+    elif isinstance(td, (_SubTensorDict, _CustomOpTensorDict)):  # a view
+        _raise_if_mapped_elsewhere(td._source, f"{folder}_source{os.sep}")
 
 
 def _raise_if_loaded_from_dense(td, root: Path) -> None:
@@ -5708,11 +5715,6 @@ class LazyStackedTensorDict(TensorDictBase):
                         f.write(json_str)
 
             if executor is None:
-                # with robust_key=False, a key can name a file outside of prefix
-                if robust_key and not (copy_existing or like):
-                    root = os.path.join(prefix.absolute(), "")
-                    for i, td in enumerate(self.tensordicts):
-                        _raise_if_mapped_elsewhere(td, f"{root}{i}{os.sep}")
                 save_metadata()
             else:
                 futures.append(executor.submit(save_metadata))

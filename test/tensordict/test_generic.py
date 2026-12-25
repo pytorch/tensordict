@@ -6765,6 +6765,186 @@ print("done")
         assert out[0] is td0
         assert out[1] is td2
 
+    @pytest.mark.parametrize("batch_size", [[], [2]])
+    @pytest.mark.parametrize("where", ["root", "nested", "field"])
+    @pytest.mark.parametrize("other", ["data", "text", "None"])
+    def test_maybe_dense_stack_tensordict_and_other(self, other, where, batch_size):
+        # #4179: a tensordict next to a tensorclass or non-tensor data raised an
+        # AttributeError. It gives a lazy stack.
+        class Data(TensorClass):
+            x: torch.Tensor
+
+        class Holder(TensorClass):
+            n: Any
+
+        x = torch.ones(*batch_size, 3)
+        td = TensorDict(x=x, batch_size=batch_size)
+        other = {
+            "data": Data(x=x, batch_size=batch_size),
+            "text": NonTensorData("text", batch_size=batch_size),
+            "None": NonTensorData(None, batch_size=batch_size),
+        }[other]
+        wrap = {
+            "root": lambda item: item,
+            "nested": lambda item: TensorDict(n=item, batch_size=batch_size),
+            "field": lambda item: Holder(n=item, batch_size=batch_size),
+        }[where]
+        for items in ([td, other], [other, td], [td, td, other]):
+            samples = [wrap(item) for item in items]
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                out = TensorDict.maybe_dense_stack(samples)
+                if where == "nested":
+                    collated = torch.utils.data.default_collate(samples)
+                    assert type(collated.get("n")) is LazyStackedTensorDict
+            stack = out if where == "root" else out.get("n")
+            assert type(stack) is LazyStackedTensorDict
+            assert stack.batch_size == (len(items), *batch_size)
+            for item, expected in zip(stack.unbind(0), items):
+                assert type(item) is type(expected)
+                if is_non_tensor(item):
+                    assert item.data == expected.data
+                else:
+                    assert_allclose_td(item, expected)
+
+    def test_maybe_dense_stack_on_tensorclass(self):
+        # #4179: called on a tensorclass, it raised an AttributeError, too. A
+        # Data around both items would raise for repr(), [0], and unbind().
+        class Data(TensorClass):
+            x: torch.Tensor
+
+        data, td = Data(x=torch.ones(3)), TensorDict(x=torch.zeros(3))
+        for items in ([data, td], [td, data]):
+            out = Data.maybe_dense_stack(items)
+            assert type(out) is LazyStackedTensorDict
+            assert [type(item) for item in out.unbind(0)] == [type(i) for i in items]
+        # only tensordicts: still a Data, dense or lazy
+        for other in (td, TensorDict(x=torch.zeros(4))):
+            out = Data.maybe_dense_stack([td, other])
+            assert type(out) is Data
+            assert [type(item) for item in out.unbind(0)] == [Data, Data]
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_maybe_dense_stack_warns_lost_data(self, nested):
+        # #4179: next to a tensorclass, a string was lost without a warning, or
+        # the tensorclass could not be read. The stack stays as it was.
+        class Data(TensorClass):
+            x: torch.Tensor = None
+
+        def stack(items, func=TensorDict.maybe_dense_stack):
+            if nested:
+                items = [
+                    TensorDict(n=item, batch_size=item.batch_size) for item in items
+                ]
+            with warnings.catch_warnings(record=True) as record:
+                warnings.simplefilter("always")
+                out = func(items)
+            assert all(w.filename == __file__ for w in record)
+            assert all(w.category is UserWarning for w in record)
+            return out.get("n") if nested else out, [str(w.message) for w in record]
+
+        data, empty = Data(x=torch.ones(3)), Data()
+        text, none = NonTensorData("text"), NonTensorData(None)
+        empty_td = TensorDict(batch_size=[2])
+        x = torch.ones(2)
+        # a lazy stack whose members share no key, so that keys() is empty
+        no_key = lazy_stack([TensorDict(a=x), TensorDict(b=x)])
+        for items, names in (
+            ([data, text], "Data, str"),
+            ([data, data, text], "Data, str"),
+            ([data, none, text], "Data, NoneType, str"),
+            ([data, MetaData(1)], "Data, int"),
+            ([empty, text], "Data, str"),
+            ([text, data], "str, Data"),
+            ([text, empty], "str, Data"),
+            ([none, data], "NoneType, Data"),
+            ([empty_td, NonTensorStack("a", "b")], "TensorDict, NonTensorStack"),
+            ([empty_td, no_key], "TensorDict, LazyStackedTensorDict"),
+        ):
+            out, messages = stack(items)
+            assert type(out) is type(items[0])
+            assert len(messages) == 1
+            assert f"({names})" in messages[0]
+            assert "lazy_stack()" in messages[0]
+            # lazy_stack() keeps each item, as the warning says
+            out, messages = stack(items, lazy_stack)
+            assert not messages
+            assert [type(item) for item in out.unbind(0)] == [type(i) for i in items]
+        # the string is lost, but the entry keeps its fields
+        out, _ = stack([data, text])
+        assert out[1].x is None
+        out.x = torch.zeros(2, 3)
+        assert (out[0].x == 0).all()
+
+        # nothing is lost, or reading the other item raises
+        class Sub(Data):
+            y: torch.Tensor = None
+
+        for items in (
+            [data, none],
+            [none, empty],
+            [data, empty],
+            [data, Sub(x=data.x)],
+            [data, Sub(x=data.x, y=data.x)],
+            [Sub(x=data.x, y=data.x), data],
+            [text, none, MetaData("b")],
+            [empty_td, NonTensorStack(None, None)],
+            [empty_td, lazy_stack([TensorDict(), TensorDict()])],
+            [no_key, no_key],
+            [TensorDict(x=torch.ones(2), batch_size=[2]), NonTensorStack("a", "b")],
+        ):
+            assert not stack(items)[1]
+
+    @pytest.mark.parametrize("call", ["collate", "default_collate", "loader", "expand"])
+    def test_maybe_dense_stack_warns_lost_data_callers(self, call):
+        # #4179: the warning points at the line that calls the library.
+        class Data(TensorClass):
+            x: torch.Tensor
+
+        samples = [
+            TensorDict(n=Data(x=torch.ones(1, 3), batch_size=[1]), batch_size=[1]),
+            TensorDict(n=NonTensorData("text", batch_size=[1]), batch_size=[1]),
+        ]
+        func = {
+            "collate": lambda: tensordict.collate(samples),
+            "default_collate": lambda: torch.utils.data.default_collate(samples),
+            "loader": lambda: next(
+                iter(torch.utils.data.DataLoader(samples, batch_size=2))  # noqa: TOR401
+            ),
+            "expand": lambda: lazy_stack(samples).expand(2, 1),
+        }[call]
+        with pytest.warns(UserWarning, match=r"\(Data, str\)") as record:
+            out = func()
+        assert type(out.get("n")) is Data
+        assert [w.filename for w in record] == [__file__]
+
+    def test_maybe_dense_stack_different_classes_unchanged(self):
+        # #4179: these calls do what they did before, without a warning.
+        class Data(TensorClass):
+            x: torch.Tensor = None
+
+            def twice(self):
+                return self.x * 2
+
+        class Sub(Data):
+            y: torch.Tensor = None
+
+        x = torch.ones(3)
+        for items in ([Data(x=x), Sub(x=x, y=x)], [Sub(x=x, y=x), Data(x=x)]):
+            out = TensorDict.maybe_dense_stack([TensorDict(n=item) for item in items])
+            assert type(out["n"]) is type(items[0])
+            assert (out["n"].twice() == 2).all()
+            out["n"].x = torch.zeros(2, 3)
+            assert (out["n", "x"] == 0).all()
+        # torch.stack refuses a tensorclass next to a tensordict
+        with pytest.raises(AttributeError):
+            torch.stack([TensorDict(n=Data(x=x)), TensorDict(n=TensorDict(x=x))])
+        # different numbers of batch dims
+        with pytest.raises(AttributeError):
+            TensorDict.maybe_dense_stack(
+                [Data(x=x), TensorDict(x=x[None], batch_size=[1])]
+            )
+
     def test_module_level_save_load_memmap(self, tmp_path):
         td = TensorDict(a=torch.zeros(3), b={"c": torch.ones(3, 2)}, batch_size=[3])
         tensordict.save(td, tmp_path / "saved")

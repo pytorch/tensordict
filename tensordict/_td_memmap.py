@@ -98,11 +98,26 @@ class _TopLevelSave:
             self.inplace_futures[id(td)] = (td, futures)
 
 
-def _memmap_top_level(td, prefix, **kwargs):
+def _memmap_top_level(td, prefix, *, return_early: bool = False, **kwargs):
     """Calls ``td._memmap_`` for a top-level save, and returns its result and its save.
 
     Pass the save to :func:`_complete_save` once the files are written.
     """
+    if (
+        prefix is not None
+        and not (kwargs["copy_existing"] or kwargs["like"])
+        # with robust_key=False, a key can name a file outside of prefix
+        and (kwargs["robust_key"] or kwargs["robust_key"] is None)
+        # the future raises the error
+        and not return_early
+    ):
+        from tensordict._lazy import _raise_if_mapped_elsewhere
+
+        # #4183: before a file of an earlier save changes
+        folder = str(prefix.absolute())
+        if not folder.endswith(os.sep):  # it does at the root
+            folder += os.sep
+        _raise_if_mapped_elsewhere(td, folder)
     track_inplace = bool(kwargs.get("inplace")) and kwargs.get("executor") is not None
     save = (
         _TopLevelSave(track_inplace=track_inplace)
