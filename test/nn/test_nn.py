@@ -8113,6 +8113,36 @@ class TestEnsembleModule:
         trained = [p for p in ens.params_td.parameters() if p.requires_grad]
         assert len(trained) == 2
 
+    @pytest.mark.skipif(PYTORCH_TEST_FBCODE, reason="vmap now working in fbcode")
+    @pytest.mark.parametrize("kind", ["parameter", "buffer"])
+    def test_other_dtypes_frozen_by_subclass(self, kind):
+        # #4140: an entry that a subclass freezes in its reset stays frozen, while
+        # the other bfloat16 parameters train
+        def freeze(x):
+            if kind == "buffer":
+                return nn.Buffer(x)
+            return nn.Parameter(x, requires_grad=False)
+
+        class Prior(EnsembleModule):
+            def reset_parameters_recursive(self, parameters=None):
+                result = super().reset_parameters_recursive(parameters)
+                if parameters.ndim:
+                    for key in (("module", "0", "weight"), ("module", "0", "bias")):
+                        parameters[key] = freeze(parameters[key])
+                return result
+
+        dtype = torch.bfloat16
+        net = nn.Sequential(nn.Linear(2, 3, dtype=dtype), nn.Linear(3, 1, dtype=dtype))
+        ens = Prior(TensorDictModule(net, ["x"], ["y"]), num_copies=2)
+        params = ens.params_td
+        before = params.data.clone()
+        optim = torch.optim.SGD(ens.parameters(), lr=1.0)
+        data = TensorDict(x=torch.ones(5, 2, dtype=dtype), batch_size=[5])
+        ens(data)["y"].sum().backward()
+        optim.step()
+        assert (params["module", "0"] == before["module", "0"]).all()
+        assert (params["module", "1", "bias"] != before["module", "1", "bias"]).all()
+
     def test_same_parameters_and_buffers_as_module(self):
         # #4013: also in the same order, which the state of an optimizer relies on
         net = nn.Sequential(nn.Linear(2, 3), nn.BatchNorm1d(3), nn.Linear(3, 1))

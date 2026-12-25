@@ -131,10 +131,11 @@ class EnsembleModule(TensorDictModuleBase):
             # The stacked tensors are plain tensors, and TensorDictParams makes a
             # parameter of each plain float16, float32, and float64 tensor, and a
             # buffer of each other one: mark the other parameters and the buffers.
+            # A parameter that a subclass marked itself in the reset stays as it is.
             module_td._fast_apply(
                 lambda orig, x: (
                     nn.Parameter(x)
-                    if orig in params
+                    if orig in params and not isinstance(x, (nn.Parameter, nn.Buffer))
                     else nn.Buffer(x)
                     if orig in buffers and not isinstance(orig, nn.Parameter)
                     else x
