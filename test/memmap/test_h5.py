@@ -3,6 +3,7 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 import argparse
+import enum
 import itertools
 import json
 import operator
@@ -53,6 +54,19 @@ except ImportError:
 
 def _keep_batch(batch):
     return batch
+
+
+class _Split(str, enum.Enum):
+    TRAIN = "train"
+    TEST = "test"
+
+
+class _LyingStr(str):
+    def __str__(self):
+        return "lie"
+
+    def encode(self, *args, **kwargs):
+        return b"lie"
 
 
 class _MetaList(list):
@@ -1547,6 +1561,87 @@ class TestH5Serialization:
         with pytest.raises(error):
             getattr(h5td, write)(key, NonTensorStack(*map(cls, value)))
         assert h5td.get(key).tolist() == ["x", "y"]
+        h5td.close()
+
+    # #4132: h5py cannot store most subclasses of str. The write raised, and
+    # over a list it had deleted the old entry
+    @pytest.mark.parametrize(
+        "write",
+        [
+            lambda td, value: td.__setitem__("k", value),
+            lambda td, value: td.set("k", value),
+            lambda td, value: td.set_("k", value),
+            lambda td, value: td.update({"k": value}),
+            lambda td, value: td.update({"k": value}, inplace=True),
+        ],
+        ids=["setitem", "set", "set_", "update", "update_inplace"],
+    )
+    @pytest.mark.parametrize(
+        "old", [["ann", "bob"], [b"ann", b"bob"], [1, 2]], ids=["str", "bytes", "int"]
+    )
+    @pytest.mark.parametrize(
+        "value, text",
+        [
+            (np.str_("cy"), "cy"),
+            (_Split.TRAIN, "train"),
+            (_LyingStr("cy"), "cy"),
+            ([_Split.TRAIN, _Split.TRAIN], "train"),
+            (MetaData(np.str_("cy")), "cy"),
+            ([_Split.TRAIN, _Split.TEST], ["train", "test"]),
+            ([_LyingStr("cy"), "di"], ["cy", "di"]),
+            ([["cy", "di"], ["ed", np.str_("flo")]], [["cy", "di"], ["ed", "flo"]]),
+        ],
+        ids=repr,
+    )
+    def test_h5_set_str_subclass(self, tmp_path, value, text, old, write):
+        files = []
+        for i, new in enumerate((value, text)):
+            path = tmp_path / f"{i}.h5"
+            h5td = PersistentTensorDict(filename=path, mode="w", batch_size=[2])
+            h5td.set("k", NonTensorStack(*old))
+            write(h5td, new)
+            h5td.close()
+            with h5py.File(path, "r") as f:
+                node = f["k"]
+                attrs = {name: np.array(v).tolist() for name, v in node.attrs.items()}
+                files.append((node.dtype, node.asstr()[()], attrs))
+        # the same file as with a plain str
+        assert files[0][0] == files[1][0]
+        assert np.array(files[0][1]).tolist() == np.array(files[1][1]).tolist() == text
+        assert files[0][2] == files[1][2] != {}
+
+    # #4132: these raised too, without a loss
+    @pytest.mark.parametrize("value", [np.str_("cy"), _LyingStr("cy")], ids=repr)
+    def test_h5_save_str_subclass(self, tmp_path, value):
+        g = TensorDict(k=[value, "di"], batch_size=[2])
+        td = TensorDict(x=torch.zeros(2), k=value, g=g)
+        for i, save in enumerate((TensorDict.to_h5, PersistentTensorDict.from_dict)):
+            h5td = save(td, tmp_path / f"{i}.h5")
+            h5td.setdefault("new", value)
+            assert h5td["k"] == h5td["new"] == b"cy"
+            assert h5td["g", "k"] == ["cy", "di"]
+            h5td.close()
+
+    # #4132: a string that h5 cannot hold raises as a plain str does
+    @pytest.mark.parametrize("write", ["set", "set_"])
+    @pytest.mark.parametrize(
+        "value, error",
+        [
+            (_LyingStr("a\0"), ValueError),
+            ([np.str_("a"), np.str_("b\0")], ValueError),
+            (_LyingStr("\udcff"), UnicodeEncodeError),
+            (["a", _LyingStr("\udcff")], UnicodeEncodeError),
+        ],
+        ids=ascii,
+    )
+    def test_h5_set_unstorable_str_subclass(self, tmp_path, value, error, write):
+        h5td = PersistentTensorDict(
+            filename=tmp_path / "file.h5", mode="w", batch_size=[2]
+        )
+        h5td.set("k", NonTensorStack("x", "y"))
+        with pytest.raises(error):
+            getattr(h5td, write)("k", value)
+        assert h5td.get("k").tolist() == ["x", "y"]
         h5td.close()
 
     # #4090: HDF5 ends a path at its first NUL character, so these writes

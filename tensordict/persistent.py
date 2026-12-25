@@ -358,6 +358,16 @@ def _all_of_type(values, ndim, *types) -> bool:
     return all(_all_of_type(value, ndim - 1, *types) for value in values)
 
 
+def _plain_strings(values, ndim):
+    """The ``ndim``-deep nested list ``values``, with the text of a ``str`` subclass as a plain ``str``."""
+    if isinstance(values, str):
+        # not str(values): an enum member and other classes give another text
+        return str.__str__(values)
+    if ndim:
+        return [_plain_strings(value, ndim - 1) for value in values]
+    return values
+
+
 def _is_utf8(string) -> bool:
     """Whether UTF-8 can hold ``string``: it cannot hold a lone surrogate, such as U+DCFF."""
     try:
@@ -980,7 +990,8 @@ class _H5Backend(_PersistentBackend):
 
     def encode_non_tensor(self, value):
         if isinstance(value, str):
-            return value
+            # #4132: h5py cannot store a subclass, such as np.str_
+            return _plain_strings(value, 0)
         import h5py
 
         out = np.array(value)
@@ -1011,6 +1022,9 @@ class _H5Backend(_PersistentBackend):
                 values = np.array(values, dtype=object).ravel().tolist()
                 array = self._add_lengths(array, values)
         else:
+            strings = _plain_strings(values, len(shape))
+            if _all_of_type(strings, len(shape), str):
+                return self.encode_non_tensor_stack(strings, shape)
             raise TypeError(
                 "Cannot write a NonTensorStack to h5 unless its elements are all "
                 "str, bytes, bool, int or float, of a single type. Use zarr, or a "
