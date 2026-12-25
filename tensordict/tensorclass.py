@@ -7489,21 +7489,23 @@ class NonTensorDataBase(TensorClass):
         _non_tensordict = self.__dict__["_non_tensordict"]
         data = _non_tensordict.get("data", NO_DEFAULT)
         if data is NO_DEFAULT:
-            if isinstance(_tensordict, LazyStackedTensorDict):
+            if not isinstance(_tensordict, LazyStackedTensorDict):
+                _non_tensordict["data"] = _read_data(_tensordict)
+            elif not is_compiling():
                 try:
-                    data_inner = _read_data(_tensordict)
+                    value = _read_data(_tensordict)
                 except Exception:
                     # The values do not stack, e.g. tensors of different shapes.
                     # Raising would also stop the read of the other entries of a
                     # batch that holds them.
-                    data_inner = _read_data(_tensordict, by_member=True)
-            else:
-                data_inner = _read_data(_tensordict)
+                    value = _read_data(_tensordict, by_member=True)
+                _non_tensordict["data"] = value
+            # else: no value, because a graph cannot undo a torch.stack that
+            # fails, and would compile again for each batch of dicts
             # _tensordict can belong to the caller, who keeps the entry
             others = _tensordict.empty()
             _set_other_fields(type(self), others, _tensordict)
             object.__setattr__(self, "_tensordict", others)
-            _non_tensordict["data"] = data_inner
 
     @classmethod
     def _patch_operators(cls):
