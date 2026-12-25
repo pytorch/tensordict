@@ -4361,7 +4361,7 @@ class LazyStackedTensorDict(TensorDictBase):
                 stays = _is_non_tensor(type(td)) or (
                     td._reads_return_copies and _has_lazy_stack(td)
                 )
-            members.append(td if stays else _nested_copies(td, written))
+            members.append(td if stays else _nested_copies(td, written, in_stack=True))
         return self._new_lazy_unsafe(*members, stack_dim=self.stack_dim)
 
     # Override: applies fn to each member in place, which is faster than

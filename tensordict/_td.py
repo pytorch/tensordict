@@ -209,7 +209,9 @@ def _nested_members_hold_leaf(td: TensorDict) -> bool:
     return False
 
 
-def _nested_copies(td: TensorDictBase, written: _Written) -> TensorDictBase:
+def _nested_copies(
+    td: TensorDictBase, written: _Written, *, in_stack: bool = False
+) -> TensorDictBase:
     """What replaces ``td``, a nested tensordict or a member of a lazy stack, in the tree of ``_tree_of_copies``.
 
     ``td`` itself if nothing in it reads copies. A tensorclass or a
@@ -219,19 +221,19 @@ def _nested_copies(td: TensorDictBase, written: _Written) -> TensorDictBase:
     from tensordict._lazy import LazyStackedTensorDict
 
     wrapped = _unwrap(td)
-    is_tensorclass = _is_tensorclass(type(td))
     is_stack = isinstance(wrapped, LazyStackedTensorDict)
     is_file = wrapped._reads_return_copies and not is_stack
     if (
         wrapped is not td
         and not written.opens_wrappers
-        and (is_tensorclass or not is_file)
+        # but not a stack member or a TypedTensorDict that wraps a file itself
+        and not (is_file and (in_stack or not _is_tensorclass(type(td))))
     ):
         return td
     if is_file:
         copies = wrapped._copy_of_leaves()
         written.append((td, copies))
-        return _wrap_as(td, copies) if is_tensorclass else copies
+        return _wrap_as(td, copies) if _is_tensorclass(type(td)) else copies
     copies = td
     n_written = len(written)
     if is_stack:

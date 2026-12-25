@@ -3742,6 +3742,12 @@ def test_inplace_clamp_tensor_nested_wrapper(tmp_path, layout, method):
     data = layout(file)
     assert getattr(data, method)(w) is data
     torch.testing.assert_close(file["x"], expected)
+    # a locked stack of tensorclasses over a file reads the file again
+    data = LazyStackedTensorDict(_FileX._from_tensordict(file)).lock_()
+    for bound in (data["x"] + 1, data["x"] - 1):
+        data + 1
+        getattr(data, method)(bound)
+        torch.testing.assert_close((data * 1)["x"], data["x"])
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
