@@ -2463,6 +2463,14 @@ class TestLoadMemmapInplaceStack:
         assert td.load_memmap_(path) is td
         assert (td == 1).all()
 
+    def test_stack_loads_into_nested_stacks(self, tmp_path):
+        # The members of the entry are loaded: this worked before #4128
+        saved = [TensorDict(n=member) for member in _stack_4128().tensordicts]
+        LazyStackedTensorDict(*saved).memmap(tmp_path)
+        td = TensorDict(n=_stack_4128(value=0.0), batch_size=[2])
+        td.load_memmap_(tmp_path)
+        assert (td == 1).all()
+
     @pytest.mark.parametrize("sizes", [(3, 3), (3, 4)])
     def test_nested_stack_loads(self, sizes, tmp_path):
         # An entry of td is replaced by the saved stack: this worked before #4128

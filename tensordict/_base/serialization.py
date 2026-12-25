@@ -101,18 +101,25 @@ def _is_saved_tensorclass(prefix: Path) -> bool:
 
 def _is_load_dropped(td, path: Path) -> bool:
     """Whether a load of ``path`` into ``td`` leaves ``td`` as it is: a saved lazy stack only goes into the members of one along the same dim."""
-    from tensordict.base import _unwrap
+    from tensordict.base import _has_lazy_stack, _is_nested_td, _unwrap
 
     saved = _load_metadata(path)
     if "shape" in saved:  # a TensorDict
         return False
     if "stack_dim" in saved:
-        td = _unwrap(td)
-        if "data" in saved or getattr(td, "stack_dim", None) != saved["stack_dim"]:
-            return True  # "data" is that of a NonTensorStack
+        stack: Any = _unwrap(td)
+        if "data" in saved:  # a NonTensorStack
+            return True
+        if getattr(stack, "stack_dim", None) != saved["stack_dim"]:
+            # the load reaches td if all the saved entries are lazy stacks in it
+            keys = [k for k, v in _load_metadata(path / "0").items() if type(v) is dict]
+            entries = (stack._get_str(key, None) for key in keys)
+            return not keys or not all(
+                _is_nested_td(entry) and _has_lazy_stack(entry) for entry in entries
+            )
         return all(
             _is_load_dropped(member, path / str(i))
-            for i, member in enumerate(td.tensordicts)
+            for i, member in enumerate(stack.tensordicts)
         )
     if _is_tensorclass(type(td)):
         if str(type(td)) != saved["_type"]:
@@ -122,7 +129,7 @@ def _is_load_dropped(td, path: Path) -> bool:
     return _is_load_dropped(td, path / "_tensordict")
 
 
-def _check_load_memmap_(td, prefix: str | Path, mode: str | None) -> str | Path:
+def _check_load_memmap_(td, prefix: Any, mode: str | None) -> Any:
     """Raises if ``td.load_memmap_(prefix)`` would drop the data (#4128). Returns ``prefix``, opened if it is an archive."""
     for name in ("meta.json", "_tensordict/meta.json"):
         with contextlib.suppress(OSError), open(f"{prefix}/{name}", "rb") as f:
@@ -131,7 +138,7 @@ def _check_load_memmap_(td, prefix: str | Path, mode: str | None) -> str | Path:
                 return prefix
             if b'"stack_dim"' in saved:
                 break
-    path = Path(prefix)
+    path: Any = Path(prefix)
     if is_memmap_archive(path):
         path = prefix = _ArchivePath.root(path, writable=mode == "r+")
     with contextlib.suppress(OSError):  # load_memmap() raises if a file is missing
