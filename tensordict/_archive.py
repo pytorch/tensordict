@@ -35,7 +35,11 @@ from pathlib import Path, PurePosixPath
 
 import numpy as np
 import torch
-from tensordict.memmap import _raise_if_jagged, MemoryMappedTensor
+from tensordict.memmap import (
+    _nested_shape,
+    _raise_if_jagged,
+    MemoryMappedTensor,
+)
 from tensordict.utils import (
     _is_tensorclass,
     _is_unbatched,
@@ -724,17 +728,15 @@ class _ArchiveReader:
         nested-tensor view is returned, mirroring
         :meth:`~tensordict.MemoryMappedTensor.from_filename`.
         """
-        if (
-            isinstance(shape, torch.Tensor)
-            and name not in self.entries
-            and not shape.prod(-1).any()
-        ):
-            # a nested tensor without values has no entry (#4134)
-            return torch._nested_view_from_buffer(
-                torch.empty(0, dtype=dtype, device="cpu"),
-                shape,
-                *torch._nested_compute_contiguous_strides_offsets(shape),
-            )
+        if isinstance(shape, torch.Tensor):
+            shape = _nested_shape(shape)
+            if name not in self.entries and not shape.prod(-1).any():
+                # a nested tensor without values has no entry (#4134)
+                return torch._nested_view_from_buffer(
+                    torch.empty(0, dtype=dtype, device="cpu"),
+                    shape,
+                    *torch._nested_compute_contiguous_strides_offsets(shape),
+                )
         flat = self.flat_view(name, dtype)
         if isinstance(shape, torch.Tensor):
             if self.writable:

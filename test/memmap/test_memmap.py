@@ -2071,6 +2071,13 @@ class TestNestedTensor:
         file.write_bytes(b"12")
         td = TensorDict().memmap_(tmp_path / "td")
         nt = torch.nested.nested_tensor([], dtype=torch.int16)
+        # narrow keeps the columns of the shape: (0, 1)
+        narrow = torch.nested.nested_tensor([torch.ones(2)], dtype=torch.int16)
+        narrow = narrow.narrow(0, 0, 0)
+        for name in ("narrow", "narrow.tdz"):
+            TensorDict(x=narrow).memmap(tmp_path / name)
+            loaded = TensorDict.load_memmap(tmp_path / name)["x"]
+            self._check_no_values(loaded, [], type(loaded))
         for tensor in (
             td.make_memmap("x", **kwargs),
             TensorDict.load_memmap(tmp_path / "td")["x"],

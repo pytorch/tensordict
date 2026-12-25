@@ -526,7 +526,7 @@ class MemoryMappedTensor(torch.Tensor):
                 offsets_strides = torch._nested_compute_contiguous_strides_offsets(
                     shape
                 )
-                if copy_data:
+                if copy_data and shape_numel:
                     result.untyped_storage().copy_(input.untyped_storage())
                 result = torch._nested_view_from_buffer(
                     result,
