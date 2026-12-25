@@ -2462,16 +2462,21 @@ class TestLoadStackIntoOut:
             ("length", "Cannot load 3 stacked tensordicts"),
             ("batch size", "batch size"),
             ("non-tensor", "a NonTensorStack is only loaded"),
+            ("fields", r"_TC4128 has no fields \['c'\]"),
         ],
     )
     def test_load_memmap_stack_that_does_not_fit(self, case, match, tmp_path):
-        # #4128: these loads returned, and out silently kept its values
+        # #4128: these loads returned, and out silently kept its values (into a
+        # tensorclass, only load_memmap did)
         saved = _stack_4128(
             1.0, {"ragged": (3, 4), "length": (3,) * 3}.get(case, (3, 3))
         )
         out = _out_4128("dense")
         if case == "keys":
             saved.tensordicts[1]["c"] = torch.ones(())
+        elif case == "fields":
+            saved["c"] = torch.ones(2)
+            out = _out_4128("tensorclass")
         elif case == "batch size":
             out = TensorDict(a=torch.zeros(2, 4), batch_size=[2, 4])
         elif case == "non-tensor":
@@ -2564,6 +2569,95 @@ class TestLoadStackIntoOut:
         for td in (out, TensorDict.load_memmap(tmp_path)):
             for member, n in zip(td["n"].unbind(0), sizes):
                 assert member.a.tolist() == [1] * n
+
+    @pytest.mark.parametrize("lazy", [True, False])
+    def test_load_memmap_tensorclass_into_stack_of_tensorclass(self, lazy, tmp_path):
+        # #4128: the instance that a load returns held out itself, whose members
+        # are instances too: indexing it raised. A dense save did so before
+        td = _stack_4128(1.0) if lazy else _stack_4128(1.0).contiguous()
+        _TC4128._from_tensordict(td).memmap(tmp_path)
+        out = LazyStackedTensorDict(*_out_4128("tensorclass").unbind(0))
+        result = TensorDict.load_memmap(tmp_path, out=out)
+        for stack in (out, result):
+            assert [type(member) for member in stack] == [_TC4128] * 2
+            assert (stack[1].a == 1).all() and (stack[1].nested["b"] == 1).all()
+        assert type(result) is _TC4128
+        assert (result == result.clone()).all()
+        assert "_TC4128" in repr(result)
+
+    def test_load_memmap_undeclared_key_into_stack_of_tensorclass(self, tmp_path):
+        # The members of out can't hold "c", so the load returns the saved stack,
+        # which can be indexed: this worked before #4128
+        saved = _stack_4128(1.0)
+        saved["c"] = torch.ones(2)
+        saved.memmap(tmp_path)
+        out = LazyStackedTensorDict(*_out_4128("tensorclass").unbind(0))
+        result = TensorDict.load_memmap(tmp_path, out=out)
+        assert (result[torch.tensor([1, 0])] == saved).all()
+        out = _TC4128._from_tensordict(_stack_4128(0.0))
+        with pytest.raises(ValueError, match="Cannot load a saved LazyStacked"):
+            out.load_memmap_(tmp_path)
+
+    def test_load_memmap_stack_of_stacks_of_tensorclass(self, tmp_path):
+        # #4128: the members of out that are loaded in place stay the same objects
+        LazyStackedTensorDict(_stack_4128(1.0), _stack_4128(2.0)).memmap(tmp_path)
+        inner = [
+            LazyStackedTensorDict(*_out_4128("tensorclass").unbind(0), stack_dim_name=n)
+            for n in "xx"
+        ]
+        members = [member for stack in inner for member in stack.tensordicts]
+        out = LazyStackedTensorDict(*inner)
+        assert TensorDict.load_memmap(tmp_path, out=out) is out
+        assert all(x is y for x, y in zip(out.tensordicts, inner))
+        loaded = [member for stack in inner for member in stack.tensordicts]
+        assert all(x is y for x, y in zip(loaded, members))
+        assert [member.a[0].item() for member in members] == [1, 1, 2, 2]
+        assert out.names == [None, "x"]
+
+    def test_load_memmap_locked_nested_tensorclass(self, tmp_path):
+        # #4128: a locked nested instance is replaced in out, not changed: a
+        # locked tensordict may hold it too
+        saved = _TC4128._from_tensordict(_stack_4128(1.0))
+        TensorDict(n=saved, batch_size=[2]).memmap(tmp_path)
+        nested = _out_4128("tensorclass")
+        held = TensorDict(n=nested, batch_size=[2]).lock_()
+        out = TensorDict(n=nested, batch_size=[2])
+        assert TensorDict.load_memmap(tmp_path, out=out) is out
+        assert type(out["n"]) is _TC4128
+        assert (out["n"].a == 1).all()
+        assert held["n"] is nested and nested.is_locked
+        assert (nested.a == 0).all()
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_load_memmap_stack_into_h5(self, nested, tmp_path):
+        # #4128: an entry that a file can't store raises before any is written
+        pytest.importorskip("h5py")
+        out = h5 = _out_4128("dense").to_h5(tmp_path / "td.h5")
+        saved = _stack_4128(1.0)
+        # an h5 file can't replace a tensor by a tensordict in one step
+        saved["old"] = TensorDict(c=torch.ones(2), batch_size=[2])
+        bad = saved.clone()
+        for member in bad.tensordicts:
+            member.set_non_tensor("z", {"k": {1, 2}})
+        if nested:
+            out = TensorDict(n=h5, x=torch.zeros(2), batch_size=[2])
+            saved, bad = (
+                LazyStackedTensorDict(
+                    *[TensorDict(x=torch.ones(()), n=member) for member in td.unbind(0)]
+                )
+                for td in (saved, bad)
+            )
+        saved.memmap(tmp_path / "saved")
+        bad.memmap(tmp_path / "bad")
+        before = out.to_tensordict()
+        with pytest.raises(ValueError, match="Cannot store numpy object arrays"):
+            out.load_memmap_(tmp_path / "bad", allow_pickle=True)
+        assert set(out.keys(True)) == set(before.keys(True))
+        assert (out == before).all()
+        out.load_memmap_(tmp_path / "saved")
+        assert set(h5.keys(True, True)) == {"a", ("nested", "b"), ("old", "c")}
+        assert (out.to_tensordict() == 1).all()
+        h5.close()
 
 
 if __name__ == "__main__":
