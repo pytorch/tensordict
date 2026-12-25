@@ -322,6 +322,11 @@ _NO_BATCH_DIMS = (
     "line up with the batch dims. Use segment_reduce() for one value per element, or "
     "work on the rows."
 )
+_RESIZED = (
+    "The counts of a Packed entry add up to {}, and its rows have the batch size {}: an "
+    "operation in place changed the number of rows. Build a new entry instead, "
+    "Packed(rows, counts=counts)."
+)
 # Compiled code hands these three to a GPU, which takes at most 254 characters
 _OTHER_COUNTS = (
     "The elements of the two Packed entries have different numbers of rows, so their "
@@ -567,6 +572,15 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
         )
         return out
 
+    def _checked_segments(self) -> _Segments:
+        """The counts. Raises if an operation in place on the rows changed their number."""
+        segments = self._segments
+        if not is_compiling():
+            size = base._unwrap(self.rows).batch_size
+            if not size or size[0] != segments.n:
+                raise RuntimeError(_RESIZED.format(segments.n, list(size)))
+        return segments
+
     @property
     def rows(self) -> T:
         """The rows of all the elements, one after the other, with the batch size ``[n, ...]``.
@@ -582,7 +596,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
         It is a copy. To change the number of rows of an element, build a new
         entry.
         """
-        return self._segments.counts.clone()
+        return self._checked_segments().counts.clone()
 
     @property
     def offsets(self) -> Tensor:
@@ -590,12 +604,12 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
 
         If no element is empty, ``offsets[1:] - 1`` holds the last row of each one.
         """
-        return self._segments.offsets.clone()
+        return self._checked_segments().offsets.clone()
 
     @property
     def batch_index(self) -> Tensor:
         """The element of each row, as an index into the flattened batch, as a copy."""
-        return self._segments.index.clone()
+        return self._checked_segments().index.clone()
 
     def per_row(self, x: Tensor) -> Tensor:
         """Gives each row the value of its element: ``[*batch, ...]`` to ``[n, ...]``.
@@ -622,7 +636,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             tensor([10., 20., 20., 20.])
         """
         _check_tensor(x, "one value per element")
-        segments = self._segments
+        segments = self._checked_segments()
         ndim = len(segments.shape)
         if x.shape[:ndim] != segments.shape:
             raise ValueError(
@@ -675,7 +689,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
         if reduce not in ("sum", "mean", "max", "min"):
             raise ValueError(f"reduce must be sum, mean, max or min, got {reduce!r}.")
         _check_tensor(x, "one value per row, such as a field of the rows")
-        segments = self._segments
+        segments = self._checked_segments()
         if x.shape[:1] != (segments.n,):
             raise ValueError(
                 f"Expected {segments.n} rows, got a tensor of shape {list(x.shape)}."
@@ -758,7 +772,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
                 f"Expected one row per row of the entry, {entry._segments.n}, got an "
                 f"index of shape {list(index.shape)}."
             )
-        first = entry.per_row(self._segments.starts)
+        first = entry.per_row(self._checked_segments().starts)
         return index + first.reshape(-1, *[1] * (index.ndim - 1))
 
     def __getattr__(self, name):
@@ -805,7 +819,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
 
     def _moved(self, fn: Callable[[Tensor], Tensor]) -> tuple[Tensor, slice | None]:
         """What ``fn`` makes of a tensor of the numbers of the elements, and the elements that it is a view of, if they follow one another."""
-        n, device = self._batch_size.numel(), self._segments.counts.device
+        n, device = self._batch_size.numel(), self._checked_segments().counts.device
         whole = torch.arange(n, device=device).reshape(self._batch_size)
         ids = fn(whole)
         # an index with gaps, as that of transpose(), fails with backend="aot_eager"
@@ -841,7 +855,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
     def _index_tensordict(
         self, index, new_batch_size=None, names=None, list_index=None
     ):
-        names, whole = self._get_names_idx(index), self._segments.counts
+        names, whole = self._get_names_idx(index), self._checked_segments().counts
         counts = whole[index]
         run = _run_of(counts, whole)
         if run is None:
@@ -857,7 +871,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
 
     def _parts(self, fn: Callable[[Tensor], tuple], dim: int, names) -> list[Packed]:
         """The pieces that ``fn`` gives of a tensor along ``dim``: views of the rows along the first dim."""
-        segments = self._segments
+        segments = self._checked_segments()
         whole = segments.counts
         counts = fn(whole)
         if dim != 0 or is_compiling():
@@ -915,14 +929,18 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
                 )
         ndim = first.batch_dims + (op is torch.stack)
         dim = _maybe_correct_neg_dim(dim, None, ndim)
+        parts = [item._segments for item in items]
         rows = torch.cat([item.rows for item in items], 0)
+        n = rows.batch_size[0]
+        if not is_compiling() and sum([part.n for part in parts]) != n:
+            for item in items:
+                item._checked_segments()  # raises for one of them
         if op is torch.stack and not is_compiling():
             # torch.cat keeps the first UnbatchedTensor, and torch.stack says so
             for key, value in _td_method(rows, "items")(True, True):
                 if _is_unbatched(value):
                     values = [_td_method(item.rows, "get")(key) for item in items]
                     type(value)._stack_non_tensor(values)
-        n, parts = rows.batch_size[0], [item._segments for item in items]
         names = first._maybe_names()
         if op is torch.stack and names is not None:
             same = all(item._maybe_names() == names for item in items)
@@ -1132,7 +1150,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
                 "Two Packed entries pair up if their batch sizes are the same, got "
                 f"{list(self._batch_size)} and {list(other._batch_size)}. Expand one first."
             )
-        if other._segments is self._segments:
+        if other._checked_segments() is self._checked_segments():
             return
         if is_compiling():  # see _parse_counts
             same = other._segments.counts == self._segments.counts
@@ -1201,7 +1219,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
 
     def _at_index(self, index, value: Packed) -> tuple[Tensor, Packed]:
         """The counts at ``index``, and ``value`` expanded to them: raises if it has others."""
-        counts = self._segments.counts[index]
+        counts = self._checked_segments().counts[index]
         if value._batch_size != counts.shape:
             try:
                 value = value.expand(counts.shape)
@@ -1234,7 +1252,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
 
     def _row_numbers(self, index, counts: Tensor, n: int | None) -> slice | Tensor:
         """The index of the rows of the elements at ``index``, which have these counts and ``n`` rows."""
-        run = _run_of(counts, self._segments.counts)
+        run = _run_of(counts, self._checked_segments().counts)
         if run is not None:
             return self._rows_of(run)
         if n is None:
@@ -1387,7 +1405,8 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
 
     # Override: records the counts, which are not an entry, as a file can hold them.
     def _reduce_get_metadata(self):
-        return {**super()._reduce_get_metadata(), "counts": self._segments.tolist()}
+        counts = self._checked_segments().tolist()
+        return {**super()._reduce_get_metadata(), "counts": counts}
 
     # Override: reads the counts from the metadata.
     @classmethod
@@ -1416,7 +1435,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
 
     # Override: writes the rows as a nested tensordict, and the counts beside them.
     def _memmap_(self, *, prefix, inplace, existsok, **kwargs):
-        rows_prefix = None
+        rows_prefix, segments = None, self._checked_segments()
         if prefix is not None:
             rows_prefix = Path(prefix) / "rows"
             if rows_prefix.is_symlink():
@@ -1425,7 +1444,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             prefix=rows_prefix, inplace=inplace, existsok=existsok, **kwargs
         )
         out = self if inplace else self._with_rows(rows)
-        out._segments, out._device = self._segments.to("cpu"), torch.device("cpu")
+        out._segments, out._device = segments.to("cpu"), torch.device("cpu")
         out._is_memmap, out._is_shared, out._is_locked = True, False, True
         out._memmap_prefix = prefix
         if inplace:
@@ -1454,9 +1473,9 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
         # the rows are read into those of ``out`` only if their number is the same,
         # in the files too: a save that stopped half-way can leave another one there
         old_rows = None
-        if out is not None and out._segments.n == int(counts.sum()):
+        if out is not None and out.rows.batch_size[:1] == (int(counts.sum()),):
             saved = TensorDict.load_memmap(prefix / "rows", device="meta", **kwargs)
-            if saved.batch_size[0] == out._segments.n:
+            if saved.batch_size[:1] == out.rows.batch_size[:1]:
                 old_rows = out.rows
         rows = TensorDict.load_memmap(
             prefix / "rows", device=device, out=old_rows, **kwargs

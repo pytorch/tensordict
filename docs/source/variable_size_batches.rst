@@ -455,7 +455,8 @@ Limits of packed entries
 - A write cannot change the number of rows of a sample. Replace the whole
   entry, as in :ref:`packed-entries`. An operation on the rows with
   ``inplace=True`` that changes their number, such as ``gather``, leaves the
-  counts as they are, and nothing notices.
+  counts as they are. The next selection, join, or write at an index then
+  raises, except in compiled code, where nothing notices.
 - Arithmetic on the batch acts on every field of the rows, atom numbers
   included.
 - A slice that skips samples, such as ``batch[::2]`` or ``batch[:, 0]``, copies

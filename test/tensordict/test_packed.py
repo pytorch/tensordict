@@ -5218,6 +5218,50 @@ class TestPytree:
 
 
 class TestRows:
+    @_params(
+        {
+            "gather": lambda rows: rows.gather(0, torch.tensor([0, 1]), inplace=True),
+            "repeat": lambda rows: rows.repeat_interleave(2, dim=0, inplace=True),
+            "pad": lambda rows: tensordict.pad(rows, [0, 2], inplace=True),
+            "update": lambda rows: rows.update(
+                TensorDict(x=torch.ones(4), batch_size=[4]), update_batch_size=True
+            ),
+            "batch_size": lambda rows: setattr(rows, "batch_size", []),
+        }
+    )
+    def test_change_of_their_number(self, op):
+        rows = TensorDict(x=torch.arange(6.0), batch_size=[6])
+        want = TensorDict(a=Packed(rows, counts=[1, 2, 3]), batch_size=[3])
+        batch = want.clone()
+        op(batch["a"].rows)
+        assert "Packed" in repr(batch)
+        for use in (
+            lambda: batch[1:],
+            lambda: batch[[2, 0]],
+            lambda: batch["a"].counts,
+            lambda: batch["a"].per_row(torch.ones(3)),
+            lambda: batch["a"].segment_reduce(torch.ones(6)),
+            lambda: batch.permute(0).flip(0),
+            lambda: batch.split(1),
+            lambda: want + batch,
+            lambda: (batch * 2)[0],
+            lambda: batch.memmap(),
+            lambda: batch.update_(want),
+            lambda: batch.__setitem__(0, want[0]),
+            lambda: batch.__setitem__(0, 0),
+        ):
+            with pytest.raises(RuntimeError, match="changed the number of rows"):
+                use()
+        for join in (torch.stack, torch.cat):
+            with pytest.raises((RuntimeError, IndexError)):
+                join([want, batch])
+        # assigning the rows, or the entry, repairs it
+        batch["a", "rows"] = rows.clone()
+        assert tensordict.assert_close(batch, want)
+        op(batch["a"].rows)
+        batch["a"] = want["a"]
+        assert tensordict.assert_close(batch, want)
+
     """Rows that hold more than tensors."""
 
     COUNTS = (2, 0, 3, 4)
