@@ -113,15 +113,14 @@ class EnsembleModule(TensorDictModuleBase):
         if buffers:
             buffers.difference_update(module.parameters())
         # The trainable parameters that TensorDictParams would make buffers, by their
-        # dtype. A module can override parameters(), so call the method of nn.Module.
-        names = {
-            name
-            for name, param in nn.Module.named_parameters(
-                module, remove_duplicate=False
-            )
+        # dtype. A parameter that the module registers only as a buffer stays a buffer.
+        keys = {
+            key
+            for key, param in module_td.items(True, True)
             if isinstance(param, nn.Parameter)
             and param.requires_grad
             and param.dtype not in (torch.float, torch.double, torch.half)
+            and param not in buffers
         }
         params_td = module_td.expand(num_copies).to_tensordict()
 
@@ -144,7 +143,7 @@ class EnsembleModule(TensorDictModuleBase):
                 params_td,
                 out=params_td,
             )
-        if names:
+        if keys:
             # The reset of a subclass has the last word: it can delete entries, lock
             # them, or replace them, for example with a frozen parameter. nn.Parameter
             # rejects a memory-mapped tensor, but not the plain tensor of its detach().
@@ -152,7 +151,7 @@ class EnsembleModule(TensorDictModuleBase):
                 params_td._fast_apply(
                     lambda key, x: (
                         nn.Parameter(x.detach())
-                        if (key if isinstance(key, str) else ".".join(key)) in names
+                        if key in keys
                         and isinstance(x, torch.Tensor)
                         and not isinstance(x, (nn.Parameter, nn.Buffer))
                         and (x.is_floating_point() or x.is_complex())

@@ -8164,6 +8164,32 @@ class TestEnsembleModule:
         names = [name for name, _ in params.named_parameters()]
         assert names == ["module.weight", "module.bias"]
 
+    @pytest.mark.parametrize("dtype", [torch.float, torch.bfloat16])
+    def test_module_overrides_named_modules(self, dtype):
+        # #4140: an override without the argument remove_duplicate of nn.Module
+        class Module(TensorDictModule):
+            def named_modules(self, memo=None, prefix=""):
+                return super().named_modules(memo, prefix)
+
+            def named_buffers(self, prefix="", recurse=True):
+                return iter(())
+
+        module = Module(nn.Linear(2, 3, dtype=dtype), ["x"], ["y"])
+        params = EnsembleModule(module, num_copies=2).params_td
+        names = [name for name, _ in params.named_parameters()]
+        assert names == ["module.weight", "module.bias"]
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.cfloat])
+    def test_other_dtypes_parameter_as_buffer(self, dtype):
+        # #4140: a parameter that the module registers as a buffer stays a buffer
+        net = nn.Linear(2, 3, dtype=dtype)
+        net.register_buffer("scale", nn.Parameter(torch.ones(3, dtype=dtype)))
+        module = TensorDictModule(net, ["x"], ["y"])
+        params = EnsembleModule(module, num_copies=2).params_td
+        assert [name for name, _ in params.named_buffers()] == ["module.scale"]
+        names = [name for name, _ in params.named_parameters()]
+        assert names == ["module.weight", "module.bias"]
+
     def test_same_parameters_and_buffers_as_module(self):
         # #4013: also in the same order, which the state of an optimizer relies on
         net = nn.Sequential(nn.Linear(2, 3), nn.BatchNorm1d(3), nn.Linear(3, 1))
