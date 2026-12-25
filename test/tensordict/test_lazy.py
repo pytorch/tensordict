@@ -3549,6 +3549,69 @@ class TestLazyStackedTensorDict:
                 expected = values * i if op == "add_" else values
                 assert (td["n", "x"] == expected).all()
 
+    @pytest.mark.parametrize("held", [True, False])
+    @pytest.mark.parametrize(
+        "op",
+        [
+            lambda td, other: td.add_(other=other),
+            lambda td, other: td.maximum_(other),
+            lambda td, other: td.lerp_(other, 0.5),
+            lambda td, other: td.lerp(end=other, weight=0.5),
+            lambda td, other: td.addcmul(td, other2=other),
+            lambda td, other: TensorDict(q=td).update_(TensorDict(q=other)),
+        ],
+        ids=["add_", "maximum_", "lerp_", "lerp", "addcmul", "update_"],
+    )
+    def test_longer_stack_raises(self, op, held):
+        # #4200: only the first rows of the longer stack were used
+        def make(num_rows, value):
+            stack = lazy_stack([TensorDict(x=value.clone()) for _ in range(num_rows)])
+            # the tensor comes before the stack
+            return TensorDict(t=value.clone(), n=stack) if held else stack
+
+        td = make(2, torch.tensor(1.0))
+        with pytest.raises(RuntimeError, match="cannot be paired"):
+            op(td, make(3, torch.tensor(5.0)))
+        # nothing is written before the error
+        assert (td == 1).all()
+
+    @pytest.mark.parametrize("op", ["add_", "maximum_", "update_"])
+    def test_longer_stack_next_to_other_stack_dim(self, op):
+        # #4200: "n" is stacked along another dim, which is right, but "m" is longer
+        def make(stack_dim, num_rows, value):
+            row = TensorDict(x=torch.full((2,), value), batch_size=[2])
+            stack = lazy_stack([row.clone(), row.clone()], stack_dim)
+            rows = [TensorDict(x=torch.tensor(value)) for _ in range(num_rows)]
+            return TensorDict(n=stack, m=lazy_stack(rows))
+
+        td = make(0, 2, 1.0)
+        with pytest.raises(RuntimeError, match="cannot be paired"):
+            getattr(td, op)(make(1, 3, 5.0))
+        assert (td == 1).all()
+        getattr(td, op)(make(1, 2, 5.0))
+        assert (td == (6 if op == "add_" else 5)).all()
+
+    def test_stacks_along_other_dims_broadcast(self):
+        # #4200: "a" broadcasts from the right, and the stack dims do not matter
+        row = TensorDict(a=torch.zeros(2, 2), batch_size=[2, 2])
+        td = TensorDict(n=lazy_stack([row], 2))
+        rows = [TensorDict(a=torch.tensor([v]), batch_size=[1]) for v in (5.0, 7.0)]
+        # two rows of batch size [1, 1]: more than the one member of td["n"]
+        other = TensorDict(n=lazy_stack([lazy_stack([r], 1) for r in rows], 0))
+        td.add_(other)
+        assert td["n", "a"].tolist() == [[[5.0], [5.0]], [[7.0], [7.0]]]
+        # [2, 1, 2] and [2, 1, 1]: a member of batch size [1, 2] meets one of [2, 1]
+        row = TensorDict(a=torch.zeros(2), batch_size=[2])
+        td = lazy_stack([lazy_stack([row.clone()], 0) for _ in range(2)], 0)
+        td = TensorDict(n=td).add_(TensorDict(n=lazy_stack([lazy_stack(rows, 0)], 1)))
+        assert td["n", "a"].tolist() == [[[5.0, 5.0]], [[7.0, 7.0]]]
+        # batch sizes [2, 2] and [2, 3]
+        row = TensorDict(a=torch.ones(2), batch_size=[2])
+        td = TensorDict(n=lazy_stack([row.clone(), row.clone()], 0))
+        with pytest.raises(RuntimeError, match="cannot be paired"):
+            td.add_(TensorDict(n=lazy_stack([row, row, row], 1)))
+        assert (td == 1).all()
+
     def test_arithmetic_other_stack_dim_in_place(self):
         # #4075: an in-place op writes into the leaves of self. With one
         # member, it used the first member of the other stack for all rows.

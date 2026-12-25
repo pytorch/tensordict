@@ -7254,6 +7254,21 @@ class TestGuardCount:
             assert (is_memmap, is_shared) == (expected_memmap, expected_shared)
         assert counter.frame_count == 1, f"Recompilation: {counter.frame_count} frames"
 
+    @pytest.mark.parametrize("held", [True, False])
+    def test_lazy_add_tensor_default(self, held):
+        # #4200: torch 2.11 cannot trace a comparison of the default with a string
+        td = lazy_stack([TensorDict(x=torch.tensor(1.0)) for _ in range(2)])
+        td = TensorDict(n=td) if held else td
+        counter = CompileCounterWithBackend("eager")
+        compiled = torch.compile(
+            lambda td, default: td.add(td, default=default),
+            backend=counter,
+            fullgraph=True,
+        )
+        for _ in range(2):
+            assert (compiled(td, torch.tensor(0.0)) == 2).all()
+        assert counter.frame_count == 1, f"Recompilation: {counter.frame_count} frames"
+
     def test_contains_key_order_no_recompile(self):
         # `key in td` guards on the key, not on the order of the keys (#2892)
         def fn(td):

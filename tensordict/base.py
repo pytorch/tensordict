@@ -769,7 +769,7 @@ def _mixes_lazy_stacks(td: TensorDictBase, others: tuple) -> bool:
 
 
 def _match_stack_dims(
-    td: TensorDictBase, keys: list, *others: Any, default: Any = "intersection"
+    td: TensorDictBase, keys: list, *others: Any, default: Any = "ignore"
 ) -> tuple:
     """Returns ``others`` with their lazy stacks along the stack dims of ``td``, before the leaves are paired by key.
 
@@ -781,9 +781,10 @@ def _match_stack_dims(
     broadcast these inside each member.
 
     ``default`` is that of the op. The entries that ``td`` lacks are left out
-    for ``"intersection"``, also the value for an op that ignores them, and
-    kept for another value. With ``None``, they raise a ``KeyError`` in the
-    pairing, so ``others`` come back as they are.
+    for ``"intersection"``, and kept for another value. With ``None``, they
+    raise a ``KeyError`` in the pairing, so ``others`` come back as they are.
+    ``"ignore"`` is for an op that ignores them. It would also ignore the last
+    members of a lazy stack that is longer than that of ``td``: this raises.
     """
     for key in keys:
         if "0" in key and type(key) is tuple:
@@ -801,12 +802,27 @@ def _match_stack_dims(
             paths = _stack_paths(td, keys)
             cache[0] = keys, paths
     if paths:
-        for other in others:
-            if not isinstance(other, (float, Tensor)):
-                for path in paths:
-                    if _stack_dims_differ(td, other, path):
-                        return _restack(td, others, default)
+        # torch 2.11 cannot compile a comparison of a tensor with a string
+        strict = isinstance(default, str) and default == "ignore"
+        if _any_stack_dim_differs(td, others, paths, strict):
+            others = _restack(td, others, default)
+            if strict:
+                # raises for a longer lazy stack in one that was restacked
+                _any_stack_dim_differs(td, others, paths, strict)
     return others
+
+
+def _any_stack_dim_differs(
+    td: TensorDictBase, others: tuple, paths: list, strict: bool
+) -> bool:
+    """Calls ``_stack_dims_differ`` for every pair, because each one can raise."""
+    differ = False
+    for other in others:
+        if not isinstance(other, (float, Tensor)):
+            for path in paths:
+                if _stack_dims_differ(td, other, path, strict):
+                    differ = True
+    return differ
 
 
 def _stack_paths(td: TensorDictBase, keys: list) -> list[tuple[str, ...]]:
@@ -855,13 +871,14 @@ def _restack(td: TensorDictBase, others: tuple, default: Any) -> tuple:
 
 
 def _stack_dims_differ(
-    td: TensorDictBase, other: TensorDictBase, path: tuple[str, ...]
+    td: TensorDictBase, other: TensorDictBase, path: tuple[str, ...], strict: bool
 ) -> bool:
     """Returns whether ``path`` runs through a lazy stack of ``td`` and one of ``other`` along different dims.
 
     ``path`` leads to a container of ``td``, as the leaf keys that
     ``_items_list`` lists do: ``("n", "0")`` is the first member of
-    ``td["n"]``.
+    ``td["n"]``. If ``strict``, raises for a lazy stack of ``other`` that is
+    longer than that of ``td``, or larger if they are along different dims.
     """
     for part in path:
         cls = type(td)
@@ -877,8 +894,21 @@ def _stack_dims_differ(
                 continue
             if other._members_as_lists() is None:
                 return False
-        if td.stack_dim != other.stack_dim and td.batch_size == other.batch_size:
+        same_dim = td.stack_dim == other.stack_dim
+        if not same_dim and td.batch_size == other.batch_size:
             return True
+        if strict and (
+            len(td.tensordicts) < len(other.tensordicts)
+            if same_dim
+            else td.batch_dims == other.batch_dims
+            and any(map(operator.lt, td.batch_size, other.batch_size))
+        ):
+            raise RuntimeError(
+                f"A lazy stack of batch size {list(td.batch_size)} cannot be paired "
+                f"with a larger one of batch size {list(other.batch_size)}."
+            )
+        # the members of stacks along different dims have different batch dims
+        strict = strict and same_dim
         index = int(part)
         if index >= len(other.tensordicts):
             return False
