@@ -2006,6 +2006,63 @@ class TestZarrIndexing:
         assert (ztd["a"][2] == -3).all()
 
     @pytest.mark.parametrize(
+        "index",
+        [
+            torch.tensor([-4]),
+            torch.tensor(-4),
+            [-4],
+            np.array([-4]),
+        ],
+        ids=["tensor", "tensor-0d", "list", "numpy"],
+    )
+    @pytest.mark.parametrize("method", ["set_at_", "update_at_", "setitem"])
+    def test_write_at_out_of_bounds_negative_index_raises(
+        self, tmp_path, index, method
+    ):
+        # #4126: with zarr 3.1 to 3.3 a negative index array was normalized in
+        # place, so an out-of-bounds -4 became -1 and wrote the last row
+        td = TensorDict(x=torch.zeros(3), batch_size=[3])
+        ztd = td.to_zarr(tmp_path / "s.zarr")
+        if method == "setitem":
+            value = TensorDict({"x": torch.tensor(9.0)}, batch_size=[])
+        else:
+            value = torch.tensor(9.0)
+        with pytest.raises(IndexError):
+            if method == "set_at_":
+                ztd.set_at_("x", value, index)
+            elif method == "update_at_":
+                ztd.update_at_({"x": value}, index)
+            else:
+                ztd[index] = value
+        assert (ztd["x"] == 0).all()
+
+    def test_write_at_out_of_bounds_negative_index_in_tuple(self, ztd_and_td):
+        # #4126: a negative entry of a tuple index must not wrap to the end
+        ztd, td = ztd_and_td
+        index = (torch.tensor([0]), torch.tensor([-5]))
+        with pytest.raises(IndexError):
+            ztd.set_at_("a", torch.tensor(9.0), index)
+        assert (ztd["a"] == td["a"]).all()
+
+    @pytest.mark.parametrize("as_numpy", [False, True], ids=["tensor", "numpy"])
+    def test_write_at_does_not_change_negative_index(self, tmp_path, as_numpy):
+        # #4126: zarr added the dimension length to a negative index array in
+        # place, changing the caller's tensor or array
+        ztd = TensorDict(x=torch.zeros(3), batch_size=[3]).to_zarr(tmp_path / "s.zarr")
+        index = torch.tensor([-1])
+        if as_numpy:
+            index = index.numpy()
+        ztd.set_at_("x", torch.tensor(5.0), index)
+        assert (ztd["x"] == torch.tensor([0.0, 0.0, 5.0])).all()
+        assert (index == -1).all()
+        ztd.update_at_({"x": torch.tensor(6.0)}, index)
+        assert (ztd["x"] == torch.tensor([0.0, 0.0, 6.0])).all()
+        assert (index == -1).all()
+        ztd[index].add_(1)
+        assert (ztd["x"] == torch.tensor([0.0, 0.0, 7.0])).all()
+        assert (index == -1).all()
+
+    @pytest.mark.parametrize(
         "index,value",
         [
             (

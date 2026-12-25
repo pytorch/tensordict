@@ -1448,7 +1448,7 @@ class _ZarrBackend(_PersistentBackend):
                 # zarr 3.1.x takes a str, not a 0-d array, at an int index
                 value = value.item()
         try:
-            node[idx] = value
+            node[self._copy_index(idx)] = value
         except (TypeError, IndexError, ValueError) as err:
             mask = self._as_dim0_bool_mask(idx)
             if mask is not None:
@@ -1466,6 +1466,23 @@ class _ZarrBackend(_PersistentBackend):
                 node[...] = full
             except Exception:
                 raise err
+
+    @classmethod
+    def _copy_index(cls, idx):
+        """Copy the mutable parts of an index.
+
+        zarr before 3.4 adds the dimension length to the negative entries of an
+        index array in place (#4126). Give zarr a copy so that neither the
+        caller's tensor or array, nor the index used for the in-memory fallback
+        below, is changed by that normalization.
+        """
+        if isinstance(idx, tuple):
+            return tuple(cls._copy_index(i) for i in idx)
+        if isinstance(idx, list):
+            return [cls._copy_index(i) for i in idx]
+        if isinstance(idx, np.ndarray):
+            return idx.copy()
+        return idx
 
     def write_masked(self, node, mask, value) -> None:
         node[mask] = value
