@@ -2471,7 +2471,7 @@ class TestLoadMemmapInplaceStack:
     def test_raises_if_members_do_not_fit(self, saved, td, tmp_path):
         # #4128: these returned, and td kept its values
         saved().memmap(tmp_path)
-        with pytest.raises(RuntimeError, match="can't be loaded into"):
+        with pytest.raises(RuntimeError, match="which still has old entries"):
             td().load_memmap_(tmp_path)
 
     @pytest.mark.parametrize("saved", [NonTensorStack("a", "b"), NonTensorData("a")])
@@ -2479,7 +2479,7 @@ class TestLoadMemmapInplaceStack:
         # #4128: td was saved over it
         td = TensorDict(a=torch.zeros(2), batch_size=[2]).memmap(tmp_path)
         saved.memmap(tmp_path)
-        with pytest.raises(RuntimeError, match="can't be loaded into"):
+        with pytest.raises(RuntimeError, match="which still has old entries"):
             td.memmap_refresh_()
         assert TensorDict.load_memmap(tmp_path).tolist() == saved.tolist()
 
@@ -2531,7 +2531,7 @@ class TestLoadMemmapInplaceStack:
         td = TensorDict(n=LazyStackedTensorDict(*h5), batch_size=[2])
         td.load_memmap_(tmp_path / "right")
         assert (td["n", "a"] == 1).all()
-        with pytest.raises(RuntimeError, match="can't be loaded into"):
+        with pytest.raises(RuntimeError, match="which still has old entries"):
             td.load_memmap_(tmp_path / "more")
         for x in h5:
             x.close()
