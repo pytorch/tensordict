@@ -38,6 +38,7 @@ from tensordict.base import (
     _NESTED_TENSORS_AS_LISTS_NONTENSOR,
     _same_leaf_keys,
     _unwrap,
+    _unwrap_params,
     _warn_unsupported_operand,
     _write_back_inplace,
     CompatibleType,
@@ -111,6 +112,47 @@ def _default_for_leaves(
     return parts
 
 
+def _key_without_index(td: TensorCollection, key: NestedKey) -> tuple[str, ...]:
+    """The ``key`` of a leaf from ``td._items_list(True, True)``, without the indices of the members of lazy stacks."""
+    *path, leaf = _unravel_key_to_tuple(key)
+    names = []
+    for name in path:
+        td = _unwrap_params(td)
+        members = td._members_as_lists()
+        if members is None:
+            names.append(name)
+            td = td._get_str(name, NO_DEFAULT)
+        else:
+            td = members[int(name)]
+    return (*names, leaf)
+
+
+def _check_stacks_pair(
+    td: TensorCollection, keys: list, other: TensorCollection, new_keys: list
+) -> None:
+    """Raises a ``RuntimeError`` if a leaf that only ``other`` lists is in a lazy stack there, or in one of ``td``.
+
+    Its key, such as ``("0", "a")`` next to ``"a"``, does not pair (#4164).
+    """
+    for key in new_keys:
+        # digits sort before letters: only a key like ("0", "a") needs a closer look
+        if type(key) is tuple and min(key) < ":":
+            break
+    else:
+        return
+    held = {_key_without_index(td, key) for key in keys}
+    for key in set(new_keys).difference(keys):
+        name = _key_without_index(other, key)
+        if name in held or name != _unravel_key_to_tuple(key):
+            raise RuntimeError(
+                f"Cannot pair the entry {(name if name[1:] else name[0])!r} with "
+                "default=: it is in a lazy stack in only one of the operands, or only "
+                "in the lazy stack of other. Call to_tensordict() on both operands "
+                "first or, to keep an entry that only some members of a stack hold, "
+                "call the method on each pair of members."
+            )
+
+
 def _pair_with_default(
     td: TensorDictBase, keys: list, vals: list, other: TensorCollection, default: Any
 ) -> tuple[list, list, list]:
@@ -128,6 +170,8 @@ def _pair_with_default(
         # other has no tensors
         other_val = _default_for_leaves(td, keys, vals, default, keep_batch=True)
     elif default is not None:
+        if len(new_keys) > len(keys) and isinstance(default, Tensor):
+            _check_stacks_pair(td, keys, other, new_keys)
         as_dict = dict(zip(keys, vals))
         vals = [as_dict.get(key, default) for key in new_keys]
         keys = new_keys
@@ -261,17 +305,18 @@ class _PointwiseOps:
             named=True,
             nested_keys=True,
             is_leaf=_NESTED_TENSORS_AS_LISTS,
-            propagate_lock=True,
+            propagate_lock=False,
             filter_empty=True,
             default=None,
         )
         # not is_empty(), which is True for a lazy stack whose members share no key
         if result is None and not self._items_list(True, True)[0]:
             # self has no entry: an empty tensordict, as td * 2 gives for one
-            result = self._fast_apply(lambda x: None, propagate_lock=True)
+            result = self._fast_apply(lambda x: None, propagate_lock=False)
         if items:
             result.update(items)
-        return result
+        # last: update() adds keys
+        return result.lock_() if self.is_locked and result is not None else result
 
     def _op_without_tensors(
         self, op: str, other: Any, default: Any, alpha: float | None = None
@@ -316,7 +361,8 @@ class _PointwiseOps:
         if result is None:
             result = self.empty()
         # A lazy stack goes in whole: items has the index of each member.
-        return result.update(tree if _has_lazy_stack(tree) else items)
+        result.update(tree if _has_lazy_stack(tree) else items)
+        return result.lock_() if self.is_locked else result
 
     def _unary_foreach(self, op: str) -> Self:
         """Returns a new tensordict with the unary op ``op`` (``"abs"``, ``"exp"``...) applied to every leaf by ``_foreach``, or a copy of ``self`` if it has no leaves."""

@@ -3729,6 +3729,95 @@ class TestLazyStackedTensorDict:
             with pytest.raises(RuntimeError, match="does not broadcast"):
                 left.sub(right, default=torch.ones(2, 1, 1, 1))
 
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    @pytest.mark.parametrize(
+        "op",
+        (
+            "add sub rsub mul div pow maximum minimum clamp_max clamp_min "
+            "logical_and bitwise_and"
+        ).split(),
+    )
+    def test_arithmetic_default_mixed(self, op, stack_dim, nested):
+        # #4164: with default=, the values of a lazy stack next to a dense
+        # tensordict were lost without an error
+        x = torch.tensor([[1, 2], [3, 4]])
+        dense = TensorDict(a=x, b=x, batch_size=[2, 2])
+        stack = lazy_stack(list(dense.unbind(stack_dim)), stack_dim)
+        other = TensorDict(a=x + 4, c=x, batch_size=[2, 2])
+        other_stack = lazy_stack(list(other.unbind(stack_dim)), stack_dim)
+
+        def wrap(td):
+            return TensorDict(n=td, z=x, batch_size=[2, 2]) if nested else td
+
+        for left, right in [
+            (stack, other),
+            (stack, other.select("a")),
+            (dense, other_stack),
+            (stack, other_stack),
+            (dense.select("b"), other_stack.select("c")),
+        ]:
+            for default in [torch.tensor(3), torch.tensor([3, 2])]:
+                with pytest.raises(RuntimeError, match="Cannot pair the entry"):
+                    getattr(wrap(left), op)(wrap(right), default=default)
+            # the way out that the error names
+            left, right = wrap(left).to_tensordict(), wrap(right).to_tensordict()
+            result = getattr(left, op)(right, default=default)
+            assert set(result.keys(True, True)) == {
+                *left.keys(True, True),
+                *right.keys(True, True),
+            }
+            for key, value in result.items(True, True):
+                values = left.get(key, default), right.get(key, default)
+                if op == "rsub":
+                    expected = values[1] - values[0]
+                else:
+                    expected = getattr(torch, op)(*values)
+                assert value.equal(expected)
+
+    def test_arithmetic_default_mixed_some_members(self):
+        # #4164: also if only some members of the lazy stack hold the entry
+        one = torch.tensor(1.0)
+        zero = torch.tensor(0.0)
+        dense = TensorDict(a=torch.tensor([10.0, 20.0]), batch_size=[2])
+        for tds in [
+            [TensorDict(a=one), TensorDict(b=one)],
+            [TensorDict(), TensorDict(a=one)],
+        ]:
+            stack = lazy_stack(tds)
+            for left, right in [(stack, dense), (dense, stack)]:
+                with pytest.raises(RuntimeError, match="Cannot pair the entry 'a'"):
+                    left.add(right, default=zero)
+            pairs = zip(stack.unbind(0), dense.unbind(0))
+            result = lazy_stack([x.add(y, default=zero) for x, y in pairs])
+            assert result["a"].tolist() == [
+                value + ("a" in td.keys()) for value, td in zip((10, 20), tds)
+            ]
+            assert ("b" in result[1].keys()) is ("b" in tds[1].keys())
+
+    def test_arithmetic_default_mixed_no_shared_entry(self):
+        # #4164: still no error if no value is lost
+        x = torch.tensor([1.0, 2.0])
+        zero = torch.tensor(0.0)
+        stack = lazy_stack([TensorDict(x=x[0]), TensorDict(x=x[1])])
+        result = stack.add(TensorDict(y=x, batch_size=[2]), default=zero)
+        assert result["x"].equal(x)
+        assert result["y"].equal(x)
+        # two lazy stacks, also if td has more entries
+        assert stack.add(stack, default=zero)["x"].equal(2 * x)
+        assert result.add(stack, default=zero)["x"].equal(2 * x)
+        # a shared entry next to a lazy stack that shares none
+        td = TensorDict(a=zero + 1, n=stack)
+        result = td.add(TensorDict(a=zero + 4, n=TensorDict(y=x)), default=zero)
+        assert result["a"] == 5
+        assert result["n", "x"].equal(x)
+        assert result["n", "y"].equal(x)
+        # keys that look like the index of a member
+        td = TensorDict({"0": {"a": x}, "1": x})
+        result = td.add(TensorDict({"0": {"a": x, "b": x}}), default=zero)
+        assert result["0", "a"].equal(2 * x)
+        assert result["0", "b"].equal(x)
+
     def test_arithmetic_other_stack_dim_grad(self):
         # #4075: the gradients reach the entry that was used
         a = self._stack_of_values(torch.zeros(2, 2), 1, "nested")

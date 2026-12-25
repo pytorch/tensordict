@@ -637,6 +637,42 @@ class TestPointwiseOps:
         # equal() does not tell -0.0 from 0.0
         assert result.to_dense().signbit().equal(expected.to_dense().signbit())
 
+    @pytest.mark.parametrize(
+        "op",
+        (
+            "add sub rsub mul div pow maximum minimum clamp_max clamp_min "
+            "logical_and bitwise_and"
+        ).split(),
+    )
+    def test_default_locked(self, op, tmpdir):
+        # #4159: a locked tensordict takes the keys that only the other has, and
+        # the result is locked, as that of td + td
+        x = torch.tensor([1, 2])
+        default = torch.tensor(3)
+        other = TensorDict(a=x, b=x, n=TensorDict(c=x, d=x), batch_size=[2])
+        nested = TensorDict(a=x, n=TensorDict(c=x), batch_size=[2], names=["t"])
+        stack = LazyStackedTensorDict(*nested.unbind(0))
+        # a lazy stack only takes entries that it lacks from a dense tensordict
+        extra = other.exclude("a", ("n", "c"))
+        for td, right in [
+            (TensorDict(a=x, batch_size=[2]), other),
+            (TensorDict(s="text", batch_size=[2]), other),
+            (nested, other),
+            (nested.memmap(tmpdir), other),
+            (TensorDict(n=stack.copy(), batch_size=[2]), extra),
+            (stack, extra),
+        ]:
+            expected = getattr(td.copy().unlock_(), op)(right, default=default)
+            assert not expected.is_locked
+            result = getattr(td.lock_(), op)(right, default=default)
+            assert set(result.keys(True, True)) == set(expected.keys(True, True))
+            assert (result == expected).all()
+            assert result.names == td.names
+            assert result.is_locked
+            assert result["n"].is_locked
+            assert not result.is_memmap()
+            assert td.is_locked
+
     def test_default_no_tensor_running_sum(self):
         # #4139: a sum that starts from an empty tensordict stayed empty
         x = torch.ones(3, requires_grad=True)
