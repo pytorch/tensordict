@@ -9574,8 +9574,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 or (isinstance(default, str) and default == "intersection")
             ):
                 return (), ()
-            # _pair_with_default puts default next to each entry
-            return sorting_keys, None
+            # keys without values: _pair_with_default puts default next to each
+            return sorting_keys, []
         keys, vals = keys_vals
         if sorting_keys is None:
             return list(keys), list(vals)

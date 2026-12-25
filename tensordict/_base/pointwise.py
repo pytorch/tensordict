@@ -128,7 +128,7 @@ def _pair_with_default(
     new_keys, other_val = other._items_list(
         True, True, sorting_keys=keys, default=default
     )
-    if other_val is None:
+    if new_keys and not other_val:
         # other has no tensors
         other_val = _default_for_leaves(td, keys, vals, default)
     elif default is not None:
