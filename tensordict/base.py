@@ -2346,10 +2346,10 @@ def _check_member_as_lists(td: TensorDictBase, is_leaf) -> bool:
     such as a file, which a tensordict holds (#2775). Returns whether the
     leaves that ``td`` lists are such copies.
     """
-    copies = td._reads_return_copies and is_leaf is _NESTED_TENSORS_AS_LISTS
-    if copies:
+    if td._reads_return_copies and is_leaf is _NESTED_TENSORS_AS_LISTS:
         _raise_if_inplace_call()
-    return copies
+        return True
+    return False
 
 
 def _raise_on_exclusive_keys(method: str) -> None:
