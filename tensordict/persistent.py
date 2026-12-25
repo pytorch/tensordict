@@ -236,8 +236,8 @@ class _PersistentBackend:
     def is_read_only(self, file) -> bool:
         raise NotImplementedError
 
-    def check_storable(self, value) -> None:
-        """Raises if a new array cannot hold ``value``, before an old one is deleted for it (#3848)."""
+    def check_storable(self, value, kwargs=None) -> None:
+        """Raises if a new array, made with the options ``kwargs``, cannot hold ``value``, before an old one is deleted for it (#3848)."""
 
     def try_create_dataset(
         self, file, key, value, kwargs, *, replaced: bool = False
@@ -917,13 +917,19 @@ class _H5Backend(_PersistentBackend):
             stop = min(start + rows, node.shape[0])
             node[start:stop] = block[: stop - start]
 
-    def check_storable(self, value) -> None:
+    def check_storable(self, value, kwargs=None) -> None:
         if isinstance(value, str):
             # a subclass can override encode(): check the text to be written
             value = str.__str__(value)
             # h5py raises only after it created the dataset
-            value.encode()
-            if "\x00" in value:
+            text = value.encode()
+            if "\x00" in value and not (
+                kwargs
+                and "dtype" in kwargs
+                # a type of fixed size keeps a NUL that is not at the end
+                and (dtype := np.dtype(kwargs["dtype"])).kind == "S"
+                and np.array(text, dtype=dtype).item() == text
+            ):
                 raise ValueError(
                     "h5 strings cannot hold a NUL character. Use zarr, or a "
                     "TensorDict saved with memmap."
@@ -3644,7 +3650,7 @@ class PersistentTensorDict(
             ):
                 # a stack, or a zarr payload over a payload, is written as a
                 # whole: replace the array
-                self._backend.check_storable(value)
+                self._backend.check_storable(value, self._dataset_kwargs)
                 # drop the open handle first: HDF5 frees a deleted dataset
                 # only once its last reference is closed (#4133)
                 array = None
@@ -3667,7 +3673,7 @@ class PersistentTensorDict(
                 self._backend.write_at(array, idx, value)
         else:
             key = self._process_key(key, new=True)
-            self._backend.check_storable(value)
+            self._backend.check_storable(value, self._dataset_kwargs)
             if not self._backend.try_create_dataset(
                 self.file, key, value, self._dataset_kwargs
             ):

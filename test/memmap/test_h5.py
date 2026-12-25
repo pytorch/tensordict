@@ -1824,6 +1824,18 @@ class TestH5Serialization:
         with h5py.File(path, "r") as f:
             assert list(f) == ["kept"]
 
+    # A string type of fixed size can hold a NUL, but not at the end
+    @pytest.mark.parametrize("dtype", ["S5", lambda: h5py.string_dtype("utf-8", 5)])
+    def test_h5_string_with_nul_fixed_size(self, tmp_path, dtype):
+        dtype = dtype if isinstance(dtype, str) else dtype()
+        h5td = TensorDict(a="x\0y").to_h5(tmp_path / "file.h5", dtype=dtype)
+        assert h5td["a"] == b"x\0y"
+        for text in ("x\0", "x\0yzab"):
+            with pytest.raises(ValueError, match="cannot hold a NUL character"):
+                h5td["b"] = text
+        assert set(h5td.keys()) == {"a"}
+        h5td.close()
+
     # #4090: a stack does not show a key that some of its members lack
     def test_h5_save_lazy_stack_member_key_with_nul(self, tmp_path):
         td = TensorDict(a=torch.ones(2))
