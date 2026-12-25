@@ -637,6 +637,100 @@ class TestPointwiseOps:
         # equal() does not tell -0.0 from 0.0
         assert result.to_dense().signbit().equal(expected.to_dense().signbit())
 
+    @pytest.mark.parametrize(
+        "op",
+        (
+            "add sub rsub mul div pow maximum minimum clamp_max clamp_min "
+            "logical_and bitwise_and"
+        ).split(),
+    )
+    def test_default_locked(self, op, tmpdir):
+        # #4159: a locked tensordict takes the keys that only the other has, and
+        # the result is locked, as that of td + td
+        x = torch.tensor([1, 2])
+        default = torch.tensor(3)
+        other = TensorDict(a=x, b=x, n=TensorDict(c=x, d=x), batch_size=[2])
+        nested = TensorDict(a=x, n=TensorDict(c=x), batch_size=[2], names=["t"])
+        for td in [
+            TensorDict(a=x, batch_size=[2]),
+            TensorDict(s="text", batch_size=[2]),
+            nested,
+            nested.memmap(tmpdir),
+        ]:
+            expected = getattr(td.copy().unlock_(), op)(other, default=default)
+            assert not expected.is_locked
+            result = getattr(td.lock_(), op)(other, default=default)
+            assert set(result.keys(True, True)) == set(expected.keys(True, True))
+            assert (result == expected).all()
+            assert result.names == td.names
+            assert result.is_locked
+            assert result["n"].is_locked
+            assert not result.is_memmap()
+            assert td.is_locked
+
+    @pytest.mark.parametrize("default", [torch.tensor(0.0), torch.zeros(2)])
+    def test_default_locked_lazy(self, default):
+        # #4159: still an error if td or other holds a lazy stack, whose values
+        # can be wrong
+        x = torch.arange(4.0).view(2, 2)
+        zeros = torch.zeros(2, 2, 2)
+
+        def lazy(value, dim=0):
+            td = TensorDict(a=value, batch_size=[2, 2])
+            return LazyStackedTensorDict(*td.unbind(dim), stack_dim=dim)
+
+        def wrap(td):
+            return TensorDict(n=td, batch_size=[2, 2])
+
+        by_name = TensorDict({"0": {"a": x}, "1": {"a": x}}, batch_size=[2, 2])
+        more = TensorDict(q=x, batch_size=[2, 2])
+        for td, other in [
+            (lazy(x), more),
+            (more, lazy(x)),
+            (wrap(lazy(x)), more),
+            (wrap(lazy(zeros)), wrap(lazy(x, 1))),
+            (wrap(lazy(x)), wrap(by_name)),
+            (wrap(by_name), wrap(lazy(x))),
+        ]:
+            # an entry that td lacks, and that has nothing to do with the stacks
+            other = other.copy().set("r", x)
+            td = td.lock_()
+            with pytest.raises(RuntimeError, match="Cannot modify locked TensorDict"):
+                td.add(other, default=default)
+            # the way out
+            result = td.to_tensordict().add(other.to_tensordict(), default=default)
+            assert result["r"].equal(x)
+            # nothing is added
+            assert (td.add(td, default=default) == td * 2).all()
+
+    def test_default_locked_other_kind(self):
+        # #4159: still an error if an entry would be lost, because td has one of
+        # another kind there, or a tensorclass has no such field
+        @tensorclass
+        class Data:
+            c: torch.Tensor
+
+        x = torch.tensor([1.0, 2.0])
+        nested = TensorDict(c=x, batch_size=[2])
+        deeper = TensorDict(d=x, batch_size=[2])
+        for entry, other_entry in [
+            (nested, x),
+            ("text", nested),
+            (None, nested),
+            (Data(c=x, batch_size=[2]), deeper),
+            (TensorDict(c=nested, batch_size=[2]), nested),
+        ]:
+            td = TensorDict(a=x, n=entry, batch_size=[2]).lock_()
+            other = TensorDict(a=x, n=other_entry, batch_size=[2])
+            with pytest.raises(RuntimeError, match="Cannot modify locked TensorDict"):
+                td.add(other, default=torch.tensor(0.0))
+        td = TensorDict(n=Data(c=x, batch_size=[2]), batch_size=[2]).lock_()
+        other = TensorDict(n=nested, r=x, batch_size=[2])
+        result = td.add(other, default=torch.tensor(0.0))
+        assert result["n"].c.equal(2 * x)
+        assert result["r"].equal(x)
+        assert result.is_locked
+
     def test_default_no_tensor_running_sum(self):
         # #4139: a sum that starts from an empty tensordict stayed empty
         x = torch.ones(3, requires_grad=True)
