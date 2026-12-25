@@ -10,6 +10,7 @@ import torch
 from tensordict._lazy import LazyStackedTensorDict
 from tensordict._td import TensorDict
 from tensordict.base import is_tensor_collection, TensorDictBase
+from tensordict.memmap import MemoryMappedTensor
 from tensordict.nn.common import TensorDictModuleBase
 from tensordict.nn.params import TensorDictParams
 from torch import nn
@@ -112,10 +113,15 @@ class EnsembleModule(TensorDictModuleBase):
         buffers = set(module.buffers())
         if buffers:
             buffers.difference_update(module.parameters())
-        params = {
-            param
-            for param in module.parameters()
-            if param.requires_grad
+        # The trainable parameters that TensorDictParams would make buffers, by their
+        # dtype. A module can override parameters(), so call the method of nn.Module.
+        names = {
+            name
+            for name, param in nn.Module.named_parameters(
+                module, remove_duplicate=False
+            )
+            if isinstance(param, nn.Parameter)
+            and param.requires_grad
             and param.dtype not in (torch.float, torch.double, torch.half)
         }
         params_td = module_td.expand(num_copies).to_tensordict()
@@ -127,22 +133,37 @@ class EnsembleModule(TensorDictModuleBase):
             self.vmapped_forward = _VmappedMethod(self._func_module_call, 0)
 
         self.reset_parameters_recursive(params_td)
-        if buffers or params:
+        if buffers:
             # The stacked tensors are plain tensors, and TensorDictParams makes a
-            # parameter of each plain float16, float32, and float64 tensor, and a
-            # buffer of each other one: mark the other parameters and the buffers.
-            # A parameter that a subclass marked itself in the reset stays as it is.
+            # parameter of each plain float tensor: mark the buffers of the module.
             module_td._fast_apply(
                 lambda orig, x: (
-                    nn.Parameter(x)
-                    if orig in params and not isinstance(x, (nn.Parameter, nn.Buffer))
-                    else nn.Buffer(x)
+                    nn.Buffer(x)
                     if orig in buffers and not isinstance(orig, nn.Parameter)
                     else x
                 ),
                 params_td,
                 out=params_td,
             )
+        if names:
+            # The reset of a subclass has the last word: it can delete entries, lock
+            # them, or replace them, for example with a frozen parameter.
+            with params_td.unlock_():
+                params_td._fast_apply(
+                    lambda key, x: (
+                        nn.Parameter(x)
+                        if (key if isinstance(key, str) else ".".join(key)) in names
+                        and isinstance(x, torch.Tensor)
+                        and not isinstance(
+                            x, (nn.Parameter, nn.Buffer, MemoryMappedTensor)
+                        )
+                        and (x.is_floating_point() or x.is_complex())
+                        else x
+                    ),
+                    named=True,
+                    nested_keys=True,
+                    out=params_td,
+                )
         self.params_td = TensorDictParams(params_td)
 
     def _func_module_call(self, input, params):

@@ -8057,6 +8057,7 @@ class TestEnsembleModule:
     def test_trains_other_dtypes(self, dtype):
         # #4140: a bfloat16 or complex parameter became a buffer of the ensemble,
         # so an optimizer did not train it
+        torch.manual_seed(0)
         net = nn.Sequential(nn.Linear(2, 3, dtype=dtype), nn.Linear(3, 1, dtype=dtype))
         net[0].register_buffer("scale", torch.ones(3, dtype=dtype))
         module = TensorDictModule(net, in_keys=["x"], out_keys=["y"])
@@ -8114,34 +8115,54 @@ class TestEnsembleModule:
         assert len(trained) == 2
 
     @pytest.mark.skipif(PYTORCH_TEST_FBCODE, reason="vmap now working in fbcode")
-    @pytest.mark.parametrize("kind", ["parameter", "buffer"])
-    def test_other_dtypes_frozen_by_subclass(self, kind):
-        # #4140: an entry that a subclass freezes in its reset stays frozen, while
-        # the other bfloat16 parameters train
-        def freeze(x):
-            if kind == "buffer":
-                return nn.Buffer(x)
-            return nn.Parameter(x, requires_grad=False)
-
-        class Prior(EnsembleModule):
+    @pytest.mark.parametrize(
+        "change", ["freeze", "buffer", "integer", "delete", "lock", "memmap"]
+    )
+    def test_other_dtypes_reset_of_subclass(self, change):
+        # #4140: what the reset of a subclass does to the bfloat16 parameters of a
+        # layer holds, while the ones of the other layer train
+        class Ensemble(EnsembleModule):
             def reset_parameters_recursive(self, parameters=None):
                 result = super().reset_parameters_recursive(parameters)
-                if parameters.ndim:
-                    for key in (("module", "0", "weight"), ("module", "0", "bias")):
-                        parameters[key] = freeze(parameters[key])
+                if parameters.ndim == 0:
+                    return result
+                key = ("module", "0", "bias")
+                bias = parameters[key]
+                if change == "freeze":
+                    parameters[key] = nn.Parameter(bias, requires_grad=False)
+                elif change == "buffer":
+                    parameters[key] = nn.Buffer(bias)
+                elif change == "integer":
+                    parameters[key] = torch.ones_like(bias, dtype=torch.int8)
+                elif change == "delete":
+                    del parameters[key]
+                elif change == "lock":
+                    parameters.lock_()
+                else:
+                    parameters[key] = MemoryMappedTensor.from_tensor(bias.detach())
                 return result
 
         dtype = torch.bfloat16
         net = nn.Sequential(nn.Linear(2, 3, dtype=dtype), nn.Linear(3, 1, dtype=dtype))
-        ens = Prior(TensorDictModule(net, ["x"], ["y"]), num_copies=2)
-        params = ens.params_td
-        before = params.data.clone()
-        optim = torch.optim.SGD(ens.parameters(), lr=1.0)
-        data = TensorDict(x=torch.ones(5, 2, dtype=dtype), batch_size=[5])
-        ens(data)["y"].sum().backward()
-        optim.step()
-        assert (params["module", "0"] == before["module", "0"]).all()
-        assert (params["module", "1", "bias"] != before["module", "1", "bias"]).all()
+        params = Ensemble(TensorDictModule(net, ["x"], ["y"]), num_copies=2).params_td
+        trained = {name for name, p in params.named_parameters() if p.requires_grad}
+        expected = {"module.0.weight", "module.1.weight", "module.1.bias"}
+        if change == "lock":
+            expected.add("module.0.bias")
+        assert trained == expected
+        assert (("module", "0", "bias") in params.keys(True)) == (change != "delete")
+
+    @pytest.mark.parametrize("dtype", [torch.float, torch.bfloat16])
+    def test_module_overrides_parameters(self, dtype):
+        # #4140: parameters() of the module can return groups for an optimizer
+        class Module(TensorDictModule):
+            def parameters(self, recurse=True):
+                return [{"params": list(super().parameters(recurse)), "lr": 0.1}]
+
+        module = Module(nn.Linear(2, 3, dtype=dtype), ["x"], ["y"])
+        params = EnsembleModule(module, num_copies=2).params_td
+        names = [name for name, _ in params.named_parameters()]
+        assert names == ["module.weight", "module.bias"]
 
     def test_same_parameters_and_buffers_as_module(self):
         # #4013: also in the same order, which the state of an optimizer relies on
