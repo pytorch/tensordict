@@ -3637,6 +3637,9 @@ class PersistentTensorDict(
                 # a stack, or a zarr payload over a payload, is written as a
                 # whole: replace the array
                 self._backend.check_storable(value)
+                # drop the open handle first: HDF5 frees a deleted dataset
+                # only once its last reference is closed (#4133)
+                array = None
                 self._backend.delete(self.file, key)
                 self._backend.try_create_dataset(
                     self.file, key, value, self._dataset_kwargs, replaced=True

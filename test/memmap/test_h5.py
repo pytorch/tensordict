@@ -5162,6 +5162,27 @@ def _bad_utf8():
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_set_inplace_list_does_not_grow_file(tmp_path):
+    # #4133: the old list must be released before set_ writes the new one,
+    # or each open, set_ and close grows the file by one copy of the list
+    n = 2000
+    names = [b"%012d" % i for i in range(n)]
+    path = tmp_path / "file.h5"
+    TensorDict(x=torch.zeros(n), name=names, batch_size=[n]).to_h5(path).close()
+    sizes = []
+    for _ in range(10):
+        h5td = PersistentTensorDict(filename=path, mode="r+", batch_size=[n])
+        h5td.set_("name", names)
+        h5td.close()
+        sizes.append(os.path.getsize(path))
+    # one copy of the list is 12 * n bytes; the file must not grow by half of one
+    assert sizes[-1] - sizes[0] < 12 * n // 2, sizes
+    h5td = PersistentTensorDict.from_h5(path)
+    assert h5td["name"].tolist() == names
+    h5td.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 class TestH5Indexing:
     @pytest.fixture
     def data(self, tmp_path):
