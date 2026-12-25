@@ -4127,7 +4127,8 @@ class _Written(list):
     ``inputs`` holds the parts of the input of ``update_`` for the tensordict
     that is being copied (see ``_input_parts``), and is ``None`` for the other
     methods. ``left_out`` counts the nested tensordicts that the input has
-    nothing for: they aren't copied, so they are neither read nor written.
+    nothing for, which are neither read nor written, and the files without a
+    tensor, which aren't written.
     """
 
     def __init__(self, method: str, operands: Sequence) -> None:

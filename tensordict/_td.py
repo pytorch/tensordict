@@ -235,10 +235,12 @@ def _nested_copies(
     if is_file:
         if written.inputs is None or any(_has_leaf(t, False) for t in written.inputs):
             copies = wrapped._copy_of_leaves()
-            written.append((td, copies))
         else:
             # the copy has no string, so update_ has nothing to write here
             copies = TensorDict(batch_size=wrapped.batch_size, device=wrapped.device)
+        if copies._tensordict:
+            written.append((td, copies))
+        else:
             written.left_out += 1
         return _wrap_as(td, copies) if _is_tensorclass(type(td)) else copies
     copies = td

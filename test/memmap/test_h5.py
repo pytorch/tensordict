@@ -3835,6 +3835,27 @@ def test_update_nested_file_input_forms(tmp_path):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.filterwarnings("error")
+def test_inplace_methods_nested_file_without_tensors(tmp_path):
+    # #4117: a read-only file that holds no tensor can't change, so the in-place
+    # methods don't warn that it stays unchanged
+    contents = {"strings": {"s": "a"}, "empty": {}, "group": {"g": TensorDict()}}
+    for name, content in contents.items():
+        TensorDict(content).to_h5(tmp_path / f"{name}.h5").close()
+        file = PersistentTensorDict.from_h5(tmp_path / f"{name}.h5")
+        td = TensorDict(a=torch.zeros(3), n=file)
+        for data in (
+            TensorDict(m=_NestedData._from_tensordict(td)),
+            _TypedNested._wrap_td(TensorDict(a=torch.zeros(3), n=file)),
+            TensorDict(f=file, x=torch.zeros(3)),
+        ):
+            assert data.add_(1) is data
+            assert data.mul_(2.0) is data
+            assert data.clamp_max_(1.5) is data
+        assert (td["a"] == 1.5).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_update_keys_to_update_writes_nested_file(tmp_path):
     # #2780: update_ with keys_to_update writes the h5 files that a tensordict
     # holds, as without keys_to_update, also for a key that names a
