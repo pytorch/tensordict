@@ -10,7 +10,6 @@ import torch
 from tensordict._lazy import LazyStackedTensorDict
 from tensordict._td import TensorDict
 from tensordict.base import is_tensor_collection, TensorDictBase
-from tensordict.memmap import MemoryMappedTensor
 from tensordict.nn.common import TensorDictModuleBase
 from tensordict.nn.params import TensorDictParams
 from torch import nn
@@ -147,16 +146,15 @@ class EnsembleModule(TensorDictModuleBase):
             )
         if names:
             # The reset of a subclass has the last word: it can delete entries, lock
-            # them, or replace them, for example with a frozen parameter.
+            # them, or replace them, for example with a frozen parameter. nn.Parameter
+            # rejects a memory-mapped tensor, but not the plain tensor of its detach().
             with params_td.unlock_():
                 params_td._fast_apply(
                     lambda key, x: (
-                        nn.Parameter(x)
+                        nn.Parameter(x.detach())
                         if (key if isinstance(key, str) else ".".join(key)) in names
                         and isinstance(x, torch.Tensor)
-                        and not isinstance(
-                            x, (nn.Parameter, nn.Buffer, MemoryMappedTensor)
-                        )
+                        and not isinstance(x, (nn.Parameter, nn.Buffer))
                         and (x.is_floating_point() or x.is_complex())
                         else x
                     ),

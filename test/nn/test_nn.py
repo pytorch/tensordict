@@ -8147,7 +8147,7 @@ class TestEnsembleModule:
         params = Ensemble(TensorDictModule(net, ["x"], ["y"]), num_copies=2).params_td
         trained = {name for name, p in params.named_parameters() if p.requires_grad}
         expected = {"module.0.weight", "module.1.weight", "module.1.bias"}
-        if change == "lock":
+        if change in ("lock", "memmap"):
             expected.add("module.0.bias")
         assert trained == expected
         assert (("module", "0", "bias") in params.keys(True)) == (change != "delete")
