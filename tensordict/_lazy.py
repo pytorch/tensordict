@@ -1128,16 +1128,17 @@ def _sources_as_read(sources, dests, is_leaf, update_batch_size):
         _SKIP_TENSORCLASS_POST_INIT.reset(token)
 
 
-def _keeps_nested_path(td) -> bool:
-    """Whether a lazy stack hands a nested key to its member ``td``, which creates every level itself."""
-    cls = type(td)
-    if cls is TensorDict or cls is PersistentTensorDict:
-        return True
-    if cls is LazyStackedTensorDict:
-        return td._hands_nested_key_to_members()
+def _creates_nested_path(td) -> bool:
+    """Whether ``td`` is a file, or a ``TensorDictParams`` over a file or a plain ``TensorDict``.
+
+    These do not store the tensordict that ``set`` gives them, so a lazy stack
+    lets them create every level of a nested key themselves (#4123).
+    """
     from tensordict.nn.params import TensorDictParams
 
-    return cls is TensorDictParams and _keeps_nested_path(td._param_td)
+    while type(td) is TensorDictParams:
+        td = td._param_td
+    return type(td) is TensorDict or type(td) is PersistentTensorDict
 
 
 def _unwrap_params(td) -> Any:
@@ -2533,7 +2534,12 @@ class LazyStackedTensorDict(TensorDictBase):
             td._create_nested_tuple(key)
 
     def _hands_nested_key_to_members(self) -> bool:
-        return all(map(_keeps_nested_path, self.tensordicts))
+        return all(
+            type(td) is TensorDict
+            or (type(td) is LazyStackedTensorDict and td._hands_nested_key_to_members())
+            or _creates_nested_path(td)
+            for td in self.tensordicts
+        )
 
     def _unbatched_member_values(self, value: Tensor) -> list[Tensor]:
         """The ``UnbatchedTensor`` ``value`` for each member, as ``unbind`` gives it.
