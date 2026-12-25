@@ -928,7 +928,9 @@ class _H5Backend(_PersistentBackend):
                 and "dtype" in kwargs
                 # a type of fixed size keeps a NUL that is not at the end
                 and (dtype := np.dtype(kwargs["dtype"])).kind == "S"
-                and np.array(text, dtype=dtype).item() == text
+                and dtype.itemsize
+                # value, not text: h5py lets NumPy convert it, only from ASCII
+                and np.array(value, dtype=dtype).item() == text
             ):
                 raise ValueError(
                     "h5 strings cannot hold a NUL character. Use zarr, or a "

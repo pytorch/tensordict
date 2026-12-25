@@ -1836,6 +1836,20 @@ class TestH5Serialization:
         assert set(h5td.keys()) == {"a"}
         h5td.close()
 
+    # The string is refused before the old entry is deleted
+    @pytest.mark.parametrize("dtype, text", [("S5", "\xe9\0y"), ("S", "x\0y")])
+    def test_h5_string_with_nul_keeps_old_entry(self, tmp_path, dtype, text):
+        path = tmp_path / "file.h5"
+        TensorDict(a=NonTensorStack("ann", "bob"), batch_size=[2]).to_h5(path).close()
+        h5td = PersistentTensorDict(
+            filename=path, mode="r+", batch_size=[2], dtype=dtype
+        )
+        with pytest.raises(ValueError):
+            h5td["a"] = text
+        h5td.close()
+        with h5py.File(path, "r") as f:
+            assert f["a"].asstr()[:].tolist() == ["ann", "bob"]
+
     # #4090: a stack does not show a key that some of its members lack
     def test_h5_save_lazy_stack_member_key_with_nul(self, tmp_path):
         td = TensorDict(a=torch.ones(2))
