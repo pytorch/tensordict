@@ -839,7 +839,18 @@ class _H5Backend(_PersistentBackend):
                 )
 
     @staticmethod
-    def _create_dataset(file, key, value, kwargs):
+    def _parent(file, key):
+        """The group that holds ``key``, and the name of ``key`` in it.
+
+        It can be in another file, behind an external link. HDF5 cannot link a
+        dataset across files.
+        """
+        if "/" not in key:
+            return file, key
+        parent, name = key.rsplit("/", 1)
+        return file.require_group(parent or "/"), name
+
+    def _create_dataset(self, file, key, value, kwargs):
         try:
             return file.create_dataset(key, data=value, **kwargs)
         except TypeError as err:
@@ -856,6 +867,8 @@ class _H5Backend(_PersistentBackend):
             "maxshape",
         )
         kwargs = {name: kwargs[name] for name in kwargs if name not in refused}
+        if key is not None:
+            file, key = self._parent(file, key)
         # name it last: a value that does not fit the other options leaves no entry
         node = file.create_dataset(None, data=value, **kwargs)
         if key is not None:
@@ -889,6 +902,7 @@ class _H5Backend(_PersistentBackend):
             return
         # h5py can refuse the options: delete the old dataset only once the new
         # one exists (#4119)
+        file, key = self._parent(file, key)
         node = self._new_dataset(file, None, value, kwargs)
         self.delete(file, key)
         file[key] = node

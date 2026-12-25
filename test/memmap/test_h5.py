@@ -3295,6 +3295,35 @@ def test_dataset_kwargs_replaced_tensor_size(tmp_path):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("key", ["l/people", ("l", "people")], ids=["str", "tuple"])
+@pytest.mark.parametrize(
+    "method,value",
+    [("set_", NonTensorStack("cy", "di")), ("set_", "cy"), ("set", "cy")],
+    ids=["set_-list", "set_-string", "set-string"],
+)
+def test_dataset_kwargs_external_link(tmp_path, method, value, key):
+    # #4119: HDF5 cannot link a dataset across files. The new dataset of an entry
+    # behind an external link must be made in the linked file
+    td = TensorDict(people=NonTensorStack("ann", "bob"), batch_size=[2])
+    td.to_h5(tmp_path / "linked.h5").close()
+    with h5py.File(tmp_path / "file.h5", "w") as f:
+        f["l"] = h5py.ExternalLink("linked.h5", "/")
+    file = PersistentTensorDict(
+        filename=tmp_path / "file.h5", batch_size=[], mode="r+", compression="gzip"
+    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "Replacing an array", UserWarning)
+        getattr(file, method)(key, value)
+    file.close()
+    with h5py.File(tmp_path / "file.h5") as f:
+        assert isinstance(f.get("l", getlink=True), h5py.ExternalLink)
+    with h5py.File(tmp_path / "linked.h5") as f:
+        assert list(f) == ["people"]
+        read = f["people"].asstr()[()]
+        assert read == "cy" if isinstance(value, str) else list(read) == ["cy", "di"]
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_dataset_kwargs_bytes_nul(tmp_path):
     # #4119: bytes that end in NUL characters, with an option that h5py refuses
     file = TensorDict(a=b"x\0", b=b"y").to_h5(tmp_path / "file.h5", compression="gzip")
