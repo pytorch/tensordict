@@ -2435,12 +2435,13 @@ class TestLoadMemmapInplaceStack:
                 ),
             ),
             (lambda: NonTensorStack("a", "b"), lambda: NonTensorStack("c", "d")),
+            (_stack_4128, lambda: NonTensorStack("c", "d")),
             (
                 lambda: NonTensorData("a", batch_size=[2]),
                 lambda: TensorDict(a=torch.zeros(2), batch_size=[2]),
             ),
         ],
-        ids=["other_class", "stack_of_stacks", "non_tensor_stack", "non_tensor"],
+        ids=["class", "stack_of_stacks", "non_tensor", "tensors", "non_tensor_data"],
     )
     def test_raises_if_no_member_is_loaded(self, saved, td, tmp_path):
         # #4128: these returned, and td kept its values

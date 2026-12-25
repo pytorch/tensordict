@@ -105,7 +105,7 @@ def _is_load_dropped(td, path: Path) -> bool:
 
     saved = _load_metadata(path)
     if "shape" in saved:  # a TensorDict
-        return False
+        return _is_non_tensor(type(td))
     if "stack_dim" in saved:
         stack: Any = _unwrap(td)
         if "data" in saved:  # a NonTensorStack
