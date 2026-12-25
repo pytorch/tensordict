@@ -18,7 +18,7 @@ import weakref
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import copy, deepcopy
-from itertools import islice, zip_longest
+from itertools import islice, repeat, zip_longest
 from pathlib import Path
 from textwrap import indent
 from typing import (
@@ -1076,18 +1076,18 @@ def _reorders_members(sources, dests) -> bool:
     )
 
 
-def _reads_no_written_row(sources, dests, own_keys: bool) -> bool:
-    """Whether one entry of each row shows that no source is a dest of an earlier write.
+def _reads_no_written_row(writes, own_keys: bool) -> bool:
+    """Whether one entry of each row shows that no source is a dest of an earlier one of the ``(source, dest)`` writes.
 
     Dynamo traces each step of a loop: there is one per row here, and one per
     pair of rows in :func:`_overwrites_rows`. It cannot hash a tensordict, and
     compiles again if anything that was read changes, such as an ``id()`` or
-    the order of keys. So this reads only what the write reads as well.
+    the order of keys. So this reads only what the writes read as well.
     """
+    if not writes:
+        return True
+    sources, dests = zip(*writes)
     if {*map(type, [*sources, *dests])} != {TensorDict}:
-        return False
-    if True in list(map(operator.is_, sources, dests)):
-        # the write does not read a row that is its own source
         return False
     keyed, others = (dests, sources) if own_keys else (sources, dests)
     other = others[0]._tensordict
@@ -1118,21 +1118,22 @@ def _overwrites_rows(sources, dests, own_keys: bool | None) -> bool:
     the ``dests``, as in ``update_at_``, ``False`` for those of the ``sources``,
     and ``None`` if it writes something else than the rows.
     """
-    if own_keys is not None and _reads_no_written_row(sources, dests, own_keys):
+    writes = [(s, d) for s, d in zip(sources, dests) if s is not d]
+    only_kept = own_keys is not None and _reads_no_written_row(writes, own_keys)
+    if only_kept and len(writes) == len(sources):
         return False
     is_leaf = _NESTED_TENSORS_AS_LISTS
-    # one map() for all pairs that are ``distance`` writes apart
-    for distance in range(1, len(sources)):
-        later = sources[distance:]
-        if True not in list(map(operator.is_, later, dests)):
-            continue
-        for source, dest, written in zip(later, dests, sources):
-            if source is dest and source is not written:
-                old = dict(dest.items(True, True, is_leaf=is_leaf))
-                for key, new in written.items(True, True, is_leaf=is_leaf):
-                    # an entry that dest lacks is added, and changes no tensor
-                    if old.get(key, new) is not new:
-                        return True
+    # from the last write to the first: the rows that a later step holds
+    later = []
+    for source, dest in zip(sources[::-1], dests[::-1]):
+        if source is not dest and True in list(map(operator.is_, later, repeat(dest))):
+            old = dict(dest.items(True, True, is_leaf=is_leaf))
+            for key, new in source.items(True, True, is_leaf=is_leaf):
+                # an entry that dest lacks is added, and changes no tensor
+                if old.get(key, new) is not new:
+                    return True
+        if source is dest or not only_kept:
+            later.append(source)
     return False
 
 
