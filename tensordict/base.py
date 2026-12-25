@@ -9466,7 +9466,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             key (NestedKey): the key of the new tensordict.
 
         Raises:
-            RuntimeError: if the tensordict is locked.
+            RuntimeError: if the tensordict is locked, or if it is an indexed view
+                of a file and an entry on the path is a tensor or non-tensor data.
 
         Examples:
             >>> from tensordict import TensorDict
