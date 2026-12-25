@@ -4164,7 +4164,8 @@ def _has_input(value: Any, path: Sequence[str | int]) -> bool:
         return any(
             _has_input(v, ())
             if _is_nested_td(v)
-            else not (is_non_tensor(v) and v.data is None)
+            # a NonTensorStack of different values has no data
+            else not (is_non_tensor(v) and getattr(v, "data", v) is None)
             for v in value.values()
         )
     key, path = path[0], path[1:]

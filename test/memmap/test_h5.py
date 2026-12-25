@@ -4355,6 +4355,11 @@ def test_update_input_forms_for_file_in_wrapper(tmp_path):
         with pytest.raises(KeyError, match="'s'\\) was not found in the dest"):
             data.update_({"m": {"n": {"s": "text"}}})
     assert (files[0]["x"] == 7).all()
+    # a list of strings before the tensor
+    names = NonTensorStack("a", "b", "c")
+    data = TensorDict(m=member(0))
+    data.update_({"m": {"n": {"names": names, "x": torch.ones(3)}}})
+    assert (files[0]["x"] == 1).all()
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
