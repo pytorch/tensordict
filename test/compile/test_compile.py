@@ -4710,6 +4710,21 @@ class TestNN:
                 sample = prob_mod_c(td.copy())["sample"]
             assert (sample != td["loc"]).float().mean() > 0.99
 
+    def test_gather_out_lazy_stack(self, mode):
+        # #4155: the result was written into copies of the tensors of out
+        gather_c = torch.compile(
+            lambda td, index, out: torch.gather(td, 1, index, out=out),
+            fullgraph=True,
+            mode=mode,
+        )
+        td = TensorDict(a=torch.arange(6.0).view(2, 3), batch_size=[2, 3])
+        index = torch.tensor([[2, 0, 1], [1, 1, 0]])
+        for _ in range(2):
+            rows = [TensorDict(a=-torch.ones(3), batch_size=[3]) for _ in range(2)]
+            out = lazy_stack(rows)
+            gather_c(td, index, out)
+            assert out["a"].tolist() == [[2.0, 0.0, 1.0], [4.0, 4.0, 3.0]]
+
     @pytest.mark.parametrize("method", [False, True])
     def test_tdparams_gather(self, mode, method):
         # Gathering from a TensorDictParams gives a plain TensorDict with the
