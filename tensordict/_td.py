@@ -4308,7 +4308,15 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
             key, out, inplace=False, validated=True, non_blocking=False
         )
         # the id of out changes
-        return self._get_str(key, default=NO_DEFAULT)
+        out = self._get_str(key, default=NO_DEFAULT)
+        # checking the class first adds no guard to compiled code
+        if type(out) is not _SubTensorDict and _is_non_tensor(type(out)):
+            # a file keeps the string: an empty tensordict writes nothing (#4127)
+            raise RuntimeError(
+                f"cannot set a tensor collection in place of a non-tensor collection in {type(self._source).__name__}. "
+                f"Got self.get({key!r})={out}."
+            )
+        return out
 
     # Override: a plain, unlocked TensorDict in a plain source keeps its
     # entries, in every row of the source. Any other path replaces each level.
