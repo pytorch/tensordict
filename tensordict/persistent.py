@@ -537,7 +537,11 @@ class _H5Backend(_PersistentBackend):
         return h5py.File(filename, "w", locking=self.locking)
 
     def close(self, file) -> None:
-        file.close()
+        # ``file`` is an h5py.File for the root, but an h5py.Group for a nested
+        # tensordict, which has no close(). Its ``file`` is the File holding it.
+        # A closed object is falsy, and file.file raises once the file is closed.
+        if file:
+            file.file.close()
 
     def is_array(self, node) -> bool:
         import h5py

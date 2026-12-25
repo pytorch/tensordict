@@ -5072,6 +5072,19 @@ class TestH5Indexing:
             assert h5td.entry_class(key) is type(h5td.get(key)), key
 
 
+def test_nested_close_closes_file(tmp_path):
+    # #4136: close() of a nested tensordict raised AttributeError (h5py.Group
+    # has no close()) and left the file open
+    path = tmp_path / "data.h5"
+    TensorDict(train=dict(x=torch.ones(2))).to_h5(path).close()
+    train = PersistentTensorDict.from_h5(path)["train"]
+    train.close()
+    # the file is closed, so it can be opened for writing again
+    PersistentTensorDict.from_h5(path, mode="r+").close()
+    # closing again is a no-op
+    train.close()
+
+
 if __name__ == "__main__":
     args, unknown = argparse.ArgumentParser().parse_known_args()
     pytest.main([__file__, "--capture", "no", "--exitfirst"] + unknown)
