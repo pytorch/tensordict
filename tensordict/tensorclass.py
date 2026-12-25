@@ -4208,7 +4208,11 @@ def _warn_batch_size_lost(setattr_fn: Callable) -> Callable:
             and sys._getframe(1).f_code.co_filename.startswith(_LIBRARY_DIRS)
         ):
             old = self.batch_size
-            if type(old) is not torch.Size or old != torch.Size(value):
+            if not (
+                isinstance(old, (tuple, list))
+                and all(type(size) is int for size in old)
+                and tuple(old) == tuple(value)
+            ):
                 warnings.warn(
                     f"The tensordict that stores this {type(self).__name__} writes "
                     "its batch size into the field 'batch_size', whose value is "

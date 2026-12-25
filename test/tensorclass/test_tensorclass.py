@@ -10957,6 +10957,13 @@ class TestShadow:
                 h5["run"] = self._batch_size_field()
             assert set(h5.keys()) == {"y"}
 
+    def test_shadow_batch_size_field_lost_memmap(self, tmp_path):
+        # #4138: loading the object writes the equal batch size without a warning
+        with pytest.warns(UserWarning, match="Give the field another name"):
+            td = TensorDict(run=self._batch_size_field(), batch_size=[3])
+        td.memmap(tmp_path)
+        assert TensorDict.load_memmap(tmp_path)["run"].batch_size == torch.Size([3])
+
     def test_shadow_batch_size_field_kept(self):
         # #4138: no warning (an error in this file) if no value is lost
         run = self._batch_size_field()
