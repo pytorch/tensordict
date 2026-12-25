@@ -3284,6 +3284,20 @@ class PersistentTensorDict(
             self._forget_nested(key)
             self._create_nested_str(key[0])
 
+    def _only_adds_nested(self, key: tuple) -> bool:
+        """Whether ``_create_nested_tuple(key)`` replaces nothing in the file, and writes into nothing locked."""
+        # a part such as "/a" is a path: h5 reads it from the root of the file,
+        # so it can lead to an entry outside of the levels checked here
+        if self.is_locked or any("/" in part or part == "." for part in key):
+            return False
+        node = self._get_array(key[0], None)
+        if node is None:
+            # a soft link that leads nowhere is an entry too
+            return not self._contains_str(key[0])
+        if len(key) == 1 or self._backend.is_array(node):
+            return False
+        return self._get_str(key[0], NO_DEFAULT)._only_adds_nested(key[1:])
+
     # Override: one to_tensordict() read, outside the cache that the base
     # keeps while locked: a locked file would keep a copy of its data, and
     # later calls would miss writes from other processes. inplace=True raises.
