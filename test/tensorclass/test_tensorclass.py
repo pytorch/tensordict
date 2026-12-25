@@ -9017,6 +9017,63 @@ class TestMemmap:
         assert loaded.matrix.shape == (2, 0)
         assert loaded.matrix.dtype is torch.float64
 
+    @pytest.mark.parametrize("kind", ["subclass", "child", "shadow"])
+    def test_memmap_refresh_subclass(self, kind, tmp_path):
+        # #4195: for a subclass of TensorClass, this raised after it had loaded
+        # the values, and left the object unlocked and not memory-mapped.
+        class Data4195(TensorClass):
+            x: torch.Tensor
+
+        class Child4195(Data4195):
+            y: torch.Tensor = None
+
+        class Shadow4195(TensorClass, shadow=True):
+            x: torch.Tensor
+
+        cls = {"subclass": Data4195, "child": Child4195, "shadow": Shadow4195}[kind]
+        obj = cls(x=torch.zeros(2)).memmap(tmp_path)
+        # another process saves a larger tensor there
+        cls(x=torch.ones(3)).memmap(tmp_path)
+        assert obj.memmap_refresh_() is obj
+        assert obj.x.tolist() == [1, 1, 1]
+        assert obj.is_locked
+        assert obj.is_memmap()
+        assert obj.load_memmap_(obj.saved_path) is obj
+
+    def test_memmap_refresh_subclass_own_load(self, tmp_path):
+        # #4195: a load_memmap of the class is called, also a static one that
+        # wraps the method of TensorDict.
+        paths = []
+
+        class OwnLoad4195(TensorClass):
+            x: torch.Tensor
+
+            @staticmethod
+            @functools.wraps(TensorDict.load_memmap)
+            def load_memmap(prefix, **kwargs):
+                paths.append(prefix)
+                return TensorDict.load_memmap(prefix, **kwargs)
+
+        obj = OwnLoad4195(x=torch.zeros(2)).memmap(tmp_path)
+        assert obj.memmap_refresh_() is obj
+        assert paths == [tmp_path / "_tensordict"]
+
+    def test_memmap_refresh_subclass_post_init(self, tmp_path):
+        # #4195: __post_init__ does not run on the refreshed values, and would
+        # write its result into the file.
+        class PostInit4195(TensorClass, skip_post_init_on_rebuild=True):
+            x: torch.Tensor
+
+            def __post_init__(self):
+                self.x = self.x + 1
+
+        obj = PostInit4195(x=torch.zeros(2)).memmap(tmp_path / "save")
+        assert obj.memmap_refresh_().x.tolist() == [1, 1]
+        # an entry that is not a field raises
+        TensorDict(x=torch.zeros(2), z=torch.zeros(2)).memmap(tmp_path / "other")
+        with pytest.raises(ValueError, match="do not belong to the class"):
+            obj.load_memmap_(tmp_path / "other")
+
     def test_from_memmap(self, tmpdir):
         td = TensorDict(
             {
