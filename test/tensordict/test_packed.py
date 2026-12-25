@@ -2010,6 +2010,52 @@ class TestValues:
                 with pytest.raises(NotImplementedError, match="segment_reduce"):
                     getattr(td, name)()
 
+    # What a batch of test_default holds: an ordinary entry "e", and an entry "a"
+    # with these fields.
+    _PARTS = {
+        "nothing": {},
+        "e": {"e": None},
+        "a": {"a": "x"},
+        "a without fields": {"a": ""},
+        "a with another field": {"a": "y"},
+        "e and a": {"e": None, "a": "xy"},
+    }
+
+    def _part(self, name, start):
+        td, values = TensorDict(batch_size=[3]), torch.arange(3) % 2 + start
+        for key, fields in self._PARTS[name].items():
+            if fields is not None:
+                rows = {field: values + i for i, field in enumerate(fields)}
+                # as many rows as samples, so that the rows fit without counts
+                rows = TensorDict(rows, batch_size=[3])
+                td[key] = Packed(rows, counts=[1, 0, 2])
+            else:
+                td[key] = values
+        return td
+
+    @pytest.mark.parametrize("other", _PARTS)
+    @pytest.mark.parametrize("mine", _PARTS)
+    def test_default(self, mine, other):
+        a, b, default = self._part(mine, 1), self._part(other, 2), torch.tensor(1)
+        for op in (
+            "add sub mul div pow maximum minimum clamp_max clamp_min bitwise_and "
+            "logical_and"
+        ).split():
+            got = getattr(a, op)(b, default=default)
+            assert all(type(x) is Packed for k, x in got.items() if k == "a"), op
+            for x, y, z in zip(a.unbind(0), b.unbind(0), got.unbind(0)):
+                want = getattr(_plain(x), op)(_plain(y), default=default)
+                want = {key: x.tolist() for key, x in want.items(True, True)}
+                assert {k: v.tolist() for k, v in _plain(z).items(True, True)} == want
+
+    @pytest.mark.parametrize("swap", [False, True])
+    def test_default_per_sample(self, swap):
+        # it would line up with the rows, as one value for each
+        a, b = self._part("e", 1), self._part("a", 2)
+        a, b = (b, a) if swap else (a, b)
+        with pytest.raises(NotImplementedError, match="lines up a tensor"):
+            a.add(b, default=torch.arange(3))
+
 
 class TestMask:
     @pytest.mark.parametrize("shape", [(6,), (2, 3)], ids=str)

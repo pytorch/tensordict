@@ -1268,7 +1268,14 @@ def _maybe_broadcast_other(
                 _PACKED is not None
                 # a tensor or a number has no counts
                 and (kwargs or not all([type(x) in _UNCOUNTED for x in others]))
-                and _holds_packed(self)
+                and (
+                    _holds_packed(self)
+                    # default stands in for the entry that self lacks
+                    or (
+                        kwargs.get("default") is not None
+                        and any(map(_holds_packed, (*others, *kwargs.values())))
+                    )
+                )
             ):
                 others, kwargs = _packed_operands(self, op, others, kwargs)
             need_broadcast = False
