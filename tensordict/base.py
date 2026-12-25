@@ -4154,10 +4154,13 @@ def _has_input(value: Any, path: Sequence[str | int]) -> bool:
     value = _unwrap_params(value)
     members = value._members_as_lists()
     if members is not None:
+        if any(_has_input(member, path) for member in members):
+            return True
         # a number as a name also names a member
-        return any(type(part) is str and part.isdigit() for part in path) or any(
-            _has_input(member, path) for member in members
-        )
+        if not path or type(path[0]) is int or not path[0].isdigit():
+            return False
+        index = int(path[0])
+        return index < len(members) and _has_input(members[index], path[1:])
     if not path:
         if not isinstance(value, _TENSORDICT_TYPE):
             return any(True for _ in value.keys(True, True, is_leaf=_is_leaf_nontensor))

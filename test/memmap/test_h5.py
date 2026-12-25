@@ -4360,6 +4360,16 @@ def test_update_input_forms_for_file_in_wrapper(tmp_path):
     data = TensorDict(m=member(0))
     data.update_({"m": {"n": {"names": names, "x": torch.ones(3)}}})
     assert (files[0]["x"] == 1).all()
+    # a name that is a number, where no row has anything for the file
+    td.to_h5(tmp_path / "read.h5").close()
+    file = PersistentTensorDict.from_h5(tmp_path / "read.h5", mode="r")
+    data = _NestedData(a=torch.zeros(3), n=file, batch_size=[3])
+    data = TensorDict({"0": data}, batch_size=[3])
+    row = TensorDict({"0": {"a": torch.ones(())}})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        data.update_(LazyStackedTensorDict(row, row, row))
+    assert (data["0"].a == 1).all()
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
