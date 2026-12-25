@@ -118,10 +118,11 @@ def _default_for_leaves(
     return parts
 
 
-def _add_items(result: TensorDictBase, items: dict, other: Any) -> TensorDictBase:
+def _add_items(result: TensorDictBase, items: dict, other: Any) -> None:
     """Gives ``result`` the leaves ``items`` that it lacks, whose keys come from ``other``."""
     if not _has_packed(other):
-        return result.update(items)
+        result.update(items)
+        return
     if _has_lazy_stack(result) or _has_lazy_stack(other):
         # the leaves of a lazy stack do not pair with those of a dense entry
         raise NotImplementedError(
@@ -132,7 +133,6 @@ def _add_items(result: TensorDictBase, items: dict, other: Any) -> TensorDictBas
     for key, value in items.items():
         _add_packed_above(result, other, key)
         result.update({key: value})
-    return result
 
 
 def _pair_with_default(
@@ -344,7 +344,8 @@ class _PointwiseOps:
         # A lazy stack goes in whole: items has the index of each member.
         if _has_lazy_stack(tree):
             return result.update(tree)
-        return _add_items(result, items, other)
+        _add_items(result, items, other)
+        return result
 
     def _unary_foreach(self, op: str) -> Self:
         """Returns a new tensordict with the unary op ``op`` (``"abs"``, ``"exp"``...) applied to every leaf by ``_foreach``, or a copy of ``self`` if it has no leaves."""
