@@ -701,8 +701,33 @@ class TestPointwiseOps:
         td = TensorDict(a=torch.ones(1), batch_size=[1])
         empty = TensorDict(batch_size=[1])
         for left, right in [(td, empty), (empty, td)]:
-            with pytest.raises(RuntimeError, match="does not broadcast"):
+            with pytest.raises(RuntimeError, match="batch dim"):
                 left.add(right, default=torch.ones(2))
+
+    @pytest.mark.parametrize("string", [False, True])
+    def test_default_no_tensor_more_dims(self, string):
+        # #4139: a default with more dims than a nested entry broadcasts with it,
+        # as if both tensordicts have tensors
+        td = TensorDict(s="text") if string else TensorDict()
+        x = torch.tensor([2.0, 4.0])
+        other = TensorDict(n=TensorDict(a=x, batch_size=[2]))
+        result = td.div(other, default=torch.ones(1, 1))
+        assert result["n", "a"].equal(1 / x[None])
+        with pytest.raises(RuntimeError, match="batch dim"):
+            TensorDict(batch_size=[2]).div(
+                TensorDict(n=TensorDict(a=x, batch_size=[2]), batch_size=[2]),
+                default=torch.ones(1, 1),
+            )
+
+    def test_default_no_tensor_view(self):
+        # #4139: a view with a nested entry, and a default with dims
+        x = torch.arange(4.0)
+        source = TensorDict(n=TensorDict(b=x, batch_size=[4]), batch_size=[4])
+        view = source._get_sub_tensordict(slice(0, 2))
+        default = torch.tensor([1.0, 2.0])
+        td = TensorDict(s="text", batch_size=[2])
+        assert td.sub(view, default=default)["n", "b"].equal(default - x[:2])
+        assert view.sub(td, default=default)["n", "b"].equal(x[:2] - default)
 
     @pytest.mark.skipif(not _has_h5py, reason="h5py not available")
     def test_default_no_tensor_h5(self, tmpdir):

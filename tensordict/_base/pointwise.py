@@ -71,13 +71,14 @@ def _values_by_key(other: TensorCollection, keys: list) -> list:
 
 
 def _default_for_leaves(
-    td: TensorCollection, keys: list, vals: list, default: Any
+    td: TensorCollection, keys: list, vals: list, default: Any, *, keep_batch: bool
 ) -> list:
     """What stands in for the missing operand of each leaf ``vals`` of ``td``, under ``keys``.
 
     A ``default`` with dims broadcasts from the right with each leaf, as in
-    torch: the leaves of a lazy stack's members get their part of it. It raises
-    a ``RuntimeError`` if the result would lose the batch size.
+    torch: the leaves of a lazy stack's members get their part of it. With
+    ``keep_batch``, it raises a ``RuntimeError`` if a result would not keep the
+    batch dims of its node in ``td``.
     """
     if not isinstance(default, Tensor):
         # as torch does if both operands have tensors
@@ -86,29 +87,25 @@ def _default_for_leaves(
         return [default] * len(vals)
     parts = []
     for key, val in zip(keys, vals):
-        *parents, entry = _unravel_key_to_tuple(key)
-        node, path, names = _unwrap(td), (), ()
-        for name in parents:
-            if node._lazy:
-                path += ((node.stack_dim, int(name), len(node.tensordicts)),)
-                node = _unwrap(node.tensordicts[int(name)])
-            else:
-                names += (name,)
+        node, path, part = _unwrap(td), (), default
+        for name in _unravel_key_to_tuple(key)[:-1]:
+            members = node._members_as_lists()
+            if members is None:
                 node = _unwrap(node._get_str(name, NO_DEFAULT))
-        part = _keyword_operand(default, val.shape, path) if path else default
-        if part is None or not (
-            # the op must keep the batch dims
-            _is_unbatched(val)
-            or torch.broadcast_shapes(part.shape, val.shape)[: node.batch_dims]
-            == node.batch_size
+            else:
+                path += ((node.stack_dim, int(name), len(members)),)
+                node = _unwrap(members[int(name)])
+        if path:
+            part = _keyword_operand(default, val.shape, path)
+        if part is None or (
+            (keep_batch or path)
+            and not _is_unbatched(val)
+            and torch.broadcast_shapes(part.shape, val.shape)[: node.batch_dims]
+            != node.batch_size
         ):
-            shape = list(val.shape)
-            for stack_dim, _, size in reversed(path):
-                shape.insert(stack_dim, size)
             raise RuntimeError(
                 f"The default of shape {list(default.shape)} does not broadcast with "
-                f"the entry {(*names, entry) if names else entry!r} of shape {shape}, "
-                "or the result would not keep its batch dims."
+                f"the entry {key!r}, or the result would not keep its batch dims."
             )
         parts.append(part)
     return parts
@@ -129,7 +126,7 @@ def _pair_with_default(
     )
     if new_keys and not other_val:
         # other has no tensors
-        other_val = _default_for_leaves(td, keys, vals, default)
+        other_val = _default_for_leaves(td, keys, vals, default, keep_batch=True)
     elif default is not None:
         as_dict = dict(zip(keys, vals))
         vals = [as_dict.get(key, default) for key in new_keys]
@@ -293,7 +290,8 @@ class _PointwiseOps:
         keys, vals = other._items_list(True, True)
         if not vals:
             return self.copy()
-        defaults = _default_for_leaves(other, keys, vals, default)
+        # update() checks the results against the batch size of self
+        defaults = _default_for_leaves(other, keys, vals, default, keep_batch=False)
         if op == "rsub":
             # as rsub() computes it: torch.rsub has no sparse kernel
             vals = [
