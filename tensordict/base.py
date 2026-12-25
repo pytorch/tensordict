@@ -9685,7 +9685,14 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         )
         keys_vals = tuple(zip(*items))
         if not keys_vals:
-            return (), ()
+            if (
+                default is None
+                or not sorting_keys
+                or (isinstance(default, str) and default == "intersection")
+            ):
+                return (), ()
+            # keys without values: _pair_with_default puts default next to each
+            return sorting_keys, []
         keys, vals = keys_vals
         if sorting_keys is None:
             return list(keys), list(vals)
