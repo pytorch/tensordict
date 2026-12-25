@@ -1076,11 +1076,40 @@ def _reorders_members(sources, dests) -> bool:
     )
 
 
+def _reads_no_written_row(sources, dests) -> bool:
+    """Whether one entry of each row shows that no source is a dest of an earlier write.
+
+    Dynamo traces each step of a loop: there is one per row here, and one per
+    pair of rows in :func:`_overwrites_rows`. It cannot hash a tensordict, and
+    an ``id()`` would make it compile again for other rows.
+    """
+    rows = [*dests, *sources]
+    if {*map(type, rows)} != {TensorDict}:
+        return False
+    entries = dests[0]._tensordict.items()
+    key = next((key for key, value in entries if type(value) is Tensor), None)
+    tensors = [td._tensordict.get(key) for td in rows]
+    if {*map(type, tensors)} != {Tensor}:
+        return False
+    written = set()
+    for dest, source in zip(tensors, tensors[len(dests) :]):
+        if source in written:
+            return False
+        written.add(dest)
+    return True
+
+
 def _overwrites_rows(sources, dests) -> bool:
     """Whether writing ``sources`` to ``dests``, one after another, reads a tensor that an earlier write changed."""
+    if _reads_no_written_row(sources, dests):
+        return False
     is_leaf = _NESTED_TENSORS_AS_LISTS
-    for i, source in enumerate(sources):
-        for dest, written in zip(dests[:i], sources):
+    # one map() for all pairs that are ``distance`` writes apart
+    for distance in range(1, len(sources)):
+        later = sources[distance:]
+        if True not in list(map(operator.is_, later, dests)):
+            continue
+        for source, dest, written in zip(later, dests, sources):
             if source is dest and source is not written:
                 old = dict(dest.items(True, True, is_leaf=is_leaf))
                 for key, new in written.items(True, True, is_leaf=is_leaf):

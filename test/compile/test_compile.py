@@ -1416,6 +1416,47 @@ def test_compiled_lazy_stack_write_other_rows_shares():
         assert stack[i + 1]["b"] is other[i]["b"]
 
 
+@pytest.mark.parametrize("first", ["tensor", "nested", "string"])
+def test_compiled_lazy_stack_write_rows_of_two_stacks(first):
+    # #4043: the value holds rows of another stack and of the stack itself
+    def make(x):
+        rows = []
+        for row in x.unbind(0):
+            td = TensorDict()
+            if first == "nested":
+                td["n"] = TensorDict(b=row + 1)
+            elif first == "string":
+                td["s"] = "a string"
+            rows.append(td.set("a", row.clone()))
+        return lazy_stack(rows)
+
+    def fn(stack, other):
+        stack[:] = lazy_stack([other[0], stack[0], stack[2], other[1]])
+        return stack["a"] + 1
+
+    compiled = torch.compile(fn, backend="eager", fullgraph=True)
+    for _ in range(2):
+        x, y = torch.randn(2, 4, 3)
+        assert (compiled(make(x), make(y)) == fn(make(x), make(y))).all()
+
+
+def test_compiled_lazy_stack_write_other_rows_key_order():
+    # a value whose keys come in another order does not compile again
+    def fn(stack, other):
+        return stack.update_at_(other[1:], slice(1, None))["a"] + 1
+
+    def make(keys, value):
+        rows = [{key: torch.full((2,), value + i) for key in keys} for i in range(3)]
+        return lazy_stack([TensorDict(row) for row in rows])
+
+    graphs = EagerAndRecordGraphs()
+    compiled = torch.compile(fn, backend=graphs, fullgraph=True)
+    for keys in ("abc", "bca", "cab"):
+        result = compiled(make("abc", 0.0), make(keys, 10.0))
+        assert result[:, 0].tolist() == [1.0, 12.0, 13.0]
+    assert len(graphs.graphs) == 1
+
+
 def _row_values(value):
     if isinstance(value, torch.Tensor):
         return value.tolist()
