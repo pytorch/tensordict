@@ -1309,6 +1309,21 @@ class TestTensorDictStore:
         store_td.copy_(other)
         assert_allclose_td(store_td.to_tensordict(), other)
 
+    def test_inplace_methods_tensor_write_nested_store(self, store_td):
+        # #4106: the in-place math with a tensor operand writes to the store
+        # that a tensordict holds. The store would drop a gradient: the call
+        # then returns a new tensordict that has it.
+        store_td["a"] = torch.zeros(10, 3)
+        td = TensorDict(x=torch.zeros(10), s=store_td, batch_size=[10])
+        w = torch.arange(10.0)
+        expected = w.unsqueeze(-1).expand(10, 3)
+        assert td.add_(w) is td
+        torch.testing.assert_close(store_td["a"], expected)
+        result = td.mul_(torch.full((10,), 2.0, requires_grad=True))
+        assert result["s", "a"].requires_grad
+        torch.testing.assert_close(result["s", "a"].detach(), expected * 2)
+        torch.testing.assert_close(store_td["a"], expected)
+
     def test_inplace_methods_non_tensor(self, store_td):
         """The in-place methods skip a non-tensor entry, as on a TensorDict."""
         source = TensorDict(
