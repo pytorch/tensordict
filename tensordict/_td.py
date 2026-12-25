@@ -48,6 +48,7 @@ from tensordict.base import (
     _holds_its_tensors,
     _in_dense_is_empty,
     _InplaceWriteError,
+    _inputs_under,
     _is_accepted_class,
     _is_leaf_nontensor,
     _IS_LEAF_WITHOUT_NODES,
@@ -235,12 +236,14 @@ def _nested_copies(
         written.append((td, copies))
         return _wrap_as(td, copies) if _is_tensorclass(type(td)) else copies
     copies = td
-    n_written = len(written)
+    changes = len(written) + written.left_out
     if is_stack:
         copies = wrapped._stack_of_copies(written)
     elif isinstance(wrapped, (TensorDict, _SubTensorDict)):
         copies = wrapped._tree_of_copies(written)
-    return _wrap_as(td, copies) if len(written) > n_written else td
+    if len(written) + written.left_out == changes:
+        return td
+    return _wrap_as(td, copies)
 
 
 def _wrap_as(td: TensorDictBase, copies: TensorDictBase) -> TensorDictBase:
@@ -3379,10 +3382,17 @@ class TensorDict(TensorDictBase):
         copy back.
         """
         source = {}
+        inputs = written.inputs
         for key, value in self._tensordict.items():
             if _is_tensor_collection(type(value)) and not _is_non_tensor(type(value)):
+                written.inputs = _inputs_under(inputs, key)
+                if written.inputs == []:
+                    # update_ has nothing to write here
+                    written.left_out += 1
+                    continue
                 value = _nested_copies(value, written)
             source[key] = value
+        written.inputs = inputs
         return self._new_unsafe(
             source=source,
             batch_size=self.batch_size,

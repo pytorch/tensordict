@@ -4123,15 +4123,54 @@ class _Written(list):
     they broadcast a tensor. The broadcast writes the files in tensorclasses and
     ``TypedTensorDict``s itself, and returns a new tensordict where it can't
     (see ``_holds_leaves_of``), so ``_nested_copies`` leaves these as they are.
+
+    ``inputs`` holds the parts of the input of ``update_`` for the tensordict
+    that is being copied (see ``_input_parts``), and is ``None`` for the other
+    methods. ``left_out`` counts the nested tensordicts that the input has
+    nothing for: they aren't copied, so they are neither read nor written.
     """
 
     def __init__(self, method: str, operands: Sequence) -> None:
+        self.inputs = _input_parts(operands[:1]) if method == "update_" else None
+        self.left_out = 0
         self.opens_wrappers = method not in (
             "clamp_max_",
             "clamp_min_",
             "maximum_",
             "minimum_",
         ) or not any(isinstance(x, Tensor) and x.ndim for x in operands)
+
+
+def _input_parts(values: Sequence) -> list | None:
+    """The tensordicts that ``values``, the inputs of ``update_`` at one place, are made of.
+
+    The members of a lazy stack take its place, and tensordicts without a leaf
+    are left out. ``None``, for an input that can have something for each entry,
+    if a value is no tensordict or has a number as a key: ``("0", "a")`` also
+    names an entry of a member of a lazy stack.
+    """
+    parts = []
+    for value in values:
+        if not _is_nested_td(value):
+            return None
+        value = _unwrap_params(value)
+        members = value._members_as_lists()
+        if members is not None:
+            if (members := _input_parts(members)) is None:
+                return None
+            parts.extend(members)
+        elif any(key.isdigit() for key in value.keys()):
+            return None
+        elif any(True for _ in value.keys(True, True, is_leaf=_is_leaf_nontensor)):
+            parts.append(value)
+    return parts
+
+
+def _inputs_under(inputs: list | None, key: str) -> list | None:
+    """The parts of ``inputs``, as ``_input_parts`` gives them, for the nested tensordict ``key``: an empty list if they have nothing for it."""
+    if inputs is None or key.isdigit():
+        return None
+    return _input_parts([td._get_str(key, None) for td in inputs if key in td.keys()])
 
 
 def _write_back_members(written: list, method: str) -> None:

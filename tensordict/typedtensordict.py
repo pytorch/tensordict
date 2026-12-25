@@ -1143,8 +1143,12 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
         return self
 
     # Override: as in TensorDict, the method runs on a copy of self in which
-    # each file that the source holds is a copy of its leaves (#4117).
-    _inplace_on_nested_copies = TensorDict._inplace_on_nested_copies
+    # each file that the source holds is a copy of its leaves (#4117). Over a
+    # file, update_ writes the leaves that it changes itself.
+    def _inplace_on_nested_copies(self, method, *args, **kwargs):
+        if self._reads_return_copies:
+            return super()._inplace_on_nested_copies(method, *args, **kwargs)
+        return TensorDict._inplace_on_nested_copies(self, method, *args, **kwargs)
 
     def _tree_of_copies(self, written: _Written) -> TypedTensorDict:
         if not written.opens_wrappers:

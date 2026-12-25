@@ -5918,6 +5918,9 @@ class LazyStackedTensorDict(TensorDictBase):
                     if (
                         type(td)._inplace_on_nested_copies
                         is TensorDictBase._inplace_on_nested_copies
+                        # a TypedTensorDict over a file
+                        or type(td)._wrapped_attr is not None
+                        and td._reads_return_copies
                     ):
                         # a file, which update_ writes on its fast route
                         # too, once it has raised so
