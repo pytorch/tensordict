@@ -1550,6 +1550,39 @@ class TestH5Serialization:
                 h5td.set_("utf8", value)
         h5td.close()
 
+    # #4120: HDF5 keeps the last byte of a null-terminated string, the default of
+    # C programs and PyTables, for a NUL character
+    @pytest.mark.parametrize("encoding", ["ascii", "utf-8"])
+    def test_h5_long_string_in_place_null_terminated(self, tmp_path, encoding):
+        path = tmp_path / "file.h5"
+        tid = h5py.h5t.C_S1.copy()
+        tid.set_size(3)
+        if encoding == "utf-8":
+            tid.set_cset(h5py.h5t.CSET_UTF8)
+        assert tid.get_strpad() == h5py.h5t.STR_NULLTERM
+        with h5py.File(path, "w") as f:
+            h5py.h5d.create(f.id, b"names", tid, h5py.h5s.create_simple((2,)))
+        h5td = PersistentTensorDict(filename=path, mode="r+", batch_size=[2])
+        for value in ("", "a", "a\0\0", "ab\0", "ab"):
+            h5td.set_("names", value)
+            stored = value.encode().rstrip(b"\0")
+            assert h5td.file["names"][()].tolist() == [stored, stored]
+        for value in ("abc", "a\0b", "abc\0", "abcd"):
+            for write in (
+                lambda value: h5td.set_("names", value),
+                lambda value: h5td.set_at_("names", value, 1),
+            ):
+                with pytest.raises(ValueError, match="'/names'.* at most 2 bytes"):
+                    write(value)
+        if encoding == "utf-8":
+            with pytest.raises(ValueError, match="string of 3 bytes"):
+                h5td.set_("names", "a\u00e9")
+            h5td.set_at_("names", "\u00e9", 0)
+            assert h5td.file["names"].asstr()[()].tolist() == ["\u00e9", "ab"]
+        else:
+            assert h5td.file["names"][()].tolist() == [b"ab", b"ab"]
+        h5td.close()
+
     # #4120: only a string that would be cut raises the new error
     def test_h5_long_string_in_place_other_writes(self, tmp_path):
         path = tmp_path / "file.h5"

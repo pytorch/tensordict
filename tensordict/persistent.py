@@ -728,6 +728,22 @@ class _H5Backend(_PersistentBackend):
         if dtype.kind == "S":
             size, unit = dtype.itemsize, "bytes"
             length = len(value if value.isascii() else value.encode(errors="replace"))
+            if length < size:
+                return
+            import h5py
+
+            if (
+                # the bytes that tensordict wrote have no padding
+                not h5py.check_opaque_dtype(dtype)
+                and node.id.get_type().get_strpad() == h5py.h5t.STR_NULLTERM
+            ):
+                # as in C, HDF5 keeps the last byte for a NUL character
+                size -= 1
+                length -= value.endswith("\0")
+            if length > size:
+                # raises as h5py does for a string that it cannot encode
+                encoding = h5py.check_string_dtype(dtype).encoding
+                value.encode(encoding if type(value) is str else "ascii")
         elif dtype.kind == "U":
             size, unit = dtype.itemsize // 4, "characters"
             length = len(value)
@@ -735,12 +751,6 @@ class _H5Backend(_PersistentBackend):
             return
         if length <= size:
             return
-        if unit == "bytes":
-            import h5py
-
-            # raises as h5py does for a string that it cannot encode
-            encoding = h5py.check_string_dtype(dtype).encoding
-            value.encode(encoding if type(value) is str else "ascii")
         try:
             # HDF5 cannot convert a number to a string: this writes nothing,
             # but raises an OSError if h5py accepts the index
