@@ -109,6 +109,10 @@ sizes of the tensors: an `int64` array of shape `[n, ndim]` with one row
 for each of the `n` tensors. The `"shape"` of the entry is the shape of
 that array, `[n, ndim]`, and not the shape of the nested tensor.
 
+If none of the tensors has elements, `<key>.memmap` can be missing: the
+reader creates the nested tensor from the sizes. A nested tensor of 0 tensors
+needs no file, and its `"shape"` can be `[0, 0]`.
+
 `memmap` raises an error for a nested tensor with the `torch.jagged`
 layout.
 
