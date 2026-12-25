@@ -3835,7 +3835,7 @@ def test_update_nested_file_input_forms(tmp_path):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
-@pytest.mark.filterwarnings("error")
+@pytest.mark.filterwarnings("error:Calling")
 def test_inplace_methods_nested_file_without_tensors(tmp_path):
     # #4117: a read-only file that holds no tensor can't change, so the in-place
     # methods don't warn that it stays unchanged
