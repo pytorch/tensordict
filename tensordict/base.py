@@ -1110,6 +1110,13 @@ def _keyword_operand(other: Any, shape: torch.Size, path: tuple) -> Any:
     return other
 
 
+def _drop_leading_dims(other: Any, n: int) -> Any:
+    """Returns ``other`` without its first ``n`` dims, which have size 1."""
+    for _ in range(n):
+        other = other.squeeze(0)
+    return other
+
+
 def _float_or_complex(dtype: torch.dtype) -> bool:
     return dtype.is_floating_point or dtype.is_complex
 
@@ -1379,6 +1386,40 @@ def _maybe_broadcast_other(
             ]
             shapes = [shape, *[o.shape for o, f in zip(others, is_operand) if f]]
             shape = torch.broadcast_shapes(*shapes)
+            if inplace and shape != self.shape:
+                lead = len(shape) - self.ndim
+                if (
+                    lead > 0
+                    and shape[lead:] == self.shape
+                    and all(s == 1 for s in shape[:lead])
+                ):
+                    # The operands only add leading dims of size 1: drop them
+                    # and write into self. The expand below would write into a
+                    # copy of a lazy stack, and return it (#4178).
+                    return new_func(
+                        self,
+                        *[
+                            _drop_leading_dims(other, other.ndim - self.ndim)
+                            if flag
+                            else other
+                            for other, flag in zip(others, is_operand)
+                        ],
+                        *args,
+                        **kwargs,
+                    )
+                if _has_nested_copies(self):
+                    warnings.warn(
+                        f"{op}() got operands that broadcast the batch size "
+                        "to a larger one: the result is a new tensordict, "
+                        "and the lazy stacks of the tensordict "
+                        "are left unchanged, where a tensordict without "
+                        "lazy stacks raises. Starting with TensorDict 0.17, "
+                        "the default will change to raising that error. Use "
+                        f"the op that is not in place, {op[:-1]}(), to get "
+                        "the broadcast result.",
+                        FutureWarning,
+                        stacklevel=_user_stacklevel(),
+                    )
             if shape != self_expand.shape:
                 self_expand = self_expand.expand(shape)
             for other, flag in zip(others, is_operand):

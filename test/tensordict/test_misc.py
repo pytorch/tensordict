@@ -17,6 +17,7 @@ import warnings
 import pytest
 import torch
 from tensordict import (
+    lazy_stack,
     LazyStackedTensorDict,
     make_tensordict,
     pack_memmap,
@@ -1551,6 +1552,132 @@ class TestPointwiseOps:
         ):
             assert all((member["x"] == 1).all() for member in members)
         assert (nested["a"] == 1).all()
+
+    @staticmethod
+    def _leading_ones_container(container):
+        # #4178: a container of batch size [2] over a lazy stack whose leaf
+        # "x" holds [1.5, 2.5], and the lazy stacks that hold its values
+        @tensorclass
+        class MyClass:
+            x: torch.Tensor
+
+        class TypedX(TypedTensorDict):
+            x: torch.Tensor
+
+        def make_stack():
+            return LazyStackedTensorDict(
+                TensorDict(x=torch.tensor(1.5)), TensorDict(x=torch.tensor(2.5))
+            )
+
+        if container == "dense":
+            td = TensorDict(x=torch.tensor([1.5, 2.5]), batch_size=[2])
+            return td, td, []
+        if container == "lazy_stack":
+            stack = make_stack()
+            return stack, stack, [stack]
+        if container == "nested":
+            # a dense leaf next to a lazy stack: both are written
+            stack = make_stack()
+            td = TensorDict(x=torch.tensor([1.5, 2.5]), s=stack, batch_size=[2])
+            return td, td, [stack]
+        if container == "typed":
+            stack = make_stack()
+            return TypedX.from_tensordict(stack), stack, [stack]
+        data = lazy_stack(
+            [
+                MyClass(x=torch.tensor(1.5), batch_size=[]),
+                MyClass(x=torch.tensor(2.5), batch_size=[]),
+            ]
+        )
+        return data, data._tensordict, [data._tensordict]
+
+    @pytest.mark.parametrize(
+        "container", ["dense", "lazy_stack", "nested", "typed", "tensorclass"]
+    )
+    @pytest.mark.parametrize("operand", ["tensor", "tensordict"])
+    def test_inplace_leading_ones_writes_self(self, container, operand):
+        # #4178: an operand that only adds leading dims of size 1 to the
+        # batch size is written into self, which is returned, also for a
+        # lazy stack, whose expand would write into a copy
+        ops = [
+            ("add_", 1),
+            ("sub_", 1),
+            ("mul_", 1),
+            ("div_", 1),
+            ("pow_", 1),
+        ]
+        if operand == "tensor":
+            ops += [
+                ("maximum_", 1),
+                ("minimum_", 1),
+                ("clamp_min_", 1),
+                ("clamp_max_", 1),
+                ("lerp_", 0.25),
+            ]
+        values = torch.tensor([[2.0, 0.5]])
+        for name, extra in ops:
+            td, source, stacks = self._leading_ones_container(container)
+            if operand == "tensor":
+                other, member_other = values, values[0]
+            else:
+                other = TensorDict(x=values, batch_size=[1, 2])
+                if container == "nested":
+                    other["s"] = TensorDict(x=values, batch_size=[1, 2])
+                member_other = other[0]
+            args = (other, extra) if name == "lerp_" else (other,)
+            member_args = (member_other, extra) if name == "lerp_" else (member_other,)
+            expected = getattr(source.to_tensordict(), name)(*member_args)
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", FutureWarning)
+                result = getattr(td, name)(*args)
+            assert result is td, name
+            assert td.batch_size == torch.Size([2]), name
+            assert_allclose_td(source.to_tensordict(), expected)
+            for stack in stacks:
+                member_x = torch.stack([member["x"] for member in stack.tensordicts])
+                torch.testing.assert_close(member_x, expected["x"])
+
+    @pytest.mark.parametrize("container", ["lazy_stack", "nested", "tensorclass"])
+    def test_inplace_leading_ones_operators(self, container):
+        # #4178: td += x keeps the name bound to the container that holds the
+        # lazy stack, which is changed
+        other = torch.tensor([[2.0, 0.5]])
+        expected = torch.tensor([1.5, 2.5])
+        td, _, stacks = self._leading_ones_container(container)
+        alias = td
+        td += other
+        expected = expected + other[0]
+        td -= other
+        expected = expected - other[0]
+        td *= other
+        expected = expected * other[0]
+        td /= other
+        expected = expected / other[0]
+        td **= other
+        expected = expected ** other[0]
+        assert td is alias
+        for stack in stacks:
+            member_x = torch.stack([member["x"] for member in stack.tensordicts])
+            torch.testing.assert_close(member_x, expected)
+
+    def test_inplace_broadcast_batch_size_lazy_stack_warns(self):
+        # #4178: an operand that broadcasts the batch size otherwise gives a
+        # new tensordict and leaves the lazy stack as it was, where a dense
+        # tensordict raises: it warns before that changes to an error
+        stack, _, _ = self._leading_ones_container("lazy_stack")
+        other = torch.tensor([1.0, 2.0, 3.0])
+        stack = stack[:1]
+        before = stack["x"].clone()
+        with pytest.warns(FutureWarning, match="TensorDict 0.17"):
+            result = stack.add_(other)
+        assert result.batch_size == torch.Size([3])
+        torch.testing.assert_close(result["x"], before + other)
+        torch.testing.assert_close(stack["x"], before)
+        dense = TensorDict(x=torch.ones(1), batch_size=[1])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            with pytest.raises(RuntimeError):
+                dense.add_(other)
 
     @staticmethod
     def _typed_lazy_stack(kind, sizes, wrappers, tmp_path):
