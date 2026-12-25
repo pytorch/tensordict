@@ -1459,6 +1459,15 @@ def test_compiled_lazy_stack_update_own_rows_input(write):
     assert len(graphs.graphs) == 1
 
 
+def test_compiled_lazy_stack_update_own_rows_new_strings():
+    # #4064: the copy of a row does not guard on its non-tensor data
+    compiled = torch.compile(_update_from_own_rows, backend="eager", fullgraph=True)
+    for i in range(10):
+        stack = lazy_stack([TensorDict(s=f"call {i}, row {j}") for j in range(3)])
+        compiled(stack, "up")
+        assert [row["s"][-1] for row in stack.unbind(0)] == ["0", "0", "1"]
+
+
 def test_compiled_lazy_stack_update_rows_of_argument():
     # #4064: a source that shares rows with the stack, or does not, in turn
     def fn(stack, source):

@@ -1168,7 +1168,16 @@ def _copy_before_update(td, source, is_leaf, update_batch_size):
     if td._reads_return_copies:
         # an update writes into the arrays of a file
         return td._fast_apply(lambda x: x)
-    result = td.copy()
+    if is_dynamo_compiling() and type(td) is TensorDict:
+        # copy() would also copy the non-tensor data, and so guard on its values
+        result = td._new_unsafe(
+            dict(td._tensordict),
+            batch_size=td.batch_size,
+            device=td.device,
+            names=td._maybe_names(),
+        )
+    else:
+        result = td.copy()
     td, source, copy = map(_unwrap_params, (td, source, result))
     if isinstance(td, LazyStackedTensorDict):
         # update() pairs the members with those of a dense source too
