@@ -769,7 +769,7 @@ def _mixes_lazy_stacks(td: TensorDictBase, others: tuple) -> bool:
 
 
 def _match_stack_dims(
-    td: TensorDictBase, keys: list, *others: Any, default: Any = "intersection"
+    td: TensorDictBase, keys: list, *others: Any, default: Any = NO_DEFAULT
 ) -> tuple:
     """Returns ``others`` with their lazy stacks along the stack dims of ``td``, before the leaves are paired by key.
 
@@ -781,12 +781,13 @@ def _match_stack_dims(
     broadcast these inside each member.
 
     ``default`` is that of the op. The entries that ``td`` lacks are left out
-    for ``"intersection"``, also the value for an op that ignores them, and
-    kept for another value. With ``None``, they raise a ``KeyError`` in the
-    pairing, so ``others`` come back as they are.
+    for ``"intersection"`` and kept for a fill value. Ops without a default
+    can ignore extra keys but cannot drop rows (#4200). With ``None``,
+    extra keys raise a ``KeyError`` in the pairing, so ``others`` come back
+    as they are.
     """
     for key in keys:
-        if "0" in key and type(key) is tuple:
+        if type(key) is tuple:
             break
     else:
         return others
@@ -801,28 +802,35 @@ def _match_stack_dims(
             paths = _stack_paths(td, keys)
             cache[0] = keys, paths
     if paths:
+        # Check all paths first. Another stack can have too many members
+        # even when the first pair just needs restacking.
+        check_length = default is NO_DEFAULT
+        restack = False
         for other in others:
             if not isinstance(other, (float, Tensor)):
                 for path in paths:
-                    if _stack_dims_differ(td, other, path):
-                        return _restack(td, others, default)
+                    if _stack_dims_differ(td, other, path, check_length):
+                        restack = True
+        if restack:
+            return _restack(td, others, "intersection" if check_length else default)
     return others
 
 
 def _stack_paths(td: TensorDictBase, keys: list) -> list[tuple[str, ...]]:
-    """The paths in ``keys`` that lead through a container of ``td`` other than a ``TensorDict``, cut after the last ``"0"``."""
+    """The paths in ``keys`` through a container other than a ``TensorDict``, cut after the last member index."""
     paths = []
-    container = checked = ()
+    container = ()
+    checked = None
     for key in keys:
-        # A lazy stack lists its first member under "0". The leaves of one
-        # container share their path, and a longer path covers its start.
-        if "0" in key and type(key) is tuple and (path := key[:-1]) != container:
+        # One member per stack suffices. It need not be "0": the first
+        # member can be empty or have no matching leaf in update_.
+        if type(key) is tuple and (path := key[:-1]) != container:
             container = path
-            while path and path[-1] != "0":
+            while path and not path[-1].isdecimal():
                 path = path[:-1]
-            if path == checked[: len(path)]:
+            if not path or path[:-1] == checked:
                 continue
-            checked = path
+            checked = path[:-1]
             if type(td) is not _TENSORDICT_TYPE and type(td) is not _LAZY_STACK_TYPE:
                 td = _unwrap_params(td)
             node = td
@@ -855,7 +863,7 @@ def _restack(td: TensorDictBase, others: tuple, default: Any) -> tuple:
 
 
 def _stack_dims_differ(
-    td: TensorDictBase, other: TensorDictBase, path: tuple[str, ...]
+    td: TensorDictBase, other: TensorDictBase, path: tuple[str, ...], check_length: bool
 ) -> bool:
     """Returns whether ``path`` runs through a lazy stack of ``td`` and one of ``other`` along different dims.
 
@@ -877,12 +885,28 @@ def _stack_dims_differ(
                 continue
             if other._members_as_lists() is None:
                 return False
-        if td.stack_dim != other.stack_dim and td.batch_size == other.batch_size:
+        same_dim = td.stack_dim == other.stack_dim
+        if not same_dim and td.batch_size == other.batch_size:
             return True
+        members, other_members = td.tensordicts, other.tensordicts
+        # A member index is a batch coordinate, not an extra key that an
+        # in-place op can ignore. A shorter source can still update a prefix.
+        if (
+            check_length
+            and same_dim
+            and len(other_members) > len(members)
+            and not set(td._items_list(True, True)[0]).isdisjoint(
+                other._items_list(True, True)[0]
+            )
+        ):
+            raise RuntimeError(
+                f"Cannot pair a lazy stack of length {len(members)} "
+                f"with a longer one of length {len(other_members)}."
+            )
         index = int(part)
-        if index >= len(other.tensordicts):
+        if index >= len(other_members):
             return False
-        td, other = td.tensordicts[index], other.tensordicts[index]
+        td, other = members[index], other_members[index]
     return False
 
 

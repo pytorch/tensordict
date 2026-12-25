@@ -3441,6 +3441,92 @@ class TestLazyStackedTensorDict:
             getattr(self_td, op)(other)
         assert (self_td["n", "a"] == 1).all()
 
+    @pytest.mark.parametrize(
+        "op",
+        [
+            lambda a, b: a.add_(b),
+            lambda a, b: a.maximum_(b),
+            lambda a, b: a.lerp(end=b, weight=0.5),
+            lambda a, b: a.addcmul_(a, b),
+            lambda a, b: a.update_(b),
+            lambda a, b: a.copy_(b),
+        ],
+        ids="add_ maximum_ lerp addcmul_ update_ copy_".split(),
+    )
+    @pytest.mark.parametrize("length", [1, 2])
+    def test_longer_nested_stack(self, op, length):
+        # #4200: a third row is not an extra key that the op can ignore.
+        def make(size, value):
+            stack = lazy_stack([TensorDict(x=torch.tensor(value)) for _ in range(size)])
+            return TensorDict(z=torch.tensor(value), n=stack)
+
+        td = make(length, 1.0)
+        with pytest.raises(RuntimeError, match="lazy stack"):
+            op(td, make(3, 5.0))
+        assert td["z"].item() == 1
+        assert (td["n", "x"] == 1).all()
+
+    @pytest.mark.parametrize("op", ["maximum_", "lerp"])
+    def test_longer_stack(self, op):
+        a = self._stack_of_values(torch.ones(2), 0, "root")
+        b = self._stack_of_values(torch.full((3,), 5.0), 0, "root")
+        with pytest.raises(RuntimeError, match="lazy stack"):
+            if op == "lerp":
+                a.lerp(end=b, weight=0.5)
+            else:
+                a.maximum_(b)
+        assert (a["x"] == 1).all()
+
+    def test_update_longer_stack_matched_members(self):
+        # #4200: only the second member has matching leaves. A shorter
+        # source can still update that member and leave the others alone.
+        def make(size, value):
+            stack = lazy_stack(
+                [TensorDict()]
+                + [TensorDict(x=torch.tensor(value)) for _ in range(size - 1)]
+            )
+            return TensorDict(z=torch.tensor(value), n=stack)
+
+        a, b = make(2, 1.0), make(3, 5.0)
+        with pytest.raises(RuntimeError, match="lazy stack"):
+            a.update_(b)
+        assert a["z"].item() == 1
+        assert a["n"][1]["x"].item() == 1
+        b.update_(a)
+        assert b["n"][1]["x"].item() == 1
+        assert b["n"][2]["x"].item() == 5
+
+    def test_longer_stack_after_restack(self):
+        # The first pair needs restacking, the second has an extra row.
+        def make(size, dim, value):
+            first = self._stack_of_values(torch.full((2, 3), value), dim, "root")
+            last = self._stack_of_values(torch.full((size,), value), 0, "root")
+            return TensorDict(first=first, last=last)
+
+        a, b = make(2, 0, 1.0), make(3, 1, 5.0)
+        with pytest.raises(RuntimeError, match="lazy stack"):
+            a.add_(b)
+        assert (a["first", "x"] == 1).all()
+        assert (a["last", "x"] == 1).all()
+
+    def test_longer_stack_no_common_leaf(self):
+        # There are no leaves to pair for "n".
+        a = TensorDict(
+            z=torch.tensor(2.0),
+            n=lazy_stack([TensorDict(x=torch.tensor(1.0)) for _ in range(2)]),
+        )
+        b = TensorDict(
+            z=torch.tensor(5.0),
+            n=lazy_stack([TensorDict(y=torch.tensor(3.0)) for _ in range(3)]),
+        )
+        assert a.mul(b, default="intersection")["z"].item() == 10
+        with pytest.raises(KeyError):
+            a.add_(b)
+        assert a["z"].item() == 2
+        a.update_(b)
+        assert a["z"].item() == 5
+        assert (a["n", "x"] == 1).all()
+
     @staticmethod
     def _stack_of_values(values, stack_dim, kind):
         # values as the leaf "x" of a lazy stack along stack_dim, and the
