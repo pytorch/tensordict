@@ -3631,6 +3631,21 @@ class TestWorkers:
         )
         _assert_values(out, [_plain(s) * 2 for s in samples], samples)
 
+    @pytest.mark.parametrize("shared", [False, True])
+    @pytest.mark.parametrize("dim", [0, 1])
+    def test_map_out(self, dim, shared):
+        # a part of the batch along the second dim is a copy of the rows
+        batch = _batch(_samples("tensordict"), (2, 3)).select(
+            "cell", ("atoms", "rows", "pos")
+        )
+        for chunksize in (0, 1):
+            out = batch.clone().zero_()
+            out = out.share_memory_() if shared else out
+            kwargs = {"num_workers": 1, "chunksize": chunksize, "out": out}
+            kwargs["mp_start_method"] = mp.get_all_start_methods()[0]
+            batch.map(_double_values, dim, **kwargs, generator=torch.Generator())
+            _assert_flat(_flat(out), [_flat(batch * 2)])
+
 
 # Functions that write into a tensordict ``out``, each with ``td`` as its result
 _INTO = {

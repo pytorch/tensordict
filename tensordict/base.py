@@ -11993,8 +11993,10 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         else:
             length = None
         call_chunksize = 1
+        # out[index] copies the rows of a Packed entry, except along the first dim
+        at_index = out is not None and dim != 0 and _has_packed(out)
 
-        if out is not None and (out.is_shared() or out.is_memmap()):
+        if out is not None and (out.is_shared() or out.is_memmap()) and not at_index:
 
             def wrap_fn_with_out(fn, out):
                 @wraps(fn)
@@ -12037,13 +12039,16 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 if item is not None:
                     if out is not None:
                         if chunksize == 0:
-                            out[base_index + (start,)].update_(item)
+                            index = base_index + (start,)
                             start += 1
                         else:
                             end = start + item.shape[dim]
-                            chunk = base_index + (slice(start, end),)
-                            out[chunk].update_(item)
+                            index = base_index + (slice(start, end),)
                             start = end
+                        if at_index:
+                            out.update_at_(item, index)
+                        else:
+                            out[index].update_(item)
                     else:
                         imaplist.append(item)
             del imap
