@@ -4024,6 +4024,29 @@ class TestSaveLoad:
         assert out.load_memmap_(tmp_path) is out
         _assert_flat(_flat(out.contiguous()), [_flat(saved)])
 
+    @pytest.mark.parametrize("swap", [False, True])
+    @pytest.mark.parametrize("kind", ["tensordict", "tensorclass", "lazy stack"])
+    def test_load_over_another_type(self, kind, swap, tmp_path):
+        plain = TensorDict(energy=torch.ones(2), atoms=torch.ones(2), batch_size=[2])
+        if kind == "tensorclass":
+            plain = Crystal.from_tensordict(plain)
+        elif kind == "lazy stack":
+            plain = lazy_stack(list(plain.unbind(0)))
+        saved, old = Packed(_atoms(3), counts=[1, 2]), plain
+        if swap:
+            saved, old = old, saved
+        saved, old = (TensorDict(n=x, batch_size=[2]) for x in (saved, old))
+        saved.memmap(tmp_path)
+        out = old.clone()
+        assert out.load_memmap_(tmp_path) is out
+        assert type(out["n"]) is type(saved["n"])
+        assert tensordict.assert_close(out, saved)
+        # an entry cannot turn into one of another type itself
+        out = old.clone()["n"]
+        with pytest.raises((RuntimeError, ValueError)):
+            out.load_memmap_(tmp_path / "n")
+        assert tensordict.assert_close(out, old["n"])
+
     def test_stack_mapped_elsewhere(self, tmp_path):
         # the stack raises before it changes a file of the batch that is there
         samples = [TensorDict(a=Packed(_atoms(n))) for n in (1, 2)]

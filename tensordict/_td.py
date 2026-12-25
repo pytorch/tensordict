@@ -2643,7 +2643,8 @@ class TensorDict(TensorDictBase):
             metadata["device"] = torch.device(metadata["device"])
         metadata["shape"] = torch.Size(metadata.get("shape", ()))
 
-        if out is None:
+        if out is None or _is_packed(type(out)):
+            out = None  # the loaded tensordict replaces a Packed entry
             result = cls(
                 {},
                 batch_size=metadata.pop("shape"),

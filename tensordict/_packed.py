@@ -1444,6 +1444,8 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
     # Override: reads the counts into memory, and maps the rows.
     @classmethod
     def _load_memmap(cls, prefix, metadata, device=None, out=None, **kwargs):
+        if type(out) is not cls:
+            out = None  # the loaded entry replaces one of another type
         shape = {"shape": metadata["shape"], "dtype": "torch.int64"}
         counts = TensorDict._load_memmap(prefix, {"counts": shape}, **kwargs)["counts"]
         counts = counts.as_subclass(Tensor).clone()
