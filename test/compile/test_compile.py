@@ -1440,20 +1440,37 @@ def test_compiled_lazy_stack_write_rows_of_two_stacks(first):
         assert (compiled(make(x), make(y)) == fn(make(x), make(y))).all()
 
 
-def test_compiled_lazy_stack_write_other_rows_key_order():
-    # a value whose keys come in another order does not compile again
+@pytest.mark.parametrize("change", ["value_keys", "stack_keys", "kept_rows"])
+def test_compiled_lazy_stack_write_other_rows_compiles_once(change):
+    # what the write itself does not read must not make it compile again: the
+    # order of the value's keys in update_at_, the stack's other keys and their
+    # order in stack[index] = value, and rows that keep their place
     def fn(stack, other):
-        return stack.update_at_(other[1:], slice(1, None))["a"] + 1
+        if change == "value_keys":
+            stack.update_at_(other[1:], slice(1, None))
+        elif change == "stack_keys":
+            stack[1:] = other[1:]
+        else:
+            stack[:] = lazy_stack([stack[0], other[1], other[2]])
+        return stack[1]["a"] + stack[2]["b"]
 
-    def make(keys, value):
+    def make(value, keys="ab", size=2):
         rows = [{key: torch.full((2,), value + i) for key in keys} for i in range(3)]
+        rows[0]["a"] = torch.ones(size)
         return lazy_stack([TensorDict(row) for row in rows])
 
     graphs = EagerAndRecordGraphs()
     compiled = torch.compile(fn, backend=graphs, fullgraph=True)
-    for keys in ("abc", "bca", "cab"):
-        result = compiled(make("abc", 0.0), make(keys, 10.0))
-        assert result[:, 0].tolist() == [1.0, 12.0, 13.0]
+    # more than torch compiles for one function, 8
+    for i, extra in enumerate("cdefghijkl"):
+        keys = f"ab{extra}" if i % 2 else f"{extra}ba"
+        stack = make(
+            0.0,
+            keys if change == "stack_keys" else "ab",
+            i + 2 if change == "kept_rows" else 2,
+        )
+        other = make(10.0, ("ab", "ba")[i % 2] if change == "value_keys" else "ab")
+        assert compiled(stack, other).tolist() == [23.0, 23.0]
     assert len(graphs.graphs) == 1
 
 
