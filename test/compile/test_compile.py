@@ -227,6 +227,20 @@ def test_compile_td_mul_keeps_foreach():
     assert torch._foreach_mul in targets
 
 
+@pytest.mark.parametrize("device", ["cpu", "meta"])
+def test_compile_td_norm_some_on_meta(device):
+    # #4135: with one tensor on meta, the norm of the other was uninitialized
+    # memory. The check for it must not add a node (getattr) to the graph.
+    td = TensorDict(a=torch.full((4,), 1.5), b=torch.ones(4, device=device))
+    backend = EagerAndRecordGraphs()
+    norms = torch.compile(lambda t: t.norm(), fullgraph=True, backend=backend)(td)
+    assert norms["a"].item() == 3.0
+    assert norms["b"].device.type == device
+    targets = [node.target for node in backend.graphs[0].graph.nodes]
+    assert targets.count(torch._foreach_norm) == (2 if device == "meta" else 1)
+    assert getattr not in targets
+
+
 @pytest.mark.parametrize(
     "key",
     ["a", ("b",), ("a", "b", "action"), ("c", ("d",))],
