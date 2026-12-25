@@ -1935,6 +1935,68 @@ class TestH5Serialization:
         assert h5td["nested"].batch_size == (3,)
         h5td.close()
 
+    @pytest.mark.parametrize("entry", ["str", "number", "stack", "column", "tensor"])
+    @pytest.mark.parametrize("key", ["a", ("a", "b"), ("n", "a"), ("n", "a", "b", "c")])
+    def test_create_nested_view_over_non_tensor(self, tmp_path, entry, key):
+        # #4127: create_nested on a view of a file did nothing over a non-tensor
+        # entry. It raises, as over a tensor, and the file keeps the entry.
+        value = {
+            "str": "text",
+            "number": NonTensorData(3, batch_size=[3]),
+            "stack": NonTensorStack("p", "q", "r"),
+        }.get(entry, torch.ones(3))
+        nested = TensorDict(a=value, y=torch.ones(3), batch_size=[3])
+        td = TensorDict(a=value, n=nested, batch_size=[3])
+        file = td.to_h5(tmp_path / "file.h5")
+        if entry == "column":
+            # a string column that another tool wrote
+            for group in (file.file, file.file["n"]):
+                del group["a"]
+                group["a"] = np.array([b"p", b"q", b"r"])
+        path = key if isinstance(key, tuple) else (key,)
+        raw = file.file["/".join(path[: path.index("a") + 1])]
+        before = raw[()]
+        for view in (
+            file[0],
+            file[:2],
+            file[[0, 1]],
+            file[torch.tensor([True, False, True])],
+            file[:2][0],
+            lazy_stack([file[0], file[1]]),
+        ):
+            with pytest.raises(RuntimeError):
+                view.create_nested(key)
+        if path[0] == "n":
+            with pytest.raises(RuntimeError):
+                file["n"][0].create_nested(path[1:])
+        assert set(file.keys(True)) == {"a", "n", ("n", "a"), ("n", "y")}
+        np.testing.assert_array_equal(raw[()], before)
+        file.close()
+
+    def test_create_nested_view_adds_next_to_non_tensor(self, tmp_path):
+        # #4127: a view of a file still creates a path without a leaf on it, and
+        # keeps the groups that are there
+        nested = TensorDict(a="text", y=torch.ones(3), batch_size=[3])
+        file = TensorDict(a="text", n=nested, batch_size=[3]).to_h5(tmp_path / "f.h5")
+        view = file[0]
+        assert view.create_nested(("n", "b", "c")) is view
+        view.create_nested("n").create_nested("new")
+        assert set(file.keys(True)) == {
+            "a",
+            "n",
+            ("n", "a"),
+            ("n", "y"),
+            ("n", "b"),
+            ("n", "b", "c"),
+            "new",
+        }
+        assert (file["n", "y"] == 1).all()
+        assert file["new"].batch_size == (3,)
+        # the file itself replaces the string
+        file.create_nested(("a", "b"))
+        assert set(file["a"].keys()) == {"b"}
+        file.close()
+
     def test_create_nested_read_only(self, tmp_path):
         # a read-only file raises the ValueError of h5py's create_group, for a
         # string key and for a tuple key, as before #3008's fix

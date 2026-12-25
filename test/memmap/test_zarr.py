@@ -2714,6 +2714,17 @@ class TestZarrWriteOps:
             ro.create_nested(("new", "y"))
         assert set(ro.keys(True)) == {"a", "b", ("b", "c")}
 
+    @pytest.mark.parametrize("key", ["s", ("s", "x"), ("b", "s", "x")])
+    def test_create_nested_view_over_non_tensor(self, ztd, key):
+        # #4127: create_nested on a view of a store did nothing over a string
+        ztd["s"] = "text"
+        ztd["b", "s"] = "text"
+        for view in (ztd[0], ztd[:2]):
+            with pytest.raises(RuntimeError, match="in place of a non-tensor"):
+                view.create_nested(key)
+        assert set(ztd.keys(True)) == {"a", "b", ("b", "c"), "s", ("b", "s")}
+        assert ztd["s"] == ztd["b", "s"] == "text"
+
     @pytest.mark.parametrize("op", ["del_", "pop", "create_nested", "rename_key_"])
     def test_replace_group_through_child(self, tmp_path, op):
         # a group that a child deletes or replaces is not served from the
