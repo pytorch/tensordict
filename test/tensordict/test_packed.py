@@ -5739,6 +5739,24 @@ class TestCompile:
         # Other sizes compile once more at most, for a dynamic number of rows
         assert graphs[1:] == graphs[1:2] * 3
 
+    @_params(
+        {"zero_": lambda batch: batch.zero_(), "clamp": lambda batch: batch.clamp(0, 1)}
+    )
+    def test_class_that_checks_its_shapes(self, op):
+        # Compiled code cannot leave out its __post_init__, as empty() does
+        class Rows(TensorClass):
+            x: Tensor
+
+            def __post_init__(self):
+                if self.x.ndim != 1:
+                    raise ValueError("Expected one value per row.")
+
+        rows = Rows(torch.arange(3.0), batch_size=[3])
+        batch = TensorDict(a=Packed(rows, counts=[1, 2]), batch_size=[2])
+        out = torch.compile(op, backend="eager", fullgraph=True)(batch.clone())
+        assert type(out["a"].rows) is Rows
+        assert tensordict.assert_close(out, op(batch))
+
     def test_forces(self):
         # torch.compile has no double backward, except through torch.func.grad
         layer = torch.nn.Linear(3, 1)

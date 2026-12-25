@@ -1362,8 +1362,12 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
         else:
             fields = [key[1:] for key in keys if key[0] == "rows"]
         if not fields and not kwargs.get("inplace"):
-            # empty() leaves out the __post_init__ of a class, which would see no fields
-            return self._with_rows(_td_method(self.rows, "empty")())
+            # empty() leaves out the __post_init__ of a class, which would see no
+            # fields. Compiled code cannot, so it leaves out the class
+            rows = self.rows
+            if is_compiling() and hasattr(type(rows), "__post_init__"):
+                rows = base._unwrap(rows)
+            return self._with_rows(_td_method(rows, "empty")())
         rows = self.rows._select(*fields, strict=strict, **kwargs)
         return self if rows is self.rows else self._with_rows(rows)
 
