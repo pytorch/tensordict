@@ -127,6 +127,15 @@ def _key_without_index(td: TensorCollection, key: NestedKey) -> tuple[str, ...]:
     return (*names, leaf)
 
 
+def _lists_members(keys: list) -> bool:
+    """Whether ``keys`` may have the index of a member of a lazy stack, as in ``("0", "a")``."""
+    for key in keys:
+        # digits sort before letters
+        if type(key) is tuple and min(key) < ":":
+            return True
+    return False
+
+
 def _check_stacks_pair(
     td: TensorCollection, keys: list, other: TensorCollection, new_keys: list
 ) -> None:
@@ -134,14 +143,10 @@ def _check_stacks_pair(
 
     Its key, such as ``("0", "a")`` next to ``"a"``, does not pair (#4164).
     """
-    for key in new_keys:
-        # digits sort before letters: only a key like ("0", "a") needs a closer look
-        if type(key) is tuple and min(key) < ":":
-            break
-    else:
+    if not _lists_members(new_keys):
         return
     held = {_key_without_index(td, key) for key in keys}
-    for key in set(new_keys).difference(keys):
+    for key in sorted(set(new_keys).difference(keys), key=str):
         name = _key_without_index(other, key)
         if name in held or name != _unravel_key_to_tuple(key):
             raise RuntimeError(
@@ -163,9 +168,10 @@ def _pair_with_default(
     are those that ``other._items_list`` returns for it, and ``default``
     stands in for the leaves that ``td`` lacks.
     """
-    has_dims = isinstance(default, Tensor) and default.ndim > 0
+    # the leaves of a lazy stack's members get their part of a default with dims
+    split = isinstance(default, Tensor) and default.ndim > 0 and _lists_members(keys)
     new_keys, other_val = other._items_list(
-        True, True, sorting_keys=keys, default=NO_DEFAULT if has_dims else default
+        True, True, sorting_keys=keys, default=NO_DEFAULT if split else default
     )
     if new_keys and not other_val:
         # other has no tensors
@@ -177,8 +183,7 @@ def _pair_with_default(
         as_dict = dict(zip(keys, vals))
         vals = [as_dict.get(key, default) for key in new_keys]
         keys = new_keys
-        if has_dims:
-            # the leaves of a lazy stack's members get their part of default
+        if split:
             only = [i for i, val in enumerate(other_val) if val is NO_DEFAULT]
             args = [keys[i] for i in only], [vals[i] for i in only], default
             for i, part in zip(only, _default_for_leaves(td, *args, keep_batch=False)):
