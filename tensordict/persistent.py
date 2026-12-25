@@ -1422,8 +1422,28 @@ class _ZarrBackend(_PersistentBackend):
             )
         return shape
 
+    @classmethod
+    def _copy_int_arrays(cls, idx):
+        """``idx`` with an int64 copy of each array of integers in it.
+
+        But not of uint64, whose large values int64 cannot hold.
+        """
+        if isinstance(idx, tuple):
+            return tuple(cls._copy_int_arrays(item) for item in idx)
+        if (
+            isinstance(idx, np.ndarray)
+            and idx.dtype.kind in "iu"
+            and np.can_cast(idx.dtype, np.int64)
+        ):
+            return idx.astype(np.int64)
+        return idx
+
     def write_at(self, node, idx, value) -> None:
-        idx = self._normalize_index(idx)
+        original_idx = self._normalize_index(idx)
+        # zarr before 3.4 adds the length of the dim to the negative entries of
+        # an index array, in place and in the dtype of the array: it gets int64
+        # copies (#4126)
+        idx = self._copy_int_arrays(original_idx)
         strings = None
         if (
             isinstance(value, _ZarrNonTensorPayload)
@@ -1509,7 +1529,7 @@ class _ZarrBackend(_PersistentBackend):
             )
             try:
                 full = node[...]
-                full[idx] = value
+                full[original_idx] = value
                 node[...] = full
             except Exception:
                 raise err
