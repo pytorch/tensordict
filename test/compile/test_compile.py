@@ -1276,6 +1276,18 @@ class _RowTC(TensorClass):
     a: torch.Tensor
 
 
+class _RowText(TypedTensorDict):
+    s: str
+
+
+class _RowHalved(TensorClass):
+    a: torch.Tensor
+    s: str = ""
+
+    def __post_init__(self):
+        self.a = self.a / 2
+
+
 def _write_own_rows(stack, write):
     if write == "up":
         stack[1:] = stack[:-1]
@@ -1459,13 +1471,56 @@ def test_compiled_lazy_stack_update_own_rows_input(write):
     assert len(graphs.graphs) == 1
 
 
-def test_compiled_lazy_stack_update_own_rows_new_strings():
-    # #4064: the copy of a row does not guard on its non-tensor data
+@pytest.mark.parametrize("equal", [True, False])
+@pytest.mark.parametrize(
+    "kind", ["string", "tensorclass", "lazy", "typed", "typed_lazy", "params"]
+)
+def test_compiled_lazy_stack_update_own_rows_new_strings(kind, equal):
+    # #4064: the copy of a row does not guard on its non-tensor data. Equal rows
+    # were right before, with one compilation
+    def make(text):
+        td = TensorDict(s=text)
+        if kind == "string":
+            return td
+        elif kind == "lazy":
+            return TensorDict(n=lazy_stack([td, TensorDict(s="other")]))
+        elif kind == "typed":
+            return _RowText.from_tensordict(td)
+        elif kind == "typed_lazy":
+            return TensorDict(n=_RowText.from_tensordict(lazy_stack([td])))
+        td = TensorDict(n=_RowHalved(a=torch.ones(2), s=text))
+        if kind == "params":
+            return TensorDict(p=TensorDictParams(td, no_convert=True))
+        return td
+
+    def texts(stack):
+        return [re.findall(r"call \d+, row \d", str(td.to_dict())) for td in stack]
+
     compiled = torch.compile(_update_from_own_rows, backend="eager", fullgraph=True)
     for i in range(10):
-        stack = lazy_stack([TensorDict(s=f"call {i}, row {j}") for j in range(3)])
+        rows = [0, 0, 0] if equal else [0, 1, 2]
+        stack = LazyStackedTensorDict(*[make(f"call {i}, row {j}") for j in rows])
         compiled(stack, "up")
-        assert [row["s"][-1] for row in stack.unbind(0)] == ["0", "0", "1"]
+        assert texts(stack.unbind(0)) == [
+            [f"call {i}, row {j}"] for j in rows[:1] + rows[:-1]
+        ]
+
+
+@pytest.mark.parametrize("equal", [True, False])
+@pytest.mark.parametrize("write", ["up", "swap", "reverse"])
+def test_compiled_lazy_stack_update_own_rows_post_init(write, equal):
+    # #4064: the copy of a row does not run __post_init__ again. Equal rows were
+    # right before
+    def make():
+        a = torch.full((3, 1), 8.0) if equal else torch.arange(3.0).view(3, 1)
+        return lazy_stack([TensorDict(n=_RowHalved(a=row)) for row in a])
+
+    stack, expected = make(), make()
+    torch.compile(_update_from_own_rows, backend="eager", fullgraph=True)(stack, write)
+    _update_from_own_rows(expected, write)
+    assert [td["n"].a.item() for td in stack.unbind(0)] == [
+        td["n"].a.item() for td in expected.unbind(0)
+    ]
 
 
 def test_compiled_lazy_stack_update_rows_of_argument():

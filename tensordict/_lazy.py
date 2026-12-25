@@ -1158,6 +1158,38 @@ def _unwrap_params(td) -> Any:
     return td if params is None else _unwrap_params(params)
 
 
+def _copy_compiled(td):
+    """``td.copy()``, in code that Dynamo compiles, for :func:`_copy_before_update`.
+
+    It keeps the entries as they are, as a copy of the non-tensor data guards on
+    its values, and runs no ``__post_init__``.
+    """
+    if type(td) is TensorDict:
+        return td._new_unsafe(
+            dict(td._tensordict),
+            batch_size=td.batch_size,
+            device=td.device,
+            names=td._maybe_names(),
+        )
+    if type(td) is LazyStackedTensorDict and td.tensordicts:
+        return LazyStackedTensorDict(
+            *map(_copy_compiled, td.tensordicts),
+            stack_dim=td.stack_dim,
+            stack_dim_name=td._td_dim_name,
+        )
+    if _is_tensorclass(type(td)) and not _is_non_tensor(type(td)):
+        result = type(td).__new__(type(td))
+        object.__setattr__(result, "_tensordict", _copy_compiled(td._tensordict))
+        object.__setattr__(result, "_non_tensordict", dict(td._non_tensordict))
+        return result
+    if getattr(type(td), "_wrapped_attr", None) is not None:
+        # a TypedTensorDict
+        return type(td)._wrap_td(_copy_compiled(_unwrap(td)))
+    if getattr(td, "_param_td", None) is not None:
+        return type(td)._new_unsafe(_copy_compiled(td._param_td), no_convert="skip")
+    return td.copy()
+
+
 def _copy_before_update(td, source, is_leaf, update_batch_size):
     """A copy of ``td`` that ``td.update(source)`` does not change.
 
@@ -1165,19 +1197,12 @@ def _copy_before_update(td, source, is_leaf, update_batch_size):
     other entries. So the copy holds copies of those tensordicts, and the other
     entries as they are.
     """
-    if td._reads_return_copies:
+    compiling = is_dynamo_compiling()
+    # unwrapped, a TypedTensorDict over a lazy stack holds its entries
+    if (_unwrap(td) if compiling else td)._reads_return_copies:
         # an update writes into the arrays of a file
         return td._fast_apply(lambda x: x)
-    if is_dynamo_compiling() and type(td) is TensorDict:
-        # copy() would also copy the non-tensor data, and so guard on its values
-        result = td._new_unsafe(
-            dict(td._tensordict),
-            batch_size=td.batch_size,
-            device=td.device,
-            names=td._maybe_names(),
-        )
-    else:
-        result = td.copy()
+    result = _copy_compiled(td) if compiling else td.copy()
     td, source, copy = map(_unwrap_params, (td, source, result))
     if isinstance(td, LazyStackedTensorDict):
         # update() pairs the members with those of a dense source too
