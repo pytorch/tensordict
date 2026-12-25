@@ -4211,6 +4211,30 @@ class TestSaveLoad:
         loaded = TensorDict.load_memmap(saved)
         assert type(loaded["g"] if nested else loaded) is LazyStackedTensorDict
 
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("lazy", [False, True])
+    def test_save_that_raises_keeps_the_older_one(self, lazy, num_threads, tmp_path):
+        # The rows are mapped to files of another save, which stops this one
+        def make(entry):
+            td = TensorDict(z=torch.zeros(2), a=entry, batch_size=[2])
+            return lazy_stack(list(td.unbind(0))) if lazy else td
+
+        def files():
+            paths = [path for path in sorted(saved.rglob("*")) if path.is_file()]
+            return {path: path.read_bytes() for path in paths}
+
+        saved = tmp_path / "saved"
+        make(Packed(_atoms(3), counts=[1, 2])).memmap(saved)
+        before = files()
+        entry = Packed(_atoms(3), counts=[1, 2]).memmap(tmp_path / "other")
+        batch = make(entry)
+        batch["z"] = torch.ones(2)  # it is written before the rows
+        if lazy:
+            batch.tensordicts[1]["a"] = entry[1]
+        with pytest.raises(RuntimeError, match="already has a file associated"):
+            batch.memmap(saved, num_threads=num_threads)
+        assert files() == before
+
     def test_load_into_a_class_that_checks_its_values(self, tmp_path):
         batch = TensorDict(
             a=Packed(_CheckedRows(torch.arange(3.0), batch_size=[3]), counts=[1, 2]),
