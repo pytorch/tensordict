@@ -1941,6 +1941,19 @@ class TestNestedTensor:
         for t1, t2 in zip(td["tokens"].unbind(0), tdmemmap["tokens"].unbind(0)):
             assert (t1 == t2).all()
 
+    @pytest.mark.parametrize("prefix", ["dir", "data.tdz"])
+    def test_memmap_nested_all_empty_elements(self, prefix, tmpdir):
+        # https://github.com/pytorch/tensordict/issues/4134
+        x = torch.nested.nested_tensor([torch.zeros(0, 2), torch.zeros(0, 2)])
+        path = Path(tmpdir) / prefix
+        td = TensorDict(x=x, y=torch.ones(2)).memmap(path)
+        loaded = TensorDict.load_memmap(path)
+        assert set(loaded.keys()) == {"x", "y"}
+        assert loaded["x"].is_nested
+        assert [t.shape for t in loaded["x"].unbind(0)] == [torch.Size([0, 2])] * 2
+        if prefix == "dir":
+            assert "x" in td.memmap_refresh_().keys()
+
     @pytest.mark.parametrize("with_filename", [False, True])
     def test_from_tensor_jagged_raises(self, with_filename, tmpdir):
         # https://github.com/pytorch/tensordict/issues/1924

@@ -2634,15 +2634,38 @@ class TensorDict(TensorDictBase):
             if not memmap_file_exists:
                 # torch.from_file does not create a backing file for a tensor
                 # with no elements. Such tensors can be reconstructed from
-                # their metadata; a missing non-empty (or nested) tensor is an
-                # incomplete entry and must not be synthesized.
-                if entry_metadata.get("is_nested", False) or shape.numel():
+                # their metadata; a missing non-empty tensor is an incomplete
+                # entry and must not be synthesized. A nested tensor whose
+                # elements are all empty is rebuilt from its saved shapes (#4134).
+                if entry_metadata.get("is_nested", False):
+                    shape_file = memmap_file.with_suffix(".shape.memmap")
+                    shape_file_size = _file_size(shape_file)
+                    if shape_file_size is None or not shape.numel():
+                        continue
+                    shape = _memmap_tensor_from_path(
+                        shape_file,
+                        shape=shape,
+                        dtype=torch.long,
+                        mode="r",
+                        size=shape_file_size,
+                    ).clone()
+                    if shape.prod(-1).sum():
+                        continue
+                    tensor = torch._nested_view_from_buffer(
+                        torch.empty(0, dtype=_STR_DTYPE_TO_DTYPE[dtype]),
+                        shape,
+                        *torch._nested_compute_contiguous_strides_offsets(shape),
+                    )
+                    if device is not None:
+                        tensor = tensor.to(device)
+                elif shape.numel():
                     continue
-                tensor = torch.empty(
-                    shape,
-                    device=device,
-                    dtype=_STR_DTYPE_TO_DTYPE[dtype],
-                )
+                else:
+                    tensor = torch.empty(
+                        shape,
+                        device=device,
+                        dtype=_STR_DTYPE_TO_DTYPE[dtype],
+                    )
                 result._set_str(
                     key,
                     tensor,
