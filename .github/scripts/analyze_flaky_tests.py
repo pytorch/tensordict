@@ -188,13 +188,18 @@ def parse_junit_xml(xml_path: Path) -> list[dict]:
 
 def collect_test_data(
     repo: str, workflow_name: str, num_runs: int
-) -> tuple[list[dict], dict]:
-    """Download artifacts and parse JUnit XML from recent runs."""
+) -> tuple[dict[tuple[str, str], dict], dict]:
+    """Download artifacts of recent runs and aggregate the results in their JUnit XML.
+
+    Each file is aggregated at once, because the runner's memory cannot hold
+    the results of 30 runs, about 30 million.
+    """
     print(f"Fetching last {num_runs} runs of {workflow_name} on main...")
     runs = list_workflow_runs(repo, workflow_name, "main", num_runs)
     print(f"  Found {len(runs)} completed runs")
 
-    all_tests: list[dict] = []
+    test_stats: dict[tuple[str, str], dict] = {}
+    num_records = 0
     run_metadata: dict = {}
 
     for run in runs:
@@ -218,7 +223,8 @@ def collect_test_data(
                     t["_workflow"] = workflow_name
                     t["_artifact"] = artifact_dir
                     t["_xml_file"] = xml_file.name
-                all_tests.extend(tests)
+                aggregate_test_stats(tests, test_stats)
+                num_records += len(tests)
 
         if xml_files:
             run_metadata[run_id] = {
@@ -227,8 +233,8 @@ def collect_test_data(
                 "conclusion": run["conclusion"],
             }
 
-    print(f"  Collected {len(all_tests)} test records from {len(run_metadata)} runs")
-    return all_tests, run_metadata
+    print(f"  Collected {num_records} test records from {len(run_metadata)} runs")
+    return test_stats, run_metadata
 
 
 # =============================================================================
@@ -236,9 +242,17 @@ def collect_test_data(
 # =============================================================================
 
 
-def aggregate_test_stats(tests: list[dict]) -> dict[tuple[str, str], dict]:
-    """Aggregate attempts without mixing CI matrix environments."""
-    stats_map: dict[tuple[str, str], dict] = {}
+def aggregate_test_stats(
+    tests: list[dict], stats_map: dict[tuple[str, str], dict] | None = None
+) -> dict[tuple[str, str], dict]:
+    """Aggregate attempts without mixing CI matrix environments.
+
+    Adds to ``stats_map``, the result of an earlier call, if it is given.
+    """
+    if stats_map is None:
+        stats_map = {}
+    # Equal attempts are one object, which all tests of a file share
+    attempts: dict[tuple, dict] = {}
 
     for t in tests:
         nodeid = t["nodeid"]
@@ -263,15 +277,15 @@ def aggregate_test_stats(tests: list[dict]) -> dict[tuple[str, str], dict]:
         )
         stats["executions"] += 1
         stats["total_duration"] += t.get("duration", 0.0)
-        stats["attempts"].append(
-            {
-                "outcome": outcome,
-                "run_id": t["_run_id"],
-                "date": t["_run_date"],
-                "sha": t["_commit_sha"],
-                "xml_file": t["_xml_file"],
-            }
-        )
+        attempt = {
+            "outcome": outcome,
+            "run_id": t["_run_id"],
+            "date": t["_run_date"],
+            "sha": t["_commit_sha"],
+            "xml_file": t["_xml_file"],
+        }
+        attempt = attempts.setdefault(tuple(attempt.values()), attempt)
+        stats["attempts"].append(attempt)
 
         if outcome == "passed":
             stats["passed"] += 1
@@ -639,7 +653,7 @@ def main():
     print(f"  Runs to analyze per workflow: {args.runs}")
     print()
 
-    all_tests: list[dict] = []
+    test_stats: dict[tuple[str, str], dict] = {}
     all_run_metadata: dict = {}
 
     for workflow in workflows:
@@ -647,19 +661,19 @@ def main():
         print(f"Processing workflow: {workflow}")
         print("=" * 60)
 
-        tests, run_metadata = collect_test_data(repo, workflow, args.runs)
-        all_tests.extend(tests)
+        # The keys name the workflow, so they do not clash
+        stats, run_metadata = collect_test_data(repo, workflow, args.runs)
+        test_stats.update(stats)
         all_run_metadata.update(run_metadata)
 
-    if not all_tests:
+    if not test_stats:
         raise RuntimeError(
             "No test-level data collected; refusing to replace the existing report"
         )
 
     print("\n" + "=" * 60)
-    print("Aggregating per-test statistics...")
+    print("Analyzing per-test statistics...")
     print("=" * 60)
-    test_stats = aggregate_test_stats(all_tests)
     print(f"  Analyzed {len(test_stats)} test/environment combinations")
 
     print("  Identifying flaky tests...")
