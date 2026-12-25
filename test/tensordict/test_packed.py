@@ -4637,6 +4637,7 @@ class TestLazyStack:
             "copy_": lambda td, value: td.copy_(value),
             "view": lambda td, value: td._get_sub_tensordict(_ALL).update_(value),
             "add_": lambda td, value: td.add_(value),
+            "densify": lambda td, value: value.densify(),
         }
     )
     def test_samples_with_other_keys(self, op, lacks, nested):
@@ -4651,6 +4652,24 @@ class TestLazyStack:
         with pytest.raises(RuntimeError, match="only some"):
             op(batch, lazy_stack(value))
         _assert_flat(_flat(batch), [before])
+
+    def test_nested_lazy_stack_with_other_keys(self):
+        # A dense copy leaves out what only some of its samples have, as without the
+        # entry beside it. A write of the stack raises
+        def make(packed):
+            td = _batch(_samples("tensordict"))[:2]
+            if not packed:
+                td = td.select("energy")
+            td["n"] = lazy_stack([TensorDict(x=torch.ones(1)) for _ in range(2)])
+            td["n"].tensordicts[1]["y"] = torch.ones(1)
+            return lazy_stack([td, td.clone()])
+
+        for op in (lambda td: td.contiguous(), lambda td: td.to_tensordict()):
+            want, got = op(make(packed=False)), op(make(packed=True))
+            assert type(got["n"]) is type(want["n"])
+            assert set(got["n"].keys()) == set(want["n"].keys())
+        with pytest.raises(RuntimeError, match="only some of them have the key 'y'"):
+            make(packed=True).contiguous().update_(make(packed=True))
 
     def test_densify_keeps_the_name_of_the_stack_dim(self):
         td = lazy_stack(_samples())
@@ -4689,6 +4708,13 @@ class TestLazyStack:
         view.update(TensorDict(n=value, batch_size=[2]), keys_to_update=[("n", "e")])
         assert td["n", "e"].all()
         assert not td["n"].contiguous()["atoms", "rows", "x"].any()
+        # nor do they for a nested tensordict without an entry
+        td["top"] = Packed(rows, counts=[3, 3])
+        for sample in td["n"].tensordicts:
+            sample["z"] = torch.zeros(2, 4)
+        value = TensorDict(z=torch.ones(2, 3, 4), batch_size=[2, 3, 4])
+        view.update({"n": value, "top": Packed(rows + 2, counts=[3, 3])})
+        assert td["n", "z"].all() and td["top", "rows", "x"].tolist() == [2] * 6
 
     def test_update_from_a_value_without_a_batch_size(self):
         # update gives it that of the stack, and checks the counts before it writes

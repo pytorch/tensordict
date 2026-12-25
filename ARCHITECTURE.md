@@ -377,10 +377,11 @@ A lazy stack holds samples that hold `Packed` entries, but no such entry
 itself, and so reading one from it raises: a joined copy would pass for a view,
 and a stack of the rows would lose the counts. What a stack does member by
 member works. `contiguous`, `to_tensordict` and `densify` stack the members
-with `torch.stack`, which joins the rows. The writes and the arithmetic methods
-of a dense tensordict take a lazy value or operand in this form
-(`_join_packed`, which raises for members with different keys: the copy would
-leave some out), and its other methods raise before they write anything. A lazy
+with `torch.stack`, which joins the rows. The writes of a dense tensordict, and
+the pointwise methods that call `_packed_operands` (`add`, `add_`, `maximum`,
+...), take a lazy value or operand in this form (`_join_packed`, which raises for
+members with different keys: the copy would leave some out). Its other methods
+(comparisons, `where`, `apply`, `lerp_`, ...) raise before they write anything. A lazy
 stack further down in a value is not joined, and raises: `update` would make a
 lazy stack of the tensordict that it merges the value into, with its entries.
 `update_` of a lazy stack gives each member the leaves of a value that it cannot

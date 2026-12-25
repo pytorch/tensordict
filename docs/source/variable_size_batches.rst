@@ -442,10 +442,13 @@ Limits of packed entries
   :func:`~tensordict.lazy_stack`.
 - A lazy stack of samples with packed entries works sample by sample. To read
   such an entry for all of them, call ``contiguous()`` first. A batch that is no
-  lazy stack does that itself with the value of a write and with an operand, so
-  all of their samples must have the same keys, and all of their fields must
-  stack. It raises for a lazy stack nested in a value. The rows themselves
-  cannot be a lazy stack.
+  lazy stack does that itself with a lazy value that you write into it, and with
+  a lazy operand of ``+``, ``add_``, ``maximum`` and the like. Then all of the
+  samples must have the same keys, and all of their fields must stack.
+  Comparisons, ``where``, ``apply``, ``lerp_`` and ``maximum_`` raise for a lazy
+  operand, and a write raises for a lazy stack nested in the value. A lazy stack
+  takes a value that is dense, or stacked along the same dimension. The rows
+  themselves cannot be a lazy stack.
 - A write cannot change the number of rows of a sample. Replace the whole
   entry, as in :ref:`packed-entries`. An operation on the rows with
   ``inplace=True`` that changes their number, such as ``gather``, leaves the

@@ -1800,22 +1800,27 @@ def _stacks_packed(td: Any, keys: Sequence[NestedKey] | None = None) -> bool:
     return False
 
 
+def _check_same_keys(samples: list[TensorDictBase]) -> None:
+    """Raises if only some of the ``samples`` of a lazy stack that holds a :class:`~tensordict.Packed` entry have a key."""
+    keys = [set(_unwrap(sample).keys(True)) for sample in samples]
+    if any([k != keys[0] for k in keys]):
+        key = min(set.union(*keys) - set.intersection(*keys), key=str)
+        raise RuntimeError(
+            "Cannot join the samples of a lazy stack with a Packed entry: only some of "
+            f"them have the key {key!r}."
+        )
+
+
 def _check_shared_keys(td: TensorDictBase) -> None:
-    """Raises if only some members of a lazy stack in ``td`` hold an entry, which ``contiguous()`` would leave out."""
-    members = td._members_as_lists()
-    if members is None:
+    """``_check_same_keys`` for each lazy stack in ``td``, whose ``contiguous()`` would leave out what only some samples have."""
+    td = _unwrap(td)
+    nodes = td._members_as_lists()
+    if nodes is None:
         nodes = [value for value in td.values() if _is_nested_td(value)]
     else:
-        nodes = members
-        keys = [set(member.keys(True)) for member in members]
-        if any([k != keys[0] for k in keys]):
-            key = min(set.union(*keys) - set.intersection(*keys), key=str)
-            raise RuntimeError(
-                "Cannot join the samples of a lazy stack with a Packed entry: only some "
-                f"of them have the key {key!r}."
-            )
+        _check_same_keys(nodes)
     for node in nodes:
-        _check_shared_keys(_unwrap(node))
+        _check_shared_keys(node)
 
 
 def _reads_packed(stack: TensorDictBase) -> bool:
@@ -1847,9 +1852,8 @@ def _join_packed(
         and (td is None or _unwrap(td)._members_as_lists() is None)
         and holds(value)
     ):
-        value = _unwrap(value)
         _check_shared_keys(value)
-        return value.contiguous()
+        return _unwrap(value).contiguous()
     return value
 
 

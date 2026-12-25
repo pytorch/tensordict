@@ -3302,12 +3302,14 @@ class LazyStackedTensorDict(TensorDictBase):
 
         ``like`` is the first member for a result with the keys that all the
         members share, and else the stack. Without ``names``, the result has those
-        of the stack if its members have names.
+        of the stack if its members have names. Raises if the members have
+        different keys.
         """
         if not _has_packed(like):
             return None
         # where() can give members of a tensorclass and plain ones
         members = [_unwrap(dense(td)) for td in self.tensordicts]
+        _td_base._check_same_keys(members)
         out = torch.stack(members, self.stack_dim)
         names = names or self._maybe_names()
         if names != out._maybe_names():

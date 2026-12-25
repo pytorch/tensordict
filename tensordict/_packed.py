@@ -1493,7 +1493,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
                         raise RuntimeError(_NO_BROADCAST)
                 return
             for member, piece, member_index in Packed._parts_of_members(
-                td, members, other, index
+                td, members, other, index, keys_to_update
             ):
                 yield from Packed._pairs(
                     member, piece, keys_to_update, member_index, broadcasts
@@ -1542,7 +1542,7 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
                 yield from Packed._pairs(old, new, below, index, broadcasts)
 
     @staticmethod
-    def _parts_of_members(td, members, other, index):
+    def _parts_of_members(td, members, other, index, keys_to_update):
         """Yields ``(member, piece, member_index)`` for what each member of the lazy stack ``td`` takes of ``other``: the same parts as the write gives them."""
         shape, dim = td.batch_size, td.stack_dim
         if index is not NO_DEFAULT:
@@ -1555,8 +1555,13 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
             other = {key: new for key, new in other.items() if base._holds_packed(new)}
             other = TensorDict(other, batch_size=shape)
         if index is not NO_DEFAULT:
-            if other.batch_size != shape:  # expand() makes a nested lazy stack dense
-                other = other.expand(shape)
+            if other.batch_size != shape:
+                try:
+                    other = other.expand(shape)  # makes a nested lazy stack dense
+                except RuntimeError:
+                    if base._holds_packed(other, keys_to_update):
+                        raise
+                    return  # a view writes the other entries leaf by leaf
             for i, member_index, piece in td._split_value(index, other):
                 yield members[i], piece, () if member_index is None else member_index
             return
