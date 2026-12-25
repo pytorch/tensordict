@@ -1446,7 +1446,8 @@ class _ZarrBackend(_PersistentBackend):
                     # zarr selects elements with some indices that numpy
                     # refuses, such as a mask and a list, or calls empty
                     try:
-                        size = np.size(node[idx])
+                        if not (size := np.size(node[idx])):
+                            return
                     except (TypeError, IndexError, ValueError):
                         if size is None:
                             raise
@@ -1463,8 +1464,8 @@ class _ZarrBackend(_PersistentBackend):
                         f"zarr array {node.name!r} of dtype {dtype}{cut}. To replace "
                         "the whole entry, set it with inplace=False."
                     )
-                # nothing is selected: the write below stores nothing, or
-                # raises for the index
+                # numpy selects nothing with an index that zarr refuses: the
+                # write below raises for it, or stores nothing
                 value = np.zeros((), dtype=dtype)
         shape = self._check_fits(node, idx, value)
         if strings is not None:
