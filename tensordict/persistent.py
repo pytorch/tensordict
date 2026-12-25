@@ -547,6 +547,13 @@ class _H5Backend(_PersistentBackend):
         return h5py.File(filename, "w", locking=self.locking)
 
     def close(self, file) -> None:
+        if not hasattr(file, "close"):
+            # the group of a nested tensordict: only its file has a close()
+            try:
+                file = file.file
+            except ValueError:
+                # the file is already closed
+                return
         file.close()
 
     def is_array(self, node) -> bool:
@@ -653,6 +660,8 @@ class _H5Backend(_PersistentBackend):
     def write_at(self, node, idx, value) -> None:
         if type(value) is np.ndarray and value.size == 0:
             self._check_empty_fits(node, idx, value)
+        elif isinstance(value, str):
+            self._check_str_fits(node, idx, value)
         try:
             node[idx] = value
         except TypeError as err:
@@ -797,6 +806,82 @@ class _H5Backend(_PersistentBackend):
         ):
             raise TypeError(f"Can't broadcast {value.shape} -> {target}")
 
+    @staticmethod
+    def _check_str_fits(node, idx, value) -> None:
+        """Raises if ``value`` is longer than the fixed length of the strings in ``node``.
+
+        numpy, which converts it for h5py, cuts such a string without an error
+        (#4120). What an entry of any length would drop, such as the NUL
+        characters at the end, does not count. A write that h5py refuses for
+        another reason, or that selects nothing, goes to h5py as before.
+        """
+        # perf: node.dtype takes h5py's lock once more
+        dtype = getattr(node.id, "dtype", None)
+        if dtype is None:
+            # a group
+            return
+        text = value.rstrip("\0")
+        if dtype.kind == "S":
+            size, unit = dtype.itemsize, "bytes"
+            length = len(text if text.isascii() else text.encode(errors="replace"))
+            if length < size:
+                return
+            import h5py
+
+            # the bytes that tensordict wrote have no padding
+            if not h5py.check_opaque_dtype(dtype):
+                padding = node.id.get_type().get_strpad()
+                if padding != h5py.h5t.STR_NULLPAD:
+                    # HDF5 ends the string at its first NUL character
+                    text = text.partition("\0")[0]
+                if padding == h5py.h5t.STR_NULLTERM:
+                    # as in C, HDF5 keeps the last byte for a NUL character
+                    size -= 1
+                elif padding == h5py.h5t.STR_SPACEPAD:
+                    text = text.rstrip(" ")
+                length = len(text.encode(errors="replace"))
+            if length > size:
+                # raises as h5py does for a string that it cannot encode
+                encoding = h5py.check_string_dtype(dtype).encoding
+                value.encode(encoding if type(value) is str else "ascii")
+        elif dtype.kind == "U":
+            size, unit = dtype.itemsize // 4, "characters"
+            length = len(text)
+        else:
+            return
+        if length <= size:
+            return
+        try:
+            # HDF5 cannot convert a number to a string: this writes nothing,
+            # but raises an OSError if h5py accepts the index
+            node[idx] = np.zeros((), dtype=np.int8)
+        except OSError:
+            if node.file.mode == "r":
+                return
+            try:
+                # an array without data: the selection can be larger than memory
+                empty = np.broadcast_to(np.empty((), dtype=bool), node.shape)
+                selected = empty[idx].size
+            except Exception:
+                selected = 0
+            if not selected:
+                # h5py knows more indices than numpy, and reads False as 0
+                try:
+                    selected = node[idx].size
+                except Exception:
+                    # the write itself raises it
+                    return
+            if selected:
+                raise ValueError(
+                    f"Cannot write a string of {length} {unit} in place into "
+                    f"{node.name!r}, which holds strings of at most {size} {unit}. "
+                    "To store it, replace the whole entry with set(key, value). "
+                    "For a column, value must hold all rows."
+                ) from None
+        except Exception:
+            # the write itself raises it
+            pass
+
     def write_masked(self, node, mask, value) -> None:
         node[mask] = value
 
@@ -833,6 +918,38 @@ class _H5Backend(_PersistentBackend):
                     "TensorDict saved with memmap."
                 )
 
+    @staticmethod
+    def _create_dataset(file, key, value, kwargs):
+        try:
+            return file.create_dataset(key, data=value, **kwargs)
+        except TypeError as err:
+            # h5py refuses these options for a dataset without dims (#4119)
+            if not str(err).startswith("Scalar datasets"):
+                raise
+        refused = (
+            "chunks",
+            "compression",
+            "compression_opts",
+            "shuffle",
+            "fletcher32",
+            "scaleoffset",
+            "maxshape",
+        )
+        kwargs = {name: kwargs[name] for name in kwargs if name not in refused}
+        # name it last: a value that does not fit the other options leaves no
+        # entry, and an old one stays. HDF5 cannot link it across files: make it
+        # in the group of the entry, which can lie behind an external link
+        parent, _, name = key.rpartition("/")
+        if parent:
+            file, key = file.require_group(parent), name
+        node = file.create_dataset(None, data=value, **kwargs)
+        try:
+            file[key] = node
+        except OSError as err:
+            # create_dataset raises a ValueError for a name that is taken
+            raise ValueError(str(err)) from err
+        return node
+
     def try_create_dataset(
         self, file, key, value, kwargs, *, replaced: bool = False
     ) -> bool:
@@ -840,7 +957,7 @@ class _H5Backend(_PersistentBackend):
         if isinstance(value, _NonTensorStackArray):
             value, stack_shape = value.array, value.shape
         try:
-            node = file.create_dataset(key, data=value, **kwargs)
+            node = self._create_dataset(file, key, value, kwargs)
             if isinstance(value, str):
                 # marks the strings that tensordict wrote, to read them as str
                 node.attrs[_H5_STR_ATTR] = True
@@ -863,7 +980,7 @@ class _H5Backend(_PersistentBackend):
                 # failed to write its data, this says that the name exists too:
                 # the caller deletes it, and the next call raises the error
                 try:
-                    file.create_dataset(key, data=value, **kwargs)
+                    self._create_dataset(file, key, value, kwargs)
                 except ValueError as again:
                     if "name already exists" in str(again):
                         return False
@@ -871,7 +988,7 @@ class _H5Backend(_PersistentBackend):
             raise
 
     def copy_dataset(self, dest_file, key, src_node, kwargs) -> None:
-        node = dest_file.create_dataset(key, data=src_node, **kwargs)
+        node = self._create_dataset(dest_file, key, src_node, kwargs)
         for attr in (_H5_STR_ATTR, _STACK_ATTR, _H5_LENGTHS_ATTR):
             if attr in src_node.attrs:
                 node.attrs[attr] = src_node.attrs[attr]
@@ -1407,8 +1524,28 @@ class _ZarrBackend(_PersistentBackend):
             )
         return shape
 
+    @classmethod
+    def _copy_int_arrays(cls, idx):
+        """``idx`` with an int64 copy of each array of integers in it.
+
+        But not of uint64, whose large values int64 cannot hold.
+        """
+        if isinstance(idx, tuple):
+            return tuple(cls._copy_int_arrays(item) for item in idx)
+        if (
+            isinstance(idx, np.ndarray)
+            and idx.dtype.kind in "iu"
+            and np.can_cast(idx.dtype, np.int64)
+        ):
+            return idx.astype(np.int64)
+        return idx
+
     def write_at(self, node, idx, value) -> None:
-        idx = self._normalize_index(idx)
+        original_idx = self._normalize_index(idx)
+        # zarr before 3.4 adds the length of the dim to the negative entries of
+        # an index array, in place and in the dtype of the array: it gets int64
+        # copies (#4126)
+        idx = self._copy_int_arrays(original_idx)
         strings = None
         if (
             isinstance(value, _ZarrNonTensorPayload)
@@ -1470,6 +1607,54 @@ class _ZarrBackend(_PersistentBackend):
                     # method set kind to the column's
                     data = np.ascontiguousarray(data)
                 value = data
+        if (
+            isinstance(value, _ZarrNonTensorPayload)
+            and (dtype := self.node_dtype(node)).kind in ("b", "S", "T", "U", "O", "V")
+            and self._non_tensor_marker(node) is None
+            and not node.read_only
+        ):
+            # zarr would store the str() of the payload object, or True in a
+            # bool column (#3851)
+            raw_value = (
+                json.loads(value.payload) if value.encoding == "json" else value.raw
+            )
+            if (dtype.kind == "b" and isinstance(raw_value, (bool, np.bool_))) or (
+                dtype.kind == "S"
+                and isinstance(raw_value, bytes)
+                # not cut, and no NUL dropped at its end
+                and np.array(raw_value, dtype=dtype).item() == raw_value
+            ):
+                value = raw_value
+            else:
+                try:
+                    size = np.broadcast_to(False, node.shape)[idx].size
+                except IndexError:
+                    size = None
+                if not size:
+                    # zarr selects elements with some indices that numpy
+                    # refuses, such as a mask and a list, or calls empty
+                    try:
+                        if not (size := np.size(node[idx])):
+                            return
+                    except (TypeError, IndexError, ValueError):
+                        if size is None:
+                            raise
+                if size:
+                    kind = type(raw_value).__name__
+                    if isinstance(raw_value, np.ndarray):
+                        kind = f"{kind} ({raw_value.dtype})"
+                    cut = ""
+                    if dtype.kind == "S" and isinstance(raw_value, bytes):
+                        cut = np.array(raw_value, dtype=dtype).item()
+                        cut = f", which would store {cut!r}"
+                    raise TypeError(
+                        f"Cannot write a value of type {kind} in place into the "
+                        f"zarr array {node.name!r} of dtype {dtype}{cut}. To replace "
+                        "the whole entry, set it with inplace=False."
+                    )
+                # numpy selects nothing with an index that zarr refuses: the
+                # write below raises for it, or stores nothing
+                value = np.zeros((), dtype=dtype)
         shape = self._check_fits(node, idx, value)
         if strings is not None:
             # zarr writes the str() of an array of shape (1,) into a single
@@ -1494,7 +1679,7 @@ class _ZarrBackend(_PersistentBackend):
             )
             try:
                 full = node[...]
-                full[idx] = value
+                full[original_idx] = value
                 node[...] = full
             except Exception:
                 raise err
@@ -2289,7 +2474,8 @@ class PersistentTensorDict(
         The file is not closed when the tensordict goes out of scope. After
         ``close()``, reading an entry raises a ``KeyError``. Writing one to
         an HDF5 file raises; whether a zarr store still accepts writes depends
-        on the store (a local directory store does).
+        on the store (a local directory store does). ``close()`` of a nested
+        tensordict closes the whole file or store.
         """
         self._backend.close(self.file)
 
@@ -3106,6 +3292,20 @@ class PersistentTensorDict(
             self._forget_nested(key)
             self._create_nested_str(key[0])
 
+    def _only_adds_nested(self, key: tuple) -> bool:
+        """Whether ``_create_nested_tuple(key)`` replaces nothing in the file, and writes into nothing locked."""
+        # a part such as "/a" is a path: h5 reads it from the root of the file,
+        # so it can lead to an entry outside of the levels checked here
+        if self.is_locked or any("/" in part or part == "." for part in key):
+            return False
+        node = self._get_array(key[0], None)
+        if node is None:
+            # a soft link that leads nowhere is an entry too
+            return not self._contains_str(key[0])
+        if len(key) == 1 or self._backend.is_array(node):
+            return False
+        return self._get_str(key[0], NO_DEFAULT)._only_adds_nested(key[1:])
+
     # Override: one to_tensordict() read, outside the cache that the base
     # keeps while locked: a locked file would keep a copy of its data, and
     # later calls would miss writes from other processes. inplace=True raises.
@@ -3421,6 +3621,9 @@ class PersistentTensorDict(
                 # a stack, or a zarr payload over a payload, is written as a
                 # whole: replace the array
                 self._backend.check_storable(value)
+                # drop the open handle first: HDF5 frees a deleted dataset
+                # only once its last reference is closed (#4133)
+                array = None
                 self._backend.delete(self.file, key)
                 self._backend.try_create_dataset(
                     self.file, key, value, self._dataset_kwargs, replaced=True

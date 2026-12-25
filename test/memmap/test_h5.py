@@ -11,6 +11,7 @@ import pickle
 import subprocess
 import sys
 import threading
+import tracemalloc
 import warnings
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -1712,6 +1713,239 @@ class TestH5Serialization:
             assert f["old"][()].tolist() == [0.0, 0.0, 0.0]
             assert f.attrs["note"] == "kept"
 
+    # #4120: a string longer than the fixed length of an h5 entry was cut without
+    # an error by every write in place
+    @pytest.mark.parametrize(
+        "key, write",
+        [
+            *itertools.product(
+                ["answer", "chars", ("sub", "names"), ("sub", "text")],
+                ["set_", "np.str_", "MetaData", "stack", "set", "update", "setitem"],
+            ),
+            # writes at an index
+            *itertools.product(
+                [("sub", "names"), ("sub", "text")],
+                # h5py reads False as 0
+                [1, False, slice(1, None), ..., torch.tensor([True, False, True])],
+            ),
+        ],
+    )
+    def test_h5_long_string_in_place_raises(self, tmp_path, key, write):
+        path = tmp_path / "file.h5"
+        # numpy strings have a fixed length in characters
+        chars = NonTensorData(np.array("n\u00f3"))
+        TensorDict(answer=b"no", chars=chars).to_h5(path).close()
+        rows = [b"ann", b"bob", b"cy"]
+        with h5py.File(path, "r+") as f:
+            f["sub/names"] = np.array(rows, dtype="S3")
+            f["sub/text"] = np.array(rows, dtype=h5py.string_dtype("utf-8", 3))
+        h5td = PersistentTensorDict(filename=path, mode="r+", batch_size=[3])
+        if isinstance(key, str):
+            name, size = f"/{key}", 2
+        else:
+            name, size = f"/{'/'.join(key)}", 3
+        with (
+            warnings.catch_warnings(),
+            pytest.raises(
+                ValueError, match=f"string of 4 .*'{name}'.* at most {size} "
+            ),
+        ):
+            warnings.simplefilter("error")
+            if write == "set_":
+                h5td.set_(key, "long")
+            elif write == "np.str_":
+                h5td.set_(key, np.str_("long"))
+            elif write == "MetaData":
+                h5td.set_(key, MetaData("long"))
+            elif write == "stack":
+                h5td.set_(key, NonTensorStack("long", "long", "long"))
+            elif write == "set":
+                h5td.set(key, "long", inplace=True)
+            elif write == "update":
+                h5td.update({key: "long"}, inplace=True)
+            elif write == "setitem":
+                h5td[key] = "long"
+            else:
+                h5td.set_at_(key, "long", write)
+        assert h5td.file["answer"][()] == b"no"
+        assert h5td["chars"] == "n\u00f3"
+        assert h5td.file["sub/names"][()].tolist() == rows
+        assert h5td.file["sub/text"][()].tolist() == rows
+        # what the message advises
+        if isinstance(key, str):
+            h5td.set(key, "long")
+            assert h5td.file[name].asstr()[()] == "long"
+        else:
+            column = h5td[key].astype("S4")
+            column[1] = b"long"
+            h5td.set(key, column)
+            h5td.set_at_(key, "more", 2)
+            assert h5td.file[name][()].tolist() == [b"ann", b"long", b"more"]
+        h5td.close()
+
+    # #4120: the length counts in the encoding of the file, and a string that
+    # fits is written as before
+    def test_h5_string_in_place_length(self, tmp_path):
+        path = tmp_path / "file.h5"
+        with h5py.File(path, "w") as f:
+            f["ascii"] = np.array([b"abc", b"xyz"])
+            f["utf8"] = np.array([b"abc", b"xyz"], dtype=h5py.string_dtype("utf-8", 3))
+        h5td = PersistentTensorDict(filename=path, mode="r+", batch_size=[2])
+        h5td["chars"] = NonTensorData(np.array("abc"))
+        for key in ("ascii", "utf8"):
+            for value in ("", "a", "a\0", "a\0b", "def"):
+                h5td.set_(key, value)
+                stored = value.encode().rstrip(b"\0")
+                assert h5td.file[key][()].tolist() == [stored, stored]
+            for value in ("abcd", "abcd\0", "abc\0d", "\0abc", "abc "):
+                with pytest.raises(ValueError, match="4 bytes|5 bytes"):
+                    h5td.set_(key, value)
+            assert h5td.file[key][()].tolist() == [b"def", b"def"]
+        h5td.set_at_("utf8", "a\u00e9", 0)
+        with pytest.raises(ValueError, match="4 bytes"):
+            h5td.set_at_("utf8", "ab\u00e9", 1)
+        assert h5td.file["utf8"].asstr()[()].tolist() == ["a\u00e9", "def"]
+        h5td.set_("chars", "ab\u00e9")
+        with pytest.raises(ValueError, match="4 characters"):
+            h5td.set_("chars", "ab\u00e9d")
+        assert h5td["chars"] == "ab\u00e9"
+        # h5py cannot encode these, whatever their length
+        for value in ("\u00e9", "ab\u00e9d"):
+            with pytest.raises(UnicodeEncodeError, match="ascii"):
+                h5td.set_("ascii", value)
+        for value in ("\udcff", "abcd\udcff"):
+            with pytest.raises(UnicodeEncodeError, match="surrogates"):
+                h5td.set_("utf8", value)
+        h5td.close()
+
+    # #4120: HDF5 keeps the last byte of a null-terminated string, the default of
+    # C programs and PyTables, for a NUL character
+    @pytest.mark.parametrize("encoding", ["ascii", "utf-8"])
+    def test_h5_long_string_in_place_null_terminated(self, tmp_path, encoding):
+        path = tmp_path / "file.h5"
+        tid = h5py.h5t.C_S1.copy()
+        tid.set_size(3)
+        if encoding == "utf-8":
+            tid.set_cset(h5py.h5t.CSET_UTF8)
+        assert tid.get_strpad() == h5py.h5t.STR_NULLTERM
+        with h5py.File(path, "w") as f:
+            h5py.h5d.create(f.id, b"names", tid, h5py.h5s.create_simple((2,)))
+        h5td = PersistentTensorDict(filename=path, mode="r+", batch_size=[2])
+        # HDF5 ends the string at its first NUL character, in a longer column too
+        for value in ("", "a", "a\0b", "a\0bcd", "ab\0\0\0", "ab"):
+            h5td.set_("names", value)
+            stored = value.encode().partition(b"\0")[0]
+            assert h5td.file["names"][()].tolist() == [stored, stored]
+        for value in ("abc", "ab ", "abc\0", "abc\0d", "abcd"):
+            for write in (
+                lambda value: h5td.set_("names", value),
+                lambda value: h5td.set_at_("names", value, 1),
+            ):
+                with pytest.raises(ValueError, match="'/names'.* at most 2 bytes"):
+                    write(value)
+        if encoding == "utf-8":
+            with pytest.raises(ValueError, match="string of 3 bytes"):
+                h5td.set_("names", "a\u00e9")
+            h5td.set_at_("names", "\u00e9", 0)
+            assert h5td.file["names"].asstr()[()].tolist() == ["\u00e9", "ab"]
+        else:
+            assert h5td.file["names"][()].tolist() == [b"ab", b"ab"]
+        h5td.close()
+
+    # #4120: in a space-padded column, the spaces at the end are the padding
+    def test_h5_long_string_in_place_space_padded(self, tmp_path):
+        path = tmp_path / "file.h5"
+        tid = h5py.h5t.C_S1.copy()
+        tid.set_size(3)
+        tid.set_strpad(h5py.h5t.STR_SPACEPAD)
+        with h5py.File(path, "w") as f:
+            h5py.h5d.create(f.id, b"names", tid, h5py.h5s.create_simple((2,)))
+        h5td = PersistentTensorDict(filename=path, mode="r+", batch_size=[2])
+        h5td.set_("names", "def")
+        for value in ("abcd", "abcd  ", "ab c", "   a", "abcd\0"):
+            with pytest.raises(ValueError, match="at most 3 bytes"):
+                h5td.set_("names", value)
+        assert h5td.file["names"][()].tolist() == [b"def", b"def"]
+        h5td.close()
+
+    # #4120: what an entry of any length would drop does not make a string too long
+    @pytest.mark.parametrize(
+        "entry, value, stored",
+        [
+            ("bytes", "ab\0\0\0", b"ab"),
+            ("bytes", "abc\0", b"abc"),
+            ("bytes", "\0\0\0\0", b""),
+            ("chars", "ab\0\0\0", "ab"),
+            ("chars", "\u00e9bc\0", "\u00e9bc"),
+            ("NULLPAD", "ab\0\0\0", b"ab"),
+            ("NULLPAD", "a\u00e9\0", b"a\xc3\xa9"),
+            ("NULLTERM", "ab\0\0\0", b"ab"),
+            ("NULLTERM", "a\0bcd", b"a"),
+            ("SPACEPAD", "ab\0\0\0", b"ab"),
+            ("SPACEPAD", "abc   ", b"abc"),
+            ("SPACEPAD", "ab  \0 \0", b"ab"),
+        ],
+    )
+    def test_h5_string_in_place_padding(self, tmp_path, entry, value, stored):
+        path = tmp_path / "file.h5"
+        chars = NonTensorData(np.array("xyz"))
+        TensorDict(bytes=b"xyz", chars=chars).to_h5(path).close()
+        with h5py.File(path, "r+") as f:
+            for padding in ("NULLPAD", "NULLTERM", "SPACEPAD"):
+                tid = h5py.h5t.C_S1.copy()
+                tid.set_size(3)
+                tid.set_strpad(getattr(h5py.h5t, f"STR_{padding}"))
+                tid.set_cset(h5py.h5t.CSET_UTF8)
+                space = h5py.h5s.create(h5py.h5s.SCALAR)
+                h5py.h5d.create(f.id, padding.encode(), tid, space)
+        h5td = PersistentTensorDict(filename=path, mode="r+", batch_size=[])
+        h5td.set_(entry, value)
+        assert h5td.file[entry][()] == stored
+        h5td.close()
+
+    # #4120: the check must not read the entry, which can be larger than memory
+    def test_h5_long_string_in_place_memory(self, tmp_path):
+        path = tmp_path / "file.h5"
+        with h5py.File(path, "w") as f:
+            f.create_dataset("names", (1000, 1000), dtype="S8", chunks=(100, 100))
+        h5td = PersistentTensorDict(filename=path, mode="r+", batch_size=[1000])
+        for idx in (..., slice(1, None)):
+            tracemalloc.start()
+            try:
+                with pytest.raises(ValueError, match="at most 8 bytes"):
+                    h5td.set_at_("names", "too long a name", idx)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            # the entry takes 8 MB
+            assert peak < 1_000_000
+        h5td.close()
+
+    # #4120: only a string that would be cut raises the new error
+    def test_h5_long_string_in_place_other_writes(self, tmp_path):
+        path = tmp_path / "file.h5"
+        with h5py.File(path, "w") as f:
+            f["names"] = np.array([b"ann", b"bob"])
+            f["grid"] = np.array([[b"a", b"b"], [b"c", b"d"]])
+        h5td = PersistentTensorDict(filename=path, mode="r+", batch_size=[2])
+        with pytest.raises(ValueError, match="4 bytes"):
+            h5td.set_("names", "long")
+        # nothing is selected
+        for idx in (slice(0, 0), torch.tensor([False, False])):
+            h5td.set_at_("names", "long", idx)
+        # h5py refuses the index, or the broadcast
+        with pytest.raises(IndexError):
+            h5td.set_at_("names", "long", 2)
+        with pytest.raises(TypeError):
+            h5td.set_at_("grid", "long", torch.tensor([True, True]))
+        assert h5td.file["names"][()].tolist() == [b"ann", b"bob"]
+        assert h5td.file["grid"][()].tolist() == [[b"a", b"b"], [b"c", b"d"]]
+        h5td.close()
+        h5td = PersistentTensorDict(filename=path, mode="r", batch_size=[2])
+        with pytest.raises(OSError, match="no write intent"):
+            h5td.set_("names", "long")
+        h5td.close()
+
     @pytest.mark.parametrize(
         "idx",
         [
@@ -1974,6 +2208,114 @@ class TestH5Serialization:
         h5td.create_nested(("a", "b"))
         assert set(h5td["a"].keys()) == {"x", "b"}
         h5td.close()
+
+    @pytest.mark.parametrize("entry", ["missing", "group"])
+    @pytest.mark.parametrize("key", [("a", "b"), ("a", "b", "c")])
+    def test_create_nested_lazy_stack(self, tmp_path, entry, key):
+        # #4123: a lazy stack of files created only the first level of the key
+        td = TensorDict(x=torch.zeros(3), batch_size=[3])
+        expected = {"x", "a", ("a", "b"), key}
+        if entry == "group":
+            td["a", "y"] = torch.ones(3)
+            expected.add(("a", "y"))
+        files = [td.to_h5(tmp_path / f"{i}.h5") for i in range(4)]
+        stack = lazy_stack(files[:2], 1)
+        assert stack.create_nested(key) is stack
+        assert set(stack.keys(True)) == expected
+        assert stack[key].batch_size == (3, 2)
+        lazy_stack([lazy_stack(files[2:])]).create_nested(key)
+        for i, file in enumerate(files):
+            file.close()
+            with PersistentTensorDict(
+                filename=tmp_path / f"{i}.h5", mode="r", batch_size=[3]
+            ) as file:
+                assert set(file.keys(True)) == expected
+                if entry == "group":
+                    assert (file["a", "y"] == 1).all()
+
+    @pytest.mark.parametrize("entry", ["group", "tensor", "link", "path"])
+    def test_create_nested_lazy_stack_keeps_entries(self, tmp_path, entry):
+        # #4123: a lazy stack replaces no entry of a file, neither at the key
+        # nor on the path to it
+        if entry == "tensor":
+            td = TensorDict(a=torch.ones(3), batch_size=[3])
+        else:
+            td = TensorDict(a={"b": {"z": torch.ones(3)}}, batch_size=[3])
+        files = [
+            TensorDict(batch_size=[3]).to_h5(tmp_path / "empty.h5"),
+            td.to_h5(tmp_path / "file.h5"),
+        ]
+        if entry == "link":
+            del files[1].file["a/b"]
+            files[1].file["a/b"] = h5py.SoftLink("/nowhere")
+        # h5 reads "/a" from the root of the file
+        key = ("n", "/a") if entry == "path" else ("a", "b")
+        if entry == "tensor":
+            with pytest.raises(RuntimeError, match="in place of a non-tensor"):
+                lazy_stack(files).create_nested(key)
+        else:
+            lazy_stack(files).create_nested(key)
+        for file in files:
+            file.close()
+        with h5py.File(tmp_path / "file.h5", "r") as file:
+            if entry == "link":
+                assert file["a"].get("b", getlink=True).path == "/nowhere"
+            else:
+                assert (file["a" if entry == "tensor" else "a/b/z"][()] == 1).all()
+
+    @pytest.mark.parametrize("view_first", [True, False])
+    def test_create_nested_lazy_stack_view_of_file(self, tmp_path, view_first):
+        # #4123: create_nested on a view of a file can do nothing without an
+        # error, so a lazy stack with such a view must still raise
+        td = TensorDict(x=torch.zeros(3), a=torch.ones(3), batch_size=[3])
+        rows = TensorDict(
+            x=torch.zeros(2, 3),
+            a=NonTensorData("a", batch_size=[2, 3]),
+            batch_size=[2, 3],
+        )
+        file = td.to_h5(tmp_path / "file.h5")
+        rows = rows.to_h5(tmp_path / "rows.h5")
+        members = [rows[0], file] if view_first else [file, rows[0]]
+        for stack in (lazy_stack(members), lazy_stack([lazy_stack(members)])):
+            with pytest.raises(RuntimeError):
+                stack.create_nested(("a", "b"))
+        assert set(file.keys(True)) == set(rows.keys(True)) == {"x", "a"}
+        assert (file["a"] == 1).all()
+        file.close()
+        rows.close()
+
+    @pytest.mark.parametrize("file_first", [True, False])
+    def test_create_nested_lazy_stack_mixed(self, tmp_path, file_first):
+        # #4123: next to a file, a TensorDict keeps the entries on the path
+        td = TensorDict(a=TensorDict(y=torch.ones(3), batch_size=[3]), batch_size=[3])
+        file = td.to_h5(tmp_path / "file.h5")
+        lazy_stack([file, td] if file_first else [td, file]).create_nested(("a", "b"))
+        assert set(td["a"].keys()) == set(file["a"].keys()) == {"y", "b"}
+        file.close()
+
+    def test_create_nested_lazy_stack_locked_file(self, tmp_path):
+        # #4123: a lazy stack with an unlocked member is not locked, but it does
+        # not write into a locked file
+        td = TensorDict(a={"y": torch.ones(3)}, batch_size=[3])
+        file = td.to_h5(tmp_path / "file.h5").lock_()
+        with pytest.raises(RuntimeError, match="Cannot modify locked TensorDict"):
+            lazy_stack([td, file]).create_nested(("a", "b"))
+        assert set(file.keys(True)) == {"a", ("a", "y")}
+        file.close()
+
+    def test_create_nested_lazy_stack_read_only(self, tmp_path):
+        # #4123: a lazy stack of read-only files that have only the first level
+        # of the key did nothing. It raises, as one file does.
+        td = TensorDict(a=TensorDict(y=torch.ones(3), batch_size=[3]), batch_size=[3])
+        td.to_h5(tmp_path / "file.h5").close()
+        with PersistentTensorDict(
+            filename=tmp_path / "file.h5", mode="r", batch_size=[3]
+        ) as file:
+            with pytest.raises(ValueError):
+                lazy_stack([td, file]).create_nested(("a", "b"))
+            assert set(file.keys(True)) == {"a", ("a", "y")}
+        # the members before the file were written
+        assert set(td.keys(True)) == {"a", ("a", "y"), ("a", "b")}
 
     @pytest.mark.parametrize("op", ["del_", "pop", "create_nested", "rename_key_"])
     @pytest.mark.parametrize("source", ["file", "pickle", "clone"])
@@ -3073,6 +3415,190 @@ def test_kwargs_passthrough_nested(tmpdir):
     td_recon = TensorDict.from_h5(tmpdir / "file.h5")
     for key in (("a",), ("b", "c"), ("b", "d", "e")):
         assert (td_recon[key] == td[key]).all(), key
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"chunks": (10,)},
+        {"chunks": True},
+        {"compression": "gzip"},
+        {"compression": "gzip", "compression_opts": 9},
+        {"shuffle": True},
+        {"fletcher32": True},
+        {"scaleoffset": 3},
+        {"maxshape": (None,)},
+    ],
+    ids=str,
+)
+def test_dataset_kwargs_without_dims(tmp_path, options):
+    # #4119: h5py refuses these options for a string, a number, or a tensor
+    # without dims, and to_h5 raised
+    td = TensorDict(
+        {
+            "string": "x",
+            "number": 5,
+            "nested": {"tensor": torch.tensor(5.0)},
+            "x": torch.arange(1000.0),
+        }
+    )
+    file = td.to_h5(tmp_path / "file.h5", track_times=True, **options)
+    file["set"] = "y"
+    file.close()
+    with (
+        h5py.File(tmp_path / "file.h5", "r") as f,
+        h5py.File(tmp_path / "ref.h5", "w") as ref,
+    ):
+        for key in ("string", "number", "nested/tensor", "set"):
+            assert f[key].shape == (), key
+            assert f[key].chunks is None, key
+            # the other options stay
+            assert f[key].id.get_create_plist().get_obj_track_times(), key
+        # the larger tensor keeps every option
+        x = ref.create_dataset("x", data=td["x"].numpy(), **options)
+        for name in ("chunks", "compression", "compression_opts", "shuffle"):
+            assert getattr(f["x"], name) == getattr(x, name), name
+        for name in ("fletcher32", "scaleoffset", "maxshape"):
+            assert getattr(f["x"], name) == getattr(x, name), name
+        assert f["x"].chunks is not None
+    loaded = PersistentTensorDict.from_h5(tmp_path / "file.h5", mode="r")
+    assert loaded["nested", "tensor"] == 5
+    assert (loaded["x"] == td["x"]).all()
+    assert loaded.file["string"].asstr()[()] == "x"
+    assert loaded.file["set"].asstr()[()] == "y"
+    assert loaded.file["number"][()] == 5
+    loaded.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("method", ["set_", "set"])
+def test_dataset_kwargs_value_over_list(tmp_path, method):
+    # #4119: set_ deleted the list, and then raised
+    td = TensorDict(people=NonTensorStack("ann", "bob"), batch_size=[2])
+    file = td.to_h5(tmp_path / "file.h5", compression="gzip")
+    assert file.file["people"].compression == "gzip"
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "Replacing an array", UserWarning)
+        getattr(file, method)("people", "cy")
+    assert file.file["people"].asstr()[()] == "cy"
+    # and back to a list, which is compressed again
+    file.set_("people", NonTensorStack("ann", "bob"))
+    assert file["people"].tolist() == ["ann", "bob"]
+    assert file.file["people"].compression == "gzip"
+    file.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_dataset_kwargs_file_into_file(tmp_path):
+    # #4119: a file whose entries have no dims, copied with options
+    td = TensorDict(a="x", b=torch.tensor(5.0), x=torch.arange(1000.0))
+    td.to_h5(tmp_path / "source.h5").close()
+    source = PersistentTensorDict(
+        filename=tmp_path / "source.h5", batch_size=[], mode="r", compression="gzip"
+    )
+    clone = source.clone(newfile=tmp_path / "clone.h5")
+    saved = source.to_h5(tmp_path / "saved.h5", compression="gzip")
+    for file in (clone, saved):
+        assert file.file["a"].asstr()[()] == "x"
+        assert file.file["b"][()] == 5
+        assert file.file["b"].compression is None
+        assert (file["x"] == td["x"]).all()
+        assert file.file["x"].compression == "gzip"
+        file.close()
+    source.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_dataset_kwargs_without_dims_unchanged(tmp_path):
+    # #4119: a shape gives a single value dims, and options that contradict each
+    # other raise their own error
+    file = PersistentTensorDict(
+        filename=tmp_path / "shape.h5",
+        batch_size=[],
+        mode="w",
+        shape=(1,),
+        compression="gzip",
+    )
+    file["a"] = torch.tensor(5.0)
+    assert file.file["a"].shape == (1,)
+    assert file.file["a"].compression == "gzip"
+    file.close()
+    with pytest.raises(ValueError, match="Chunked format required"):
+        TensorDict(a="x").to_h5(
+            tmp_path / "chunks.h5", chunks=False, compression="gzip"
+        )
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("method", ["set", "update"])
+@pytest.mark.parametrize(
+    "value,options",
+    [
+        (torch.tensor(1 + 2j), {"fillvalue": 1}),
+        (torch.tensor(1 + 2j), {"dtype": "f8"}),
+        (b"xx", {"dtype": "f4"}),
+    ],
+    ids=["fillvalue", "dtype", "bytes"],
+)
+def test_dataset_kwargs_unfit_value(tmp_path, value, options, method):
+    # #4119: a value without dims that does not fit the other options raises, and
+    # changes neither an existing entry nor the keys
+    TensorDict(a=torch.tensor(7.0)).to_h5(tmp_path / "file.h5").close()
+    file = PersistentTensorDict(
+        filename=tmp_path / "file.h5",
+        batch_size=[],
+        mode="r+",
+        compression="gzip",
+        **options,
+    )
+    for key in ("a", "new"):
+        with pytest.raises((TypeError, ValueError, OSError)):
+            if method == "update":
+                file.update({key: value})
+            else:
+                file.set(key, value)
+    assert list(file.keys()) == ["a"]
+    assert file.file["a"][()] == 7
+    file.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("key", ["l/people", ("l", "people")], ids=["str", "tuple"])
+@pytest.mark.parametrize("method", ["set_", "set"])
+def test_dataset_kwargs_external_link(tmp_path, method, key):
+    # #4119: a value without dims behind an external link. HDF5 cannot link a
+    # dataset across files, so the new one must be made in the linked file
+    td = TensorDict(people=NonTensorStack("ann", "bob"), batch_size=[2])
+    td.to_h5(tmp_path / "linked.h5").close()
+    with h5py.File(tmp_path / "file.h5", "w") as f:
+        f["l"] = h5py.ExternalLink("linked.h5", "/")
+    file = PersistentTensorDict(
+        filename=tmp_path / "file.h5", batch_size=[], mode="r+", compression="gzip"
+    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "Replacing an array", UserWarning)
+        getattr(file, method)(key, "cy")
+    file.close()
+    with h5py.File(tmp_path / "file.h5") as f:
+        assert isinstance(f.get("l", getlink=True), h5py.ExternalLink)
+    with h5py.File(tmp_path / "linked.h5") as f:
+        assert list(f) == ["people"]
+        assert f["people"].asstr()[()] == "cy"
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_dataset_kwargs_bytes_nul(tmp_path):
+    # #4119: bytes that end in NUL characters, with an option that h5py refuses
+    file = TensorDict(a=b"x\0", b=b"y").to_h5(tmp_path / "file.h5", compression="gzip")
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "Replacing an array", UserWarning)
+        file.set("b", b"z\0\0")
+    clone = file.clone(newfile=tmp_path / "clone.h5")
+    for f in (file, clone):
+        assert f["a"] == b"x\0"
+        assert f["b"] == b"z\0\0"
+        f.close()
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
@@ -4440,6 +4966,47 @@ with h5py.File(path, "r") as f:
     ]
 
 
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("key", ["n", ("n", "m")])
+@pytest.mark.parametrize("keep_root", [True, False])
+def test_close_nested(tmp_path, key, keep_root):
+    # #4136: close() of a nested tensordict raised an AttributeError and left
+    # the file open
+    path = tmp_path / "x.h5"
+    TensorDict(n=TensorDict(m=TensorDict(x=torch.ones(2)))).to_h5(path).close()
+    root = PersistentTensorDict.from_h5(path, batch_size=[])
+    nested, tds = root[key], [root, root["n"]]
+    if not keep_root:
+        del root, tds[0]
+    nested.close()
+    for td in (nested, *tds):
+        assert not td.file
+        # closing a closed file does nothing
+        td.close()
+    # raises if the file is still open for reading
+    root = PersistentTensorDict.from_h5(path, mode="r+", batch_size=[])
+    nested = root[key]
+    root.close()
+    nested.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_close_runs_close_of_file_subclass(tmp_path):
+    # #4136: close() of the tensordict of a whole file still calls the close()
+    # of the object that it was given
+    closed = []
+
+    class File(h5py.File):
+        def close(self):
+            closed.append(True)
+            super().close()
+
+    td = PersistentTensorDict(group=File(tmp_path / "x.h5", "w"), batch_size=[])
+    td.close()
+    assert closed
+    assert not td.file
+
+
 def _garble_next_error(monkeypatch, owner, name, error):
     """Makes the next error that ``owner.name`` raises an ``error``, as h5py can (#4116, h5py/h5py#3070).
 
@@ -4462,6 +5029,27 @@ def _garble_next_error(monkeypatch, owner, name, error):
 
 def _bad_utf8():
     return UnicodeDecodeError("utf-8", b"\xd7", 0, 1, "invalid continuation byte")
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_set_inplace_list_does_not_grow_file(tmp_path):
+    # #4133: the old list must be released before set_ writes the new one,
+    # or each open, set_ and close grows the file by one copy of the list
+    n = 2000
+    names = [b"%012d" % i for i in range(n)]
+    path = tmp_path / "file.h5"
+    TensorDict(x=torch.zeros(n), name=names, batch_size=[n]).to_h5(path).close()
+    sizes = []
+    for _ in range(10):
+        h5td = PersistentTensorDict(filename=path, mode="r+", batch_size=[n])
+        h5td.set_("name", names)
+        h5td.close()
+        sizes.append(os.path.getsize(path))
+    # one copy of the list is 12 * n bytes; the file must not grow by half of one
+    assert sizes[-1] - sizes[0] < 12 * n // 2, sizes
+    h5td = PersistentTensorDict.from_h5(path)
+    assert h5td["name"].tolist() == names
+    h5td.close()
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
@@ -5194,6 +5782,34 @@ class TestH5Indexing:
                 with pytest.raises(error):
                     h5td.set(call, "h\xe9")
         assert not left
+        h5td.close()
+
+    @pytest.mark.parametrize(
+        "error", [None, _bad_utf8(), OSError("Hr\x05 ()")], ids=["none", "utf8", "text"]
+    )
+    def test_garbled_error_of_link(self, tmp_path, monkeypatch, error):
+        # #4119: with compression, a value without dims gets its name last. h5py
+        # can garble that error too (#4116)
+        path = tmp_path / "file.h5"
+        with h5py.File(path, "w") as file:
+            file["a"] = 1.0
+            file["dangling"] = h5py.SoftLink("/nowhere")
+        h5td = PersistentTensorDict(filename=path, mode="r+", compression="gzip")
+        for key in ("a", "dangling"):
+            with monkeypatch.context() as patch, warnings.catch_warnings():
+                warnings.filterwarnings("ignore", "Replacing an array", UserWarning)
+                left = []
+                if error is not None:
+                    left = _garble_next_error(patch, h5py.Group, "__setitem__", error)
+                if key == "a":
+                    h5td.set(key, torch.tensor(2.0))
+                else:
+                    # h5py raises for another reason: the link stays
+                    with pytest.raises(ValueError):
+                        h5td.set(key, torch.tensor(2.0))
+                assert not left
+        assert h5td["a"] == 2
+        assert isinstance(h5td.file.get("dangling", getlink=True), h5py.SoftLink)
         h5td.close()
 
     def test_garbled_error_of_other_calls(self, tmp_path, monkeypatch):

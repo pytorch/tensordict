@@ -158,6 +158,12 @@ THREAD_UNSAFE_TESTS = (
         ),
     ),
     (
+        "measures memory with tracemalloc, which counts the allocations of every thread",
+        (
+            "test/memmap/test_h5.py::TestH5Serialization::test_h5_long_string_in_place_memory",
+        ),
+    ),
+    (
         "counts calls through a mock or spy that every thread shares",
         (
             "test/nn/test_nn.py::TestTDModule::test_dispatch_deactivate_function",
@@ -173,6 +179,7 @@ THREAD_UNSAFE_TESTS = (
             "test/tensordict/test_generic.py::TestGeneric::test_clone_device_jit_trace",
             "test/tensordict/test_generic.py::TestGeneric::test_clone_device_out_of_memory",
             "test/tensordict/test_generic.py::TestGeneric::test_mask_expanded_once_per_leaf_shape",
+            "test/tensordict/test_generic.py::TestGeneric::test_norm_one_torch_call",
             "test/tensordict/test_generic.py::TestGeneric::test_operand_with_grad_expanded_per_leaf",
             "test/tensordict/test_repr.py::TestPrintEveryContainer::test_print",
             "test/tensordict/test_repr.py::TestPrintEveryContainer::test_print_from_metadata",
