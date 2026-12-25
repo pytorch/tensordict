@@ -3458,7 +3458,8 @@ class PersistentTensorDict(
                     "Replacing an array with another one is inefficient. "
                     "Consider using different names or populating in-place using `inplace=True`."
                 )
-                self._backend.replace_dataset(
+                self._backend.delete(self.file, key)
+                self._backend.try_create_dataset(
                     self.file, key, value, self._dataset_kwargs
                 )
             # If we have a nested key, let's make sure we have the corresponding TD registered

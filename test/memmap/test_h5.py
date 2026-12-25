@@ -3276,6 +3276,25 @@ def test_dataset_kwargs_replaced_entry(tmp_path, options):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_dataset_kwargs_replaced_tensor_size(tmp_path):
+    # #4119: set reuses the space of the tensor that it replaces, also if the file
+    # is reopened each time
+    path = tmp_path / "file.h5"
+    x = torch.zeros(100_000)
+    TensorDict(x=x).to_h5(path, track_times=True).close()
+    size = path.stat().st_size
+    for i in range(1, 6):
+        file = PersistentTensorDict(
+            filename=path, batch_size=[], mode="r+", track_times=True
+        )
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "Replacing an array", UserWarning)
+            file.set("x", x + i)
+        file.close()
+    assert path.stat().st_size < 1.5 * size
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_dataset_kwargs_bytes_nul(tmp_path):
     # #4119: bytes that end in NUL characters, with an option that h5py refuses
     file = TensorDict(a=b"x\0", b=b"y").to_h5(tmp_path / "file.h5", compression="gzip")
