@@ -547,6 +547,13 @@ class _H5Backend(_PersistentBackend):
         return h5py.File(filename, "w", locking=self.locking)
 
     def close(self, file) -> None:
+        if not hasattr(file, "close"):
+            # the group of a nested tensordict: only its file has a close()
+            try:
+                file = file.file
+            except ValueError:
+                # the file is already closed
+                return
         file.close()
 
     def is_array(self, node) -> bool:
@@ -2467,7 +2474,8 @@ class PersistentTensorDict(
         The file is not closed when the tensordict goes out of scope. After
         ``close()``, reading an entry raises a ``KeyError``. Writing one to
         an HDF5 file raises; whether a zarr store still accepts writes depends
-        on the store (a local directory store does).
+        on the store (a local directory store does). ``close()`` of a nested
+        tensordict closes the whole file or store.
         """
         self._backend.close(self.file)
 
@@ -3284,6 +3292,20 @@ class PersistentTensorDict(
             self._forget_nested(key)
             self._create_nested_str(key[0])
 
+    def _only_adds_nested(self, key: tuple) -> bool:
+        """Whether ``_create_nested_tuple(key)`` replaces nothing in the file, and writes into nothing locked."""
+        # a part such as "/a" is a path: h5 reads it from the root of the file,
+        # so it can lead to an entry outside of the levels checked here
+        if self.is_locked or any("/" in part or part == "." for part in key):
+            return False
+        node = self._get_array(key[0], None)
+        if node is None:
+            # a soft link that leads nowhere is an entry too
+            return not self._contains_str(key[0])
+        if len(key) == 1 or self._backend.is_array(node):
+            return False
+        return self._get_str(key[0], NO_DEFAULT)._only_adds_nested(key[1:])
+
     # Override: one to_tensordict() read, outside the cache that the base
     # keeps while locked: a locked file would keep a copy of its data, and
     # later calls would miss writes from other processes. inplace=True raises.
@@ -3599,6 +3621,9 @@ class PersistentTensorDict(
                 # a stack, or a zarr payload over a payload, is written as a
                 # whole: replace the array
                 self._backend.check_storable(value)
+                # drop the open handle first: HDF5 frees a deleted dataset
+                # only once its last reference is closed (#4133)
+                array = None
                 self._backend.delete(self.file, key)
                 self._backend.try_create_dataset(
                     self.file, key, value, self._dataset_kwargs, replaced=True

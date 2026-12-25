@@ -5470,6 +5470,27 @@ print("done")
         assert set(td[1, 0].keys(True)) == {"a", ("a", "x"), ("a", "b")}
         assert set(td[1, 1].keys(True)) == {"a", ("a", "b")}
 
+    @pytest.mark.parametrize("entry", [True, False])
+    def test_create_nested_lazy_stack_of_params(self, entry):
+        # #4123: a lazy stack of TensorDictParams created only the first level
+        # of the key
+        def make():
+            td = TensorDict(x=torch.zeros(3), batch_size=[3])
+            if entry:
+                td["a", "y"] = torch.ones(3)
+            return TensorDictParams(td)
+
+        members = [make() for _ in range(4)]
+        td = lazy_stack([lazy_stack(members[:2]), lazy_stack(members[2:])])
+        assert td.create_nested(("a", "b", "c")) is td
+        expected = {"x", "a", ("a", "b"), ("a", "b", "c")}
+        if entry:
+            expected.add(("a", "y"))
+        for member in members:
+            assert set(member.keys(True)) == expected
+            if entry:
+                assert isinstance(member["a", "y"], nn.Parameter)
+
     @pytest.mark.parametrize("idx", [0, (slice(None), 1)])
     def test_create_nested_sub_tensordict(self, idx):
         # A view keeps the entries of a plain TensorDict on the path, in every
@@ -22787,6 +22808,37 @@ print("done")
         out = td.norm().zero_()
         assert td.norm(out=out) is out
         assert_allclose_td(out, td.norm())
+
+    @pytest.mark.parametrize("position", range(3))
+    def test_norm_some_on_meta(self, position):
+        # #4135: with one tensor on meta, the norms of all the others were
+        # uninitialized memory
+        keys = ["a", ("b", "c"), ("b", "d", "e")]
+        td = TensorDict(batch_size=[2])
+        for i, key in enumerate(keys):
+            td[key] = torch.full((2, 2), i + 1.5)
+        td[keys[position]] = torch.ones(2, 2, device="meta")
+        for dtype in (None, torch.float64):
+            norms = td.norm(dtype=dtype)
+            for i, key in enumerate(keys):
+                assert norms[key].shape == ()
+                assert norms[key].dtype is (dtype or torch.float32)
+                if i == position:
+                    assert norms[key].is_meta
+                else:
+                    assert norms[key].item() == 2 * (i + 1.5)
+
+    @pytest.mark.parametrize("device", ["cpu", "meta"])
+    def test_norm_one_torch_call(self, device):
+        # #4135: one call for all the tensors, unless only some are on meta
+        td = TensorDict(a=torch.ones(3, device=device), b={"c": torch.ones(2)})
+        td["b", "c"] = td["b", "c"].to(device)
+        with mock.patch.object(
+            torch, "_foreach_norm", wraps=torch._foreach_norm
+        ) as foreach_norm:
+            norms = td.norm()
+        assert foreach_norm.call_count == 1
+        assert norms["a"].device.type == norms["b", "c"].device.type == device
 
     def test_zero_grad_module(self):
         x = torch.randn(3, 3)
