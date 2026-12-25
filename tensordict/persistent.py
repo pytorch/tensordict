@@ -911,6 +911,38 @@ class _H5Backend(_PersistentBackend):
                     "TensorDict saved with memmap."
                 )
 
+    @staticmethod
+    def _create_dataset(file, key, value, kwargs):
+        try:
+            return file.create_dataset(key, data=value, **kwargs)
+        except TypeError as err:
+            # h5py refuses these options for a dataset without dims (#4119)
+            if not str(err).startswith("Scalar datasets"):
+                raise
+        refused = (
+            "chunks",
+            "compression",
+            "compression_opts",
+            "shuffle",
+            "fletcher32",
+            "scaleoffset",
+            "maxshape",
+        )
+        kwargs = {name: kwargs[name] for name in kwargs if name not in refused}
+        # name it last: a value that does not fit the other options leaves no
+        # entry, and an old one stays. HDF5 cannot link it across files: make it
+        # in the group of the entry, which can lie behind an external link
+        parent, _, name = key.rpartition("/")
+        if parent:
+            file, key = file.require_group(parent), name
+        node = file.create_dataset(None, data=value, **kwargs)
+        try:
+            file[key] = node
+        except OSError as err:
+            # create_dataset raises a ValueError for a name that is taken
+            raise ValueError(str(err)) from err
+        return node
+
     def try_create_dataset(
         self, file, key, value, kwargs, *, replaced: bool = False
     ) -> bool:
@@ -918,7 +950,7 @@ class _H5Backend(_PersistentBackend):
         if isinstance(value, _NonTensorStackArray):
             value, stack_shape = value.array, value.shape
         try:
-            node = file.create_dataset(key, data=value, **kwargs)
+            node = self._create_dataset(file, key, value, kwargs)
             if isinstance(value, str):
                 # marks the strings that tensordict wrote, to read them as str
                 node.attrs[_H5_STR_ATTR] = True
@@ -941,7 +973,7 @@ class _H5Backend(_PersistentBackend):
                 # failed to write its data, this says that the name exists too:
                 # the caller deletes it, and the next call raises the error
                 try:
-                    file.create_dataset(key, data=value, **kwargs)
+                    self._create_dataset(file, key, value, kwargs)
                 except ValueError as again:
                     if "name already exists" in str(again):
                         return False
@@ -949,7 +981,7 @@ class _H5Backend(_PersistentBackend):
             raise
 
     def copy_dataset(self, dest_file, key, src_node, kwargs) -> None:
-        node = dest_file.create_dataset(key, data=src_node, **kwargs)
+        node = self._create_dataset(dest_file, key, src_node, kwargs)
         for attr in (_H5_STR_ATTR, _STACK_ATTR, _H5_LENGTHS_ATTR):
             if attr in src_node.attrs:
                 node.attrs[attr] = src_node.attrs[attr]
@@ -1485,8 +1517,28 @@ class _ZarrBackend(_PersistentBackend):
             )
         return shape
 
+    @classmethod
+    def _copy_int_arrays(cls, idx):
+        """``idx`` with an int64 copy of each array of integers in it.
+
+        But not of uint64, whose large values int64 cannot hold.
+        """
+        if isinstance(idx, tuple):
+            return tuple(cls._copy_int_arrays(item) for item in idx)
+        if (
+            isinstance(idx, np.ndarray)
+            and idx.dtype.kind in "iu"
+            and np.can_cast(idx.dtype, np.int64)
+        ):
+            return idx.astype(np.int64)
+        return idx
+
     def write_at(self, node, idx, value) -> None:
-        idx = self._normalize_index(idx)
+        original_idx = self._normalize_index(idx)
+        # zarr before 3.4 adds the length of the dim to the negative entries of
+        # an index array, in place and in the dtype of the array: it gets int64
+        # copies (#4126)
+        idx = self._copy_int_arrays(original_idx)
         strings = None
         if (
             isinstance(value, _ZarrNonTensorPayload)
@@ -1620,7 +1672,7 @@ class _ZarrBackend(_PersistentBackend):
             )
             try:
                 full = node[...]
-                full[idx] = value
+                full[original_idx] = value
                 node[...] = full
             except Exception:
                 raise err
@@ -3232,6 +3284,20 @@ class PersistentTensorDict(
             self._forget_nested(key)
             self._create_nested_str(key[0])
 
+    def _only_adds_nested(self, key: tuple) -> bool:
+        """Whether ``_create_nested_tuple(key)`` replaces nothing in the file, and writes into nothing locked."""
+        # a part such as "/a" is a path: h5 reads it from the root of the file,
+        # so it can lead to an entry outside of the levels checked here
+        if self.is_locked or any("/" in part or part == "." for part in key):
+            return False
+        node = self._get_array(key[0], None)
+        if node is None:
+            # a soft link that leads nowhere is an entry too
+            return not self._contains_str(key[0])
+        if len(key) == 1 or self._backend.is_array(node):
+            return False
+        return self._get_str(key[0], NO_DEFAULT)._only_adds_nested(key[1:])
+
     # Override: one to_tensordict() read, outside the cache that the base
     # keeps while locked: a locked file would keep a copy of its data, and
     # later calls would miss writes from other processes. inplace=True raises.
@@ -3547,6 +3613,9 @@ class PersistentTensorDict(
                 # a stack, or a zarr payload over a payload, is written as a
                 # whole: replace the array
                 self._backend.check_storable(value)
+                # drop the open handle first: HDF5 frees a deleted dataset
+                # only once its last reference is closed (#4133)
+                array = None
                 self._backend.delete(self.file, key)
                 self._backend.try_create_dataset(
                     self.file, key, value, self._dataset_kwargs, replaced=True
