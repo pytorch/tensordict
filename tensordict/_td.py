@@ -2615,6 +2615,8 @@ class TensorDict(TensorDictBase):
             memmap_file_size = _file_size(memmap_file)
             memmap_file_exists = memmap_file_size is not None
 
+            is_nested = entry_metadata.get("is_nested", False)
+
             # If robust encoding is requested but file doesn't exist, try legacy filename
             if (
                 not memmap_file_exists
@@ -2632,7 +2634,8 @@ class TensorDict(TensorDictBase):
                     memmap_file_size = legacy_file_size
                     memmap_file_exists = True
                 elif (
-                    legacy_file.with_suffix(".shape.memmap").exists()
+                    is_nested
+                    and legacy_file.with_suffix(".shape.memmap").exists()
                     and not memmap_file.with_suffix(".shape.memmap").exists()
                 ):
                     # a nested tensor without values has only a shape file
@@ -2642,7 +2645,6 @@ class TensorDict(TensorDictBase):
                 # invalid dict means
                 continue
             shape = torch.Size(shape)
-            is_nested = entry_metadata.get("is_nested", False)
             sizes = None
             if (
                 is_nested

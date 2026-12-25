@@ -162,7 +162,7 @@ def _compose_index(shape, first, second) -> tuple:
     return tuple(index)
 
 
-def _nested_shape(shape: torch.Tensor) -> torch.Tensor:
+def _nested_shape(shape):
     """Returns ``shape``, the shapes of the elements of a nested tensor, in a form that torch can take.
 
     Without rows, torch crashes (pytorch/pytorch#210755), unless there are no
