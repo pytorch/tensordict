@@ -1391,6 +1391,111 @@ def test_compiled_lazy_stack_write_other_rows_shares():
         assert stack[i + 1]["b"] is other[i]["b"]
 
 
+def _update_from_own_rows(stack, write):
+    if write == "up":
+        stack[1:].update(stack[:-1])
+    elif write == "swap":
+        stack[:2].update(lazy_stack([stack[1], stack[0]]))
+    elif write == "reverse":
+        stack.update(lazy_stack([stack[i] for i in reversed(range(len(stack)))]))
+    elif write == "longer":
+        rows = [stack[1], stack[0], *stack[2:].unbind(0), stack[0]]
+        stack.update(lazy_stack(rows), update_batch_size=True)
+    elif write == "down":
+        stack[:-1].update(stack[1:])
+
+
+@pytest.mark.parametrize(
+    "kind", ["tensordict", "nested", "string", "typed", "tensorclass", "exclusive"]
+)
+@pytest.mark.parametrize("write", ["up", "swap", "reverse", "longer"])
+def test_compiled_lazy_stack_update_own_rows(write, kind):
+    # #4064: a compiled update from a stack's own rows read members that it had
+    # already updated
+    def make(x):
+        rows = [TensorDict(a=row.clone()) for row in x.unbind(0)]
+        if kind == "nested":
+            rows = [TensorDict(a=td["a"], n=td) for td in rows]
+        elif kind == "string":
+            rows = [td.set("s", f"row {i}") for i, td in enumerate(rows)]
+        elif kind == "typed":
+            rows = [_RowTyped.from_tensordict(td) for td in rows]
+        elif kind == "tensorclass":
+            rows = [_RowTC.from_tensordict(td) for td in rows]
+        elif kind == "exclusive":
+            rows = [td.set(f"n{i}", td.clone().lock_()) for i, td in enumerate(rows)]
+        return lazy_stack(rows)
+
+    compiled = torch.compile(_update_from_own_rows, backend="eager", fullgraph=True)
+    # other values, more members, and another shape
+    for i, shape in enumerate(((3, 1), (3, 1), (5, 1), (2, 4))):
+        x = torch.arange(float(shape[0] * shape[1])).view(shape) + i
+        stack, expected = make(x), make(x)
+        compiled(stack, write)
+        _update_from_own_rows(expected, write)
+        assert stack.batch_size == expected.batch_size
+        for row, expected_row in zip(stack.unbind(0), expected.unbind(0)):
+            assert type(row) is type(expected_row)
+            row, expected_row = row.to_dict(), expected_row.to_dict()
+            assert str(row) == str(expected_row)
+
+
+@pytest.mark.parametrize("write", ["up", "swap", "reverse", "down"])
+def test_compiled_lazy_stack_update_own_rows_input(write):
+    # #4064: new stacks of the same structure don't compile again
+    def fn(stack):
+        _update_from_own_rows(stack, write)
+        return stack["a"] + 1
+
+    graphs = EagerAndRecordGraphs()
+    compiled = torch.compile(fn, backend=graphs, fullgraph=True)
+    for _ in range(10):
+        x = torch.randn(4, 2)
+        stack, expected = (
+            lazy_stack([TensorDict(a=row.clone()) for row in x]) for _ in range(2)
+        )
+        assert (compiled(stack) == fn(expected)).all()
+        assert (stack["a"] == expected["a"]).all()
+    assert len(graphs.graphs) == 1
+
+
+def test_compiled_lazy_stack_update_rows_of_argument():
+    # #4064: a source that shares rows with the stack, or does not, in turn
+    def fn(stack, source):
+        stack.update(source)
+
+    compiled = torch.compile(fn, backend="eager", fullgraph=True)
+    for i in range(6):
+        x = torch.arange(3.0) + i
+        stack, other = (
+            lazy_stack([TensorDict(a=row.clone()) for row in x]) for _ in range(2)
+        )
+        compiled(stack[1:], (other if i % 2 else stack)[:-1])
+        assert stack["a"].tolist() == [i, i, i + 1]
+
+
+@pytest.mark.parametrize("write", ["down", "other"])
+def test_compiled_lazy_stack_update_shares(write):
+    # an update that reads no updated member copies no source: the stack holds
+    # the nested tensordict that it lacked
+    def fn(stack, other):
+        if write == "down":
+            _update_from_own_rows(stack, "down")
+        else:
+            stack.update(other)
+
+    stack, other = (
+        lazy_stack([TensorDict({f"n{i}": {"a": torch.ones(2)}}) for i in range(3)])
+        for _ in range(2)
+    )
+    other[0]["m"] = TensorDict(a=torch.ones(2))
+    source = stack[1:] if write == "down" else other
+    key = "n1" if write == "down" else "m"
+    nested = source[0][key]
+    torch.compile(fn, backend="eager", fullgraph=True)(stack, other)
+    assert stack[0][key] is nested
+
+
 @pytest.mark.parametrize("mode", [None, "reduce-overhead"])
 class TestTD:
     def test_tensor_output(self, mode):
@@ -5099,6 +5204,19 @@ class TestExport:
             def forward(self, x):
                 stack = lazy_stack([TensorDict(a=row.clone()) for row in x.unbind(0)])
                 _write_own_rows(stack, write)
+                return stack["a"]
+
+        x = torch.arange(3.0).view(3, 1)
+        ep = torch.export.export(Mod(), (x,), strict=True)
+        torch.testing.assert_close(ep.module()(x), Mod()(x), rtol=0, atol=0)
+
+    @pytest.mark.parametrize("write", ["up", "swap", "reverse"])
+    def test_export_strict_lazy_stack_update_own_rows(self, write):
+        # #4064: as test_compiled_lazy_stack_update_own_rows
+        class Mod(torch.nn.Module):
+            def forward(self, x):
+                stack = lazy_stack([TensorDict(a=row.clone()) for row in x.unbind(0)])
+                _update_from_own_rows(stack, write)
                 return stack["a"]
 
         x = torch.arange(3.0).view(3, 1)

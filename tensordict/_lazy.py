@@ -1128,6 +1128,28 @@ def _sources_as_read(sources, dests, is_leaf, update_batch_size):
         _SKIP_TENSORCLASS_POST_INIT.reset(token)
 
 
+def _sources_as_read_compiled(sources, dests, is_leaf, update_batch_size):
+    """As :func:`_sources_as_read`, in code that Dynamo compiles: with ``is``, as an ``id()`` would guard on each member."""
+    updated = [None if source is dest else dest for source, dest in zip(sources, dests)]
+    # one map() per distance between the two steps: Dynamo traces it faster
+    # than a loop over the pairs
+    if not any(
+        True in list(map(operator.is_, sources[distance:], updated))
+        for distance in range(1, len(sources))
+    ):
+        return sources
+    result = []
+    for source in sources:
+        for dest, written in zip(updated, sources):
+            if source is dest:
+                source = _copy_before_update(
+                    source, written, is_leaf, update_batch_size
+                )
+                break
+        result.append(source)
+    return result
+
+
 def _unwrap_params(td) -> Any:
     """The tensordict behind a tensorclass, a ``TypedTensorDict``, or a ``TensorDictParams``, else ``td``."""
     td = _unwrap(td)
@@ -5666,10 +5688,13 @@ class LazyStackedTensorDict(TensorDictBase):
                     "cannot update stacked tensordicts with different shapes when update_batch_size=False."
                 )
             # In place, the tensors would have to be copied too, as update_() does.
-            # In code that Dynamo compiles, the check would guard on the identity
-            # of the members.
-            if len(sources) > 1 and not inplace and not is_dynamo_compiling():
-                sources = _sources_as_read(
+            if len(sources) > 1 and not inplace:
+                as_read = (
+                    _sources_as_read_compiled
+                    if is_dynamo_compiling()
+                    else _sources_as_read
+                )
+                sources = as_read(
                     sources if update_batch_size else sources[:n],
                     self.tensordicts,
                     is_leaf,
