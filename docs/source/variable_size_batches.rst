@@ -466,7 +466,8 @@ Limits of packed entries
   ``batch[0]`` too. So write ``batch[0] = 0`` instead of ``batch[0].zero_()``.
   An index also breaks the graph, as a boolean mask does for any tensor, because
   the number of rows that it gives depends on the data. With ``fullgraph=True``,
-  there is one graph.
+  there is one graph, but a write of a dense batch into a lazy stack does not
+  compile.
 - If two operands in compiled code have different numbers of rows on a GPU, the
   error is an assertion on the device. As after an index out of range, the
   process cannot use CUDA afterwards.
