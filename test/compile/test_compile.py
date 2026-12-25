@@ -1432,6 +1432,10 @@ def test_compiled_lazy_stack_write_rows_of_two_stacks(first):
 
     def fn(stack, other):
         stack[:] = lazy_stack([other[0], stack[0], stack[2], other[1]])
+        # the last row is its own source, but the first write changes it
+        row = stack[1]
+        twice = lazy_stack([row, stack[3], row])
+        twice[:] = lazy_stack([other[2], other[3], row])
         return stack["a"] + 1
 
     compiled = torch.compile(fn, backend="eager", fullgraph=True)
