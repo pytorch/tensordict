@@ -1744,6 +1744,27 @@ class TestH5Serialization:
                 if entry == "group":
                     assert (file["a", "y"] == 1).all()
 
+    @pytest.mark.parametrize("view_first", [True, False])
+    def test_create_nested_lazy_stack_view_of_file(self, tmp_path, view_first):
+        # #4123: create_nested on a view of a file can do nothing without an
+        # error, so a lazy stack with such a view must still raise
+        td = TensorDict(x=torch.zeros(3), a=torch.ones(3), batch_size=[3])
+        rows = TensorDict(
+            x=torch.zeros(2, 3),
+            a=NonTensorData("a", batch_size=[2, 3]),
+            batch_size=[2, 3],
+        )
+        file = td.to_h5(tmp_path / "file.h5")
+        rows = rows.to_h5(tmp_path / "rows.h5")
+        members = [rows[0], file] if view_first else [file, rows[0]]
+        for stack in (lazy_stack(members), lazy_stack([lazy_stack(members)])):
+            with pytest.raises(RuntimeError):
+                stack.create_nested(("a", "b"))
+        assert set(file.keys(True)) == set(rows.keys(True)) == {"x", "a"}
+        assert (file["a"] == 1).all()
+        file.close()
+        rows.close()
+
     def test_create_nested_lazy_stack_mixed(self, tmp_path):
         # #4123: next to a file, a TensorDict keeps the entries on the path,
         # and a tensorclass replaces them, as in stacks without files

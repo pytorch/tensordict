@@ -5470,7 +5470,7 @@ print("done")
         assert set(td[1, 0].keys(True)) == {"a", ("a", "x"), ("a", "b")}
         assert set(td[1, 1].keys(True)) == {"a", ("a", "b")}
 
-    @pytest.mark.parametrize("member", ["params", "sub"])
+    @pytest.mark.parametrize("member", ["params", "sub", "sub_params"])
     @pytest.mark.parametrize("entry", [True, False])
     def test_create_nested_lazy_stack_of_wrappers(self, member, entry):
         # #4123: a lazy stack of TensorDictParams or indexed views created only
@@ -5479,15 +5479,16 @@ print("done")
             td = TensorDict(x=torch.zeros(2, 3), batch_size=[2, 3])
             if entry:
                 td["a", "y"] = torch.ones(2, 3)
-            if member == "params":
-                return TensorDictParams(td)
-            return td._get_sub_tensordict(0)
+            if "params" in member:
+                td = TensorDictParams(td)
+            return td._get_sub_tensordict(0) if "sub" in member else td
 
         members = [make(), make()]
         td = lazy_stack(members)
         assert td.create_nested(("a", "b", "c")) is td
         expected = {"x", "a", ("a", "b"), ("a", "b", "c")}
-        if entry:
+        if entry and member != "sub_params":
+            # a view of a TensorDictParams replaces "a", also outside of a stack
             expected.add(("a", "y"))
         for td in members:
             assert set(td.keys(True)) == expected

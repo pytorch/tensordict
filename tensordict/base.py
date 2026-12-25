@@ -8539,13 +8539,15 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         stacks, does this in each member, and a tensorclass or a
         :class:`~tensordict.nn.TensorDictParams` follows the rule of the
         tensordict it wraps. A :class:`~tensordict.PersistentTensorDict` keeps
-        the groups already on the path. In a lazy stack, files,
-        ``TensorDictParams``, and indexed views do the same as outside of the
-        stack. Any other entry on the path, such as a
+        the groups already on the path. Any other entry on the path, such as a
         tensor, a lazy stack, a tensorclass, a typed tensordict or a locked
         tensordict, is replaced by a new empty tensordict, and so is every
         level of the path when the tensordict is of any other type, such as a
-        lazy view or a store.
+        lazy view or a store. In a lazy stack, files, ``TensorDictParams``, and
+        indexed views of a ``TensorDict`` do the same as outside of the stack.
+        But if the stack also holds a store or an indexed view of a file,
+        such as ``file[0]``, the levels after the first can be lost: create the
+        path in each file before indexing it.
 
         Args:
             key (NestedKey): the key of the new tensordict.
@@ -8584,8 +8586,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         replaces any other entry with a new empty tensordict. Every other
         class replaces each level of the path. ``LazyStackedTensorDict``
         overrides it: a stack of plain ``TensorDict`` instances, or of such
-        stacks, hands the key to each member, and any other stack hands it to
-        the members that must create the path themselves, such as files.
+        stacks, hands the key to each member. Any other stack hands it to the
+        members that must create the path themselves, such as files, unless a
+        member can fail to do so without an error, such as a view of a file.
         ``_SubTensorDict`` and ``TypedTensorDict`` override it to follow the
         rule of a plain source, and ``PersistentTensorDict`` to keep the
         groups on the path.
