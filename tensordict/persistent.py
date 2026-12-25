@@ -1377,10 +1377,17 @@ class _ZarrBackend(_PersistentBackend):
 
     @classmethod
     def _copy_int_arrays(cls, idx):
-        """``idx`` with an int64 copy of each array of signed integers in it."""
+        """``idx`` with an int64 copy of each array of integers in it.
+
+        But not of uint64, whose large values int64 cannot hold.
+        """
         if isinstance(idx, tuple):
             return tuple(cls._copy_int_arrays(item) for item in idx)
-        if isinstance(idx, np.ndarray) and idx.dtype.kind == "i":
+        if (
+            isinstance(idx, np.ndarray)
+            and idx.dtype.kind in "iu"
+            and np.can_cast(idx.dtype, np.int64)
+        ):
             return idx.astype(np.int64)
         return idx
 
