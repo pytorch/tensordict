@@ -53,10 +53,7 @@ from typing import (
 import numpy as np
 import torch
 from tensordict import base as _td_base
-from tensordict._base.serialization import (
-    _check_flat_state_dict_keys,
-    _check_load_memmap_,
-)
+from tensordict._base.serialization import _check_flat_state_dict_keys
 from tensordict._deprecation import deprecated, warn_deprecated
 from tensordict._lazy import _GATHER, _where_selects_whole, LazyStackedTensorDict
 from tensordict._nestedkey import NestedKey
@@ -3618,6 +3615,30 @@ def _load_pickle_file(path, *, allow_pickle: bool | None):
         return pickle.load(pickle_file)
 
 
+def _holds_loaded(td, loaded) -> bool:
+    """Whether ``td`` holds the entries of ``loaded``, which ``load_memmap(out=td)`` returned (#4128).
+
+    A saved lazy stack is loaded into the rows of ``td`` along its dim, which
+    are new tensordicts if ``td`` does not hold them.
+    """
+    if td is loaded:
+        return True
+    if not is_tensor_collection(td) or not is_tensor_collection(loaded):
+        return False
+    if isinstance(loaded, LazyStackedTensorDict):
+        dim, rows = loaded.stack_dim, loaded.tensordicts
+        return td.batch_size[dim : dim + 1] == (len(rows),) and all(
+            map(_holds_loaded, td.unbind(dim), rows)
+        )
+    if is_non_tensor(td) or is_non_tensor(loaded):
+        return is_non_tensor(td) and _check_equal(td.tolist(), loaded.tolist())
+    td, loaded = _td_base._unwrap(td), _td_base._unwrap(loaded)
+    return td is loaded or (
+        set(td.keys()) == set(loaded.keys())
+        and all(_holds_loaded(td._get_str(k, None), x) for k, x in loaded.items())
+    )
+
+
 def _load_memmap(
     cls,
     prefix: Path,
@@ -3673,7 +3694,7 @@ def _load_memmap(
         if getattr(current._load_memmap, "__func__", None) is _load_memmap:
             cls = current
     result = cls._from_tensordict(td, non_tensordict, rebuild=False)
-    if tc_out is not None:
+    if tc_out is not None and _holds_loaded(out, td):
         tc_out._non_tensordict.clear()
         tc_out._non_tensordict.update(result._non_tensordict)
         return tc_out
@@ -3712,7 +3733,6 @@ def _load_memmap_(
     # Lock and memmap state live on the tensordict, but loading through the
     # tensorclass also refreshes the non-tensor fields.
     td = self._tensordict
-    prefix = _check_load_memmap_(self, prefix, robust_key, allow_pickle, mode)
     is_memmap = td.is_memmap()
     if is_memmap:
         td.unlock_()
@@ -3729,7 +3749,7 @@ def _load_memmap_(
     if loaded is not self and loaded is not td:
         raise ValueError(
             f"Cannot load a saved {type(loaded).__name__} in place into an "
-            f"instance of {type(self).__name__}."
+            f"instance of {type(self).__name__}. load_memmap() returns it."
         )
     if is_memmap and td._memmap_prefix is not None:
         td.memmap_()

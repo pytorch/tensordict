@@ -98,73 +98,6 @@ def _is_saved_tensorclass(prefix: Path) -> bool:
     )
 
 
-def _entry_ids(value) -> set[int]:
-    """The ids of the tensors and non-tensor data in a tensordict, at any depth."""
-    from tensordict._lazy import LazyStackedTensorDict
-    from tensordict._td import TensorDict
-    from tensordict.base import _unwrap
-
-    value = value if _is_non_tensor(type(value)) else _unwrap(value)
-    if isinstance(value, LazyStackedTensorDict):
-        return set().union(*map(_entry_ids, value.tensordicts))
-    if isinstance(value, TensorDict):
-        return set().union(*map(_entry_ids, value.values()))
-    return {id(value)}
-
-
-def _check_load_memmap_(td, prefix: Any, robust_key, allow_pickle, mode) -> Any:
-    """Raises if ``td.load_memmap_(prefix)`` would drop entries of a saved lazy stack, and then save ``td`` over it (#4128).
-
-    The load changes the rows of ``td`` along the stack dim, which ``td`` must
-    hold. Returns ``prefix``, opened if it is an archive.
-    """
-    from tensordict._td import TensorDict
-    from tensordict.base import _unwrap
-
-    try:
-        # a tensorclass saves its tensordict in a subdirectory
-        for path in (str(prefix), f"{prefix}/_tensordict"):
-            with open(f"{path}/meta.json", "rb") as file:
-                data = file.read()
-            if b'"stack_dim"' in data:
-                break
-            if b'"shape"' in data:  # perf: a TensorDict, told without parsing
-                return prefix
-        path = Path(path)
-    except OSError:
-        if not is_memmap_archive(prefix):
-            return prefix  # load_memmap() raises
-        path = prefix = _ArchivePath.root(prefix, writable=mode == "r+")
-        if "shape" not in _load_metadata(path) and (path / "_tensordict").exists():
-            path = path / "_tensordict"
-    metadata, td = _load_metadata(path), _unwrap(td)
-    dim = metadata.get("stack_dim")
-    # "data" is that of a NonTensorStack
-    if (
-        type(dim) is not int
-        or "data" in metadata
-        or getattr(td, "stack_dim", -1) == dim
-    ):
-        return prefix
-    # try the load on a copy, which shares only the tensors
-    copy = td.clone(recurse=False)
-    loaded = TensorDict.load_memmap(
-        path,
-        td.device,
-        out=copy,
-        robust_key=robust_key,
-        allow_pickle=allow_pickle,
-        mode=mode,
-    )
-    if _entry_ids(loaded) != _entry_ids(copy):
-        raise RuntimeError(
-            f"Cannot load {str(prefix)!r}, a lazy stack along dim {dim}, into a "
-            "tensordict that is not one. The tensordict was not changed. "
-            "TensorDict.load_memmap(path) returns the saved stack."
-        )
-    return prefix
-
-
 # Windows cannot rename a directory that holds open (memory-mapped) files.
 _IS_WINDOWS = sys.platform == "win32"
 # torch.from_file writes a zero at the first byte of a file that it grows,
@@ -2817,8 +2750,7 @@ class _Serialization:
                 ``out``, use
                 ``out.update_(TensorDict.load_memmap(prefix, device=device))``.
                 A saved lazy stack is returned as a new lazy stack, and only
-                the members of a lazy stack ``out`` along the same dim are
-                loaded in place.
+                the rows that ``out`` holds as tensordicts are loaded in place.
                 Defaults to ``None``.
             robust_key (bool, optional): if ``True``, reads the
                 percent-encoded file names that :meth:`~.memmap` writes by
@@ -3140,10 +3072,10 @@ class _Serialization:
                 or ``None``. See :meth:`~.load_memmap`. Defaults to ``None``.
 
         Raises:
-            RuntimeError: if a lazy stack was saved, and the tensordict is not
-                a lazy stack along the same dim (nor are all its entries).
-                Neither the tensordict nor the files change.
-                :meth:`~.load_memmap` returns the saved stack.
+            RuntimeError: if a lazy stack was saved, and the tensordict does
+                not hold its rows, as a lazy stack along the same dim does.
+                The saved files do not change. A memory-mapped tensordict is
+                unlocked, and no longer memory-mapped.
 
         Examples:
             >>> import tempfile
@@ -3156,11 +3088,10 @@ class _Serialization:
             ...     print(out is td, list(td.keys()), td["a"])
             True ['a'] MemoryMappedTensor([1., 1., 1.])
         """
-        prefix = _check_load_memmap_(self, prefix, robust_key, allow_pickle, mode)
         is_memmap = self.is_memmap()
         if is_memmap:
             self.unlock_()
-        self.load_memmap(
+        loaded = self.load_memmap(
             prefix=prefix,
             device=self.device,
             out=self,
@@ -3168,6 +3099,16 @@ class _Serialization:
             allow_pickle=allow_pickle,
             mode=mode,
         )
+        if loaded is not self:
+            from tensordict.tensorclass import _holds_loaded
+
+            if not _holds_loaded(self, loaded):
+                # #4128: memmap_() would save the old entries over the loaded ones
+                raise RuntimeError(
+                    f"The {type(loaded).__name__} saved in {str(prefix)!r} can't be "
+                    f"loaded into this {type(self).__name__}, which does not hold its "
+                    "rows. TensorDict.load_memmap(path) returns it."
+                )
         # Without a directory (archive, lazy stack, mode="r"), memmap_() would
         # copy every leaf into memory: leave the tensordict unlocked instead.
         if is_memmap and self._memmap_prefix is not None:
