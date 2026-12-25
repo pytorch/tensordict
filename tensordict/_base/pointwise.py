@@ -122,10 +122,7 @@ def _pair_with_default(
     Returns the keys of the result, the leaves of ``td`` under them and the
     leaves of ``other`` under them. When ``default`` is not ``None``, the keys
     are those that ``other._items_list`` returns for it, and ``default``
-    stands in for the leaves that ``td`` lacks. With ``"intersection"``, the
-    three are empty tuples if ``other`` has no tensors, for which ``_foreach``
-    has nothing to compute, and empty lists if no leaf pairs, for which it
-    raises.
+    stands in for the leaves that ``td`` lacks.
     """
     new_keys, other_val = other._items_list(
         True, True, sorting_keys=keys, default=default
@@ -133,8 +130,6 @@ def _pair_with_default(
     if new_keys and not other_val:
         # other has no tensors
         other_val = _default_for_leaves(td, keys, vals, default)
-    elif default is not None and isinstance(new_keys, tuple):
-        keys = vals = new_keys
     elif default is not None:
         as_dict = dict(zip(keys, vals))
         vals = [as_dict.get(key, default) for key in new_keys]

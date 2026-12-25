@@ -593,10 +593,9 @@ class TestPointwiseOps:
             for left, right in [(empty, td), (td, empty)]:
                 with pytest.raises(TypeError, match="expected Tensor"):
                     getattr(left, op)(right, default=default)
-        for left, right in [(empty, td), (td, empty), (td, td.select())]:
-            result = getattr(left, op)(right, default="intersection")
-            assert result.is_empty()
-            assert result.batch_size == td.batch_size
+        result = getattr(empty, op)(td, default="intersection")
+        assert result.is_empty()
+        assert result.batch_size == td.batch_size
         assert empty.is_empty()
 
     @pytest.mark.parametrize("nested", [False, True])
@@ -604,18 +603,27 @@ class TestPointwiseOps:
         "op", "add sub rsub mul div pow maximum minimum clamp_max clamp_min".split()
     )
     def test_intersection_no_pair(self, op, nested):
-        # #4139: an error if both tensordicts have tensors and none pairs, also
-        # if a lazy stack lists the same entry under the index of each member
+        # #4139: an error, not an empty result, if no tensor of td pairs, also if
+        # a lazy stack lists the same entry under the index of each member
         x = torch.ones(2)
         td = TensorDict(a=x, batch_size=[2])
         other = TensorDict(b=x, batch_size=[2])
         stack = LazyStackedTensorDict(*td.unbind(0), stack_dim=0)
-        for left, right in [(td, other), (td, stack), (stack, td)]:
+        empty = TensorDict(batch_size=[2])
+        for left, right in [(td, other), (td, stack), (stack, td), (td, empty)]:
             if nested:
                 left = TensorDict(n=left, batch_size=[2])
                 right = TensorDict(n=right, batch_size=[2])
             with pytest.raises(RuntimeError, match="at least one tensor"):
                 getattr(left, op)(right, default="intersection")
+
+    @pytest.mark.parametrize("alpha", [None, 2])
+    @pytest.mark.parametrize("op", ["add", "sub", "rsub"])
+    def test_no_tensor_no_default(self, op, alpha):
+        # #4139: without default=, still an error: the entries would be lost
+        td = TensorDict(a=torch.ones(2), batch_size=[2])
+        with pytest.raises(RuntimeError, match="Tensor list"):
+            getattr(td, op)(TensorDict(batch_size=[2]), alpha=alpha)
 
     @pytest.mark.parametrize("alpha", [None, 2])
     @pytest.mark.parametrize("op", ["add", "sub", "rsub"])
