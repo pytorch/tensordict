@@ -50,6 +50,7 @@ from tensordict.utils import (
     _expand_as_right_by_shape,
     _foreach,
     _is_unbatched,
+    _LOCK_ERROR,
     _maybe_correct_neg_dim,
     _mismatch_keys,
     _unravel_key_to_tuple,
@@ -127,15 +128,6 @@ def _key_without_index(td: TensorCollection, key: NestedKey) -> tuple[str, ...]:
     return (*names, leaf)
 
 
-def _lists_members(keys: list) -> bool:
-    """Whether ``keys`` may have the index of a member of a lazy stack, as in ``("0", "a")``."""
-    for key in keys:
-        # digits sort before letters
-        if type(key) is tuple and min(key) < ":":
-            return True
-    return False
-
-
 def _check_stacks_pair(
     td: TensorCollection, keys: list, other: TensorCollection, new_keys: list
 ) -> None:
@@ -143,7 +135,11 @@ def _check_stacks_pair(
 
     Its key, such as ``("0", "a")`` next to ``"a"``, does not pair (#4164).
     """
-    if not _lists_members(new_keys):
+    for key in new_keys:
+        # digits sort before letters: only a key like ("0", "a") needs a closer look
+        if type(key) is tuple and min(key) < ":":
+            break
+    else:
         return
     held = {_key_without_index(td, key) for key in keys}
     for key in sorted(set(new_keys).difference(keys), key=str):
@@ -168,10 +164,8 @@ def _pair_with_default(
     are those that ``other._items_list`` returns for it, and ``default``
     stands in for the leaves that ``td`` lacks.
     """
-    # the leaves of a lazy stack's members get their part of a default with dims
-    split = isinstance(default, Tensor) and default.ndim > 0 and _lists_members(keys)
     new_keys, other_val = other._items_list(
-        True, True, sorting_keys=keys, default=NO_DEFAULT if split else default
+        True, True, sorting_keys=keys, default=default
     )
     if new_keys and not other_val:
         # other has no tensors
@@ -180,14 +174,12 @@ def _pair_with_default(
         # without keys, the op continues in _op_without_tensors()
         if 0 < len(keys) < len(new_keys) and isinstance(default, Tensor):
             _check_stacks_pair(td, keys, other, new_keys)
+            if default.ndim and td.is_locked and _has_lazy_stack(td):
+                # the value for an entry in a member can be wrong
+                raise RuntimeError(_LOCK_ERROR)
         as_dict = dict(zip(keys, vals))
         vals = [as_dict.get(key, default) for key in new_keys]
         keys = new_keys
-        if split:
-            only = [i for i, val in enumerate(other_val) if val is NO_DEFAULT]
-            args = [keys[i] for i in only], [vals[i] for i in only], default
-            for i, part in zip(only, _default_for_leaves(td, *args, keep_batch=False)):
-                other_val[i] = part
     return keys, vals, other_val
 
 

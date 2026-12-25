@@ -673,6 +673,29 @@ class TestPointwiseOps:
             assert not result.is_memmap()
             assert td.is_locked
 
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_default_dims_locked_lazy(self, nested):
+        # #4159: still an error for a default with dims, whose value for an entry
+        # in a member of a lazy stack can be wrong
+        x = torch.tensor([1.0, 2.0])
+        zeros = torch.zeros(2)
+        td = LazyStackedTensorDict(*TensorDict(a=x, batch_size=[2]).unbind(0))
+        if nested:
+            td = TensorDict(n=td, batch_size=[2])
+        td.lock_()
+        other = TensorDict(b=x, batch_size=[2])
+        with pytest.raises(RuntimeError, match="Cannot modify locked TensorDict"):
+            td.add(other, default=zeros)
+        result = td.add(other, default=zeros[0])
+        assert result.is_locked
+        assert result["b"].equal(x)
+        # nothing is added
+        assert (td.add(td, default=zeros) == td * 2).all()
+        dense = td.to_tensordict().lock_()
+        result = dense.add(other, default=zeros)
+        assert result.is_locked
+        assert result["b"].equal(x)
+
     def test_default_no_tensor_running_sum(self):
         # #4139: a sum that starts from an empty tensordict stayed empty
         x = torch.ones(3, requires_grad=True)
