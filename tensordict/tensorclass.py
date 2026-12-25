@@ -3805,7 +3805,13 @@ def _load_memmap_(
     is_memmap = td.is_memmap()
     if is_memmap:
         td.unlock_()
-    loaded = type(self).load_memmap(
+    load_memmap = type(self).load_memmap
+    # In a subclass of TensorClass, this wraps a loaded tensordict in a new
+    # instance, and runs its __post_init__ (#4195): call the method in there.
+    is_wrapped = getattr(load_memmap, "__code__", None) is _WRAPPED_CLASSMETHOD_CODE
+    if is_wrapped:
+        load_memmap = load_memmap.__wrapped__
+    loaded = load_memmap(
         prefix,
         device=td.device,
         out=self,
@@ -3815,6 +3821,9 @@ def _load_memmap_(
     )
     # A tensordict save (e.g. the ``_tensordict`` directory refreshed by
     # ``memmap_refresh_``) is loaded into ``td``.
+    if is_wrapped and loaded is td and not self.__expected_keys__.issuperset(td.keys()):
+        # raises, as an entry of the save is not a field
+        type(self)._from_tensordict(td)
     if loaded is not self and loaded is not td:
         raise ValueError(
             f"Cannot load a saved {type(loaded).__name__} in place into an "
@@ -5222,6 +5231,10 @@ def _wrap_classmethod(td_cls, cls, func):
         return res
 
     return wrapped_func
+
+
+# tells the wrappers above from those of the user, which can wrap one of them
+_WRAPPED_CLASSMETHOD_CODE = _wrap_classmethod(None, None, _wrap_classmethod).__code__
 
 
 class _wrap_td_classmethod:
