@@ -4077,14 +4077,15 @@ def _raise_if_inplace_call(cached: TensorDictBase | None = None) -> None:
     (#4118). It counts only if the method changes it: an operand is only read.
     """
     running = getattr(_ON_COPIES_CALL, "running", False)
-    frame = sys._getframe(1)
+    # skip the frame of the cache that returns the list
+    frame = sys._getframe(1 if cached is None else 2)
     while frame is not None:
         code = frame.f_code
         if code is _CACHE_WHILE_LOCKED_CODE:
-            # the result will be cached: tell the cache that it holds copies
+            # tell the cache that its list holds copies (no "copies": not locked)
             copies = frame.f_locals.get("copies")
             if copies is not None:
-                copies.append(True)
+                copies.append(_raise_if_inplace_call)
         elif not running and (
             code is _WRITE_BACK_INPLACE_CODE
             or code is _UPDATE_INPLACE_CODE

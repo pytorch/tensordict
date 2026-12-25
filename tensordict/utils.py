@@ -1116,11 +1116,10 @@ def _cache_while_locked(fun):
             # apart: an in-place method must not change them (#4118)
             with_copies = cache.get("with_copies")
             if with_copies is not None and key in with_copies:
-                from tensordict.base import _raise_if_inplace_call
-
-                _raise_if_inplace_call(_self)
-                return with_copies[key]
-            # _raise_if_inplace_call fills it if fun lists such copies
+                raise_if_inplace_call, out = with_copies[key]
+                raise_if_inplace_call(_self)
+                return out
+            # _raise_if_inplace_call adds itself if fun lists such copies
             copies = []
             out = fun(_self, *args, **kwargs)
             if key is not None and not isinstance(out, Tensor):
@@ -1132,7 +1131,7 @@ def _cache_while_locked(fun):
                     # these write back what an in-place method changes
                     and not _self._reads_return_copies
                 ):
-                    cache.setdefault("with_copies", {})[key] = out
+                    cache.setdefault("with_copies", {})[key] = copies[0], out
                 else:
                     cache[key] = out
         else:
