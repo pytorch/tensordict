@@ -3333,10 +3333,10 @@ def test_update_without_values_for_nested_file(tmp_path, closed, deep):
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 @pytest.mark.filterwarnings("error")
 def test_inplace_methods_nested_file_without_tensors(tmp_path):
-    # #4118: nothing in a file without tensors can change, so the in-place
-    # methods of a locked tensordict that has cached its leaves don't access the
-    # file: a closed one would raise
-    n = TensorDict(s="text", g={"t": "text"}, batch_size=[3])
+    # #4118: nothing in a file without tensors, or with tensors that have no
+    # elements, can change, so the in-place methods of a locked tensordict that
+    # has cached its leaves don't access the file: a closed one would raise
+    n = TensorDict(s="text", g={"e": torch.zeros(3, 0)}, batch_size=[3])
     file = PersistentTensorDict.from_dict(n, filename=tmp_path / "file.h5")
     data = TensorDict(x=torch.zeros(3), n=file, batch_size=[3]).lock_()
     other = TensorDict(x=torch.ones(3), n=n, batch_size=[3])
