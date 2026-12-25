@@ -1128,17 +1128,19 @@ def _sources_as_read(sources, dests, is_leaf, update_batch_size):
         _SKIP_TENSORCLASS_POST_INIT.reset(token)
 
 
-def _creates_nested_path(td) -> bool:
-    """Whether ``td`` is a file, or a ``TensorDictParams`` over a file or a plain ``TensorDict``.
+def _creates_nested_path(td, key) -> bool:
+    """Whether ``td`` is a file to which ``key`` only adds groups, or a ``TensorDictParams`` over one or over a plain ``TensorDict``.
 
     These do not store the tensordict that ``set`` gives them, so a lazy stack
-    lets them create every level of a nested key themselves (#4123).
+    lets them create every level of ``key`` themselves (#4123).
     """
     # only a TensorDictParams has this attribute; importing the class here would
     # make create_nested on a stack of two tensorclasses 3% slower
     while "_param_td" in td.__dict__:
         td = td._param_td
-    return type(td) is TensorDict or type(td) is PersistentTensorDict
+    if type(td) is PersistentTensorDict:
+        return td._only_adds_nested(key)
+    return type(td) is TensorDict
 
 
 def _unwrap_params(td) -> Any:
@@ -2526,18 +2528,22 @@ class LazyStackedTensorDict(TensorDictBase):
     def _create_nested_tuple(self, key):
         # A stack of plain TensorDicts, files, TensorDictParams, or such stacks
         # hands the key to each member, which keeps or replaces its own entry
-        # at key[0]. Any other stack, such as a NonTensorStack or a stack with
-        # a view of a file, replaces each level.
-        if len(key) == 1 or not self._hands_nested_key_to_members():
+        # at key[0]. Any other stack replaces each level: a NonTensorStack, or a
+        # stack with a view of a file, or with a file that would lose an entry.
+        # There, set() keeps what the file holds.
+        if len(key) == 1 or not self._hands_nested_key_to_members(key):
             return super()._create_nested_tuple(key)
         for td in self.tensordicts:
             td._create_nested_tuple(key)
 
-    def _hands_nested_key_to_members(self) -> bool:
+    def _hands_nested_key_to_members(self, key) -> bool:
         return all(
             type(td) is TensorDict
-            or (type(td) is LazyStackedTensorDict and td._hands_nested_key_to_members())
-            or _creates_nested_path(td)
+            or (
+                type(td) is LazyStackedTensorDict
+                and td._hands_nested_key_to_members(key)
+            )
+            or _creates_nested_path(td, key)
             for td in self.tensordicts
         )
 

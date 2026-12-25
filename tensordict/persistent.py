@@ -3045,10 +3045,6 @@ class PersistentTensorDict(
 
     # Override: an existing group on the path keeps its entries.
     def _create_nested_tuple(self, key):
-        # a lazy stack of a locked file and an unlocked member calls this hook
-        # without the lock check of create_nested
-        if self.is_locked:
-            raise RuntimeError(_LOCK_ERROR)
         # raises before a group of the path is created (#4090)
         self._process_key(key, new=True)
         if self._storage_is_read_only():
@@ -3075,6 +3071,18 @@ class PersistentTensorDict(
         else:
             self._forget_nested(key)
             self._create_nested_str(key[0])
+
+    def _only_adds_nested(self, key: tuple) -> bool:
+        """Whether ``_create_nested_tuple(key)`` replaces nothing in the file, and writes into nothing locked."""
+        if self.is_locked:
+            return False
+        node = self._get_array(key[0], None)
+        if node is None:
+            # a soft link that leads nowhere is an entry too
+            return not self._contains_str(key[0])
+        if len(key) == 1 or self._backend.is_array(node):
+            return False
+        return self._get_str(key[0], NO_DEFAULT)._only_adds_nested(key[1:])
 
     # Override: one to_tensordict() read, outside the cache that the base
     # keeps while locked: a locked file would keep a copy of its data, and

@@ -1975,7 +1975,7 @@ class TestH5Serialization:
         assert set(h5td["a"].keys()) == {"x", "b"}
         h5td.close()
 
-    @pytest.mark.parametrize("entry", ["missing", "group", "tensor"])
+    @pytest.mark.parametrize("entry", ["missing", "group"])
     @pytest.mark.parametrize("key", [("a", "b"), ("a", "b", "c")])
     def test_create_nested_lazy_stack(self, tmp_path, entry, key):
         # #4123: a lazy stack of files created only the first level of the key
@@ -1984,8 +1984,6 @@ class TestH5Serialization:
         if entry == "group":
             td["a", "y"] = torch.ones(3)
             expected.add(("a", "y"))
-        elif entry == "tensor":
-            td["a"] = torch.ones(3)
         files = [td.to_h5(tmp_path / f"{i}.h5") for i in range(4)]
         stack = lazy_stack(files[:2], 1)
         assert stack.create_nested(key) is stack
@@ -2000,6 +1998,37 @@ class TestH5Serialization:
                 assert set(file.keys(True)) == expected
                 if entry == "group":
                     assert (file["a", "y"] == 1).all()
+
+    @pytest.mark.parametrize("entry", ["group", "tensor", "link"])
+    @pytest.mark.parametrize("wrap", [False, True])
+    def test_create_nested_lazy_stack_keeps_entries(self, tmp_path, entry, wrap):
+        # #4123: a lazy stack replaces no entry of a file, neither at the key
+        # nor on the path to it
+        if entry == "tensor":
+            td = TensorDict(a=torch.ones(3), batch_size=[3])
+        else:
+            td = TensorDict(a={"b": {"z": torch.ones(3)}}, batch_size=[3])
+        files = [
+            TensorDict(batch_size=[3]).to_h5(tmp_path / "empty.h5"),
+            td.to_h5(tmp_path / "file.h5"),
+        ]
+        if entry == "link":
+            del files[1].file["a/b"]
+            files[1].file["a/b"] = h5py.SoftLink("/nowhere")
+        members = [TensorDictParams(f, no_convert=True) for f in files]
+        stack = lazy_stack(members if wrap else files)
+        if entry == "tensor" or wrap:
+            with pytest.raises((RuntimeError, NotImplementedError)):
+                stack.create_nested(("a", "b"))
+        else:
+            stack.create_nested(("a", "b"))
+        for file in files:
+            file.close()
+        with h5py.File(tmp_path / "file.h5", "r") as file:
+            if entry == "link":
+                assert file["a"].get("b", getlink=True).path == "/nowhere"
+            else:
+                assert (file["a" if entry == "tensor" else "a/b/z"][()] == 1).all()
 
     @pytest.mark.parametrize("view_first", [True, False])
     def test_create_nested_lazy_stack_view_of_file(self, tmp_path, view_first):
@@ -2034,17 +2063,16 @@ class TestH5Serialization:
     def test_create_nested_lazy_stack_locked_file(self, tmp_path):
         # #4123: a lazy stack with an unlocked member is not locked, but it does
         # not write into a locked file
-        td = TensorDict(a=torch.ones(3), batch_size=[3])
+        td = TensorDict(a={"y": torch.ones(3)}, batch_size=[3])
         file = td.to_h5(tmp_path / "file.h5").lock_()
         with pytest.raises(RuntimeError, match="Cannot modify locked TensorDict"):
             lazy_stack([td, file]).create_nested(("a", "b"))
-        assert set(file.keys(True)) == {"a"}
-        assert (file["a"] == 1).all()
+        assert set(file.keys(True)) == {"a", ("a", "y")}
         file.close()
 
     def test_create_nested_lazy_stack_read_only(self, tmp_path):
-        # #4123: a lazy stack of read-only files that have the first level of
-        # the key did nothing. It raises, as one file does.
+        # #4123: a lazy stack of read-only files that have only the first level
+        # of the key did nothing. It raises, as one file does.
         td = TensorDict(a=TensorDict(y=torch.ones(3), batch_size=[3]), batch_size=[3])
         td.to_h5(tmp_path / "file.h5").close()
         with PersistentTensorDict(
