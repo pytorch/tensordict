@@ -19,7 +19,8 @@ Raises:
 [**RuntimeError**](https://docs.python.org/3/builtins/exceptions.html#RuntimeError) - if the tensordict is not memory-mapped in a
  directory, for example a tensordict returned by
  [`load_memmap()`](tensordict.TensorDictBase.load_memmap.html#tensordict.TensorDictBase.load_memmap) (for which [`is_memmap()`](tensordict.TensorDictBase.is_memmap.html#tensordict.TensorDictBase.is_memmap) returns
- `False`) or by `memmap()` without a prefix.
+ `False`) or by `memmap()` without a prefix. Also if a lazy
+ stack was saved there since, as in [`load_memmap_()`](tensordict.TensorDictBase.load_memmap_.html#tensordict.TensorDictBase.load_memmap_).
 
 Examples
 

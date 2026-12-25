@@ -33,6 +33,15 @@ See [`load_memmap()`](tensordict.TensorDictBase.load_memmap.html#tensordict.Tens
 - **mode** ([*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*,**optional*) - how the files are mapped: `"r"`, `"r+"`
 or `None`. See [`load_memmap()`](tensordict.TensorDictBase.load_memmap.html#tensordict.TensorDictBase.load_memmap). Defaults to `None`.
 
+Raises:
+
+[**RuntimeError**](https://docs.python.org/3/builtins/exceptions.html#RuntimeError) - if a lazy stack was saved, and the tensordict does
+ not hold its rows, as a lazy stack along the same dim does.
+ The saved files do not change. A memory-mapped tensordict is
+ unlocked, and no longer memory-mapped, but [`memmap_()`](tensordict.TensorDictBase.memmap_.html#tensordict.TensorDictBase.memmap_)
+ without a prefix still saves its old entries into its own
+ directory.
+
 Examples
 
 ```
