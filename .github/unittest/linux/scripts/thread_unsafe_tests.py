@@ -69,6 +69,12 @@ THREAD_UNSAFE_TESTS = (
         ),
     ),
     (
+        "a TorchDispatchMode that calls an operator in several threads at once races in torch's lazy setup of the operator, and a later compiled call of it can crash",
+        (
+            "test/tensordict/test_lazy.py::TestLazyStackedTensorDict::test_update__entry_of_some_rows_copies_no_entry",
+        ),
+    ),
+    (
         "sets the lazy legacy mode, which is process-wide",
         (
             "test/tensordict/test_conformance.py::TestContainersMatchDense::test_ops",
@@ -181,6 +187,7 @@ THREAD_UNSAFE_TESTS = (
             "test/tensordict/test_generic.py::TestGeneric::test_mask_expanded_once_per_leaf_shape",
             "test/tensordict/test_generic.py::TestGeneric::test_norm_one_torch_call",
             "test/tensordict/test_generic.py::TestGeneric::test_operand_with_grad_expanded_per_leaf",
+            "test/tensordict/test_lazy.py::TestLazyStackedTensorDict::test_update__entry_of_some_rows_fake",
             "test/tensordict/test_repr.py::TestPrintEveryContainer::test_print",
             "test/tensordict/test_repr.py::TestPrintEveryContainer::test_print_from_metadata",
             "test/tensordict/test_repr.py::TestPrintEveryContainer::test_print_reads_non_tensor_values",

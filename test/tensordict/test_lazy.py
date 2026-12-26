@@ -11760,6 +11760,70 @@ class TestLazyStackedTensorDict:
         assert td["x"] is x and (x == 1).all()
         assert allocations.numel < 1000
 
+    def test_update__entry_of_some_rows_shares_memory_reentrant(self):
+        # #4198: a member on another route whose update_ updates another td,
+        # in which two entries are one tensor, keeps the values of that td
+        def update_other():
+            t = torch.full((2,), -8.0)
+            q = TensorDict(a=t, b=torch.zeros(2), z=t, batch_size=[2])
+            other = TensorDict(x=torch.zeros(2), q=q, batch_size=[2])
+            rows = [
+                TensorDict(b=torch.tensor(1.0), z=torch.tensor(2.0)),
+                TensorDict(
+                    a=torch.tensor(3.0), b=torch.tensor(4.0), z=torch.tensor(5.0)
+                ),
+            ]
+            source = TensorDict(x=torch.ones(2), q=lazy_stack(rows), batch_size=[2])
+            other.update_(source)
+            return t.tolist()
+
+        results = []
+
+        class Updates(TensorDict):
+            def update_(self, *args, **kwargs):
+                result = super().update_(*args, **kwargs)
+                results.append(update_other())
+                return result
+
+        def member(cls):
+            q = TensorDict(a=torch.zeros(2), b=torch.zeros(2), batch_size=[2])
+            return cls(x=torch.zeros(2), q=q, batch_size=[2])
+
+        td = lazy_stack([member(TensorDict), member(Updates)])
+        rows = [
+            TensorDict(b=torch.tensor(1.0)),
+            TensorDict(a=torch.tensor(3.0), b=torch.tensor(4.0)),
+        ]
+        source = TensorDict(x=torch.ones(2), q=lazy_stack(rows), batch_size=[2])
+        td.update_(lazy_stack([source, source.clone()]))
+        assert results == [[2.0, 5.0]]
+        assert td["q", "a"].tolist() == [[0.0, 3.0], [0.0, 3.0]]
+
+    def test_update__entry_of_some_rows_fake(self):
+        # #4198: under FakeTensorMode the row is skipped, as on main, without a
+        # read of the storage of a fake tensor, whose data pointer warns
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        data_ptr = torch.UntypedStorage.data_ptr
+        read = []
+
+        def read_data_ptr(self):
+            read.append(self)
+            return data_ptr(self)
+
+        with (
+            FakeTensorMode(),
+            mock.patch.object(torch.UntypedStorage, "data_ptr", read_data_ptr),
+        ):
+            q = TensorDict(a=torch.zeros(2), b=torch.zeros(2), batch_size=[2])
+            td = TensorDict(x=torch.zeros(2), q=q, batch_size=[2])
+            rows = [
+                TensorDict(b=torch.tensor(1.0)),
+                TensorDict(a=torch.tensor(3.0), b=torch.tensor(4.0)),
+            ]
+            td.update_(TensorDict(x=torch.ones(2), q=lazy_stack(rows), batch_size=[2]))
+        assert not read
+
     def test_update__entry_of_some_rows_does_not_fit(self):
         # #4198: a row that does not fit raises next to a tensor, too
         q = TensorDict(a=torch.zeros(2, 2), batch_size=[2])

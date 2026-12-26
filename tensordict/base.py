@@ -141,6 +141,7 @@ from tensordict.utils import (
     unravel_key_list,
 )
 from torch import _foreach_copy_, multiprocessing as mp, nn, Tensor
+from torch._subclasses.fake_tensor import is_fake
 from torch.autograd import forward_ad
 from torch.compiler import allow_in_graph, is_compiling, is_dynamo_compiling
 from torch.nn.parameter import Buffer, UninitializedTensorMixin
@@ -3617,8 +3618,14 @@ def _lazy_on_path(td: TensorDictBase, key: tuple) -> bool:
     return td._lazy
 
 
-def _held_by_member(td: TensorDictBase, key: tuple) -> bool:
-    """Whether ``td`` holds ``key``, in some member of each lazy stack that ``key`` runs through."""
+def _held_by_member(
+    td: TensorDictBase, key: tuple, stack_names: dict | None = None
+) -> bool:
+    """Whether ``td`` holds ``key``, in some member of each lazy stack that ``key`` runs through.
+
+    ``stack_names``, where given, keeps the :func:`_first_names` of each lazy
+    stack by ``id()``, for the calls with other keys and the same ``td``.
+    """
     # each node is a tensordict that holds key[:i], and the next name
     nodes = [(0, td)]
     while nodes:
@@ -3630,14 +3637,16 @@ def _held_by_member(td: TensorDictBase, key: tuple) -> bool:
             # the common cases, read without the checks below
             value = td._tensordict.get(key[i])
         elif cls is _LAZY_STACK_TYPE:
-            nodes.extend((i, member) for member in td.tensordicts)
+            if stack_names is None or key[i] in _stack_names(td, stack_names):
+                nodes.extend((i, member) for member in td.tensordicts)
             continue
         elif not _is_tensor_collection(cls) or _is_non_tensor(cls):
             continue
         else:
             td = _unwrap(td)
             if isinstance(td, _LAZY_STACK_TYPE):
-                nodes.extend((i, member) for member in td.tensordicts)
+                if stack_names is None or key[i] in _stack_names(td, stack_names):
+                    nodes.extend((i, member) for member in td.tensordicts)
                 continue
             value = td._get_str(key[i], None)
         if value is not None:
@@ -3842,6 +3851,14 @@ def _first_names(td: Any) -> Any:
     return set(td.keys())
 
 
+def _stack_names(td: TensorDictBase, cache: dict) -> Any:
+    """The :func:`_first_names` of the lazy stack ``td``, kept in ``cache``."""
+    names = cache.get(id(td))
+    if names is None:
+        names = cache[id(td)] = _first_names(td)
+    return names
+
+
 def _new_rows(
     shape: torch.Size, source: Any, path: tuple, index: tuple = ()
 ) -> Iterator:
@@ -3875,32 +3892,37 @@ def _skipped_rows(
     read of ``input_td`` gives, which skips such an entry. A lazy stack of
     ``td``, which lists its leaves per member, is left out.
     """
-    names = {key[-1] for key in source if type(key) is tuple}
-    first_names = None
-    # the entries of td that input_td lacks or that are lazy stacks
+    # the entries that the read skipped, under a name that input_td holds
+    skipped = [(key, leaf) for key, leaf in zip(keys, leaves) if key not in source]
+    if not skipped:
+        return []
+    first_names = _first_names(input_td)
+    skipped = [
+        entry
+        for entry in skipped
+        if (entry[0][0] if type(entry[0]) is tuple else entry[0]) in first_names
+    ]
+    # whether the entry of td of each first name is lazy
     skip = {}
+    stack_names = {}
     result = []
-    for key, leaf in zip(keys, leaves):
+    for key, leaf in skipped:
         path = key if type(key) is tuple else (key,)
         name = path[0]
-        if path[-1] not in names or skip.get(name) or key in source:
-            continue
-        if name not in skip:
-            if first_names is None:
-                first_names = _first_names(input_td)
-            if name not in first_names:
-                skip[name] = True
-            elif type(td) is _TENSORDICT_TYPE and (
+        lazy = skip.get(name)
+        if lazy is None:
+            if type(td) is _TENSORDICT_TYPE and (
                 type(td._tensordict.get(name)) is _TENSORDICT_TYPE
             ):
                 # a TensorDict in a TensorDict is not lazy: the common case
-                skip[name] = False
+                lazy = False
             else:
-                skip[name] = _lazy_on_path(td, (name, ""))
-            if skip[name]:
-                continue
+                lazy = _lazy_on_path(td, (name, ""))
+            skip[name] = lazy
+        if lazy:
+            continue
         if (
-            _held_by_member(input_td, path)
+            _held_by_member(input_td, path, stack_names)
             and not _lazy_on_path(td, path)
             # a row of these cannot be written, or shares its memory (expanded)
             and not _is_unbatched(leaf)
@@ -3921,6 +3943,9 @@ _UPDATE_ROOT = local()
 
 def _memory_span(leaf: Tensor) -> tuple[int, int]:
     """The bytes ``[start, end)`` of the storage of ``leaf``."""
+    if is_fake(leaf):
+        # it has no memory, and reading its data pointer warns
+        raise TypeError("a fake tensor has no memory")
     storage = leaf.untyped_storage()
     start = storage.data_ptr()
     return start, start + storage.nbytes()
@@ -3942,19 +3967,19 @@ def _write_skipped_rows(new_rows: list, leaves: list, non_blocking: bool) -> lis
 
     Two entries of a tensordict can share their memory: a row that the one
     read of the source skipped is only written into a leaf whose memory no
-    other leaf of ``leaves`` (or of the lazy stack in ``_UPDATE_ROOT``)
+    other leaf of ``leaves``, nor of the lazy stack in ``_UPDATE_ROOT``,
     holds. Where a leaf has no storage to compare, no row is written (#4198).
     """
     try:
-        if getattr(_UPDATE_ROOT, "td", None) is None:
-            shared = _shared_spans(leaves)
-        else:
+        shared = _shared_spans(leaves)
+        if getattr(_UPDATE_ROOT, "td", None) is not None:
             # computed once for all members
-            shared = getattr(_UPDATE_ROOT, "shared", None)
-            if shared is None:
-                shared = _UPDATE_ROOT.shared = _shared_spans(
+            root = getattr(_UPDATE_ROOT, "shared", None)
+            if root is None:
+                root = _UPDATE_ROOT.shared = _shared_spans(
                     _UPDATE_ROOT.td._items_list(True, True)[1]
                 )
+            shared |= root
         new_rows = [row for row in new_rows if _memory_span(row[1]) not in shared]
     except Exception:
         return []
