@@ -1761,14 +1761,36 @@ def _holds_packed(td: Any, keys: Sequence[NestedKey] | None = None) -> bool:
 
 
 def _wrapped_entries(cls: type) -> str | None:
-    """The attribute that holds the tensordict that an instance of ``cls`` wraps, as for :func:`_unwrap_params`; ``""`` if it holds its own entries, ``None`` if it is not a tensor collection."""
+    """Where :func:`_holds_packed` finds the entries of an instance of ``cls``.
+
+    It is the attribute that holds the tensordict that the instance wraps, as for
+    :func:`_unwrap_params`, or the dict of a ``TensorDict`` subclass that reads its
+    entries as a ``TensorDict`` does; ``""`` if the instance reads its own entries
+    in another way, and ``None`` if it is not a tensor collection.
+    """
     if not _is_tensor_collection(cls):
         return None
     if _is_tensorclass(cls):
         return "_tensordict"
     if issubclass(cls, torch.nn.Module):
         return "_param_td"
-    return getattr(cls, "_wrapped_attr", None) or ""
+    wrapped = getattr(cls, "_wrapped_attr", None)
+    if wrapped:
+        return wrapped
+    td = _TENSORDICT_TYPE
+    if issubclass(cls, td) and all(
+        [
+            getattr(cls, name) is getattr(td, name)
+            for name in (
+                "values",
+                "_members_as_lists",
+                "_reads_return_copies",
+                "_is_non_tensor",
+            )
+        ]
+    ):
+        return "_tensordict"
+    return ""
 
 
 # _wrapped_entries() of each class that _holds_packed meets, out of compile
