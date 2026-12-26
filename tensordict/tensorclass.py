@@ -3698,7 +3698,11 @@ def _load_memmap(
         # redefined under the same name (e.g. in a notebook) also matches.
         tc_out = out if str(type(out)) == str(cls) else None
         out = tc_out._tensordict if tc_out is not None else None
-    if (prefix / "_tensordict").exists():
+    if issubclass(cls, NonTensorDataBase):
+        # NonTensorDataBase never writes a _tensordict directory, so ignore any
+        # stale _tensordict left behind by an earlier TensorClass save (#4205).
+        td = TensorDict(device="cpu") if tc_out is None else tc_out._tensordict
+    elif (prefix / "_tensordict").exists():
         td = TensorDict.load_memmap(
             prefix / "_tensordict",
             **kwargs,
@@ -3711,9 +3715,7 @@ def _load_memmap(
             # a TypedTensorDict that wraps a tensorclass saves the tensorclass
             td = td._tensordict
     else:
-        if not issubclass(cls, NonTensorDataBase):
-            raise ValueError("The _tensordict directory seems to be missing.")
-        td = TensorDict(device="cpu") if tc_out is None else tc_out._tensordict
+        raise ValueError("The _tensordict directory seems to be missing.")
     if current_definition:
         # Loaded by a lookup of a redefined name (#3900): build the instance
         # as the definition that the name refers to now, if the fields fit.

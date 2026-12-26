@@ -27,8 +27,10 @@ from _utils_internal import get_available_devices, LockContention
 from tensordict import (
     lazy_stack,
     LazyStackedTensorDict,
+    MetaData,
     NonTensorData,
     NonTensorStack,
+    TensorClass,
     tensorclass,
     TensorDict,
     TypedTensorDict,
@@ -3043,6 +3045,85 @@ class TestLoadMemmapInplaceStack:
         assert [x["a"].tolist() for x in td["n"].tensordicts] == [
             [1.0] * n for n in sizes
         ]
+
+
+class _Point4205(TensorClass):
+    x: torch.Tensor
+
+
+class _WithData4205(TensorClass):
+    data: torch.Tensor
+
+
+class TestMemmapNonTensorOverwritesTensorClass:
+    @pytest.mark.parametrize(
+        "old_cls, old_kwargs",
+        [
+            (_Point4205, {"x": torch.ones(2)}),
+            (_WithData4205, {"data": torch.ones(2)}),
+        ],
+        ids=["other_field", "data_field"],
+    )
+    @pytest.mark.parametrize(
+        "new_val, allow_pickle",
+        [
+            ("text", False),
+            (None, False),
+            ({1, 2}, True),
+            (MetaData("meta"), False),
+            (MetaData(None), False),
+        ],
+        ids=["str", "none", "set", "metadata_str", "metadata_none"],
+    )
+    def test_entry_replaced_by_non_tensor(
+        self, old_cls, old_kwargs, new_val, allow_pickle, tmp_path
+    ):
+        # #4205: overwriting a TensorClass entry with NonTensorData/MetaData leaves
+        # a stale _tensordict folder on disk; load_memmap must ignore it.
+        TensorDict(a=old_cls(**old_kwargs), loss=torch.tensor(1.0)).memmap(tmp_path)
+        TensorDict(a=new_val, loss=torch.tensor(0.5)).memmap(tmp_path)
+
+        loaded = TensorDict.load_memmap(tmp_path, allow_pickle=allow_pickle)
+        expected = new_val.data if isinstance(new_val, MetaData) else new_val
+        assert loaded["a"] == expected
+        assert isinstance(
+            loaded.get("a"),
+            MetaData if isinstance(new_val, MetaData) else NonTensorData,
+        )
+        torch.testing.assert_close(loaded["loss"], torch.tensor(0.5))
+
+    def test_batched_entry_and_standalone_overwrite(self, tmp_path):
+        # Batched TensorDict: NonTensorData keeps parent batch_size after overwriting TensorClass.
+        batched_path = tmp_path / "batched"
+        TensorDict(
+            a=_WithData4205(data=torch.ones(2, 3), batch_size=[2]),
+            loss=torch.ones(2),
+            batch_size=[2],
+        ).memmap(batched_path)
+        TensorDict(a=None, loss=torch.zeros(2), batch_size=[2]).memmap(batched_path)
+        loaded = TensorDict.load_memmap(batched_path)
+        assert loaded["a"] is None
+        assert loaded.get("a").batch_size == torch.Size([2])
+        torch.testing.assert_close(loaded["loss"], torch.zeros(2))
+
+        # Standalone NonTensorData saved directly over a TensorClass directory.
+        standalone_path = tmp_path / "standalone"
+        _Point4205(x=torch.ones(2)).memmap(standalone_path)
+        NonTensorData("hello").memmap(standalone_path)
+        loaded_nt = TensorDict.load_memmap(standalone_path)
+        assert isinstance(loaded_nt, NonTensorData)
+        assert loaded_nt.data == "hello"
+
+        # In-place load_memmap_ into an existing TensorDict with NonTensorData entry.
+        target = TensorDict(a="old", loss=torch.tensor(9.0))
+        td_path = tmp_path / "inplace"
+        TensorDict(a=_WithData4205(data=torch.ones(2)), loss=torch.tensor(1.0)).memmap(
+            td_path
+        )
+        TensorDict(a=None, loss=torch.tensor(2.0)).memmap(td_path)
+        target.load_memmap_(td_path)
+        assert target["a"] is None
+        torch.testing.assert_close(target["loss"], torch.tensor(2.0))
 
 
 if __name__ == "__main__":
