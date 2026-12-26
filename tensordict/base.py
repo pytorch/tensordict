@@ -878,8 +878,10 @@ def _stack_dims_differ(
     ``path`` leads to a container of ``td``, as the leaf keys that
     ``_items_list`` lists do: ``("n", "0")`` is the first member of
     ``td["n"]``. If ``strict``, raises for a lazy stack of ``other`` that is
-    longer than that of ``td``, or larger if they are along different dims.
+    longer than that of ``td`` along the same dim of an entry, counted from the
+    right as torch broadcasts.
     """
+    shift = None
     for part in path:
         cls = type(td)
         if cls is not type(other) or cls is not _LAZY_STACK_TYPE:
@@ -894,26 +896,44 @@ def _stack_dims_differ(
                 continue
             if other._members_as_lists() is None:
                 return False
-        same_dim = td.stack_dim == other.stack_dim
-        if not same_dim and td.batch_size == other.batch_size:
+        if td.stack_dim != other.stack_dim and td.batch_size == other.batch_size:
             return True
-        if strict and (
-            len(td.tensordicts) < len(other.tensordicts)
-            if same_dim
-            else td.batch_dims == other.batch_dims
-            and any(map(operator.lt, td.batch_size, other.batch_size))
-        ):
-            raise RuntimeError(
-                f"A lazy stack of batch size {list(td.batch_size)} cannot be paired "
-                f"with a larger one of batch size {list(other.batch_size)}."
-            )
-        # the members of stacks along different dims have different batch dims
-        strict = strict and same_dim
+        members, other_members = td.tensordicts, other.tensordicts
+        if strict:
+            if shift is None:
+                shift = td.stack_dim - other.stack_dim
+            if shift != td.stack_dim - other.stack_dim:
+                strict = False
+            elif len(members) < len(other_members) and _loses_entry(
+                members, other_members[len(members) :], shift
+            ):
+                raise RuntimeError(
+                    f"A lazy stack of {len(members)} tensordicts cannot be paired "
+                    f"with a longer one of {len(other_members)}."
+                )
         index = int(part)
-        if index >= len(other.tensordicts):
+        if index >= len(other_members):
             return False
-        td, other = td.tensordicts[index], other.tensordicts[index]
+        td, other = members[index], other_members[index]
     return False
+
+
+def _loses_entry(members: list, unpaired: list, shift: int) -> bool:
+    """Whether ``unpaired``, the last members of a lazy stack that is longer than that of ``members``, have an entry along the stack dim of ``members``.
+
+    ``shift`` is the difference between the stack dims of the two lazy stacks:
+    they are the same dim of an entry whose tensors differ by as many dims.
+    """
+    ndims = {
+        key: value.ndim
+        for member in unpaired
+        for key, value in zip(*member._items_list(True, True))
+    }
+    return any(
+        key in ndims and value.ndim - ndims[key] == shift
+        for member in members
+        for key, value in zip(*member._items_list(True, True))
+    )
 
 
 def _restack_like(

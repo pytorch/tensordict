@@ -3570,7 +3570,7 @@ class TestLazyStackedTensorDict:
             return TensorDict(t=value.clone(), n=stack) if held else stack
 
         td = make(2, torch.tensor(1.0))
-        with pytest.raises(RuntimeError, match="cannot be paired"):
+        with pytest.raises(RuntimeError, match="with a longer one of 3"):
             op(td, make(3, torch.tensor(5.0)))
         # nothing is written before the error
         assert (td == 1).all()
@@ -3585,7 +3585,7 @@ class TestLazyStackedTensorDict:
             return TensorDict(n=stack, m=lazy_stack(rows))
 
         td = make(0, 2, 1.0)
-        with pytest.raises(RuntimeError, match="cannot be paired"):
+        with pytest.raises(RuntimeError, match="with a longer one of 3"):
             getattr(td, op)(make(1, 3, 5.0))
         assert (td == 1).all()
         getattr(td, op)(make(1, 2, 5.0))
@@ -3605,12 +3605,40 @@ class TestLazyStackedTensorDict:
         td = lazy_stack([lazy_stack([row.clone()], 0) for _ in range(2)], 0)
         td = TensorDict(n=td).add_(TensorDict(n=lazy_stack([lazy_stack(rows, 0)], 1)))
         assert td["n", "a"].tolist() == [[[5.0, 5.0]], [[7.0, 7.0]]]
-        # batch sizes [2, 2] and [2, 3]
+        # 4 steps and 8 agents with 16 features, times one number per agent
+        rows = [TensorDict(a=torch.ones(4, 16), batch_size=[4]) for _ in range(8)]
+        scale = [TensorDict(a=torch.tensor([i]), batch_size=[1]) for i in range(8)]
+        td = TensorDict(n=lazy_stack(rows, 1)).mul_(TensorDict(n=lazy_stack(scale, 0)))
+        assert (td["n", "a"] == torch.arange(8)[:, None]).all()
+        # 2 rows of 8 numbers, times one number per column: the same dim 0
+        rows = [TensorDict(a=torch.ones(8), batch_size=[8]) for _ in range(2)]
+        td = TensorDict(n=lazy_stack(rows, 0))
+        scale = [TensorDict(a=torch.tensor(0.5)) for _ in range(8)]
+        td.mul_(TensorDict(n=lazy_stack(scale, 0)))
+        assert (td == 0.5).all()
+        # [1, 3, 1] and [3, 1], with 2 features: more rows in the inner stack
+        row = TensorDict(a=torch.zeros(1, 2), batch_size=[1])
+        td = lazy_stack([lazy_stack([row.clone()], 0) for _ in range(3)], 1)
+        rows = [TensorDict(a=torch.full((2,), v)) for v in (1.0, 2.0, 3.0)]
+        other = TensorDict(n=lazy_stack([lazy_stack(rows, 0)], 1))
+        td = TensorDict(n=td).update_(other)
+        assert td["n", "a"][0, :, 0].tolist() == [[1.0] * 2, [2.0] * 2, [3.0] * 2]
+
+    def test_longer_stack_along_other_batch_dim(self):
+        # #4200: [2, 2] along dim 1 and [3] along dim 0 are stacks of columns
         row = TensorDict(a=torch.ones(2), batch_size=[2])
-        td = TensorDict(n=lazy_stack([row.clone(), row.clone()], 0))
-        with pytest.raises(RuntimeError, match="cannot be paired"):
-            td.add_(TensorDict(n=lazy_stack([row, row, row], 1)))
+        td = TensorDict(n=lazy_stack([row.clone(), row.clone()], 1))
+        rows = [TensorDict(a=torch.tensor(v)) for v in (1.0, 2.0, 3.0)]
+        with pytest.raises(RuntimeError, match="with a longer one of 3"):
+            td.add_(TensorDict(n=lazy_stack(rows, 0)))
         assert (td == 1).all()
+
+    def test_longer_stack_without_values(self):
+        # the last row holds no entry of td, so nothing is lost
+        rows = [TensorDict(a=torch.tensor(1.0)) for _ in range(2)]
+        td = TensorDict(n=lazy_stack([row.clone() for row in rows]))
+        other = TensorDict(n=lazy_stack([*rows, TensorDict(b=torch.tensor(1.0))]))
+        assert (td.add_(other) == 2).all()
 
     def test_arithmetic_other_stack_dim_in_place(self):
         # #4075: an in-place op writes into the leaves of self. With one
