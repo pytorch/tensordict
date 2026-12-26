@@ -6390,24 +6390,6 @@ class TestCudaGraphs:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="cuda is not available")
-@tensorclass
-class _DataSample:
-    data: object
-
-
-def _mixed_batch(values, obs):
-    """A batch whose entry "n" is a string in the first sample and a lazy stack in the second one, and that stack."""
-    text = NonTensorData("a", batch_size=[2])
-    stack = lazy_stack([_DataSample(data=value) for value in values])
-    batch = maybe_dense_stack(
-        [
-            TensorDict(n=text, obs=torch.zeros_like(obs), batch_size=[2]),
-            TensorDict(n=stack, obs=obs, batch_size=[2]),
-        ]
-    )
-    return batch, stack
-
-
 class TestCompileNontensor:
     # Same issue with the decorator @tensorclass version
     @pytest.fixture(scope="class")
@@ -6453,31 +6435,23 @@ class TestCompileNontensor:
     def test_nontensor_with_device_without_batch_size(self, data):
         torch.compile(self.fn_with_device_without_batch_size)(data)
 
-    @pytest.mark.filterwarnings("ignore:.*loses data here:UserWarning")
-    @pytest.mark.parametrize("kind", ["tensors", "ragged", "dicts", "str"])
-    def test_read_mixed_batch(self, kind):
-        # #4192: the read took the values out of the samples. It must not stack
-        # them: a graph cannot undo a torch.stack that fails, and two dicts are
-        # compared by their id, which compiles again for each batch.
-        def make():
-            if kind == "dicts":
-                return {"k": 1}, {"k": 2}
-            if kind == "str":
-                return "b", "c"
-            return torch.ones(1), torch.ones(2 if kind == "ragged" else 1)
 
-        def fn(batch):
-            return batch[1]["obs"] + 1
+@tensorclass
+class _DataSample:
+    data: object
 
-        counter = CompileCounterWithBackend("eager")
-        compiled = torch.compile(fn, backend=counter, fullgraph=True)
-        for _ in range(3):
-            values = make()
-            batch, stack = _mixed_batch(values, torch.ones(2))
-            assert (compiled(batch) == 2).all()
-            for member, value in zip(stack.tensordicts, values):
-                assert str(member["data"]) == str(value)
-        assert counter.frame_count == 1, f"Recompilation: {counter.frame_count} frames"
+
+def _mixed_batch(values, obs):
+    """A batch whose entry "n" is a string in the first sample and a lazy stack in the second one, and that stack."""
+    text = NonTensorData("a", batch_size=[2])
+    stack = lazy_stack([_DataSample(data=value) for value in values])
+    batch = maybe_dense_stack(
+        [
+            TensorDict(n=text, obs=torch.zeros_like(obs), batch_size=[2]),
+            TensorDict(n=stack, obs=obs, batch_size=[2]),
+        ]
+    )
+    return batch, stack
 
 
 class TestTCNonTensorInit:
@@ -6545,6 +6519,32 @@ class TestTCNonTensorInit:
         _, data = fn(torch.randn(3))
         assert isinstance(data, MetaData)
         assert data.data == {"a": 1}
+
+    @pytest.mark.filterwarnings("ignore:.*loses data here:UserWarning")
+    @pytest.mark.parametrize("kind", ["tensors", "ragged", "dicts", "str"])
+    def test_read_mixed_batch(self, kind):
+        # #4192: the read took the values out of the samples. It must not stack
+        # them: a graph cannot undo a torch.stack that fails, and two dicts are
+        # compared by their id, which compiles again for each batch.
+        def make():
+            if kind == "dicts":
+                return {"k": 1}, {"k": 2}
+            if kind == "str":
+                return "b", "c"
+            return torch.ones(1), torch.ones(2 if kind == "ragged" else 1)
+
+        def fn(batch):
+            return batch[1]["obs"] + 1
+
+        counter = CompileCounterWithBackend("eager")
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for _ in range(3):
+            values = make()
+            batch, stack = _mixed_batch(values, torch.ones(2))
+            assert (compiled(batch) == 2).all()
+            for member, value in zip(stack.tensordicts, values):
+                assert str(member["data"]) == str(value)
+        assert counter.frame_count == 1, f"Recompilation: {counter.frame_count} frames"
 
 
 @tensorclass
