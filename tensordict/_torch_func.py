@@ -1426,7 +1426,7 @@ def _loss(loss_function: Callable) -> Callable:
         # each leaf, and a tensordict of weights goes leaf by leaf, as the
         # target does (#3599)
         weight = kwargs.get("weight")
-        if _is_tensor_collection(type(weight)):
+        if weight is not None and _is_tensor_collection(type(weight)):
             del kwargs["weight"]
             args = (weight, *args)
 
