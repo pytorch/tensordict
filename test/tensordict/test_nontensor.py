@@ -5503,6 +5503,31 @@ class TestSubclassFields:
     # #4211: an entry of a subclass keeps the fields that the subclass adds
     # wherever it keeps its value
 
+    def test_cat_calls_own_empty(self, cls):
+        # torch.cat of equal values calls the empty() of a class, as before
+        class OwnEmpty(cls):
+            def empty(self, *args, **kwargs):
+                out = super().empty(*args, **kwargs)
+                out.source = self.source
+                return out
+
+        tds = [
+            TensorDict(
+                label=OwnEmpty("cat", source="A", batch_size=[n]), batch_size=[n]
+            )
+            for n in (2, 3)
+        ]
+        assert torch.cat(tds).get("label").source == "A"
+        assert torch.cat([td.get("label") for td in tds]).source == "A"
+
+    def test_clone_field_holds_own_tensordict(self, cls):
+        # a copy of a field that holds the tensordict of the entry ends
+        td = TensorDict(x=torch.zeros(2), batch_size=[2])
+        td["label"] = cls("cat", source=td, batch_size=[2])
+        for copied in (td.clone(), deepcopy(td)):
+            assert copied.get("label").data == "cat"
+            assert type(copied.get("label").source) is TensorDict
+
     @staticmethod
     def make(cls, source="A", data="cat"):
         entry = cls(data, source=source, scores=torch.ones(3), batch_size=[2])

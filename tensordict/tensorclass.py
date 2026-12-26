@@ -9,6 +9,7 @@ import abc
 import collections
 import concurrent
 import contextlib
+import contextvars
 import ctypes
 import dataclasses
 import difflib
@@ -7463,9 +7464,28 @@ def _read_data(tensordict: TensorDictBase, by_member: bool = False) -> Any:
     return data.tolist() if value is None else value
 
 
+# the ids of the tensordicts in fields that clone() is copying, in this thread
+_FIELDS_BEING_COPIED: contextvars.ContextVar[frozenset[int]] = contextvars.ContextVar(
+    "_FIELDS_BEING_COPIED", default=frozenset()
+)
+
+
 def _copy_added_field(value: Any) -> Any:
-    if isinstance(value, (Tensor, TensorCollection)):
+    if isinstance(value, Tensor):
         return value.clone()
+    if isinstance(value, TensorCollection):
+        if is_dynamo_compiling():
+            return value.clone()
+        copying = _FIELDS_BEING_COPIED.get()
+        if id(value) in copying:
+            # a field that holds a tensordict that holds this entry: its copy
+            # would never end
+            return value
+        token = _FIELDS_BEING_COPIED.set(copying | {id(value)})
+        try:
+            return value.clone()
+        finally:
+            _FIELDS_BEING_COPIED.reset(token)
     if is_dynamo_compiling():
         # Dynamo cannot trace a deepcopy() of tensors, or catch its error
         return tree_map(lambda x: x.clone() if isinstance(x, Tensor) else x, value)
@@ -8436,14 +8456,20 @@ class NonTensorData(NonTensorDataBase):
         if uniform:
             result_batch_size = list(batch_size)
             result_batch_size[dim] = sum(tensor.batch_size[dim] for tensor in tensors)
-            # Not empty(), which keeps the fields that a subclass adds: they can
-            # differ between the tensors
-            result = type(tensors[0])(
-                data=tensors[0].data,
-                batch_size=result_batch_size,
-                names=tensors[0]._maybe_names(),
-                device=tensors[0].device,
-            )
+            if type(tensors[0]).empty is not NonTensorDataBase.empty:
+                # a class with its own empty(), as on main
+                result = tensors[0].empty(
+                    batch_size=result_batch_size, names=tensors[0]._maybe_names()
+                )
+            else:
+                # Not empty(), which keeps the fields that a subclass adds: they
+                # can differ between the tensors
+                result = type(tensors[0])(
+                    data=tensors[0].data,
+                    batch_size=result_batch_size,
+                    names=tensors[0]._maybe_names(),
+                    device=tensors[0].device,
+                )
         else:
             values = [value for tensor in tensors for value in tensor.unbind(dim)]
             result = (
