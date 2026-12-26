@@ -4329,18 +4329,29 @@ class TestSaveLoad:
         assert tensordict.assert_close(TensorDict.load_memmap(tmp_path), batch)
 
     @pytest.mark.parametrize("method", ["memmap", "memmap_", "memmap_like"])
-    def test_failed_save_into_a_new_folder_does_not_load(self, method, tmp_path):
+    def test_failed_save_into_a_new_folder_does_not_load(
+        self, method, monkeypatch, tmp_path
+    ):
         # #4171, as for a TensorDict
         def make():
-            rows = TensorDict(pos=torch.randn(5, 3), batch_size=[5])
+            rows = TensorDict(
+                pos=torch.randn(5, 3), kind=torch.arange(5), batch_size=[5]
+            )
             return Packed(rows, counts=[2, 3])
 
-        # a directory in the place of the file makes the write fail
-        blocker = tmp_path / "rows" / "pos.memmap"
-        blocker.mkdir(parents=True)
-        with pytest.raises((OSError, RuntimeError)):
+        populate = td_module._populate_memmap
+
+        def fail(*, key, **kwargs):
+            # not a directory in the place of the file: memmap_like warns that
+            # it grows the file if the directory is smaller, as on a tmpfs
+            if key == "pos":
+                raise OSError("cannot write")
+            return populate(key=key, **kwargs)
+
+        monkeypatch.setattr(td_module, "_populate_memmap", fail)
+        with pytest.raises(OSError, match="cannot write"):
             getattr(make(), method)(tmp_path, num_threads=2)
-        blocker.rmdir()
+        monkeypatch.setattr(td_module, "_populate_memmap", populate)
         with pytest.raises(FileNotFoundError):
             TensorDict.load_memmap(tmp_path)
         batch = make()
