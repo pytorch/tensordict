@@ -3847,7 +3847,21 @@ def _getstate(self) -> dict[str, Any]:
     if not type(self)._is_non_tensor:
         # Pickle the None fields as earlier versions did, so that they can load it
         non_tensordict = {**non_tensordict, **dict.fromkeys(_none_fields(self))}
-    return {"tensordict": self._tensordict, "non_tensordict": non_tensordict}
+        return {"tensordict": self._tensordict, "non_tensordict": non_tensordict}
+    td = self._tensordict
+    data = non_tensordict.get("data")
+    if (
+        (td._is_shared or td._is_memmap)
+        and isinstance(data, _SHARED_SCALAR_TYPES)
+        and not _pickles_shared_value(data)
+    ):
+        # #3623: the copy takes the value, without the shared mark
+        non_tensordict = {**non_tensordict, "data": _shared_scalar_value(data)}
+        is_locked = td._is_locked
+        td = td._clone(recurse=False)
+        if is_locked:
+            td.lock_()
+    return {"tensordict": td, "non_tensordict": non_tensordict}
 
 
 def _setstate(self, state: dict[str, Any]) -> None:
@@ -10098,6 +10112,17 @@ def _from_shared_nontensor(nontensor):
     if isinstance(nontensor, multiprocessing.managers.DictProxy):
         return dict(nontensor)
     return nontensor
+
+
+def _pickles_shared_value(nontensor) -> bool:
+    """Whether ``nontensor``, one of ``_SHARED_SCALAR_TYPES``, can be pickled now.
+
+    multiprocessing pickles its locks only into a process that it is starting,
+    and not a lock of the fork context, as Python 3.11 and later check.
+    """
+    return multiprocessing.context.get_spawning_popen() is not None and not getattr(
+        nontensor.get_lock(), "_is_fork_ctx", False
+    )
 
 
 def _shared_scalar_value(nontensor):
