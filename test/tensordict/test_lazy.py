@@ -3549,6 +3549,104 @@ class TestLazyStackedTensorDict:
                 expected = values * i if op == "add_" else values
                 assert (td["n", "x"] == expected).all()
 
+    @pytest.mark.parametrize("held", [True, False])
+    @pytest.mark.parametrize(
+        "op",
+        [
+            lambda td, other: td.add_(other=other),
+            lambda td, other: td.maximum_(other),
+            lambda td, other: td.lerp_(other, 0.5),
+            lambda td, other: td.lerp(end=other, weight=0.5),
+            lambda td, other: td.addcmul(td, other2=other),
+            lambda td, other: TensorDict(q=td).update_(TensorDict(q=other)),
+        ],
+        ids=["add_", "maximum_", "lerp_", "lerp", "addcmul", "update_"],
+    )
+    def test_longer_stack_raises(self, op, held):
+        # #4200: only the first rows of the longer stack were used
+        def make(num_rows, value):
+            stack = lazy_stack([TensorDict(x=value.clone()) for _ in range(num_rows)])
+            # the tensor comes before the stack
+            return TensorDict(t=value.clone(), n=stack) if held else stack
+
+        td = make(2, torch.tensor(1.0))
+        with pytest.raises(RuntimeError, match="with a longer one of 3"):
+            op(td, make(3, torch.tensor(5.0)))
+        # nothing is written before the error
+        assert (td == 1).all()
+
+    @pytest.mark.parametrize("op", ["add_", "maximum_", "update_"])
+    def test_longer_stack_next_to_other_stack_dim(self, op):
+        # #4200: "n" is stacked along another dim, which is right, but "m" is longer
+        def make(stack_dim, num_rows, value):
+            row = TensorDict(x=torch.full((2,), value), batch_size=[2])
+            stack = lazy_stack([row.clone(), row.clone()], stack_dim)
+            rows = [TensorDict(x=torch.tensor(value)) for _ in range(num_rows)]
+            return TensorDict(n=stack, m=lazy_stack(rows))
+
+        td = make(0, 2, 1.0)
+        with pytest.raises(RuntimeError, match="with a longer one of 3"):
+            getattr(td, op)(make(1, 3, 5.0))
+        assert (td == 1).all()
+        getattr(td, op)(make(1, 2, 5.0))
+        assert (td == (6 if op == "add_" else 5)).all()
+
+    def test_stacks_along_other_dims_broadcast(self):
+        # #4200: "a" broadcasts from the right, and the stack dims do not matter
+        row = TensorDict(a=torch.zeros(2, 2), batch_size=[2, 2])
+        td = TensorDict(n=lazy_stack([row], 2))
+        rows = [TensorDict(a=torch.tensor([v]), batch_size=[1]) for v in (5.0, 7.0)]
+        # two rows of batch size [1, 1]: more than the one member of td["n"]
+        other = TensorDict(n=lazy_stack([lazy_stack([r], 1) for r in rows], 0))
+        td.add_(other)
+        assert td["n", "a"].tolist() == [[[5.0], [5.0]], [[7.0], [7.0]]]
+        # [2, 1, 2] and [2, 1, 1]: a member of batch size [1, 2] meets one of [2, 1]
+        row = TensorDict(a=torch.zeros(2), batch_size=[2])
+        td = lazy_stack([lazy_stack([row.clone()], 0) for _ in range(2)], 0)
+        td = TensorDict(n=td).add_(TensorDict(n=lazy_stack([lazy_stack(rows, 0)], 1)))
+        assert td["n", "a"].tolist() == [[[5.0, 5.0]], [[7.0, 7.0]]]
+        # 4 steps and 8 agents with 16 features, times one number per agent
+        rows = [TensorDict(a=torch.ones(4, 16), batch_size=[4]) for _ in range(8)]
+        scale = [TensorDict(a=torch.tensor([i]), batch_size=[1]) for i in range(8)]
+        td = TensorDict(n=lazy_stack(rows, 1)).mul_(TensorDict(n=lazy_stack(scale, 0)))
+        assert (td["n", "a"] == torch.arange(8)[:, None]).all()
+        # 2 rows of 8 numbers, times the same number for each of the 8 columns
+        rows = [TensorDict(a=torch.ones(8), batch_size=[8]) for _ in range(2)]
+        td = TensorDict(n=lazy_stack(rows, 0))
+        scale = [TensorDict(a=torch.tensor(0.5)) for _ in range(8)]
+        td.mul_(TensorDict(n=lazy_stack(scale, 0)))
+        assert (td == 0.5).all()
+        # [1, 3, 1] and [3, 1], with 2 features: more rows in the inner stack
+        row = TensorDict(a=torch.zeros(1, 2), batch_size=[1])
+        td = lazy_stack([lazy_stack([row.clone()], 0) for _ in range(3)], 1)
+        rows = [TensorDict(a=torch.full((2,), v)) for v in (1.0, 2.0, 3.0)]
+        other = TensorDict(n=lazy_stack([lazy_stack(rows, 0)], 1))
+        td = TensorDict(n=td).update_(other)
+        assert td["n", "a"][0, :, 0].tolist() == [[1.0] * 2, [2.0] * 2, [3.0] * 2]
+
+    def test_longer_stack_along_other_batch_dim(self):
+        # #4200: [2, 2] along dim 1 and [3] along dim 0 are stacks of columns
+        row = TensorDict(a=torch.ones(2), batch_size=[2])
+        td = TensorDict(n=lazy_stack([row.clone(), row.clone()], 1))
+        rows = [TensorDict(a=torch.tensor(v)) for v in (1.0, 2.0, 3.0)]
+        with pytest.raises(RuntimeError, match="with a longer one of 3"):
+            td.add_(TensorDict(n=lazy_stack(rows, 0)))
+        assert (td == 1).all()
+
+    def test_longer_stack_without_values(self):
+        # the last row holds no entry of td, so nothing is lost
+        rows = [TensorDict(a=torch.tensor(1.0)) for _ in range(2)]
+        td = TensorDict(n=lazy_stack([row.clone() for row in rows]))
+        other = TensorDict(n=lazy_stack([*rows, TensorDict(b=torch.tensor(1.0))]))
+        assert (td.add_(other) == 2).all()
+        # an UnbatchedTensor is one value for all rows
+        td, other = (
+            lazy_stack([TensorDict(u=UnbatchedTensor(v)) for _ in range(num_rows)])
+            for num_rows, v in ((2, torch.zeros(3)), (3, torch.ones(3)))
+        )
+        td = TensorDict(n=td).update_(TensorDict(n=other))
+        assert (td["n", "u"] == 1).all()
+
     def test_arithmetic_other_stack_dim_in_place(self):
         # #4075: an in-place op writes into the leaves of self. With one
         # member, it used the first member of the other stack for all rows.
