@@ -66,28 +66,29 @@ test_data = datasets.FashionMNIST(
 
 ```
 0%| | 0.00/26.4M [00:00<?, ?B/s]
- 0%| | 65.5k/26.4M [00:00<01:10, 375kB/s]
- 1%| | 197k/26.4M [00:00<00:44, 595kB/s]
- 3%|▎ | 754k/26.4M [00:00<00:14, 1.78MB/s]
- 11%|█ | 2.95M/26.4M [00:00<00:03, 6.50MB/s]
- 22%|██▏ | 5.93M/26.4M [00:00<00:01, 11.9MB/s]
- 50%|████▉ | 13.2M/26.4M [00:00<00:00, 27.6MB/s]
- 69%|██████▉ | 18.3M/26.4M [00:01<00:00, 28.3MB/s]
- 95%|█████████▌| 25.2M/26.4M [00:01<00:00, 36.4MB/s]
-100%|██████████| 26.4M/26.4M [00:01<00:00, 22.3MB/s]
+ 0%| | 65.5k/26.4M [00:00<01:14, 353kB/s]
+ 1%| | 197k/26.4M [00:00<00:46, 560kB/s]
+ 2%|▏ | 590k/26.4M [00:00<00:20, 1.27MB/s]
+ 9%|▊ | 2.26M/26.4M [00:00<00:05, 4.68MB/s]
+ 17%|█▋ | 4.52M/26.4M [00:00<00:02, 8.49MB/s]
+ 46%|████▌ | 12.1M/26.4M [00:00<00:00, 25.1MB/s]
+ 63%|██████▎ | 16.7M/26.4M [00:01<00:00, 25.1MB/s]
+ 83%|████████▎ | 22.0M/26.4M [00:01<00:00, 31.7MB/s]
+100%|██████████| 26.4M/26.4M [00:01<00:00, 20.1MB/s]
 
  0%| | 0.00/29.5k [00:00<?, ?B/s]
-100%|██████████| 29.5k/29.5k [00:00<00:00, 338kB/s]
+100%|██████████| 29.5k/29.5k [00:00<00:00, 316kB/s]
 
  0%| | 0.00/4.42M [00:00<?, ?B/s]
- 1%|▏ | 65.5k/4.42M [00:00<00:11, 376kB/s]
- 4%|▍ | 197k/4.42M [00:00<00:07, 597kB/s]
- 16%|█▋ | 721k/4.42M [00:00<00:02, 1.70MB/s]
- 65%|██████▌ | 2.88M/4.42M [00:00<00:00, 5.92MB/s]
-100%|██████████| 4.42M/4.42M [00:00<00:00, 6.30MB/s]
+ 1%|▏ | 65.5k/4.42M [00:00<00:12, 351kB/s]
+ 4%|▎ | 164k/4.42M [00:00<00:09, 454kB/s]
+ 7%|▋ | 328k/4.42M [00:00<00:06, 646kB/s]
+ 21%|██ | 918k/4.42M [00:00<00:02, 1.64MB/s]
+ 75%|███████▍ | 3.31M/4.42M [00:00<00:00, 5.66MB/s]
+100%|██████████| 4.42M/4.42M [00:00<00:00, 4.72MB/s]
 
  0%| | 0.00/5.15k [00:00<?, ?B/s]
-100%|██████████| 5.15k/5.15k [00:00<00:00, 38.7MB/s]
+100%|██████████| 5.15k/5.15k [00:00<00:00, 44.2MB/s]
 ```
 
 Create two tensordicts, one for the training data and one for the test
@@ -358,7 +359,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-TensorDict training done! time: 1.5610 s
+TensorDict training done! time: 1.6723 s
 Epoch 1
 -------------------------
 loss: 2.305311 [ 0/60000]
@@ -368,7 +369,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-Training done! time: 4.1113 s
+Training done! time: 4.1607 s
 ```
 
 ## Conclusion
@@ -397,7 +398,7 @@ transforms to whole batches, for a larger image dataset.
 - [Save and load tensordicts](../saving.html#saving) explains how to save the memory-mapped tensordict to disk
 and load it again.
 
-**Total running time of the script:** (0 minutes 14.192 seconds)
+**Total running time of the script:** (0 minutes 14.851 seconds)
 
 [`Download Jupyter notebook: data_fashion.ipynb`](../_downloads/e330622d5b746a093c669dc804b45baf/data_fashion.ipynb)
 
