@@ -133,11 +133,16 @@ entry before saving to keep it.
 
 Note
 
-A view of a memory-mapped tensordict, such as `td[1:]` or a
-transpose, written back to the directory that it maps can leave
-wrong data in that directory, without an error. Pass
-`atomic=True` and `copy_existing=True`, which write a new
-directory first (not on Windows), or write to another directory.
+A view of a memory-mapped tensordict that does not start at the
+first row, such as `td[1:]`, or that skips values, such as
+`td[::2]`, cannot be written back to the directory that it maps:
+this raises an error before a file is written. Save a copy
+instead, such as `td[1:].clone()`. Or pass
+`copy_existing=True` and write to another directory, or pass
+`atomic=True` too, which writes a new directory first (not on
+Windows). If the tensordict was loaded with `mode="r"`, such a
+view is written back, but a transpose can leave wrong data in the
+directory, without an error, unless you pass `atomic=True`.
 
 Examples
 

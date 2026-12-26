@@ -347,8 +347,9 @@ Raises:
 
 - [**RuntimeError**](https://docs.python.org/3/builtins/exceptions.html#RuntimeError) - if `input` requires gradients, if `input` has
  a file, `filename` is another file and `copy_existing` is
- `False`, or if `filename` exists and `existsok` is
- `False`.
+ `False`, if `filename` is the file of `input` but does
+ not start with its values, as for `mmap[1:]`, or if
+ `filename` exists and `existsok` is `False`.
 - [**TypeError**](https://docs.python.org/3/builtins/exceptions.html#TypeError) - if `input` is a NumPy array.
 
 Examples
