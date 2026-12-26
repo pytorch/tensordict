@@ -1406,6 +1406,12 @@ for _name in _POINTWISE_FUNCTIONS:
 def _loss(loss_function: Callable) -> Callable:
     def _loss_td(input: T, target: T, *args: Any, **kwargs: Any) -> T:
         reduction = kwargs.pop("reduction", "mean")
+        size_average = kwargs.pop("size_average", None)
+        reduce = kwargs.pop("reduce", None)
+        if size_average is not None or reduce is not None:
+            # the deprecated keywords set the reduction, with torch's warning,
+            # as on a tensor (#3599)
+            reduction = torch.nn._reduction.legacy_get_string(size_average, reduce)
         if reduction == "none":
             batch_size = None
         elif reduction == "mean":
@@ -1416,10 +1422,21 @@ def _loss(loss_function: Callable) -> Callable:
             raise ValueError(
                 f"Invalid reduction mode: {reduction}. Expected one of 'none', 'mean', 'sum'."
             )
-        # torch also passes size_average, reduce (and beta), which apply ignored:
-        # keep ignoring them, without apply's warning about unknown keywords
+        # the other keywords that torch passes (beta, weight) go to the loss of
+        # each leaf, and a tensordict of weights goes leaf by leaf, as the
+        # target does (#3599)
+        weight = kwargs.get("weight")
+        if _is_tensor_collection(type(weight)):
+            del kwargs["weight"]
+            args = (weight, *args)
+
+            def leaf_loss(x: Tensor, y: Tensor, w: Tensor) -> Tensor:
+                return loss_function(x, y, reduction=reduction, weight=w, **kwargs)
+
+        else:
+            leaf_loss = partial(loss_function, reduction=reduction, **kwargs)
         return input.apply(
-            partial(loss_function, reduction=reduction),
+            leaf_loss,
             target,
             *args,
             batch_size=batch_size,
