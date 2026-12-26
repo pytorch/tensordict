@@ -3319,6 +3319,7 @@ class TestThreadedSaveError:
         @tensorclass
         class Data:
             a: torch.Tensor
+            f: Any = None
 
             def __post_init__(self):
                 if self.is_memmap():
@@ -3326,7 +3327,12 @@ class TestThreadedSaveError:
                     loaded.append(TensorDict.load_memmap(path)["a"].shape)
 
         data = Data(a=torch.ones(3), batch_size=[])
-        getattr(data, method)(tmp_path, num_threads=2)
+        getattr(data, method)(tmp_path / "new", num_threads=2)
+        assert loaded == [(3,)]
+        # the error of the save comes first, not that of a load without its files
+        data.f = lambda: None
+        with pytest.raises(Exception, match="Can't .* local object"):
+            getattr(data, method)(tmp_path / "fails", num_threads=2)
         assert loaded == [(3,)]
 
     def test_new_root_over_older_nested_save(self, tmp_path):

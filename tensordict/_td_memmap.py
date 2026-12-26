@@ -129,6 +129,13 @@ class _TopLevelSave:
             _save_metadata(*last, in_place=not self.interrupted)
             self.last_metadata = None
 
+    def finish(self, futures: list) -> None:
+        """Waits for the ``futures``, raises their first error, and writes the meta.json of ``new_folder``."""
+        concurrent.futures.wait(futures)
+        for future in futures:
+            future.result()
+        self.write_last()
+
     def write_if_interrupted(self, futures: list) -> None:
         """The job for the meta.json of ``new_folder``: the threads complete an interrupted save in which none of the ``futures`` failed."""
         if self.interrupted and not any(
@@ -288,10 +295,7 @@ def _finish_threaded_save(save, futures: list) -> None:
     killed then does not load without its missing data (#4171).
     """
     try:
-        concurrent.futures.wait(futures)
-        for future in futures:
-            future.result()
-        save.write_last()
+        save.finish(futures)
     except BaseException:
         save.interrupt(futures)
         raise
