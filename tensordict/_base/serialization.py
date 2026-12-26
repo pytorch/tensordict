@@ -98,6 +98,22 @@ def _is_saved_tensorclass(prefix: Path) -> bool:
     )
 
 
+def _memmap_save_prefix(td, prefix):
+    if prefix is not None:
+        return Path(prefix)
+    prefix = td._memmap_prefix
+    # A tensorclass remembers the path of its inner TensorDict. Saving the
+    # tensorclass itself adds "_tensordict" to the path again (#4174).
+    if (
+        isinstance(prefix, Path)
+        and prefix.name == "_tensordict"
+        and _is_tensorclass(type(td))
+        and _is_saved_tensorclass(prefix.parent)
+    ):
+        return prefix.parent
+    return prefix
+
+
 # Windows cannot rename a directory that holds open (memory-mapped) files.
 _IS_WINDOWS = sys.platform == "win32"
 # torch.from_file writes a zero at the first byte of a file that it grows,
@@ -1996,7 +2012,7 @@ class _Serialization:
             raise RuntimeError(
                 "Converting a sub-tensordict values to memmap cannot be done."
             )
-        prefix = Path(prefix) if prefix is not None else self._memmap_prefix
+        prefix = _memmap_save_prefix(self, prefix)
         if atomic:
             if return_early:
                 raise NotImplementedError(
@@ -2401,7 +2417,7 @@ class _Serialization:
                 "compression is only supported when writing a memmap archive "
                 "(pass archive=True or use a '.tdz' prefix)."
             )
-        prefix = Path(prefix) if prefix is not None else self._memmap_prefix
+        prefix = _memmap_save_prefix(self, prefix)
         if atomic:
             if return_early:
                 raise NotImplementedError(
