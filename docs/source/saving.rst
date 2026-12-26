@@ -197,7 +197,9 @@ to the directory that it maps: ``memmap``, ``memmap_`` and ``save`` raise an
 error before they write a file. Save a copy instead, such as
 ``td[1:].clone()``. Or pass ``copy_existing=True`` and write to another
 directory, or pass ``atomic=True`` too, which writes a new directory first
-(not on Windows):
+(not on Windows). If the tensordict was loaded with ``mode="r"``, such a view is
+written back, but a transpose can leave wrong data in the directory, without an
+error, unless you pass ``atomic=True``:
 
   >>> _ = TensorDict({"a": torch.arange(4.0)}, batch_size=[4]).save(root / "trim")
   >>> td = TensorDict.load_memmap(root / "trim")
