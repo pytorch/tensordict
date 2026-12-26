@@ -191,11 +191,10 @@ class _DeviceOps:
             for value in self.values(True, True, is_leaf=_NESTED_TENSORS_AS_LISTS)
             if value.device is not None
         }
+        self._set_device(None)
         if len(devices) == 1:
-            self.clear_device_()
             self._set_device(list(devices)[0])
-        else:
-            self.clear_device_()
+        self._update_consolidated_device()
         return self
 
     def data_ptr(self, *, storage: bool = False):
@@ -270,7 +269,9 @@ class _DeviceOps:
             device(type='cpu')
 
         """
-        return self._set_device(None)
+        self._set_device(None)
+        self._update_consolidated_device()
+        return self
 
     def _set_device(self, device: torch.device) -> Self:
         self._device = device

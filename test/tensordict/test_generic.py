@@ -2725,6 +2725,36 @@ class TestGeneric:
             if kind != "tensorclass":
                 assert result["b"].names == td["b"].names
 
+    @pytest.mark.parametrize("save", ["pickle", "torch.save"])
+    @pytest.mark.parametrize("op", ["clear", "auto", "cpu", "meta"])
+    @pytest.mark.parametrize("lazy", [False, True])
+    def test_consolidated_device_serialized(self, save, op, lazy):
+        td = TensorDict(
+            x=torch.zeros(2),
+            sub={"y": torch.ones(2), "label": "a"},
+            device=None if op == "auto" else "cpu",
+        )
+        if lazy:
+            td = LazyStackedTensorDict(td, td.clone(), stack_dim=0)
+        td = td.consolidate()
+        if op == "auto":
+            td.auto_device_()
+        elif op == "clear":
+            td.clear_device_()
+        else:
+            source = td.clear_device_()
+            td = source.to(op)
+            assert _save_and_load(source, save).device is None
+
+        result = _save_and_load(td, save)
+        assert result.is_consolidated()
+        assert result.device == td.device
+        assert result["sub"].device == td["sub"].device
+        if lazy:
+            result, td = result.tensordicts[0], td.tensordicts[0]
+        assert result.get(("sub", "label")).device == td.get(("sub", "label")).device
+        assert result["sub", "y"].device == td["sub", "y"].device
+
     @pytest.mark.parametrize("op", ["rename_", "refine_names"])
     def test_consolidated_names_record_mismatch(self, op):
         # #3860: after a member is popped by hand from the tensordicts of an

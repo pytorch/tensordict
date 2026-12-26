@@ -1855,6 +1855,11 @@ class _Serialization:
                 consolidated["stale"] = True
                 consolidated = consolidated.get("parent")
 
+    def _update_consolidated_device(self) -> None:
+        consolidated = getattr(self, "_consolidated", None)
+        if consolidated and consolidated.get("metadata") is not None:
+            _metadata_to_device(consolidated["metadata"], self.device, inplace=True)
+
     def _update_consolidated_metadata(self) -> None:
         # pickle, torch.save and send rebuild a consolidated tensordict from
         # the metadata of consolidate(): write the current batch sizes and
@@ -3238,17 +3243,9 @@ class _Serialization:
             result = self
         result._consolidated = {"storage": storage_cast}
         if "metadata" in consolidated:
-            # faster than deepcopy
-            def copy_dict(d):
-                return {
-                    k: v if not isinstance(v, dict) else copy_dict(v)
-                    for k, v in d.items()
-                }
-
-            result._consolidated["metadata"] = copy_dict(consolidated["metadata"])
-            if not is_compiling():
-                # copy_dict calls itself too
-                del copy_dict
+            result._consolidated["metadata"] = _metadata_to_device(
+                consolidated["metadata"], result.device, inplace=False
+            )
         # Ensure the result remains locked to maintain consolidated state integrity
         result.lock_()
         if non_blocking in (False, None):
@@ -3298,6 +3295,28 @@ def _consolidate_eager(td, filename, **kwargs):
     subclass whose ``consolidate`` calls ``super()`` does not run twice.
     """
     return _Serialization.consolidate(td, filename, **kwargs)
+
+
+def _metadata_to_device(metadata, device, *, inplace):
+    """Set the device throughout a consolidated record, copying it during a transfer."""
+    if metadata is None:
+        return None
+    target = str(device) if device is not None else None
+    result = metadata if inplace else dict(metadata)
+    if not inplace:
+        for key in ("cls_metadata", "leaves", "non_tensors"):
+            result[key] = dict(metadata[key])
+    # A lazy stack derives its device from its members.
+    if "device" in result["cls_metadata"]:
+        result["cls_metadata"]["device"] = target
+    for key, (data, shape, _) in metadata["non_tensors"].items():
+        result["non_tensors"][key] = (data, shape, target)
+    for key, value in metadata.items():
+        if key not in ("cls_metadata", "leaves", "non_tensors") and isinstance(
+            value, dict
+        ):
+            result[key] = _metadata_to_device(value, device, inplace=inplace)
+    return result
 
 
 def _tensorclass_names_in_metadata(metadata: dict) -> dict:
