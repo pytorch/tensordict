@@ -18571,6 +18571,70 @@ print("done")
         assert out.batch_size == torch.Size([])
         assert out.a.shape == torch.Size([])
 
+    @pytest.mark.parametrize(
+        "batch_size,extra,stack_dim",
+        [
+            ([1, 1, 3], [], 0),
+            ([1, 1, 3], [], 1),
+            ([1, 3], [1], 2),
+            ([1, 2, 1], [2], 2),
+            ([3, 1], [1], 1),
+        ],
+    )
+    def test_squeeze_nested_lazy_stack_of_one(self, batch_size, extra, stack_dim):
+        # #3631: squeeze() returned the only member of a nested lazy stack as
+        # it was, with the other size-1 batch dims of the entry left in place
+        shape = [*batch_size, *extra]
+        full = TensorDict(
+            c=torch.arange(float(torch.Size(shape).numel())).view(*shape, 1),
+            batch_size=shape,
+        )
+        td = TensorDict(
+            a=torch.zeros(batch_size),
+            n=lazy_stack(list(full.unbind(stack_dim)), stack_dim),
+            batch_size=batch_size,
+        )
+        out = td.squeeze()
+        ref = td.to_tensordict().squeeze()
+        assert out["n"].batch_size == ref["n"].batch_size
+        assert out["n", "c"].shape == ref["n", "c"].shape
+        assert (out.to_tensordict() == ref).all()
+        assert out["n", "c"].data_ptr() == full["c"].data_ptr()
+
+        # Where the member already has the squeezed shape, it is returned as is
+        member = TensorDict(c=torch.zeros(3), batch_size=[3])
+        td = TensorDict(n=lazy_stack([member], 0), batch_size=[1, 3])
+        assert td.squeeze()["n"] is member
+
+    @pytest.mark.parametrize("kind", ["lazy", "nontensor_stack", "jagged", "h5"])
+    def test_squeeze_nested_lazy_stack_of_one_other_members(self, kind, tmp_path):
+        # #3631: members whose view can raise keep their batch size, so that
+        # squeeze() still returns
+        if kind == "lazy":
+            member = lazy_stack(
+                [TensorDict(c=torch.zeros(1, 5), batch_size=[1]) for _ in range(3)], 1
+            )
+            td = TensorDict(n=lazy_stack([member], 2), batch_size=[1, 3])
+        elif kind == "nontensor_stack":
+            member = NonTensorStack(
+                *[NonTensorData("x", batch_size=[1]) for _ in range(3)], stack_dim=1
+            )
+            td = TensorDict(n=lazy_stack([member], 0), batch_size=[1, 1, 3])
+        elif kind == "jagged":
+            leaf = torch.nested.nested_tensor([torch.zeros(2, 3)], layout=torch.jagged)
+            member = TensorDict(c=leaf, batch_size=[1])
+            td = TensorDict(n=lazy_stack([member], 0), batch_size=[1, 1])
+        else:
+            if not _has_h5py:
+                pytest.skip("h5py not found.")
+            member = PersistentTensorDict.from_dict(
+                TensorDict(c=torch.zeros(1, 3, 5), batch_size=[1, 3]),
+                filename=tmp_path / "member.h5",
+            )
+            td = TensorDict(n=lazy_stack([member], 0), batch_size=[1, 1, 3])
+        out = td.squeeze()
+        assert out.batch_size == torch.Size([s for s in td.batch_size if s != 1])
+
     def test_stack_from_tensordict(self):
         td = TensorDict(
             {"a": torch.zeros(3, 4), "b": {"c": torch.ones(3, 4)}}, batch_size=[3, 4]

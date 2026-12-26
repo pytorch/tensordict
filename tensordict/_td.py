@@ -348,6 +348,24 @@ def _propagate_lock_dense(td, lock_parents_weakrefs):
             value._propagate_lock(lock_parents_weakrefs, is_compiling=False)
 
 
+def _viewable_entries(td: TensorDictBase) -> bool:
+    """Whether every entry of ``td`` is a TensorDict or a strided, non-nested tensor.
+
+    Such a tensordict can be viewed to any shape that only removes or adds
+    size-1 dims (#3631). ``TensorDict._squeeze`` checks the same for its
+    0-d results (#3647), inline so that compiled code has no extra guard.
+    """
+    return all(
+        type(value) is TensorDict
+        or (
+            isinstance(value, Tensor)
+            and value.layout is torch.strided
+            and not value.is_nested
+        )
+        for value in td.values(True)
+    )
+
+
 class TensorDict(TensorDictBase):
     """A dictionary of tensors that share a batch size.
 
@@ -1339,16 +1357,29 @@ class TensorDict(TensorDictBase):
 
                 if (
                     isinstance(tensor, LazyStackedTensorDict)
-                    and tensor.shape[tensor.stack_dim] == 1
+                    and tensor.shape[stack_dim := tensor.stack_dim] == 1
                 ):
-                    return tensor.tensordicts[0]
+                    # The only member lacks the stack dim alone: it is the
+                    # squeezed entry when the stack dim is the one dim that the
+                    # parent squeezes. Else a TensorDict member whose view
+                    # can't raise is viewed to that entry's shape (#3631).
+                    # Other members keep their batch size
+                    member = tensor.tensordicts[0]
+                    if (
+                        stack_dim < batch_dims and len(batch_size) == batch_dims - 1
+                    ) or type(member) is not TensorDict:
+                        return member
+                    shape = (*batch_size, *tensor.shape[batch_dims:])
+                    if member.batch_size == shape or not _viewable_entries(member):
+                        return member
+                    return member.view(*shape)
                 shape = (*batch_size, *tensor.shape[batch_dims:])
                 if shape or not isinstance(tensor, Tensor):
                     return _td_method(tensor, "view")(*shape)
                 # tensor.view() raises for an empty shape (#3647). Unless every
                 # entry is a strided, non-nested tensor or a TensorDict, the
                 # call keeps raising: the lazy stack shortcut above can leave
-                # an entry with a wrong batch size. `checked` is a new list on
+                # a member with its batch size. `checked` is a new list on
                 # each call: once the check passes, the other leaves skip it.
                 if not checked:
                     if not all(
