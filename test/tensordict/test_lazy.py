@@ -11743,7 +11743,15 @@ class TestLazyStackedTensorDict:
         assert (out["x"] == 1).all()
 
     @pytest.mark.parametrize(
-        "case", ["tensorclass", "int64", "more_rows", "unbatched", "nested_tensor"]
+        "case",
+        [
+            "tensorclass",
+            "int64",
+            "more_rows",
+            "unbatched",
+            "expanded",
+            "nested_tensor",
+        ],
     )
     def test_update__entry_of_some_rows_by_type(self, case):
         @tensorclass
@@ -11762,10 +11770,12 @@ class TestLazyStackedTensorDict:
             # no row of td is that of the source: nothing is written, as before
             a, rows = torch.zeros(2), [TensorDict(a=one), no_row, no_row]
             expected = [0, 0]
-        elif case == "unbatched":
-            # one value for all rows
-            a, rows = UnbatchedTensor(torch.zeros(2)), [TensorDict(a=one), no_row]
-            expected = [0, 0]
+        elif case in ("unbatched", "expanded"):
+            # one value for all rows: nothing is written, as before
+            a = UnbatchedTensor(torch.zeros(2))
+            if case == "expanded":
+                a = torch.zeros(()).expand(2)
+            rows, expected = [TensorDict(a=one), no_row], [0, 0]
         else:
             # it cannot be written row by row: the other entries are written
             a = torch.nested.nested_tensor([torch.zeros(1), torch.zeros(2)])

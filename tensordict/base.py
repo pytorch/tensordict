@@ -3849,10 +3849,8 @@ def _new_rows(
     ``index`` holds the arguments of the ``select()`` calls that give the row,
     and ``value`` is a copy: it can be an entry that is written before.
     """
-    from tensordict._lazy import LazyStackedTensorDict
-
     source = _unwrap_params(source)
-    if isinstance(source, LazyStackedTensorDict):
+    if isinstance(source, _LAZY_STACK_TYPE):
         dim = source.stack_dim
         if (
             source._hook_out is None  # vmap hides the dim of the stack
@@ -3895,10 +3893,11 @@ def _skipped_rows(
         if (
             _held_by_member(input_td, path)
             and not _lazy_on_path(td, path)
-            # a row of these cannot be written
+            # a row of these cannot be written, or shares its memory (expanded)
             and not _is_unbatched(leaf)
             and not leaf.is_nested
             and leaf.layout is torch.strided
+            and 0 not in leaf.stride()
         ):
             rows = list(_new_rows(leaf.shape, input_td, path))
             if rows:
