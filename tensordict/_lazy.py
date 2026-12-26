@@ -75,6 +75,7 @@ from tensordict.base import (
     _has_lazy_stack,
     _is_leaf_nontensor,
     _is_leaf_written,
+    _is_nested_td,
     _is_tensor_collection,
     _keep,
     _KeyThroughLeafError,
@@ -1112,14 +1113,38 @@ def _reads_no_written_row(writes, own_keys: bool) -> bool:
     return True
 
 
+def _adds_entry(dest, source) -> bool:
+    """Whether writing ``source`` to ``dest`` adds an entry, which shares its tensor with that of ``source``."""
+    dest, source = _unwrap(dest), _unwrap(source)
+    if type(source) is LazyStackedTensorDict is type(dest):
+        # not items(), which stacks the entries of the rows
+        return any(map(_adds_entry, dest.tensordicts, source.tensordicts))
+    if type(source) is not TensorDict or type(dest) is not TensorDict:
+        return False
+    for key, value in source._tensordict.items():
+        old = dest._tensordict.get(key)
+        if old is None:
+            return True
+        if type(value) is not Tensor and _is_nested_td(value) and _is_nested_td(old):
+            if _adds_entry(old, value):
+                return True
+    return False
+
+
 def _overwrites_rows(sources, dests, own_keys: bool | None) -> bool:
-    """Whether writing ``sources`` to ``dests``, one after another, reads a tensor that an earlier write changed.
+    """Whether writing ``sources`` to ``dests``, one after another, reads a tensor that an earlier write changed, or adds an entry that shares its tensor with another of these rows.
 
     ``own_keys`` tells whose keys the write goes through: ``True`` for those of
     the ``dests``, as in ``update_at_`` with whole rows, ``False`` for those of
     the ``sources``, and ``None`` if it writes something else than the rows.
     """
     writes = [(s, d) for s, d in zip(sources, dests) if s is not d]
+    if (
+        own_keys is False
+        and any(_adds_entry(dest, source) for source, dest in writes)
+        and any(True in list(map(operator.is_, sources, repeat(d))) for d in dests)
+    ):
+        return True
     only_kept = own_keys is not None and _reads_no_written_row(writes, own_keys)
     if only_kept and len(writes) == len(sources):
         return False
