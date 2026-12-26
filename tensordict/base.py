@@ -3618,14 +3618,8 @@ def _lazy_on_path(td: TensorDictBase, key: tuple) -> bool:
     return td._lazy
 
 
-def _held_by_member(
-    td: TensorDictBase, key: tuple, stack_names: dict | None = None
-) -> bool:
-    """Whether ``td`` holds ``key``, in some member of each lazy stack that ``key`` runs through.
-
-    ``stack_names``, where given, keeps the :func:`_first_names` of each lazy
-    stack by ``id()``, for the calls with other keys and the same ``td``.
-    """
+def _held_by_member(td: TensorDictBase, key: tuple) -> bool:
+    """Whether ``td`` holds ``key``, in some member of each lazy stack that ``key`` runs through."""
     # each node is a tensordict that holds key[:i], and the next name
     nodes = [(0, td)]
     while nodes:
@@ -3637,16 +3631,14 @@ def _held_by_member(
             # the common cases, read without the checks below
             value = td._tensordict.get(key[i])
         elif cls is _LAZY_STACK_TYPE:
-            if stack_names is None or key[i] in _stack_names(td, stack_names):
-                nodes.extend((i, member) for member in td.tensordicts)
+            nodes.extend((i, member) for member in td.tensordicts)
             continue
         elif not _is_tensor_collection(cls) or _is_non_tensor(cls):
             continue
         else:
             td = _unwrap(td)
             if isinstance(td, _LAZY_STACK_TYPE):
-                if stack_names is None or key[i] in _stack_names(td, stack_names):
-                    nodes.extend((i, member) for member in td.tensordicts)
+                nodes.extend((i, member) for member in td.tensordicts)
                 continue
             value = td._get_str(key[i], None)
         if value is not None:
@@ -3841,24 +3833,6 @@ def _read_at_members(td: TensorDictBase, source: TensorDictBase, key: tuple) -> 
     return source
 
 
-def _first_names(td: Any) -> Any:
-    """The names of the entries of ``td``, for a lazy stack those of any member."""
-    td = _unwrap_params(td)
-    if type(td) is _TENSORDICT_TYPE:
-        return td._tensordict.keys()
-    if isinstance(td, _LAZY_STACK_TYPE):
-        return set().union(*map(_first_names, td.tensordicts))
-    return set(td.keys())
-
-
-def _stack_names(td: TensorDictBase, cache: dict) -> Any:
-    """The :func:`_first_names` of the lazy stack ``td``, kept in ``cache``."""
-    names = cache.get(id(td))
-    if names is None:
-        names = cache[id(td)] = _first_names(td)
-    return names
-
-
 def _new_rows(
     shape: torch.Size, source: Any, path: tuple, index: tuple = ()
 ) -> Iterator:
@@ -3892,37 +3866,62 @@ def _skipped_rows(
     read of ``input_td`` gives, which skips such an entry. A lazy stack of
     ``td``, which lists its leaves per member, is left out.
     """
-    # the entries that the read skipped, under a name that input_td holds
-    skipped = [(key, leaf) for key, leaf in zip(keys, leaves) if key not in source]
-    if not skipped:
-        return []
-    first_names = _first_names(input_td)
-    skipped = [
-        entry
-        for entry in skipped
-        if (entry[0][0] if type(entry[0]) is tuple else entry[0]) in first_names
-    ]
     # whether the entry of td of each first name is lazy
-    skip = {}
-    stack_names = {}
+    lazy = {}
+    # the last lazy stack of input_td on a path, and the names in its members
+    stack = names = None
     result = []
-    for key, leaf in skipped:
+    for key, leaf in zip(keys, leaves):
+        if key in source:
+            continue
         path = key if type(key) is tuple else (key,)
+        # no row holds the entry if a TensorDict on its path in input_td
+        # lacks the next name, or a lazy stack whose members all lack it
+        node, i = input_td, 0
+        while type(node) is _TENSORDICT_TYPE and i < len(path):
+            node = node._tensordict.get(path[i])
+            i += 1
+        if node is None:
+            continue
+        if type(node) is _LAZY_STACK_TYPE and i < len(path):
+            name = path[i]
+            if node is not stack:
+                # the first entry under this lazy stack: look at its members
+                stack, names = node, None
+                for member in node.tensordicts:
+                    if (
+                        type(member) is not _TENSORDICT_TYPE
+                        or name in member._tensordict
+                    ):
+                        break
+                else:
+                    continue
+            else:
+                # another entry under it: collect the names of its members
+                if names is None:
+                    names = set()
+                    for member in node.tensordicts:
+                        if type(member) is not _TENSORDICT_TYPE:
+                            names = False
+                            break
+                        names.update(member._tensordict)
+                if names is not False and name not in names:
+                    continue
         name = path[0]
-        lazy = skip.get(name)
-        if lazy is None:
+        skip = lazy.get(name)
+        if skip is None:
             if type(td) is _TENSORDICT_TYPE and (
                 type(td._tensordict.get(name)) is _TENSORDICT_TYPE
             ):
                 # a TensorDict in a TensorDict is not lazy: the common case
-                lazy = False
+                skip = False
             else:
-                lazy = _lazy_on_path(td, (name, ""))
-            skip[name] = lazy
-        if lazy:
+                skip = _lazy_on_path(td, (name, ""))
+            lazy[name] = skip
+        if skip:
             continue
         if (
-            _held_by_member(input_td, path, stack_names)
+            _held_by_member(input_td, path)
             and not _lazy_on_path(td, path)
             # a row of these cannot be written, or shares its memory (expanded)
             and not _is_unbatched(leaf)
