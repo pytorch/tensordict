@@ -2799,6 +2799,33 @@ class TestZarrWriteOps:
         assert (runs["1", "x"] == 2).all()
         torch.testing.assert_close(ztd.to_tensordict(), expected)
 
+    def test_update_inplace_nested_store_from_lazy_stack(self, tmp_path):
+        # #4182: td.update(stack, inplace=True) writes into a zarr store held in
+        # td and keeps the store entry intact instead of replacing it with copies.
+        ztd = TensorDict(x=torch.zeros(2), y=torch.zeros(2), batch_size=[2]).to_zarr(
+            tmp_path / "nested.zarr"
+        )
+        td = TensorDict(n=ztd, batch_size=[2])
+        rows = [
+            TensorDict(n=TensorDict(x=torch.tensor(1.0), y=torch.tensor(5.0))),
+            TensorDict(n=TensorDict(x=torch.tensor(2.0))),
+        ]
+        assert td.update(lazy_stack(rows), inplace=True) is td
+        assert td["n"] is ztd
+        reopened = PersistentTensorDict.from_zarr(tmp_path / "nested.zarr")
+        assert reopened["x"].tolist() == [1.0, 2.0]
+        assert reopened["y"].tolist() == [5.0, 0.0]
+        bad_rows = [
+            TensorDict(n=TensorDict(x=torch.tensor(9.0), missing=torch.tensor(1.0))),
+            TensorDict(n=TensorDict(x=torch.tensor(8.0))),
+        ]
+        with pytest.raises(RuntimeError, match="exclusive keys"):
+            td.update(lazy_stack(bad_rows), inplace=True)
+        assert td["n"] is ztd
+        assert PersistentTensorDict.from_zarr(tmp_path / "nested.zarr")[
+            "x"
+        ].tolist() == [1.0, 2.0]
+
     def test_inplace_methods_tensor_write_nested_store(self, ztd, tmp_path):
         # #4106: the in-place math with a tensor operand writes to the zarr
         # store that a tensordict holds and returns the tensordict
