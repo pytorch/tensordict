@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import copyreg
 import weakref
+from functools import partial
 from multiprocessing import reduction
 
 import tensordict.base as _td_base
@@ -44,9 +45,13 @@ def _consolidated_cls(name: str) -> type:
 def _rebuild_tensordict_files_consolidated(
     metadata,
     storage,
+    *,
+    from_file=False,
 ):
     def from_metadata(metadata=metadata, prefix=None, parent=None):
         consolidated = {"storage": storage, "metadata": metadata}
+        if from_file:
+            consolidated["from_file"] = True
         if parent is not None:
             # A write to this sub-tensordict makes the parent's state stale too
             consolidated["parent"] = parent
@@ -147,7 +152,7 @@ def _make_td(cls, state):
     return td
 
 
-def _reduce_td(data: TensorDict):
+def _reduce_td(data: TensorDict, *, multiprocessing=False):
     consolidated = getattr(data, "_consolidated", None)
     if consolidated and consolidated.get("stale", False):
         # memmap_() or a non-tensor write made the consolidated state stale:
@@ -155,10 +160,13 @@ def _reduce_td(data: TensorDict):
         consolidated = data.consolidate(metadata=True)._consolidated
     if consolidated and consolidated["metadata"] is not None:
         storage = consolidated["storage"]
-        storge_metadata = consolidated["metadata"]
+        if multiprocessing and consolidated.get("from_file"):
+            # torch.from_file has no descriptor for ForkingPickler to duplicate.
+            # Send one snapshot, including private writes and any nested views.
+            storage = storage.clone()
         return (
             _rebuild_tensordict_files_consolidated,
-            (storge_metadata, storage),
+            (consolidated["metadata"], storage),
         )
 
     return (
@@ -170,11 +178,12 @@ def _reduce_td(data: TensorDict):
     )
 
 
-reduction.register(TensorDict, _reduce_td)
+_reduce_td_mp = partial(_reduce_td, multiprocessing=True)
+reduction.register(TensorDict, _reduce_td_mp)
 
 copyreg.pickle(TensorDict, _reduce_td)
 
-reduction.register(LazyStackedTensorDict, _reduce_td)
+reduction.register(LazyStackedTensorDict, _reduce_td_mp)
 
 copyreg.pickle(LazyStackedTensorDict, _reduce_td)
 

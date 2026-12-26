@@ -1760,6 +1760,8 @@ class _Serialization:
                     _replace_existing_file(filename)
                 with open(filename, "w+b") as f:
                     f.write(buffer)
+            else:
+                result._consolidated["from_file"] = True
             result._consolidated["filename"] = Path(filename).resolve()
             result._consolidated["file_id"] = (
                 file_id if inplace_filesize else _file_id(filename)
@@ -1802,7 +1804,7 @@ class _Serialization:
                     _rebuild_tensordict_files_consolidated,
                 )
 
-                return _rebuild_tensordict_files_consolidated(*loaded)
+                return _rebuild_tensordict_files_consolidated(*loaded, from_file=True)
             # the file may have changed: map it as it is now
             size = os.path.getsize(filename)
         file = torch.from_file(
@@ -1819,7 +1821,7 @@ class _Serialization:
         from tensordict._reductions import _rebuild_tensordict_files_consolidated
 
         return _rebuild_tensordict_files_consolidated(
-            metadata, file[: -metadata_size - 8]
+            metadata, file[: -metadata_size - 8], from_file=True
         )
 
     def is_consolidated(self):

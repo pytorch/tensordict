@@ -4287,6 +4287,21 @@ print("done")
         assert result.names == ["x", "y"]
         assert result[0]["b"].names == ["y"]
 
+    @pytest.mark.parametrize("source", ["consolidate", "reload", "nested"])
+    def test_consolidated_file_multiprocessing(self, tmp_path, source):
+        path = tmp_path / "td.bin"
+        td = TensorDict({"group": {"x": torch.arange(3)}}).consolidate(filename=path)
+        if source != "consolidate":
+            td = TensorDict.from_consolidated(path)
+        if source == "nested":
+            td = td["group"]
+        key = "x" if source == "nested" else ("group", "x")
+        # A private mapping can differ from the file on disk.
+        td[key].add_(1)
+        result = _save_and_load(td, "ForkingPickler")
+        assert result.is_consolidated()
+        torch.testing.assert_close(result[key], torch.arange(1, 4))
+
     @pytest.mark.parametrize("save", ["pickle", "torch.save", "ForkingPickler"])
     @pytest.mark.parametrize(
         "kind",
