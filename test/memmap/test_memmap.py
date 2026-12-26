@@ -3544,6 +3544,15 @@ class TestThreadedSaveError:
         yield opened, finish
         finish.set()
 
+    def test_tensorclass_without_path_returns_early(self, slow_b):
+        # a save without a path doesn't wait at a tensorclass for the other jobs
+        opened, finish = slow_b
+        td = TensorDict(b=torch.ones(3), tc=_TC4171(a=torch.ones(3), info=[1]))
+        future = td.memmap(num_threads=2, return_early=True)
+        assert not all(job.done() for job in future.futures)
+        finish.set()
+        assert (future.result()["b"] == 1).all()
+
     @pytest.mark.parametrize("kind", ["nested", "tensorclass"])
     def test_unfinished_save(self, tmp_path, slow_b, kind):
         # what a killed save leaves does not load

@@ -3562,7 +3562,7 @@ def _memmap_(
         if new_futures:
             concurrent.futures.wait(new_futures)
             save = _TOP_LEVEL_SAVE.get()
-            if save is not None and save.new_folder == prefix:
+            if save is not None and prefix is not None and save.new_folder == prefix:
                 save.finish(futures)  # __post_init__ can load the tensors
         result = cls._from_tensordict(td, _non_tensordict)
     else:
