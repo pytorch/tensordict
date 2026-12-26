@@ -28,7 +28,7 @@ from tensordict._td import (
     _TensorDictKeysView,
     TensorDict,
 )
-from tensordict._td_memmap import _save_metadata
+from tensordict._td_memmap import _save_metadata, _TOP_LEVEL_SAVE
 from tensordict._tensorcollection import TensorCollection
 from tensordict.base import (
     _is_tensor_collection,
@@ -1465,14 +1465,24 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
         if inplace:
             self._mark_consolidated_stale()
         if prefix is not None:
+            prefix = Path(prefix)
             MemoryMappedTensor.from_tensor(
                 out._segments.counts,
-                filename=Path(prefix) / "counts.memmap",
+                filename=prefix / "counts.memmap",
                 existsok=existsok,
             )
-            _save_metadata(
-                out, Path(prefix), {"rows": {"type": type(self.rows).__name__}}
-            )
+            metadata = {"rows": {"type": type(self.rows).__name__}}
+            save, executor = _TOP_LEVEL_SAVE.get(), kwargs.get("executor")
+            if executor is not None and save is not None and save.new_folder == prefix:
+                # As for a TensorDict, the meta.json of a new folder comes last:
+                # a save that fails or is killed then does not load (#4171)
+                futures = kwargs["futures"]
+                save.last_metadata = out, prefix.absolute(), metadata
+                future = executor.submit(save.write_if_interrupted, futures)
+                save.last_job = future
+                futures.append(future)
+            else:
+                _save_metadata(out, prefix, metadata)
         return out
 
     # Override: reads the counts into memory, and maps the rows.

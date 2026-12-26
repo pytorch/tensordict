@@ -34,12 +34,14 @@ import re
 import subprocess
 import sys
 import textwrap
+import threading
 import types
 import warnings
 
 import numpy as np
 import pytest
 import tensordict
+import tensordict._td as td_module
 import tensordict.base as td_base
 import torch
 from tensordict import (
@@ -4287,6 +4289,63 @@ class TestSaveLoad:
         loaded = TensorDict.load_memmap(tmp_path)
         assert loaded["a"].counts.tolist() == [1, 2]
         assert loaded["b"].tolist() == [7, 8]
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_stopped_save_into_a_new_folder_does_not_load(
+        self, nested, monkeypatch, tmp_path
+    ):
+        # #4171: as for a TensorDict, the meta.json of a Packed entry at the top
+        # of a threaded save into a new folder is written last
+        opened, finish = threading.Event(), threading.Event()
+        populate = td_module._populate_memmap
+
+        def slow(**kwargs):
+            tensor = populate(**kwargs)
+            if not opened.is_set():
+                opened.set()
+                assert finish.wait(60)
+            return tensor
+
+        monkeypatch.setattr(td_module, "_populate_memmap", slow)
+        # rows of a tensorclass wait for their own tensors
+        rows = TensorDict(pos=torch.randn(5, 3), kind=torch.arange(5), batch_size=[5])
+        batch = Packed(rows, counts=[2, 3])
+        if nested:
+            batch = TensorDict(a=batch, batch_size=[2])
+        thread = threading.Thread(
+            target=batch.memmap, args=(tmp_path,), kwargs={"num_threads": 2}
+        )
+        thread.start()
+        try:
+            assert opened.wait(60)
+            # time for the other thread to write all that it can
+            thread.join(0.3)
+            assert thread.is_alive()
+            with pytest.raises(FileNotFoundError):
+                TensorDict.load_memmap(tmp_path)
+        finally:
+            finish.set()
+            thread.join(60)
+        assert tensordict.assert_close(TensorDict.load_memmap(tmp_path), batch)
+
+    @pytest.mark.parametrize("method", ["memmap", "memmap_", "memmap_like"])
+    def test_failed_save_into_a_new_folder_does_not_load(self, method, tmp_path):
+        # #4171, as for a TensorDict
+        def make():
+            rows = TensorDict(pos=torch.randn(5, 3), batch_size=[5])
+            return Packed(rows, counts=[2, 3])
+
+        # a directory in the place of the file makes the write fail
+        blocker = tmp_path / "rows" / "pos.memmap"
+        blocker.mkdir(parents=True)
+        with pytest.raises((OSError, RuntimeError)):
+            getattr(make(), method)(tmp_path, num_threads=2)
+        blocker.rmdir()
+        with pytest.raises(FileNotFoundError):
+            TensorDict.load_memmap(tmp_path)
+        batch = make()
+        batch.memmap(tmp_path, num_threads=2)
+        assert tensordict.assert_close(TensorDict.load_memmap(tmp_path), batch)
 
     def test_load_into_a_class_that_checks_its_values(self, tmp_path):
         batch = TensorDict(
