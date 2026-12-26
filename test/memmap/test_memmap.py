@@ -2987,6 +2987,178 @@ class TestSaveOverSource:
         loaded = TensorDict.load_memmap(tmp_path)
         assert loaded["a"].tolist() == [[0.0, 1.0], [2.0, 3.0]]
 
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("method", ["memmap", "memmap_", "save"])
+    def test_trimmed(self, tmp_path, method, num_threads):
+        # #3431: td[1:].memmap(path) kept the file as it was, so the first rows loaded
+        TensorDict(a=torch.arange(8.0).view(4, 2), batch_size=[4]).memmap(tmp_path)
+        before = TestFailedSaveKeepsOlderSave._files(tmp_path)
+        td = TensorDict.load_memmap(tmp_path)[1:]
+        with pytest.raises(RuntimeError, match="over its own file.*clone"):
+            getattr(td, method)(tmp_path, num_threads=num_threads)
+        assert TestFailedSaveKeepsOlderSave._files(tmp_path) == before
+        assert td["a"].tolist() == [[2.0, 3.0], [4.0, 5.0], [6.0, 7.0]]
+        # the ways out
+        self._check(td, tmp_path / "new", method, num_threads)
+        self._check(td.clone(), tmp_path, method, num_threads)
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("method", ["memmap", "memmap_", "save"])
+    @pytest.mark.parametrize("kind", TestFailedSaveKeepsOlderSave.KINDS)
+    def test_view_among_others(self, tmp_path, kind, method, num_threads):
+        # #3431: the error comes before the other entries are written
+        make = TestFailedSaveKeepsOlderSave._td
+        make(kind, 0.0, torch.arange(8.0).view(2, 4)).memmap(tmp_path)
+        before = TestFailedSaveKeepsOlderSave._files(tmp_path)
+        file = sorted(tmp_path.rglob("b.memmap"))[-1]
+        b = MemoryMappedTensor.from_filename(file, torch.float32, (2, 4))[:, 1:]
+        td = make(kind, 1.0, b)
+        with pytest.raises(RuntimeError, match="over its own file"):
+            getattr(td, method)(tmp_path, num_threads=num_threads)
+        assert TestFailedSaveKeepsOlderSave._files(tmp_path) == before
+        assert not td.is_memmap()
+        td = make(kind, 1.0, b.detach())  # is saved: see test_plain_view
+        getattr(td, method)(tmp_path, num_threads=num_threads)
+        loaded = MemoryMappedTensor.from_filename(file, torch.float32, (2, 3))
+        assert loaded.tolist() == [[1.0, 2.0, 3.0], [5.0, 6.0, 7.0]]
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {},
+            {"copy_existing": True},
+            {"existsok": False},
+            {"robust_key": False},
+            {"num_threads": 2, "return_early": True},
+        ],
+        ids=str,
+    )
+    @pytest.mark.parametrize(
+        "view",
+        [
+            lambda x: x[1],
+            lambda x: x[:, 0],
+            lambda x: x[::2],
+            lambda x: x.unbind(0)[1],
+        ],
+        ids=["row", "column", "step", "unbind"],
+    )
+    def test_view_of_own_file(self, tmp_path, view, kwargs):
+        # #3431: the file was left as it was
+        TensorDict(a=torch.arange(16.0).view(4, 4)).memmap(tmp_path)
+        before = TestFailedSaveKeepsOlderSave._files(tmp_path)
+        td = TensorDict(a=view(TensorDict.load_memmap(tmp_path)["a"]))
+        with pytest.raises(RuntimeError, match="over its own file"):
+            td.memmap(tmp_path, **kwargs)
+        assert TestFailedSaveKeepsOlderSave._files(tmp_path) == before
+
+    @pytest.mark.parametrize("shape", [(4, 4), (200_000, 3)])
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize(
+        "view",
+        [
+            lambda x: x.t(),
+            lambda x: x.detach()[1:],
+            lambda x: x.data[::2],
+            lambda x: x[1:].detach().requires_grad_(),
+            lambda x: x[:2, None].expand(2, 2, x.shape[1]),
+            lambda x: x.expand(2, *x.shape),
+        ],
+        ids=["t", "detach", "data", "requires_grad", "expand", "larger"],
+    )
+    def test_plain_view(self, tmp_path, view, num_threads, shape):
+        # #3431: a plain tensor was copied over the values that it still had to read
+        a = torch.arange(1.0, torch.Size(shape).numel() + 1).mul(1.1).view(shape)
+        TensorDict(a=a).memmap(tmp_path)
+        td = TensorDict(a=view(TensorDict.load_memmap(tmp_path)["a"]))
+        result = td.memmap(tmp_path, num_threads=num_threads)
+        for loaded in (result, TensorDict.load_memmap(tmp_path)):
+            assert torch.equal(loaded["a"], view(a))
+
+    def test_view_through_link(self, tmp_path):
+        # #3431: a view that is copied through another path to its own file
+        if sys.platform == "win32":
+            pytest.skip("Windows needs a permission to make links")
+        TensorDict(a=torch.arange(4.0)).memmap(tmp_path / "td")
+        (tmp_path / "link").symlink_to(tmp_path / "td")
+        td = TensorDict(a=TensorDict.load_memmap(tmp_path / "td")["a"].view(2, 2).t())
+        td.memmap(tmp_path / "link", copy_existing=True)
+        a = TensorDict.load_memmap(tmp_path / "td")["a"]
+        assert a.tolist() == [[0, 2], [1, 3]]
+
+    @pytest.mark.parametrize("mode", [None, "r"])
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize(
+        "view",
+        [
+            lambda x: x[:2],
+            lambda x: x[None],
+            lambda x: x.reshape(-1),
+            lambda x: x.view(torch.int32)[:1],
+            lambda x: x[4:],
+            lambda x: x[0, 0],
+            lambda x: x.detach(),
+            lambda x: x.detach()[:2],
+            lambda x: x.detach()[-1],
+            lambda x: x[:1].expand(3, 4),
+            lambda x: x[2:3].expand(4, 4),
+        ],
+        ids=[
+            "prefix",
+            "none",
+            "reshape",
+            "dtype",
+            "empty",
+            "element",
+            "detach",
+            "detach_prefix",
+            "detach_last",
+            "expand_first",
+            "expand_row",
+        ],
+    )
+    def test_view_that_is_right(self, tmp_path, view, num_threads, mode):
+        # #3431: the file starts with these values, or the save can write them
+        TensorDict(a=torch.arange(16.0).view(4, 4)).memmap(tmp_path)
+        td = TensorDict(a=view(TensorDict.load_memmap(tmp_path, mode=mode)["a"]))
+        self._check(td, tmp_path, "memmap", num_threads, copy_existing=False)
+
+    @pytest.mark.parametrize("shape", [(4, 2), (200_000, 3)])
+    def test_copy_on_write_view(self, tmp_path, shape):
+        # #3431: with mode="r", a view is written. torch copies a large one in
+        # parallel, which overwrote values before they were read.
+        a = torch.arange(float(torch.Size(shape).numel())).view(shape)
+        for index in (slice(1, None), slice(None, None, 2), (slice(None), 1)):
+            gc.collect()  # Windows cannot truncate a file that is mapped
+            TensorDict(a=a).memmap(tmp_path)
+            old = TensorDict.load_memmap(tmp_path, mode="r")
+            TensorDict(a=old["a"][index]).memmap(tmp_path)
+            assert torch.equal(TensorDict.load_memmap(tmp_path)["a"], a[index])
+
+    def test_view_with_atomic(self, tmp_path):
+        # #3431: an atomic save writes new files, so it can hold a view
+        TensorDict(a=torch.arange(4.0)).memmap(tmp_path / "td")
+        td = TensorDict(a=TensorDict.load_memmap(tmp_path / "td")["a"][1:])
+        td.memmap(tmp_path / "td", copy_existing=True, atomic=True)
+        assert TensorDict.load_memmap(tmp_path / "td")["a"].tolist() == [1, 2, 3]
+
+    @pytest.mark.parametrize("existsok", [False, True])
+    def test_from_tensor_view(self, tmp_path, existsok):
+        # #3431: from_tensor returned the view, and the file kept its first values
+        file = tmp_path / "x.memmap"
+        mmap = MemoryMappedTensor.from_tensor(torch.arange(4.0), filename=file)
+        kwargs = {"filename": file, "existsok": existsok}
+        for view in (mmap[2:], mmap[::2], mmap[3]):
+            with pytest.raises(RuntimeError, match="over its own file"):
+                MemoryMappedTensor.from_tensor(view, **kwargs)
+            result = MemoryMappedTensor.from_tensor(view, copy_data=False, **kwargs)
+            assert result is view
+        for view in (mmap, mmap[:2], mmap[None], mmap[4:]):
+            assert MemoryMappedTensor.from_tensor(view, **kwargs) is view
+        assert mmap.tolist() == [0, 1, 2, 3]
+        view = MemoryMappedTensor.from_tensor(torch.arange(4.0))[1:]
+        assert MemoryMappedTensor.from_tensor(view) is view  # has no file
+
 
 @tensorclass
 class _TC4128:

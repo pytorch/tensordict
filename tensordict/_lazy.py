@@ -105,7 +105,7 @@ from tensordict.base import (
     T,
     TensorDictBase,
 )
-from tensordict.memmap import MemoryMappedTensor
+from tensordict.memmap import _is_view, MemoryMappedTensor
 from tensordict.persistent import PersistentTensorDict
 from tensordict.utils import (
     _add_batch_dim,
@@ -1511,8 +1511,12 @@ def _find_written_tensors(
                 name = _encode_key_for_filesystem(key, robust=robust)
                 filename = f"{folder}{name}.memmap"
                 if value._filename == filename:
-                    if value._mode != "r":
+                    if value._mode != "r" and not _is_view(value):
                         continue  # in its place already
+                    if value._mode != "r" and not value.requires_grad:
+                        # raises, unless the view has no elements (#3431)
+                        MemoryMappedTensor.from_tensor(value, filename=filename)
+                        continue
                 elif (
                     not copy_existing
                     and value._filename is not None
