@@ -6205,6 +6205,49 @@ class TestCompile:
             td = td["n"] if nested else td
             assert td["e"] == i and td["a", "rows", "x"].tolist() == [i, i]
 
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("writes", ["up", "down", "down up"])
+    @pytest.mark.parametrize("fields", ["x xy xy", "x y xy", "xy x xy", "x x xy"])
+    def test_shift_samples_whose_rows_lack_a_field(self, fields, writes, nested):
+        # #4043: a sample got the tensor itself of a field that its rows lacked.
+        # A later write changed it, or passed it on to the next sample.
+        def make(seed):
+            torch.manual_seed(seed)
+            samples = []
+            for names in fields.split():
+                rows = TensorDict(
+                    {name: torch.randn(3, 2) for name in names}, batch_size=[3]
+                )
+                td = TensorDict(
+                    e=torch.randn(2), a=Packed(rows, counts=torch.tensor([2, 1]))
+                )
+                samples.append(TensorDict(n=td) if nested else td)
+            return lazy_stack(samples)
+
+        def shift(stack):
+            for write in writes.split():
+                if write == "up":
+                    stack[1:] = stack[:-1]
+                else:
+                    stack[:-1] = stack[1:]
+
+        def leaves(stack):
+            return [dict(td.items(True, True)) for td in stack.tensordicts]
+
+        compiled = torch.compile(shift, backend="eager", fullgraph=True)
+        for seed in range(2):
+            stack, expected = make(seed), make(seed)
+            compiled(stack)
+            shift(expected)
+            got, want = leaves(stack), leaves(expected)
+            assert [set(td) for td in got] == [set(td) for td in want]
+            for td, expected_td in zip(got, want):
+                for key, value in td.items():
+                    torch.testing.assert_close(value, expected_td[key])
+            # no two samples share a tensor, as without compile
+            pointers = [value.data_ptr() for td in got for value in td.values()]
+            assert len(set(pointers)) == len(pointers)
+
     @_params(
         {
             "lerp_": lambda a, b: a.lerp_(b, 0.5),

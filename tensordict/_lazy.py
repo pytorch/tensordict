@@ -1145,6 +1145,9 @@ def _adds_entry(dest, source) -> bool:
         # not items(), which stacks the entries of the rows
         return any(map(_adds_entry, dest.tensordicts, source.tensordicts))
     if type(source) is not TensorDict or type(dest) is not TensorDict:
+        if _is_packed(type(source)) and _is_packed(type(dest)):
+            # the rows of a Packed entry can lack a field
+            return _adds_entry(dest.rows, source.rows)
         return False
     for key, value in source._tensordict.items():
         old = dest._tensordict.get(key)
