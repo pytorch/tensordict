@@ -68,8 +68,7 @@ Persistence and serialization:
   (`pack_memmap`, `unpack_memmap`, `is_memmap_archive`).
 - `persistent.py`: `PersistentTensorDict`, with an H5 backend (`_H5Backend`,
   h5py) and a zarr backend (`_ZarrBackend`).
-- `_utils_key_json.py`: encodes keys into file names, and selects the JSON
-  backend (`json` or `orjson`).
+- `_utils_key_json.py`: encodes keys into file names.
 - `_tabular.py`: pandas, CSV, Parquet and JSON import and export.
 - `_arrow.py`: `from_arrow` and `to_arrow`, which convert between Arrow
   tables and tensordicts, viewing the Arrow buffers where they can.
@@ -131,10 +130,7 @@ Options and utilities:
 - `prototype/fx.py`: `symbolic_trace` for tensordict modules.
 - `_testing.py`: tensorclasses that the distributed tests import by name.
 
-`tensordict` is pure Python. `_C/` keeps the module path `tensordict._C`,
-which was a C++ extension, as a deprecated re-export of the nested-key
-helpers of `utils.py` (`unravel_key`, `unravel_key_list`,
-`_unravel_key_to_tuple`).
+`tensordict` is pure Python.
 
 Compatibility: `tensordict.py` keeps the old import path
 `tensordict.tensordict`, which TorchRL's tests still import.
@@ -415,9 +411,8 @@ touches these places:
    algorithm, and its docstring states its contract. When the classes differ
    only in whether they take one path or another, read a class attribute
    with a default on `TensorDictBase`, rather than check the class
-   with `isinstance`. Abstract methods, properties,
-   `implement_for` overloads and methods that read a global that `base.py`
-   rebinds stay in `base.py`. The comment above the mixin imports in
+   with `isinstance`. Abstract methods, properties and methods that read a
+   global that `base.py` rebinds stay in `base.py`. The comment above the mixin imports in
    `base.py` gives the rules for code in a mixin. In particular, a mixin
    imports `TensorDictBase` under `TYPE_CHECKING` only, and `base.py` binds
    it into the mixin modules once the class exists, so that annotations

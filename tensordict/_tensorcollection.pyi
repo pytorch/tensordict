@@ -809,7 +809,6 @@ class TensorCollection:
     def pin_memory(
         self, num_threads: builtins.int | None = None, inplace: builtins.bool = False
     ) -> Self: ...
-    def pin_memory_(self, num_threads: builtins.int = 0) -> Self: ...
     def cpu(self, **kwargs) -> Self: ...
     def cuda(
         self, device: builtins.int | str | torch.device | None = None, **kwargs
@@ -952,13 +951,6 @@ class TensorCollection:
         robust_key: builtins.bool | None = True,
         **kwargs,
     ) -> Self: ...
-    def load_(
-        self,
-        prefix: str | Path,
-        *args,
-        robust_key: builtins.bool | None = True,
-        **kwargs,
-    ): ...
     @classmethod
     def load_memmap(
         cls,
@@ -1029,7 +1021,6 @@ class TensorCollection:
         keys_to_update: Sequence[NestedKey] | None = None,
         is_leaf: Callable[[builtins.type], builtins.bool] | None = None,
         update_batch_size: builtins.bool = False,
-        ignore_lock: builtins.bool = False,
     ) -> Self: ...
     def update_(
         self,

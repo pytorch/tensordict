@@ -57,7 +57,6 @@ from tensordict._base.unsupported import _unsupported
 from tensordict._deprecation import (
     deprecated,
     deprecation_message,
-    warn_deprecated,
     warn_deprecated_env_var,
 )
 from tensordict._indexing import (
@@ -121,10 +120,8 @@ from tensordict.utils import (
     _strtobool,
     _td_fields,
     _unravel_key_to_tuple,
-    _UPDATE_IGNORE_LOCK_WARNED,
     _user_stacklevel,
     _warn_unwritten_copy,
-    _warn_update_ignore_lock,
     _zip_strict,
     capture_non_tensor_stack,
     DeviceType,
@@ -141,6 +138,7 @@ from tensordict.utils import (
     unravel_key_list,
 )
 from torch import _foreach_copy_, multiprocessing as mp, nn, Tensor
+from torch._subclasses.fake_tensor import is_fake
 from torch.autograd import forward_ad
 from torch.compiler import allow_in_graph, is_compiling, is_dynamo_compiling
 from torch.nn.parameter import Buffer, UninitializedTensorMixin
@@ -1863,7 +1861,7 @@ def _resolve_tensorclass_type(type_str: str):
     """Import and return a tensorclass from its fully qualified name.
 
     Args:
-        type_str: A dotted path like ``"tensordict.testing.MyData"``.
+        type_str: A dotted path like ``"tensordict._testing.MyDistData"``.
     """
     import importlib
 
@@ -3619,23 +3617,24 @@ def _lazy_on_path(td: TensorDictBase, key: tuple) -> bool:
 
 def _held_by_member(td: TensorDictBase, key: tuple) -> bool:
     """Whether ``td`` holds ``key``, in some member of each lazy stack that ``key`` runs through."""
-    from tensordict._lazy import LazyStackedTensorDict
-    from tensordict._td import TensorDict
-
     # each node is a tensordict that holds key[:i], and the next name
     nodes = [(0, td)]
     while nodes:
         i, td = nodes.pop()
         if i == len(key):
             return True
-        if type(td) is TensorDict:
-            # the common case, read without the checks below
+        cls = type(td)
+        if cls is _TENSORDICT_TYPE:
+            # the common cases, read without the checks below
             value = td._tensordict.get(key[i])
-        elif not _is_tensor_collection(type(td)) or _is_non_tensor(type(td)):
+        elif cls is _LAZY_STACK_TYPE:
+            nodes.extend((i, member) for member in td.tensordicts)
+            continue
+        elif not _is_tensor_collection(cls) or _is_non_tensor(cls):
             continue
         else:
             td = _unwrap(td)
-            if isinstance(td, LazyStackedTensorDict):
+            if isinstance(td, _LAZY_STACK_TYPE):
                 nodes.extend((i, member) for member in td.tensordicts)
                 continue
             value = td._get_str(key[i], None)
@@ -3829,6 +3828,169 @@ def _read_at_members(td: TensorDictBase, source: TensorDictBase, key: tuple) -> 
                 return source
         source = source.select(dim, index)
     return source
+
+
+def _new_rows(
+    shape: torch.Size, source: Any, path: tuple, index: tuple = ()
+) -> Iterator:
+    """Yields ``(index, value)`` for each row of a leaf of ``shape`` for which the lazy stacks of ``source`` hold the entry ``path``.
+
+    ``index`` holds the arguments of the ``select()`` calls that give the row,
+    and ``value`` is a copy: it can be an entry that is written before.
+    """
+    source = _unwrap_params(source)
+    if isinstance(source, _LAZY_STACK_TYPE):
+        dim = source.stack_dim
+        if (
+            source._hook_out is None  # vmap hides the dim of the stack
+            and shape[dim : dim + 1] == (len(source.tensordicts),)
+        ):
+            shape = shape[:dim] + shape[dim + 1 :]
+            for i, row in enumerate(source.tensordicts):
+                yield from _new_rows(shape, row, path, (*index, (dim, i)))
+    elif path and _is_nested_td(source):
+        yield from _new_rows(shape, source._get_str(path[0], None), path[1:], index)
+    elif not path and isinstance(source, Tensor):
+        yield index, source.expand(shape).clone()
+
+
+def _skipped_rows(
+    td: TensorDictBase, input_td: TensorDictBase, keys: list, leaves: list, source: dict
+) -> list:
+    """The leaves of ``td`` that only some rows of the lazy stacks of ``input_td`` hold, as ``(key, leaf, rows)`` with the ``rows`` of :func:`_new_rows` (#4198).
+
+    ``keys`` and ``leaves`` are those of ``td``, and ``source`` holds what one
+    read of ``input_td`` gives, which skips such an entry. A lazy stack of
+    ``td``, which lists its leaves per member, is left out.
+    """
+    # whether the entry of td of each first name is lazy
+    lazy = {}
+    # the last lazy stack of input_td on a path, and the names in its members
+    stack = names = None
+    result = []
+    # the entries of input_td, where it is a TensorDict: the walks start there
+    dense = input_td._tensordict if type(input_td) is _TENSORDICT_TYPE else None
+    for key, leaf in zip(keys, leaves):
+        if key in source:
+            continue
+        path = key if type(key) is tuple else (key,)
+        # no row holds the entry if a TensorDict on its path in input_td
+        # lacks the next name, or a lazy stack whose members all lack it
+        if dense is None:
+            node, i = input_td, 0
+        else:
+            node, i = dense.get(path[0]), 1
+        while type(node) is _TENSORDICT_TYPE and i < len(path):
+            node = node._tensordict.get(path[i])
+            i += 1
+        if node is None:
+            continue
+        if type(node) is _LAZY_STACK_TYPE and i < len(path):
+            name = path[i]
+            if node is not stack:
+                # the first entry under this lazy stack: look at its members
+                stack, names = node, None
+                for member in node.tensordicts:
+                    if (
+                        type(member) is not _TENSORDICT_TYPE
+                        or name in member._tensordict
+                    ):
+                        break
+                else:
+                    continue
+            else:
+                # another entry under it: collect the names of its members
+                if names is None:
+                    names = set()
+                    for member in node.tensordicts:
+                        if type(member) is not _TENSORDICT_TYPE:
+                            names = False
+                            break
+                        names.update(member._tensordict)
+                if names is not False and name not in names:
+                    continue
+        name = path[0]
+        skip = lazy.get(name)
+        if skip is None:
+            if type(td) is _TENSORDICT_TYPE and (
+                type(td._tensordict.get(name)) is _TENSORDICT_TYPE
+            ):
+                # a TensorDict in a TensorDict is not lazy: the common case
+                skip = False
+            else:
+                skip = _lazy_on_path(td, (name, ""))
+            lazy[name] = skip
+        if skip:
+            continue
+        if (
+            _held_by_member(input_td, path)
+            and not _lazy_on_path(td, path)
+            # a row of these cannot be written, or shares its memory (expanded)
+            and not _is_unbatched(leaf)
+            and not leaf.is_nested
+            and leaf.layout is torch.strided
+            and 0 not in leaf.stride()
+        ):
+            rows = list(_new_rows(leaf.shape, input_td, path))
+            if rows:
+                result.append((key, leaf, rows))
+    return result
+
+
+# The lazy stacks that update_() writes, while it writes their members, as
+# [stack, spans] pairs, outermost first: the skipped rows of a member are
+# checked against the leaves of all members of each (#4198).
+_UPDATE_ROOT = local()
+
+
+def _memory_span(leaf: Tensor) -> tuple[int, int]:
+    """The bytes ``[start, end)`` of the storage of ``leaf``."""
+    if is_fake(leaf):
+        # it has no memory, and reading its data pointer warns
+        raise TypeError("a fake tensor has no memory")
+    storage = leaf.untyped_storage()
+    start = storage.data_ptr()
+    return start, start + storage.nbytes()
+
+
+def _shared_spans(leaves: list) -> set:
+    """The memory spans of the storages of ``leaves`` that overlap that of another leaf."""
+    shared, end, last = set(), -1, None
+    for span in sorted(map(_memory_span, leaves)):
+        if span[0] < end:
+            shared.update((span, last))
+        if span[1] > end:
+            end, last = span[1], span
+    return shared
+
+
+def _write_skipped_rows(new_rows: list, leaves: list, non_blocking: bool) -> list:
+    """Writes the ``new_rows`` of :func:`_skipped_rows` after the other leaves were written, and returns those it wrote.
+
+    Two entries of a tensordict can share their memory: a row that the one
+    read of the source skipped is only written into a leaf whose memory no
+    other leaf of ``leaves``, nor of the lazy stacks in ``_UPDATE_ROOT``,
+    holds. Where a leaf has no storage to compare, no row is written (#4198).
+    """
+    try:
+        shared = _shared_spans(leaves)
+        for root in getattr(_UPDATE_ROOT, "roots", ()):
+            # computed once for all members
+            if root[1] is None:
+                root[1] = _shared_spans(root[0]._items_list(True, True)[1])
+            shared |= root[1]
+        new_rows = [row for row in new_rows if _memory_span(row[1]) not in shared]
+    except Exception:
+        return []
+    for _, leaf, rows in new_rows:
+        for index, value in rows:
+            # a view made now: torch does not write into an older one
+            # once another row holds a value that requires grad
+            row = leaf
+            for dim, i in index:
+                row = row.select(dim, i)
+            row.copy_(value, non_blocking=non_blocking)
+    return new_rows
 
 
 def _reads_copies_under(td: TensorDictBase, keys: list) -> bool:
@@ -4572,8 +4734,8 @@ def _batch_mismatch_error(
 # - Globals that this module rebinds at run time, such as
 #   _GET_DEFAULTS_TO_NONE and _ACCEPTED_CLASSES, must be read as
 #   tensordict.base.<name>: a mixin that imports one keeps its first value.
-# - Abstract methods, properties, implement_for overloads and methods that
-#   read a rebound global stay in the class below.
+# - Abstract methods, properties and methods that read a rebound global stay
+#   in the class below.
 from tensordict._base.convert import _Conversion
 from tensordict._base.device import _DeviceOps
 from tensordict._base.distributed import _Distributed
@@ -4676,49 +4838,6 @@ def _stored_value(source, dest):
     from tensordict.tensorclass import _stored_non_tensor
 
     return _stored_non_tensor(dest, source)
-
-
-def _update_at_aliases(update_at_: Callable) -> Callable:
-    """Accepts the argument names that the overrides of ``update_at_`` took before 0.15.
-
-    ``LazyStackedTensorDict``, ``NonTensorStack``, ``NonTensorData`` and the
-    tensorclass ``update_at_`` called the index ``index``. ``_SubTensorDict``
-    called the input ``input_dict``, and took
-    ``discard_idx_attr=True`` to write into its source at an index of the
-    source: classes with a ``_update_source_at_`` method still take it.
-    Each of these names warns, and goes in 0.17.
-    """
-
-    @wraps(update_at_)
-    def wrapper(self, *args, **kwargs):
-        if kwargs:
-            if "discard_idx_attr" in kwargs and hasattr(
-                type(self), "_update_source_at_"
-            ):
-                warn_deprecated(
-                    "update_at_(discard_idx_attr=...)",
-                    removal="0.17",
-                    replacement="get_parent_tensordict().update_at_(...)",
-                )
-                if kwargs.pop("discard_idx_attr"):
-                    return self._update_source_at_(*args, **kwargs)
-            if "index" in kwargs and len(args) < 2:
-                warn_deprecated(
-                    "update_at_(index=...)",
-                    removal="0.17",
-                    replacement="update_at_(idx=...)",
-                )
-                kwargs["idx"] = kwargs.pop("index")
-            if "input_dict" in kwargs and not args:
-                warn_deprecated(
-                    "update_at_(input_dict=...)",
-                    removal="0.17",
-                    replacement="update_at_(input_dict_or_td=...)",
-                )
-                kwargs["input_dict_or_td"] = kwargs.pop("input_dict")
-        return update_at_(self, *args, **kwargs)
-
-    return wrapper
 
 
 class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
@@ -7942,7 +8061,6 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         keys_to_update: Sequence[NestedKey] | None = None,
         is_leaf: Callable[[Type], bool] | None = None,
         update_batch_size: bool = False,
-        ignore_lock: bool = False,
         **kwargs,
     ) -> Self:
         """Writes the entries of a dictionary or another tensordict into the tensordict, and returns ``self``.
@@ -7953,7 +8071,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         Keyword arguments are top-level entries: ``td.update(a=x)`` writes
         ``x`` at ``"a"``, and wins over an entry ``"a"`` of the input. A key
         named like an argument of ``update`` (``clone``, ``inplace``...) must
-        go in the input dictionary.
+        go in the input dictionary, and so must ``"ignore_lock"``, an argument
+        until TensorDict 0.17.
 
         .. warning:: ``update`` is not atomic. If one entry fails (for
             example, its shape does not match the batch size), the entries
@@ -8006,13 +8125,6 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 default will change to replacing it as well. A batch size whose
                 leading dims are those of the input (``[2, 3]`` for ``[2]``) is
                 kept. Defaults to ``False``.
-            ignore_lock (bool, optional): deprecated: ``True`` warns, and the
-                argument will be removed in TensorDict 0.17. On a locked
-                :class:`~tensordict.TensorDict`, it does not lift the lock: a
-                new or replaced entry still raises ``RuntimeError``
-                (`#2260 <https://github.com/pytorch/tensordict/issues/2260>`_).
-                Use ``inplace=True``, or unlock the tensordict first, as in
-                ``with td.unlock_(): td.update(other)``. Defaults to ``False``.
             **kwargs: entries to write at the top level, by key.
 
         Returns:
@@ -8048,10 +8160,14 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             >>> sorted(td["nested"].keys())
             ['x', 'y']
         """
-        if ignore_lock and ignore_lock is not _UPDATE_IGNORE_LOCK_WARNED:
-            ignore_lock = _warn_update_ignore_lock()
+        if "ignore_lock" in kwargs:
+            # an argument before 0.17: do not write it as an entry
+            raise TypeError(
+                f"{type(self).__name__}.update() got an unexpected keyword "
+                "argument 'ignore_lock'"
+            )
         if (
-            not (clone or inplace or update_batch_size or ignore_lock)
+            not (clone or inplace or update_batch_size)
             and keys_to_update is None
             and (is_leaf is None or is_leaf is _is_leaf_nontensor)
             and (not kwargs or input_dict_or_td is None)
@@ -8061,7 +8177,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             )
         ):
             return self
-        if not inplace and not ignore_lock and self.is_locked:
+        if not inplace and self.is_locked:
             raise RuntimeError(_LOCK_ERROR)
         if kwargs:
             if input_dict_or_td is None:
@@ -8077,7 +8193,6 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     keys_to_update=keys_to_update,
                     is_leaf=is_leaf,
                     update_batch_size=update_batch_size,
-                    ignore_lock=ignore_lock,
                 )
                 input_dict_or_td = kwargs
         elif input_dict_or_td is None:
@@ -8099,16 +8214,15 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             keys_to_update=keys_to_update,
             is_leaf=is_leaf,
             update_batch_size=update_batch_size,
-            ignore_lock=ignore_lock,
         )
 
     def _update_fast(self, source: dict[str, CompatibleType] | T) -> bool:
         """Writes ``source`` into ``self`` without the checks of :meth:`update`, if that is safe, and returns whether it did.
 
         :meth:`update` calls it first, and only when it got default arguments
-        (no ``clone``, ``inplace``, ``keys_to_update``, ``update_batch_size``,
-        ``ignore_lock`` or custom ``is_leaf``, and no kwargs besides a missing
-        source), outside of ``torch.compile``. ``source`` may be ``self``.
+        (no ``clone``, ``inplace``, ``keys_to_update``, ``update_batch_size``
+        or custom ``is_leaf``, and no kwargs besides a missing source), outside
+        of ``torch.compile``. ``source`` may be ``self``.
         The lock has not been checked yet: return ``False`` when ``self`` is
         locked.
         When it returns ``False``, :meth:`update` takes the general path, so a
@@ -8127,14 +8241,13 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         keys_to_update: list[NestedKey] | None,
         is_leaf: Callable[[Type], bool],
         update_batch_size: bool,
-        ignore_lock: bool,
     ) -> Self:
         """Writes the entries of ``input_dict_or_td`` into ``self``: the storage part of :meth:`update`.
 
-        :meth:`update` has warned about ``ignore_lock``, checked the lock,
-        merged the kwargs into ``input_dict_or_td`` and returned for ``None``,
-        ``self`` and an empty ``keys_to_update``. ``input_dict_or_td`` is a
-        dict or a tensor collection, ``is_leaf`` is set and ``keys_to_update``
+        :meth:`update` has checked the lock, merged the kwargs into
+        ``input_dict_or_td`` and returned for ``None``, ``self`` and an empty
+        ``keys_to_update``. ``input_dict_or_td`` is a dict or a tensor
+        collection, ``is_leaf`` is set and ``keys_to_update``
         is ``None`` or the unravelled keys. The base checks the batch size,
         replaces it if ``update_batch_size`` asks for it, and writes each key
         with :meth:`_set_tuple`, merging the sub-tensordicts. Returns ``self``.
@@ -8256,7 +8369,6 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                             keys_to_update=sub_keys_to_update,
                             non_blocking=non_blocking,
                             update_batch_size=update_batch_size,
-                            ignore_lock=ignore_lock,
                         )
                         if self._nested_reads_return_copies:
                             self._update_write_back(
@@ -8293,7 +8405,6 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                                     keys_to_update=sub_keys_to_update,
                                     non_blocking=non_blocking,
                                     update_batch_size=update_batch_size,
-                                    ignore_lock=ignore_lock,
                                 ),
                                 validated=True,
                                 inplace=False,
@@ -8311,7 +8422,6 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                                 non_blocking=non_blocking,
                                 keys_to_update=sub_keys_to_update,
                                 update_batch_size=update_batch_size,
-                                ignore_lock=ignore_lock,
                             )
                             if self._nested_reads_return_copies:
                                 self._update_write_back(
@@ -8499,20 +8609,15 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             False
 
         """
-        if (
-            input_dict_or_td is None
-            and "input_dict" in kwargs
-            and "input_dict" not in self.keys()
-        ):
-            # the name of the argument in _SubTensorDict.update_ before 0.15
-            warn_deprecated(
-                "update_(input_dict=...)",
-                removal="0.17",
-                replacement="update_(input_dict_or_td=...)",
-            )
-            input_dict_or_td = kwargs.pop("input_dict")
         if kwargs:
             if input_dict_or_td is None:
+                if "input_dict" in kwargs and "input_dict" not in self.keys():
+                    # an argument before 0.17: do not read it as an entry,
+                    # which is skipped if another keyword matches
+                    raise TypeError(
+                        f"{type(self).__name__}.update_() got an unexpected "
+                        "keyword argument 'input_dict'"
+                    )
                 input_dict_or_td = kwargs
             elif isinstance(input_dict_or_td, dict):
                 input_dict_or_td = {**input_dict_or_td, **kwargs}
@@ -8881,11 +8986,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         unmatched = len(new_keys) < min(len(keys), len(source))
         # the keys to look up at the members of the lazy stacks of self
         missing = keys if unmatched else []
-        if (
-            unmatched
-            and (new_keys or _has_typed_tensordict(input_dict_or_td))
-            and _has_lazy_stack(input_dict_or_td)
-        ):
+        stacked = unmatched and _has_lazy_stack(input_dict_or_td)
+        if stacked and (new_keys or _has_typed_tensordict(input_dict_or_td)):
             # a nested lazy stack lists the leaves of each member, under
             # keys that self lacks, which leaves keys of self unmatched,
             # and a TypedTensorDict over a lazy stack, also a nested one,
@@ -8942,6 +9044,19 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     if val is not None:
                         source[key] = val
             new_keys = [key for key in keys if key in source]
+        new_rows = []
+        leaves = vals
+        if (
+            stacked
+            and new_keys
+            and len(new_keys) < len(keys)
+            # compiled code skips these rows, as on main: Dynamo cannot
+            # compare the memory of the leaves
+            and not is_compiling()
+        ):
+            # not inlined: Dynamo compiles a function that names torch, and
+            # then _raise_if_inplace_call no longer finds this one
+            new_rows = _skipped_rows(self, input_dict_or_td, keys, vals, source)
         other_val = [source[key] for key in new_keys]
         if not new_keys:
             if (
@@ -8956,7 +9071,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             return None
         if (
             type(keys) is not list  # _KeysWithCopies
-            and not keys.copies.isdisjoint(new_keys)
+            and not keys.copies.isdisjoint([*new_keys, *(row[0] for row in new_rows)])
             and not getattr(_ON_COPIES_CALL, "running", False)
         ):
             # the file must get these values, not its copies in the cache (#4118)
@@ -8965,12 +9080,17 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             vals = dict(zip(keys, vals))
             vals = [vals[k] for k in new_keys]
         has_non_tensor = input_dict_or_td._has_non_tensor
-        if not self._reads_return_copies and not has_non_tensor:
+        if not self._reads_return_copies and not has_non_tensor and not new_rows:
             return vals, other_val, None
 
         def finish():
+            rows = new_rows and _write_skipped_rows(new_rows, leaves, non_blocking)
             if self._reads_return_copies:
-                self._write_back(new_keys, vals, "update_")
+                self._write_back(
+                    [*new_keys, *(row[0] for row in rows)],
+                    [*vals, *(row[1] for row in rows)],
+                    "update_",
+                )
             if not has_non_tensor:
                 return
             from tensordict import NonTensorStack
@@ -9010,8 +9130,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
         return vals, other_val, finish
 
-    @_update_at_aliases
-    def update_at_(
+    def update_at_(  # ty: ignore[invalid-method-override]  # the stub accepts fewer values
         self,
         input_dict_or_td: dict[str, CompatibleType] | T,
         idx: IndexType,
@@ -9055,10 +9174,6 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         Raises:
             KeyError: if a key of the input is missing from the tensordict.
             RuntimeError: if a value does not fit the shape of its entry.
-
-        .. deprecated:: 0.15
-            The keyword names ``index`` (for ``idx``) and ``input_dict`` (for
-            ``input_dict_or_td``) warn, and will be removed in TensorDict 0.17.
 
         Examples:
             >>> import torch

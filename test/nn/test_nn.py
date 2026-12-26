@@ -12542,12 +12542,16 @@ class TestTensorDictParams:
         assert params["a"] is a
         assert (a == 0).all()
 
-    def test_update_ignore_lock_warns(self):
+    @pytest.mark.parametrize("ignore_lock", [False, True])
+    def test_update_ignore_lock_raises(self, ignore_lock):
         params = self._params(lock=True)
-        with pytest.warns(DeprecationWarning, match="ignore_lock") as record:
-            assert params.update({"q": torch.ones(4)}, ignore_lock=True) is params
-        assert record[0].filename == __file__
-        assert sorted(dict(params.named_parameters())) == ["a", "n.c", "q"]
+        names = sorted(dict(params.named_parameters()))
+        with pytest.raises(
+            TypeError, match="unexpected keyword argument 'ignore_lock'"
+        ):
+            params.update({"q": torch.ones(4)}, ignore_lock=ignore_lock)
+        assert sorted(dict(params.named_parameters())) == names
+        assert params._param_td.is_locked
 
     @pytest.mark.parametrize("dict_source", [False, True], ids=["td", "dict"])
     @pytest.mark.parametrize("lock", [False, True])

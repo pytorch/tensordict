@@ -3,22 +3,13 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 import warnings
-
-# defaultdict stays importable from here for the deprecated
-# tensordict.defaultdict alias of tensordict/__init__.py, until 0.17.
-from collections import defaultdict  # noqa: F401
 from typing import Any, Dict, List, Tuple
 
 import torch
-from pyvers import implement_for  # noqa: F401
 from tensordict._lazy import LazyStackedTensorDict
 from tensordict._td import _SubTensorDict, TensorDict, TensorDictBase
 from tensordict.base import is_tensor_collection
 from tensordict.persistent import PersistentTensorDict
-
-# implement_for (imported from pyvers above) and is_compiling stay importable
-# from here for the deprecated tensordict.implement_for and
-# tensordict.is_compiling aliases of tensordict/__init__.py, until 0.17.
 from tensordict.utils import (
     _is_tensorclass,
     _shape,

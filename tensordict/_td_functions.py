@@ -15,7 +15,6 @@ from tensordict._archive import _td_method, _tensor_chunks
 from tensordict._nestedkey import NestedKey
 from tensordict._td_memmap import _class_id, _memmap_filename
 from tensordict._tensorcollection import TensorCollection
-from tensordict._utils_key_json import json_dumps
 from tensordict.utils import is_non_tensor, is_tensorclass
 
 if TYPE_CHECKING:
@@ -759,13 +758,11 @@ def append_memmap(
             for entry in metadata.values():
                 if isinstance(entry, dict) and "dtype" in entry and "shape" in entry:
                     entry["shape"][0] = num_rows
-            json_str = json_dumps(metadata)
+            json_str = json.dumps(metadata)
             tmp_file = metadata_file.with_name(f".{metadata_file.name}.append.tmp")
             replacements.append((tmp_file, metadata_file, old_metadata))
             with open(tmp_file, "wb") as f:
-                f.write(
-                    json_str.encode("utf-8") if isinstance(json_str, str) else json_str
-                )
+                f.write(json_str.encode("utf-8"))
         for tmp_file, metadata_file, _ in replacements:
             os.replace(tmp_file, metadata_file)
             num_replaced += 1

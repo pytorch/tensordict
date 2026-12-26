@@ -69,6 +69,12 @@ THREAD_UNSAFE_TESTS = (
         ),
     ),
     (
+        "a TorchDispatchMode that calls an operator in several threads at once races in torch's lazy setup of the operator, and a later compiled call of it can crash",
+        (
+            "test/tensordict/test_lazy.py::TestLazyStackedTensorDict::test_update__entry_of_some_rows_copies_no_entry",
+        ),
+    ),
+    (
         "sets the lazy legacy mode, which is process-wide",
         (
             "test/tensordict/test_conformance.py::TestContainersMatchDense::test_ops",
@@ -181,6 +187,7 @@ THREAD_UNSAFE_TESTS = (
             "test/tensordict/test_generic.py::TestGeneric::test_mask_expanded_once_per_leaf_shape",
             "test/tensordict/test_generic.py::TestGeneric::test_norm_one_torch_call",
             "test/tensordict/test_generic.py::TestGeneric::test_operand_with_grad_expanded_per_leaf",
+            "test/tensordict/test_lazy.py::TestLazyStackedTensorDict::test_update__entry_of_some_rows_fake",
             "test/tensordict/test_repr.py::TestPrintEveryContainer::test_print",
             "test/tensordict/test_repr.py::TestPrintEveryContainer::test_print_from_metadata",
             "test/tensordict/test_repr.py::TestPrintEveryContainer::test_print_reads_non_tensor_values",
@@ -196,8 +203,6 @@ THREAD_UNSAFE_TESTS = (
             "test/tensordict/test_lazy.py::TestLazyStackedTensorDict::test_split_stack_dim_bad_sizes_warn_once",
             "test/tensordict/test_misc.py::TestMemmap::test_save_unbatched_warns",
             "test/tensordict/test_nontensor.py::TestNonTensorData::test_expand_rejected_shape_warns_once",
-            "test/tensordict/test_tabular.py::test_tabular_module_is_deprecated",
-            "test/utils/test_utils.py::test_C_module_is_deprecated",
             "test/utils/test_utils.py::test_future_warning_once_per_call_site",
             "test/utils/test_utils.py::test_warning_once_per_call_site",
             "test/nn/test_functorch.py::TestPyTree::test_pytree_non_tensor_stack_equal_warning_points_to_caller",
@@ -310,7 +315,7 @@ _SETTER_CALL = re.compile(
     r"|set_skip_existing|_set_skip_existing_None|_set_dispatch_td_nn_modules"
     r"|set_default_dtype|set_swap_module_params_on_conversion"
     r"|set_overwrite_module_params_on_conversion|use_deterministic_algorithms"
-    r"|set_json_backend|_exclude_td_from_pytree|register_module_\w*hook"
+    r"|_exclude_td_from_pytree|register_module_\w*hook"
     r"|squeezed_td|unsqueezed_td|permute_td)\(([^)]*)"
 )
 _TD_BUILDERS = ("squeezed_td", "unsqueezed_td", "permute_td")

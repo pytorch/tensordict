@@ -332,13 +332,9 @@ def _complete_save(save) -> None:
             # the entry of a key with this name
             return
         metadata["_completed_save"] = save.save_id
-        from tensordict._utils_key_json import json_dumps
-
-        json_str = json_dumps(metadata)
-        if isinstance(json_str, str):
-            json_str = json_str.encode("utf-8")
+        json_str = json.dumps(metadata)
         f.seek(0)
-        f.write(json_str)
+        f.write(json_str.encode("utf-8"))
         f.truncate()
 
 
@@ -398,14 +394,7 @@ def _save_metadata(
             metadata.pop("_names", None)
     opener = _open_in_place if in_place else None
     with open(filepath, "wb", opener=opener) as json_metadata:
-        from tensordict._utils_key_json import json_dumps
-
-        json_str = json_dumps(metadata)
-        # Ensure we write bytes to the binary file.
-        if isinstance(json_str, str):
-            json_metadata.write(json_str.encode("utf-8"))
-        else:
-            json_metadata.write(json_str)
+        json_metadata.write(json.dumps(metadata).encode("utf-8"))
         if in_place:
             json_metadata.truncate()
 

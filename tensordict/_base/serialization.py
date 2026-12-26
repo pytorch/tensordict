@@ -36,7 +36,6 @@ from tensordict._archive import (
     is_memmap_archive,
     TENSORDICT_ARCHIVE_SUFFIX,
 )
-from tensordict._deprecation import deprecated
 from tensordict._nestedkey import NestedKey
 from tensordict._td_memmap import (
     _class_id,
@@ -2687,23 +2686,6 @@ class _Serialization:
         """
         return cls.load_memmap(prefix, *args, **kwargs)
 
-    @deprecated("TensorDictBase.load_()", removal="0.17", replacement="load_memmap_()")
-    def load_(self, prefix: str | Path, *args, **kwargs):
-        """Loads a saved tensordict into the tensordict.
-
-        Calls :meth:`~.load_memmap_` with the same arguments.
-
-        .. deprecated:: 0.15
-            Use :meth:`~.load_memmap_` instead. It will be removed in
-            TensorDict 0.17.
-
-        Args:
-            prefix (str or Path): the directory, or the archive file, to read.
-            *args: passed to :meth:`~.load_memmap_`.
-            **kwargs: passed to :meth:`~.load_memmap_`.
-        """
-        return self.load_memmap_(prefix, *args, **kwargs)
-
     @classmethod
     def load_memmap(
         cls,
@@ -3297,9 +3279,7 @@ class _Serialization:
 def _consolidated_metadata_json(metadata: dict) -> bytes:
     """Encodes the metadata of a consolidated tensordict as the json bytes of its file."""
     try:
-        from tensordict._utils_key_json import json_dumps
-
-        metadata_json = json_dumps(_tensorclass_names_in_metadata(metadata))
+        metadata_json = json.dumps(_tensorclass_names_in_metadata(metadata))
     except TypeError as e:
         raise RuntimeError(
             "Failed to convert the metadata to json. "
@@ -3307,9 +3287,7 @@ def _consolidated_metadata_json(metadata: dict) -> bytes:
             "such as custom TensorClass. "
             "If you encounter this error, please file an issue on github."
         ) from e
-    if isinstance(metadata_json, str):
-        metadata_json = metadata_json.encode("utf-8")
-    return metadata_json
+    return metadata_json.encode("utf-8")
 
 
 @_disable_compile

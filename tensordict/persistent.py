@@ -28,7 +28,6 @@ from tensordict._base.unsupported import (
     _NoShapeOps,
     _NoVmap,
 )
-from tensordict._deprecation import deprecated
 from tensordict._indexing import convert_ellipsis_to_idx
 from tensordict._td import (
     _TensorDictKeysView,
@@ -2143,17 +2142,6 @@ class PersistentTensorDict(
             archive: bool | None = None,
         ) -> TensorDict: ...
 
-    @property
-    @deprecated("PersistentTensorDict.kwargs", removal="0.17")
-    def kwargs(self) -> dict[str, Any]:
-        """The keyword arguments that the tensordict passes to the backend when it creates a dataset.
-
-        .. deprecated:: 0.15
-            This is internal and has no replacement. This property will be
-            removed in TensorDict 0.17.
-        """
-        return self._dataset_kwargs
-
     def __init__(
         self,
         *,
@@ -3084,14 +3072,7 @@ class PersistentTensorDict(
             for name, value in _format_metadata(type(self)).items():
                 metadata.setdefault(name, value)
             with open(filepath, "wb") as json_metadata:
-                from tensordict._utils_key_json import json_dumps
-
-                json_str = json_dumps(metadata)
-                # Ensure we write bytes to the binary file
-                if isinstance(json_str, str):
-                    json_metadata.write(json_str.encode("utf-8"))
-                else:
-                    json_metadata.write(json_str)
+                json_metadata.write(json.dumps(metadata).encode("utf-8"))
 
         if prefix is not None:
             prefix = Path(prefix)

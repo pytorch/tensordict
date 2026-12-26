@@ -17,9 +17,8 @@ hierarchy, and the places a new operation touches.
 
 - Avoid branching on dependency versions: such code is dead once the minimum
   version rises, so raise the minimum instead. If a branch is unavoidable (for
-  instance a small workaround for a torch bug), use `pyvers.implement_for`, not
-  a hand-rolled `if torch.__version__ >= …`. tensordict plans to drop pyvers
-  in 0.17, when its deprecated `implement_for` aliases go.
+  instance a small workaround for a torch bug), compare `torch.__version__` in
+  one place, with a comment that says which version ends it.
 - No `print()` in library code. Use
   `from tensordict.utils import logger as tensordict_logger`.
 - Time with `tensordict.utils.timeit`, not `time.time()`.

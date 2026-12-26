@@ -16,7 +16,6 @@ from typing import Any, Callable, Literal, Sequence, Type, TYPE_CHECKING
 
 import torch
 from tensordict._base.unsupported import _StoreUnsupported
-from tensordict._deprecation import deprecated
 from tensordict._indexing import _as_tuple, _getitem_batch_size, convert_ellipsis_to_idx
 from tensordict._td import (
     _TensorDictKeysView,
@@ -1737,19 +1736,6 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
             device=self.device,
             names=self._maybe_names(),
         )
-
-    # Override: deprecated alias of to_tensordict(), removed in 0.17.
-    @deprecated(
-        "TensorDictStore.to_local()", removal="0.17", replacement="to_tensordict()"
-    )
-    def to_local(self) -> TensorDict:
-        """Returns a :class:`~tensordict.TensorDict` with a copy of the data of the store.
-
-        .. deprecated:: 0.15
-            This method will be removed in TensorDict 0.17. Use
-            :meth:`to_tensordict` instead.
-        """
-        return self.to_tensordict()
 
     # ---- Construction ----
 

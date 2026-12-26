@@ -1392,26 +1392,14 @@ class TestClassOptions:
             TypedTensorDict["invalid_option"]
 
     @pytest.mark.parametrize("option", ["autocast", "nocast", "tensor_only"])
-    def test_ignored_option_deprecated(self, option):
-        match = rf"option '{option}' has no effect.*removed in TensorDict 0\.17"
-        with pytest.warns(DeprecationWarning, match=match) as record:
-            base = TypedTensorDict[option]
-        assert record[0].filename == __file__
-        with pytest.warns(DeprecationWarning, match=match) as record:
+    def test_removed_option_raises(self, option):
+        with pytest.raises(ValueError, match="Unknown TypedTensorDict option"):
+            TypedTensorDict[option]
+        for value in (False, True):
+            with pytest.raises(TypeError, match="takes no keyword arguments"):
 
-            class Keyword(TypedTensorDict, **{option: True}):
-                x: Tensor
-
-        assert record[0].filename == __file__
-        # a subclass inherits the option without a new warning
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-
-            class Child(base):
-                x: Tensor
-
-        assert getattr(Child, f"_{option}") is True
-        assert getattr(Keyword, f"_{option}") is True
+                class Keyword(TypedTensorDict, **{option: value}):
+                    x: Tensor
 
     def test_supported_options_do_not_warn(self):
         with warnings.catch_warnings():

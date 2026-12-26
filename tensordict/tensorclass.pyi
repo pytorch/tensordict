@@ -804,7 +804,6 @@ class TensorClass(_TensorClassInitArgs):
     def pin_memory(
         self, num_threads: builtins.int | None = None, inplace: builtins.bool = False
     ) -> Self: ...
-    def pin_memory_(self, num_threads: builtins.int = 0) -> Self: ...
     def cpu(self, **kwargs) -> Self: ...
     def cuda(
         self, device: builtins.int | str | torch.device | None = None, **kwargs
@@ -941,7 +940,6 @@ class TensorClass(_TensorClassInitArgs):
     ) -> Self: ...
     @classmethod
     def load(cls, prefix: str | Path, *args, **kwargs) -> Self: ...
-    def load_(self, prefix: str | Path, *args, **kwargs) -> Self: ...
     @classmethod
     def load_memmap(
         cls,
@@ -1029,7 +1027,6 @@ class TensorClass(_TensorClassInitArgs):
         keys_to_update: Sequence[NestedKey] | None = None,
         is_leaf: Callable[[builtins.type], builtins.bool] | None = None,
         update_batch_size: builtins.bool = False,
-        ignore_lock: builtins.bool = False,
     ) -> Self: ...
     def update_(
         self,
@@ -1653,44 +1650,12 @@ class TensorClass(_TensorClassInitArgs):
         non_tensordict: dict | None = None,
         safe: builtins.bool = True,
     ) -> Self: ...
-    @overload
     @classmethod
     def from_tensordict(
         cls,
         tensordict: TensorCollection,
         non_tensordict: dict | None = None,
     ) -> Self: ...
-    @overload
-    @classmethod
-    @deprecated(
-        "TensorClass.from_tensordict(safe=...) is deprecated and will be removed "
-        "in TensorDict 0.17."
-    )
-    def from_tensordict(
-        cls,
-        tensordict: TensorCollection,
-        non_tensordict: dict | None = None,
-        *,
-        safe: builtins.bool,
-    ) -> Self: ...
-    @overload
-    @classmethod
-    @deprecated(
-        "TensorClass.from_tensordict(safe=...) is deprecated and will be removed "
-        "in TensorDict 0.17."
-    )
-    def from_tensordict(
-        cls,
-        tensordict: TensorCollection,
-        non_tensordict: dict | None,
-        safe: builtins.bool,
-    ) -> Self: ...
-    @classmethod
-    @deprecated(
-        "TensorClass.fields() is deprecated and will be removed in TensorDict 0.17. "
-        "Use dataclasses.fields(cls) instead."
-    )
-    def fields(cls) -> tuple[dataclasses.Field[Any], ...]: ...
     @classmethod
     def from_namedtuple(
         cls, named_tuple, *, auto_batch_size: builtins.bool = False
@@ -1934,8 +1899,6 @@ class NonTensorStack(LazyStackedTensorDict):
         self,
         *args: Any,
         stack_dim: int = 0,
-        hook_out: Callable | None = None,
-        hook_in: Callable | None = None,
         batch_size: Sequence[int] | None = None,
         device: DeviceType | None = None,
         names: Sequence[str] | None = None,

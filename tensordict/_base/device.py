@@ -484,28 +484,6 @@ class _DeviceOps:
             propagate_lock=True,
         )
 
-    @deprecated(
-        "TensorDictBase.pin_memory_()",
-        removal="0.17",
-        replacement="pin_memory(inplace=True)",
-    )
-    def pin_memory_(self, num_threads: int = 0) -> Self:
-        """Pins the tensor leaves of the tensordict and returns ``self``.
-
-        .. deprecated:: 0.15
-            Use ``pin_memory(inplace=True)`` instead. Pinning allocates new
-            storage, so it does not fit the trailing-underscore convention
-            (see :ref:`inplace-conventions`). ``pin_memory_`` will be removed
-            in TensorDict 0.17.
-
-        Args:
-            num_threads (int, optional): the number of threads that pin the
-                leaves, as in :meth:`pin_memory`. Defaults to ``0``, which
-                pins them on the calling thread.
-
-        """
-        return self.pin_memory(num_threads=num_threads, inplace=True)
-
     def cpu(self, **kwargs) -> Self:
         """Returns the tensordict on the CPU, as ``to("cpu", **kwargs)`` does.
 

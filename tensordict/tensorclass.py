@@ -55,7 +55,7 @@ import numpy as np
 import torch
 from tensordict import base as _td_base
 from tensordict._base.serialization import _check_flat_state_dict_keys
-from tensordict._deprecation import deprecated, warn_deprecated
+from tensordict._deprecation import warn_deprecated
 from tensordict._lazy import _GATHER, _where_selects_whole, LazyStackedTensorDict
 from tensordict._nestedkey import NestedKey
 from tensordict._pytree import _register_td_node
@@ -63,7 +63,6 @@ from tensordict._td import is_tensor_collection, NO_DEFAULT, TensorDict, TensorD
 from tensordict._td_memmap import _format_metadata, _TOP_LEVEL_SAVE
 from tensordict._tensorcollection import TensorCollection
 from tensordict._torch_func import _POINTWISE_FUNCTIONS, TD_HANDLED_FUNCTIONS
-from tensordict._utils_key_json import json_dumps
 from tensordict._utils_options import (
     _CAPTURE_IN_THREAD,
     _set_capture_non_tensor_stack,
@@ -80,7 +79,6 @@ from tensordict.base import (
     _SELF_NESTING_ERROR,
     _TENSORDICTBASE_MIXINS,
     _UNSET,
-    _update_at_aliases,
     _warn_get_kwargs,
     _warn_unsupported_operand,
     _warn_update_invalid_key,
@@ -108,10 +106,8 @@ from tensordict.utils import (  # @manual=//pytorch/tensordict:_C
     _td_fields,
     _TENSORCLASS_MEMO,
     _unravel_key_to_tuple,
-    _UPDATE_IGNORE_LOCK_WARNED,
     _user_stacklevel,
     _warn_batch_dims_ignored,
-    _warn_update_ignore_lock,
     _zip_strict,
     capture_non_tensor_stack,
     DeviceType,
@@ -325,7 +321,6 @@ _METHOD_FROM_TD = [
     "__enter__",
     "__iter__",
     "dumps",
-    "load_",
     "memmap",
     "memmap_",
     "memmap_like",
@@ -652,7 +647,6 @@ _FALLBACK_METHOD_FROM_TD = [
     "pad",
     "permute",
     "pin_memory",
-    "pin_memory_",
     "popitem",
     "pow",
     "pow_",
@@ -1336,8 +1330,6 @@ def _defines_method(cls: type, name: str, default: Callable | None) -> bool:
 # that only tensorclasses have.
 _TENSORCLASS_MEMBER_NAMES = frozenset(dir(TensorDict)).union(
     (
-        "extend",
-        "fields",
         "from_tensordict",
         "_autocast",
         "_cast_filter",
@@ -1373,8 +1365,8 @@ _TENSORCLASS_MEMBER_NAMES = frozenset(dir(TensorDict)).union(
 
 
 def _is_reserved_field_name(name: str) -> bool:
-    # A field named "data" (as in NonTensorData) or "fields" replaces the member.
-    return name in _TENSORCLASS_MEMBER_NAMES and name not in ("data", "fields")
+    # A field named "data" (as in NonTensorData) replaces the member.
+    return name in _TENSORCLASS_MEMBER_NAMES and name != "data"
 
 
 # The methods that a field can be named after without shadow=True. tensordict calls
@@ -1805,7 +1797,6 @@ def _tensorclass(
         for attr in expected_keys:
             _check_field_name(cls, attr)
 
-    cls.fields = classmethod(_fields)
     for field in dataclasses.fields(cls):
         if hasattr(cls, field.name):
             # if we have used Cls(TensorClass["shadow"]), we have a subclass of Cls(TensorClass)
@@ -2006,8 +1997,6 @@ def _tensorclass(
         cls.update_ = _update_
     if not hasattr(cls, "update_at_") and "update_at_" not in expected_keys:
         cls.update_at_ = _update_at_
-    if not hasattr(cls, "extend"):
-        cls.extend = _extend
     if not hasattr(cls, "__exit__"):
         cls.__exit__ = _exit
     for method_name in _METHOD_FROM_TD:
@@ -2131,7 +2120,7 @@ def _tensorclass(
     if not tensor_only:
         # Attribute lookup would find a TensorClass method or property of the
         # same name (e.g. "sum") before the field, which _getattr serves. The
-        # other classes have a field getter for each field, "fields" included.
+        # other classes have a field getter for each field.
         for name in expected_keys:
             if shadow and hasattr(cls, name):
                 setattr(cls, name, property(functools.partial(_getattr, item=name)))
@@ -2217,35 +2206,6 @@ def _tc_broadcast(self, src, *, group=None, device=None):
     if not isinstance(result, type(self)):
         return type(self)._from_tensordict(result)
     return result
-
-
-@deprecated(
-    "TensorClass.fields()", removal="0.17", replacement="dataclasses.fields(cls)"
-)
-def _fields(cls) -> tuple[dataclasses.Field, ...]:
-    """Returns the fields of the tensorclass.
-
-    .. deprecated:: 0.15
-        This method will be removed in TensorDict 0.17. Use
-        ``dataclasses.fields(cls)`` instead. It returns the same tuple of
-        :class:`dataclasses.Field` objects.
-    """
-    return dataclasses.fields(cls)
-
-
-@deprecated(
-    "TensorClass.extend()",
-    removal="0.17",
-    replacement="lazy_stack or torch.cat to build a new instance",
-)
-def _extend(self, tensordict: list[TensorDictBase] | TensorDictBase) -> None:
-    """Appends tensordicts to the lazy stack that the instance holds.
-
-    .. deprecated:: 0.15
-        This method will be removed in TensorDict 0.17. Build a new instance
-        with :func:`tensordict.lazy_stack` or :func:`torch.cat` instead.
-    """
-    self._tensordict.extend(tensordict)
 
 
 def _own_shared_value(tc, non_tensordict: dict[str, Any], result=None) -> None:
@@ -3414,7 +3374,6 @@ def _from_tensordict_public(
     cls,
     tensordict: TensorDictBase,
     non_tensordict: dict | None = None,
-    safe: bool | None = None,
 ) -> Self:
     """Wraps a tensordict in a new instance of the tensorclass, without copying the leaves.
 
@@ -3430,10 +3389,6 @@ def _from_tensordict_public(
         non_tensordict (dict, optional): the values of the non-tensor fields. The
             fields that neither argument holds are set to ``None``. Defaults
             to ``None``.
-        safe (bool, optional): deprecated in 0.15, will be removed in TensorDict 0.17.
-            If ``False``, skips the check that ``tensordict`` is a
-            :class:`~tensordict.TensorDictBase`. By default, the check runs, and
-            another type raises a ``RuntimeError``.
 
     Returns:
         A new instance of the class, whose fields are the entries of
@@ -3450,10 +3405,6 @@ def _from_tensordict_public(
         >>> type(Obs.from_tensordict(obs.to_tensordict()).a).__name__
         'Pose'
     """
-    if safe is None:
-        safe = True
-    else:
-        warn_deprecated("TensorClass.from_tensordict(safe=...)", removal="0.17")
     # The tensorclass ops rebuild their results with _from_tensordict: their
     # nested entries are already tensorclasses.
     if cls._tensorclass_fields and isinstance(tensordict, TensorDict):
@@ -3466,7 +3417,7 @@ def _from_tensordict_public(
             _set_tensorclass_entries(cls, tensordict, keys)
             if is_locked:
                 tensordict.lock_()
-    return cls._from_tensordict(tensordict, non_tensordict, safe, rebuild=False)
+    return cls._from_tensordict(tensordict, non_tensordict, rebuild=False)
 
 
 def _memmap_(
@@ -3503,12 +3454,7 @@ def _memmap_(
                     metadata[key] = value
                 else:
                     to_pickle[key] = value
-            from tensordict._utils_key_json import json_dumps
-
-            json_str = json_dumps(metadata)
-            # Ensure we write bytes to the binary file
-            if isinstance(json_str, str):
-                json_str = json_str.encode("utf-8")
+            json_str = json.dumps(metadata).encode("utf-8")
             # Serialize before opening any file, so that a value that cannot be
             # pickled leaves the files on disk as they were.
             pickled = pickle.dumps(to_pickle) if to_pickle else None
@@ -3692,7 +3638,7 @@ def _holds_loaded(td, loaded) -> bool:
             # a tuple is saved as a list, and NaN does not equal itself: compare
             # the JSON forms. Two values without one can't be told apart.
             or not any(has_json)
-            or (all(has_json) and json_dumps(old) == json_dumps(new))
+            or (all(has_json) and json.dumps(old) == json.dumps(new))
         )
     return set(loaded.keys()).issubset(td.keys()) and all(
         _holds_loaded(td._get_str(k, None), x) for k, x in loaded.items()
@@ -4827,13 +4773,16 @@ def _update(
     keys_to_update: Sequence[NestedKey] | None = None,
     non_blocking: bool = False,
     update_batch_size: bool = False,
-    ignore_lock: bool = False,
     is_leaf: Callable[[Type], bool] | None = None,
     **kwargs,
 ):
-    if ignore_lock and ignore_lock is not _UPDATE_IGNORE_LOCK_WARNED:
-        ignore_lock = _warn_update_ignore_lock()
     if kwargs:
+        if "ignore_lock" in kwargs:
+            # an argument before 0.17: do not write it as an entry
+            raise TypeError(
+                f"{type(self).__name__}.update() got an unexpected keyword "
+                "argument 'ignore_lock'"
+            )
         if input_dict_or_td is None:
             input_dict_or_td = kwargs
         elif isinstance(input_dict_or_td, dict):
@@ -4847,7 +4796,6 @@ def _update(
                 keys_to_update=keys_to_update,
                 non_blocking=non_blocking,
                 update_batch_size=update_batch_size,
-                ignore_lock=ignore_lock,
                 is_leaf=is_leaf,
             )
             input_dict_or_td = kwargs
@@ -4860,7 +4808,6 @@ def _update(
             type(self)._scalar_fields
             and not inplace
             and not update_batch_size
-            and not ignore_lock
             and not type(self)._nocast
             and not self._is_non_tensor
             and self._tensordict.batch_dims
@@ -4876,7 +4823,6 @@ def _update(
             type(self)._nocast
             and not inplace
             and not update_batch_size
-            and not ignore_lock
             and not self._is_non_tensor
             and self._tensordict.batch_dims
             and not self._tensordict.is_locked
@@ -4901,7 +4847,6 @@ def _update(
                 keys_to_update=keys_to_update,
                 non_blocking=non_blocking,
                 update_batch_size=update_batch_size,
-                ignore_lock=ignore_lock,
                 is_leaf=is_leaf,
             )
             _clear_none_entries(self, none_keys, keys_to_update)
@@ -4920,7 +4865,6 @@ def _update(
             keys_to_update=keys_to_update,
             non_blocking=non_blocking,
             update_batch_size=update_batch_size,
-            ignore_lock=ignore_lock,
             is_leaf=is_leaf,
         )
         # Drop the _non_tensordict values of the fields just written, as the
@@ -4964,7 +4908,6 @@ def _update(
         keys_to_update=keys_to_update,
         non_blocking=non_blocking,
         update_batch_size=update_batch_size,
-        ignore_lock=ignore_lock,
         is_leaf=is_leaf,
     )
     # We also need to remove things from non_tensordict
@@ -5103,7 +5046,6 @@ def _update_(
     return self
 
 
-@_update_at_aliases
 def _update_at_(
     self,
     input_dict_or_td: dict[str, CompatibleType] | T,
@@ -5200,8 +5142,7 @@ def _update_at_(
                         "storage, and a source that does not have the shape of "
                         "the index raises.",
                         FutureWarning,
-                        # the caller of the _update_at_aliases wrapper
-                        stacklevel=3,
+                        stacklevel=2,
                     )
                 return self
 
@@ -7727,11 +7668,8 @@ class NonTensorDataBase(TensorClass):
         keys_to_update: Sequence[NestedKey] | None = None,
         is_leaf: Callable[[Type], bool] | None = None,
         update_batch_size: bool = False,
-        ignore_lock: bool = False,
         **kwargs,
     ) -> T:
-        if ignore_lock and ignore_lock is not _UPDATE_IGNORE_LOCK_WARNED:
-            ignore_lock = _warn_update_ignore_lock()
         if kwargs:
             raise TypeError(
                 f"{type(self).__name__}.update() does not accept keyword-argument "
@@ -7747,7 +7685,6 @@ class NonTensorDataBase(TensorClass):
             keys_to_update=keys_to_update,
             is_leaf=is_leaf,
             update_batch_size=update_batch_size,
-            ignore_lock=ignore_lock,
         )
 
     def _update(
@@ -7760,7 +7697,6 @@ class NonTensorDataBase(TensorClass):
         break_on_memmap: bool | None = None,
         is_leaf: Callable[[Type], bool] | None = None,
         update_batch_size: bool = False,
-        ignore_lock: bool = False,
     ) -> T:
         if isinstance(input_dict_or_td, NonTensorDataBase):
             data = input_dict_or_td.data
@@ -7891,8 +7827,7 @@ class NonTensorDataBase(TensorClass):
             break_on_memmap=break_on_memmap,
         )
 
-    @_update_at_aliases
-    def update_at_(
+    def update_at_(  # ty: ignore[invalid-method-override]  # takes no keys_to_update
         self,
         input_dict_or_td: dict[str, CompatibleType] | TensorCollection,
         idx: IndexType,
@@ -9265,25 +9200,6 @@ class NonTensorStack(LazyStackedTensorDict):
     _stack_non_tensor = NonTensorData._stack_non_tensor
 
     @classmethod
-    @deprecated(
-        "NonTensorStack.from_nontensordata()",
-        removal="0.17",
-        replacement="NonTensorData.maybe_to_stack()",
-    )
-    def from_nontensordata(cls, non_tensor: NonTensorData):
-        """Expands a :class:`NonTensorData` into a stack of copies of it.
-
-        .. deprecated:: 0.15
-            This method will be removed in TensorDict 0.17. Use
-            :meth:`NonTensorData.maybe_to_stack` instead. It differs in
-            two ways: its elements share the data object of ``non_tensor``,
-            whereas this method copies it into every element; and when
-            ``non_tensor`` has an empty batch size, it returns ``non_tensor``
-            itself, whereas this method returns a copy.
-        """
-        return cls._from_nontensordata(non_tensor)
-
-    @classmethod
     def _from_nontensordata(cls, non_tensor: NonTensorData):
         data = non_tensor.data
         prev = NonTensorData(data=data, batch_size=[], device=non_tensor.device)
@@ -9450,12 +9366,7 @@ class NonTensorStack(LazyStackedTensorDict):
                     # Serialize before opening any file, so that data that cannot be
                     # pickled leaves the files on disk as they were.
                     pickled = pickle.dumps(data)
-                from tensordict._utils_key_json import json_dumps
-
-                json_str = json_dumps(jsondict, separators=(",", ":"))
-                # Ensure we write bytes to the binary file
-                if isinstance(json_str, str):
-                    json_str = json_str.encode("utf-8")
+                json_str = json.dumps(jsondict, separators=(",", ":")).encode("utf-8")
                 if pickled is not None:
                     with open(prefix / "pickle.pkl", "wb") as f:
                         f.write(pickled)
@@ -9588,11 +9499,8 @@ class NonTensorStack(LazyStackedTensorDict):
         keys_to_update: Sequence[NestedKey] | None = None,
         is_leaf: Callable[[Type], bool] | None = None,
         update_batch_size: bool = False,
-        ignore_lock: bool = False,
         **kwargs,
     ) -> T:
-        if ignore_lock and ignore_lock is not _UPDATE_IGNORE_LOCK_WARNED:
-            ignore_lock = _warn_update_ignore_lock()
         if kwargs:
             raise TypeError(
                 f"{type(self).__name__}.update() does not accept keyword-argument "
@@ -9607,7 +9515,6 @@ class NonTensorStack(LazyStackedTensorDict):
             keys_to_update=keys_to_update,
             is_leaf=is_leaf,
             update_batch_size=update_batch_size,
-            ignore_lock=ignore_lock,
         )
 
     # Override: the source is a NonTensorData or a NonTensorStack, not a mapping.
@@ -9645,7 +9552,6 @@ class NonTensorStack(LazyStackedTensorDict):
         non_blocking: bool = False,
         is_leaf: Callable[[Type], bool] | None = None,
         update_batch_size: bool = False,
-        ignore_lock: bool = False,
     ) -> T:
         if isinstance(input_dict_or_td, NonTensorData):
             # One NonTensorData per member, with the member's batch size: a
@@ -9704,7 +9610,6 @@ class NonTensorStack(LazyStackedTensorDict):
                     break_on_memmap=break_on_memmap,
                     is_leaf=is_leaf,
                     update_batch_size=update_batch_size,
-                    ignore_lock=ignore_lock,
                 )
             if memmap:
                 self._memmap_(
