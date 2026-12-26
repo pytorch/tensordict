@@ -12708,7 +12708,14 @@ print("done")
     @pytest.mark.parametrize("stack_dim", [0, 1])
     @pytest.mark.parametrize("route", ["index", "list", "cat", "repeat_interleave"])
     @pytest.mark.parametrize(
-        "other_pad,stack_pad", [([0, 1], [0, 0]), ([0, -1], [0, 0]), ([1, 0], [0, 1])]
+        "other_pad,stack_pad",
+        [
+            ([0, 1], [0, 0]),
+            ([0, -1], [0, 0]),
+            ([1, 0], [0, 1]),
+            ([0, 1], [1, -1]),
+            ([-1, 0], [-1, 0]),
+        ],
     )
     @pytest.mark.parametrize("form", ["function", "method"])
     def test_pad_inplace_lazy_stack_repeated_member(
@@ -12750,7 +12757,8 @@ print("done")
         assert out is td
         assert td.batch_size == ref.batch_size
         # The stack still holds the same objects at the repeated places
-        start = stack_pad[0]
+        members = members[max(0, -stack_pad[0]) : len(members) + min(0, stack_pad[1])]
+        start = max(0, stack_pad[0])
         kept = td.tensordicts[start : start + len(members)]
         assert all(a is b for a, b in zip(kept, members))
         dense = td.to_tensordict()
