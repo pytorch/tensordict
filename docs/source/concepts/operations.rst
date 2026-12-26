@@ -358,9 +358,7 @@ These methods follow neither of the two kinds:
   :meth:`~tensordict.TensorDict.share_memory_` have a trailing underscore,
   but they move each leaf to new storage: memory-mapped files, or shared
   memory. The ``data_ptr`` of each leaf changes, and the tensordict gets
-  locked (see :ref:`keys-locking`). For the same reason,
-  :meth:`~tensordict.TensorDict.pin_memory_` is deprecated: use
-  ``pin_memory(inplace=True)``.
+  locked (see :ref:`keys-locking`).
 - :meth:`~tensordict.TensorDict.lock_`, :meth:`~tensordict.TensorDict.unlock_`,
   :meth:`~tensordict.TensorDict.rename_key_`, :meth:`~tensordict.TensorDict.del_`,
   :meth:`~tensordict.TensorDict.auto_batch_size_`,

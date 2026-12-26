@@ -3,9 +3,6 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
-import pyvers
-from tensordict import _indexing
-from tensordict._deprecation import deprecated_attributes
 from tensordict._lazy import LazyStackedTensorDict
 from tensordict._td import TensorDict
 from tensordict.base import (
@@ -22,13 +19,6 @@ from tensordict.functional import (
 )
 from tensordict.memmap import MemoryMappedTensor
 from tensordict.utils import (
-    _cache_while_locked,
-    _erase_cache_first,
-    _infer_size_impl,
-    _int_generator,
-    _is_nested_key,
-    _is_seq_of_nested_key,
-    _lock_blocked,
     assert_allclose_td,
     expand_as_right,
     expand_right,
@@ -54,27 +44,3 @@ __all__ = [
     "pad",
     "pad_sequence",
 ]
-
-__getattr__ = deprecated_attributes(
-    __name__,
-    {
-        "cache": (_cache_while_locked, None),
-        "convert_ellipsis_to_idx": (_indexing.convert_ellipsis_to_idx, None),
-        "erase_cache": (_erase_cache_first, None),
-        "implement_for": (pyvers.implement_for, "pyvers.implement_for"),
-        "infer_size_impl": (_infer_size_impl, None),
-        "int_generator": (_int_generator, None),
-        "is_nested_key": (
-            _is_nested_key,
-            "isinstance(key, tensordict.NestedKey) (which rejects lists and "
-            "accepts nested tuples)",
-        ),
-        "is_seq_of_nested_key": (
-            _is_seq_of_nested_key,
-            "isinstance(key, tensordict.NestedKey) on each key (which rejects "
-            "lists and accepts nested tuples)",
-        ),
-        "lock_blocked": (_lock_blocked, None),
-    },
-    removal="0.17",
-)

@@ -51,15 +51,10 @@ _META_FIELDS = frozenset(
         "__field_defaults__",
         "_shadow",
         "_frozen",
-        "_autocast",
-        "_nocast",
-        "_tensor_only",
     }
 )
 
-_OPTIONS = ("shadow", "frozen", "autocast", "nocast", "tensor_only")
-# TensorClass options that TypedTensorDict accepts but ignores.
-_DEPRECATED_OPTIONS = ("autocast", "nocast", "tensor_only")
+_OPTIONS = ("shadow", "frozen")
 
 _TD_DIR: frozenset[str] | None = None
 
@@ -69,16 +64,6 @@ def _get_td_dir() -> frozenset[str]:
     if _TD_DIR is None:
         _TD_DIR = frozenset(dir(TensorDictBase))
     return _TD_DIR
-
-
-def _warn_deprecated_option(option: str) -> None:
-    """Warn that ``option`` has no effect, at the caller of the metaclass method."""
-    warnings.warn(
-        f"The TypedTensorDict option {option!r} has no effect and is deprecated. "
-        "It will be removed in TensorDict 0.17. TensorClass supports this option.",
-        DeprecationWarning,
-        stacklevel=3,
-    )
 
 
 def _is_not_required(tp: Any) -> bool:
@@ -490,27 +475,14 @@ class _TypedTensorDictMeta(type(TensorDictBase)):
         namespace: dict[str, Any],
         shadow: bool | None = None,
         frozen: bool | None = None,
-        autocast: bool | None = None,
-        nocast: bool | None = None,
-        tensor_only: bool | None = None,
         **kwargs: Any,
     ):
         cls = super().__new__(mcs, name, bases, namespace, **kwargs)
 
         # Inherit options from parent classes, override with explicit values
-        option_vals = {
-            "shadow": shadow,
-            "frozen": frozen,
-            "autocast": autocast,
-            "nocast": nocast,
-            "tensor_only": tensor_only,
-        }
-        for opt, val in option_vals.items():
+        for opt, val in {"shadow": shadow, "frozen": frozen}.items():
             if val is None:
                 val = getattr(cls, f"_{opt}", False)
-            elif opt in _DEPRECATED_OPTIONS and not name.startswith("TypedTensorDict_"):
-                # __getitem__ warns for the options of the classes it creates
-                _warn_deprecated_option(opt)
             setattr(cls, f"_{opt}", bool(val))
 
         if name == "TypedTensorDict":
@@ -578,8 +550,6 @@ class _TypedTensorDictMeta(type(TensorDictBase)):
                     f"Unknown TypedTensorDict option: {opt!r}. "
                     f"Valid options: {', '.join(_OPTIONS)}"
                 )
-            if opt in _DEPRECATED_OPTIONS:
-                _warn_deprecated_option(opt)
         suffix = "_".join(item)
         return _TypedTensorDictMeta(
             f"TypedTensorDict_{suffix}",
@@ -676,10 +646,6 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
       ``device`` also hides the batch size or the device, and breaks
       :func:`torch.stack`.
     - ``frozen``: the constructor locks the instance.
-
-    The ``autocast``, ``nocast`` and ``tensor_only`` options of
-    :class:`~tensordict.TensorClass` are accepted, have no effect, and warn.
-    They are deprecated and will be removed in TensorDict 0.17.
 
     Examples:
         >>> import torch

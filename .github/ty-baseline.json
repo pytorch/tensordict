@@ -25,7 +25,7 @@
  "tensordict/_base/device.py": {
   "invalid-argument-type": 2,
   "invalid-assignment": 1,
-  "invalid-type-form": 27,
+  "invalid-type-form": 26,
   "missing-argument": 3,
   "no-matching-overload": 2,
   "unresolved-attribute": 43
@@ -99,7 +99,7 @@
   "invalid-parameter-default": 6,
   "invalid-property-type-override": 6,
   "invalid-return-type": 37,
-  "invalid-type-form": 5,
+  "invalid-type-form": 3,
   "no-matching-overload": 2,
   "not-iterable": 2,
   "not-subscriptable": 1,
@@ -182,7 +182,7 @@
   "call-non-callable": 4,
   "import-not-found": 2,
   "invalid-argument-type": 70,
-  "invalid-assignment": 16,
+  "invalid-assignment": 15,
   "invalid-method-override": 21,
   "invalid-parameter-default": 18,
   "invalid-return-type": 25,
@@ -317,7 +317,6 @@
  "tensordict/store/_lazy.py": {
   "invalid-argument-type": 17,
   "invalid-method-override": 36,
-  "invalid-return-type": 2,
   "not-iterable": 1,
   "too-many-positional-arguments": 2,
   "unresolved-attribute": 4
@@ -326,7 +325,7 @@
   "invalid-argument-type": 7,
   "invalid-assignment": 2,
   "invalid-method-override": 17,
-  "invalid-return-type": 2,
+  "invalid-return-type": 1,
   "not-iterable": 1,
   "possibly-missing-submodule": 1,
   "unresolved-attribute": 7
@@ -342,7 +341,7 @@
  "tensordict/tensorclass.py": {
   "import-not-found": 1,
   "invalid-argument-type": 29,
-  "invalid-assignment": 7,
+  "invalid-assignment": 4,
   "invalid-declaration": 1,
   "invalid-method-override": 8,
   "invalid-parameter-default": 1,

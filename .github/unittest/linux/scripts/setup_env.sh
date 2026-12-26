@@ -143,7 +143,7 @@ if ${pip_only}; then
     pip install numpy cloudpickle pytest pytest-benchmark pytest-instafail \
         pytest-rerunfailures pytest-timeout pytest-xdist redis mypy
     # Optional test dependencies, which may have no wheels for this Python yet
-    optional_pkgs=(h5py orjson safetensors "zarr>=3.1.1")
+    optional_pkgs=(h5py safetensors "zarr>=3.1.1")
     # mosaicml-streaming needs Brotli and zstd, which have no free-threaded
     # builds yet (google/brotli#1241): importing them switches the GIL on, and
     # the tests after them would run with the GIL. Install it on free-threaded

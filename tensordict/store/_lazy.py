@@ -20,7 +20,7 @@ from typing import Any, Callable, Sequence, Type
 
 import torch
 from tensordict._base.unsupported import _StoreUnsupported
-from tensordict._deprecation import deprecated, deprecation_message, warn_deprecated
+from tensordict._deprecation import deprecation_message
 from tensordict._indexing import _as_tuple, _getitem_batch_size, convert_ellipsis_to_idx
 from tensordict._td import (
     _TensorDictKeysView,
@@ -538,15 +538,6 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
             d[parts[-1]] = tensor
         return TensorDict(source, batch_size=self._batch_size, device=self._device)
 
-    # Override: deprecated alias of to_tensordict(), removed in 0.17.
-    @deprecated(
-        "LazyStackedTensorDictStore[i].to_local()",
-        removal="0.17",
-        replacement="to_tensordict()",
-    )
-    def to_local(self) -> TensorDict:
-        return self.to_tensordict()
-
     # Override: a TensorDict skeleton, built from the stored keys without reading data.
     _empty = _empty_from_key_registry
 
@@ -580,8 +571,8 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
     def _chunk(self, chunks, dim):
         return self.to_tensordict()._chunk(chunks, dim)
 
-    # Override: works on an in-memory copy, also with inplace=True, which
-    # raises in 0.17 as on the parent store.
+    # Override: works on an in-memory copy. inplace=True raises, as on the
+    # parent store.
     @_as_context_manager()
     def flatten_keys(self, separator=KEY_SEPARATOR, inplace=False, is_leaf=None):
         """Returns a local copy of the element whose nested keys are joined by ``separator``.
@@ -591,10 +582,8 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
         Args:
             separator (str, optional): the string that joins the parts of a
                 nested key. Defaults to ``"."``.
-            inplace (bool, optional): ignored; a new tensordict is always returned.
-                ``True`` is deprecated and will be removed in TensorDict 0.17:
-                it will then raise a ``ValueError``, as it already does on the
-                parent store. Defaults to ``False``.
+            inplace (bool, optional): must be ``False``; ``True`` raises a
+                ``ValueError``. Defaults to ``False``.
             is_leaf (Callable, optional): see
                 :meth:`~tensordict.TensorDictBase.flatten_keys`. Defaults to
                 ``None``.
@@ -602,11 +591,8 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
         See :meth:`~tensordict.TensorDictBase.flatten_keys`.
         """
         if inplace:
-            warn_deprecated(
-                "LazyStackedTensorDictStore[i].flatten_keys(inplace=True)",
-                removal="0.17",
-                replacement="flatten_keys()",
-                stacklevel=3,
+            raise ValueError(
+                f"Cannot call flatten_keys in_place with a {type(self).__name__}."
             )
         return self.to_tensordict().flatten_keys(separator=separator, is_leaf=is_leaf)
 
@@ -614,11 +600,8 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
     @_as_context_manager()
     def unflatten_keys(self, separator=KEY_SEPARATOR, inplace=False):
         if inplace:
-            warn_deprecated(
-                "LazyStackedTensorDictStore[i].unflatten_keys(inplace=True)",
-                removal="0.17",
-                replacement="unflatten_keys()",
-                stacklevel=3,
+            raise ValueError(
+                f"Cannot call unflatten_keys in_place with a {type(self).__name__}."
             )
         return self.to_tensordict().unflatten_keys(separator=separator)
 
@@ -2078,23 +2061,6 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
     def _lock_sub_tensordicts(self):
         return []
 
-    # ---- Materialization ----
-
-    # Override: deprecated alias of to_tensordict(), removed in 0.17.
-    @deprecated(
-        "LazyStackedTensorDictStore.to_local()",
-        removal="0.17",
-        replacement="to_tensordict()",
-    )
-    def to_local(self) -> TensorDict:
-        """Returns a local copy of the data of the store.
-
-        .. deprecated:: 0.15
-            This method will be removed in TensorDict 0.17. Use
-            :meth:`to_tensordict` instead.
-        """
-        return self.to_tensordict()
-
     # ---- Construction ----
 
     @classmethod
@@ -2405,7 +2371,6 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
         keys_to_update: list[NestedKey] | None,
         is_leaf: Callable[[Type], bool],
         update_batch_size: bool,
-        ignore_lock: bool,
     ) -> Self:
         # TensorDictBase._update_entries reads each sub-tensordict of self
         # that the input writes into, and a sub-tensordict with a leaf whose
@@ -2421,10 +2386,9 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
                 keys_to_update=keys_to_update,
                 is_leaf=is_leaf,
                 update_batch_size=update_batch_size,
-                ignore_lock=ignore_lock,
             )
         except _HeterogeneousKeyError:
-            if is_leaf is not _is_leaf_nontensor or update_batch_size or ignore_lock:
+            if is_leaf is not _is_leaf_nontensor or update_batch_size:
                 raise
         if keys_to_update is not None:
             keys_to_update = [_unravel_key_to_tuple(key) for key in keys_to_update]

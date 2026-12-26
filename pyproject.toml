@@ -119,8 +119,6 @@ dependencies = [
     "torch>=2.11.0a0",
     "numpy",
     "cloudpickle",
-    # only for tensordict's deprecated implement_for aliases
-    "pyvers (>=0.2.0,<0.3.0)",
     # typedtensordict.py imports NotRequired from it on Python 3.10
     'typing_extensions>=4.0 ; python_version < "3.11"',
 ]

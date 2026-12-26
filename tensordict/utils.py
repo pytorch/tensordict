@@ -41,14 +41,9 @@ from typing import (
 )
 
 import numpy as np
-import pyvers
 import torch
-from tensordict import _indexing, _utils_key_json
-from tensordict._deprecation import (
-    deprecated_attributes,
-    deprecation_message,
-    warn_deprecated,
-)
+from tensordict import _indexing
+from tensordict._deprecation import deprecation_message
 from tensordict._indexing import _getitem_batch_size  # noqa: F401
 from tensordict._nestedkey import NestedKey
 from torch import _check, Tensor
@@ -124,8 +119,8 @@ __all__ = [
 # before Dynamo makes every later torch.compile call raise (#3231). There,
 # tensordict must import Dynamo itself.
 def _can_defer_dynamo() -> bool:
-    # Not pyvers, which takes a pre-release of 2.16 for 2.16. Vendors ship
-    # pre-releases that were built before the fix.
+    # A pre-release of 2.16 counts as older: vendors ship pre-releases that
+    # were built before the fix.
     return torch.__version__ >= "2.16"
 
 
@@ -279,11 +274,6 @@ def _copy(self: list[int]) -> list[int]:
     return list(self)
 
 
-# The deprecated tensordict.utils.prod, which, unlike math.prod, takes no start.
-def _prod(sequence):
-    return math.prod(sequence)
-
-
 def expand_as_right(
     tensor: torch.Tensor | TensorDictBase,
     dest: torch.Tensor | TensorDictBase,
@@ -428,25 +418,6 @@ _NUMPY_TO_TORCH_DTYPE_DICT = _populate_np_dtypes()
 _TORCH_TO_NUMPY_DTYPE_DICT = {
     value: key for key, value in _NUMPY_TO_TORCH_DTYPE_DICT.items()
 }
-
-
-def _is_nested_key(key: NestedKey) -> bool:
-    """Returns True if key is a NestedKey."""
-    if isinstance(key, str):
-        return True
-    if key and isinstance(key, (list, tuple)):
-        return all(isinstance(subkey, str) for subkey in key)
-    return False
-
-
-def _is_seq_of_nested_key(seq: Sequence[NestedKey]) -> bool:
-    """Returns True if seq is a Sequence[NestedKey]."""
-    if seq and isinstance(seq, Sequence):
-        return all(_is_nested_key(k) for k in seq)
-    elif isinstance(seq, Sequence):
-        # we allow empty inputs
-        return True
-    return False
 
 
 def _shape(tensor: Tensor, nested_shape=False) -> torch.Size:
@@ -1263,51 +1234,11 @@ def _lock_blocked(func):
 
     @wraps(func)
     def new_func(self, *args, **kwargs):
-        if (
-            not kwargs.get("ignore_lock", False)
-            and self.is_locked
-            and not kwargs.get("inplace")
-        ):
+        if self.is_locked and not kwargs.get("inplace"):
             raise RuntimeError(_LOCK_ERROR)
         return func(self, *args, **kwargs)
 
     return new_func
-
-
-class _UpdateIgnoreLockWarned:
-    """The type of :data:`_UPDATE_IGNORE_LOCK_WARNED`."""
-
-    __slots__ = ()
-
-    def __bool__(self) -> bool:
-        return True
-
-    def __repr__(self) -> str:
-        return "_UPDATE_IGNORE_LOCK_WARNED"
-
-
-# A truthy ``ignore_lock`` value. A public ``update`` method that warns about
-# ``ignore_lock=True`` passes it down instead of ``True``, so that the nested
-# ``update`` calls behave the same but do not warn again.
-_UPDATE_IGNORE_LOCK_WARNED = _UpdateIgnoreLockWarned()
-
-
-def _warn_update_ignore_lock(stacklevel: int = 2) -> _UpdateIgnoreLockWarned:
-    """Warns that ``update(ignore_lock=True)`` is deprecated.
-
-    Call it from a public ``update`` method only when ``ignore_lock`` is truthy
-    and is not :data:`_UPDATE_IGNORE_LOCK_WARNED`, and pass the returned value
-    down as ``ignore_lock``. ``stacklevel`` counts as in :func:`warnings.warn`
-    from that ``update`` method: ``2`` points to its caller, ``3`` to the
-    caller of a decorated ``update``.
-    """
-    warn_deprecated(
-        "update(ignore_lock=True)",
-        removal="0.17",
-        replacement="'with td.unlock_(): td.update(...)'",
-        stacklevel=stacklevel + 1,
-    )
-    return _UPDATE_IGNORE_LOCK_WARNED
 
 
 def _strong_ref(obj):
@@ -4082,25 +4013,6 @@ def _pass_through_cls(cls: type):
     return out
 
 
-class _KeyDependentDefaultDict(collections.defaultdict):
-    """A key-dependent default dict.
-
-    Examples:
-        >>> my_dict = _KeyDependentDefaultDict(lambda key: "foo_" + key)
-        >>> print(my_dict["bar"])
-        foo_bar
-    """
-
-    def __init__(self, fun):
-        self.fun = fun
-        super().__init__()
-
-    def __missing__(self, key):
-        value = self.fun(key)
-        self[key] = value
-        return value
-
-
 def _is_namedtuple(obj):
     """Check if obj is a namedtuple."""
     return isinstance(obj, tuple) and hasattr(obj, "_fields")
@@ -4367,13 +4279,6 @@ def unravel_key(key):
     return result[0] if len(result) == 1 else tuple(result)
 
 
-def _unravel_keys(*keys):
-    """Unravels a sequence of keys."""
-    if len(keys) == 1:
-        return unravel_key(keys[0])
-    return tuple(unravel_key(key) for key in keys)
-
-
 def unravel_key_list(keys):
     """Unravels every key of a list, as :func:`~tensordict.unravel_key` does.
 
@@ -4442,13 +4347,6 @@ def _prefix_last_key(key, prefix):
     if len(key) == 1:
         return (_prefix_last_key(key[0], prefix),)
     return key[:-1] + (_prefix_last_key(key[-1], prefix),)
-
-
-_NESTED_TENSOR_ERR = (
-    "The PyTorch version isn't compatible with "
-    "nested tensors. Please upgrade to a more recent "
-    "version."
-)
 
 
 def _lock_warn():
@@ -5542,9 +5440,6 @@ def _create_segments_from_list(
     return splits
 
 
-from tensordict._utils_key_json import _json_dumps  # noqa: F401
-
-
 class LinkedList(list):
     """A list of the values of a non-tensor entry that writes item assignments back to the tensordict.
 
@@ -5686,45 +5581,4 @@ torch.utils._pytree.register_pytree_node(
     torch.utils._pytree._list_unflatten,
     serialized_type_name="tensordict.utils.LinkedList",
     flatten_with_keys_fn=torch.utils._pytree._list_flatten_with_keys,
-)
-
-
-__getattr__ = deprecated_attributes(
-    __name__,
-    {
-        "BufferLegacy": (_BufferLegacy, None),
-        "KeyDependentDefaultDict": (_KeyDependentDefaultDict, None),
-        "NESTED_TENSOR_ERR": (_NESTED_TENSOR_ERR, None),
-        "NUMPY_TO_TORCH_DTYPE_DICT": (_NUMPY_TO_TORCH_DTYPE_DICT, None),
-        "TORCH_TO_NUMPY_DTYPE_DICT": (_TORCH_TO_NUMPY_DTYPE_DICT, None),
-        "cache": (_cache_while_locked, None),
-        "convert_ellipsis_to_idx": (_indexing.convert_ellipsis_to_idx, None),
-        "erase_cache": (_erase_cache_first, None),
-        "get_json_backend": (_utils_key_json.get_json_backend, None),
-        # tensordict depends on pyvers only for this alias and for the
-        # implement_for aliases of tensordict and tensordict.tensordict: drop
-        # pyvers from pyproject.toml with them.
-        "implement_for": (pyvers.implement_for, "pyvers.implement_for"),
-        "infer_size_impl": (_infer_size_impl, None),
-        "int_generator": (_int_generator, None),
-        "is_nested_key": (
-            _is_nested_key,
-            "isinstance(key, tensordict.NestedKey) (which rejects lists and "
-            "accepts nested tuples)",
-        ),
-        "is_namedtuple": (_is_namedtuple, None),
-        "is_namedtuple_class": (_is_namedtuple_class, None),
-        "is_seq_of_nested_key": (
-            _is_seq_of_nested_key,
-            "isinstance(key, tensordict.NestedKey) on each key (which rejects "
-            "lists and accepts nested tuples)",
-        ),
-        "json_dumps": (_utils_key_json.json_dumps, "json.dumps or orjson.dumps"),
-        "lock_blocked": (_lock_blocked, None),
-        "prod": (_prod, "math.prod"),
-        "set_json_backend": (_utils_key_json.set_json_backend, None),
-        "strtobool": (_strtobool, None),
-        "unravel_keys": (_unravel_keys, "unravel_key or unravel_key_list"),
-    },
-    removal="0.17",
 )

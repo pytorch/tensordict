@@ -761,8 +761,6 @@ Their pages name the replacement and the release that removes them.
     :toctree: generated/
     :template: method.rst
 
-    TensorDictBase.load_
-    TensorDictBase.pin_memory_
     TensorDictBase.qint8
     TensorDictBase.qint32
     TensorDictBase.quint8

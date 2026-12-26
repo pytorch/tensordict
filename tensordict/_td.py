@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import weakref
 from collections import defaultdict, UserDict
@@ -1755,7 +1756,6 @@ class TensorDict(TensorDictBase):
                     keys_to_update=None,
                     is_leaf=_is_leaf_nontensor,
                     update_batch_size=False,
-                    ignore_lock=False,
                 )
                 pending = None
             if kind == 1:
@@ -1774,7 +1774,6 @@ class TensorDict(TensorDictBase):
                     keys_to_update=None,
                     is_leaf=_is_leaf_nontensor,
                     update_batch_size=False,
-                    ignore_lock=False,
                 )
         if pending:
             self._update_entries(
@@ -1785,7 +1784,6 @@ class TensorDict(TensorDictBase):
                 keys_to_update=None,
                 is_leaf=_is_leaf_nontensor,
                 update_batch_size=False,
-                ignore_lock=False,
             )
 
     # Override: dense fast path.
@@ -1884,7 +1882,6 @@ class TensorDict(TensorDictBase):
                         value,
                         inplace=True,
                         non_blocking=non_blocking,
-                        ignore_lock=ignore_lock,
                     )
                 else:
                     if dest is not value:
@@ -4087,7 +4084,6 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
         keys_to_update: list[NestedKey] | None,
         is_leaf: Callable[[Type], bool],
         update_batch_size: bool,
-        ignore_lock: bool,
     ) -> _SubTensorDict:
         if getattr(self._source, "_has_exclusive_keys", False):
             raise RuntimeError(
@@ -4146,7 +4142,6 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
                             non_blocking=non_blocking,
                             is_leaf=is_leaf,
                             update_batch_size=update_batch_size,
-                            ignore_lock=ignore_lock,
                         )
                         continue
                     elif isinstance(value, dict) or _is_tensor_collection(type(value)):
@@ -4159,7 +4154,6 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
                             keys_to_update=sub_keys_to_update,
                             non_blocking=non_blocking,
                             update_batch_size=update_batch_size,
-                            ignore_lock=ignore_lock,
                         )
                         continue
                     raise ValueError(
@@ -4223,8 +4217,7 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
     ) -> _SubTensorDict:
         """Writes the leaves of ``input_dict`` into the source at ``idx``, an index of the source.
 
-        ``update_at_(input_dict, idx, discard_idx_attr=True)`` calls it, and
-        :meth:`_update_` with the index of the view.
+        :meth:`_update_` calls it with the index of the view.
         """
         if keys_to_update is not None:
             if len(keys_to_update) == 0:
@@ -4389,18 +4382,14 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
                 if not prefix.exists():
                     os.makedirs(prefix, exist_ok=True)
                 with open(prefix / "meta.json", "wb") as f:
-                    from tensordict._utils_key_json import json_dumps
-
-                    metadata_json = json_dumps(
+                    metadata_json = json.dumps(
                         {
                             "_type": str(type(self)),
                             **_format_metadata(type(self)),
                             "index": _index_to_str(self.idx),
                         }
                     )
-                    if isinstance(metadata_json, str):
-                        metadata_json = metadata_json.encode("utf-8")
-                    f.write(metadata_json)
+                    f.write(metadata_json.encode("utf-8"))
 
             if executor is None:
                 save_metadata()
