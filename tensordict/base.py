@@ -105,6 +105,7 @@ from tensordict.utils import (
     _lock_blocked,
     _LOCK_ERROR,
     _lock_warn,
+    _make_cache_key,
     _maybe_correct_neg_dim,
     _mismatch_keys,
     _pass_modes_to_pool,
@@ -1727,9 +1728,13 @@ def _holds_packed(td: Any, keys: Sequence[NestedKey] | None = None) -> bool:
         return any([_selects_packed(td, _unravel_key_to_tuple(key)) for key in keys])
     cls = type(td)
     is_dict = False
-    if cls is _TENSORDICT_TYPE:
-        values = td._tensordict.values()
-    elif isinstance(td, dict):
+    if cls is _TENSORDICT_TYPE or cls is _LAZY_STACK_TYPE:
+        if not is_dynamo_compiling() and td._is_locked:
+            return _holds_packed_locked(td)
+        if cls is _TENSORDICT_TYPE:
+            return _values_hold_packed(td._tensordict.values(), False)
+        return _values_hold_packed(td.tensordicts, False)
+    if isinstance(td, dict):
         is_dict = True
         values = td.values()
     elif not _is_tensor_collection(cls):
@@ -1739,8 +1744,8 @@ def _holds_packed(td: Any, keys: Sequence[NestedKey] | None = None) -> bool:
         is_dict = True
         values = td.values()
     else:
-        td = _unwrap(td)
-        if type(td) is _TENSORDICT_TYPE:
+        td = _unwrap_params(td)
+        if type(td) is _TENSORDICT_TYPE or type(td) is _LAZY_STACK_TYPE:
             return _holds_packed(td)
         if _is_packed(type(td)):
             return True
@@ -1751,18 +1756,60 @@ def _holds_packed(td: Any, keys: Sequence[NestedKey] | None = None) -> bool:
             if td._reads_return_copies:
                 return False
             values = td.values()
+    return _values_hold_packed(values, is_dict)
+
+
+def _holds_packed_locked(td: TensorDictBase) -> bool:
+    """``td._holds_packed_while_locked()``, read straight from the lock cache of ``td`` once it holds the answer."""
+    cache = td._cache
+    if cache is not None:
+        held = cache.get("_holds_packed_while_locked")
+        if held is not None:
+            out = held.get(_NO_ARGUMENTS)
+            if out is not None:
+                return out
+    return td._holds_packed_while_locked()
+
+
+# the key of a call without arguments in a lock cache
+_NO_ARGUMENTS = _make_cache_key((), {})
+
+
+def _values_hold_packed(values: Iterable[Any], is_dict: bool) -> bool:
+    """Whether one of ``values``, the entries of a tensordict or a dict, is or holds a :class:`~tensordict.Packed` entry.
+
+    The loop of :func:`_holds_packed`. It calls no function for a tensor, nor for
+    a TensorDict that holds only tensors, nor for a lazy stack: in a process with an
+    entry, each pointwise method on an ordinary tensordict walks its whole tree.
+    """
     for value in values:
         cls = type(value)
         if cls is Tensor:
             continue
-        if cls is not _TENSORDICT_TYPE and cls is not dict:
+        if cls is _TENSORDICT_TYPE:
+            entries = value._tensordict.values()
+            for entry in entries:
+                if type(entry) is not Tensor:
+                    break
+            else:
+                continue
+            if _values_hold_packed(entries, False):
+                return True
+            continue
+        if cls is _LAZY_STACK_TYPE:
+            if _values_hold_packed(value.tensordicts, False):
+                return True
+            continue
+        if cls is not dict:
             if isinstance(value, Tensor):
                 continue
             if not is_dict:
                 # what a tensorclass holds, without the calls of _unwrap
                 inner = getattr(value, "_tensordict", None)
-                if type(inner) is _TENSORDICT_TYPE:
-                    value = inner
+                if inner is not None and type(inner) is _TENSORDICT_TYPE:
+                    if _values_hold_packed(inner._tensordict.values(), False):
+                        return True
+                    continue
         if _holds_packed(value):
             return True
     return False
@@ -6950,6 +6997,18 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
     _register_cache: Callable[[], None]
     # A set of weakrefs to the views over self that hold a lock cache, once one did
     _cache_views: Any = None
+
+    @_cache_while_locked
+    def _holds_packed_while_locked(self) -> bool:
+        """Whether this locked TensorDict or lazy stack holds a :class:`~tensordict.Packed` entry, which its lock cache keeps.
+
+        ``_holds_packed`` asks it: otherwise, once the process has an entry, each
+        pointwise method on a locked tree, as in a training loop, walks the whole
+        tree. The lock keeps the tree as it is, and ``unlock_()`` erases the cache.
+        """
+        if type(self) is _TENSORDICT_TYPE:
+            return _values_hold_packed(self._tensordict.values(), False)
+        return _values_hold_packed(self.tensordicts, False)
 
     def _erase_cache(self):
         self._cache = None

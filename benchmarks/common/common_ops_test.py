@@ -10,6 +10,7 @@ import itertools
 import pickle
 
 import pytest
+import tensordict.base as td_base
 import torch
 from tensordict import (
     is_non_tensor,
@@ -1506,7 +1507,10 @@ class _Crystal(TensorClass):
 @pytest.mark.parametrize(
     "op", ["stack", "index", "unbind", "per_row", "segment_reduce"]
 )
-def test_packed(benchmark, op):
+def test_packed(benchmark, op, monkeypatch):
+    # The first entry of a process turns on the checks for Packed entries in every
+    # tensordict: the benchmarks after this one run without them, as on main
+    monkeypatch.setattr(td_base, "_PACKED", td_base._PACKED)
     samples = [
         _Crystal(
             Packed(_Atoms(torch.randn(n, 3), torch.rand(n), batch_size=[n])),
