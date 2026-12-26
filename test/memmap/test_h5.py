@@ -7023,3 +7023,23 @@ def test_nontensor_from_tensordict_keeps_entry_on_disk(tmp_path):
 if __name__ == "__main__":
     args, unknown = argparse.ArgumentParser().parse_known_args()
     pytest.main([__file__, "--capture", "no", "--exitfirst"] + unknown)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_params_load_writes_through_to_file(tmp_path, nested):
+    file = PersistentTensorDict.from_dict(
+        TensorDict(w=torch.zeros(2)), filename=tmp_path / "weights.h5"
+    )
+    try:
+        params = TensorDictParams(
+            TensorDict(x=torch.zeros(1), sub=file) if nested else file
+        )
+        source = TensorDict(w=torch.ones(2))
+        if nested:
+            source = TensorDict(x=torch.ones(1), sub=source)
+        params.load_state_dict(source.state_dict())
+        torch.testing.assert_close(file["w"], torch.ones(2))
+        if nested:
+            torch.testing.assert_close(params["x"], source["x"])
+    finally:
+        file.close()

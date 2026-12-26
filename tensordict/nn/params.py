@@ -384,6 +384,17 @@ def _write_back_data(param_td, data, name):
         param_td._write_back(*data._items_list(True, True), name)
 
 
+def _write_back_checkpoint(dest, data):
+    # A dense parent can contain both live parameter views and copies from
+    # a file. Only the latter need to be written back after loading.
+    if isinstance(dest, PersistentTensorDict):
+        dest._write_back(*data._items_list(True, True), "load_state_dict")
+    elif isinstance(dest, TensorDict):
+        for key, child in dest.items():
+            if isinstance(child, (TensorDict, PersistentTensorDict)):
+                _write_back_checkpoint(child, data.get(key))
+
+
 def _data_and_non_tensor(value):
     return value if is_non_tensor(value) else value.data
 
@@ -1882,6 +1893,7 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
             cast(TensorDictBase, data).load_state_dict(
                 state_dict, strict=strict, from_flatten=from_flatten
             )
+            _write_back_checkpoint(self._param_td, data)
             return self
 
         state_dict_tensors = {}
@@ -1900,9 +1912,11 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         if assign:
             self._assign_state_dict(state_dict, strict, from_flatten)
             return self
-        self.data.load_state_dict(
+        data = self.data
+        data.load_state_dict(
             state_dict, strict=strict, assign=assign, from_flatten=from_flatten
         )
+        _write_back_checkpoint(self._param_td, data)
         return self
 
     def _assign_state_dict(self, state_dict, strict, from_flatten):
