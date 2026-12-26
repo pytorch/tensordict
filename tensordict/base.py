@@ -1728,18 +1728,20 @@ def _holds_packed(td: Any, keys: Sequence[NestedKey] | None = None) -> bool:
         return any([_selects_packed(td, _unravel_key_to_tuple(key)) for key in keys])
     cls = type(td)
     if cls is _TENSORDICT_TYPE or cls is dict:
-        values = td._tensordict.values() if cls is _TENSORDICT_TYPE else td.values()
-        # tensors only, the most common case, without a call
+        if cls is dict:
+            values = td.values()
+        elif not is_dynamo_compiling() and td._is_locked:
+            # the answer in the lock cache, without a walk over the leaves
+            return _holds_packed_locked(td)
+        else:
+            values = td._tensordict.values()
+        # tensors only, the most common case, without another call
         for value in values:
             if type(value) is not Tensor:
                 break
         else:
             return False
-        if cls is dict:
-            return _values_hold_packed(values, True)
-        if not is_dynamo_compiling() and td._is_locked:
-            return _holds_packed_locked(td)
-        return _values_hold_packed(values, False)
+        return _values_hold_packed(values, cls is dict)
     if cls is _LAZY_STACK_TYPE:
         if not is_dynamo_compiling() and td._is_locked:
             return _holds_packed_locked(td)
@@ -1987,22 +1989,17 @@ def _check_packed_write(
             if rows is not None and not _may_misfit(rows, own_keys):
                 return value
         holds = _holds_packed(value, keys)
-    elif (cls := type(value)) is _TENSORDICT_TYPE or cls is dict:
+    elif (cls := type(value)) is _TENSORDICT_TYPE and value._is_locked:
         # the most common values: what _holds_packed does, without its calls
-        values = (
-            value._tensordict.values() if cls is _TENSORDICT_TYPE else value.values()
-        )
+        holds = _holds_packed_locked(value)
+    elif cls is _TENSORDICT_TYPE or cls is dict:
+        values = value.values() if cls is dict else value._tensordict.values()
         for entry in values:
             if type(entry) is not Tensor:
                 break
         else:
             return value
-        if cls is dict:
-            holds = _values_hold_packed(values, True)
-        elif value._is_locked:
-            holds = _holds_packed_locked(value)
-        else:
-            holds = _values_hold_packed(values, False)
+        holds = _values_hold_packed(values, cls is dict)
     else:
         holds = _holds_packed(value)
     if holds:
