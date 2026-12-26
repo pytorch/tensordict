@@ -3613,6 +3613,21 @@ def _load_json_types(prefix: Path) -> dict | None:
     return types
 
 
+def _holds_only(prefix: Path, fields: set[str], **kwargs) -> bool:
+    """Whether ``prefix`` holds the save of a tensordict that has no other entries than ``fields``."""
+    path = prefix / "meta.json"
+    if not path.exists():
+        return False
+    with path.open("rb") as f:
+        metadata = json.loads(f.read())
+    if metadata.get("_type") == str(TensorDict):
+        keys = [key for key, value in metadata.items() if isinstance(value, dict)]
+    else:
+        # such as a lazy stack, or a view that tensordict < 0.5 saved
+        keys = TensorDict.load_memmap(prefix, device="meta", **kwargs).keys()
+    return fields.issuperset(keys)
+
+
 def _load_pickle_file(path, *, allow_pickle: bool | None):
     # None, the default, rejects pickle as False does since TensorDict 0.16
     if allow_pickle is None or allow_pickle is False:
@@ -3698,9 +3713,20 @@ def _load_memmap(
         # redefined under the same name (e.g. in a notebook) also matches.
         tc_out = out if str(type(out)) == str(cls) else None
         out = tc_out._tensordict if tc_out is not None else None
-    if (prefix / "_tensordict").exists():
+    path = prefix / "_tensordict"
+    has_folder = path.exists()
+    if has_folder and issubclass(cls, NonTensorDataBase):
+        # Left by an older save of a tensorclass here, unless tensordict < 0.5
+        # saved the entry: its folder holds the fields that are tensors, if any.
+        has_folder = _holds_only(
+            path,
+            cls.__expected_keys__ - non_tensordict.keys(),
+            robust_key=robust_key,
+            allow_pickle=allow_pickle,
+        )
+    if has_folder:
         td = TensorDict.load_memmap(
-            prefix / "_tensordict",
+            path,
             **kwargs,
             non_blocking=False,
             out=out,

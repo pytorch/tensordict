@@ -11,6 +11,7 @@ import faulthandler
 import importlib.util
 import io
 import itertools
+import json
 import math
 import operator
 import os
@@ -133,6 +134,15 @@ pytestmark = [
 ]
 
 mp_ctx = "spawn"
+
+
+class _Data(TensorClass):
+    data: Any
+
+
+@tensorclass
+class _NonTensorDataWithExtra(NonTensorData):
+    extra: Any = None
 
 
 class TestNonTensorData:
@@ -3219,6 +3229,80 @@ class TestNonTensorData:
         assert not pickle_path.exists()
         loaded = TensorDict.load_memmap(tmp_path, allow_pickle=False)
         assert loaded.tolist() == ["a", "b"]
+
+    @pytest.mark.parametrize("old", ["tensor", "string", "stack"])
+    @pytest.mark.parametrize("batch_size", [2, 3])
+    @pytest.mark.parametrize("cls", [NonTensorData, MetaData])
+    def test_memmap_over_tensorclass(self, tmp_path, old, batch_size, cls):
+        # #4205: the folder of the older tensorclass was loaded into the value
+        # that replaced it, which raised, or gave its tensor instead of None
+        if old == "stack":
+            rows = [_Data(data=torch.ones(()), batch_size=[]) for _ in range(2)]
+            old = lazy_stack(rows)
+        else:
+            data = torch.ones(2) if old == "tensor" else "old"
+            old = _Data(data=data, batch_size=[2])
+        for i, value in enumerate(("text", None, {1})):
+            path = tmp_path / str(i)
+            TensorDict(a=old, b=torch.ones(2), batch_size=[2]).memmap(path)
+            td = TensorDict(b=torch.zeros(batch_size), batch_size=[batch_size])
+            td["a"] = cls(value, batch_size=[batch_size])
+            td.memmap(path)
+            loaded = TensorDict.load_memmap(path, allow_pickle=True)
+            assert type(loaded.get("a")) is cls
+            assert loaded["a"] == value
+            assert loaded.get("a").batch_size == td.batch_size
+            assert (loaded["b"] == 0).all()
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_memmap_over_rows_without_common_fields(self, tmp_path, nested):
+        # The folder of these rows holds no field, only their batch size. The
+        # loaded value takes it, as it does not save its own.
+        old = lazy_stack([_Data(data=None), _Data(data=None)])
+        new = _NonTensorDataWithExtra("text", extra="extra", batch_size=[2])
+        for td in (old, new):
+            if nested:
+                td = TensorDict(batch_size=[2]).set("a", td)
+            td.memmap(tmp_path)
+        loaded = TensorDict.load_memmap(tmp_path)
+        loaded = loaded.get("a") if nested else loaded
+        assert type(loaded) is _NonTensorDataWithExtra
+        assert loaded.batch_size == torch.Size([2])
+        assert (loaded.data, loaded.extra) == ("text", "extra")
+
+    @pytest.mark.parametrize("lazy", [False, True])
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_load_memmap_non_tensor_saved_before_0_5(self, tmp_path, nested, lazy):
+        # tensordict < 0.5 saved the batch size and the fields that are tensors in
+        # this folder, and the others in meta.json
+        path = tmp_path / "a" if nested else tmp_path
+        value = torch.arange(2.0)
+        for cls, metadata, fields in (
+            (NonTensorData, {"data": "text"}, {}),
+            (NonTensorData, {}, {"data": value}),
+            (_NonTensorDataWithExtra, {"data": "text"}, {"extra": value}),
+        ):
+            if nested:
+                td = TensorDict(b=torch.zeros(2), batch_size=[2])
+                td.set_non_tensor("a", "text").memmap(tmp_path)
+            else:
+                path.mkdir(exist_ok=True)
+            metadata = {"_type": str(cls), "_metadata": None, **metadata}
+            (path / "meta.json").write_text(json.dumps(metadata))
+            td = TensorDict(fields, batch_size=[2])
+            if lazy:
+                td = lazy_stack(list(td.unbind(0)))
+            td.memmap(path / "_tensordict")
+            loaded = TensorDict.load_memmap(tmp_path)
+            loaded = loaded.get("a") if nested else loaded
+            assert type(loaded) is cls
+            assert loaded.batch_size == torch.Size([2])
+            if "data" in fields:
+                assert (loaded.data == value).all()
+            else:
+                assert loaded.data == "text"
+            if "extra" in fields:
+                assert (loaded.extra == value).all()
 
     @pytest.mark.parametrize("stack", [False, True])
     @pytest.mark.parametrize("old", [1, {1, 2}])
