@@ -452,11 +452,13 @@ Limits of packed entries
   stack lies further down in the value, except that ``update`` stores it under a
   new key.
 - A lazy stack takes a value that is dense, or stacked along the same dimension.
-- ``update``, ``update_`` and ``copy_`` write a plain tensordict or dict, which
-  the value holds at the key of a packed entry, into its rows key by key. If a
-  batch has as many rows as samples, a tensordict of its batch size fits, and
-  each row takes the value of one sample. Wrap the values of the samples in
-  :class:`~tensordict.Packed`.
+- A value can hold a plain tensordict or dict at the key of a packed entry.
+  Then ``update``, ``update_``, and ``copy_`` write it into the rows of the
+  entry, key by key. If the entry has as many rows in all as the batch has
+  samples, a tensordict with the batch size of the batch fits too. Row j then
+  takes the value of sample j, whichever sample it belongs to. To write the
+  rows of each sample, pass a :class:`~tensordict.Packed` entry with the same
+  counts.
 - A write cannot change the number of rows of a sample. Replace the whole
   entry, as in :ref:`packed-entries`. An operation on the rows with
   ``inplace=True`` that changes their number, such as ``gather``, leaves the
@@ -486,7 +488,7 @@ Limits of packed entries
   outside the compiled function, as a ``DataLoader`` does.
 - If two operands in compiled code have different numbers of rows on a GPU, the
   error is an assertion on the device. As after an index out of range, the
-  process cannot use CUDA afterwards.
+  process cannot use CUDA afterward.
 - :func:`torch.export` fixes the counts of a batch that the module takes as an
   input: build the packed entry inside the module. With ``strict=True``, the
   module cannot return a batch with a packed entry: export it with
