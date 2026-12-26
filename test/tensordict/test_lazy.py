@@ -3610,7 +3610,7 @@ class TestLazyStackedTensorDict:
         scale = [TensorDict(a=torch.tensor([i]), batch_size=[1]) for i in range(8)]
         td = TensorDict(n=lazy_stack(rows, 1)).mul_(TensorDict(n=lazy_stack(scale, 0)))
         assert (td["n", "a"] == torch.arange(8)[:, None]).all()
-        # 2 rows of 8 numbers, times one number per column: the same dim 0
+        # 2 rows of 8 numbers, times the same number for each of the 8 columns
         rows = [TensorDict(a=torch.ones(8), batch_size=[8]) for _ in range(2)]
         td = TensorDict(n=lazy_stack(rows, 0))
         scale = [TensorDict(a=torch.tensor(0.5)) for _ in range(8)]
@@ -3639,6 +3639,13 @@ class TestLazyStackedTensorDict:
         td = TensorDict(n=lazy_stack([row.clone() for row in rows]))
         other = TensorDict(n=lazy_stack([*rows, TensorDict(b=torch.tensor(1.0))]))
         assert (td.add_(other) == 2).all()
+        # an UnbatchedTensor is one value for all rows
+        td, other = (
+            lazy_stack([TensorDict(u=UnbatchedTensor(v)) for _ in range(num_rows)])
+            for num_rows, v in ((2, torch.zeros(3)), (3, torch.ones(3)))
+        )
+        td = TensorDict(n=td).update_(TensorDict(n=other))
+        assert (td["n", "u"] == 1).all()
 
     def test_arithmetic_other_stack_dim_in_place(self):
         # #4075: an in-place op writes into the leaves of self. With one

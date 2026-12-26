@@ -815,13 +815,24 @@ def _match_stack_dims(
 def _any_stack_dim_differs(
     td: TensorDictBase, others: tuple, paths: list, strict: bool
 ) -> bool:
-    """Calls ``_stack_dims_differ`` for every pair, because each one can raise."""
+    """Whether ``_stack_dims_differ`` for one of ``others`` and ``paths``.
+
+    If ``strict``, raises for a lazy stack that is longer than that of ``td``.
+    """
     differ = False
     for other in others:
         if not isinstance(other, (float, Tensor)):
+            longer = {} if strict else None
             for path in paths:
-                if _stack_dims_differ(td, other, path, strict):
+                if _stack_dims_differ(td, other, path, longer):
                     differ = True
+            if longer:
+                for members, other_members, shift in longer.values():
+                    if _loses_entry(members, other_members[len(members) :], shift):
+                        raise RuntimeError(
+                            f"A lazy stack of {len(members)} tensordicts cannot be "
+                            f"paired with a longer one of {len(other_members)}."
+                        )
     return differ
 
 
@@ -871,18 +882,21 @@ def _restack(td: TensorDictBase, others: tuple, default: Any) -> tuple:
 
 
 def _stack_dims_differ(
-    td: TensorDictBase, other: TensorDictBase, path: tuple[str, ...], strict: bool
+    td: TensorDictBase,
+    other: TensorDictBase,
+    path: tuple[str, ...],
+    longer: dict | None,
 ) -> bool:
     """Returns whether ``path`` runs through a lazy stack of ``td`` and one of ``other`` along different dims.
 
     ``path`` leads to a container of ``td``, as the leaf keys that
     ``_items_list`` lists do: ``("n", "0")`` is the first member of
-    ``td["n"]``. If ``strict``, raises for a lazy stack of ``other`` that is
-    longer than that of ``td`` along the same dim of an entry, counted from the
-    right as torch broadcasts.
+    ``td["n"]``. Adds each lazy stack of ``other`` that is longer than that of
+    ``td`` to ``longer``: the members of both, and the difference between the
+    stack dims, by its path.
     """
     shift = None
-    for part in path:
+    for i, part in enumerate(path):
         cls = type(td)
         if cls is not type(other) or cls is not _LAZY_STACK_TYPE:
             if cls is type(other) is _TENSORDICT_TYPE:
@@ -899,18 +913,14 @@ def _stack_dims_differ(
         if td.stack_dim != other.stack_dim and td.batch_size == other.batch_size:
             return True
         members, other_members = td.tensordicts, other.tensordicts
-        if strict:
+        if longer is not None:
             if shift is None:
                 shift = td.stack_dim - other.stack_dim
             if shift != td.stack_dim - other.stack_dim:
-                strict = False
-            elif len(members) < len(other_members) and _loses_entry(
-                members, other_members[len(members) :], shift
-            ):
-                raise RuntimeError(
-                    f"A lazy stack of {len(members)} tensordicts cannot be paired "
-                    f"with a longer one of {len(other_members)}."
-                )
+                # tensors broadcast from the right: other members meet than here
+                longer = None
+            elif len(members) < len(other_members):
+                longer[path[:i]] = members, other_members, shift
         index = int(part)
         if index >= len(other_members):
             return False
@@ -928,6 +938,7 @@ def _loses_entry(members: list, unpaired: list, shift: int) -> bool:
         key: value.ndim
         for member in unpaired
         for key, value in zip(*member._items_list(True, True))
+        if not _is_unbatched(value)
     }
     return any(
         key in ndims and value.ndim - ndims[key] == shift
