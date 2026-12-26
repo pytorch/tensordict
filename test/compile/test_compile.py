@@ -6510,6 +6510,42 @@ class TestCudaGraphs:
             self._check_scale(pickle.loads(data), 2)
 
 
+@pytest.mark.parametrize("base", [NonTensorData, MetaData])
+@pytest.mark.parametrize(
+    "op",
+    [
+        lambda td: td + 1,
+        lambda td: td.to(torch.float64),
+        lambda td: TensorDict(batch_size=[2, 1]).set("label", td.get("label")),
+    ],
+    ids=["add", "to", "store"],
+)
+def test_non_tensor_subclass_fields(base, op):
+    # #4211: the entry keeps the fields that its class adds
+    class Label(base):
+        source: str = "unknown"
+
+    label = Label("cat", source="A", batch_size=[2])
+    td = TensorDict(x=torch.zeros(2), label=label, batch_size=[2])
+    result = torch.compile(op, fullgraph=True)(td).get("label")
+    assert (type(result), result.data, result.source) == (Label, "cat", "A")
+
+
+def test_cat_non_tensor_subclass_tensor_fields():
+    # #4211: the join must not compare the tensors, which breaks the graph
+    class Label(NonTensorData):
+        scores: torch.Tensor = None
+
+    tds = [
+        TensorDict(label=Label("cat", scores=torch.ones(3), batch_size=[2]))
+        for _ in range(2)
+    ]
+    for td in tds:
+        td.batch_size = [2]
+    result = torch.compile(torch.cat, fullgraph=True)(tds).get("label")
+    assert (result.data, result.batch_size) == ("cat", (4,))
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="cuda is not available")
 class TestCompileNontensor:
     # Same issue with the decorator @tensorclass version

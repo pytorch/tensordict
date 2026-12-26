@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import collections
 import ctypes
+import dataclasses
 import faulthandler
 import importlib.util
 import io
@@ -5485,6 +5486,208 @@ os.kill(os.getpid(), signal.SIGKILL)
                 assert (row["n"] if nested else row.data) == "b"
         sample = samples[1].get("n") if nested else samples[1]
         assert sample.data == "b"
+
+
+class _SourceData(NonTensorData):
+    source: Any = "unknown"
+    scores: torch.Tensor = None
+
+
+class _SourceMeta(MetaData):
+    source: Any = "unknown"
+    scores: torch.Tensor = None
+
+
+@pytest.mark.parametrize("cls", [_SourceData, _SourceMeta])
+class TestSubclassFields:
+    # #4211: an entry of a subclass keeps the fields that the subclass adds
+    # wherever it keeps its value
+
+    @staticmethod
+    def make(cls, source="A", data="cat"):
+        entry = cls(data, source=source, scores=torch.ones(3), batch_size=[2])
+        return TensorDict(x=torch.zeros(2, 3), label=entry, batch_size=[2])
+
+    @pytest.mark.parametrize("source", ["A", None, ["A", {"b": 1}]], ids=str)
+    @pytest.mark.parametrize(
+        "op",
+        [
+            lambda td: td.clone(),
+            lambda td: deepcopy(td),
+            lambda td: td.to("cpu"),
+            lambda td: td.to(torch.float64),
+            lambda td: td.detach(),
+            lambda td: td.apply(lambda x: x + 1),
+            lambda td: td.apply(lambda x: x.sum(), batch_size=[]),
+            lambda td: td + 1,
+            lambda td: td.consolidate(),
+            lambda td: td.empty(recurse=True),
+            lambda td: lazy_stack([td, td.clone()])[1],
+            lambda td: TensorDict(batch_size=[2, 3]).set("label", td.get("label")),
+        ],
+        ids=[
+            "clone",
+            "deepcopy",
+            "to_device",
+            "to_dtype",
+            "detach",
+            "apply",
+            "apply_batch_size",
+            "add",
+            "consolidate",
+            "empty",
+            "lazy_stack",
+            "store",
+        ],
+    )
+    def test_kept(self, cls, op, source):
+        result = op(self.make(cls, source)).get("label")
+        assert type(result) is cls
+        assert result.data == "cat"
+        assert result.source == source
+        assert (result.scores == torch.ones(3)).all()
+
+    def test_store_shares_and_clone_copies(self, cls):
+        source, weight = ["A"], torch.ones(3, requires_grad=True)
+        entry = cls("cat", source=source, scores=weight * 2)
+        td = TensorDict(label=entry, batch_size=[2])
+        assert td.get("label").source is source
+        clone = td.clone().get("label")
+        assert clone.source == source and clone.source is not source
+        # not a leaf of the graph: deepcopy() refuses it
+        clone.scores.sum().backward()
+        assert (weight.grad == 2).all()
+        assert entry.batch_size == ()
+
+    @pytest.mark.parametrize("old_file", [False, True])
+    def test_load_memmap(self, cls, tmp_path, old_file):
+        self.make(cls).select("label").memmap(tmp_path)
+        if old_file:
+            # a file from before the class had the field
+            meta = tmp_path / "label" / "meta.json"
+            saved = json.loads(meta.read_text())
+            del saved["source"]
+            meta.write_text(json.dumps(saved))
+        loaded = TensorDict.load_memmap(tmp_path, allow_pickle=True).get("label")
+        assert type(loaded) is cls
+        assert loaded.source == ("unknown" if old_file else "A")
+        assert (loaded.scores == torch.ones(3)).all()
+
+    def test_join(self, cls):
+        # as before, samples with the same value join into one entry, and the
+        # fields get their defaults: they can differ between the samples
+        tds = [self.make(cls, "A"), self.make(cls, "B")]
+        join = torch.cat if cls is _SourceData else torch.stack
+        label = join(tds).get("label")
+        assert type(label) is cls
+        assert (label.data, label.source) == ("cat", "unknown")
+        # a NonTensorStack and the rows of a lazy stack keep them
+        stack = NonTensorStack(*(td.get("label") for td in tds))
+        assert [entry.source for entry in stack.tensordicts] == ["A", "B"]
+        rows = lazy_stack(tds).unbind(0)
+        assert [row.get("label").source for row in rows] == ["A", "B"]
+
+    def test_cat_and_where_out(self, cls):
+        if cls is _SourceMeta:
+            pytest.skip("MetaData takes the tensorclass path")
+        entry = self.make(cls).get("label")
+        out = cls("old", source="old", batch_size=[4])
+        torch.cat([entry, entry], out=out)
+        assert (out.data, out.source) == ("cat", "old")
+        out = cls("old", source="old", batch_size=[2])
+        other = cls("dog", source="B", batch_size=[2])
+        entry.where(torch.zeros(2, dtype=torch.bool), other, out=out)
+        assert (out.data, out.source) == ("dog", "old")
+
+    def test_post_init_computes_field(self, cls):
+        class Sized(cls):
+            n: int = 0
+
+            def __post_init__(self):
+                super().__post_init__()
+                self.n = self.batch_size.numel()
+
+        td = TensorDict(x=torch.zeros(2), label=Sized("cat", source="A", batch_size=2))
+        td.batch_size = [2]
+        for op, n in (
+            (lambda td: td.clone(), 2),
+            (lambda td: td.apply(lambda x: x.sum(), batch_size=[]), 1),
+            (lambda td: torch.cat([td, td]), 4),
+        ):
+            assert op(td).get("label").n == n
+
+    def test_skip_post_init_on_rebuild(self, cls):
+        # as before: the constructor would run __post_init__ on its own result
+        @tensorclass(skip_post_init_on_rebuild=True)
+        class Parsed(cls):
+            def __post_init__(self):
+                super().__post_init__()
+                if self.source != "unknown":
+                    self.source = [self.source]
+
+        td = TensorDict(label=Parsed("cat", source="A"), x=1)
+        assert td.copy().get("label").source == ["A"]
+        assert td.clone().get("label").source == "unknown"
+
+    def test_field_that_init_does_not_take(self, cls):
+        # init=False: the constructor does not list the field
+        with pytest.warns(UserWarning, match="ignore the field option init=False"):
+
+            class NoInit(cls):
+                size: int = dataclasses.field(default=0, init=False)
+
+        class OwnInit(cls):
+            def __init__(self, data, *, batch_size=None, device=None, names=None):
+                super().__init__(
+                    data=data, batch_size=batch_size, device=device, names=names
+                )
+
+        for entry in (NoInit("cat", source="A"), OwnInit("cat")):
+            td = TensorDict(label=entry, x=1)
+            for result in (td.clone(), td + 1, td.to("cpu")):
+                result = result.get("label")
+                assert type(result) is type(entry)
+                assert (result.data, result.source) == ("cat", entry.source)
+
+    def test_post_init_runs_once(self, cls):
+        calls = []
+
+        class Counted(cls):
+            def __post_init__(self):
+                super().__post_init__()
+                calls.append(self.data)
+
+        td = TensorDict(label=Counted("cat", source="A", batch_size=[2]), batch_size=2)
+        for op in (TensorDict.clone, lambda td: td + 1, lambda td: td.to("cpu")):
+            calls.clear()
+            assert op(td).get("label").source == "A"
+            assert calls == ["cat"]
+
+    @pytest.mark.parametrize("method", ["update_", "copy_"])
+    def test_update_writes_the_value_only(self, cls, method):
+        # as before: to replace the fields too, store the entry
+        td, other = self.make(cls), self.make(cls, "B", "dog")
+        getattr(td, method)(other)
+        assert (td.get("label").data, td.get("label").source) == ("dog", "A")
+        td["label"] = other.get("label")
+        assert (td.get("label").data, td.get("label").source) == ("dog", "B")
+
+    @pytest.mark.parametrize("kind", ["lock", "generator", "graph", "object"])
+    def test_clone_field_without_deepcopy(self, cls, kind):
+        # the clone shares a field that can't be copied
+        class NoCopy:
+            def __deepcopy__(self, memo):
+                raise ValueError("no copy")
+
+        source = {
+            "lock": threading.Lock,
+            "generator": lambda: (i for i in range(3)),
+            "graph": lambda: [torch.ones(2, requires_grad=True) * 2],
+            "object": NoCopy,
+        }[kind]()
+        td = self.make(cls, source)
+        for copy in (td.clone(), deepcopy(td)):
+            assert copy.get("label").source is source
 
 
 class _ClampedMetaData(MetaData[int]):

@@ -1957,6 +1957,14 @@ def _tensorclass(
     if _is_non_tensor and hasattr(cls, "_patch_operators"):
         # NonTensorDataBase patches its comparison operators
         cls._patch_operators()
+        # The fields that a subclass adds and that its constructor takes
+        added = expected_keys - {"data", "_metadata", "_is_non_tensor"}
+        added -= {"batch_size", "device", "names"}  # of a class with shadow=True
+        cls._added_fields = tuple(
+            p.name
+            for p in inspect.signature(cls.__init__).parameters.values()
+            if p.name in added and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
+        )
 
     if not hasattr(cls, "_new_unsafe"):
         cls._new_unsafe = classmethod(_new_unsafe)
@@ -3746,6 +3754,14 @@ def _load_memmap(
         current = _current_definition(cls, [*td.keys(), *non_tensordict])
         if getattr(current._load_memmap, "__func__", None) is _load_memmap:
             cls = current
+    for name in getattr(cls, "_added_fields", ()):
+        if name not in non_tensordict and name not in td.keys():
+            # a file from before the class had the field
+            field = cls.__dataclass_fields__[name]
+            if field.default_factory is not dataclasses.MISSING:
+                non_tensordict[name] = field.default_factory()
+            elif field.default is not dataclasses.MISSING:
+                non_tensordict[name] = field.default
     result = cls._from_tensordict(td, non_tensordict, rebuild=False)
     if tc_out is not None and (td is out or _holds_loaded(out, td)):
         tc_out._non_tensordict.clear()
@@ -7447,6 +7463,19 @@ def _read_data(tensordict: TensorDictBase, by_member: bool = False) -> Any:
     return data.tolist() if value is None else value
 
 
+def _copy_added_field(value: Any) -> Any:
+    if isinstance(value, (Tensor, TensorCollection)):
+        return value.clone()
+    if is_dynamo_compiling():
+        # Dynamo cannot trace a deepcopy() of tensors, or catch its error
+        return tree_map(lambda x: x.clone() if isinstance(x, Tensor) else x, value)
+    try:
+        return deepcopy(value)
+    except Exception:
+        # e.g. a lock: clone() must not raise for a field
+        return value
+
+
 def _set_other_fields(cls, dest: TensorDictBase, source: TensorDictBase) -> None:
     """Set the fields of ``cls`` that ``source`` holds, except "data", in ``dest``, its ``empty()``."""
     if isinstance(source, LazyStackedTensorDict):
@@ -7854,9 +7883,33 @@ class NonTensorDataBase(TensorClass):
             input_dict_or_td=input_dict_or_td, clone=clone, non_blocking=non_blocking
         )
 
+    def _added(self, deep: bool = False) -> dict[str, Any]:
+        """The fields that a subclass adds, as arguments of its constructor.
+
+        Call it only if ``_non_tensordict`` holds more than the three fields of
+        this class: this check adds no guard to compiled code.
+        """
+        if self._skip_post_init_on_rebuild:
+            # the constructor would run __post_init__ on its own result
+            return {}
+        values = self._non_tensordict
+        return {
+            name: _copy_added_field(values[name]) if deep else values[name]
+            for name in self._added_fields
+            if name in values
+        }
+
     def empty(self, recurse=False, *, device=NO_DEFAULT, batch_size=None, names=None):
         if names is None and batch_size is None:
             names = self._maybe_names()
+        if len(self._non_tensordict) > 3:
+            return type(self)(
+                data=self.data,
+                batch_size=self.batch_size if batch_size is None else batch_size,
+                names=names,
+                device=self.device if device is NO_DEFAULT else device,
+                **self._added(),
+            )
         return type(self)(
             data=self.data,
             batch_size=self.batch_size if batch_size is None else batch_size,
@@ -8019,18 +8072,14 @@ class NonTensorDataBase(TensorClass):
         return self.update_(src, non_blocking=non_blocking)
 
     def clone(self, recurse: bool = True):
-        if recurse:
-            return type(self)(
-                data=deepcopy(self.data),
-                batch_size=self.batch_size,
-                device=self.device,
-                names=self.names if self._has_names() else None,
-            )
+        td = self._tensordict
+        fields = self._added(recurse) if len(self._non_tensordict) > 3 else {}
         return type(self)(
-            data=self.data,
-            batch_size=self.batch_size,
-            device=self.device,
-            names=self.names if self._has_names() else None,
+            data=deepcopy(self.data) if recurse else self.data,
+            batch_size=td.batch_size,
+            device=td.device,
+            names=td._maybe_names(),
+            **fields,
         )
 
     def copy(self):
@@ -8387,8 +8436,13 @@ class NonTensorData(NonTensorDataBase):
         if uniform:
             result_batch_size = list(batch_size)
             result_batch_size[dim] = sum(tensor.batch_size[dim] for tensor in tensors)
-            result = tensors[0].empty(
-                batch_size=result_batch_size, names=tensors[0]._maybe_names()
+            # Not empty(), which keeps the fields that a subclass adds: they can
+            # differ between the tensors
+            result = type(tensors[0])(
+                data=tensors[0].data,
+                batch_size=result_batch_size,
+                names=tensors[0]._maybe_names(),
+                device=tensors[0].device,
             )
         else:
             values = [value for tensor in tensors for value in tensor.unbind(dim)]
