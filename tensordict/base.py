@@ -3831,6 +3831,80 @@ def _read_at_members(td: TensorDictBase, source: TensorDictBase, key: tuple) -> 
     return source
 
 
+def _first_names(td: Any) -> Any:
+    """The names of the entries of ``td``, for a lazy stack those of any member."""
+    td = _unwrap_params(td)
+    if type(td) is _TENSORDICT_TYPE:
+        return td._tensordict.keys()
+    if isinstance(td, _LAZY_STACK_TYPE):
+        return set().union(*map(_first_names, td.tensordicts))
+    return set(td.keys())
+
+
+def _new_rows(
+    shape: torch.Size, source: Any, path: tuple, index: tuple = ()
+) -> Iterator:
+    """Yields ``(index, value)`` for each row of a leaf of ``shape`` for which the lazy stacks of ``source`` hold the entry ``path``.
+
+    ``index`` holds the arguments of the ``select()`` calls that give the row,
+    and ``value`` is a copy: it can be an entry that is written before.
+    """
+    source = _unwrap_params(source)
+    if isinstance(source, _LAZY_STACK_TYPE):
+        dim = source.stack_dim
+        if (
+            source._hook_out is None  # vmap hides the dim of the stack
+            and shape[dim : dim + 1] == (len(source.tensordicts),)
+        ):
+            shape = shape[:dim] + shape[dim + 1 :]
+            for i, row in enumerate(source.tensordicts):
+                yield from _new_rows(shape, row, path, (*index, (dim, i)))
+    elif path and _is_nested_td(source):
+        yield from _new_rows(shape, source._get_str(path[0], None), path[1:], index)
+    elif not path and isinstance(source, Tensor):
+        yield index, source.expand(shape).clone()
+
+
+def _skipped_rows(
+    td: TensorDictBase, input_td: TensorDictBase, keys: list, leaves: list, source: dict
+) -> list:
+    """The leaves of ``td`` that only some rows of the lazy stacks of ``input_td`` hold, as ``(key, leaf, rows)`` with the ``rows`` of :func:`_new_rows` (#4198).
+
+    ``keys`` and ``leaves`` are those of ``td``, and ``source`` holds what one
+    read of ``input_td`` gives, which skips such an entry. A lazy stack of
+    ``td``, which lists its leaves per member, is left out.
+    """
+    names = {key[-1] for key in source if type(key) is tuple}
+    first_names = None
+    # the entries of td that input_td lacks or that are lazy stacks
+    skip = {}
+    result = []
+    for key, leaf in zip(keys, leaves):
+        path = key if type(key) is tuple else (key,)
+        name = path[0]
+        if path[-1] not in names or skip.get(name) or key in source:
+            continue
+        if name not in skip:
+            if first_names is None:
+                first_names = _first_names(input_td)
+            skip[name] = name not in first_names or _lazy_on_path(td, (name, ""))
+            if skip[name]:
+                continue
+        if (
+            _held_by_member(input_td, path)
+            and not _lazy_on_path(td, path)
+            # a row of these cannot be written, or shares its memory (expanded)
+            and not _is_unbatched(leaf)
+            and not leaf.is_nested
+            and leaf.layout is torch.strided
+            and 0 not in leaf.stride()
+        ):
+            rows = list(_new_rows(leaf.shape, input_td, path))
+            if rows:
+                result.append((key, leaf, rows))
+    return result
+
+
 def _reads_copies_under(td: TensorDictBase, keys: list) -> bool:
     """Whether a key of ``keys`` passes through or names a nested tensordict of ``td`` whose leaves are read as copies.
 
@@ -8881,11 +8955,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         unmatched = len(new_keys) < min(len(keys), len(source))
         # the keys to look up at the members of the lazy stacks of self
         missing = keys if unmatched else []
-        if (
-            unmatched
-            and (new_keys or _has_typed_tensordict(input_dict_or_td))
-            and _has_lazy_stack(input_dict_or_td)
-        ):
+        stacked = unmatched and _has_lazy_stack(input_dict_or_td)
+        if stacked and (new_keys or _has_typed_tensordict(input_dict_or_td)):
             # a nested lazy stack lists the leaves of each member, under
             # keys that self lacks, which leaves keys of self unmatched,
             # and a TypedTensorDict over a lazy stack, also a nested one,
@@ -8942,6 +9013,11 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     if val is not None:
                         source[key] = val
             new_keys = [key for key in keys if key in source]
+        new_rows = []
+        if stacked and new_keys and len(new_keys) < len(keys):
+            # not inlined: Dynamo compiles a function that names torch, and
+            # then _raise_if_inplace_call no longer finds this one
+            new_rows = _skipped_rows(self, input_dict_or_td, keys, vals, source)
         other_val = [source[key] for key in new_keys]
         if not new_keys:
             if (
@@ -8956,7 +9032,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             return None
         if (
             type(keys) is not list  # _KeysWithCopies
-            and not keys.copies.isdisjoint(new_keys)
+            and not keys.copies.isdisjoint([*new_keys, *(row[0] for row in new_rows)])
             and not getattr(_ON_COPIES_CALL, "running", False)
         ):
             # the file must get these values, not its copies in the cache (#4118)
@@ -8965,12 +9041,24 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             vals = dict(zip(keys, vals))
             vals = [vals[k] for k in new_keys]
         has_non_tensor = input_dict_or_td._has_non_tensor
-        if not self._reads_return_copies and not has_non_tensor:
+        if not self._reads_return_copies and not has_non_tensor and not new_rows:
             return vals, other_val, None
 
         def finish():
+            for _, leaf, rows in new_rows:
+                for index, value in rows:
+                    # a view made now: torch does not write into an older one
+                    # once another row holds a value that requires grad
+                    row = leaf
+                    for dim, i in index:
+                        row = row.select(dim, i)
+                    row.copy_(value, non_blocking=non_blocking)
             if self._reads_return_copies:
-                self._write_back(new_keys, vals, "update_")
+                self._write_back(
+                    [*new_keys, *(row[0] for row in new_rows)],
+                    [*vals, *(row[1] for row in new_rows)],
+                    "update_",
+                )
             if not has_non_tensor:
                 return
             from tensordict import NonTensorStack
