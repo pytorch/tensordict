@@ -3871,13 +3871,18 @@ def _skipped_rows(
     # the last lazy stack of input_td on a path, and the names in its members
     stack = names = None
     result = []
+    # the entries of input_td, where it is a TensorDict: the walks start there
+    dense = input_td._tensordict if type(input_td) is _TENSORDICT_TYPE else None
     for key, leaf in zip(keys, leaves):
         if key in source:
             continue
         path = key if type(key) is tuple else (key,)
         # no row holds the entry if a TensorDict on its path in input_td
         # lacks the next name, or a lazy stack whose members all lack it
-        node, i = input_td, 0
+        if dense is None:
+            node, i = input_td, 0
+        else:
+            node, i = dense.get(path[0]), 1
         while type(node) is _TENSORDICT_TYPE and i < len(path):
             node = node._tensordict.get(path[i])
             i += 1
