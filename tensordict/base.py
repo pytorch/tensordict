@@ -1974,13 +1974,16 @@ def _check_packed_write(
     resizes: bool = False,
     broadcasts: bool = False,
     own_keys: bool | None = None,
+    deepest: bool = False,
 ) -> Any:
     """Raises if a :class:`~tensordict.Packed` entry of ``value`` does not fit the entry of ``td`` that it would be written into, and returns ``value``.
 
     Called before anything is written, and only once such an entry exists. A
     lazy stack does not join the rows of its members, so a dense ``td`` takes a
     dense copy of it. One nested in ``value`` raises. For ``own_keys``, see
-    ``_overwrites_rows`` in ``_lazy.py``.
+    ``_overwrites_rows`` in ``_lazy.py``. With ``deepest``, the write takes only
+    the deeper of a key of ``keys_to_update`` and a key below it, as ``update``
+    does: see :func:`_deepest_keys`.
     """
     if is_dynamo_compiling():
         # it would guard on the entries that the write leaves alone
@@ -2008,6 +2011,8 @@ def _check_packed_write(
     else:
         holds = _holds_packed(value)
     if holds:
+        if deepest and keys_to_update:
+            keys_to_update = _deepest_keys(keys_to_update)
         if not (isinstance(value, dict) or _is_tensor_collection(type(value))):
             value = dict(value)  # another mapping
         value = _join_packed(value, td, _holds_packed)
@@ -8922,8 +8927,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     self,
                     input_dict_or_td,
                     resizes=update_batch_size,
-                    # it writes only the deeper of a key and a key below it
-                    keys_to_update=keys_to_update and _deepest_keys(keys_to_update),
+                    keys_to_update=keys_to_update,
+                    deepest=True,
                 )
         return self._update_entries(
             input_dict_or_td,
