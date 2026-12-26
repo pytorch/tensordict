@@ -3730,8 +3730,14 @@ class TestThreadedSaveError:
             if sys.platform != "win32":
                 import resource
 
-                # an abort at the end must not spend its time on a core dump
+                # The end of this program can abort (a daemon thread killed in
+                # torch's C++ code): it must not spend its time on a core dump
                 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            if sys.platform == "linux":
+                import ctypes
+
+                # PR_SET_DUMPABLE: no core dump, also through a core_pattern pipe
+                ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)
             import torch
             from tensordict import _td, TensorDict
 
