@@ -72,6 +72,28 @@ def _values_by_key(other: TensorCollection, keys: list) -> list:
     return other._values_list(True, True, sorting_keys=keys)
 
 
+def _values_per_leaf(td: TensorCollection, keys: list, other: Any, beside: Any) -> Any:
+    """The operand ``other`` for the leaves ``keys`` of ``td``, as the list that ``torch._foreach_addcmul`` needs.
+
+    ``beside`` is the other one of the two operands. A tensor with dims gets here
+    only by keyword. It stays as it is, and raises.
+    """
+    if _is_tensor_collection(type(other)):
+        return _values_by_key(other, keys)
+    if (
+        isinstance(other, Tensor)
+        and not other.ndim
+        # the rows of such a lazy stack would meet the wrong ones: this raises too
+        and not (
+            _is_tensor_collection(type(beside))
+            and beside.batch_size != td.batch_size
+            and _has_lazy_stack(beside)
+        )
+    ):
+        return [other] * len(keys)
+    return other
+
+
 def _default_for_leaves(
     td: TensorCollection, keys: list, vals: list, default: Any, *, keep_batch: bool
 ) -> list:
@@ -1621,14 +1643,8 @@ class _PointwiseOps:
         if not vals:
             return self.copy()
         other1, other2 = _match_stack_dims(self, keys, other1, other2)
-        if _is_tensor_collection(type(other1)):
-            other1_val = _values_by_key(other1, keys)
-        else:
-            other1_val = other1
-        if _is_tensor_collection(type(other2)):
-            other2_val = _values_by_key(other2, keys)
-        else:
-            other2_val = other2
+        other1_val = _values_per_leaf(self, keys, other1, other2)
+        other2_val = _values_per_leaf(self, keys, other2, other1)
         vals = _foreach("addcdiv", vals, other1_val, other2_val, value=value)
         return self._rebuild_from_items(keys, vals)
 
@@ -1654,14 +1670,8 @@ class _PointwiseOps:
         if not vals:
             return self
         other1, other2 = _match_stack_dims(self, keys, other1, other2)
-        if _is_tensor_collection(type(other1)):
-            other1_val = _values_by_key(other1, keys)
-        else:
-            other1_val = other1
-        if _is_tensor_collection(type(other2)):
-            other2_val = _values_by_key(other2, keys)
-        else:
-            other2_val = other2
+        other1_val = _values_per_leaf(self, keys, other1, other2)
+        other2_val = _values_per_leaf(self, keys, other2, other1)
         _foreach(
             "addcdiv_",
             vals,
@@ -1708,14 +1718,8 @@ class _PointwiseOps:
         if not vals:
             return self.copy()
         other1, other2 = _match_stack_dims(self, keys, other1, other2)
-        if _is_tensor_collection(type(other1)):
-            other1_val = _values_by_key(other1, keys)
-        else:
-            other1_val = other1
-        if _is_tensor_collection(type(other2)):
-            other2_val = _values_by_key(other2, keys)
-        else:
-            other2_val = other2
+        other1_val = _values_per_leaf(self, keys, other1, other2)
+        other2_val = _values_per_leaf(self, keys, other2, other1)
         vals = _foreach("addcmul", vals, other1_val, other2_val, value=value)
         return self._rebuild_from_items(keys, vals)
 
@@ -1741,14 +1745,8 @@ class _PointwiseOps:
         if not vals:
             return self
         other1, other2 = _match_stack_dims(self, keys, other1, other2)
-        if _is_tensor_collection(type(other1)):
-            other1_val = _values_by_key(other1, keys)
-        else:
-            other1_val = other1
-        if _is_tensor_collection(type(other2)):
-            other2_val = _values_by_key(other2, keys)
-        else:
-            other2_val = other2
+        other1_val = _values_per_leaf(self, keys, other1, other2)
+        other2_val = _values_per_leaf(self, keys, other2, other1)
         _foreach(
             "addcmul_",
             vals,

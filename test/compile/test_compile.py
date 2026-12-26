@@ -49,7 +49,11 @@ from tensordict import (
     TypedTensorDict,
 )
 from tensordict._unbatched import _HAS_WRAPPER_SUBCLASS_FIX, UnbatchedTensor
-from tensordict.base import _get_defaults_to_none, _set_get_defaults_to_none
+from tensordict.base import (
+    _get_defaults_to_none,
+    _maybe_broadcast_other,
+    _set_get_defaults_to_none,
+)
 from tensordict.nn import (
     composite_lp_aggregate,
     CompositeDistribution,
@@ -7324,6 +7328,35 @@ class TestGuardCount:
         )
         for _ in range(2):
             assert (compiled(td, torch.tensor(0.0)) == 2).all()
+        assert counter.frame_count == 1, f"Recompilation: {counter.frame_count} frames"
+
+    def test_first_lerp_compiles_once(self):
+        # #4194: the first call stored the names of the operands. If it was a
+        # compiled one, the next call compiled again. A new wrapper has no call yet.
+        lerp = _maybe_broadcast_other("lerp", 2)(TensorDictBase.lerp.__wrapped__)
+        counter = CompileCounterWithBackend("eager")
+        compiled = torch.compile(
+            lambda td, end: lerp(td, end, weight=0.5), backend=counter, fullgraph=True
+        )
+        stack = lazy_stack([TensorDict(x=torch.zeros(())) for _ in range(3)])
+        for _ in range(2):
+            assert (compiled(stack, torch.ones(3)) == 0.5).all()
+        assert counter.frame_count == 1, f"Recompilation: {counter.frame_count} frames"
+
+    def test_lerp_weight_that_does_not_fit(self):
+        # #4197: one weight per feature, not per row. On torch 2.11, Dynamo
+        # cannot catch the error of torch.broadcast_shapes.
+        counter = CompileCounterWithBackend("eager")
+
+        @torch.compile(backend=counter, fullgraph=True)
+        def fn(stack, end, weight):
+            return stack.lerp(end, weight=weight)
+
+        stack = lazy_stack([TensorDict(x=torch.zeros(3)) for _ in range(2)])
+        weight = TensorDict(x=torch.tensor([0.0, 0.5, 1.0]), batch_size=[3])
+        for _ in range(2):
+            result = fn(stack, torch.tensor([10.0, 20.0]), weight)
+            assert result["x"].tolist() == [[0, 5, 10], [0, 10, 20]]
         assert counter.frame_count == 1, f"Recompilation: {counter.frame_count} frames"
 
     def test_contains_key_order_no_recompile(self):

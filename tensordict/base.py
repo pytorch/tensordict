@@ -12,7 +12,6 @@ import enum
 import gc
 import importlib
 import importlib.util
-import inspect
 import json
 import operator
 import os.path
@@ -1281,6 +1280,13 @@ def _apply_on_members(
 _READING_OPS = set()
 
 
+def _fits_batch(shape: torch.Size, batch_size: torch.Size) -> bool:
+    """Whether ``shape`` broadcasts to ``batch_size``. The Dynamo of torch 2.11 cannot catch the error of ``torch.broadcast_shapes``."""
+    return len(shape) <= len(batch_size) and all(
+        size in (1, other) for size, other in zip(shape[::-1], batch_size[::-1])
+    )
+
+
 def _maybe_broadcast_other(
     op: str, n_other: int = 1, keywords: tuple = ()
 ) -> Callable[[Callable], Callable]:
@@ -1310,7 +1316,8 @@ def _maybe_broadcast_other(
         )
 
     def wrap_func(func):
-        names = None
+        # the names of the operands
+        names = func.__code__.co_varnames[1 : n_other + 1]
         if not inplace:
             _READING_OPS.add(id(func.__code__))
 
@@ -1319,13 +1326,8 @@ def _maybe_broadcast_other(
             # n passed by position. A tensor with dims by keyword keeps its
             # broadcasting (#3042), and clamp its error for a tensordict next
             # to a number.
-            nonlocal names
             if not kwargs or n >= n_other:
                 return ()
-            if names is None:
-                # one assignment, so that threads never see a partial tuple
-                params = list(inspect.signature(func).parameters.values())
-                names = tuple(p.name for p in params[1 : n_other + 1])
             moved = []
             for name in names[n:]:
                 if not _is_tensor_collection(type(kwargs.get(name))):
@@ -1492,6 +1494,22 @@ def _maybe_broadcast_other(
                 if isinstance(self_expand, LazyStackedTensorDict) and not is_non_tensor(
                     self_expand
                 ):
+                    moved = [
+                        k
+                        for k in by_keyword(len(others), kwargs)
+                        if not getattr(kwargs[k], "_is_whole", False)
+                    ]
+                    if moved:
+                        # Each member gets its part of a tensor, but that of a
+                        # tensordict only if it comes by position (#4197).
+                        if all(_fits_batch(kwargs[k].shape, shape) for k in moved):
+                            operands = [kwargs.pop(k) for k in moved]
+                            return new_func(self, *others, *operands, **kwargs)
+                        # It gets the whole of a tensordict whose batch size
+                        # does not fit, and its members must not split it.
+                        for k in moved:
+                            kwargs[k] = _unwrap_tensorclass(kwargs[k]).copy()
+                            object.__setattr__(kwargs[k], "_is_whole", True)
                     tensor_kwargs = [
                         k for k, v in kwargs.items() if isinstance(v, Tensor) and v.ndim
                     ]

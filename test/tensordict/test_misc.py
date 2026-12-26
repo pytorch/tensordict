@@ -1073,6 +1073,103 @@ class TestPointwiseOps:
         if op.endswith("_"):
             assert result is td
 
+    @pytest.mark.parametrize("op", ["addcmul", "addcdiv"])
+    @pytest.mark.parametrize("kind", ["dense", "lazy", "held"])
+    def test_addcmul_addcdiv_tensors_without_dims(self, op, kind):
+        # #4194: torch._foreach_addcmul takes no tensor without dims. The
+        # members of a lazy stack get such slices of a tensor.
+        x = torch.arange(1.0, 7.0).view(3, 2)
+
+        def make_td():
+            td = TensorDict(x=x.clone(), batch_size=[3])
+            if kind != "dense":
+                td = LazyStackedTensorDict(*td.unbind(0))
+            if kind == "held":
+                # in place, the tensor was written before the error
+                td = TensorDict(t=torch.ones(3), n=td, batch_size=[3])
+            return td
+
+        tensor, scalar = torch.tensor([2.0, 4.0, 5.0]), torch.tensor(3.0)
+        for a, b in (
+            (tensor, tensor),
+            (tensor, scalar),
+            (scalar, scalar),
+            (make_td(), tensor),
+            (scalar, make_td()),
+        ):
+            # a tensor lines up with the batch dims
+            operands = [
+                x if isinstance(o, TensorDictBase) else o.view(3, 1) if o.ndim else o
+                for o in (a, b)
+            ]
+            expected = getattr(torch, op)(x, *operands, value=0.5)
+            key = ("n", "x") if kind == "held" else "x"
+            td = make_td()
+            result = getattr(td, op)(a, b, value=0.5)
+            torch.testing.assert_close(result[key], expected)
+            assert getattr(td, op + "_")(a, b, value=0.5) is td
+            torch.testing.assert_close(td[key], expected)
+        # by keyword, a tensor with dims raises, as before, and one without dims
+        # next to a lazy stack of another batch size, whose rows would be mixed up
+        with pytest.raises(TypeError):
+            getattr(make_td(), op)(other1=tensor, other2=tensor)
+        if kind == "lazy":
+            stack = LazyStackedTensorDict(*make_td().expand(4, 3).unbind(0))
+            with pytest.raises(TypeError):
+                getattr(make_td(), op)(scalar, other2=stack)
+            assert getattr(make_td(), op)(scalar, stack).batch_size == (4, 3)
+
+    @pytest.mark.parametrize("op", ["lerp", "addcmul", "addcdiv"])
+    @pytest.mark.parametrize("kind", ["dense", "lazy"])
+    def test_lazy_stack_tensordict_by_keyword_next_to_tensor(self, op, kind):
+        # #4197: each member got the whole tensordict instead of its row
+        dense = TensorDict(
+            x=torch.arange(1.0, 4.0),
+            y=torch.arange(1.0, 7.0).view(3, 2),
+            batch_size=[3],
+        )
+        stack = LazyStackedTensorDict(*dense.unbind(0))
+        tensor, other = torch.tensor([2.0, 4.0, 5.0]), dense / 4
+        expected = getattr(dense, op)(tensor, other)
+        if kind == "lazy":
+            other = LazyStackedTensorDict(*other.unbind(0))
+        name = "weight" if op == "lerp" else "other2"
+        result = getattr(stack, op)(tensor, **{name: other})
+        assert isinstance(result, LazyStackedTensorDict)
+        torch.testing.assert_close(result["x"], expected["x"])
+        torch.testing.assert_close(result["y"], expected["y"])
+        assert getattr(stack, op + "_")(tensor, **{name: other}) is stack
+        torch.testing.assert_close(stack["x"], expected["x"])
+        torch.testing.assert_close(stack["y"], expected["y"])
+
+    def test_tensordict_by_keyword_of_other_batch_size(self):
+        # #4197: these were right before, because the tensors broadcast
+        td = TensorDict(x=torch.zeros(2), batch_size=[2])
+        end = TensorDict(x=torch.tensor([10.0]), batch_size=[1])
+        weight = TensorDict(x=torch.tensor([0.1, 0.5]))
+        assert td.lerp(end, weight=weight)["x"].tolist() == [1, 5]
+        assert td.addcmul(end, other2=weight)["x"].tolist() == [1, 5]
+        # one weight for each feature, next to a tensor
+        rows = [TensorDict(x=torch.zeros(3)) for _ in range(2)]
+        stack = LazyStackedTensorDict(*rows)
+        weight = TensorDict(x=torch.tensor([0.0, 0.5, 1.0]), batch_size=[3])
+        end = torch.tensor([10.0, 20.0])
+        assert stack.lerp(end, weight=weight)["x"].tolist() == [[0, 5, 10], [0, 10, 20]]
+        assert stack[:1].lerp(end[:1], weight=weight)["x"].tolist() == [[0, 5, 10]]
+        # nor do the rows of a stack of stacks split it, though they have its size
+        rows = [
+            LazyStackedTensorDict(*[TensorDict(x=torch.zeros(3)) for _ in range(3)])
+            for _ in end
+        ]
+        nested = LazyStackedTensorDict(*rows, stack_dim=1)
+        result = nested.lerp(torch.full((3, 2), 10.0), weight=weight)
+        assert (result["x"] == torch.tensor([0.0, 5.0, 10.0])).all()
+        # in place, a lazy stack with more batch dims
+        stack = LazyStackedTensorDict(*[TensorDict(x=torch.ones(())) for _ in end])
+        other = LazyStackedTensorDict(TensorDict(x=torch.ones(1) / 2, batch_size=[1]))
+        assert stack.addcmul_(end, other2=other) is stack
+        assert stack["x"].tolist() == [6, 11]
+
     @pytest.mark.parametrize("op", ["maximum", "minimum"])
     @pytest.mark.parametrize("other_type", ["tensordict", "float", "tensor"])
     def test_maximum_minimum_unbatched(self, op, other_type):
