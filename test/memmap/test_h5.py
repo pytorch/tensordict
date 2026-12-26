@@ -277,13 +277,13 @@ class TestH5Serialization:
         assert (nested_td.to_tensordict() == twin).all()
         assert not (twin == 9).any()
 
-    @pytest.mark.xfail(strict=True, reason="#3741")
-    def test_nested_set_at_missing_key_creates_no_group(self, nested_td):
-        # as td["n"].set_at_("zz", value, 0) does, the call creates the group
-        # n/zz before its KeyError; a TensorDict raises and writes nothing
+    @pytest.mark.parametrize("empty", [False, True])
+    def test_nested_set_at_missing_key_creates_no_group(self, nested_td, empty):
+        value = TensorDict() if empty else TensorDict(y=torch.ones(2))
         with pytest.raises(KeyError):
-            nested_td.set_at_(("n", "zz"), TensorDict(y=torch.ones(2)), 0)
+            nested_td.set_at_(("n", "zz"), value, 0)
         assert "zz" not in nested_td["n"].keys()
+        assert "zz" not in nested_td.file["n"]
 
     @pytest.mark.parametrize("allow_pickle", [None, True, False])
     def test_zarr_pickle_policy_does_not_change_h5(self, tmp_path, allow_pickle):

@@ -3581,6 +3581,10 @@ class PersistentTensorDict(
             self._process_key(key, new=not inplace)
             target_td = self._get_str(first_key, default=None)
             if target_td is None:
+                if idx is not None:
+                    # An indexed write needs an existing group. Creating one
+                    # here leaves an empty group even when a later leaf fails.
+                    raise KeyError(first_key)
                 metadata = None
                 if self._backend.metadata_on_create:
                     metadata = _attrs_metadata(value.batch_size, _source_names(value))
