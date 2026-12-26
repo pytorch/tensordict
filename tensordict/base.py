@@ -8290,8 +8290,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 )
             # We can swap target with value if the batch sizes are incongruent. We must make sure the id of target
             # stays the same though
-            self.batch_size = ()
-            # Remove all leaves, and update
+            # Remove the leaves before changing the batch size. Persistent
+            # backends can reject exclusion and must keep their original shape.
             ks = self.keys(True, True, is_leaf=is_leaf)
             self.exclude(*ks, inplace=True)
             self.batch_size = input_dict_or_td.batch_size

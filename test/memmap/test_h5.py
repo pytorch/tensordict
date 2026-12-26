@@ -7020,6 +7020,22 @@ def test_nontensor_from_tensordict_keeps_entry_on_disk(tmp_path):
     assert (file["data"] == td["data"]).all()
 
 
+def test_failed_update_preserves_persistent_batch_size(tmp_path):
+    source = TensorDict(x=torch.ones(3, 2), batch_size=[3])
+    td = PersistentTensorDict.from_dict(
+        source, filename=tmp_path / "update.h5", backend="h5"
+    )
+    try:
+        with pytest.raises(NotImplementedError):
+            td.update(
+                TensorDict(x=torch.zeros(4, 2), batch_size=[4]), update_batch_size=True
+            )
+        assert td.batch_size == source.batch_size
+        torch.testing.assert_close(td[0]["x"], source[0]["x"])
+    finally:
+        td.close()
+
+
 if __name__ == "__main__":
     args, unknown = argparse.ArgumentParser().parse_known_args()
     pytest.main([__file__, "--capture", "no", "--exitfirst"] + unknown)
