@@ -7445,6 +7445,46 @@ def _set_other_fields(cls, dest: TensorDictBase, source: TensorDictBase) -> None
             )
 
 
+_NON_TENSOR_BASE_KEYS = frozenset({"data", "_metadata", "_is_non_tensor"})
+_MEMMAP_METADATA_KEYS = frozenset({"memmap_prefix", "memmaped", "_share_non_tensor"})
+
+
+def _has_extra_non_tensor_fields(cls) -> bool:
+    return len(cls.__expected_keys__) > 3
+
+
+def _has_tensor_fields(obj: NonTensorDataBase) -> bool:
+    td = obj._tensordict
+    if type(td) is TensorDict:
+        return bool(td._tensordict)
+    return bool(td.keys())
+
+
+def _same_extra_fields(first: NonTensorDataBase, other: NonTensorDataBase) -> bool:
+    """Whether two NonTensorDataBase instances have the same class and equal extra fields."""
+    cls = type(first)
+    if type(other) is not cls:
+        return False
+    if _has_tensor_fields(first) or _has_tensor_fields(other):
+        return False
+    if not _has_extra_non_tensor_fields(cls):
+        return True
+    first_ntd = first._non_tensordict
+    other_ntd = other._non_tensordict
+    for key in cls.__expected_keys__:
+        if key in _NON_TENSOR_BASE_KEYS:
+            continue
+        v1 = first_ntd.get(key, NO_DEFAULT)
+        v2 = other_ntd.get(key, NO_DEFAULT)
+        if v1 is NO_DEFAULT or v2 is NO_DEFAULT:
+            if v1 is not v2:
+                return False
+            continue
+        if id(v1) != id(v2) and not _check_equal(v1, v2):
+            return False
+    return True
+
+
 class NonTensorDataBase(TensorClass):
     """A base class for tensordict entries that hold a Python object instead of a tensor.
 
@@ -7668,6 +7708,59 @@ class NonTensorDataBase(TensorClass):
             ignore_lock=ignore_lock,
         )
 
+    def _copy_non_tensordict(self, *, deepcopy_values: bool = False) -> dict[str, Any]:
+        non_tensordict = dict(self._non_tensordict)
+        data = self.data
+        while is_non_tensor(data):
+            data = data.data
+        non_tensordict["data"] = deepcopy(data) if deepcopy_values else data
+        metadata = non_tensordict.get("_metadata")
+        if metadata is not None:
+            metadata = {
+                key: value
+                for key, value in metadata.items()
+                if key not in _MEMMAP_METADATA_KEYS
+            } or None
+            if deepcopy_values and metadata is not None:
+                metadata = deepcopy(metadata)
+            non_tensordict["_metadata"] = metadata
+        if deepcopy_values and _has_extra_non_tensor_fields(type(self)):
+            for key, value in non_tensordict.items():
+                if key not in _NON_TENSOR_BASE_KEYS:
+                    non_tensordict[key] = deepcopy(value)
+        return non_tensordict
+
+    def _update_extra_fields(
+        self,
+        source: NonTensorDataBase,
+        *,
+        clone: bool = False,
+        locked: bool = False,
+    ) -> None:
+        cls = type(self)
+        if not _has_extra_non_tensor_fields(cls):
+            return
+        src_ntd = source._non_tensordict
+        for key in cls.__expected_keys__:
+            if key in _NON_TENSOR_BASE_KEYS or key not in src_ntd:
+                continue
+            val = src_ntd[key]
+            if clone:
+                val = deepcopy(val)
+            if locked:
+                self._non_tensordict[key] = val
+            else:
+                setattr(self, key, val)
+
+    def _differs_in_extra_fields(self, other: Any) -> bool:
+        if isinstance(other, NonTensorDataBase):
+            return not _same_extra_fields(self, other)
+        if isinstance(other, NonTensorStack):
+            return any(
+                self._differs_in_extra_fields(item) for item in other.tensordicts
+            )
+        return False
+
     def _update(
         self,
         input_dict_or_td: dict[str, CompatibleType] | T,
@@ -7684,6 +7777,7 @@ class NonTensorDataBase(TensorClass):
             data = input_dict_or_td.data
             if inplace and self._tensordict._is_shared:
                 _update_shared_nontensor(self._non_tensordict["data"], data)
+                self._update_extra_fields(input_dict_or_td, clone=clone, locked=True)
                 return self
             elif inplace and self._is_memmap:
                 _is_memmaped_from_above = self._is_memmaped_from_above()
@@ -7699,6 +7793,7 @@ class NonTensorDataBase(TensorClass):
                     _update_shared_nontensor(self._non_tensordict["data"], data)
                 else:
                     self._non_tensordict["data"] = data
+                self._update_extra_fields(input_dict_or_td, clone=clone, locked=True)
                 # Force json update by setting is memmap to False
                 if not _is_memmaped_from_above and "memmap_prefix" in self._metadata:
                     self._tensordict._is_memmap = False
@@ -7722,9 +7817,26 @@ class NonTensorDataBase(TensorClass):
                 # locked tensordicts. The consolidated metadata of a parent
                 # holds the old value.
                 self._non_tensordict["data"] = data
+                self._update_extra_fields(input_dict_or_td, clone=clone, locked=True)
                 self._tensordict._mark_consolidated_stale()
                 return self
             self.data = data
+            self._update_extra_fields(input_dict_or_td, clone=clone, locked=False)
+            if _has_tensor_fields(input_dict_or_td):
+                src_td = input_dict_or_td._tensordict
+                expected = type(self).__expected_keys__
+                matching = [
+                    key
+                    for key in src_td.keys()
+                    if key not in _NON_TENSOR_BASE_KEYS and key in expected
+                ]
+                if matching:
+                    self._tensordict._update(
+                        src_td,
+                        clone=clone,
+                        inplace=inplace,
+                        keys_to_update=matching,
+                    )
         elif isinstance(input_dict_or_td, NonTensorStack):
             raise ValueError(
                 "Cannot update a NonTensorDataBase object with a NonTensorStack. Call `non_tensor_data.maybe_to_stack()` "
@@ -7754,12 +7866,19 @@ class NonTensorDataBase(TensorClass):
             >>> type(stack).__name__, stack.tolist()
             ('NonTensorStack', ['a', 'a'])
         """
-        datalist = self.data
         if not self.batch_size:
             return self
-        for i in reversed(self.batch_size):
-            datalist = [datalist] * i
-        return NonTensorStack._from_list(datalist, device=self.device, ndim=self.ndim)
+        if type(self) is NonTensorData or 0 in self.batch_size:
+            datalist = self.data
+            for i in reversed(self.batch_size):
+                datalist = [datalist] * i
+            return NonTensorStack._from_list(
+                datalist, device=self.device, ndim=self.ndim
+            )
+        prev = self.empty(batch_size=(), device=self.device)
+        for dim in reversed(self.batch_size):
+            prev = NonTensorStack(*[prev.clone(False) for _ in range(dim)], stack_dim=0)
+        return prev
 
     def update_(
         self,
@@ -7831,11 +7950,24 @@ class NonTensorDataBase(TensorClass):
     def empty(self, recurse=False, *, device=NO_DEFAULT, batch_size=None, names=None):
         if names is None and batch_size is None:
             names = self._maybe_names()
-        return type(self)(
-            data=self.data,
-            batch_size=self.batch_size if batch_size is None else batch_size,
+        cls = type(self)
+        target_batch_size = self.batch_size if batch_size is None else batch_size
+        target_device = self.device if device is NO_DEFAULT else device
+        if not _has_extra_non_tensor_fields(cls) and cls in (NonTensorData, MetaData):
+            return cls(
+                data=self.data,
+                batch_size=target_batch_size,
+                names=names,
+                device=target_device,
+            )
+        td = TensorDict(
+            {},
+            batch_size=target_batch_size,
+            device=target_device,
             names=names,
-            device=self.device if device is NO_DEFAULT else device,
+        )
+        return cls._from_tensordict(
+            td, self._copy_non_tensordict(deepcopy_values=False), safe=False
         )
 
     def is_empty(self) -> bool:
@@ -7993,18 +8125,32 @@ class NonTensorDataBase(TensorClass):
         return self.update_(src, non_blocking=non_blocking)
 
     def clone(self, recurse: bool = True):
-        if recurse:
-            return type(self)(
-                data=deepcopy(self.data),
+        cls = type(self)
+        has_tensors = _has_tensor_fields(self)
+        if (
+            not has_tensors
+            and not _has_extra_non_tensor_fields(cls)
+            and cls in (NonTensorData, MetaData)
+        ):
+            return cls(
+                data=deepcopy(self.data) if recurse else self.data,
                 batch_size=self.batch_size,
                 device=self.device,
                 names=self.names if self._has_names() else None,
             )
-        return type(self)(
-            data=self.data,
-            batch_size=self.batch_size,
-            device=self.device,
-            names=self.names if self._has_names() else None,
+        if has_tensors:
+            td = self._tensordict.clone(recurse=recurse)
+            if td._is_shared:
+                td._is_shared = False
+        else:
+            td = TensorDict(
+                {},
+                batch_size=self.batch_size,
+                device=self.device,
+                names=self.names if self._has_names() else None,
+            )
+        return cls._from_tensordict(
+            td, self._copy_non_tensordict(deepcopy_values=recurse), safe=False
         )
 
     def copy(self):
@@ -8357,6 +8503,7 @@ class NonTensorData(NonTensorDataBase):
                 uniform
                 and isinstance(tensor, NonTensorData)
                 and _check_equal(tensor.data, tensors[0].data)
+                and _same_extra_fields(tensors[0], tensor)
             )
         if uniform:
             result_batch_size = list(batch_size)
@@ -8485,7 +8632,9 @@ class NonTensorData(NonTensorDataBase):
             ['a', 'b', 'a']
         """
         if not is_non_tensor(other) or (
-            isinstance(other, NonTensorDataBase) and _check_equal(self.data, other.data)
+            isinstance(other, NonTensorDataBase)
+            and _check_equal(self.data, other.data)
+            and _same_extra_fields(self, other)
         ):
             # every element has the value of self
             return super().where(
@@ -8513,12 +8662,24 @@ class NonTensorData(NonTensorDataBase):
         for _ in range(self.ndim):
             flat = [value for sublist in flat for value in sublist]
         if not flat or all(_check_equal(value, flat[0]) for value in flat[1:]):
-            result = type(self)(
-                data=flat[0] if flat else self.data,
-                batch_size=self.batch_size,
-                names=self._maybe_names(),
-                device=self.device,
-            )
+            if (
+                flat
+                and isinstance(other, NonTensorDataBase)
+                and not condition.any().item()
+            ):
+                result = other.empty(
+                    batch_size=self.batch_size,
+                    names=self._maybe_names(),
+                    device=self.device,
+                )
+            else:
+                result = self.empty(
+                    batch_size=self.batch_size,
+                    names=self._maybe_names(),
+                    device=self.device,
+                )
+                if flat:
+                    result._non_tensordict["data"] = flat[0]
         else:
             result = NonTensorStack._from_list(
                 values, device=self.device, ndim=self.ndim
@@ -8544,7 +8705,7 @@ class NonTensorData(NonTensorDataBase):
         if return_stack:
             return NonTensorStack(*list_of_non_tensor, stack_dim=dim)
         for data in list_of_non_tensor:
-            if not isinstance(data, cls):
+            if not isinstance(data, cls) or not _same_extra_fields(first, data):
                 return_stack = True
                 break
             # Hold the values and not their ids: shared memory returns a new object
@@ -8565,11 +8726,9 @@ class NonTensorData(NonTensorDataBase):
         if not return_stack:
             batch_size = list(first.batch_size)
             batch_size.insert(dim, len(list_of_non_tensor))
-            return NonTensorData(
-                data=first.data,
+            return first.empty(
                 batch_size=batch_size,
                 names=first._maybe_names(),
-                device=first.device,
             )
 
         return NonTensorStack(*list_of_non_tensor, stack_dim=dim)
@@ -8868,7 +9027,7 @@ class MetaData(NonTensorDataBase, metaclass=_MetaDataMeta):
         firstdata = NO_DEFAULT
         return_stack = False
         for data in list_of_non_tensor:
-            if not isinstance(data, cls):
+            if not isinstance(data, cls) or not _same_extra_fields(first, data):
                 return_stack = True
                 break
             value = data.data
@@ -8883,11 +9042,9 @@ class MetaData(NonTensorDataBase, metaclass=_MetaDataMeta):
         if not return_stack:
             batch_size = list(first.batch_size)
             batch_size.insert(dim, len(list_of_non_tensor))
-            return cls(
-                data=first.data,
+            return first.empty(
                 batch_size=batch_size,
                 names=first._maybe_names(),
-                device=first.device,
             )
 
         return NonTensorStack(*list_of_non_tensor, stack_dim=dim)
@@ -8971,11 +9128,17 @@ def _non_tensor_value_differs(dest: NonTensorData, value: Any) -> bool | None:
         # a NonTensorStack of different values
         return True
     if other is data:
+        if isinstance(value, NonTensorDataBase) and not _same_extra_fields(dest, value):
+            return True
         return False
     try:
-        return bool(other != data)
+        if bool(other != data):
+            return True
     except Exception:
         return None
+    if isinstance(value, NonTensorDataBase) and not _same_extra_fields(dest, value):
+        return True
+    return False
 
 
 class _BreakOnMemmap(threading.local):
@@ -9168,8 +9331,7 @@ class NonTensorStack(LazyStackedTensorDict):
 
     @classmethod
     def _from_nontensordata(cls, non_tensor: NonTensorData):
-        data = non_tensor.data
-        prev = NonTensorData(data=data, batch_size=[], device=non_tensor.device)
+        prev = non_tensor.empty(batch_size=(), device=non_tensor.device)
         for dim in reversed(non_tensor.shape):
             prev = cls(*[prev.clone(False) for _ in range(dim)], stack_dim=0)
         return prev
@@ -9517,6 +9679,16 @@ class NonTensorStack(LazyStackedTensorDict):
             keys_to_update=keys_to_update,
         )
 
+    def _differs_in_extra_fields(self, other: Any) -> bool:
+        if isinstance(other, NonTensorStack):
+            if len(self.tensordicts) != len(other.tensordicts):
+                return True
+            return any(
+                a._differs_in_extra_fields(b)
+                for a, b in zip(self.tensordicts, other.tensordicts)
+            )
+        return any(item._differs_in_extra_fields(other) for item in self.tensordicts)
+
     def _update(
         self,
         input_dict_or_td: dict[str, CompatibleType] | T,
@@ -9530,14 +9702,13 @@ class NonTensorStack(LazyStackedTensorDict):
         update_batch_size: bool = False,
         ignore_lock: bool = False,
     ) -> T:
-        if isinstance(input_dict_or_td, NonTensorData):
-            # One NonTensorData per member, with the member's batch size: a
+        if isinstance(input_dict_or_td, NonTensorDataBase):
+            # One entry per member, with the member's batch size: a
             # member that is a NonTensorData with batch dims cannot be updated
             # with a NonTensorStack
-            data = input_dict_or_td.data
             input_dict_or_td = NonTensorStack(
                 *[
-                    NonTensorData(data, batch_size=td.batch_size, device=td.device)
+                    input_dict_or_td.empty(batch_size=td.batch_size, device=td.device)
                     for td in self.tensordicts
                 ],
                 stack_dim=self.stack_dim,

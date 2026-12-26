@@ -2069,13 +2069,21 @@ class TensorDict(TensorDictBase):
                         inplace=False,
                         ignore_lock=True,
                     )
-            dest_data = dest[idx].tolist()
+            dest_at_idx = dest[idx]
+            dest_data = dest_at_idx.tolist()
             value_data = value.tolist()
             try:
                 is_diff = bool(dest_data != value_data)
             except Exception:
                 # Arrays, tensors and data frames compare elementwise, and the
                 # result has no single truth value: write the value anyway.
+                is_diff = True
+            if (
+                not is_diff
+                and is_non_tensor(dest_at_idx)
+                and is_non_tensor(value)
+                and dest_at_idx._differs_in_extra_fields(value)
+            ):
                 is_diff = True
             if is_diff:
                 if _is_stack_of_batchless_non_tensors(dest):
@@ -2100,12 +2108,8 @@ class TensorDict(TensorDictBase):
                     # A NonTensorData without batch dims: the Ellipsis selects
                     # the whole entry, and setitem on it does not write the
                     # data, so build the new entry instead
-                    dest_val = type(dest)(
-                        data=value.data,
-                        batch_size=dest.batch_size,
-                        names=dest._maybe_names(),
-                        device=dest.device,
-                    )
+                    dest_val = dest.clone(recurse=False)
+                    dest_val._update(value, inplace=False)
                 else:
                     if converted and is_tensorclass(value):
                         # The data was converted to a NonTensorData with the

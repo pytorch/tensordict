@@ -25,7 +25,7 @@ import warnings
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy as shallow_copy, deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from multiprocessing.managers import BaseProxy
 from multiprocessing.sharedctypes import SynchronizedBase
 from types import SimpleNamespace
@@ -6607,6 +6607,291 @@ class TestUnbatchedTensor:
         )
         assert td.batch_size == torch.Size([4])
         assert "query" in td.keys()
+
+
+class _Label(NonTensorData):
+    source: str = "unknown"
+    tags: list = field(default_factory=list)
+
+
+class _MetaLabel(MetaData):
+    source: str = "unknown"
+    tags: list = field(default_factory=list)
+
+
+class _TypedMetaLabel(MetaData[str]):
+    source: str = "unknown"
+
+
+class TestNonTensorSubclassFields:
+    """Regression tests for #4211: extra fields on NonTensorData/MetaData subclasses."""
+
+    @pytest.mark.parametrize("cls", [_Label, _MetaLabel])
+    def test_store_and_transforms_keep_extra_fields(self, cls, tmp_path):
+        td = TensorDict(image=torch.zeros(2, 3), batch_size=[2])
+        # Storing an entry whose batch_size differs from td's calls clone(False)
+        td["label"] = cls("cat", source="ImageNet", tags=["a"])
+        assert type(td.get("label")) is cls
+        assert td.get("label").source == "ImageNet"
+        assert td.get("label").tags == ["a"]
+
+        # clone(True) preserves and deepcopies extra fields
+        cloned = td.clone()
+        assert cloned.get("label").source == "ImageNet"
+        assert cloned.get("label").tags == ["a"]
+        cloned.get("label").tags.append("b")
+        assert td.get("label").tags == ["a"]
+
+        assert td.clone(False).get("label").source == "ImageNet"
+        assert td.copy().get("label").source == "ImageNet"
+        assert td.to("cpu").get("label").source == "ImageNet"
+        assert td.apply(lambda x: x).get("label").source == "ImageNet"
+        assert td.detach().get("label").source == "ImageNet"
+        assert td.consolidate().get("label").source == "ImageNet"
+        assert td.consolidate(metadata=True).get("label").source == "ImageNet"
+
+        dc = deepcopy(td)
+        assert dc.get("label").source == "ImageNet"
+        dc.get("label").tags.append("c")
+        assert td.get("label").tags == ["a"]
+
+        assert (td + 1).get("label").source == "ImageNet"
+
+        # Direct empty() and clone() on the entry
+        entry = cls("cat", source="ImageNet", tags=["a"], batch_size=[2], names=["n"])
+        assert entry.empty().source == "ImageNet"
+        assert entry.empty().names == ["n"]
+        assert entry.empty(batch_size=[3]).source == "ImageNet"
+        assert entry.empty(batch_size=[3])._maybe_names() is None
+        assert entry.clone().source == "ImageNet"
+        assert entry.clone(False).source == "ImageNet"
+
+        # memmap + load_memmap (both with and without batch dims)
+        p_batched = tmp_path / "batched"
+        td.memmap(p_batched)
+        loaded = TensorDict.load_memmap(p_batched)
+        assert type(loaded.get("label")) is cls
+        assert loaded.get("label").source == "ImageNet"
+        assert loaded.get("label").tags == ["a"]
+
+        p_scalar = tmp_path / "scalar"
+        td0 = TensorDict(image=torch.zeros(3), batch_size=[])
+        td0["label"] = cls("cat", source="ImageNet", tags=["a"])
+        td0.memmap(p_scalar)
+        loaded0 = TensorDict.load_memmap(p_scalar)
+        assert loaded0.get("label").source == "ImageNet"
+        assert loaded0.get("label").tags == ["a"]
+
+    @pytest.mark.parametrize("cls", [_Label, _MetaLabel])
+    @pytest.mark.parametrize("op", ["update_", "copy_", "set_", "locked_update_"])
+    def test_update_and_copy_update_extra_fields(self, cls, op):
+        td = TensorDict(image=torch.zeros(2, 3), batch_size=[2])
+        td["label"] = cls("cat", source="ImageNet", tags=["a"], batch_size=[2])
+        src = TensorDict(image=torch.ones(2, 3), batch_size=[2])
+        src["label"] = cls("dog", source="COCO", tags=["x"], batch_size=[2])
+
+        if op == "update_":
+            td.update_(src)
+        elif op == "copy_":
+            td.copy_(src)
+        elif op == "set_":
+            td.set_("label", src.get("label"))
+        elif op == "locked_update_":
+            td.lock_()
+            td.update_(src)
+
+        assert td.get("label").data == "dog"
+        assert td.get("label").source == "COCO"
+        assert td.get("label").tags == ["x"]
+
+    @pytest.mark.parametrize("cls", [_Label, _MetaLabel])
+    def test_update_memmap_and_shared_extra_fields(self, cls, tmp_path):
+        td = TensorDict(image=torch.zeros(2, 3), batch_size=[2])
+        td["label"] = cls("cat", source="ImageNet", tags=["a"], batch_size=[2])
+        src = TensorDict(image=torch.ones(2, 3), batch_size=[2])
+        src["label"] = cls("dog", source="COCO", tags=["z"], batch_size=[2])
+
+        # memmap_ + update_ writes updated extra fields to disk
+        td_m = td.clone().memmap_(tmp_path)
+        td_m.update_(src)
+        reloaded = TensorDict.load_memmap(tmp_path)
+        assert reloaded.get("label").data == "dog"
+        assert reloaded.get("label").source == "COCO"
+        assert reloaded.get("label").tags == ["z"]
+
+        # share_memory_ + update_ + clone
+        td_s = td.clone().share_memory_()
+        td_s.update_(src)
+        assert td_s.get("label").data == "dog"
+        assert td_s.get("label").source == "COCO"
+        assert td_s.clone().get("label").source == "COCO"
+        assert not td_s.clone().get("label").is_shared()
+
+        # update_(..., clone=True) deepcopies mutable extra fields
+        dst_item = cls("cat", source="ImageNet", tags=["a"], batch_size=[2])
+        src_item = cls("dog", source="COCO", tags=["b"], batch_size=[2])
+        dst_item.update_(src_item, clone=True)
+        src_item.tags.append("mutated")
+        assert dst_item.tags == ["b"]
+
+        # Cross-type updates neither lose nor inject extra fields
+        dst_sub = cls("cat", source="ImageNet", batch_size=[2])
+        dst_sub.update_(NonTensorData("dog", batch_size=[2]))
+        assert dst_sub.data == "dog"
+        assert dst_sub.source == "ImageNet"
+
+        dst_plain = NonTensorData("cat", batch_size=[2])
+        dst_plain.update_(cls("dog", source="COCO", batch_size=[2]))
+        assert dst_plain.data == "dog"
+        assert "source" not in dst_plain._non_tensordict
+
+        # Batchless ellipsis setitem
+        td0 = TensorDict(image=torch.zeros(3), batch_size=[])
+        td0["label"] = cls("cat", source="ImageNet", tags=["a"])
+        td0[...] = TensorDict(
+            image=torch.ones(3),
+            label=cls("dog", source="COCO", tags=["q"]),
+            batch_size=[],
+        )
+        assert td0.get("label").data == "dog"
+        assert td0.get("label").source == "COCO"
+        assert td0.get("label").tags == ["q"]
+
+    def test_cat_and_stack_extra_fields(self):
+        td1 = TensorDict(image=torch.zeros(2, 3), batch_size=[2])
+        td1["label"] = _Label("cat", source="ImageNet", tags=["a"], batch_size=[2])
+        td2_same = TensorDict(image=torch.ones(2, 3), batch_size=[2])
+        td2_same["label"] = _Label("cat", source="ImageNet", tags=["a"], batch_size=[2])
+        td2_diff = TensorDict(image=torch.ones(2, 3), batch_size=[2])
+        td2_diff["label"] = _Label("cat", source="COCO", tags=["b"], batch_size=[2])
+
+        cat_same = torch.cat([td1, td2_same], dim=0).get("label")
+        assert type(cat_same) is _Label
+        assert cat_same.source == "ImageNet"
+        assert cat_same.tags == ["a"]
+
+        cat_diff = torch.cat([td1, td2_diff], dim=0).get("label")
+        assert type(cat_diff) is NonTensorStack
+        assert [x.source for x in cat_diff.unbind(0)] == [
+            "ImageNet",
+            "ImageNet",
+            "COCO",
+            "COCO",
+        ]
+
+        # NonTensorData._stack_non_tensor with capture_non_tensor_stack=True
+        with _set_capture_non_tensor_stack(True):
+            st_same = torch.stack([td1, td2_same]).get("label")
+            assert type(st_same) is _Label
+            assert st_same.source == "ImageNet"
+
+            st_diff = torch.stack([td1, td2_diff]).get("label")
+            assert type(st_diff) is NonTensorStack
+            assert [x.source for x in st_diff.unbind(0)] == ["ImageNet", "COCO"]
+
+        # MetaData torch.stack and default_collate
+        shared = {"k": 1}
+        m1 = TensorDict(image=torch.zeros(2, 3), batch_size=[2])
+        m1["label"] = _MetaLabel(shared, source="ImageNet", tags=["a"], batch_size=[2])
+        m2_same = TensorDict(image=torch.ones(2, 3), batch_size=[2])
+        m2_same["label"] = _MetaLabel(
+            shared, source="ImageNet", tags=["a"], batch_size=[2]
+        )
+        m2_diff = TensorDict(image=torch.ones(2, 3), batch_size=[2])
+        m2_diff["label"] = _MetaLabel(shared, source="COCO", tags=["b"], batch_size=[2])
+
+        for stacked in (
+            torch.stack([m1, m2_same]),
+            torch.utils.data.default_collate([m1, m2_same]),
+        ):
+            lbl = stacked.get("label")
+            assert type(lbl) is _MetaLabel
+            assert lbl.data is shared
+            assert lbl.source == "ImageNet"
+            assert lbl.tags == ["a"]
+
+        for stacked in (
+            torch.stack([m1, m2_diff]),
+            torch.utils.data.default_collate([m1, m2_diff]),
+        ):
+            lbl = stacked.get("label")
+            assert type(lbl) is NonTensorStack
+            assert [x.source for x in lbl.unbind(0)] == ["ImageNet", "COCO"]
+
+    def test_maybe_to_stack_partial_write_expand_where(self):
+        # maybe_to_stack keeps subclass & extra fields on each element
+        lbl = _Label("cat", source="ImageNet", tags=["a"], batch_size=[3])
+        stack = lbl.maybe_to_stack()
+        assert type(stack) is NonTensorStack
+        assert all(
+            type(x) is _Label and x.source == "ImageNet" for x in stack.unbind(0)
+        )
+
+        # Partial write with different data OR same data & different extra field
+        for new_data in ("dog", "cat"):
+            td = TensorDict(image=torch.zeros(3, 2), batch_size=[3])
+            td["label"] = _Label("cat", source="ImageNet", batch_size=[3])
+            td[1] = TensorDict(
+                image=torch.ones(2),
+                label=_Label(new_data, source="COCO"),
+                batch_size=[],
+            )
+            assert [(x.data, x.source) for x in td.get("label").unbind(0)] == [
+                ("cat", "ImageNet"),
+                (new_data, "COCO"),
+                ("cat", "ImageNet"),
+            ]
+
+        # expand
+        expanded = _Label("cat", source="ImageNet", batch_size=[1]).expand(3)
+        assert type(expanded) is _Label
+        assert expanded.source == "ImageNet"
+        expanded0 = _Label("cat", source="ImageNet", batch_size=[1]).expand(0)
+        assert type(expanded0) is _Label
+        assert expanded0.source == "ImageNet"
+
+        # where
+        x = _Label("cat", source="ImageNet", batch_size=[2])
+        y = _Label("dog", source="COCO", batch_size=[2])
+        assert x.where(torch.tensor([True, True]), y).source == "ImageNet"
+        assert x.where(torch.tensor([False, False]), y).source == "COCO"
+        y_same = _Label("cat", source="COCO", batch_size=[2])
+        assert x.where(torch.tensor([False, False]), y_same).source == "COCO"
+
+        # NonTensorStack.update_ from a subclass entry
+        st = torch.stack([_Label("a", source="S1"), _Label("b", source="S2")])
+        st.update_(_Label("c", source="S3", batch_size=[2]))
+        assert [(el.data, el.source) for el in st.unbind(0)] == [
+            ("c", "S3"),
+            ("c", "S3"),
+        ]
+
+    def test_typed_metadata_subclass_extra_fields(self):
+        td = TensorDict(image=torch.zeros(2, 3), batch_size=[2])
+        td["label"] = _TypedMetaLabel("cat", source="ImageNet")
+        assert type(td.get("label")) is _TypedMetaLabel
+        assert td.get("label").source == "ImageNet"
+        assert td.clone().get("label").source == "ImageNet"
+        assert td.to("cpu").get("label").source == "ImageNet"
+
+        td.update_(
+            TensorDict(
+                image=torch.ones(2, 3),
+                label=_TypedMetaLabel("dog", source="COCO", batch_size=[2]),
+                batch_size=[2],
+            )
+        )
+        assert td.get("label").data == "dog"
+        assert td.get("label").source == "COCO"
+
+        with pytest.raises(TypeError, match="Expected data of type str, got int"):
+            td.update_(
+                TensorDict(
+                    image=torch.ones(2, 3),
+                    label=NonTensorData(123, batch_size=[2]),
+                    batch_size=[2],
+                )
+            )
 
 
 if __name__ == "__main__":
