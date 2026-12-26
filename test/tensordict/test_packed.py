@@ -4235,6 +4235,35 @@ class TestSaveLoad:
             batch.memmap(saved, num_threads=num_threads)
         assert files() == before
 
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("lazy", [False, True])
+    def test_save_over_the_files_that_it_reads(self, lazy, num_threads, tmp_path):
+        # The second entry is mapped to a file that the save of the first one
+        # overwrites (#4190)
+        def make(*entries):
+            if lazy:
+                return lazy_stack([TensorDict(a=x, batch_size=[2]) for x in entries])
+            return TensorDict(dict(zip("ab", entries)), batch_size=[2])
+
+        a, b = (Packed(_atoms(3), counts=counts) for counts in ([1, 2], [2, 1]))
+        make(a, b).memmap(tmp_path)
+        old = TensorDict.load_memmap(tmp_path)
+        old = [td["a"] for td in old.tensordicts] if lazy else [old["a"], old["b"]]
+        td = make(*old[::-1])
+        td.memmap(tmp_path, copy_existing=True, num_threads=num_threads)
+        assert tensordict.assert_close(TensorDict.load_memmap(tmp_path), make(b, a))
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    def test_save_counts_over_a_file_that_it_reads(self, num_threads, tmp_path):
+        # "b" is mapped to the file that the counts of "a" go to
+        TensorDict(a=TensorDict(counts=torch.tensor([7, 8]))).memmap(tmp_path)
+        old = TensorDict.load_memmap(tmp_path)["a", "counts"]
+        td = TensorDict(a=Packed(_atoms(3), counts=[1, 2]), b=old, batch_size=[2])
+        td.memmap(tmp_path, copy_existing=True, num_threads=num_threads)
+        loaded = TensorDict.load_memmap(tmp_path)
+        assert loaded["a"].counts.tolist() == [1, 2]
+        assert loaded["b"].tolist() == [7, 8]
+
     def test_load_into_a_class_that_checks_its_values(self, tmp_path):
         batch = TensorDict(
             a=Packed(_CheckedRows(torch.arange(3.0), batch_size=[3]), counts=[1, 2]),
