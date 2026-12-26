@@ -4155,6 +4155,33 @@ class TestNonTensorData:
             td.update_({"s": value})
             assert td["s"] == value.partition("\0")[0]
 
+    @pytest.mark.parametrize("value", ["abc", 3, 1.5, True], ids=str)
+    @pytest.mark.parametrize("strategy", ["shared", "memmap"])
+    def test_shared_values_pickle(self, value, strategy, tmpdir):
+        # #3623: a pickle of a shared value holds the value, so that the
+        # tensordict goes through a queue. Pickling raised a RuntimeError
+        td = TensorDict(
+            x=torch.arange(4.0),
+            v=NonTensorData(value, batch_size=[4]),
+            p=_Data(data="pp", batch_size=[4]),
+            batch_size=[4],
+        )
+        if strategy == "shared":
+            td.share_memory_()
+        else:
+            td.memmap_(tmpdir, share_non_tensor=True)
+        queue = mp.Queue()
+        queue.put(td)
+        for copy in (pickle.loads(pickle.dumps(td)), queue.get(timeout=60)):
+            assert type(copy.get("v").data) is type(value)
+            assert copy["v"] == value
+            assert copy["p"].data == "pp"
+            assert copy["x"].tolist() == [0.0, 1.0, 2.0, 3.0]
+            assert copy.get("v").is_locked
+            copy.update({"v": NonTensorData("new", batch_size=[4])}, inplace=True)
+            assert copy["v"] == "new"
+            assert td["v"] == value
+
     def test_shared_array_of_user_plain_lock(self):
         # #4039: a write takes the lock of the entry once, as another take of a
         # plain Lock never returns
@@ -5113,8 +5140,11 @@ class TestNonTensorData:
                 return stack.tolist()
             return type(td["s"]), list(td["s"])
 
-        # (the memory-mapped members do not pickle back to the same bytes)
-        self._check_general_path(fn, monkeypatch, round_trip=source != "memmap")
+        # (the memory-mapped and shared members do not pickle back to the same
+        # bytes)
+        self._check_general_path(
+            fn, monkeypatch, round_trip=source not in ("memmap", "shared")
+        )
 
     def test_flat_stack_fast_path_taken(self):
         tc = sys.modules["tensordict.tensorclass"]
