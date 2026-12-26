@@ -1598,21 +1598,6 @@ def _ragged_numel(td, is_compiling: bool) -> int | None:
     return total
 
 
-def _refuse_packed_members(tds: Sequence[TensorDictBase]) -> None:
-    """Raises for a ``Packed`` entry, which a lazy stack cannot hold as a member.
-
-    The entries of its members end here too when the stack reads them: its
-    generic code would take the rows for elements, and a joined copy for a view.
-    Only called once such an entry exists.
-    """
-    if is_dynamo_compiling():
-        found = any(map(_is_packed, set(map(type, tds))))
-    else:
-        found = _td_base._PACKED in map(type, tds)
-    if found:
-        raise NotImplementedError(_NO_PACKED_MEMBERS)
-
-
 def _find_written_tensors(
     td, folder: str, tensors: list, robust: bool, copy_existing: bool, check: bool
 ) -> None:
@@ -1889,8 +1874,11 @@ class LazyStackedTensorDict(TensorDictBase):
             self._empty_stack_names = td0._maybe_names()
         else:
             td0 = tensordicts[0]
-            if _td_base._PACKED is not None:
-                _refuse_packed_members(tensordicts)
+            # a lazy stack cannot hold a Packed entry as a member: see _NO_PACKED_MEMBERS
+            if _td_base._PACKED is not None and _td_base._PACKED in set(
+                map(type, tensordicts)
+            ):
+                raise NotImplementedError(_NO_PACKED_MEMBERS)
             device = td0.device
             if names is not None:
                 warnings.warn(
@@ -6751,8 +6739,8 @@ class LazyStackedTensorDict(TensorDictBase):
                 "Expected new value to be TensorDictBase instance but got "
                 f"{type(tensordict)} instead."
             )
-        if _td_base._PACKED is not None:
-            _refuse_packed_members([tensordict])
+        if _td_base._PACKED is not None and type(tensordict) is _td_base._PACKED:
+            raise NotImplementedError(_NO_PACKED_MEMBERS)
         if self.tensordicts:
             batch_size = self.tensordicts[0].batch_size
             device = self.tensordicts[0].device
@@ -6827,8 +6815,10 @@ class LazyStackedTensorDict(TensorDictBase):
                 "Expected new value to be TensorDictBase instance but got "
                 f"{[type(tensordict) for tensordict in tensordict]} instead."
             )
-        if _td_base._PACKED is not None:
-            _refuse_packed_members(tensordict)
+        if _td_base._PACKED is not None and _td_base._PACKED in set(
+            map(type, tensordict)
+        ):
+            raise NotImplementedError(_NO_PACKED_MEMBERS)
         # an empty stack checks the new members against the first one
         td0 = self.tensordicts[0] if self.tensordicts else tensordict[0]
         batch_size = td0.batch_size
