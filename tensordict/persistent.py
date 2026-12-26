@@ -3671,6 +3671,10 @@ class PersistentTensorDict(
             # If we have a nested key, let's make sure we have the corresponding TD registered
             if subkey:
                 self._get_tuple((first_key, *subkey[:-1]), default=NO_DEFAULT)
+        if self.is_locked:
+            # File reads return copies. A write leaves cached reads on this
+            # file and its locked holders pointing at the previous values.
+            self._erase_cache_and_parents()
         return self
 
     # Override: asks the file, without listing the keys.

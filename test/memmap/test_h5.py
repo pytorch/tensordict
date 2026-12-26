@@ -7020,6 +7020,27 @@ def test_nontensor_from_tensordict_keeps_entry_on_disk(tmp_path):
     assert (file["data"] == td["data"]).all()
 
 
+@pytest.mark.parametrize("indexed", [False, True])
+def test_locked_file_read_after_set(tmp_path, indexed):
+    source = TensorDict(x=torch.zeros(3), batch_size=[3])
+    data = PersistentTensorDict.from_dict(source, filename=tmp_path / "data.h5")
+    try:
+        holder = TensorDict(group=data, batch_size=[3]).lock_()
+        for value in (1.0, 2.0):
+            data.detach()
+            holder + 0
+            if indexed:
+                data.set_at_("x", torch.tensor(value), 1)
+            else:
+                data.set_("x", torch.full((3,), value))
+            expected = data["x"]
+            assert expected[1] == value
+            torch.testing.assert_close(data.detach()["x"], expected)
+            torch.testing.assert_close((holder + 0)["group", "x"], expected)
+    finally:
+        data.close()
+
+
 if __name__ == "__main__":
     args, unknown = argparse.ArgumentParser().parse_known_args()
     pytest.main([__file__, "--capture", "no", "--exitfirst"] + unknown)
