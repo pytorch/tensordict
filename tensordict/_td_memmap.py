@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextvars
+import functools
 import json
 import os
 import uuid
@@ -15,6 +16,7 @@ from pathlib import Path
 
 import torch
 from tensordict._tensorcollection import TensorCollection
+from tensordict._utils_key_json import _encode_key_for_filesystem
 from tensordict.memmap import _raise_if_jagged, MemoryMappedTensor
 from tensordict.utils import _shape
 
@@ -69,17 +71,19 @@ class _TopLevelSave:
     them, with no keys: the threads insert the leaves in the order they finish,
     and :func:`_complete_save` puts the keys back in order and erases the lock
     caches (#3909).
+    ``copies`` comes from :func:`_copy_overwritten`.
     """
 
-    __slots__ = ("save_id", "metadata_file", "inplace_futures", "key_orders")
+    __slots__ = ("save_id", "metadata_file", "inplace_futures", "key_orders", "copies")
 
-    def __init__(self, *, track_inplace: bool = False):
+    def __init__(self, *, track_inplace: bool = False, copies: dict | None = None):
         self.save_id: str | None = None
         self.metadata_file: Path | None = None
         self.inplace_futures: (
             dict[int, tuple[object, list[concurrent.futures.Future]]] | None
         ) = {} if track_inplace else None
         self.key_orders = []
+        self.copies = copies
 
     def lazy_stack_id(self) -> str:
         if self.save_id is None:
@@ -98,29 +102,102 @@ class _TopLevelSave:
             self.inplace_futures[id(td)] = (td, futures)
 
 
+def _source_file(value) -> str | None:
+    """Returns the file that ``value`` is memory-mapped to, or ``None``."""
+    if isinstance(value, MemoryMappedTensor):
+        return value._filename
+    try:
+        # also names the file of a view, or after detach()
+        return value.untyped_storage().filename
+    except Exception:  # a sparse tensor, for example, has no storage
+        return None
+
+
+def _copy_overwritten(
+    tensors, prefix: str, robust: bool, ordered: bool
+) -> dict[Path, torch.Tensor]:
+    """Copies the tensors that a save would read from a file that it has overwritten (#4190).
+
+    ``tensors`` comes from ``_find_written_tensors``, called with ``prefix``.
+    Returns the copies by the file that each is saved in. Threads write in any
+    order: pass ``ordered=False``.
+    """
+    sources = [_source_file(value) for _, _, value in tensors]
+    if not any(sources):
+        return {}
+    names = [
+        f"{folder[len(prefix) :]}{_encode_key_for_filesystem(key, robust=robust)}.memmap"
+        for folder, key, _ in tensors
+    ]
+    written = {}
+    for i, name in enumerate(names):
+        written.setdefault(name, i)
+    depth = 1 + max(name.count(os.sep) for name in written)
+    real_prefix = None
+    is_prefix = functools.cache(functools.partial(_is_same_folder, prefix))
+    copies = {}
+    for i, source in enumerate(sources):
+        if not source:
+            continue
+        # Without links below prefix, the path of a file that the save
+        # overwrites is a spelling of prefix, and then a name of written.
+        start, starts = len(source) + 1, []
+        for _ in range(min(depth, 1 + source.count(os.sep))):
+            start = source.rfind(os.sep, 0, start - 1) + 1
+            if source[start:] in written:
+                starts.append(start)
+        for start in starts:
+            first = written[source[start:]]
+            if first < i if ordered else first != i:
+                if real_prefix is None:
+                    real_prefix = os.path.join(os.path.realpath(prefix), "")
+                # Ask the file system once per older save, not for each folder
+                # in it: these are not links, so their names have to match.
+                if real_prefix.endswith(source[starts[-1] : start]) and is_prefix(
+                    source[:start]
+                ):
+                    copies[Path(prefix + names[i])] = tensors[i][2].detach().clone()
+                    break
+    return copies
+
+
+def _is_same_folder(folder: str, other: str) -> bool:
+    """Returns whether two paths name one folder that exists. An empty path names the working directory."""
+    try:
+        return os.path.samefile(folder or os.curdir, other or os.curdir)
+    except (OSError, ValueError):
+        return False
+
+
 def _memmap_top_level(td, prefix, *, return_early: bool = False, **kwargs):
     """Calls ``td._memmap_`` for a top-level save, and returns its result and its save.
 
     Pass the save to :func:`_complete_save` once the files are written.
     """
-    if (
-        prefix is not None
-        and not (kwargs["copy_existing"] or kwargs["like"])
-        # with robust_key=False, a key can name a file outside of prefix
-        and (kwargs["robust_key"] or kwargs["robust_key"] is None)
-        # the future raises the error
-        and not return_early
-    ):
-        from tensordict._lazy import _raise_if_mapped_elsewhere
+    copies = None
+    if prefix is not None and not kwargs["like"]:
+        from tensordict._lazy import _find_written_tensors
 
-        # #4183: before a file of an earlier save changes
+        # before a file of an earlier save changes
         folder = str(prefix.absolute())
         if not folder.endswith(os.sep):  # it does at the root
             folder += os.sep
-        _raise_if_mapped_elsewhere(td, folder)
+        robust = kwargs["robust_key"] or kwargs["robust_key"] is None
+        # with robust_key=False, a key can name a file outside of prefix, and
+        # with return_early=True, the future raises the error
+        check = robust and not return_early
+        tensors = []
+        _find_written_tensors(
+            td, folder, tensors, robust, kwargs["copy_existing"], check
+        )
+        if len(tensors) > 1:
+            copies = _copy_overwritten(
+                tensors, folder, robust, kwargs["executor"] is None
+            )
+        del tensors  # memmap_() frees each tensor once it is written
     track_inplace = bool(kwargs.get("inplace")) and kwargs.get("executor") is not None
     save = (
-        _TopLevelSave(track_inplace=track_inplace)
+        _TopLevelSave(track_inplace=track_inplace, copies=copies)
         if prefix is not None or kwargs.get("executor") is not None
         else None
     )
