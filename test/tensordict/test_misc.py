@@ -2264,10 +2264,8 @@ class TestMemmap:
     )
     @legacy_lazy_mode()
     def test_saved_view_operation_roundtrip(
-        self, tmp_path, monkeypatch, archive, device, op, kwargs
+        self, tmp_path, archive, device, op, kwargs
     ):
-        # The stdlib backend serializes the torch.Size emitted by legacy view().
-        monkeypatch.setattr("tensordict._utils_key_json._JSON_BACKEND", "json")
         source = TensorDict(
             {"x": torch.arange(24).reshape(2, 1, 3, 4)}, batch_size=[2, 1, 3]
         )

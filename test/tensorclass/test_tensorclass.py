@@ -322,19 +322,10 @@ def test_tensorclass_stub_methods():
         )
 
 
-# Names on which the TensorClass stub and runtime tensorclasses differ on purpose.
-_TENSORCLASS_STUB_EXCLUSIONS = {
-    # Deprecated (removed in TensorDict 0.17). It forwards to
-    # LazyStackedTensorDict.extend, so it works only when the tensorclass wraps
-    # a lazy stack; TensorDictBase has no extend.
-    "extend",
-}
-
-
 @pytest.mark.skipif(IS_FB, reason="not working on fbcode")
 @pytest.mark.parametrize("form", ["decorator", "subclass"])
 def test_tensorclass_instance_methods(form):
-    exclusions = set(_TENSORCLASS_STUB_EXCLUSIONS)
+    exclusions = set()
     if form == "decorator":
 
         @tensorclass
@@ -359,8 +350,6 @@ def test_tensorclass_instance_methods(form):
 @pytest.mark.skipif(IS_FB, reason="not working on fbcode")
 @pytest.mark.parametrize("cls", [NonTensorDataBase, NonTensorStack])
 def test_non_tensor_stub_maybe_to_stack(cls):
-    # The deprecation warning of NonTensorStack.from_nontensordata points to
-    # NonTensorData.maybe_to_stack.
     assert hasattr(cls, "maybe_to_stack")
     stub_attrs = _get_class_attrs_from_pyi(
         str(_TENSORDICT_DIR / "tensorclass.pyi"), cls.__name__
@@ -7452,9 +7441,10 @@ class TestTensorClass:
         nd.data = nd
         assert nd.data == "hi"
 
-    def test_update_ignore_lock_deprecated(self):
-        # #2260: ignore_lock=True warns once per call, also when the update
-        # goes on into the tensordict of the tensorclass and its nested entries
+    @pytest.mark.parametrize("ignore_lock", [False, True])
+    def test_update_ignore_lock_raises(self, ignore_lock):
+        # TensorDict 0.17 removed the argument: update() does not write it as an
+        # entry
         @tensorclass
         class TC:
             x: torch.Tensor
@@ -7468,21 +7458,14 @@ class TestTensorClass:
             )
 
         data = make(0.0)
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^update\(ignore_lock=True\) is deprecated and will be removed in "
-            r"TensorDict 0\.17\.",
-        ) as record:
-            assert data.update(make(1.0), ignore_lock=True) is data
-        assert len(record) == 1
-        assert record[0].filename == __file__
-        assert (data.x == 1).all() and (data.y["z", "w"] == 1).all()
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", DeprecationWarning)
-            data.update(make(2.0))
-            data.update(make(3.0), ignore_lock=False)
-        assert (data.x == 3).all() and (data.y["z", "w"] == 3).all()
+        for args in ((make(1.0),), ({"x": torch.ones(3)},), ()):
+            with pytest.raises(
+                TypeError, match="unexpected keyword argument 'ignore_lock'"
+            ):
+                data.update(*args, ignore_lock=ignore_lock)
+        assert (data.x == 0).all() and (data.y["z", "w"] == 0).all()
+        data.update(make(2.0))
+        assert (data.x == 2).all() and (data.y["z", "w"] == 2).all()
 
     def test_update_kwargs(self):
         @tensorclass
@@ -8432,8 +8415,7 @@ class TestTensorClass:
             assert (tc.b == 1).all()
 
     def test_update_at_idx_keyword(self):
-        # update_at_ names the index idx, as TensorDict.update_at_ does, and
-        # still takes index= until TensorDict 0.17
+        # update_at_ names the index idx, as TensorDict.update_at_ does
         @tensorclass
         class TC:
             a: torch.Tensor
@@ -8448,13 +8430,8 @@ class TestTensorClass:
         assert (tc.a == expected.a).all()
         assert tc.a.tolist() == [0.0, 1.0, 1.0, 0.0]
 
-        tc = TC(a=torch.zeros(4), batch_size=[4])
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"update_at_\(index=.*0\.17.*update_at_\(idx=",
-        ) as record:
-            assert tc.update_at_(source, index=slice(1, 3)) is tc
-        assert record[0].filename == __file__
+        with pytest.raises(TypeError, match="index"):
+            tc.update_at_(source, index=slice(0, 2))
         assert (tc.a == expected.a).all()
 
     @pytest.mark.parametrize("source_type", ["tensorclass", "dict"])
@@ -11716,9 +11693,8 @@ class TestShadow:
                     clone: torch.Tensor
                     other: torch.Tensor
 
-    # Every member of a tensorclass is a reserved field name, except "data" and
-    # "fields", which a field replaces, and the "_is_non_tensor" field of
-    # NonTensorData.
+    # Every member of a tensorclass is a reserved field name, except "data",
+    # which a field replaces, and the "_is_non_tensor" field of NonTensorData.
     @pytest.mark.parametrize(
         "make_cls",
         [
@@ -11746,14 +11722,13 @@ class TestShadow:
             for name in set(dir(MyClass)).union(vars(c))
             if not (name.startswith("__") and name.endswith("__"))
         }
-        names -= {"x", "data", "fields", "_is_non_tensor"}
+        names -= {"x", "data", "_is_non_tensor"}
         assert {name for name in names if not _is_reserved_field_name(name)} == set()
 
     @pytest.mark.parametrize(
         "name",
         [
             "from_tensordict",
-            "extend",
             "_tensordict",
             "_non_tensordict",
             "_type_hints",
@@ -12075,6 +12050,24 @@ class TestShadow:
         assert getattr(c[0], name) == 1
         assert (getattr(torch.stack([c, c]), name) == 1).all()
 
+    @pytest.mark.parametrize("tensor_only", [False, True])
+    def test_removed_method_name_as_field(self, tensor_only, tmp_path):
+        # The names of methods that TensorDict 0.17 removed are ordinary field
+        # names, without shadow=True.
+        names = ["extend", "fields", "load_", "pin_memory_", "to_local"]
+        MyClass = tensorclass(tensor_only=tensor_only)(
+            type("MyClass", (), {"__annotations__": dict.fromkeys(names, torch.Tensor)})
+        )
+        assert [f.name for f in dataclasses.fields(MyClass)] == names
+        c = MyClass(**{name: torch.ones(3) for name in names}, batch_size=[3])
+        c.memmap(tmp_path)
+        loaded = MyClass.load_memmap(tmp_path)
+        for name in names:
+            assert (getattr(loaded, name) == 1).all()
+            assert (getattr(torch.stack([c, c])[0], name) == 1).all()
+            setattr(c, name, torch.zeros(3))
+            assert (c.get(name) == 0).all()
+
     @pytest.mark.parametrize("subclass", [False, True])
     @pytest.mark.parametrize("frozen", [False, True])
     def test_shadow_method_name(self, subclass, frozen):
@@ -12200,7 +12193,7 @@ class TestRuntimeTypeCheckers:
 
 class TestDeprecations:
     @pytest.mark.parametrize("subclass", [False, True])
-    def test_fields(self, subclass):
+    def test_removed_methods(self, subclass):
         if subclass:
 
             class MyClass(TensorClass):
@@ -12213,42 +12206,13 @@ class TestDeprecations:
                 x: torch.Tensor
 
         c = MyClass(x=torch.zeros(3), batch_size=[3])
-        for obj in (MyClass, c):
-            with pytest.warns(
-                DeprecationWarning, match=r"fields\(\) .* removed in TensorDict 0\.17"
-            ) as record:
-                assert obj.fields() == dataclasses.fields(MyClass)
-            assert record[0].filename == __file__
-
-    def test_extend(self):
-        @tensorclass
-        class MyClass:
-            x: torch.Tensor
-
-        c = MyClass(x=torch.zeros(3), batch_size=[3])
-        stack = lazy_stack([c, c])
-        with pytest.warns(
-            DeprecationWarning, match=r"extend\(\) .* removed in TensorDict 0\.17"
-        ) as record:
-            stack.extend(lazy_stack([c])._tensordict)
-        assert record[0].filename == __file__
-        assert stack.batch_size == torch.Size([3, 3])
-
-    @pytest.mark.parametrize(
-        "args,kwargs", [((), {"safe": True}), ((None, False), {})], ids=["kw", "pos"]
-    )
-    def test_from_tensordict_safe(self, args, kwargs):
-        @tensorclass
-        class MyClass:
-            x: torch.Tensor
-
-        td = TensorDict(x=torch.zeros(3), batch_size=[3])
-        with pytest.warns(
-            DeprecationWarning, match=r"safe=\.\.\.\) .* removed in TensorDict 0\.17"
-        ) as record:
-            c = MyClass.from_tensordict(td, *args, **kwargs)
-        assert record[0].filename == __file__
-        assert c._tensordict is td
+        for name in ("fields", "extend", "load_", "pin_memory_"):
+            assert not hasattr(MyClass, name)
+            with pytest.raises(AttributeError, match=name):
+                getattr(c, name)
+        for args, kwargs in (((), {"safe": True}), ((None, False), {})):
+            with pytest.raises(TypeError):
+                MyClass.from_tensordict(c._tensordict, *args, **kwargs)
 
     @pytest.mark.parametrize(
         "base",

@@ -5686,18 +5686,13 @@ def test_fill_write_blocks(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
-def test_kwargs_is_deprecated(tmpdir):
+def test_dataset_kwargs(tmpdir):
     filename = Path(tmpdir) / "file.h5"
     td = PersistentTensorDict(
         filename=filename, batch_size=[3], mode="w", compression="gzip"
     )
-    with pytest.warns(
-        DeprecationWarning,
-        match=r"^PersistentTensorDict\.kwargs is deprecated and will be removed in "
-        r"TensorDict 0\.17\.$",
-    ) as record:
-        assert td.kwargs == {"compression": "gzip"}
-    assert record[0].filename == __file__
+    assert not hasattr(td, "kwargs")
+    assert td._dataset_kwargs == {"compression": "gzip"}
     td["a"] = torch.zeros(3)
     td["b", "c"] = torch.zeros(3, 2)
     assert td.file["b/c"].compression == "gzip"
