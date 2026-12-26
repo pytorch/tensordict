@@ -817,23 +817,53 @@ def _any_stack_dim_differs(
 ) -> bool:
     """Whether ``_stack_dims_differ`` for one of ``others`` and ``paths``.
 
-    If ``strict``, raises for a lazy stack that is longer than that of ``td``.
+    If ``strict``, raises if the op would ignore rows of a longer lazy stack.
     """
     differ = False
     for other in others:
         if not isinstance(other, (float, Tensor)):
-            longer = {} if strict else None
+            longer = []
             for path in paths:
                 if _stack_dims_differ(td, other, path, longer):
                     differ = True
-            if longer:
-                for members, other_members, shift in longer.values():
-                    if _loses_entry(members, other_members[len(members) :], shift):
-                        raise RuntimeError(
-                            f"A lazy stack of {len(members)} tensordicts cannot be "
-                            f"paired with a longer one of {len(other_members)}."
-                        )
+            if longer and strict:
+                _raise_if_rows_are_lost(td, other)
     return differ
+
+
+def _raise_if_rows_are_lost(
+    td: TensorDictBase, other: TensorDictBase, shift: int | None = None
+) -> None:
+    """Raises if a lazy stack of ``other`` is longer than that of ``td``, and its last members have an entry along the stack dim of ``td``.
+
+    ``shift`` is the difference between the stack dims of the lazy stacks above.
+    """
+    td, other = _unwrap_params(td), _unwrap_params(other)
+    if td._members_as_lists() is None:
+        for key in td.keys():
+            value = td._get_str(key, None)
+            if _is_nested_td(value):
+                other_value = other._get_str(key, None)
+                if _is_nested_td(other_value):
+                    _raise_if_rows_are_lost(value, other_value, shift)
+        return
+    if other._members_as_lists() is None:
+        return
+    members, other_members = td.tensordicts, other.tensordicts
+    if shift is None:
+        shift = td.stack_dim - other.stack_dim
+    if shift != td.stack_dim - other.stack_dim:
+        # tensors broadcast from the right: other members meet than here
+        return
+    if len(members) < len(other_members) and _loses_entry(
+        members, other_members[len(members) :], shift
+    ):
+        raise RuntimeError(
+            f"A lazy stack of {len(members)} tensordicts cannot be "
+            f"paired with a longer one of {len(other_members)}."
+        )
+    for member, other_member in zip(members, other_members):
+        _raise_if_rows_are_lost(member, other_member, shift)
 
 
 def _stack_paths(td: TensorDictBase, keys: list) -> list[tuple[str, ...]]:
@@ -885,18 +915,16 @@ def _stack_dims_differ(
     td: TensorDictBase,
     other: TensorDictBase,
     path: tuple[str, ...],
-    longer: dict | None,
+    longer: list,
 ) -> bool:
     """Returns whether ``path`` runs through a lazy stack of ``td`` and one of ``other`` along different dims.
 
     ``path`` leads to a container of ``td``, as the leaf keys that
     ``_items_list`` lists do: ``("n", "0")`` is the first member of
-    ``td["n"]``. Adds each lazy stack of ``other`` that is longer than that of
-    ``td`` to ``longer``: the members of both, and the difference between the
-    stack dims, by its path.
+    ``td["n"]``. Adds ``path`` to ``longer`` if a lazy stack of ``other`` has
+    more members than that of ``td``.
     """
-    shift = None
-    for i, part in enumerate(path):
+    for part in path:
         cls = type(td)
         if cls is not type(other) or cls is not _LAZY_STACK_TYPE:
             if cls is type(other) is _TENSORDICT_TYPE:
@@ -913,14 +941,8 @@ def _stack_dims_differ(
         if td.stack_dim != other.stack_dim and td.batch_size == other.batch_size:
             return True
         members, other_members = td.tensordicts, other.tensordicts
-        if longer is not None:
-            if shift is None:
-                shift = td.stack_dim - other.stack_dim
-            if shift != td.stack_dim - other.stack_dim:
-                # tensors broadcast from the right: other members meet than here
-                longer = None
-            elif len(members) < len(other_members):
-                longer[path[:i]] = members, other_members, shift
+        if len(members) < len(other_members):
+            longer.append(path)
         index = int(part)
         if index >= len(other_members):
             return False
