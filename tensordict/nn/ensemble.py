@@ -203,18 +203,20 @@ class EnsembleModule(TensorDictModuleBase):
                 "Ensembles are functional and require passing a TensorDict of parameters to reset_parameters_recursive"
             )
         if parameters.ndim:
-            if parameters.ndim > 1:
-                # The outputs of unbind are views of one multi-output op:
-                # once one is reset in place, the others cannot be unbound
-                # again. Indexing gives single-output views.
+            # Autograd rejects unbind views after an in-place reset. Index
+            # trainable copies separately, also for a single batch dimension.
+            requires_grad = parameters.requires_grad
+            if parameters.ndim > 1 or (requires_grad and torch.is_grad_enabled()):
                 params_copies = [parameters[i] for i in range(parameters.shape[0])]
             else:
                 params_copies = parameters.unbind(0)
-            params_pointers = []
             for params_copy in params_copies:
                 self.reset_parameters_recursive(params_copy)
-                params_pointers.append(params_copy)
-            return LazyStackedTensorDict.lazy_stack(params_pointers, 0)
+            # Even indexed views created under no_grad must be refreshed
+            # after the last write before they can be read in grad mode.
+            if requires_grad and not torch.is_grad_enabled():
+                params_copies = parameters.unbind(0)
+            return LazyStackedTensorDict.lazy_stack(params_copies, 0)
         else:
             # In case the user has added other neural networks to the EnsembleModule
             # besides those in self.module

@@ -8211,6 +8211,23 @@ class TestEnsembleModule:
             names = [name for name, _ in getattr(params, method)()]
             assert names == [name for name, _ in getattr(module, method)()]
 
+    @pytest.mark.parametrize("grad_enabled", [True, False])
+    @pytest.mark.parametrize("extra_batch", [False, True])
+    def test_read_reset_parameters(self, grad_enabled, extra_batch):
+        module = TensorDictModule(nn.Linear(2, 3), in_keys=["a"], out_keys=["b"])
+        ens = EnsembleModule(module, num_copies=2)
+        params = ens.params_td
+        if extra_batch:
+            params = params.expand(3, 2).clone()
+        key = ("module", "weight")
+        before = params[key].detach().clone()
+        with torch.set_grad_enabled(grad_enabled):
+            result = ens.reset_parameters_recursive(params)
+        assert not torch.equal(before, params[key])
+        torch.testing.assert_close(result[key], params[key])
+        torch.testing.assert_close(result[0][key] + 1, params[key][0] + 1)
+        assert result[0][key].data_ptr() == params[key][0].data_ptr()
+
     def test_reset_parameters_recursive_warning(self):
         """Ensure we warn about child modules other than self.module, but not about params_td"""
         module = TensorDictModule(nn.Linear(2, 3), in_keys=["a"], out_keys=["b"])
