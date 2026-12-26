@@ -452,6 +452,11 @@ Limits of packed entries
   stack lies further down in the value, except that ``update`` stores it under a
   new key.
 - A lazy stack takes a value that is dense, or stacked along the same dimension.
+- ``update``, ``update_`` and ``copy_`` write a plain tensordict or dict, which
+  the value holds at the key of a packed entry, into its rows key by key. If a
+  batch has as many rows as samples, a tensordict of its batch size fits, and
+  each row takes the value of one sample. Wrap the values of the samples in
+  :class:`~tensordict.Packed`.
 - A write cannot change the number of rows of a sample. Replace the whole
   entry, as in :ref:`packed-entries`. An operation on the rows with
   ``inplace=True`` that changes their number, such as ``gather``, leaves the
