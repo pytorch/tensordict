@@ -1382,6 +1382,39 @@ def test_compiled_lazy_stack_write_own_rows_input(write):
     assert ("clone" in graphs.graphs[0].code) == (write in ("up", "swap"))
 
 
+@pytest.mark.parametrize("keys", ["order", "number", "same"])
+def test_compiled_lazy_stack_of_stacks_kept_row(keys):
+    # #4223: a write into a stack of stacks whose value keeps a row in place
+    # read the entries of that row, so other keys or sizes compiled again
+    names = {
+        "order": ("ab", "ba", "abc", "cab"),
+        "number": ("ab", "abc", "abcd", "abcde"),
+        "same": ("ab",) * 4,
+    }[keys]
+
+    def make(x, names, size):
+        rows = [{name: torch.full((2,), x) for name in names} for _ in range(2)]
+        rows[0]["b"] = torch.zeros(size)
+        return lazy_stack([TensorDict(row) for row in rows])
+
+    def fn(stack, value):
+        lazy_stack([stack])[:] = lazy_stack([lazy_stack([stack[0], value[1]])])
+        return stack[1]["a"] + 1
+
+    graphs = EagerAndRecordGraphs()
+    compiled = torch.compile(fn, backend=graphs, fullgraph=True)
+    for i, name in enumerate(names):
+        args, expected = (
+            [
+                make(x, n, size)
+                for x, n, size in zip((0.0, 1.0), (name, "ab"), (2 + i, 2))
+            ]
+            for _ in range(2)
+        )
+        assert compiled(*args).equal(fn(*expected))
+    assert len(graphs.graphs) == 1
+
+
 @pytest.mark.parametrize("inside", [False, True])
 @torch.no_grad()
 def test_compiled_lazy_stack_swap_rows_different_keys(inside):
@@ -6508,6 +6541,54 @@ class TestCudaGraphs:
         with warnings.catch_warnings(), torch.device("cpu"):
             warnings.simplefilter("error")
             self._check_scale(pickle.loads(data), 2)
+
+
+@pytest.mark.parametrize("base", [NonTensorData, MetaData])
+@pytest.mark.parametrize(
+    "op",
+    [
+        lambda td: td + 1,
+        lambda td: td.to(torch.float64),
+        lambda td: TensorDict(batch_size=[2, 1]).set("label", td.get("label")),
+    ],
+    ids=["add", "to", "store"],
+)
+def test_non_tensor_subclass_fields(base, op):
+    # #4211: the entry keeps the fields that its class adds
+    class Label(base):
+        source: str = "unknown"
+
+    label = Label("cat", source="A", batch_size=[2])
+    td = TensorDict(x=torch.zeros(2), label=label, batch_size=[2])
+    result = torch.compile(op, fullgraph=True)(td).get("label")
+    assert (type(result), result.data, result.source) == (Label, "cat", "A")
+
+
+def test_cat_non_tensor_subclass_tensor_fields():
+    # #4211: the join must not compare the tensors, which breaks the graph
+    class Label(NonTensorData):
+        scores: torch.Tensor = None
+
+    tds = [
+        TensorDict(label=Label("cat", scores=torch.ones(3), batch_size=[2]))
+        for _ in range(2)
+    ]
+    for td in tds:
+        td.batch_size = [2]
+    result = torch.compile(torch.cat, fullgraph=True)(tds).get("label")
+    assert (result.data, result.batch_size) == ("cat", (4,))
+
+
+def test_clone_non_tensor_subclass_field_holds_own_tensordict():
+    # #4211: in compiled code, a field that holds a tensordict gets its default
+    # in clone(), as before: tracing its copy would not end if it holds the entry
+    class Ref(NonTensorData):
+        source: object = None
+
+    td = TensorDict(x=torch.zeros(2), batch_size=[2])
+    td["label"] = Ref("cat", source=td, batch_size=[2])
+    result = torch.compile(lambda t: t.clone())(td)
+    assert result.get("label").data == "cat"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="cuda is not available")

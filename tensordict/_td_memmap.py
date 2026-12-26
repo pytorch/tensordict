@@ -6,10 +6,12 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import contextvars
 import functools
 import json
 import os
+import threading
 import uuid
 import warnings
 from pathlib import Path
@@ -72,9 +74,23 @@ class _TopLevelSave:
     and :func:`_complete_save` puts the keys back in order and erases the lock
     caches (#3909).
     ``copies`` comes from :func:`_copy_overwritten`.
+    ``new_folder`` is the folder of the top-level TensorDict of a blocking
+    threaded save, if it has no meta.json yet. ``last_metadata`` holds what
+    :meth:`write_last` writes there once all else is written, and ``last_job``
+    is the job that writes it if the save is ``interrupted`` (#4171).
     """
 
-    __slots__ = ("save_id", "metadata_file", "inplace_futures", "key_orders", "copies")
+    __slots__ = (
+        "save_id",
+        "metadata_file",
+        "inplace_futures",
+        "key_orders",
+        "copies",
+        "new_folder",
+        "last_metadata",
+        "last_job",
+        "interrupted",
+    )
 
     def __init__(self, *, track_inplace: bool = False, copies: dict | None = None):
         self.save_id: str | None = None
@@ -84,6 +100,10 @@ class _TopLevelSave:
         ) = {} if track_inplace else None
         self.key_orders = []
         self.copies = copies
+        self.new_folder: Path | None = None
+        self.last_metadata: tuple[TensorCollection, Path, dict] | None = None
+        self.last_job: concurrent.futures.Future | None = None
+        self.interrupted = False
 
     def lazy_stack_id(self) -> str:
         if self.save_id is None:
@@ -100,6 +120,48 @@ class _TopLevelSave:
     def record_inplace(self, td, futures: list) -> None:
         if self.inplace_futures is not None and futures:
             self.inplace_futures[id(td)] = (td, futures)
+
+    def write_last(self) -> None:
+        """Writes the meta.json of ``new_folder``."""
+        last = self.last_metadata
+        if last is not None:
+            # after an interrupt, the next save can write the file at this moment
+            _save_metadata(*last, in_place=not self.interrupted)
+            self.last_metadata = None
+
+    def finish(self, futures: list) -> None:
+        """Waits for the ``futures``, raises their first error, and writes the meta.json of ``new_folder``."""
+        concurrent.futures.wait(futures)
+        for future in futures:
+            future.result()
+        self.write_last()
+
+    def write_if_interrupted(self, futures: list) -> None:
+        """The job for the meta.json of ``new_folder``: the threads complete an interrupted save in which none of the ``futures`` failed."""
+        if self.interrupted and not any(
+            future.done() and future.exception() is not None for future in futures
+        ):
+            self.write_last()
+
+    def interrupt(self, futures: list) -> None:
+        """Leaves the meta.json of ``new_folder`` to its job, or writes it here if the job has had its turn."""
+        self.interrupted = True
+        if self.last_job is not None and (
+            self.last_job.running() or self.last_job.done()
+        ):
+            with contextlib.suppress(Exception):
+                self.write_if_interrupted(futures)
+
+
+def _tensordict_folder(td, prefix) -> Path:
+    """Returns the folder of the top-level tensordict of a save of ``td`` to ``prefix``."""
+    from .typedtensordict import TypedTensorDict
+    from .utils import _is_tensorclass
+
+    while isinstance(td, TypedTensorDict):
+        td = td._source
+    # The meta.json of a tensorclass lists its non-tensor fields.
+    return Path(prefix, "_tensordict" if _is_tensorclass(type(td)) else "")
 
 
 def _source_file(value) -> str | None:
@@ -205,26 +267,43 @@ def _memmap_top_level(td, prefix, *, return_early: bool = False, **kwargs):
         if prefix is not None or kwargs.get("executor") is not None
         else None
     )
+    # At the end of a program, Python waits for the pool, but not for a daemon thread
+    blocking = not (return_early or threading.current_thread().daemon)
+    if save is not None and blocking and None not in (prefix, kwargs.get("executor")):
+        folder = _tensordict_folder(td, prefix)
+        if not os.path.lexists(os.path.join(folder, "meta.json")):
+            save.new_folder = folder
     token = _TOP_LEVEL_SAVE.set(save)
     try:
         result = td._memmap_(prefix=prefix, **kwargs)
+    except BaseException:
+        if save is not None:
+            save.interrupt(kwargs.get("futures"))
+        raise
     finally:
         _TOP_LEVEL_SAVE.reset(token)
         if save is not None:
             save.inplace_futures = None
     if save is not None and save.save_id is not None:
-        # Found here, so that a future that completes the save does not keep td
-        from .typedtensordict import TypedTensorDict
-        from .utils import _is_tensorclass
-
-        while isinstance(td, TypedTensorDict):
-            td = td._source
-        # The meta.json of a tensorclass lists its non-tensor fields.
-        folder = "_tensordict" if _is_tensorclass(type(td)) else ""
+        # Found here, so that a future that completes the save does not keep td.
         # absolute: the working directory can change before a future completes
         # the save (#4018)
-        save.metadata_file = Path(prefix, folder, "meta.json").absolute()
+        save.metadata_file = (_tensordict_folder(td, prefix) / "meta.json").absolute()
     return result, save
+
+
+def _finish_threaded_save(save, futures: list) -> None:
+    """Waits for the ``futures`` of a save, raises their first error, and completes the save.
+
+    It writes the meta.json of a new folder last: a save that fails or is
+    killed then does not load without its missing data (#4171).
+    """
+    try:
+        save.finish(futures)
+    except BaseException:
+        save.interrupt(futures)
+        raise
+    _complete_save(save)
 
 
 def _complete_save(save) -> None:
@@ -283,8 +362,19 @@ def _format_metadata(cls: type) -> dict:
     return {"_format_version": _FORMAT_VERSION, "_class": _class_id(cls)}
 
 
-def _save_metadata(data: TensorCollection, prefix: Path, metadata=None) -> None:
-    """Saves the metadata of a memmap tensordict on disk."""
+def _open_in_place(path, flags: int) -> int:
+    """An ``opener`` for ``open(path, "wb")`` that does not empty the file first."""
+    return os.open(path, flags & ~os.O_TRUNC, 0o666)
+
+
+def _save_metadata(
+    data: TensorCollection, prefix: Path, metadata=None, *, in_place: bool = False
+) -> None:
+    """Saves the metadata of a memmap tensordict on disk.
+
+    With ``in_place=True``, a process that reads the file while another one
+    writes the same metadata never finds it empty.
+    """
     filepath = prefix / "meta.json"
     if metadata is None:
         metadata = {}
@@ -306,7 +396,8 @@ def _save_metadata(data: TensorCollection, prefix: Path, metadata=None) -> None:
             metadata["_names"] = list(data.names)
         else:
             metadata.pop("_names", None)
-    with open(filepath, "wb") as json_metadata:
+    opener = _open_in_place if in_place else None
+    with open(filepath, "wb", opener=opener) as json_metadata:
         from tensordict._utils_key_json import json_dumps
 
         json_str = json_dumps(metadata)
@@ -315,6 +406,8 @@ def _save_metadata(data: TensorCollection, prefix: Path, metadata=None) -> None:
             json_metadata.write(json_str.encode("utf-8"))
         else:
             json_metadata.write(json_str)
+        if in_place:
+            json_metadata.truncate()
 
 
 def _memmap_filename(prefix, key, robust_key) -> str | None:
