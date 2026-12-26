@@ -3518,8 +3518,14 @@ def _memmap_(
         else:
             # The worker reads its own copy: a NonTensorData result keeps
             # _non_tensordict, and its _memmap_ writes to it after this call.
+            # absolute: another thread can change the working directory before
+            # the job runs
             futures.append(
-                executor.submit(save_metadata, _non_tensordict=dict(_non_tensordict))
+                executor.submit(
+                    save_metadata,
+                    _non_tensordict=dict(_non_tensordict),
+                    prefix=prefix.absolute(),
+                )
             )
 
         prefix = prefix / "_tensordict"

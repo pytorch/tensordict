@@ -3727,6 +3727,11 @@ class TestThreadedSaveError:
         # Python ends a daemon thread at the end of a program, but not the pool
         code = """if True:
             import concurrent.futures, sys, threading, time
+            if sys.platform != "win32":
+                import resource
+
+                # an abort at the end must not spend its time on a core dump
+                resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
             import torch
             from tensordict import _td, TensorDict
 
