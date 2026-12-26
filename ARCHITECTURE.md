@@ -46,6 +46,9 @@ containers:
 - `_nestedkey.py`: `NestedKey`, a string or a tuple of nested keys.
 - `_unbatched.py`: `UnbatchedTensor`, a tensor that the shape operations of
   its parent leave unchanged.
+- `_packed.py`: `Packed`, an entry with a different number of rows for each
+  element of the batch: the rows of all elements in one tensordict, and the
+  counts of each element (`_Segments`).
 
 Lazy stacks and views:
 
@@ -149,6 +152,7 @@ TensorCollection                       _tensorcollection.py
 ├── TensorDictBase                     base.py, with the mixins in _base/
 │   ├── TensorDict                     _td.py
 │   ├── _SubTensorDict                 _td.py
+│   ├── Packed                         _packed.py
 │   ├── LazyStackedTensorDict          _lazy.py
 │   │   └── NonTensorStack             tensorclass.py
 │   ├── _CustomOpTensorDict            _lazy.py (legacy lazy mode)
@@ -204,24 +208,24 @@ subclass `NonTensorStack`, *NTS* is `NonTensorStack` alone, *sub* is
 `_SubTensorDict`, *file* is `PersistentTensorDict` (h5 and zarr), *store*
 is `TensorDictStore`, *lazy store* is `LazyStackedTensorDictStore`,
 *element* is `_StoreStackElementView` (`store[i]`), *typed* is
-`TypedTensorDict` and *params* is `TensorDictParams`.
+`TypedTensorDict`, *params* is `TensorDictParams` and *packed* is `Packed`.
 
 | hook | called by | what it must do | overridden by |
 | --- | --- | --- | --- |
 | `_chunk(chunks, dim)` | `chunk` | return the chunks; the default calls `split` | `TensorDict`, element, params, typed |
-| `_split(split_sizes, dim)` | `split`, the default `_chunk` | return the pieces, each with the names, device and lock of `self` | lazy, params, typed |
-| `_reshape(shape, names, leaf_fn)` | `reshape`, `flatten`, `unflatten` without `inplace` | return a tensordict of batch size `shape`, with views of the leaves where the layout allows | lazy, NTS, typed |
-| `_expand(shape, names)` | `expand` | return expanded views | lazy, params, typed |
+| `_split(split_sizes, dim)` | `split`, the default `_chunk` | return the pieces, each with the names, device and lock of `self` | lazy, params, typed, packed |
+| `_reshape(shape, names, leaf_fn)` | `reshape`, `flatten`, `unflatten` without `inplace` | return a tensordict of batch size `shape`, with views of the leaves where the layout allows | lazy, NTS, typed, packed |
+| `_expand(shape, names)` | `expand` | return expanded views | lazy, params, typed, packed |
 | `_broadcast_to(shape)` | `broadcast_to` | return broadcast views, without names | NTS |
-| `_repeat_interleave(repeats, dim, output_size)` | `repeat_interleave` without `inplace` | repeat the elements along `dim` | lazy |
-| `_batch_op(fn, batch_size, names, *, index)` | `flip`, `roll`, `rot90`, `tile`, `narrow`, the default `_broadcast_to` | apply `fn` to each leaf, and set the lock, shared and memmap flags | NTS |
+| `_repeat_interleave(repeats, dim, output_size)` | `repeat_interleave` without `inplace` | repeat the elements along `dim` | lazy, packed |
+| `_batch_op(fn, batch_size, names, *, index)` | `flip`, `roll`, `rot90`, `tile`, `narrow`, the default `_broadcast_to` | apply `fn` to each leaf, and set the lock, shared and memmap flags | NTS, packed |
 | `_densify(layout)` | `densify` | replace the lazy stacks with dense entries | lazy, NTS |
-| `_compare(other, op, reflected_op, default)` | `==`, `!=`, `<`, `<=`, `>`, `>=`, `\|`, `^` | broadcast, pair the leaves by key, raise `KeyError` on mismatched keys | lazy, params, typed |
-| `_where(condition, other, *, out, pad, update_batch_size)` | `where`, without `_masking_on_dense_copy` | return the result, written into `out` if given | lazy, params, typed |
+| `_compare(other, op, reflected_op, default)` | `==`, `!=`, `<`, `<=`, `>`, `>=`, `\|`, `^` | broadcast, pair the leaves by key, raise `KeyError` on mismatched keys | lazy, params, typed, packed |
+| `_where(condition, other, *, out, pad, update_batch_size)` | `where`, without `_masking_on_dense_copy` | return the result, written into `out` if given | lazy, params, typed, packed |
 | `_reduction_parts()` | `all()`, `any()` without a dim | return the parts to reduce: the values, or the members of a lazy stack | lazy |
-| `_reduced_names(dim)` | `all(dim)`, `any(dim)` | return the names of the result | lazy |
+| `_reduced_names(dim)` | `all(dim)`, `any(dim)` | return the names of the result | lazy, packed |
 | `_softmax(dim, dtype)` | `softmax` | return the softmax along the batch dim `dim`; the default calls `softmax` on the nested lazy stacks, whose members lack the stack dim | lazy, typed |
-| `_masked_fill_(mask, value)` | `masked_fill_` | fill in place where `mask` is True | sub, lazy, file, lazy store, params, typed |
+| `_masked_fill_(mask, value)` | `masked_fill_` | fill in place where `mask` is True | sub, lazy, file, lazy store, params, typed, packed |
 | `_masked_fill(mask, value)` | `masked_fill`, without `_masking_on_dense_copy` | return a filled copy; the default fills a clone in place | lazy |
 | `_fill_(key, value)` | `fill_`, and `zero_` with `_fills_without_reading` | fill the entry at the tuple `key`; raise `KeyError` if it is missing | file |
 | `_detach_()` | `detach_`, without `_storage_holds_no_gradients` | detach the leaves in place | sub (raises), lazy, params, typed |
@@ -232,12 +236,12 @@ is `TensorDictStore`, *lazy store* is `LazyStackedTensorDictStore`,
 | `_update_(source, *, clone, non_blocking, keys_to_update)` | `update_` | copy into the existing leaves | sub, lazy, store, lazy store, element |
 | `_update_plan(source, *, non_blocking)` | the base `_update_` without `keys_to_update`, and the lazy `_update_` for each member | pair the leaves that `update_` copies, write nothing, and return `(dests, sources, finish)`, or `None` where no leaf matches | lazy |
 | `_update_at_(source, idx, *, ...)` | `update_at_` with a non-empty index | copy into the leaves at `idx` | lazy, NTS |
-| `_setitem_index(index, value)` | `td[index] = value` | write `value` at the batch `index`; a str or tuple key and an `Ellipsis` are handled before the call | lazy, file, store, lazy store, element |
+| `_setitem_index(index, value)` | `td[index] = value` | write `value` at the batch `index`; a str or tuple key and an `Ellipsis` are handled before the call | lazy, file, store, lazy store, element, packed |
 | `_empty(recurse, batch_size, device, names)` | `empty` | return a new, unlocked tensordict without tensor leaves | lazy, file, store; one body for lazy store and element |
 | `_contains_str(key)` | `_convert_inplace`, which `_set_str` calls | say whether `key` is a key, without reading data | `TensorDict`, file, store |
-| `_get_tuple(key, default)` | `get` | return the entry, or `default`; raise `ValueError` for a path through a tensor (files and the store return `default`) | every class but element |
+| `_get_tuple(key, default)` | `get` | return the entry, or `default`; raise `ValueError` for a path through a tensor (files and the store return `default`) | every class but element and packed |
 | `_get_at_tuple(key, idx, default)` | `get_at` | read the entry at `idx` | file, store, lazy store, element, params |
-| `_create_nested_tuple(key)` | `create_nested` | add an empty tensordict at the tuple `key`; a plain `TensorDict` keeps the plain, unlocked `TensorDict`s already on the path, and every other class replaces each level | lazy (a stack of plain `TensorDict`s, or of such stacks, hands the key to each member), sub and typed (follow the rule of a plain source), file (keeps the groups on the path) |
+| `_create_nested_tuple(key)` | `create_nested` | add an empty tensordict at the tuple `key`; a plain `TensorDict` keeps the plain, unlocked `TensorDict`s already on the path, and every other class replaces each level | lazy (a stack of plain `TensorDict`s, or of such stacks, hands the key to each member), sub and typed (follow the rule of a plain source), file (keeps the groups on the path), packed |
 | `_del(key)` | `del_` | delete the entry at the tuple `key`; raise `KeyError` for a missing key and `ValueError` for a path through a tensor (for `()`, the file and the stores keep their own behaviour until 0.17) | every class but params and typed (sub forwards it) |
 | `_members_as_lists()` | `items`, `values` with `_NESTED_TENSORS_AS_LISTS` | return the members to walk one by one, or `None` | lazy |
 | `_contains_key(key)` | `key in td`, for a str key and an unravelled, non-empty tuple key | say whether `key` is in `keys(True, is_leaf=_is_leaf_nontensor)`, without reading the leaves | `TensorDict` (not its subclasses) |
@@ -249,18 +253,19 @@ is `TensorDictStore`, *lazy store* is `LazyStackedTensorDictStore`,
 | `_propagate_lock(lock_parents_weakrefs, *, is_compiling)` | `lock_`, and a parent's `_propagate_lock` on each sub-tensordict | lock `self` and its sub-tensordicts, and register the parents that hold the lock | `TensorDict`, sub (raises), lazy, params, the legacy lazy views, typed (locks the source where `_source_holds_lock` allows it) |
 | `_propagate_unlock()` | `unlock_`, and a parent's `_propagate_unlock` on each sub-tensordict | unlock `self` and its sub-tensordicts, and return the sub-tensordicts to check | sub, lazy, params, the legacy lazy views, typed (as `_propagate_lock`) |
 | `_lock_parents_weakrefs` | `unlock_`, `_propagate_lock`, `_erase_cache_and_parents`, a lazy stack's `_lock_parents_weakrefs`, and the cache erasure of `TensorDictParams` | the weakrefs of the parents that hold the lock | lazy (those of its members), typed (as `_propagate_lock`) |
-| `_rename_subtds(value)` | each change of names | rename the sub-tensordicts; the default renames those of `_lock_sub_tensordicts` | `TensorDict`, sub, lazy, file, params, typed |
-| `_share_memory_()` | `share_memory_` | place the leaves in shared memory and lock; the default raises | `TensorDict`, sub (raises), lazy, params, typed |
-| `_contiguous_inplace(canonical)` | `contiguous(inplace=True)` | make the leaves contiguous; the default raises | `TensorDict` |
+| `_rename_subtds(value)` | each change of names | rename the sub-tensordicts; the default renames those of `_lock_sub_tensordicts` | `TensorDict`, sub, lazy, file, params, typed, packed |
+| `_share_memory_()` | `share_memory_` | place the leaves in shared memory and lock; the default raises | `TensorDict`, sub (raises), lazy, params, typed, packed |
+| `_contiguous_outplace(canonical)` | `contiguous` without `inplace` and `_contiguous_via_to_tensordict` | return a tensordict of contiguous leaves | lazy, packed |
+| `_contiguous_inplace(canonical)` | `contiguous(inplace=True)` | make the leaves contiguous; the default raises | `TensorDict`, packed |
 | `_to(device, dtype, ...)` | `to`, after it parses the arguments | return the cast tensordict, or `self` | sub, lazy, file |
 | `_write_back_to(result)` | the exit of `with td.to(...)`, with `_to_writes_back_in_place` | write the copy back into the storage | file (no default) |
 | `_reduce(dst, op, async_op, return_premature, _future_list, group)` | `reduce` | issue one `dist.reduce` per leaf, in `sorted_keys` order, as a dense tensordict of the same keys and shapes does; the root waits for every entry with `_finish_reduce`, then raises the first error | lazy (reduces each stacked leaf and writes the result back into the members on rank `dst`) |
-| `_to_tensordict(*, retain_none)` | `to_tensordict` | return the dense copy | store, element, NTS (returns `self`) |
-| `_repr_parts()` | `__repr__` | return the lines inside `ClassName(...)`, without reading data | lazy, NTS, store, lazy store, element |
+| `_to_tensordict(*, retain_none)` | `to_tensordict` | return the dense copy | store, element, NTS (returns `self`), packed |
+| `_repr_parts()` | `__repr__` | return the lines inside `ClassName(...)`, without reading data | lazy, NTS, store, lazy store, element, packed |
 | `_wrap_archive_result(result)` | `memmap`, `memmap_like` after an archive write | return `result`, the archive reloaded with `load_memmap`, in the classes that a directory write returns, without copying data; the default returns it unchanged | typed (wraps it and its nested `TypedTensorDict` fields) |
-| `_new_unsafe(source, *, batch_size, ...)` | `split`, `contiguous`, `empty`, `_unbind`, `_index_tensordict` | build an instance without validation; accept every keyword of `TensorDict._new_unsafe` | `TensorDict`, params, typed |
-| `_reduce_get_metadata()` | `consolidate`, through `_reduce_vals_and_metadata` | return the metadata that `_from_dict_validated` of the class rebuilds `self` from; the default records the batch size, device, names and lock | lazy (the stack dim, its name and the lock), typed (the record of a lazy source, also under other typed wrappers, else the default) |
-| `_from_dict_validated(input_dict, **metadata)` | the loads of a consolidated tensordict (pickle, `torch.load`, `to` with a device, the distributed and ucxx receives), through `_rebuild_tensordict_files_consolidated` | build the instance from entries that are already valid and the metadata of `_reduce_get_metadata`; the default calls `from_dict` | `TensorDict`, typed (a record with `stack_dim` becomes a lazy stack that it wraps) |
+| `_new_unsafe(source, *, batch_size, ...)` | `split`, `contiguous`, `empty`, `_unbind`, `_index_tensordict` | build an instance without validation; accept every keyword of `TensorDict._new_unsafe` | `TensorDict`, params, typed, packed (raises) |
+| `_reduce_get_metadata()` | `consolidate`, through `_reduce_vals_and_metadata` | return the metadata that `_from_dict_validated` of the class rebuilds `self` from; the default records the batch size, device, names and lock | lazy (the stack dim, its name and the lock), typed (the record of a lazy source, also under other typed wrappers, else the default), packed |
+| `_from_dict_validated(input_dict, **metadata)` | the loads of a consolidated tensordict (pickle, `torch.load`, `to` with a device, the distributed and ucxx receives), through `_rebuild_tensordict_files_consolidated` | build the instance from entries that are already valid and the metadata of `_reduce_get_metadata`; the default calls `from_dict` | `TensorDict`, typed (a record with `stack_dim` becomes a lazy stack that it wraps), packed |
 
 `from_h5` and `from_zarr` open the file with `PersistentTensorDict._open_h5`
 and `_open_zarr`. The `batch_size` setter checks a new batch size with
@@ -284,7 +289,8 @@ to compare it with the shapes in their metadata.
 | `_memmap_inplace_unsupported` | `memmap_` raises | sub |
 | `_map_on_dense_copies` | `map` sends a `to_tensordict()` copy of each chunk to the workers | file |
 | `_to_writes_back_in_place` | the exit of `with td.to(...)` calls `_write_back_to` | file |
-| `_has_exclusive_keys` | `to_dict`, `state_dict`, `flatten_keys` and `unflatten_keys` raise | a property on lazy |
+| `_has_exclusive_keys` | `to_dict`, `state_dict`, `flatten_keys` and `unflatten_keys` raise | a property on lazy; packed |
+| `_leaves_are_rows` | the leaves are rows, which do not start with the batch dims: `_is_packed` reads it | packed |
 | `_wrapped_attr` | the name of the attribute that holds the wrapped tensordict, which the pointwise ops read to find a lazy stack behind an operand | typed (`"_source"`) |
 | `_rename_key_lenient` | `rename_key_` renames in a locked tensordict with a warning, until 0.17 | file, store, lazy store |
 | `_inplace_shape_ops_unsupported` | `reshape` and `repeat_interleave` with `inplace=True` raise before they write | lazy |
@@ -356,6 +362,60 @@ writes each leaf back with `_set_tuple(..., inplace=True)`; `update_` calls
 `_write_back` itself. A new in-place method that changes the leaves takes
 the decorator. A file opened read-only stays unchanged, with a warning
 (`_storage_is_read_only`).
+
+The leaves of a `Packed` entry are rows, which do not start with the batch
+dims. Its hooks move the elements with their rows, so no code may walk through
+the entry to its leaves and use the batch dims there: `_is_packed(cls)` is the
+test for it. `torch.cat`, `torch.stack`, `torch.gather` and the pointwise
+methods with a tensor operand call three methods that only `Packed` has:
+`_join`, `_gather` and `_with_batch_tensors`. A piece of an entry has a copy of
+the rows, unless its elements follow one another. So library code must not write
+into a piece that it cuts out, but at the index of the piece, or raise, as
+`map(out=...)` does along any dim but the first.
+
+A lazy stack holds samples that hold `Packed` entries, but no such entry
+itself, and so reading one from it raises: a joined copy would pass for a view,
+and a stack of the rows would lose the counts. What a stack does member by
+member works. `contiguous`, `to_tensordict` and `densify` stack the members
+with `torch.stack`, which joins the rows. The writes of a dense tensordict, and
+the pointwise methods that call `_packed_operands` (`add`, `add_`, `maximum`,
+...), take a lazy value or operand in this form (`_join_packed`, which raises for
+members with different keys: the copy would leave some out). Its other methods
+(`where`, `apply`, `lerp_`, ...) do not, and raise before they write anything. So
+does a comparison, unless `_compare` swaps the operands, as for tensorclasses. A
+lazy stack further down in a value is not joined, and raises unless its key is
+new: `update` would make a lazy stack of the tensordict that it merges the value
+into, with its entries.
+`update_` of a lazy stack gives each member the leaves of a value that it cannot
+split. Rows are no such leaves, so a value for an entry then raises.
+The constructor and the writes of a whole `rows` refuse a lazy stack
+(`_check_rows`), but nothing stops a user from putting one into the rows later.
+
+`base._PACKED` is set once the process has made an entry. Then the pointwise
+methods look for one in `self` with `_holds_packed`, and check that the counts
+of the operands are equal. The writes (`update`, `update_`, `update_at_`,
+`td[index] = value`) look for one in the value with `_check_packed_write`, and
+check that it fits before they write anything. The check splits a value among
+the members of a lazy stack exactly as the write does (`Packed._pairs`). An
+entry refuses a value of another kind itself, when the write reaches it, and so
+does `update` at a lazy stack without an entry for a tensordict that holds one.
+The walk of `update_` with `keys_to_update` visits every entry of the value, and
+a `Packed` one pairs up only with one of the same counts, so the value first
+loses those that no key selects (`_packed_to_update`). A new operation that would
+lose the counts calls `_refuse_packed`.
+
+Compiled code does the same, at the cost of one guard on `base._PACKED`: a
+function that was compiled before the first entry compiles once more after it.
+The first entry of a process sets the flag, a side effect that a branch of
+`torch.cond` cannot have: there, only a later entry compiles. Compiled code
+compares the counts with `torch._assert_async`, which raises when the code runs.
+The search must read only what the operation itself reads: a guard on any other
+value compiles the function again whenever that value changes, and an entry that
+a lazy stack cannot stack breaks the graph. So a compiled `update` compares the
+counts of each entry when it merges it. With `inplace=True`, on a
+`_SubTensorDict`, or after a graph break, it can raise after it wrote the
+entries before. An index is tested by its type (`_given`): a comparison with `is`
+makes constants of the bounds of its slices, and others compile again.
 
 An operation that a backend cannot support raises. The raising bodies are
 written once: private hooks in the mixins of `_base/unsupported.py`

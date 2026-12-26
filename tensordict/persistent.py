@@ -47,6 +47,7 @@ from tensordict.base import (
     _InplaceWriteError,
     _is_leaf_nontensor,
     _normalize_from_dict_args,
+    _refuse_packed,
     _register_tensor_class,
     _unwrap,
     BEST_ATTEMPT_INPLACE,
@@ -2367,6 +2368,7 @@ class PersistentTensorDict(
         allow_pickle: bool | None = None,
         **kwargs,
     ):
+        _refuse_packed(input_dict, f"Writing a {backend} file")
         if allow_pickle is not None and not isinstance(allow_pickle, bool):
             raise TypeError("allow_pickle must be a bool or None.")
         # Only this writer truncates the store and knows all its values.
@@ -3569,6 +3571,7 @@ class PersistentTensorDict(
         ignore_lock: bool = False,
         non_blocking: bool = False,
     ) -> PersistentTensorDict:
+        _refuse_packed(value, "A PersistentTensorDict")
         if not validated:
             value = self._validate_value(value, check_shape=idx is None, key=key)
         non_tensor = is_non_tensor(value)

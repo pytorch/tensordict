@@ -44,6 +44,7 @@ from tensordict.base import (
     _NESTED_TENSORS_AS_LISTS,
     _NESTED_TENSORS_AS_LISTS_NONTENSOR,
     _new_parameter,
+    _refuse_packed,
     _register_tensor_class,
     _SELF_NESTING_ERROR,
     _SetMissingEntryError,
@@ -244,6 +245,8 @@ class _unlock_and_set:
                         meth = getattr(_self._param_td, name)
                         out = meth(*args, **kwargs)
                         return out
+            for value in (*args, *kwargs.values()):
+                _refuse_packed(value, "TensorDictParams")
             locked = _self.is_locked
             if check_self:
                 if check_self == "set" and locked:
@@ -715,6 +718,7 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
                 f"parameters cannot be passed along with extra keyword arguments, but got {kwargs.keys()} extra args."
             )
 
+        _refuse_packed(parameters, "TensorDictParams")
         params = None
         buffers = None
         copied = None

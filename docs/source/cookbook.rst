@@ -74,9 +74,8 @@ Variable-length attention kernels, such as FlashAttention's
 ``torch.nn.attention.varlen.varlen_attn``, take a batch without padding: the
 tokens of all the sequences one after the other in one dimension, the offsets
 where each sequence starts (``cu_seqlens``, which ends with the total number
-of tokens), and the longest length. Point clouds and graphs use the same
-packed layout, for example the ``ptr`` and ``batch`` tensors of PyG:
-:ref:`cookbook-packed-samples` shows how to compute on them.
+of tokens), and the longest length. A :class:`~tensordict.Packed` entry holds
+the same layout and its offsets (:ref:`packed-entries`).
 
 From a list of samples
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -221,79 +220,51 @@ heuristic (the largest differencing method).
 Compute on molecules, meshes, or graphs of different sizes
 ----------------------------------------------------------
 
-A computation on a lazy stack runs once per sample. To run it once for the
-whole batch, pack the samples: one :class:`~tensordict.TensorClass` holds the
-atoms of all the molecules, one molecule after the other, with a field that
-says which molecule each atom belongs to. The same layout holds the nodes of
-meshes and graphs, and it is the one that PyG uses for a batch
-(:ref:`variable-size-batches` compares it with nested tensors, lazy stacks,
-and padding):
+Put what varies in size in :class:`~tensordict.Packed` fields, to compute on
+all the samples in one call (:ref:`packed-entries` explains them). Bonds, like
+the edges of a graph or the faces of a mesh, hold atom numbers that start at 0
+in each molecule. ``global_index`` turns them into rows of ``atoms``. Without
+it, or with numbers that start at 1, you get wrong atoms and no error:
 
-  >>> from tensordict import TensorClass
+  >>> from tensordict import Packed, TensorClass
   >>> class Atoms(TensorClass):
   ...     pos: torch.Tensor  # [atoms, 3]
-  ...     mass: torch.Tensor  # [atoms]
-  ...     molecule: torch.Tensor  # [atoms], the index of the atom's molecule
-  >>> def pack(samples):
-  ...     packed = torch.cat(samples)
-  ...     sizes = torch.tensor([len(s) for s in samples], device=packed.molecule.device)
-  ...     packed.molecule = torch.repeat_interleave(sizes)
-  ...     return packed, sizes
-  >>> molecules = [
-  ...     Atoms(torch.rand(n, 3), torch.ones(n), torch.zeros(n, dtype=torch.long), batch_size=[n])
-  ...     for n in (3, 5, 2)
-  ... ]
-  >>> atoms, n_atoms = pack(molecules)
-  >>> atoms.batch_size, atoms.molecule
-  (torch.Size([10]), tensor([0, 0, 0, 1, 1, 1, 1, 1, 2, 2]))
-
-``index_add`` sums over the atoms of each molecule, and ``index_select`` gives
-a result of each molecule back to its atoms. Both have a backward pass:
-
-  >>> def center_of_mass(atoms, n_molecules):
-  ...     mass = atoms.mass.new_zeros(n_molecules).index_add(0, atoms.molecule, atoms.mass)
-  ...     moment = atoms.pos.new_zeros(n_molecules, 3)
-  ...     moment = moment.index_add(0, atoms.molecule, atoms.pos * atoms.mass.unsqueeze(-1))
-  ...     return moment / mass.unsqueeze(-1)
-  >>> center = center_of_mass(atoms, len(molecules))
-  >>> center.shape
-  torch.Size([3, 3])
-  >>> atoms.pos = atoms.pos - center.index_select(0, atoms.molecule)
-
-Keep what a molecule has once, such as its energy or its box, in a second
-tensorclass with one row per molecule. A mask over the molecules then also
-selects their atoms. Number the molecules that are left again:
-
-  >>> class Molecules(TensorClass):
-  ...     energy: torch.Tensor  # [molecules]
-  >>> systems = Molecules(energy=torch.tensor([-1.0, 2.0, -3.0]), batch_size=[3])
-  >>> keep = systems.energy < 0
-  >>> low, low_atoms = systems[keep], atoms[keep[atoms.molecule]]
-  >>> low_atoms.molecule = (keep.cumsum(0) - 1)[low_atoms.molecule]
-  >>> low.batch_size, low_atoms.molecule, n_atoms[keep]
-  (torch.Size([2]), tensor([0, 0, 0, 1, 1]), tensor([3, 2]))
-
-Bonds, edges, and mesh elements hold the numbers of their nodes, which start
-at zero in each sample. Pack them in the same way, and add the number of the
-first node of their sample:
-
   >>> class Bonds(TensorClass):
-  ...     ends: torch.Tensor  # [bonds, 2], the two atoms
-  ...     molecule: torch.Tensor  # [bonds]
-  >>> ends = [torch.tensor([[0, 1], [1, 2]]), torch.tensor([[3, 4]]), torch.tensor([[0, 1]])]
-  >>> bonds, _ = pack(
-  ...     [Bonds(e, torch.zeros(len(e), dtype=torch.long), batch_size=[len(e)]) for e in ends]
-  ... )
-  >>> first = n_atoms.cumsum(0) - n_atoms
-  >>> bonds.ends = bonds.ends + first[bonds.molecule].unsqueeze(-1)
-  >>> bonds.ends.tolist()
-  [[0, 1], [1, 2], [6, 7], [8, 9]]
-  >>> vector = atoms.pos[bonds.ends[:, 0]] - atoms.pos[bonds.ends[:, 1]]
+  ...     ends: torch.Tensor  # [bonds, 2], two atom numbers
+  >>> class Molecule(TensorClass):
+  ...     atoms: Packed[Atoms]
+  ...     bonds: Packed[Bonds]
+  >>> def chain(n):
+  ...     atoms = Atoms(torch.rand(n, 3), batch_size=[n])
+  ...     ends = torch.stack([torch.arange(n - 1), torch.arange(1, n)], -1)
+  ...     return Molecule(Packed(atoms), Packed(Bonds(ends, batch_size=[n - 1])), batch_size=[])
+  >>> batch = torch.stack([chain(3), chain(5), chain(2)])
+  >>> ends = batch.atoms.global_index(batch.bonds.rows.ends, batch.bonds)
+  >>> ends.tolist()
+  [[0, 1], [1, 2], [3, 4], [4, 5], [5, 6], [6, 7], [8, 9]]
+  >>> start, end = batch.atoms.rows.pos[ends].unbind(1)
+  >>> length = batch.bonds.segment_reduce((end - start).norm(dim=-1), "mean")  # NaN without bonds
 
-``split`` gives back the separate molecules:
+:doc:`tutorials/packed_crystals` trains a graph network on such batches.
 
-  >>> [m.batch_size for m in atoms.split(n_atoms.tolist())]
-  [torch.Size([3]), torch.Size([5]), torch.Size([2])]
+The rows of a packed entry can hold another one. A protein has residues, and
+each residue has atoms. Reduce from atoms to residues, then to proteins:
+
+  >>> class Residues(TensorClass):
+  ...     atoms: Packed[Atoms]
+  >>> class Protein(TensorClass):
+  ...     residues: Packed[Residues]
+  >>> def protein(*counts):  # the number of atoms of each residue
+  ...     atoms = Atoms(torch.rand(sum(counts), 3), batch_size=[sum(counts)])
+  ...     residues = Residues(Packed(atoms, counts=counts), batch_size=[len(counts)])
+  ...     return Protein(Packed(residues), batch_size=[])
+  >>> residues = torch.stack([protein(4, 6), protein(5, 1, 2)]).residues
+  >>> atoms = residues.rows.atoms
+  >>> residues.counts, atoms.counts
+  (tensor([2, 3]), tensor([4, 6, 5, 1, 2]))
+  >>> center = atoms.segment_reduce(atoms.rows.pos, "mean")  # one per residue
+  >>> residues.segment_reduce(center, "mean").shape  # the mean over residues, not over atoms
+  torch.Size([2, 3])
 
 Load a memory-mapped dataset with a DataLoader
 ----------------------------------------------

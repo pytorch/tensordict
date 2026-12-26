@@ -18,9 +18,7 @@ def _unsupported(self, op: str, hint: str = "Call `to_tensordict()` first.") -> 
 
 
 def _no_vmap(self) -> str:
-    return (
-        f"{type(self).__name__} cannot be used with vmap. Call `to_tensordict()` first."
-    )
+    return f"{type(self).__name__} cannot be used with vmap. {self._no_vmap_hint}"
 
 
 class _NoShapeOps:
@@ -46,6 +44,8 @@ class _NoShapeOps:
 
 class _NoVmap:
     """Vmap hooks for a backend whose entries cannot be batched tensors."""
+
+    _no_vmap_hint = "Call `to_tensordict()` first."
 
     def _add_batch_dim(self, *, in_dim, vmap_level):
         raise RuntimeError(_no_vmap(self))

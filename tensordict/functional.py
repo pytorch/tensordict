@@ -11,8 +11,12 @@ import torch
 from tensordict._lazy import _as_nested_tensor, LazyStackedTensorDict
 from tensordict._td import TensorDict
 from tensordict.base import (
+    _add_packed_above,
+    _check_packed_above,
+    _has_packed,
     _is_leaf_nontensor,
     _is_tensor_collection,
+    _refuse_packed,
     CompatibleType,
     NestedKey,
     T,
@@ -122,6 +126,9 @@ def pad(
         torch.Size([4, 6, 1, 1])
 
     """
+    _refuse_packed(
+        tensordict, "pad()", "Join the batch with other samples, with torch.cat."
+    )
     if len(pad_size) > 2 * len(tensordict.batch_size):
         raise RuntimeError(
             "The length of pad_size must be <= 2 * the number of batch dimensions"
@@ -827,6 +834,12 @@ def _collate_keys(
             f"batch dim of these samples (batch_size={batch[0].batch_size}). "
             "Give the samples an empty batch size, or call pad_sequence."
         )
+    if (pad_keys or nested_keys) and _has_packed(batch[0]):
+        _refuse_packed(
+            batch[0].select(*pad_keys, *nested_keys, strict=False),
+            "collate() with pad_keys or nested_keys",
+            "Leave them out: collate() joins their rows without padding.",
+        )
     if mask_key is not None:
         mask_key = unravel_key(mask_key)
     for sample in batch:
@@ -975,6 +988,11 @@ def pad_sequence(
     """
     if not len(list_of_tensordicts):
         raise RuntimeError("list_of_tensordicts cannot be empty")
+    _refuse_packed(
+        list_of_tensordicts[0],
+        "pad_sequence()",
+        "Stack the samples with torch.stack, which joins the rows without padding.",
+    )
     if padding_side not in ("left", "right"):
         raise ValueError(
             f"padding_side must be 'left' or 'right', got {padding_side!r}."
@@ -1318,6 +1336,7 @@ def unpad_sequence(
             for i, (start, n) in enumerate(zip(starts, lengths))
         ]
     else:
+        _refuse_packed(padded, "unpad_sequence()")
         key_bounds = {
             key: bounds(key, pos, padded.get(key).shape[pos + 1])
             for key, pos in pad_dims.items()
@@ -1507,6 +1526,8 @@ def merge_tensordicts(
             if not isinstance(callback_exist, Mapping)
             else callback_exist.get(name)
         )
+        if _check_packed_above(out, current, (name,)):
+            _add_packed_above(out, current, name)
         if cb is not None and all(val is not None for val in vals):
             out.set(name, cb(*vals))
             return

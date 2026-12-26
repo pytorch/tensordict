@@ -54,6 +54,8 @@ first. Then read the tutorials in this order.
 
 15. [Simulating particles with a tensorclass](https://docs.pytorch.org/tensordict/stable/tutorials/tensorclass_particles.html)
     (`tensorclass_particles.py`): a batched simulation step, compiled, with a trajectory saved to disk.
+16. [Training on crystals of different sizes](https://docs.pytorch.org/tensordict/stable/tutorials/packed_crystals.html)
+    (`packed_crystals.py`): a graph network on batches of crystals with different numbers of atoms and bonds.
 
 ## Run a tutorial
 

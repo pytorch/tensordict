@@ -28,6 +28,11 @@ Its subclasses keep their entries in different places:
   See :ref:`stacking`.
 - :class:`PersistentTensorDict` reads and writes its entries in an HDF5 or
   zarr file. See :ref:`storage`.
+- :class:`Packed` is an entry of a tensordict or tensorclass with a different
+  number of rows for each element of the batch, such as the atoms of
+  crystals or the tokens of texts, stored without padding. It is
+  experimental: its API can change in a minor release without a deprecation
+  cycle.
 - :class:`TensorDictParams` is a tensordict and a :class:`torch.nn.Module`.
   If a module holds one, the parameters and buffers of the module include
   its tensors.
@@ -53,6 +58,7 @@ form with typed fields and methods, and non-tensor data
     TensorDict
     LazyStackedTensorDict
     PersistentTensorDict
+    Packed
     TensorDictParams
 
 .. autosummary::

@@ -16,8 +16,10 @@ from tensordict import (
     is_tensor_collection,
     LazyStackedTensorDict,
     NonTensorStack,
+    Packed,
     pad,
     pad_sequence,
+    TensorClass,
     TensorDict,
 )
 from tensordict.utils import _unravel_key_to_tuple, unravel_key, unravel_key_list
@@ -1489,6 +1491,39 @@ def test_pad_sequence(benchmark, return_mask):
         for n in (8 + i * 7 % 33 for i in range(1024))
     ]
     benchmark(pad_sequence, tds, return_mask=return_mask)
+
+
+class _Atoms(TensorClass):
+    pos: torch.Tensor
+    mass: torch.Tensor
+
+
+class _Crystal(TensorClass):
+    atoms: Packed[_Atoms]
+    cell: torch.Tensor
+
+
+@pytest.mark.parametrize(
+    "op", ["stack", "index", "unbind", "per_row", "segment_reduce"]
+)
+def test_packed(benchmark, op):
+    samples = [
+        _Crystal(
+            Packed(_Atoms(torch.randn(n, 3), torch.rand(n), batch_size=[n])),
+            torch.eye(3),
+            batch_size=[],
+        )
+        for n in (8 + i * 7 % 33 for i in range(1024))
+    ]
+    batch, index = torch.stack(samples), torch.arange(0, 1024, 2)
+    ops = {
+        "stack": lambda: torch.stack(samples),
+        "index": lambda: batch[index],
+        "unbind": lambda: batch.unbind(0),
+        "per_row": lambda: batch.atoms.per_row(batch.cell),
+        "segment_reduce": lambda: batch.atoms.segment_reduce(batch.atoms.rows.pos),
+    }
+    benchmark(ops[op])
 
 
 def test_cat_nested(benchmark):

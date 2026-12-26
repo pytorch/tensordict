@@ -48,6 +48,8 @@ from tensordict.base import (
     _is_tensor_collection,
     _maybe_preserve_module_state,
     _raise_on_exclusive_keys,
+    _refuse_packed,
+    _SAVE_PACKED,
     _set_tensor_dict,
     _wrap_extra_state,
     Buffer,
@@ -1981,7 +1983,7 @@ class _Conversion:
         if self._has_exclusive_keys and (
             not tolist_first or _has_top_level_exclusive_keys(self)
         ):
-            _raise_on_exclusive_keys("to_dict")
+            _raise_on_exclusive_keys(self, "to_dict")
         result = {}
         for key, value in self.items():
             if _is_tensor_collection(type(value)):
@@ -2832,6 +2834,7 @@ class _Conversion:
             [(1, 4.) (2, 5.) (3, 6.)]
 
         """
+        _refuse_packed(self, "to_struct_array")
         from tensordict.utils import _TORCH_TO_NUMPY_DTYPE_DICT
 
         keys, vals = zip(*self.items())
@@ -3087,6 +3090,7 @@ class _Conversion:
             >>> list(td.to_pandas(separator=".").columns)
             ['p.x', 'p.y']
         """
+        _refuse_packed(self, "to_pandas()", _SAVE_PACKED)
         return _tensordict_to_dataframe(self, separator=separator)
 
     @classmethod
@@ -3697,6 +3701,7 @@ class _Conversion:
             >>> # Using Dragonfly instead of Redis
             >>> store_td = td.to_store(backend="dragonfly", host="dragonfly-host")  # doctest: +SKIP
         """
+        _refuse_packed(self, "to_store")
         from tensordict.store._store import TensorDictStore
 
         return TensorDictStore.from_tensordict(

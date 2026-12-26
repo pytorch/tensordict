@@ -13,6 +13,7 @@ import warnings
 from functools import partial
 from typing import Any, Callable, Sequence, Tuple, TypeVar
 
+import tensordict.base as _td_base
 import torch
 from tensordict._archive import _td_method
 from tensordict._lazy import LazyStackedTensorDict
@@ -20,7 +21,9 @@ from tensordict._td import TensorDict
 from tensordict._unbatched import _unbatched_with_batch_size
 from tensordict.base import (
     _get_eval_frame_callback,
+    _has_packed,
     _is_leaf_nontensor,
+    _is_packed,
     _is_tensor_collection,
     _members_hold_leaf,
     _TD_HANDLED_FUNCTIONS,
@@ -191,6 +194,15 @@ def _is_non_tensor_stack(value) -> bool:
     return is_non_tensor(value) and isinstance(value, LazyStackedTensorDict)
 
 
+def _joins_packed(out: TensorDictBase, item: TensorDictBase) -> bool:
+    """Whether ``torch.cat`` or ``torch.gather`` with ``out=`` moves the rows of ``Packed`` entries.
+
+    The caller then makes a new tensordict, and writes it with ``out.update_``,
+    which checks the numbers of rows before it writes anything.
+    """
+    return _has_packed(out) or _has_packed(item)
+
+
 @implements_for_td(torch.gather)
 def _gather(
     input: T,
@@ -261,6 +273,10 @@ def _gather(
         out.update_(result)
         return out
 
+    if out is not None and _joins_packed(out, input):
+        return out.update_(torch.gather(input, dim, index))
+    if _is_packed(type(input)):
+        return input._gather(dim, index, input._maybe_names())
     if out is None:
         if len(index.shape) == input.ndim:
             names = input._maybe_names()
@@ -416,12 +432,19 @@ def _cat(
 ) -> TensorDictBase:
     if not len(list_of_tensordicts):
         raise RuntimeError("list_of_tensordicts cannot be empty")
+    if out is not None and _joins_packed(out, list_of_tensordicts[0]):
+        return out.update_(torch.cat(list_of_tensordicts, dim))
     # perf: outside of compilation, exact TensorDicts compare the key views of
     # their dicts and read their entries from them in the loop below
     eager = not is_compiling()
     others = list_of_tensordicts
     if eager:
         others = [td for td in others if type(td) is not TensorDict]
+    if _td_base._PACKED is not None:
+        for cls in set(map(type, others)):
+            if _is_packed(cls):
+                # raises if another item is no Packed entry
+                return cls._join(list_of_tensordicts, dim, torch.cat)
     if any([isinstance(td, LazyStackedTensorDict) for td in others]) and (
         out is None or isinstance(out, LazyStackedTensorDict)
     ):
@@ -693,6 +716,12 @@ def _empty_lazystack_for_lazy_cat(
     )
 
 
+_DIFFERENT_SIZES = (
+    "To stack samples of different sizes, use lazy_stack, or pad them with pad_sequence. "
+    "To compute on all of them at once, wrap what differs in size in tensordict.Packed."
+)
+
+
 def _lazy_stack_result(list_of_tensordicts, dim, clz, is_tc):
     """Return the lazy stack that torch.stack gives when it does not stack densely."""
     out = LazyStackedTensorDict(*list_of_tensordicts, stack_dim=dim)
@@ -793,6 +822,13 @@ def _stack(
     if not all_exact and all(_pass_through(td) for td in list_of_tensordicts):
         return clz._stack_non_tensor(list_of_tensordicts, dim=dim)
     list_of_tensordicts_orig = list_of_tensordicts
+    packed = None
+    if not all_exact and _td_base._PACKED is not None:
+        types = set(map(type, list_of_tensordicts))
+        packed = next(filter(_is_packed, types), None)
+        if packed is not None and len(types) > 1:
+            # raises: another item is no Packed entry
+            return packed._join(list_of_tensordicts, dim, torch.stack)
     # Read lazy_legacy
     _lazy_legacy = lazy_legacy()
     keep_items = False
@@ -833,8 +869,7 @@ def _stack(
                     raise RuntimeError(
                         "stacking tensordicts requires them to have congruent batch sizes, "
                         f"got td[{i + 1}].batch_size={td.batch_size} and td[0].batch_size="
-                        f"{list_of_tensordicts[0].batch_size}. To stack samples of different "
-                        "sizes, use lazy_stack, or pad them with pad_sequence."
+                        f"{list_of_tensordicts[0].batch_size}. {_DIFFERENT_SIZES}"
                     )
                 elif td.batch_dims == list_of_tensordicts[0].batch_dims:
                     from tensordict import lazy_stack
@@ -862,6 +897,8 @@ def _stack(
         # The second requires a check over the tensor shapes.
         device = list_of_tensordicts[0].device
         if contiguous or not _lazy_legacy:
+            if packed is not None:
+                return packed._join(list_of_tensordicts, dim, torch.stack)
             # perf: exact TensorDicts compare the key views of their dicts and
             # read their dense leaves from them in the loop below
             dicts = None
@@ -1048,7 +1085,7 @@ def _stack(
                                 else:
                                     raise RuntimeError(
                                         f"The shapes of the tensors to stack is incompatible: {new_tensor_shape} vs {tensor_shape} for key {key}. "
-                                        "To stack samples of different sizes, use lazy_stack, or pad them with pad_sequence."
+                                        + _DIFFERENT_SIZES
                                     )
                         else:
                             tensor_shape = new_tensor_shape

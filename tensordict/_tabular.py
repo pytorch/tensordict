@@ -18,6 +18,7 @@ from typing import Any
 import numpy as np
 import torch
 from tensordict._tensorcollection import TensorCollection
+from tensordict.base import _refuse_packed, _SAVE_PACKED
 from tensordict.utils import _user_stacklevel, is_non_tensor, is_tensorclass
 
 
@@ -353,12 +354,14 @@ def _read_json(
 
 def _write_csv(td, path, separator: str | None, **kwargs):
     """Write a TensorDict to a CSV file."""
+    _refuse_packed(td, "to_csv()", _SAVE_PACKED)
     df = _tensordict_to_dataframe(td, separator=separator)
     df.to_csv(path, index=False, **kwargs)
 
 
 def _write_parquet(td, path, separator: str | None, **kwargs):
     """Write a TensorDict to a Parquet file."""
+    _refuse_packed(td, "to_parquet()", _SAVE_PACKED)
     if _has_pyarrow():
         import pyarrow as pa
         import pyarrow.parquet as pq
@@ -381,6 +384,7 @@ def _write_parquet(td, path, separator: str | None, **kwargs):
 
 def _write_json(td, path, separator: str | None, lines: bool = False, **kwargs):
     """Write a TensorDict to a JSON file."""
+    _refuse_packed(td, "to_json()", _SAVE_PACKED)
     if _has_pandas():
         df = _tensordict_to_dataframe(td, separator=separator)
         df.to_json(path, orient="records", lines=lines, **kwargs)

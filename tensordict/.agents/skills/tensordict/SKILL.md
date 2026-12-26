@@ -13,8 +13,8 @@ description: Use when PyTorch code keeps several tensors together as one object,
 |---|---|
 | Fixed, named fields, and methods that act on them (a state, a particle set, a sample) | `TensorClass` |
 | Names known only at run time, or nested groups (variables from a config file, a state dict) | `TensorDict` |
-| Samples of different sizes, to store and read one by one | `lazy_stack` of either |
-| Samples of different sizes, to compute on together | one flat `TensorClass` with an index field (below) |
+| Samples with different keys, or of different sizes that you edit one by one | `lazy_stack` of either |
+| Samples of different sizes, to compute on together or to save (molecules, meshes, graphs, time series, token sequences) | a `Packed` field (0.17 or later, below) |
 | A dataset or trajectory larger than memory | files that you fill step by step (below) |
 | One or two tensors that are never indexed, stacked, or saved together, or a tight loop over tiny tensors | plain tensors or a dataclass: each operation on a container adds tens of microseconds |
 | Tables to filter, group, and join, or code outside PyTorch | something else (pandas, Polars, xarray) |
@@ -53,31 +53,47 @@ Write each method for one item with any number of leading dimensions (`[..., 3]`
 
 ## Samples of different sizes
 
-`lazy_stack` keeps the samples apart, so you compute on them one by one. To compute on many molecules, meshes, or graphs in one call, put the items of all samples in one `TensorClass`, with a field that says which sample each belongs to:
+`lazy_stack` keeps the samples apart, so you compute on them one by one. To compute on many molecules, meshes, graphs, or time series in one call, put what varies in size in a `Packed` field (tensordict 0.17 or later):
 
 ```python
+from tensordict import Packed
+
+
 class Atoms(TensorClass):
     pos: torch.Tensor  # [atoms, 3]
     species: torch.Tensor  # [atoms]
-    system: torch.Tensor  # [atoms], the index of the system
 
 
-def pack(systems: list[Atoms]) -> Atoms:
-    return torch.cat([s.replace(system=torch.full_like(s.system, i)) for i, s in enumerate(systems)])
+class Bonds(TensorClass):
+    ends: torch.Tensor  # [bonds, 2], atom numbers within the crystal
 
 
-def make(n: int) -> Atoms:
-    zeros = torch.zeros(n, dtype=torch.long)
-    return Atoms(pos=torch.rand(n, 3), species=zeros + 1, system=zeros, batch_size=[n])
+class Crystal(TensorClass):
+    atoms: Packed[Atoms]  # a different number in each crystal
+    bonds: Packed[Bonds]
+    cell: torch.Tensor  # [*batch, 3, 3]
 
 
-atoms = pack([make(5), make(3)])  # batch_size [8]
-n_atoms = torch.bincount(atoms.system, minlength=2)
-centers = atoms.pos.new_zeros(2, 3).index_add(0, atoms.system, atoms.pos) / n_atoms.unsqueeze(-1)
-second = atoms[atoms.system == 1]  # batch_size [3]
+def make(n: int) -> Crystal:
+    atoms = Atoms(pos=torch.rand(n, 3), species=torch.ones(n, dtype=torch.long), batch_size=[n])
+    ends = torch.stack([torch.arange(n - 1), torch.arange(1, n)], dim=-1)
+    bonds = Bonds(ends=ends, batch_size=[n - 1])
+    return Crystal(atoms=Packed(atoms), bonds=Packed(bonds), cell=torch.eye(3), batch_size=[])
+
+
+batch = torch.stack([make(5), make(3)])  # batch_size [2]; a DataLoader does this by itself
+atoms = batch.atoms.rows  # an Atoms of batch_size [8]: the atoms of all the crystals
+center = batch.atoms.segment_reduce(atoms.pos, "mean")  # [2, 3], one value per crystal
+pos = atoms.pos - batch.atoms.per_row(center)  # each atom gets the value of its crystal
+ends = batch.atoms.global_index(batch.bonds.rows.ends, batch.bonds)  # rows of atoms
+length = (pos[ends[:, 0]] - pos[ends[:, 1]]).norm(dim=-1)
+energy = batch.bonds.segment_reduce((length - 1) ** 2, "sum")  # [2]
+large = batch[batch.atoms.counts > 4]  # a Crystal of batch_size [1], with its atoms and bonds
 ```
 
-Values per system, such as the lattice or the energy, go in a second `TensorClass` with `batch_size=[systems]`. Bonds and mesh elements hold the numbers of their atoms or nodes: when you pack them, add the number of the first atom or node of their system. Nested tensors and padding are [other layouts](https://docs.pytorch.org/tensordict/stable/variable_size_batches.html).
+Before 0.17, there is no `Packed`: put the items of all samples in one `TensorClass`, with a field that holds the index of the sample, and sum them with `index_add`, as in [this example](https://docs.pytorch.org/tensordict/0.16/variable_size_batches.html#packed-layout-with-offsets).
+
+Always read bonds, edges, and mesh elements through `global_index`: the stored numbers start at 0 in each sample, so without it you get rows of other samples, and no error. It does not check the range: subtract 1 from numbers that start at 1. Write each method for a batch: it also runs on a single sample. `Packed` is experimental. Nested tensors and padding are [other layouts](https://docs.pytorch.org/tensordict/stable/variable_size_batches.html).
 
 ## Save, load, compile
 

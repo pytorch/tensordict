@@ -13,6 +13,7 @@ from tensordict._arrow import from_arrow, to_arrow
 from tensordict._base.shape import PackLayout
 from tensordict._lazy import LazyStackedTensorDict
 from tensordict._nestedkey import NestedKey
+from tensordict._packed import Packed
 from tensordict._safetensors import from_safetensors, to_safetensors
 from tensordict._td import (
     append_memmap,
@@ -122,6 +123,7 @@ __all__ = [
     "TensorDictStore",
     "LazyStackedTensorDictStore",
     "NestedKey",
+    "Packed",
     "PackLayout",
     # Constants
     "KEY_SEPARATOR",

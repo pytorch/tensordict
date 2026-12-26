@@ -25,17 +25,24 @@ from tensordict._archive import _td_method
 from tensordict._nestedkey import NestedKey
 from tensordict._tensorcollection import TensorCollection
 from tensordict.base import (
+    _add_packed_above,
     _apply_pointwise,
+    _check_packed_operands,
     _default_is_leaf,
     _has_lazy_stack,
+    _has_packed,
     _is_leaf_or_lazy_stack,
     _is_tensor_collection,
     _keyword_operand,
+    _leaf_with_packed,
     _match_stack_dims,
     _maybe_broadcast_other,
     _mixes_lazy_stacks,
     _NESTED_TENSORS_AS_LISTS,
     _NESTED_TENSORS_AS_LISTS_NONTENSOR,
+    _NUMBERS,
+    _packed_operand,
+    _refuse_packed,
     _same_leaf_keys,
     _unwrap,
     _warn_unsupported_operand,
@@ -111,6 +118,16 @@ def _default_for_leaves(
             )
         parts.append(part)
     return parts
+
+
+def _add_items(result: TensorDictBase, items: dict, other: Any) -> None:
+    """Gives ``result`` the leaves ``items`` that it lacks, whose keys come from ``other``."""
+    if not _has_packed(other):
+        result.update(items)
+        return
+    for key, value in items.items():
+        _add_packed_above(result, other, key)
+        result.update({key: value})
 
 
 def _key_without_index(td: TensorCollection, key: NestedKey) -> tuple[str, ...]:
@@ -346,13 +363,15 @@ class _PointwiseOps:
             propagate_lock=True,
         )
 
-    def _rebuild_from_items_pop(self, keys: list, vals: list) -> Self:
+    def _rebuild_from_items_pop(
+        self, keys: list, vals: list, other: Any = None
+    ) -> Self:
         """Returns a tensordict with the structure of ``self`` and the leaves ``vals`` under ``keys``.
 
         Unlike :meth:`_rebuild_from_items`, the leaves of ``self`` that are
         not under ``keys`` are dropped, and the ``keys`` that ``self`` lacks
         are added: the binary ops call it after pairing the keys with
-        ``default``.
+        ``default``. These keys come from ``other``.
         """
         items = dict(zip(keys, vals))
 
@@ -373,7 +392,7 @@ class _PointwiseOps:
             # self has no entry: an empty tensordict, as td * 2 gives for one
             result = self._fast_apply(lambda x: None, propagate_lock=False)
         if items:
-            result.update(items)
+            _add_items(result, items, other)
         # last: update() adds keys
         return result.lock_() if self.is_locked and result is not None else result
 
@@ -420,7 +439,10 @@ class _PointwiseOps:
         if result is None:
             result = self.empty()
         # A lazy stack goes in whole: items has the index of each member.
-        result.update(tree if _has_lazy_stack(tree) else items)
+        if _has_lazy_stack(tree):
+            result.update(tree)
+        else:
+            _add_items(result, items, other)
         return result.lock_() if self.is_locked else result
 
     def _unary_foreach(self, op: str) -> Self:
@@ -549,6 +571,7 @@ class _PointwiseOps:
             return self._compare(other, "__and__", "__and__", default=False)
         keys, vals = self._items_list(True, True)
         if _is_tensor_collection(type(other)):
+            _check_packed_operands(self, (other,))
             try:
                 (other,) = _match_stack_dims(self, keys, other, default=None)
                 new_keys, other_val = other._items_list(True, True, sorting_keys=keys)
@@ -559,6 +582,9 @@ class _PointwiseOps:
                     raise
                 return _apply_pointwise(self, operator.and_, (other,), False)
             vals = [(v1 & v2) for v1, v2 in zip(vals, other_val)]
+        elif type(other) not in _NUMBERS and _has_packed(self):
+            # one value per element: bitwise_and lines it up with them
+            return self.bitwise_and(_packed_operand(self, other))
         else:
             vals = [(v & other) for v in vals]
         return self._rebuild_from_items_pop(keys, vals)
@@ -716,7 +742,8 @@ class _PointwiseOps:
                 return self_expand._fast_apply(
                     lambda x: getattr(x, op)(
                         _expand_as_right_by_shape(expanded, other, x)
-                    )
+                    ),
+                    is_leaf=_leaf_with_packed(),
                 )
             return getattr(self_expand, op)(other)
         compare = getattr(operator, op)
@@ -1092,6 +1119,7 @@ class _PointwiseOps:
             dim = _maybe_correct_neg_dim(dim, self.batch_size)
         else:
             raise ValueError(f"Expected dim of type int, got {type(dim)}.")
+        _refuse_packed(self, "softmax()", "Build it from segment_reduce().")
         return self._softmax(dim, dtype)
 
     def _softmax(self, dim: int, dtype: torch.dtype | None) -> Self:
@@ -1302,7 +1330,7 @@ class _PointwiseOps:
             vals = [(v1.bitwise_and(v2)) for v1, v2 in zip(vals, other_val)]
         else:
             vals = [v.bitwise_and(other) for v in vals]
-        return self._rebuild_from_items_pop(keys, vals)
+        return self._rebuild_from_items_pop(keys, vals, other)
 
     @_maybe_broadcast_other("logical_and", keywords=("other",))
     def logical_and(
@@ -1348,7 +1376,7 @@ class _PointwiseOps:
             vals = [(v1.logical_and(v2)) for v1, v2 in zip(vals, other_val)]
         else:
             vals = [v.logical_and(other) for v in vals]
-        return self._rebuild_from_items_pop(keys, vals)
+        return self._rebuild_from_items_pop(keys, vals, other)
 
     @_maybe_broadcast_other("add")
     def add(
@@ -1421,7 +1449,7 @@ class _PointwiseOps:
             vals = _foreach("add", vals, other_val, alpha=alpha)
         else:
             vals = _foreach("add", vals, other_val)
-        return self._rebuild_from_items_pop(keys, vals)
+        return self._rebuild_from_items_pop(keys, vals, other)
 
     @_write_back_inplace
     @_maybe_broadcast_other("add_")
@@ -1561,6 +1589,7 @@ class _PointwiseOps:
             # calls skip _maybe_broadcast_other, which costs a few us per call.
             lerp_ = _maybe_broadcast_other("lerp_", 2)(type(self).lerp_)
             return lerp_(self, end, weight)
+        _check_packed_operands(self, (end, weight))
         if _mixes_lazy_stacks(self, (end, weight)):
             return _apply_pointwise(self, Tensor.lerp_, (end, weight), inplace=True)
         # the leaves of the tensordict operands are paired by key, as in add_
@@ -1808,7 +1837,7 @@ class _PointwiseOps:
             vals = _foreach("sub", vals, other_val, alpha=alpha)
         else:
             vals = _foreach("sub", vals, other_val)
-        return self._rebuild_from_items_pop(keys, vals)
+        return self._rebuild_from_items_pop(keys, vals, other)
 
     @_write_back_inplace
     @_maybe_broadcast_other("sub_")
@@ -1908,7 +1937,7 @@ class _PointwiseOps:
                 vals = _foreach("add", _foreach("mul", vals, -alpha), other_val)
         else:
             vals = _foreach("neg", _foreach("sub", vals, other_val))
-        return self._rebuild_from_items_pop(keys, vals)
+        return self._rebuild_from_items_pop(keys, vals, other)
 
     @_maybe_broadcast_other("__mod__", keywords=("other",))
     def mod(self, other: TensorCollection | torch.Tensor) -> Self:
@@ -2014,7 +2043,7 @@ class _PointwiseOps:
         else:
             other_val = other
         vals = _foreach("mul", vals, other_val)
-        return self._rebuild_from_items_pop(keys, vals)
+        return self._rebuild_from_items_pop(keys, vals, other)
 
     @_write_back_inplace
     def maximum_(self, other: TensorCollection | torch.Tensor) -> Self:
@@ -2033,10 +2062,12 @@ class _PointwiseOps:
                 every leaf broadcasts with it from the right, as in torch.
         """
         if _mixes_lazy_stacks(self, (other,)):
+            _check_packed_operands(self, (other,))
             return _apply_pointwise(
                 self, lambda x, y: torch.maximum(x, y, out=x), (other,), inplace=True
             )
         if _is_tensor_collection(type(other)):
+            _check_packed_operands(self, (other,))
             keys, vals = self._items_list(True, True)
             try:
                 (other,) = _match_stack_dims(self, keys, other)
@@ -2111,7 +2142,7 @@ class _PointwiseOps:
         else:
             other_val = other
         vals = _foreach("maximum", vals, other_val)
-        return self._rebuild_from_items_pop(keys, vals)
+        return self._rebuild_from_items_pop(keys, vals, other)
 
     @_write_back_inplace
     def minimum_(self, other: TensorCollection | torch.Tensor) -> Self:
@@ -2130,10 +2161,12 @@ class _PointwiseOps:
                 every leaf broadcasts with it from the right, as in torch.
         """
         if _mixes_lazy_stacks(self, (other,)):
+            _check_packed_operands(self, (other,))
             return _apply_pointwise(
                 self, lambda x, y: torch.minimum(x, y, out=x), (other,), inplace=True
             )
         if _is_tensor_collection(type(other)):
+            _check_packed_operands(self, (other,))
             keys, vals = self._items_list(True, True)
             try:
                 (other,) = _match_stack_dims(self, keys, other)
@@ -2208,7 +2241,7 @@ class _PointwiseOps:
         else:
             other_val = other
         vals = _foreach("minimum", vals, other_val)
-        return self._rebuild_from_items_pop(keys, vals)
+        return self._rebuild_from_items_pop(keys, vals, other)
 
     @_write_back_inplace
     def clamp_max_(self, other: TensorCollection | torch.Tensor) -> Self:
@@ -2227,8 +2260,10 @@ class _PointwiseOps:
                 every leaf broadcasts with it from the right, as in torch.
         """
         if _mixes_lazy_stacks(self, (other,)):
+            _check_packed_operands(self, (other,))
             return _apply_pointwise(self, Tensor.clamp_max_, (other,), inplace=True)
         if _is_tensor_collection(type(other)):
+            _check_packed_operands(self, (other,))
             keys, vals = self._items_list(True, True)
             try:
                 (other,) = _match_stack_dims(self, keys, other)
@@ -2317,7 +2352,7 @@ class _PointwiseOps:
                     "Use `td.apply(lambda x: x.clamp_max(val)` instead."
                 )
             raise
-        return self._rebuild_from_items_pop(keys, vals)
+        return self._rebuild_from_items_pop(keys, vals, other)
 
     @_write_back_inplace
     def clamp_min_(self, other: TensorDictBase | torch.Tensor) -> Self:
@@ -2336,8 +2371,10 @@ class _PointwiseOps:
                 every leaf broadcasts with it from the right, as in torch.
         """
         if _mixes_lazy_stacks(self, (other,)):
+            _check_packed_operands(self, (other,))
             return _apply_pointwise(self, Tensor.clamp_min_, (other,), inplace=True)
         if _is_tensor_collection(type(other)):
+            _check_packed_operands(self, (other,))
             keys, vals = self._items_list(True, True)
             try:
                 (other,) = _match_stack_dims(self, keys, other)
@@ -2425,7 +2462,7 @@ class _PointwiseOps:
                 )
             raise
 
-        return self._rebuild_from_items_pop(keys, vals)
+        return self._rebuild_from_items_pop(keys, vals, other)
 
     @_clamp_into_out
     @_maybe_broadcast_other("clamp", 2, keywords=("min", "max"))
@@ -2562,7 +2599,7 @@ class _PointwiseOps:
         if no_tensors:
             return self._op_without_tensors("pow", other, default)
         vals = _foreach("pow", vals, other_val)
-        return self._rebuild_from_items_pop(keys, vals)
+        return self._rebuild_from_items_pop(keys, vals, other)
 
     @_write_back_inplace
     @_maybe_broadcast_other("div_")
@@ -2630,7 +2667,7 @@ class _PointwiseOps:
         if no_tensors:
             return self._op_without_tensors("div", other, default)
         vals = _foreach("div", vals, other_val)
-        return self._rebuild_from_items_pop(keys, vals)
+        return self._rebuild_from_items_pop(keys, vals, other)
 
     @_write_back_inplace
     def sqrt_(self) -> Self:
@@ -2789,6 +2826,9 @@ class _PointwiseOps:
                 pad=pad,
                 update_batch_size=update_batch_size,
             )
+        if out is not None and _is_tensor_collection(type(other)):
+            # before anything is written; out.update() checks the other results
+            _check_packed_operands(self, (other, out))
         return self._where(
             condition, other, out=out, pad=pad, update_batch_size=update_batch_size
         )
@@ -2889,7 +2929,9 @@ class _PointwiseOps:
                     other=other,
                 )
 
-            result = self._fast_apply(func, propagate_lock=True)
+            result = self._fast_apply(
+                func, propagate_lock=True, is_leaf=_leaf_with_packed()
+            )
             if out is not None:
                 # As in LazyStackedTensorDict.where. A result without leaves
                 # has nothing to write, and out may be locked.

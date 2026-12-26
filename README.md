@@ -210,7 +210,7 @@ See [torch.compile, torch.func, torch.export, and CUDA graphs](https://docs.pyto
 | What does it depend on? | PyTorch, NumPy, cloudpickle, and pyvers, plus typing_extensions on Python 3.10. |
 | Which release do I need for my PyTorch version? | The latest one, for PyTorch 2.11 or later. Since 0.15, tensordict has no compiled code, and its releases are no longer paired with PyTorch releases. With TorchRL, let `pip install torchrl` choose the release. |
 | What is tested? | Python 3.10 to 3.15 (with free-threaded 3.14t and 3.15t) and PyTorch 2.11 to nightly, on Linux (CPU and GPU) and macOS. Each pull request also runs the TorchRL test suite. [Thread safety](https://docs.pytorch.org/tensordict/main/thread_safety.html) says what is safe from several threads. |
-| Is the API stable? | It is pre-1.0. A breaking change comes after two minor releases of warnings that name the version of the change. APIs that the docs mark as experimental (TypedTensorDict, UnbatchedTensor, the UCXX pipes, and LazyStackedTensorDictStore) can change in a minor release. |
+| Is the API stable? | It is pre-1.0. A breaking change comes after two minor releases of warnings that name the version of the change. APIs that the docs mark as experimental (Packed, TypedTensorDict, UnbatchedTensor, the UCXX pipes, and LazyStackedTensorDictStore) can change in a minor release. |
 | Who maintains it? | The [PyTorch organization](https://github.com/pytorch), with 40+ releases since 2022 ([release notes](https://github.com/pytorch/tensordict/releases)). |
 | When should I use something else? | For tables that you filter, group, and join (use pandas or Polars), or outside PyTorch. |
 

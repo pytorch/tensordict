@@ -17,6 +17,7 @@ from tensordict._pytree import _register_td_node
 from tensordict._td import _nested_copies, _StateFromSource, TensorDict
 from tensordict._td_memmap import _TOP_LEVEL_SAVE
 from tensordict.base import (
+    _is_packed,
     _is_tensor_collection,
     _register_tensor_class,
     _Written,
@@ -1670,7 +1671,7 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
     def _create_nested_tuple(self, key):
         if len(key) > 1 and type(self._source) is TensorDict:
             td = self._source._get_str(key[0], None)
-            if type(td) is TensorDict and not td.is_locked:
+            if type(td) is TensorDict and not td.is_locked or _is_packed(type(td)):
                 td._create_nested_tuple(key[1:])
                 return
         super()._create_nested_tuple(key)

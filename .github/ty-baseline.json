@@ -392,5 +392,11 @@
   "unresolved-attribute": 21,
   "unresolved-attribute-on-none": 3,
   "unsupported-operator": 6
+ },
+ "tensordict/_packed.py": {
+  "invalid-argument-type": 4,
+  "invalid-method-override": 16,
+  "unresolved-attribute": 11,
+  "unsupported-operator": 1
  }
 }
