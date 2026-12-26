@@ -3831,6 +3831,28 @@ def _read_at_members(td: TensorDictBase, source: TensorDictBase, key: tuple) -> 
     return source
 
 
+def _update_rows(leaf: Tensor, source: Any, path: tuple) -> Tensor:
+    """The values of ``leaf`` after ``update_()`` from the rows of the lazy stacks of ``source`` that have the entry ``path`` (#4198).
+
+    Returns ``leaf`` itself if no row has the entry.
+    """
+    from tensordict._lazy import LazyStackedTensorDict
+
+    source = _unwrap_params(source)
+    if isinstance(source, LazyStackedTensorDict):
+        dim = source.stack_dim
+        if leaf.shape[dim : dim + 1] != (len(source.tensordicts),):
+            return leaf
+        rows = leaf.unbind(dim)
+        new = [_update_rows(*row, path) for row in zip(rows, source.tensordicts)]
+        return leaf if all(map(operator.is_, rows, new)) else torch.stack(new, dim)
+    if path and _is_nested_td(source):
+        return _update_rows(leaf, source._get_str(path[0], None), path[1:])
+    if path or not isinstance(source, Tensor):
+        return leaf
+    return source.to(leaf).expand(leaf.shape)
+
+
 def _reads_copies_under(td: TensorDictBase, keys: list) -> bool:
     """Whether a key of ``keys`` passes through or names a nested tensordict of ``td`` whose leaves are read as copies.
 
@@ -8652,8 +8674,12 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     *keys_to_update, strict=False
                 )
             except NotImplementedError:
-                # a file cannot select its entries
-                input_dict_or_td = input_dict_or_td.to_tensordict().select(
+                # a file cannot select its entries: read them, in the lazy
+                # stacks that hold them, whose rows can differ (#4198)
+                input_dict_or_td = input_dict_or_td.apply(lambda x: x)
+                if input_dict_or_td._has_non_tensor:
+                    input_dict_or_td = input_dict_or_td.to_tensordict()
+                input_dict_or_td = input_dict_or_td.select(
                     *keys_to_update, strict=False
                 )
             dest_keys = self.keys(True, True, is_leaf=_is_leaf_nontensor)
@@ -8881,11 +8907,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         unmatched = len(new_keys) < min(len(keys), len(source))
         # the keys to look up at the members of the lazy stacks of self
         missing = keys if unmatched else []
-        if (
-            unmatched
-            and (new_keys or _has_typed_tensordict(input_dict_or_td))
-            and _has_lazy_stack(input_dict_or_td)
-        ):
+        stacked = unmatched and _has_lazy_stack(input_dict_or_td)
+        if stacked and (new_keys or _has_typed_tensordict(input_dict_or_td)):
             # a nested lazy stack lists the leaves of each member, under
             # keys that self lacks, which leaves keys of self unmatched,
             # and a TypedTensorDict over a lazy stack, also a nested one,
@@ -8941,6 +8964,36 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     )
                     if val is not None:
                         source[key] = val
+            new_keys = [key for key in keys if key in source]
+        if stacked and new_keys and len(new_keys) < len(keys):
+            # one read of a lazy stack skips an entry that only some rows have:
+            # let these rows write it (#4198), unless a lazy stack of self
+            # holds it
+            names = {key[-1] for key in source if type(key) is tuple}
+            # the entries of self that no row has, and its lazy stacks, which
+            # list many keys
+            skip = {}
+            for key, leaf in zip(keys, vals):
+                path = key if type(key) is tuple else (key,)
+                if key in source or path[-1] not in names:
+                    continue
+                name = path[0]
+                if name not in skip:
+                    skip[name] = not _held_by_member(
+                        input_dict_or_td, (name,)
+                    ) or _lazy_on_path(self, (name, ""))
+                if (
+                    skip[name]
+                    # these cannot be written row by row, and stay as they are
+                    or _is_unbatched(leaf)
+                    or leaf.is_nested
+                    or _lazy_on_path(self, path)
+                    or not _held_by_member(input_dict_or_td, path)
+                ):
+                    continue
+                val = _update_rows(leaf, input_dict_or_td, path)
+                if val is not leaf:
+                    source[key] = val
             new_keys = [key for key in keys if key in source]
         other_val = [source[key] for key in new_keys]
         if not new_keys:
