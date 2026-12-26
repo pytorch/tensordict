@@ -387,20 +387,10 @@ def _populate_memmap(
     """
     _raise_if_jagged(value, key)
     filename = _memmap_filename(prefix, key, robust_key)
+    shape = None
     if value.is_nested:
-        shape = _shape(value, nested_shape=True)
-        if prefix is not None and filename is not None:
-            shape_filename = Path(filename)
-            shape_filename = shape_filename.with_suffix(".shape.memmap")
-            MemoryMappedTensor.from_tensor(
-                shape,
-                filename=shape_filename,
-                copy_existing=copy_existing,
-                existsok=existsok,
-                copy_data=True,
-            )
-    else:
-        shape = None
+        # a copy, because value can read it from the file that is written below
+        shape = _shape(value, nested_shape=True).clone()
     if like and warn_existing_size and existsok and filename is not None:
         _warn_if_existing_file_smaller(value, key, filename)
     memmap_tensor = MemoryMappedTensor.from_tensor(
@@ -411,16 +401,20 @@ def _populate_memmap(
         shape=shape,
         existsok=existsok,
     )
+    if shape is not None and prefix is not None and filename is not None:
+        _write_nested_shape(filename, shape, existsok=existsok)
     dest._tensordict[key] = memmap_tensor
     return memmap_tensor
 
 
-def _write_nested_shape(filename: str, shape: torch.Tensor) -> None:
+def _write_nested_shape(
+    filename: str, shape: torch.Tensor, *, existsok: bool = True
+) -> None:
     """Writes ``shape``, the nested shape of the leaf stored in ``filename``, to the ``.shape.memmap`` file beside it."""
     MemoryMappedTensor.from_tensor(
         shape,
         filename=Path(filename).with_suffix(".shape.memmap"),
-        existsok=True,
+        existsok=existsok,
         copy_data=True,
     )
 
