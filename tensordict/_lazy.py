@@ -1117,8 +1117,13 @@ def _adds_entry(dest, source) -> bool:
     """Whether writing ``source`` to ``dest`` adds an entry, which shares its tensor with that of ``source``."""
     dest, source = _unwrap(dest), _unwrap(source)
     if type(source) is LazyStackedTensorDict is type(dest):
-        # not items(), which stacks the entries of the rows
-        return any(map(_adds_entry, dest.tensordicts, source.tensordicts))
+        # not items(), which stacks the entries of the rows. A member written
+        # to itself adds nothing: reading it would compile again for its keys
+        return any(
+            _adds_entry(d, s)
+            for d, s in zip(dest.tensordicts, source.tensordicts)
+            if s is not d
+        )
     if type(source) is not TensorDict or type(dest) is not TensorDict:
         return False
     for key, value in source._tensordict.items():
