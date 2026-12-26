@@ -27,7 +27,7 @@ with tensordict. If you need a specific build, for example for CUDA or for a
 CPU-only machine, install PyTorch first. The [PyTorch Get Started page](https://pytorch.org/get-started/locally/) gives the command for each
 build.
 
-The other runtime dependencies are `numpy`, `cloudpickle`, `pyvers`, and
+The other runtime dependencies are `numpy`, `cloudpickle`, and
 `typing_extensions>=4.0` on Python 3.10. `pip` and `conda` install them
 with tensordict.
 
@@ -117,7 +117,7 @@ If you do not want `pip` to change your PyTorch installation, pass
 install them first:
 
 ```
-pip install numpy cloudpickle "pyvers>=0.2,<0.3" "typing_extensions>=4.0"
+pip install numpy cloudpickle "typing_extensions>=4.0"
 pip install -e . --no-deps
 ```
 

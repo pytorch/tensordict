@@ -75,17 +75,6 @@ Examples
 'x'
 ```
 
-*classmethod*from_nontensordata(*non_tensor: [NonTensorData](tensordict.NonTensorData.html#tensordict.NonTensorData)*)
-
-Expands a [`NonTensorData`](tensordict.NonTensorData.html#tensordict.NonTensorData) into a stack of copies of it.
-
-Deprecated since version 0.15: This method will be removed in TensorDict 0.17. Use
-`NonTensorData.maybe_to_stack()` instead. It differs in
-two ways: its elements share the data object of `non_tensor`,
-whereas this method copies it into every element; and when
-`non_tensor` has an empty batch size, it returns `non_tensor`
-itself, whereas this method returns a copy.
-
 maybe_to_stack()
 
 Returns a new stack in which each element with a batch size is a stack too.

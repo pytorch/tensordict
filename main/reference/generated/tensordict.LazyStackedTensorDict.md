@@ -5,7 +5,7 @@ listed by task in [Methods by task](../td.html#api-tensordict-methods). This pag
 methods that `LazyStackedTensorDict` adds, and the overrides that have their own
 documentation.
 
-*class*tensordict.LazyStackedTensorDict(**tensordicts: T*, *stack_dim: [int](https://docs.python.org/3/builtins/functions.html#int) = 0*, *hook_out: callable | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *hook_in: callable | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *batch_size: Sequence[[int](https://docs.python.org/3/builtins/functions.html#int)] | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *device: [device](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *names: Sequence[[str](https://docs.python.org/3/builtins/stdtypes.html#str)] | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *stack_dim_name: [str](https://docs.python.org/3/builtins/stdtypes.html#str) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *strict_shape: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*)
+*class*tensordict.LazyStackedTensorDict(**tensordicts: T*, *stack_dim: [int](https://docs.python.org/3/builtins/functions.html#int) = 0*, *batch_size: [Sequence](https://docs.python.org/3/library/typing.html#typing.Sequence)[[int](https://docs.python.org/3/builtins/functions.html#int)] | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *device: [device](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *names: [Sequence](https://docs.python.org/3/library/typing.html#typing.Sequence)[[str](https://docs.python.org/3/builtins/stdtypes.html#str)] | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *stack_dim_name: [str](https://docs.python.org/3/builtins/stdtypes.html#str) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *strict_shape: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*)
 
 Bases: [`TensorDictBase`](tensordict.TensorDictBase.html#tensordict.TensorDictBase)
 
@@ -74,20 +74,6 @@ Keyword Arguments:
 - **stack_dim** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the dimension of the batch size along which the
 tensordicts are stacked. It must be between `-td.ndim - 1` and
 `td.ndim`, where `td` is one of the inputs. Defaults to `0`.
-- **hook_out** (*Callable**,**optional*) - 
-
-a callable to execute after [`get()`](tensordict.TensorDictBase.get.html#tensordict.TensorDictBase.get).
-
-Deprecated since version 0.15: `hook_out` belongs to the [`vmap()`](https://docs.pytorch.org/docs/stable/generated/torch.vmap.html#torch.vmap) support of lazy
-stacks and has no replacement. This argument will be removed
-in TensorDict 0.17.
-- **hook_in** (*Callable**,**optional*) - 
-
-a callable to execute before [`set()`](tensordict.TensorDictBase.set.html#tensordict.TensorDictBase.set).
-
-Deprecated since version 0.15: `hook_in` belongs to the [`vmap()`](https://docs.pytorch.org/docs/stable/generated/torch.vmap.html#torch.vmap) support of lazy
-stacks and has no replacement. This argument will be removed
-in TensorDict 0.17.
 - **batch_size** ([*Size*](https://docs.pytorch.org/docs/stable/size.html#torch.Size)*or*[*list*](https://docs.python.org/3/builtins/stdtypes.html#list)*of*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - if no tensordict is
 given, the batch size of the stacked tensordicts: the empty stack
 has a `batch_size` with `0` at `stack_dim`. If tensordicts
@@ -320,67 +306,6 @@ Examples
 torch.Size([2, -1])
 ```
 
-get_nestedtensor(*key: [NestedKey](tensordict.NestedKey.html#tensordict.NestedKey)*, *default: [Any](https://docs.python.org/3/library/typing.html#typing.Any) = NO_DEFAULT*, ***, *layout: [layout](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.layout) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*) → [Tensor](https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor) | [TensorCollection](tensordict.TensorCollection.html#tensordict.TensorCollection)
-
-Returns an entry of the lazy stack as a nested tensor.
-
-Deprecated since version 0.15: This method will be removed in TensorDict 0.17. Use
-`get(key, as_nested_tensor=True)` instead. It differs in three
-ways: it builds a `torch.jagged` nested tensor unless you pass
-`layout=torch.strided`, whereas this method builds a
-`torch.strided` one by default; when a tensor `default` is
-given and some tensordicts lack `key`, it returns `default`
-itself, whereas this method uses `default` as the value of the
-tensordicts that lack `key`; and when the stack dim is not 0, it
-nests the tensors along the stack dim and puts that dim first,
-whereas this method raises.
-
-Parameters:
-
-- **key** ([*NestedKey*](tensordict.NestedKey.html#tensordict.NestedKey)) - the entry to nest.
-- **default** (*Any**,**optional*) - the value for the tensordicts that lack
-`key`. If it is a tensor, it is nested with the entries of
-the other tensordicts. Otherwise, it is returned as is.
-Without a default, a missing key raises a `KeyError`.
-
-Keyword Arguments:
-
-**layout** ([*layout*](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.layout)*,**optional*) - the layout of the nested tensor.
-Defaults to `None`, which builds a `torch.strided` one.
-
-Examples
-
-```
->>> import torch
->>> from tensordict import LazyStackedTensorDict, TensorDict
->>> td0 = TensorDict({"a": torch.zeros(4), "b": torch.zeros(4)}, [])
->>> td1 = TensorDict({"a": torch.ones(5)}, [])
->>> td = LazyStackedTensorDict.lazy_stack([td0, td1], 0)
->>> a = td.get_nestedtensor("a")
->>> # using a tensor as default uses this default to build the nested tensor
->>> b = td.get_nestedtensor("b", default=torch.ones(4))
->>> assert (b[1] == 1).all()
->>> # using anything else as default returns the default
->>> b2 = td.get_nestedtensor("b", None)
->>> assert b2 is None
-```
-
-*property*hook_in*: [Callable](https://docs.python.org/3/library/typing.html#typing.Callable) | [None](https://docs.python.org/3/builtins/constants.html#None)*
-
-The callable that the lazy stack applies to the values it writes.
-
-Deprecated since version 0.15: `hook_in` belongs to the [`vmap()`](https://docs.pytorch.org/docs/stable/generated/torch.vmap.html#torch.vmap) support of lazy
-stacks and has no replacement. This property will be removed in
-TensorDict 0.17.
-
-*property*hook_out*: [Callable](https://docs.python.org/3/library/typing.html#typing.Callable) | [None](https://docs.python.org/3/builtins/constants.html#None)*
-
-The callable that the lazy stack applies to the values it returns.
-
-Deprecated since version 0.15: `hook_out` belongs to the [`vmap()`](https://docs.pytorch.org/docs/stable/generated/torch.vmap.html#torch.vmap) support of lazy
-stacks and has no replacement. This property will be removed in
-TensorDict 0.17.
-
 insert(*index: [int](https://docs.python.org/3/builtins/functions.html#int)*, *tensordict: T*) → [None](https://docs.python.org/3/builtins/constants.html#None)
 
 Inserts a tensordict into the lazy stack at `index`, like [`list.insert()`](https://docs.python.org/3/builtins/stdtypes.html#list.insert).
@@ -553,13 +478,6 @@ Returns the non-tensor leaves as `(key, value)` pairs, each stacked across the m
 Only the keys that every member holds are listed. If
 `include_nested` is `True`, the nested tensordicts are searched as
 well.
-
-valid_keys(*include_nested: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*, *leaves_only: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*, *is_leaf: [Callable](https://docs.python.org/3/library/typing.html#typing.Callable)[[[Type](https://docs.python.org/3/library/typing.html#typing.Type)], [bool](https://docs.python.org/3/builtins/functions.html#bool)] | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, ***, *sort: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*) → _LazyStackedTensorDictKeysView
-
-Returns the keys of the lazy stack, like [`keys()`](tensordict.TensorDictBase.keys.html#tensordict.TensorDictBase.keys).
-
-Deprecated since version 0.15: Use [`keys()`](tensordict.TensorDictBase.keys.html#tensordict.TensorDictBase.keys) instead, which takes the same arguments. Will be
-removed in TensorDict 0.17.
 
 ## Tutorials that use `LazyStackedTensorDict`
 

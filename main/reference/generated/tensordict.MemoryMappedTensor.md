@@ -229,23 +229,6 @@ MemoryMappedTensor([[0, 1, 2],
  [3, 4, 5]])
 ```
 
-*classmethod*from_handler(*handler*, *dtype*, *shape*, *index=None*)
-
-Rebuilds a MemoryMappedTensor from a shared-memory handler.
-
-Deprecated since version 0.15: This method will be removed in TensorDict 0.17. The handler is
-private, and the method has no replacement.
-
-Parameters:
-
-- **handler** - the shared-memory handler of the data.
-- **dtype** ([*dtype*](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.dtype)) - the dtype of the data.
-- **shape** ([*Size*](https://docs.pytorch.org/docs/stable/size.html#torch.Size)*or*[*Tensor*](https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor)) - the shape of the tensor, or
-a 2-D tensor with the shape of each element of a nested
-tensor.
-- **index** (*index**,**optional*) - an index applied to the result.
-Defaults to `None`.
-
 *classmethod*from_storage(*storage*, ***, *shape: [Size](https://docs.pytorch.org/docs/stable/size.html#torch.Size) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *dtype: [dtype](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.dtype) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *device: [device](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *index: IndexType | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *filename: Path | [str](https://docs.python.org/3/builtins/stdtypes.html#str) = None*, *handler: _handler = None*)
 
 Returns a MemoryMappedTensor that views an existing storage.
@@ -430,13 +413,6 @@ Examples
 MemoryMappedTensor([7, 7, 7])
 ```
 
-*property*index*: [Any](https://docs.python.org/3/library/typing.html#typing.Any)*
-
-The index of this tensor in the tensor that it was built from.
-
-Deprecated since version 0.15: This is internal to pickling and has no replacement. This
-property will be removed in TensorDict 0.17.
-
 *classmethod*ones(**size*, *dtype=None*, *device=None*, *filename=None*, *existsok: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*)
 
 *classmethod*ones(*shape*, ***, *dtype=None*, *device=None*, *filename=None*, *existsok: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*)
@@ -497,13 +473,6 @@ Examples
 >>> MemoryMappedTensor.ones_like(torch.zeros(3))
 MemoryMappedTensor([1., 1., 1.])
 ```
-
-*property*parent_shape*: [Size](https://docs.pytorch.org/docs/stable/size.html#torch.Size)*
-
-The shape of the tensor that this tensor was built from.
-
-Deprecated since version 0.15: This is internal to pickling and has no replacement. This
-property will be removed in TensorDict 0.17.
 
 split(*split_size*, *dim=0*)
 

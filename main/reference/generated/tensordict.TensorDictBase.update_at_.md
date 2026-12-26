@@ -42,9 +42,6 @@ Raises:
 - [**KeyError**](https://docs.python.org/3/builtins/exceptions.html#KeyError) - if a key of the input is missing from the tensordict.
 - [**RuntimeError**](https://docs.python.org/3/builtins/exceptions.html#RuntimeError) - if a value does not fit the shape of its entry.
 
-Deprecated since version 0.15: The keyword names `index` (for `idx`) and `input_dict` (for
-`input_dict_or_td`) warn, and will be removed in TensorDict 0.17.
-
 Examples
 
 ```

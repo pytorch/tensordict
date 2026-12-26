@@ -633,7 +633,7 @@ Allows field names that are members of a tensorclass, for example
 Without this flag, such a name raises `AttributeError` when the class is
 defined. These names need no flag:
 
-- `data` and `fields`, which replace the member of that name;
+- `data`, which replaces the member of that name;
 - the methods that are likely field names: `ceil`, `chunk`, `exp`,
 `floor`, `frac`, `gather`, `load`, `log`, `max`, `maximum`,
 `mean`, `min`, `minimum`, `mod`, `norm`, `pack`, `pad`,

@@ -394,10 +394,3 @@ torch.Size([10, 84])
 >>> remote.clear_redis() 
 >>> remote.close()
 ```
-
-to_local() → [TensorDict](tensordict.TensorDict.html#tensordict.TensorDict)
-
-Returns a [`TensorDict`](tensordict.TensorDict.html#tensordict.TensorDict) with a copy of the data of the store.
-
-Deprecated since version 0.15: This method will be removed in TensorDict 0.17. Use
-[`to_tensordict()`](tensordict.TensorDictBase.to_tensordict.html#tensordict.TensorDictBase.to_tensordict) instead.

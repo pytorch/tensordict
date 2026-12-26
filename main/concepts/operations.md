@@ -363,9 +363,7 @@ These methods follow neither of the two kinds:
 [`share_memory_()`](../reference/generated/tensordict.TensorDictBase.share_memory_.html#tensordict.TensorDictBase.share_memory_) have a trailing underscore,
 but they move each leaf to new storage: memory-mapped files, or shared
 memory. The `data_ptr` of each leaf changes, and the tensordict gets
-locked (see [Locking and temporary changes](keys.html#keys-locking)). For the same reason,
-[`pin_memory_()`](../reference/generated/tensordict.TensorDictBase.pin_memory_.html#tensordict.TensorDictBase.pin_memory_) is deprecated: use
-`pin_memory(inplace=True)`.
+locked (see [Locking and temporary changes](keys.html#keys-locking)).
 - [`lock_()`](../reference/generated/tensordict.TensorDictBase.lock_.html#tensordict.TensorDictBase.lock_), [`unlock_()`](../reference/generated/tensordict.TensorDictBase.unlock_.html#tensordict.TensorDictBase.unlock_),
 [`rename_key_()`](../reference/generated/tensordict.TensorDictBase.rename_key_.html#tensordict.TensorDictBase.rename_key_), [`del_()`](../reference/generated/tensordict.TensorDictBase.del_.html#tensordict.TensorDictBase.del_),
 [`auto_batch_size_()`](../reference/generated/tensordict.TensorDictBase.auto_batch_size_.html#tensordict.TensorDictBase.auto_batch_size_),

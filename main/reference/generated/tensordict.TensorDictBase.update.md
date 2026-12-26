@@ -1,6 +1,6 @@
 # TensorDictBase.update
 
-TensorDictBase.update(*input_dict_or_td: T | [Mapping](https://docs.python.org/3/library/collections.abc.html#collections.abc.Mapping)[[Any](https://docs.python.org/3/library/typing.html#typing.Any), [Any](https://docs.python.org/3/library/typing.html#typing.Any)] | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *clone: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*, *inplace: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*, ***, *non_blocking: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*, *keys_to_update: [Sequence](https://docs.python.org/3/library/typing.html#typing.Sequence)[[NestedKey](tensordict.NestedKey.html#tensordict.NestedKey)] | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *is_leaf: [Callable](https://docs.python.org/3/library/typing.html#typing.Callable)[[[Type](https://docs.python.org/3/library/typing.html#typing.Type)], [bool](https://docs.python.org/3/builtins/functions.html#bool)] | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *update_batch_size: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*, *ignore_lock: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*, ***kwargs*) → Self
+TensorDictBase.update(*input_dict_or_td: T | [Mapping](https://docs.python.org/3/library/collections.abc.html#collections.abc.Mapping)[[Any](https://docs.python.org/3/library/typing.html#typing.Any), [Any](https://docs.python.org/3/library/typing.html#typing.Any)] | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *clone: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*, *inplace: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*, ***, *non_blocking: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*, *keys_to_update: [Sequence](https://docs.python.org/3/library/typing.html#typing.Sequence)[[NestedKey](tensordict.NestedKey.html#tensordict.NestedKey)] | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *is_leaf: [Callable](https://docs.python.org/3/library/typing.html#typing.Callable)[[[Type](https://docs.python.org/3/library/typing.html#typing.Type)], [bool](https://docs.python.org/3/builtins/functions.html#bool)] | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *update_batch_size: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*, ***kwargs*) → Self
 
 Writes the entries of a dictionary or another tensordict into the tensordict, and returns `self`.
 
@@ -10,7 +10,8 @@ entries of the tensordict that the input does not have are kept.
 Keyword arguments are top-level entries: `td.update(a=x)` writes
 `x` at `"a"`, and wins over an entry `"a"` of the input. A key
 named like an argument of `update` (`clone`, `inplace`...) must
-go in the input dictionary.
+go in the input dictionary, and so must `"ignore_lock"`, an argument
+until TensorDict 0.17.
 
 Warning
 
@@ -67,13 +68,6 @@ for an input of batch size `[2]`) is kept, with a
 default will change to replacing it as well. A batch size whose
 leading dims are those of the input (`[2, 3]` for `[2]`) is
 kept. Defaults to `False`.
-- **ignore_lock** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - deprecated: `True` warns, and the
-argument will be removed in TensorDict 0.17. On a locked
-[`TensorDict`](tensordict.TensorDict.html#tensordict.TensorDict), it does not lift the lock: a
-new or replaced entry still raises `RuntimeError`
-([#2260](https://github.com/pytorch/tensordict/issues/2260)).
-Use `inplace=True`, or unlock the tensordict first, as in
-`with td.unlock_(): td.update(other)`. Defaults to `False`.
 - ****kwargs** - entries to write at the top level, by key.
 
 Returns:

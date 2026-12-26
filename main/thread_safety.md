@@ -36,9 +36,6 @@ importing tensordict imports it too.
 - Brotli and zstd, which mosaicml-streaming imports. tensordict uses it in
 [`to_mds()`](reference/generated/tensordict.TensorDictBase.to_mds.html#tensordict.TensorDictBase.to_mds).
 
-orjson, an optional JSON backend, has no free-threaded wheels; tensordict uses
-the standard `json` module unless you choose orjson.
-
 To check that the GIL is off, call `sys._is_gil_enabled()` once your program is
 running, for example after its first training step: it returns `False` if the
 GIL is off. After the imports is too early, as PyTorch imports Triton only when

@@ -192,13 +192,6 @@ Examples
 torch.Size([3]) tensor([1., 1., 1.])
 ```
 
-*property*kwargs*: [dict](https://docs.python.org/3/builtins/stdtypes.html#dict)[[str](https://docs.python.org/3/builtins/stdtypes.html#str), [Any](https://docs.python.org/3/library/typing.html#typing.Any)]*
-
-The keyword arguments that the tensordict passes to the backend when it creates a dataset.
-
-Deprecated since version 0.15: This is internal and has no replacement. This property will be
-removed in TensorDict 0.17.
-
 ## Tutorials that use `PersistentTensorDict`
 
 ![](../../_images/sphx_glr_zarr_storage_thumb.png)

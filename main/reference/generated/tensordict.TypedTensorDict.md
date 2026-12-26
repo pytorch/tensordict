@@ -72,10 +72,6 @@ field with one of these names by keyword. A field `batch_size` or
 [`torch.stack()`](https://docs.pytorch.org/docs/stable/generated/torch.stack.html#torch.stack).
 - `frozen`: the constructor locks the instance.
 
-The `autocast`, `nocast` and `tensor_only` options of
-[`TensorClass`](tensordict.TensorClass.html#tensordict.TensorClass) are accepted, have no effect, and warn.
-They are deprecated and will be removed in TensorDict 0.17.
-
 Examples
 
 ```

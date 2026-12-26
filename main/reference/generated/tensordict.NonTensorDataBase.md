@@ -51,21 +51,6 @@ The device of the tensorclass, or `None` if its leaves may be on different devic
 It is read-only: use [`to()`](tensordict.TensorDictBase.to.html#tensordict.TensorDictBase.to) to move the
 tensorclass to another device.
 
-extend(*tensordict: [list](https://docs.python.org/3/builtins/stdtypes.html#list)[[TensorDictBase](tensordict.TensorDictBase.html#tensordict.TensorDictBase)] | [TensorDictBase](tensordict.TensorDictBase.html#tensordict.TensorDictBase)*) → [None](https://docs.python.org/3/builtins/constants.html#None)
-
-Appends tensordicts to the lazy stack that the instance holds.
-
-Deprecated since version 0.15: This method will be removed in TensorDict 0.17. Build a new instance
-with [`tensordict.lazy_stack()`](tensordict.lazy_stack.html#tensordict.lazy_stack) or [`torch.cat()`](https://docs.pytorch.org/docs/stable/generated/torch.cat.html#torch.cat) instead.
-
-*classmethod*fields() → [tuple](https://docs.python.org/3/builtins/stdtypes.html#tuple)[[Field](https://docs.python.org/3/library/dataclasses.html#dataclasses.Field), ...]
-
-Returns the fields of the tensorclass.
-
-Deprecated since version 0.15: This method will be removed in TensorDict 0.17. Use
-`dataclasses.fields(cls)` instead. It returns the same tuple of
-[`dataclasses.Field`](https://docs.python.org/3/library/dataclasses.html#dataclasses.Field) objects.
-
 from_module(*as_module: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*, *lock: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*, *use_state_dict: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*, *filter_empty: [bool](https://docs.python.org/3/builtins/functions.html#bool) = True*)
 
 Returns a tensordict that holds the parameters and buffers of a module.
@@ -116,7 +101,7 @@ True
 False
 ```
 
-*classmethod*from_tensordict(*tensordict: [TensorDictBase](tensordict.TensorDictBase.html#tensordict.TensorDictBase)*, *non_tensordict: [dict](https://docs.python.org/3/builtins/stdtypes.html#dict) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *safe: [bool](https://docs.python.org/3/builtins/functions.html#bool) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*) → Self
+*classmethod*from_tensordict(*tensordict: [TensorDictBase](tensordict.TensorDictBase.html#tensordict.TensorDictBase)*, *non_tensordict: [dict](https://docs.python.org/3/builtins/stdtypes.html#dict) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*) → Self
 
 Wraps a tensordict in a new instance of the tensorclass, without copying the leaves.
 
@@ -133,10 +118,6 @@ Parameters:
 - **non_tensordict** ([*dict*](https://docs.python.org/3/builtins/stdtypes.html#dict)*,**optional*) - the values of the non-tensor fields. The
 fields that neither argument holds are set to `None`. Defaults
 to `None`.
-- **safe** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - deprecated in 0.15, will be removed in TensorDict 0.17.
-If `False`, skips the check that `tensordict` is a
-[`TensorDictBase`](tensordict.TensorDictBase.html#tensordict.TensorDictBase). By default, the check runs, and
-another type raises a `RuntimeError`.
 
 Returns:
 

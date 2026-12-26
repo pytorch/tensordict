@@ -254,10 +254,3 @@ torch.Size([4])
 >>> writer.close() 
 >>> reader.close()
 ```
-
-to_local() → [TensorDict](tensordict.TensorDict.html#tensordict.TensorDict)
-
-Returns a local copy of the data of the store.
-
-Deprecated since version 0.15: This method will be removed in TensorDict 0.17. Use
-[`to_tensordict()`](tensordict.TensorDictBase.to_tensordict.html#tensordict.TensorDictBase.to_tensordict) instead.
