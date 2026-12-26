@@ -1953,6 +1953,13 @@ def _packed_to_update(td: TensorDictBase, value: Any, keys: list[tuple]) -> Any:
     return _without_unselected(value, keys)
 
 
+def _deepest_keys(keys: Sequence[NestedKey]) -> list[tuple[str, ...]]:
+    """``keys`` as tuples, without those that another of them lies under: the entries that ``update`` writes (``_prune_selected_keys``)."""
+    keys = [_unravel_key_to_tuple(key) for key in keys]
+    under = {key[:i] for key in keys for i in range(1, len(key))}
+    return [key for key in keys if key not in under] if under else keys
+
+
 def _has_packed(td: Any) -> bool:
     """``_holds_packed``, behind the test that a process without such an entry pays."""
     return _PACKED is not None and _holds_packed(td)
@@ -8913,7 +8920,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     self,
                     input_dict_or_td,
                     resizes=update_batch_size,
-                    keys_to_update=keys_to_update,
+                    # it writes only the deeper of a key and a key below it
+                    keys_to_update=keys_to_update and _deepest_keys(keys_to_update),
                 )
         return self._update_entries(
             input_dict_or_td,

@@ -4139,13 +4139,15 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
         if not is_dynamo_compiling() and _td_base._PACKED is not None:
             # before anything is written. Joined for a source that is a lazy stack
             # too: the loop reads the entries. Compiled code: see update().
+            # update writes only the deeper of a key and a key below it
+            selected = keys_to_update and _td_base._deepest_keys(keys_to_update)
             input_dict_or_td = _td_base._check_packed_write(
                 self._source,
                 _td_base._join_packed(input_dict_or_td),
                 self.idx,
-                keys_to_update=keys_to_update,
+                keys_to_update=selected,
             )
-            if _td_base._stacks_packed(input_dict_or_td, keys_to_update):
+            if _td_base._stacks_packed(input_dict_or_td, selected):
                 raise NotImplementedError(_NO_PACKED_MEMBERS)
         keys = set(self.keys(False))
         # whether keys_to_update has a deeper key, under which an entry that

@@ -3483,6 +3483,30 @@ class TestKeys:
             new = {k: x for k, x in _flat(value).items() if k[0] == "system"}
             _assert_flat(_flat(_dense(td)), [{**want, **new}])
 
+    @pytest.mark.parametrize("form", ["dense", "lazy", "view"])
+    @pytest.mark.parametrize("inplace", [False, True])
+    def test_update_writes_the_key_below(self, form, inplace):
+        # update writes only the deeper of a key and a key below it, so the entry
+        # of other counts under the first key is not checked
+        def make(counts, value):
+            rows = TensorDict(
+                z=torch.full((sum(counts),), value), batch_size=[sum(counts)]
+            )
+            nested = TensorDict(x=torch.full((3,), value), batch_size=[3])
+            nested["a"] = Packed(rows, counts=counts)
+            return TensorDict(x=torch.full((3,), value), n=nested, batch_size=[3])
+
+        td, value = make([1, 2, 3], 1.0), make([3, 2, 1], 2.0)
+        if form == "lazy":
+            td = lazy_stack(list(td.unbind(0)))
+        dest = td._get_sub_tensordict(slice(None)) if form == "view" else td
+        dest.update(value, keys_to_update=["n", ("n", "x")], inplace=inplace)
+        td = _dense(td)
+        assert td["n", "x"].tolist() == [2.0] * 3
+        assert td["x"].tolist() == [1.0] * 3
+        assert td["n", "a"].counts.tolist() == [1, 2, 3]
+        assert td["n", "a"].rows["z"].tolist() == [1.0] * 6
+
     def test_update_of_the_batch_size(self, batch):
         others = _samples("tensordict", ((1, 2), (4, 0)))
         for value in (_batch(others), lazy_stack(others)):
