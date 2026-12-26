@@ -1987,6 +1987,9 @@ def _check_packed_write(
     """
     if is_dynamo_compiling():
         # it would guard on the entries that the write leaves alone
+        if deepest and keys_to_update:
+            keys_to_update = _deepest_keys(keys_to_update)
+            deepest = False
         keys = keys_to_update
         value = _join_packed(value, td)
         # not "index is not NO_DEFAULT", which guards on the bounds of a slice
