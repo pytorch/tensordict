@@ -1132,19 +1132,13 @@ def _adds_entry(dest, source) -> bool:
 
 
 def _overwrites_rows(sources, dests, own_keys: bool | None) -> bool:
-    """Whether writing ``sources`` to ``dests``, one after another, reads a tensor that an earlier write changed, or adds an entry that shares its tensor with another of these rows.
+    """Whether writing ``sources`` to ``dests``, one after another, reads a tensor that an earlier write changed.
 
     ``own_keys`` tells whose keys the write goes through: ``True`` for those of
     the ``dests``, as in ``update_at_`` with whole rows, ``False`` for those of
     the ``sources``, and ``None`` if it writes something else than the rows.
     """
     writes = [(s, d) for s, d in zip(sources, dests) if s is not d]
-    if (
-        own_keys is False
-        and any(_adds_entry(dest, source) for source, dest in writes)
-        and any(True in list(map(operator.is_, sources, repeat(d))) for d in dests)
-    ):
-        return True
     only_kept = own_keys is not None and _reads_no_written_row(writes, own_keys)
     if only_kept and len(writes) == len(sources):
         return False
@@ -1161,6 +1155,18 @@ def _overwrites_rows(sources, dests, own_keys: bool | None) -> bool:
         if source is dest or not only_kept:
             later.append(source)
     return False
+
+
+def _shares_new_entry(sources, dests) -> bool:
+    """Whether writing ``sources`` to ``dests``, one after another, adds an entry, and one of the ``dests`` is written to another.
+
+    A row gets the tensor itself of an entry that it lacks: a later write can
+    change it, or pass the new entry on to another row (#4043).
+    """
+    writes = [(s, d) for s, d in zip(sources, dests) if s is not d]
+    return any(_adds_entry(dest, source) for source, dest in writes) and any(
+        True in list(map(operator.is_, dests, repeat(source))) for source, _ in writes
+    )
 
 
 def _holds_plain_tensors(td) -> bool:
@@ -2992,6 +2998,7 @@ class LazyStackedTensorDict(TensorDictBase):
         ``own_keys``, see :func:`_overwrites_rows`.
         """
         split = self._split_index(index)
+        rows = None
         if (
             len(split.parts) > 1
             and is_tensor_collection(value)
@@ -3022,25 +3029,38 @@ class LazyStackedTensorDict(TensorDictBase):
             and keys_to_update is None
             and isinstance(value, LazyStackedTensorDict)
             and value.stack_dim == split.dim
-            and _overwrites_rows(
-                value.tensordicts,
-                [self.tensordicts[i] for i, _, _ in split.parts],
-                # at an index of the rows, the same for all parts, update_at_
-                # goes through the keys of the value
-                own_keys and all(part is None for _, part, _ in split.parts[:1]),
-            )
-            and _holds_plain_tensors(value)
         ):
             # Dynamo cannot trace the storage of a tensor, but it knows which
             # members a slice of this stack holds. Not clone(): on torch 2.11,
             # it cannot trace the copy of non-tensor data.
-            value = value._fast_apply(torch.clone)
+            sources = value.tensordicts
+            dests = [self.tensordicts[i] for i, _, _ in split.parts]
+            if _overwrites_rows(
+                sources,
+                dests,
+                # at an index of the rows, the same for all parts, update_at_
+                # goes through the keys of the value
+                own_keys and all(part is None for _, part, _ in split.parts[:1]),
+            ):
+                if _holds_plain_tensors(value):
+                    value = value._fast_apply(torch.clone)
+            elif (
+                own_keys is False
+                and _shares_new_entry(sources, dests)
+                and _holds_plain_tensors(value)
+            ):
+                # a row that is written to itself stays: a write can raise,
+                # as for a leaf that requires grad
+                rows = [
+                    source if source is dest else source._fast_apply(torch.clone)
+                    for source, dest in zip(sources, dests)
+                ]
         if split.kind == _MEMBER:
             ((member, member_index, _),) = split.parts
             yield member, member_index, value
         elif split.kind == _STACK:
             for (member, member_index, _), piece in _zip_strict(
-                split.parts, value.unbind(split.dim)
+                split.parts, rows or value.unbind(split.dim)
             ):
                 if split.keepdim:
                     piece = piece.unsqueeze(split.dim)

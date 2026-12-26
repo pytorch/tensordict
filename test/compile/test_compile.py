@@ -1482,6 +1482,33 @@ def test_compiled_lazy_stack_write_rows_ragged(write):
     assert len(graphs.graphs) == 1
 
 
+@pytest.mark.parametrize(
+    "keys, order", [("a b a", "new 1 2"), ("a b a", "1 0 2"), ("a ab ab", "1 2 2")]
+)
+def test_compiled_lazy_stack_write_kept_row(keys, order):
+    # #4043: the last row is written to itself. It stays as it is, also if the
+    # other rows are copied: a write raises for a leaf that requires grad.
+    def fn(stack, new):
+        rows = dict(zip(["0", "1", "2", "new"], [*stack.tensordicts, new]))
+        stack[:] = lazy_stack([rows[name] for name in order.split()])
+
+    x = torch.randn(4, 2)
+    rows = [
+        {key: row.clone() for key in row_keys}
+        for row, row_keys in zip(x, [*keys.split(), "ab"])
+    ]
+    leaf = rows[2]["a"].requires_grad_()
+    old = dict(zip(["0", "1", "2", "new"], map(dict, rows)))
+    expected = [{**row, **old[name]} for row, name in zip(rows, order.split())]
+    expected = [{key: v.tolist() for key, v in row.items()} for row in expected]
+    *rows, new = map(TensorDict, rows)
+    stack = lazy_stack(rows)
+    torch.compile(fn, backend="eager", fullgraph=True)(stack, new)
+    result = [{key: v.tolist() for key, v in td.items()} for td in stack.tensordicts]
+    assert result == expected
+    assert stack.tensordicts[2]["a"] is leaf
+
+
 def test_compiled_lazy_stack_write_other_rows_shares():
     # a value from another stack is not copied: the stack holds its new entry
     def fn(stack, other):
