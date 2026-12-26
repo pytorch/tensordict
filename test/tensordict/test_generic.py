@@ -6113,6 +6113,32 @@ print("done")
         td_empty["info", "n", "y"] = torch.zeros(2)
         assert list(td.keys(True)) == keys
 
+    @pytest.mark.parametrize("lock", [False, True])
+    def test_empty_recurse_tensorclass_without_tensors(self, lock):
+        calls = []
+
+        class Info(TensorClass):
+            extra: TensorDict
+            label: str
+
+            def __post_init__(self):
+                calls.append(self)
+
+        info = Info(extra=TensorDict(), label="old")
+        td = TensorDict(a=torch.ones(2), info=info)
+        if lock:
+            td.lock_()
+        calls.clear()
+        result = td.empty(recurse=True)["info"]
+        assert not calls
+        assert type(result) is Info
+        assert not result.is_locked
+        result.extra["x"] = torch.ones(1)
+        result.label = "new"
+        assert info.label == "old"
+        assert "x" not in info.extra.keys()
+        assert info.is_locked is lock
+
     @pytest.mark.parametrize("nested", [False, True])
     def test_empty_recurse_params_without_tensors(self, nested):
         # #4096: a nested TensorDictParams without tensors is not copied, as a
@@ -12121,6 +12147,21 @@ print("done")
             TensorDict(s=NonTensorStack("x", "y"), batch_size=[2]),
         )
         assert "s" not in td.keys()
+
+    @pytest.mark.parametrize("lock", [False, True])
+    def test_merge_tensordicts_keeps_tensorclass_input(self, lock):
+        # #4096: a write to an empty tensorclass reached the original object.
+        class Info(TensorClass):
+            x: torch.Tensor = None
+
+        first = TensorDict(a=torch.ones(2), info=Info())
+        if lock:
+            first.lock_()
+        merged = merge_tensordicts(first, TensorDict(info=TensorDict(x=torch.ones(2))))
+        assert type(merged["info"]) is Info
+        assert merged["info"].x.tolist() == [1, 1]
+        assert first["info"].x is None
+        assert first["info"].is_locked is lock
 
     @pytest.mark.parametrize("lock", [False, True])
     def test_merge_tensordicts_keeps_inputs(self, lock):

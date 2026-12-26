@@ -14080,7 +14080,8 @@ class TestCompositeDist:
 
     @set_composite_lp_aggregate(False)
     @pytest.mark.parametrize("lock", [False, True])
-    def test_log_prob_keeps_sample(self, lock):
+    @pytest.mark.parametrize("as_tensorclass", [False, True])
+    def test_log_prob_keeps_sample(self, lock, as_tensorclass):
         # #4096: log_prob deleted the nested tensordicts without entries of the
         # sample, and raised if the sample was locked
         params = TensorDict(
@@ -14089,9 +14090,14 @@ class TestCompositeDist:
         dist = CompositeDistribution(
             params, distribution_map={"action": distributions.Normal}
         )
+
+        class Info(TensorClass):
+            extra: TensorDict
+
+        cls = Info if as_tensorclass else TensorDict
         sample = TensorDict(
             action=torch.ones(2),
-            info=TensorDict(extra=TensorDict(batch_size=[2]), batch_size=[2]),
+            info=cls(extra=TensorDict(batch_size=[2]), batch_size=[2]),
             batch_size=[2],
         )
         if lock:
