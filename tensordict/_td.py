@@ -4177,8 +4177,9 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
                     and _packed_above(_view_root(self), (firstkey, "rows"))
                 )
                 if is_packed and keys_to_update is not None:
+                    # update writes only the deeper of a key and a key below it
                     value = _select_entry(
-                        key, value, [_unravel_key_to_tuple(k) for k in keys_to_update]
+                        key, value, _td_base._deepest_keys(keys_to_update)
                     )
                     if value is None:
                         continue

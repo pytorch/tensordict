@@ -3486,26 +3486,39 @@ class TestKeys:
     @pytest.mark.parametrize("form", ["dense", "lazy", "view"])
     @pytest.mark.parametrize("inplace", [False, True])
     def test_update_writes_the_key_below(self, form, inplace):
-        # update writes only the deeper of a key and a key below it, so the entry
-        # of other counts under the first key is not checked
+        # update writes only the deeper of a key and a key below it: the entry of
+        # other counts under the first key is not checked, and a field of the rows
+        # that no key selects keeps its values
         def make(counts, value):
+            n = sum(counts)
             rows = TensorDict(
-                z=torch.full((sum(counts),), value), batch_size=[sum(counts)]
+                z=torch.full((n,), value), w=torch.full((n,), value), batch_size=[n]
             )
             nested = TensorDict(x=torch.full((3,), value), batch_size=[3])
             nested["a"] = Packed(rows, counts=counts)
             return TensorDict(x=torch.full((3,), value), n=nested, batch_size=[3])
 
-        td, value = make([1, 2, 3], 1.0), make([3, 2, 1], 2.0)
-        if form == "lazy":
-            td = lazy_stack(list(td.unbind(0)))
-        dest = td._get_sub_tensordict(slice(None)) if form == "view" else td
-        dest.update(value, keys_to_update=["n", ("n", "x")], inplace=inplace)
-        td = _dense(td)
-        assert td["n", "x"].tolist() == [2.0] * 3
-        assert td["x"].tolist() == [1.0] * 3
-        assert td["n", "a"].counts.tolist() == [1, 2, 3]
-        assert td["n", "a"].rows["z"].tolist() == [1.0] * 6
+        cases = (
+            (["n", ("n", "x")], [3, 2, 1], ("n", "x")),
+            ([("n", "a"), ("n", "a", "rows", "z")], [1, 2, 3], ("n", "a", "rows", "z")),
+            ([("n", "a"), ("n", "a", "foo")], [3, 2, 1], None),
+        )
+        for keys, counts, written in cases:
+            td, value = make([1, 2, 3], 1.0), make(counts, 2.0)
+            if form == "lazy":
+                td = lazy_stack(list(td.unbind(0)))
+            dest = td._get_sub_tensordict(slice(None)) if form == "view" else td
+            dest.update(value, keys_to_update=keys, inplace=inplace)
+            td = _dense(td)
+            assert td["n", "a"].counts.tolist() == [1, 2, 3]
+            for key in (
+                ("x",),
+                ("n", "x"),
+                ("n", "a", "rows", "z"),
+                ("n", "a", "rows", "w"),
+            ):
+                want = 2.0 if key == written else 1.0
+                assert td[key].eq(want).all(), (keys, key)
 
     def test_update_of_the_batch_size(self, batch):
         others = _samples("tensordict", ((1, 2), (4, 0)))
@@ -5193,6 +5206,30 @@ class TestLazyStack:
             assert set(got["n"].keys()) == set(want["n"].keys())
         with pytest.raises(RuntimeError, match="only some of them have the key 'y'"):
             make(packed=True).contiguous().update_(make(packed=True))
+
+    @pytest.mark.parametrize("op", ["update_", "copy_"])
+    @pytest.mark.parametrize("holder", [0, 1])
+    def test_entry_that_only_some_members_of_a_value_hold(self, op, holder):
+        # update_ writes an entry that only some members of a lazy stack in the
+        # value hold into the rows of those members. The rows of a Packed entry are
+        # not the elements of the batch: those of the sample whose member lacks the
+        # entry keep their values, although there are as many rows as members
+        counts = [0, 2] if holder == 0 else [2, 0]
+        td = TensorDict(
+            x=torch.zeros(2),
+            n=TensorDict(y=torch.zeros(2), batch_size=[2]),
+            batch_size=[2],
+        )
+        rows = TensorDict(pos=torch.zeros(2, 3), batch_size=[2])
+        td["n", "a"] = Packed(rows, counts=torch.tensor(counts))
+        members = [TensorDict(y=torch.tensor(1.0)), TensorDict(y=torch.tensor(2.0))]
+        members[holder]["a"] = TensorDict(rows=TensorDict(pos=torch.full((3,), 9.0)))
+        value = TensorDict(x=torch.ones(2), n=lazy_stack(members), batch_size=[2])
+        getattr(td, op)(value)
+        assert td["n", "a"].counts.tolist() == counts
+        assert td["n", "a"][1 - holder].rows["pos"].eq(0).all()
+        assert td["n", "y"].tolist() == [1.0, 2.0]
+        assert td["x"].tolist() == [1.0, 1.0]
 
     def test_densify_keeps_the_name_of_the_stack_dim(self):
         td = lazy_stack(_samples())

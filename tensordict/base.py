@@ -4609,6 +4609,8 @@ def _skipped_rows(
             and not leaf.is_nested
             and leaf.layout is torch.strided
             and 0 not in leaf.stride()
+            # the rows of a Packed entry are not the elements of the batch
+            and not (_PACKED is not None and _packed_above(td, path))
         ):
             rows = list(_new_rows(leaf.shape, input_td, path))
             if rows:
