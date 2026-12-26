@@ -1727,11 +1727,22 @@ def _holds_packed(td: Any, keys: Sequence[NestedKey] | None = None) -> bool:
     if keys is not None:
         return any([_selects_packed(td, _unravel_key_to_tuple(key)) for key in keys])
     cls = type(td)
-    if cls is _TENSORDICT_TYPE or cls is _LAZY_STACK_TYPE:
+    if cls is _TENSORDICT_TYPE or cls is dict:
+        values = td._tensordict.values() if cls is _TENSORDICT_TYPE else td.values()
+        # tensors only, the most common case, without a call
+        for value in values:
+            if type(value) is not Tensor:
+                break
+        else:
+            return False
+        if cls is dict:
+            return _values_hold_packed(values, True)
         if not is_dynamo_compiling() and td._is_locked:
             return _holds_packed_locked(td)
-        if cls is _TENSORDICT_TYPE:
-            return _values_hold_packed(td._tensordict.values(), False)
+        return _values_hold_packed(values, False)
+    if cls is _LAZY_STACK_TYPE:
+        if not is_dynamo_compiling() and td._is_locked:
+            return _holds_packed_locked(td)
         return _values_hold_packed(td.tensordicts, False)
     if isinstance(td, dict):
         return _values_hold_packed(td.values(), True)
@@ -1818,39 +1829,38 @@ def _values_hold_packed(values: Iterable[Any], is_dict: bool) -> bool:
     """Whether one of ``values``, the entries of a tensordict or a dict, is or holds a :class:`~tensordict.Packed` entry.
 
     The loop of :func:`_holds_packed`. It makes no call for a tensor, nor for a
-    TensorDict that holds only tensors, and no call of :func:`_holds_packed` for a
-    TensorDict or a lazy stack: in a process with an entry, each pointwise method
-    on an ordinary tensordict walks its whole tree.
+    TensorDict, a dict or a tensorclass that holds only tensors, and no call of
+    :func:`_holds_packed` for these or a lazy stack: in a process with an entry,
+    each pointwise method on an ordinary tensordict walks its whole tree.
     """
     for value in values:
         cls = type(value)
         if cls is Tensor:
             continue
         if cls is _TENSORDICT_TYPE:
-            entries = value._tensordict.values()
-            for entry in entries:
-                if type(entry) is not Tensor:
-                    break
-            else:
-                continue
-            if _values_hold_packed(entries, False):
-                return True
-            continue
-        if cls is _LAZY_STACK_TYPE:
+            entries, in_dict = value._tensordict.values(), False
+        elif cls is dict:
+            entries, in_dict = value.values(), True
+        elif cls is _LAZY_STACK_TYPE:
             if _values_hold_packed(value.tensordicts, False):
                 return True
             continue
-        if cls is not dict:
-            if isinstance(value, Tensor):
+        elif isinstance(value, Tensor):
+            continue
+        else:
+            # what a tensorclass holds, without the calls of _unwrap
+            inner = None if is_dict else getattr(value, "_tensordict", None)
+            if inner is None or type(inner) is not _TENSORDICT_TYPE:
+                if _holds_packed(value):
+                    return True
                 continue
-            if not is_dict:
-                # what a tensorclass holds, without the calls of _unwrap
-                inner = getattr(value, "_tensordict", None)
-                if inner is not None and type(inner) is _TENSORDICT_TYPE:
-                    if _values_hold_packed(inner._tensordict.values(), False):
-                        return True
-                    continue
-        if _holds_packed(value):
+            entries, in_dict = inner._tensordict.values(), False
+        for entry in entries:
+            if type(entry) is not Tensor:
+                break
+        else:
+            continue
+        if _values_hold_packed(entries, in_dict):
             return True
     return False
 
