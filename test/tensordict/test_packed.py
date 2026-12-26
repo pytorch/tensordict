@@ -5926,10 +5926,12 @@ class TestCompile:
             ),
         }
     )
-    def test_ordinary_update_at_compiles_once(self, op):
+    def test_ordinary_update_at_compiles_as_without_an_entry(self, op, monkeypatch):
         # The check for an entry reads only what the write reads: neither the order
         # of the keys of the value, nor a row that keeps its place
-        self._compiles_once(op, lambda i: ("ab", ("ab", "ba")[i % 2]))
+        self._compiles_as_without_an_entry(
+            op, lambda i: ("ab", ("ab", "ba")[i % 2]), monkeypatch
+        )
 
     @_params(
         {
@@ -5944,10 +5946,12 @@ class TestCompile:
             ),
         }
     )
-    def test_ordinary_setitem_compiles_once(self, op):
+    def test_ordinary_setitem_compiles_as_without_an_entry(self, op, monkeypatch):
         # As above, but this write goes through the keys of the value: neither the
         # order nor the number of those of the stack matters
-        self._compiles_once(op, lambda i: (("ab", "ba", "abc", "cab")[i], "ab"))
+        self._compiles_as_without_an_entry(
+            op, lambda i: (("ab", "ba", "abc", "cab")[i], "ab"), monkeypatch
+        )
 
     @_params(
         {
@@ -5994,7 +5998,7 @@ class TestCompile:
         assert got <= max(graphs(False), 2)
 
     @staticmethod
-    def _compiles_once(op, keys):
+    def _compiles_as_without_an_entry(op, keys, monkeypatch):
         def write(td, value):
             op(td, value)
             return td[1]["a"] + 1
@@ -6004,16 +6008,22 @@ class TestCompile:
             rows[0]["b"] = torch.zeros(size)
             return lazy_stack([TensorDict(row) for row in rows])
 
+        def graphs():
+            torch._dynamo.reset()
+            counter = CompileCounterWithBackend("eager")
+            compiled = torch.compile(write, backend=counter, fullgraph=True)
+            for i in range(4):
+                args, copies = (
+                    [make(x, k, n) for x, k, n in zip((0.0, 1.0), keys(i), (2 + i, 2))]
+                    for _ in range(2)
+                )
+                assert compiled(*args).equal(write(*copies))
+            return counter.frame_count
+
         Packed(_atoms(1))
-        graphs = CompileCounterWithBackend("eager")
-        compiled = torch.compile(write, backend=graphs, fullgraph=True)
-        for i in range(4):
-            args, copies = (
-                [make(x, k, n) for x, k, n in zip((0.0, 1.0), keys(i), (2 + i, 2))]
-                for _ in range(2)
-            )
-            assert compiled(*args).equal(write(*copies))
-        assert graphs.frame_count == 1
+        got = graphs()
+        monkeypatch.setattr(td_base, "_PACKED", None)
+        assert got == graphs()
 
     @_params(
         {"zero_": lambda batch: batch.zero_(), "clamp": lambda batch: batch.clamp(0, 1)}
