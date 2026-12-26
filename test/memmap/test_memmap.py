@@ -1948,6 +1948,19 @@ class TestNestedTensor:
         for t1, t2 in zip(td["tokens"].unbind(0), tdmemmap["tokens"].unbind(0)):
             assert (t1 == t2).all()
 
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("with_prefix", [False, True])
+    def test_memmap_transposed_nested(self, num_threads, with_prefix, tmp_path):
+        # #4218: the values were saved in the order before the transpose
+        x = torch.nested.nested_tensor([torch.rand(2, 3), torch.rand(4, 3)])
+        td = TensorDict(a=x.transpose(1, 2), b=x)
+        saved = td.memmap(tmp_path if with_prefix else None, num_threads=num_threads)
+        if with_prefix:
+            saved = TensorDict.load_memmap(tmp_path)
+        for key in ("a", "b"):
+            for t1, t2 in zip(td[key].unbind(0), saved[key].unbind(0)):
+                assert t1.tolist() == t2.tolist()
+
     @pytest.mark.parametrize("with_filename", [False, True])
     def test_from_tensor_jagged_raises(self, with_filename, tmpdir):
         # https://github.com/pytorch/tensordict/issues/1924

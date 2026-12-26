@@ -468,6 +468,9 @@ class MemoryMappedTensor(torch.Tensor):
                 "MemoryMappedTensor.from_tensor is incompatible with tensor.requires_grad."
             )
         _raise_if_jagged(input)
+        if input.is_nested and copy_data:
+            # the storage is copied as it is, so it must hold the values in order
+            input = input.contiguous()
         if shape is None:
             shape = _shape(input, nested_shape=True)
         if isinstance(shape, torch.Tensor):
