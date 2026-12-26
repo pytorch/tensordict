@@ -8219,7 +8219,21 @@ class TestTensorClass:
 
     @pytest.mark.parametrize(
         "index",
-        [0, -1, slice(1, 3), slice(5, 9), [0, 2], [0], (0,), (-1, slice(None))],
+        [
+            0,
+            -1,
+            slice(1, 3),
+            slice(5, 9),
+            [0, 2],
+            [0],
+            (0,),
+            (-1, slice(None)),
+            [],
+            None,
+            Ellipsis,
+            (None, Ellipsis),
+            (Ellipsis, 1),
+        ],
     )
     def test_tensorclass_get_at_non_tensor(self, index):
         # #3918: get_at gives what obj[index].field gives for a non-tensor
