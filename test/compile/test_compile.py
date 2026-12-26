@@ -1417,6 +1417,98 @@ def test_compiled_lazy_stack_swap_rows_different_keys(inside):
     assert "clone" not in graphs.graphs[0].code
 
 
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("writes", ["up", "down", "down up"])
+@pytest.mark.parametrize("keys", ["a ab ab", "a b ab", "a b a", "ab a ab"])
+def test_compiled_lazy_stack_write_own_rows_missing_keys(keys, writes, nested):
+    # #4043: a row got the tensor itself of an entry that it lacked. A later
+    # write changed it, or passed the new entry on to the next row.
+    def make(x):
+        rows = [
+            TensorDict({key: row.clone() for key in row_keys})
+            for row, row_keys in zip(x, keys.split())
+        ]
+        if nested:
+            rows = [TensorDict(c=row[0].clone(), n=td) for row, td in zip(x, rows)]
+        return lazy_stack(rows)
+
+    def fn(stack):
+        for write in writes.split():
+            _write_own_rows(stack, write)
+
+    graphs = EagerAndRecordGraphs()
+    compiled = torch.compile(fn, backend=graphs, fullgraph=True)
+    for _ in range(2):
+        x = torch.randn(3, 2)
+        stack, expected = make(x), make(x)
+        compiled(stack)
+        fn(expected)
+        for row, expected_row in zip(stack.tensordicts, expected.tensordicts):
+            assert set(row.keys(True)) == set(expected_row.keys(True))
+            assert (row == expected_row).all()
+    assert len(graphs.graphs) == 1
+
+
+@pytest.mark.parametrize("write", ["up", "down", "other"])
+def test_compiled_lazy_stack_write_rows_ragged(write):
+    # #4043: the tensors of a ragged stack in the rows cannot be stacked, and
+    # some of its rows can lack an entry
+    def make(x):
+        rows = []
+        for i, row in enumerate(x):
+            ragged = [TensorDict(a=row.clone()), TensorDict(a=row[:1].clone())]
+            if i:
+                ragged[1]["b"] = row.clone()
+            rows.append(TensorDict(n=lazy_stack(ragged)))
+        return lazy_stack(rows)
+
+    def fn(stack, other):
+        if write == "other":
+            stack[1:] = other[:-1]
+        else:
+            _write_own_rows(stack, write)
+
+    graphs = EagerAndRecordGraphs()
+    compiled = torch.compile(fn, backend=graphs, fullgraph=True)
+    for _ in range(2):
+        x, y = torch.randn(3, 2), torch.randn(3, 2)
+        stack, expected = make(x), make(x)
+        compiled(stack, make(y))
+        fn(expected, make(y))
+        for row, expected_row in zip(stack.tensordicts, expected.tensordicts):
+            for td, expected_td in zip(row["n"].unbind(0), expected_row["n"].unbind(0)):
+                assert set(td.keys()) == set(expected_td.keys())
+                assert (td == expected_td).all()
+    assert len(graphs.graphs) == 1
+
+
+@pytest.mark.parametrize(
+    "keys, order", [("a b a", "new 1 2"), ("a b a", "1 0 2"), ("a ab ab", "1 2 2")]
+)
+def test_compiled_lazy_stack_write_kept_row(keys, order):
+    # #4043: the last row is written to itself. It stays as it is, also if the
+    # other rows are copied: a write raises for a leaf that requires grad.
+    def fn(stack, new):
+        rows = dict(zip(["0", "1", "2", "new"], [*stack.tensordicts, new]))
+        stack[:] = lazy_stack([rows[name] for name in order.split()])
+
+    x = torch.randn(4, 2)
+    rows = [
+        {key: row.clone() for key in row_keys}
+        for row, row_keys in zip(x, [*keys.split(), "ab"])
+    ]
+    leaf = rows[2]["a"].requires_grad_()
+    old = dict(zip(["0", "1", "2", "new"], map(dict, rows)))
+    expected = [{**row, **old[name]} for row, name in zip(rows, order.split())]
+    expected = [{key: v.tolist() for key, v in row.items()} for row in expected]
+    *rows, new = map(TensorDict, rows)
+    stack = lazy_stack(rows)
+    torch.compile(fn, backend="eager", fullgraph=True)(stack, new)
+    result = [{key: v.tolist() for key, v in td.items()} for td in stack.tensordicts]
+    assert result == expected
+    assert stack.tensordicts[2]["a"] is leaf
+
+
 def test_compiled_lazy_stack_write_other_rows_shares():
     # a value from another stack is not copied: the stack holds its new entry
     def fn(stack, other):

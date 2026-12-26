@@ -78,6 +78,7 @@ from tensordict.base import (
     _has_packed,
     _is_leaf_nontensor,
     _is_leaf_written,
+    _is_nested_td,
     _is_packed,
     _is_tensor_collection,
     _keep,
@@ -111,7 +112,7 @@ from tensordict.base import (
     T,
     TensorDictBase,
 )
-from tensordict.memmap import MemoryMappedTensor
+from tensordict.memmap import _is_view, MemoryMappedTensor
 from tensordict.persistent import PersistentTensorDict
 from tensordict.utils import (
     _add_batch_dim,
@@ -1137,6 +1138,24 @@ def _reads_no_written_row(writes, own_keys: bool) -> bool:
     return True
 
 
+def _adds_entry(dest, source) -> bool:
+    """Whether writing ``source`` to ``dest`` adds an entry, which shares its tensor with that of ``source``."""
+    dest, source = _unwrap(dest), _unwrap(source)
+    if type(source) is LazyStackedTensorDict is type(dest):
+        # not items(), which stacks the entries of the rows
+        return any(map(_adds_entry, dest.tensordicts, source.tensordicts))
+    if type(source) is not TensorDict or type(dest) is not TensorDict:
+        return False
+    for key, value in source._tensordict.items():
+        old = dest._tensordict.get(key)
+        if old is None:
+            return True
+        if type(value) is not Tensor and _is_nested_td(value) and _is_nested_td(old):
+            if _adds_entry(old, value):
+                return True
+    return False
+
+
 def _overwrites_rows(sources, dests, own_keys: bool | None) -> bool:
     """Whether writing ``sources`` to ``dests``, one after another, reads a tensor that an earlier write changed.
 
@@ -1161,6 +1180,18 @@ def _overwrites_rows(sources, dests, own_keys: bool | None) -> bool:
         if source is dest or not only_kept:
             later.append(source)
     return False
+
+
+def _shares_new_entry(sources, dests) -> bool:
+    """Whether writing ``sources`` to ``dests``, one after another, adds an entry, and one of the ``dests`` is written to another.
+
+    A row gets the tensor itself of an entry that it lacks: a later write can
+    change it, or pass the new entry on to another row (#4043).
+    """
+    writes = [(s, d) for s, d in zip(sources, dests) if s is not d]
+    return any(_adds_entry(dest, source) for source, dest in writes) and any(
+        True in list(map(operator.is_, dests, repeat(source))) for source, _ in writes
+    )
 
 
 def _whole_rows(td, value, index) -> list[tuple[TensorDictBase, TensorDictBase]] | None:
@@ -1589,8 +1620,12 @@ def _find_written_tensors(
                 name = _encode_key_for_filesystem(key, robust=robust)
                 filename = f"{folder}{name}.memmap"
                 if value._filename == filename:
-                    if value._mode != "r":
+                    if value._mode != "r" and not _is_view(value):
                         continue  # in its place already
+                    if value._mode != "r" and not value.requires_grad:
+                        # raises, unless the view has no elements (#3431)
+                        MemoryMappedTensor.from_tensor(value, filename=filename)
+                        continue
                 elif (
                     not copy_existing
                     and value._filename is not None
@@ -3087,6 +3122,7 @@ class LazyStackedTensorDict(TensorDictBase):
         ``own_keys``, see :func:`_overwrites_rows`.
         """
         split = self._split_index(index)
+        rows = None
         if (
             len(split.parts) > 1
             and is_tensor_collection(value)
@@ -3117,25 +3153,38 @@ class LazyStackedTensorDict(TensorDictBase):
             and keys_to_update is None
             and isinstance(value, LazyStackedTensorDict)
             and value.stack_dim == split.dim
-            and _overwrites_rows(
-                value.tensordicts,
-                [self.tensordicts[i] for i, _, _ in split.parts],
-                # at an index of the rows, the same for all parts, update_at_
-                # goes through the keys of the value
-                own_keys and all(part is None for _, part, _ in split.parts[:1]),
-            )
-            and _holds_plain_tensors(value)
         ):
             # Dynamo cannot trace the storage of a tensor, but it knows which
             # members a slice of this stack holds. Not clone(): on torch 2.11,
             # it cannot trace the copy of non-tensor data.
-            value = value._fast_apply(torch.clone)
+            sources = value.tensordicts
+            dests = [self.tensordicts[i] for i, _, _ in split.parts]
+            if _overwrites_rows(
+                sources,
+                dests,
+                # at an index of the rows, the same for all parts, update_at_
+                # goes through the keys of the value
+                own_keys and all(part is None for _, part, _ in split.parts[:1]),
+            ):
+                if _holds_plain_tensors(value):
+                    value = value._fast_apply(torch.clone)
+            elif (
+                own_keys is False
+                and _shares_new_entry(sources, dests)
+                and _holds_plain_tensors(value)
+            ):
+                # a row that is written to itself stays: a write can raise,
+                # as for a leaf that requires grad
+                rows = [
+                    source if source is dest else source._fast_apply(torch.clone)
+                    for source, dest in zip(sources, dests)
+                ]
         if split.kind == _MEMBER:
             ((member, member_index, _),) = split.parts
             yield member, member_index, value
         elif split.kind == _STACK:
             for (member, member_index, _), piece in _zip_strict(
-                split.parts, value.unbind(split.dim)
+                split.parts, rows or value.unbind(split.dim)
             ):
                 if split.keepdim:
                     piece = piece.unsqueeze(split.dim)
