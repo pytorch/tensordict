@@ -1370,6 +1370,14 @@ def _maybe_broadcast_other(
                         # some members of a lazy stack have before any write
                         _apply_pointwise(self, lambda *xs: None, others, False)
                     return pointwise(self, others, args, kwargs)
+            if (
+                op == "lerp"
+                and len(others) == 1
+                and _is_tensor_collection(type(kwargs.get("weight")))
+            ):
+                # Pair the weight by key and split it along the stack dim
+                # together with the positional end (#4197).
+                others = (*others, kwargs.pop("weight"))
             others_map = []
             shape = self.shape
             self_expand = self

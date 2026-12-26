@@ -3110,6 +3110,23 @@ class TestLazyStackedTensorDict:
                 result["y"], torch.stack([e["y"] for e in expected])
             )
 
+    @pytest.mark.parametrize("shape", [(3,), (2, 3)])
+    @pytest.mark.parametrize("lazy", [True, False])
+    def test_lerp_keyword_tensordict_weight(self, shape, lazy):
+        # Each member gets its own weight, even when only end is positional
+        # and unbinding it leaves a scalar (#4197).
+        torch.manual_seed(0)
+        start = torch.randn(shape)
+        end = torch.randn(3)
+        weight = TensorDict(x=torch.rand(shape), batch_size=shape)
+        td = TensorDict(x=start, batch_size=shape)
+        if lazy:
+            td = lazy_stack(list(td.unbind(-1)), -1)
+        expected = torch.lerp(start, end, weight["x"])
+        result = td.lerp(end, weight=weight)
+        assert type(result) is type(td)
+        torch.testing.assert_close(result["x"], expected)
+
     @pytest.mark.parametrize("stack_dim", [0, 1])
     def test_lerp_keyword_weight_trailing_dims(self, stack_dim):
         # With a dense end, a lazy stack paired a weight given by keyword with
