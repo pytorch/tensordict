@@ -123,9 +123,11 @@ class _TopLevelSave:
 
     def write_last(self) -> None:
         """Writes the meta.json of ``new_folder``."""
-        if self.last_metadata is not None:
+        last = self.last_metadata
+        if last is not None:
             # after an interrupt, the next save can write the file at this moment
-            _save_metadata(*self.last_metadata, in_place=not self.interrupted)
+            _save_metadata(*last, in_place=not self.interrupted)
+            self.last_metadata = None
 
     def write_if_interrupted(self, futures: list) -> None:
         """The job for the meta.json of ``new_folder``: the threads complete an interrupted save in which none of the ``futures`` failed."""

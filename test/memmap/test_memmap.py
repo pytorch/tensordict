@@ -3311,6 +3311,24 @@ class TestThreadedSaveError:
             td.memmap(tmp_path, num_threads=2)
             assert (TensorDict.load_memmap(tmp_path, allow_pickle=True) == td).all()
 
+    @pytest.mark.parametrize("method", ["memmap", "memmap_like"])
+    def test_load_in_post_init(self, tmp_path, method):
+        # the save builds its result after the threads have written the tensors
+        loaded = []
+
+        @tensorclass
+        class Data:
+            a: torch.Tensor
+
+            def __post_init__(self):
+                if self.is_memmap():
+                    path = self._tensordict.saved_path
+                    loaded.append(TensorDict.load_memmap(path)["a"].shape)
+
+        data = Data(a=torch.ones(3), batch_size=[])
+        getattr(data, method)(tmp_path, num_threads=2)
+        assert loaded == [(3,)]
+
     def test_new_root_over_older_nested_save(self, tmp_path):
         TensorDict(a=torch.zeros(3)).memmap(tmp_path / "n")
         (tmp_path / "n" / "b.memmap").mkdir()
