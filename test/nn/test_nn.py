@@ -9183,6 +9183,85 @@ class TestTensorDictParams:
         assert (params["a.b"] == 1).all() and (params["c"] == 1).all()
         assert params["s"] == "text"
 
+    @pytest.mark.parametrize("locked", [False, True])
+    def test_load_state_dict_non_tensor_and_nested(self, locked):
+        # #3534: a string at the root next to a nested tensordict raised an
+        # AttributeError, and #3540: the strings kept their old values.
+        td = TensorDict(x=torch.zeros(3), sub=TensorDict(y=torch.zeros(3)), s="old")
+        td["sub"].set_non_tensor("t", "old")
+        params = TensorDictParams(td)
+        if locked:
+            params.lock_()
+        leaves = list(params.values(True, True))
+        src = TensorDict(x=torch.ones(3), sub=TensorDict(y=torch.ones(3), t="new"))
+        src.set_non_tensor("s", "new")
+        assert params.load_state_dict(src.state_dict()) is params
+        assert params["s"] == "new" and params["sub", "t"] == "new"
+        assert (params["x"] == 1).all() and (params["sub", "y"] == 1).all()
+        assert all(a is b for a, b in zip(leaves, params.values(True, True)))
+        assert params.is_locked is locked
+
+    def test_load_state_dict_non_tensor_raises_first(self):
+        # #3534: a value of another shape raises before anything is written.
+        td = TensorDict(x=torch.zeros(3), sub=TensorDict(y=torch.zeros(3)), s="old")
+        params = TensorDictParams(td)
+        src = TensorDict(x=torch.ones(3), sub=TensorDict(y=torch.ones(4)), s="new")
+        with pytest.raises(RuntimeError, match="Failed to update 'y'"):
+            params.load_state_dict(src.state_dict())
+        assert params["s"] == "old" and (params["x"] == 0).all()
+
+    @pytest.mark.parametrize("locked", [False, True])
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_load_state_dict_non_tensor_other_keys(self, locked, strict):
+        # #3534: a state dict whose keys are not those of the parameters
+        # loads the tensors and keeps the strings, as before.
+        td = TensorDict(
+            w=torch.zeros(2), sub=TensorDict(v=torch.zeros(1), u="old", t="old")
+        )
+        params = TensorDictParams(td)
+        if locked:
+            params.lock_()
+        src = TensorDict(w=torch.ones(2), sub=TensorDict(v=torch.ones(1), u="new"))
+        src["sub"].set_non_tensor("zz", "new")
+        params.load_state_dict(src.state_dict(), strict=strict)
+        assert (params["w"] == 1).all() and (params["sub", "v"] == 1).all()
+        assert params["sub", "u"] == "old" and params["sub", "t"] == "old"
+        assert "zz" not in params["sub"].keys()
+
+    def test_load_state_dict_non_tensor_nested_file(self, tmp_path):
+        # #3534: parameters that hold an h5 file take the path that cannot
+        # write it, so they write nothing at all rather than part of the
+        # state dict.
+        pytest.importorskip("h5py")
+        inner = PersistentTensorDict.from_dict(
+            TensorDict(v=torch.zeros(1)), tmp_path / "inner.h5"
+        )
+        params = TensorDictParams(
+            TensorDict(w=torch.zeros(2), h=inner, s="old"), no_convert=True
+        )
+        src = TensorDict(w=torch.ones(2), h=TensorDict(v=torch.ones(1)), s="new")
+        try:
+            params.load_state_dict(src.state_dict())
+        except AttributeError:
+            pass
+        assert (params["w"] == 1).all() == (inner["v"] == 1).all()
+
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_load_state_dict_non_tensor_dotted_key(self, strict):
+        # #3534: a key with a "." looks like a nested key in a flat state
+        # dict: the load writes the value of that key or nothing.
+        td = TensorDict({"a.b": torch.zeros(2), "a": TensorDict(c=torch.zeros(1))})
+        td.set_non_tensor("s", "old")
+        params = TensorDictParams(td)
+        src = TensorDict({"a.b": torch.ones(2), "a": TensorDict(c=torch.ones(1))})
+        src.set_non_tensor("s", "new")
+        try:
+            params.load_state_dict(src.state_dict(), strict=strict)
+        except (AttributeError, RuntimeError):
+            pass
+        loaded = (params["a.b"] == 1).all()
+        assert loaded or ((params["a", "c"] == 0).all() and params["s"] == "old")
+
     @staticmethod
     def _params_with_none(kind):
         params = TensorDictParams(TensorDict(a=torch.zeros(3)), no_convert=True)

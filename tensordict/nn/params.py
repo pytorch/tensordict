@@ -409,6 +409,46 @@ def _set_replaced_non_tensor(param_td, data):
         )
 
 
+def _flat_state_dict_keys(state_dict, metadata):
+    # The "."-joined keys of a flat state dict, each with its kind: a leaf,
+    # a non-tensor entry, or a tensordict (the last two are in metadata only).
+    keys = {(key, "leaf") for key in state_dict}
+    for key, meta in metadata.items():
+        if key and isinstance(meta, dict) and "batch_size" in meta:
+            keys.add((key, "non_tensor" if "_non_tensor" in meta else "node"))
+    return keys
+
+
+def _flat_keys(td):
+    # The keys of td as _flat_state_dict_keys gives those of its state dict,
+    # or None if a "." in a key would make two keys look alike, or if a
+    # tensordict in td reads copies (an h5 file, a store), which a load into
+    # td would not write.
+    if _reads_copies(td):
+        return None
+    keys = set()
+    for key, value in td.items(True, False, is_leaf=_is_leaf_nontensor):
+        key = _unravel_key_to_tuple(key)
+        if "." in key[-1]:
+            return None
+        if is_non_tensor(value):
+            kind = "non_tensor"
+        elif _is_tensor_collection(type(value)):
+            if _reads_copies(value):
+                return None
+            kind = "node"
+        else:
+            kind = "leaf"
+        keys.add((".".join(key), kind))
+    return keys
+
+
+def _reads_copies(td):
+    if isinstance(td, TensorDictParams):
+        td = td._param_td
+    return getattr(td, "_reads_return_copies", False)
+
+
 def _raise_if_entry_missing(td, key):
     # set_ runs on .data, a copy, where it would create a missing entry of a
     # nested key and lose the value: raise the KeyError of set_ for it (#3391).
@@ -1814,6 +1854,35 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
             tensor([1., 1.], dtype=torch.float64, requires_grad=True)
         """
         _metadata = getattr(state_dict, "_metadata", None)
+        has_non_tensor = False
+        if not assign and from_flatten is not False and _metadata is not None:
+            # A loop, not any(): every load that has _metadata runs it.
+            for meta in _metadata.values():
+                if isinstance(meta, dict) and "_non_tensor" in meta:
+                    has_non_tensor = True
+                    break
+        if has_non_tensor and _flat_state_dict_keys(
+            state_dict, _metadata
+        ) == _flat_keys(self._param_td):
+            # A flat state dict with the keys of the parameters, non-tensor
+            # entries included, which only its _metadata holds:
+            # TensorDict.load_state_dict reads it as it is (#3534). Load into a
+            # copy without values first, to raise before anything is written,
+            # then into a tensordict of the parameters and of the non-tensor
+            # entries themselves (#3540).
+            empty = self.data._fast_apply(
+                lambda x: torch.empty_like(x, device="meta"), propagate_lock=True
+            )
+            cast(TensorDictBase, empty).load_state_dict(
+                state_dict, strict=strict, from_flatten=from_flatten
+            )
+            data = self._param_td._fast_apply(
+                _data_and_non_tensor, is_leaf=_is_leaf_nontensor, propagate_lock=True
+            )
+            cast(TensorDictBase, data).load_state_dict(
+                state_dict, strict=strict, from_flatten=from_flatten
+            )
+            return self
 
         state_dict_tensors = {}
         state_dict = dict(state_dict)
