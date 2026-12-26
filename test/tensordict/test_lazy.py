@@ -11702,6 +11702,64 @@ class TestLazyStackedTensorDict:
         assert td["q", "b"].tolist() == [1.0, 4.0]
         assert (td["x"] == 1).all()
 
+    @pytest.mark.parametrize("params", [False, True])
+    def test_update__entry_of_some_rows_shares_memory_of_member(self, params):
+        # #4198: in a lazy stack td, the row that only some rows of the source
+        # have is not written where an entry of another member holds its
+        # memory, also of a member that update_ writes on another route
+        t = torch.full((2,), -8.0)
+        m0 = TensorDict(
+            x=torch.zeros(2),
+            q=TensorDict(a=t, b=torch.zeros(2), batch_size=[2]),
+            batch_size=[2],
+        )
+        m1 = TensorDict(
+            x=torch.zeros(2),
+            q=TensorDict(a=torch.zeros(2), b=t, batch_size=[2]),
+            batch_size=[2],
+        )
+        td = lazy_stack([m0, TensorDictParams(m1, no_convert=True) if params else m1])
+
+        def source(k):
+            rows = [
+                TensorDict(b=torch.tensor(1.0 + k)),
+                TensorDict(a=torch.tensor(3.0 + k), b=torch.tensor(4.0 + k)),
+            ]
+            return TensorDict(x=torch.ones(2), q=lazy_stack(rows), batch_size=[2])
+
+        td.update_(lazy_stack([source(0), source(10)]))
+        assert t.tolist() == [11.0, 14.0]
+        assert m0["q", "b"].tolist() == [1.0, 4.0]
+        assert m1["q", "a"].tolist() == [0.0, 13.0]
+
+    def test_update__entry_of_some_rows_copies_no_entry(self):
+        # #4198: the row that only some rows of the source have is written
+        # without a copy of the entries that the update writes
+        class Allocations(TorchDispatchMode):
+            numel = 0
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                out = func(*args, **(kwargs or {}))
+                if not func._schema.is_mutable and not func.is_view:
+                    for leaf in torch.utils._pytree.tree_leaves(out):
+                        if isinstance(leaf, torch.Tensor):
+                            self.numel += leaf.numel()
+                return out
+
+        q = TensorDict(a=torch.zeros(2), b=torch.zeros(2), batch_size=[2])
+        td = TensorDict(x=torch.zeros(2, 1000), q=q, batch_size=[2])
+        x = td["x"]
+        rows = [
+            TensorDict(b=torch.tensor(1.0)),
+            TensorDict(a=torch.tensor(3.0), b=torch.tensor(4.0)),
+        ]
+        source = TensorDict(x=torch.ones(2, 1000), q=lazy_stack(rows), batch_size=[2])
+        with Allocations() as allocations:
+            td.update_(source)
+        assert td["q", "a"].tolist() == [0.0, 3.0]
+        assert td["x"] is x and (x == 1).all()
+        assert allocations.numel < 1000
+
     def test_update__entry_of_some_rows_does_not_fit(self):
         # #4198: a row that does not fit raises next to a tensor, too
         q = TensorDict(a=torch.zeros(2, 2), batch_size=[2])

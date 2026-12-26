@@ -93,6 +93,7 @@ from tensordict.base import (
     _SetMissingEntryError,
     _unwrap,
     _UPDATE_MEMBERS_CALL,
+    _UPDATE_ROOT,
     _warn_names_length,
     _warn_read_only,
     _warn_set_at_cast,
@@ -6061,30 +6062,47 @@ class LazyStackedTensorDict(TensorDictBase):
         _raise_if_update_fails(
             self.tensordicts, pieces, plans, dests, sources, ends, non_blocking, start
         )
-        # the members on other routes are written first: one that raises
-        # leaves the planned members unchanged
-        for td_dest, td_source, plan in _zip_strict(self.tensordicts, pieces, plans):
-            if plan is None:
-                td_dest.update_(
-                    td_source,
-                    clone=clone,
-                    non_blocking=non_blocking,
-                    keys_to_update=keys_to_update,
-                )
-        if dests:
-            try:
-                _copy_leaves(dests, sources, non_blocking)
-            except RuntimeError:
-                # the copy checks the leaves that require grad before the
-                # shapes of the first member: raise as update_ of that
-                # member does where both fail
-                _raise_if_update_fails(
-                    self.tensordicts, pieces, plans, dests, sources, ends, non_blocking
-                )
-                raise
-        for plan in plans:
-            if plan is not None and plan[2] is not None:
-                plan[2]()
+        # a skipped row of a member is only written where no leaf of any
+        # member holds its memory (#4198)
+        outer = is_compiling() or getattr(_UPDATE_ROOT, "td", None) is not None
+        if not outer:
+            _UPDATE_ROOT.td = self
+        try:
+            # the members on other routes are written first: one that raises
+            # leaves the planned members unchanged
+            for td_dest, td_source, plan in _zip_strict(
+                self.tensordicts, pieces, plans
+            ):
+                if plan is None:
+                    td_dest.update_(
+                        td_source,
+                        clone=clone,
+                        non_blocking=non_blocking,
+                        keys_to_update=keys_to_update,
+                    )
+            if dests:
+                try:
+                    _copy_leaves(dests, sources, non_blocking)
+                except RuntimeError:
+                    # the copy checks the leaves that require grad before the
+                    # shapes of the first member: raise as update_ of that
+                    # member does where both fail
+                    _raise_if_update_fails(
+                        self.tensordicts,
+                        pieces,
+                        plans,
+                        dests,
+                        sources,
+                        ends,
+                        non_blocking,
+                    )
+                    raise
+            for plan in plans:
+                if plan is not None and plan[2] is not None:
+                    plan[2]()
+        finally:
+            if not outer:
+                _UPDATE_ROOT.td = _UPDATE_ROOT.shared = None
         return self
 
     # Override: joins the plans of the members.

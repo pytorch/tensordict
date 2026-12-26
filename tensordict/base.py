@@ -3914,13 +3914,50 @@ def _skipped_rows(
     return result
 
 
-def _write_skipped_rows(dests: list, new_rows: list, non_blocking: bool) -> None:
-    """Writes the ``new_rows`` of :func:`_skipped_rows` after the leaves ``dests`` were written, and keeps the values of ``dests``.
+# Set to the lazy stack that update_() writes, while it writes its members:
+# their skipped rows are checked against the leaves of all members (#4198).
+_UPDATE_ROOT = local()
 
-    Two entries of a tensordict can be one tensor: a row that the one read of
-    the source skipped must not change a value that the update wrote (#4198).
+
+def _memory_span(leaf: Tensor) -> tuple[int, int]:
+    """The bytes ``[start, end)`` of the storage of ``leaf``."""
+    storage = leaf.untyped_storage()
+    start = storage.data_ptr()
+    return start, start + storage.nbytes()
+
+
+def _shared_spans(leaves: list) -> set:
+    """The memory spans of the storages of ``leaves`` that overlap that of another leaf."""
+    shared, end, last = set(), -1, None
+    for span in sorted(map(_memory_span, leaves)):
+        if span[0] < end:
+            shared.update((span, last))
+        if span[1] > end:
+            end, last = span[1], span
+    return shared
+
+
+def _write_skipped_rows(new_rows: list, leaves: list, non_blocking: bool) -> list:
+    """Writes the ``new_rows`` of :func:`_skipped_rows` after the other leaves were written, and returns those it wrote.
+
+    Two entries of a tensordict can share their memory: a row that the one
+    read of the source skipped is only written into a leaf whose memory no
+    other leaf of ``leaves`` (or of the lazy stack in ``_UPDATE_ROOT``)
+    holds. Where a leaf has no storage to compare, no row is written (#4198).
     """
-    kept = [dest.clone() for dest in dests]
+    try:
+        if getattr(_UPDATE_ROOT, "td", None) is None:
+            shared = _shared_spans(leaves)
+        else:
+            # computed once for all members
+            shared = getattr(_UPDATE_ROOT, "shared", None)
+            if shared is None:
+                shared = _UPDATE_ROOT.shared = _shared_spans(
+                    _UPDATE_ROOT.td._items_list(True, True)[1]
+                )
+        new_rows = [row for row in new_rows if _memory_span(row[1]) not in shared]
+    except Exception:
+        return []
     for _, leaf, rows in new_rows:
         for index, value in rows:
             # a view made now: torch does not write into an older one
@@ -3929,7 +3966,7 @@ def _write_skipped_rows(dests: list, new_rows: list, non_blocking: bool) -> None
             for dim, i in index:
                 row = row.select(dim, i)
             row.copy_(value, non_blocking=non_blocking)
-    _copy_leaves(dests, kept, non_blocking)
+    return new_rows
 
 
 def _reads_copies_under(td: TensorDictBase, keys: list) -> bool:
@@ -9041,7 +9078,15 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                         source[key] = val
             new_keys = [key for key in keys if key in source]
         new_rows = []
-        if stacked and new_keys and len(new_keys) < len(keys):
+        leaves = vals
+        if (
+            stacked
+            and new_keys
+            and len(new_keys) < len(keys)
+            # compiled code skips these rows, as on main: Dynamo cannot
+            # compare the memory of the leaves
+            and not is_compiling()
+        ):
             # not inlined: Dynamo compiles a function that names torch, and
             # then _raise_if_inplace_call no longer finds this one
             new_rows = _skipped_rows(self, input_dict_or_td, keys, vals, source)
@@ -9072,12 +9117,11 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             return vals, other_val, None
 
         def finish():
-            if new_rows:
-                _write_skipped_rows(vals, new_rows, non_blocking)
+            rows = new_rows and _write_skipped_rows(new_rows, leaves, non_blocking)
             if self._reads_return_copies:
                 self._write_back(
-                    [*new_keys, *(row[0] for row in new_rows)],
-                    [*vals, *(row[1] for row in new_rows)],
+                    [*new_keys, *(row[0] for row in rows)],
+                    [*vals, *(row[1] for row in rows)],
                     "update_",
                 )
             if not has_non_tensor:
