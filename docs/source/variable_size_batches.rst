@@ -469,6 +469,11 @@ Limits of packed entries
   the number of rows that it gives depends on the data. With ``fullgraph=True``,
   there is one graph, but a write of a dense batch into a lazy stack does not
   compile.
+- Once a process holds a packed entry, compiled code looks for one in what it
+  writes, joins, or leaves out. So a function that uses ordinary tensordicts can
+  compile again when a nested one that it only passes on has other keys than
+  before, as in ``stack[0] = sample`` with a new nested entry in ``sample``. If
+  the keys change with each call, exclude that entry before the call.
 - If two operands in compiled code have different numbers of rows on a GPU, the
   error is an assertion on the device. As after an index out of range, the
   process cannot use CUDA afterwards.
