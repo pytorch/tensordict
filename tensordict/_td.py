@@ -290,13 +290,27 @@ def _clone_value(value, recurse: bool):
 
 
 def _copy_without_tensors(value):
-    """A new object for ``value`` if it is exactly a TensorDict, else ``value``.
+    """Copies a plain TensorDict or a tensorclass backed by one.
 
     For the entries from which ``empty(recurse=True)`` removes nothing: a write
     into the result must not change the source (#4096). The other kinds of
     tensordicts stay shared, as a copy can lose their parameters, type, or state.
     """
-    if type(value) is not TensorDict:
+    cls = type(value)
+    if cls is not TensorDict:
+        if (
+            _is_tensorclass(cls)
+            and not _is_non_tensor(cls)
+            and type(value._tensordict) is TensorDict
+        ):
+            # As in _wrap_as, avoid running __post_init__ again. The copy
+            # also needs its own dictionary for writes to non-tensor fields.
+            result = object.__new__(cls)
+            object.__setattr__(
+                result, "_tensordict", _copy_without_tensors(value._tensordict)
+            )
+            object.__setattr__(result, "_non_tensordict", dict(value._non_tensordict))
+            return result
         return value
     return value._new_unsafe(
         {key: _copy_without_tensors(val) for key, val in value._tensordict.items()},
