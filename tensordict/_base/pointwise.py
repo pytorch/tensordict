@@ -2859,7 +2859,7 @@ class _PointwiseOps:
                 else:
                     val = func(tensor, _other, key)
                 result._set_str(
-                    key, val, inplace=False, validated=True, non_blocking=False
+                    key, val, inplace=False, validated=False, non_blocking=False
                 )
                 other_keys.pop(key, None)
             for key in other_keys:
@@ -2877,7 +2877,7 @@ class _PointwiseOps:
                 else:
                     val = func(tensor, _other, key)
                 result._set_str(
-                    key, val, inplace=False, validated=True, non_blocking=False
+                    key, val, inplace=False, validated=False, non_blocking=False
                 )
             return result
         else:
@@ -2889,7 +2889,12 @@ class _PointwiseOps:
                     other=other,
                 )
 
-            result = self._fast_apply(func, propagate_lock=True)
+            # Right broadcasting a non-scalar can widen a batch dimension.
+            result = self._fast_apply(
+                func,
+                propagate_lock=True,
+                checked=not isinstance(other, Tensor) or not other.ndim,
+            )
             if out is not None:
                 # As in LazyStackedTensorDict.where. A result without leaves
                 # has nothing to write, and out may be locked.

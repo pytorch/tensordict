@@ -9244,6 +9244,19 @@ def test_leaves_no_reference_cycle(call):
         gc.enable()
 
 
+@pytest.mark.parametrize("as_td", [False, True])
+def test_where_rejects_broadcast_outside_batch(as_td):
+    td = TensorDict(y=torch.zeros(4, 1), batch_size=[4, 1])
+    other = torch.ones(2)
+    if as_td:
+        other = TensorDict(y=other, batch_size=[])
+    condition = torch.ones(4, 1, dtype=torch.bool)
+    with pytest.raises(RuntimeError, match="batch"):
+        torch.where(condition, td, other)
+    td = TensorDict(y=torch.zeros(4, 1, 1), batch_size=[4, 1])
+    assert td.where(condition, other)["y"].shape == (4, 1, 2)
+
+
 if __name__ == "__main__":
     args, unknown = argparse.ArgumentParser().parse_known_args()
     pytest.main([__file__, "--capture", "no", "--exitfirst"] + unknown)
