@@ -3619,23 +3619,24 @@ def _lazy_on_path(td: TensorDictBase, key: tuple) -> bool:
 
 def _held_by_member(td: TensorDictBase, key: tuple) -> bool:
     """Whether ``td`` holds ``key``, in some member of each lazy stack that ``key`` runs through."""
-    from tensordict._lazy import LazyStackedTensorDict
-    from tensordict._td import TensorDict
-
     # each node is a tensordict that holds key[:i], and the next name
     nodes = [(0, td)]
     while nodes:
         i, td = nodes.pop()
         if i == len(key):
             return True
-        if type(td) is TensorDict:
-            # the common case, read without the checks below
+        cls = type(td)
+        if cls is _TENSORDICT_TYPE:
+            # the common cases, read without the checks below
             value = td._tensordict.get(key[i])
-        elif not _is_tensor_collection(type(td)) or _is_non_tensor(type(td)):
+        elif cls is _LAZY_STACK_TYPE:
+            nodes.extend((i, member) for member in td.tensordicts)
+            continue
+        elif not _is_tensor_collection(cls) or _is_non_tensor(cls):
             continue
         else:
             td = _unwrap(td)
-            if isinstance(td, LazyStackedTensorDict):
+            if isinstance(td, _LAZY_STACK_TYPE):
                 nodes.extend((i, member) for member in td.tensordicts)
                 continue
             value = td._get_str(key[i], None)
@@ -3887,7 +3888,15 @@ def _skipped_rows(
         if name not in skip:
             if first_names is None:
                 first_names = _first_names(input_td)
-            skip[name] = name not in first_names or _lazy_on_path(td, (name, ""))
+            if name not in first_names:
+                skip[name] = True
+            elif type(td) is _TENSORDICT_TYPE and (
+                type(td._tensordict.get(name)) is _TENSORDICT_TYPE
+            ):
+                # a TensorDict in a TensorDict is not lazy: the common case
+                skip[name] = False
+            else:
+                skip[name] = _lazy_on_path(td, (name, ""))
             if skip[name]:
                 continue
         if (
@@ -3903,6 +3912,24 @@ def _skipped_rows(
             if rows:
                 result.append((key, leaf, rows))
     return result
+
+
+def _write_skipped_rows(dests: list, new_rows: list, non_blocking: bool) -> None:
+    """Writes the ``new_rows`` of :func:`_skipped_rows` after the leaves ``dests`` were written, and keeps the values of ``dests``.
+
+    Two entries of a tensordict can be one tensor: a row that the one read of
+    the source skipped must not change a value that the update wrote (#4198).
+    """
+    kept = [dest.clone() for dest in dests]
+    for _, leaf, rows in new_rows:
+        for index, value in rows:
+            # a view made now: torch does not write into an older one
+            # once another row holds a value that requires grad
+            row = leaf
+            for dim, i in index:
+                row = row.select(dim, i)
+            row.copy_(value, non_blocking=non_blocking)
+    _copy_leaves(dests, kept, non_blocking)
 
 
 def _reads_copies_under(td: TensorDictBase, keys: list) -> bool:
@@ -9045,14 +9072,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             return vals, other_val, None
 
         def finish():
-            for _, leaf, rows in new_rows:
-                for index, value in rows:
-                    # a view made now: torch does not write into an older one
-                    # once another row holds a value that requires grad
-                    row = leaf
-                    for dim, i in index:
-                        row = row.select(dim, i)
-                    row.copy_(value, non_blocking=non_blocking)
+            if new_rows:
+                _write_skipped_rows(vals, new_rows, non_blocking)
             if self._reads_return_copies:
                 self._write_back(
                     [*new_keys, *(row[0] for row in new_rows)],

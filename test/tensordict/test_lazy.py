@@ -11682,6 +11682,26 @@ class TestLazyStackedTensorDict:
         assert td["q", "n", "b"].tolist() == [[0, 1], [0, 0], [1, 1]]
         assert (td["x"] == 1).all()
 
+    @pytest.mark.parametrize("view", [False, True])
+    @pytest.mark.parametrize("order", ["a, z", "z, a"])
+    def test_update__entry_of_some_rows_shares_memory(self, view, order):
+        # #4198: where two entries of td are one tensor, the row that only some
+        # rows of the source have does not change the value that was written
+        t = torch.full((2,), -8.0)
+        entries = {"a": t, "b": torch.zeros(2), "z": t[:] if view else t}
+        if order == "z, a":
+            entries = dict(reversed(entries.items()))
+        q = TensorDict(entries, batch_size=[2])
+        td = TensorDict(x=torch.zeros(2), q=q, batch_size=[2])
+        rows = [
+            TensorDict(b=torch.tensor(1.0), z=torch.tensor(2.0)),
+            TensorDict(a=torch.tensor(3.0), b=torch.tensor(4.0), z=torch.tensor(5.0)),
+        ]
+        td.update_(TensorDict(x=torch.ones(2), q=lazy_stack(rows), batch_size=[2]))
+        assert t.tolist() == [2.0, 5.0]
+        assert td["q", "b"].tolist() == [1.0, 4.0]
+        assert (td["x"] == 1).all()
+
     def test_update__entry_of_some_rows_does_not_fit(self):
         # #4198: a row that does not fit raises next to a tensor, too
         q = TensorDict(a=torch.zeros(2, 2), batch_size=[2])
