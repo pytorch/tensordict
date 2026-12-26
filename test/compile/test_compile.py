@@ -36,6 +36,7 @@ from tensordict import (
     is_tensor_collection,
     lazy_stack,
     LazyStackedTensorDict,
+    maybe_dense_stack,
     MemoryMappedTensor,
     merge_tensordicts,
     MetaData,
@@ -5501,6 +5502,18 @@ class TestExport:
         expected = torch.stack([write(x + shift) for shift in range(2)])
         torch.testing.assert_close(ep.module()(x), expected, rtol=0, atol=0)
 
+    @pytest.mark.filterwarnings("ignore:.*loses data here:UserWarning")
+    def test_export_read_mixed_batch(self):
+        # #4192: a failed torch.stack of "n" would stay in the graph
+        class Mod(torch.nn.Module):
+            def forward(self, a, b, obs):
+                batch, _ = _mixed_batch((a, b), obs)
+                return batch[1]["obs"] + 1
+
+        args = torch.ones(1), torch.ones(2), torch.ones(2)
+        ep = torch.export.export(Mod(), args, strict=False)
+        assert (ep.module()(*args) == 2).all()
+
     @pytest.mark.parametrize("strict", [False, True])
     @pytest.mark.parametrize("nested", [False, True])
     def test_export_tc_input_str_dynamic_batch_size(self, nested, strict, monkeypatch):
@@ -6452,6 +6465,24 @@ class TestCompileNontensor:
         torch.compile(self.fn_with_device_without_batch_size)(data)
 
 
+@tensorclass
+class _DataSample:
+    data: object
+
+
+def _mixed_batch(values, obs):
+    """A batch whose entry "n" is a string in the first sample and a lazy stack in the second one, and that stack."""
+    text = NonTensorData("a", batch_size=[2])
+    stack = lazy_stack([_DataSample(data=value) for value in values])
+    batch = maybe_dense_stack(
+        [
+            TensorDict(n=text, obs=torch.zeros_like(obs), batch_size=[2]),
+            TensorDict(n=stack, obs=obs, batch_size=[2]),
+        ]
+    )
+    return batch, stack
+
+
 class TestTCNonTensorInit:
     """TensorClass with non-tensor fields must be constructible under torch.compile without graph breaks."""
 
@@ -6517,6 +6548,32 @@ class TestTCNonTensorInit:
         _, data = fn(torch.randn(3))
         assert isinstance(data, MetaData)
         assert data.data == {"a": 1}
+
+    @pytest.mark.filterwarnings("ignore:.*loses data here:UserWarning")
+    @pytest.mark.parametrize("kind", ["tensors", "ragged", "dicts", "str"])
+    def test_read_mixed_batch(self, kind):
+        # #4192: the read took the values out of the samples. It must not stack
+        # them: a graph cannot undo a torch.stack that fails, and two dicts are
+        # compared by their id, which compiles again for each batch.
+        def make():
+            if kind == "dicts":
+                return {"k": 1}, {"k": 2}
+            if kind == "str":
+                return "b", "c"
+            return torch.ones(1), torch.ones(2 if kind == "ragged" else 1)
+
+        def fn(batch):
+            return batch[1]["obs"] + 1
+
+        counter = CompileCounterWithBackend("eager")
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for _ in range(3):
+            values = make()
+            batch, stack = _mixed_batch(values, torch.ones(2))
+            assert (compiled(batch) == 2).all()
+            for member, value in zip(stack.tensordicts, values):
+                assert str(member["data"]) == str(value)
+        assert counter.frame_count == 1, f"Recompilation: {counter.frame_count} frames"
 
 
 @tensorclass
@@ -7252,6 +7309,21 @@ class TestGuardCount:
             expected, expected_memmap, expected_shared = fn(td, marker)
             torch.testing.assert_close(out, expected)
             assert (is_memmap, is_shared) == (expected_memmap, expected_shared)
+        assert counter.frame_count == 1, f"Recompilation: {counter.frame_count} frames"
+
+    @pytest.mark.parametrize("held", [True, False])
+    def test_lazy_add_tensor_default(self, held):
+        # #4200: torch 2.11 cannot trace a comparison of the default with a string
+        td = lazy_stack([TensorDict(x=torch.tensor(1.0)) for _ in range(2)])
+        td = TensorDict(n=td) if held else td
+        counter = CompileCounterWithBackend("eager")
+        compiled = torch.compile(
+            lambda td, default: td.add(td, default=default),
+            backend=counter,
+            fullgraph=True,
+        )
+        for _ in range(2):
+            assert (compiled(td, torch.tensor(0.0)) == 2).all()
         assert counter.frame_count == 1, f"Recompilation: {counter.frame_count} frames"
 
     def test_contains_key_order_no_recompile(self):

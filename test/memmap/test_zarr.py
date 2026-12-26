@@ -3968,6 +3968,17 @@ class TestZarrInterop:
         assert (out.a == data.a).all()
 
 
+@pytest.mark.skipif(not _has_zarr, reason="zarr>=3.0 not found.")
+def test_nontensor_from_tensordict_keeps_entry_on_disk(tmp_path):
+    # #4192: NonTensorData.from_tensordict(file) deleted the entry from the file
+    td = TensorDict(data=torch.arange(2.0), batch_size=[2])
+    file = td.to_zarr(tmp_path / "file.zarr")
+    result = NonTensorData.from_tensordict(file)
+    assert (result.data == td["data"]).all()
+    assert result.batch_size == td.batch_size
+    assert (file["data"] == td["data"]).all()
+
+
 if __name__ == "__main__":
     args, unknown = argparse.ArgumentParser().parse_known_args()
     pytest.main([__file__, "--capture", "no", "--exitfirst"] + unknown)

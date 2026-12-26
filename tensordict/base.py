@@ -800,7 +800,7 @@ def _mixes_lazy_stacks(td: TensorDictBase, others: tuple) -> bool:
 
 
 def _match_stack_dims(
-    td: TensorDictBase, keys: list, *others: Any, default: Any = "intersection"
+    td: TensorDictBase, keys: list, *others: Any, default: Any = "ignore"
 ) -> tuple:
     """Returns ``others`` with their lazy stacks along the stack dims of ``td``, before the leaves are paired by key.
 
@@ -812,9 +812,10 @@ def _match_stack_dims(
     broadcast these inside each member.
 
     ``default`` is that of the op. The entries that ``td`` lacks are left out
-    for ``"intersection"``, also the value for an op that ignores them, and
-    kept for another value. With ``None``, they raise a ``KeyError`` in the
-    pairing, so ``others`` come back as they are.
+    for ``"intersection"``, and kept for another value. With ``None``, they
+    raise a ``KeyError`` in the pairing, so ``others`` come back as they are.
+    ``"ignore"`` is for an op that ignores them. It would also ignore the last
+    members of a lazy stack that is longer than that of ``td``: this raises.
     """
     for key in keys:
         if "0" in key and type(key) is tuple:
@@ -832,12 +833,68 @@ def _match_stack_dims(
             paths = _stack_paths(td, keys)
             cache[0] = keys, paths
     if paths:
-        for other in others:
-            if not isinstance(other, (float, Tensor)):
-                for path in paths:
-                    if _stack_dims_differ(td, other, path):
-                        return _restack(td, others, default)
+        # torch 2.11 cannot compile a comparison of a tensor with a string
+        strict = isinstance(default, str) and default == "ignore"
+        if _any_stack_dim_differs(td, others, paths, strict):
+            others = _restack(td, others, default)
+            if strict:
+                # raises for a longer lazy stack in one that was restacked
+                _any_stack_dim_differs(td, others, paths, strict)
     return others
+
+
+def _any_stack_dim_differs(
+    td: TensorDictBase, others: tuple, paths: list, strict: bool
+) -> bool:
+    """Whether ``_stack_dims_differ`` for one of ``others`` and ``paths``.
+
+    If ``strict``, raises if the op would ignore rows of a longer lazy stack.
+    """
+    differ = False
+    for other in others:
+        if not isinstance(other, (float, Tensor)):
+            longer = []
+            for path in paths:
+                if _stack_dims_differ(td, other, path, longer):
+                    differ = True
+            if longer and strict:
+                _raise_if_rows_are_lost(td, other)
+    return differ
+
+
+def _raise_if_rows_are_lost(
+    td: TensorDictBase, other: TensorDictBase, shift: int | None = None
+) -> None:
+    """Raises if a lazy stack of ``other`` is longer than that of ``td``, and its last members have an entry along the stack dim of ``td``.
+
+    ``shift`` is the difference between the stack dims of the lazy stacks above.
+    """
+    td, other = _unwrap_params(td), _unwrap_params(other)
+    if td._members_as_lists() is None:
+        for key in td.keys():
+            value = td._get_str(key, None)
+            if _is_nested_td(value):
+                other_value = other._get_str(key, None)
+                if _is_nested_td(other_value):
+                    _raise_if_rows_are_lost(value, other_value, shift)
+        return
+    if other._members_as_lists() is None:
+        return
+    members, other_members = td.tensordicts, other.tensordicts
+    if shift is None:
+        shift = td.stack_dim - other.stack_dim
+    if shift != td.stack_dim - other.stack_dim:
+        # tensors broadcast from the right: other members meet than here
+        return
+    if len(members) < len(other_members) and _loses_entry(
+        members, other_members[len(members) :], shift
+    ):
+        raise RuntimeError(
+            f"A lazy stack of {len(members)} tensordicts cannot be "
+            f"paired with a longer one of {len(other_members)}."
+        )
+    for member, other_member in zip(members, other_members):
+        _raise_if_rows_are_lost(member, other_member, shift)
 
 
 def _stack_paths(td: TensorDictBase, keys: list) -> list[tuple[str, ...]]:
@@ -886,13 +943,17 @@ def _restack(td: TensorDictBase, others: tuple, default: Any) -> tuple:
 
 
 def _stack_dims_differ(
-    td: TensorDictBase, other: TensorDictBase, path: tuple[str, ...]
+    td: TensorDictBase,
+    other: TensorDictBase,
+    path: tuple[str, ...],
+    longer: list,
 ) -> bool:
     """Returns whether ``path`` runs through a lazy stack of ``td`` and one of ``other`` along different dims.
 
     ``path`` leads to a container of ``td``, as the leaf keys that
     ``_items_list`` lists do: ``("n", "0")`` is the first member of
-    ``td["n"]``.
+    ``td["n"]``. Adds ``path`` to ``longer`` if a lazy stack of ``other`` has
+    more members than that of ``td``.
     """
     for part in path:
         cls = type(td)
@@ -910,11 +971,33 @@ def _stack_dims_differ(
                 return False
         if td.stack_dim != other.stack_dim and td.batch_size == other.batch_size:
             return True
+        members, other_members = td.tensordicts, other.tensordicts
+        if len(members) < len(other_members):
+            longer.append(path)
         index = int(part)
-        if index >= len(other.tensordicts):
+        if index >= len(other_members):
             return False
-        td, other = td.tensordicts[index], other.tensordicts[index]
+        td, other = members[index], other_members[index]
     return False
+
+
+def _loses_entry(members: list, unpaired: list, shift: int) -> bool:
+    """Whether ``unpaired``, the last members of a lazy stack that is longer than that of ``members``, have an entry along the stack dim of ``members``.
+
+    ``shift`` is the difference between the stack dims of the two lazy stacks:
+    they are the same dim of an entry whose tensors differ by as many dims.
+    """
+    ndims = {
+        key: value.ndim
+        for member in unpaired
+        for key, value in zip(*member._items_list(True, True))
+        if not _is_unbatched(value)
+    }
+    return any(
+        key in ndims and value.ndim - ndims[key] == shift
+        for member in members
+        for key, value in zip(*member._items_list(True, True))
+    )
 
 
 def _restack_like(

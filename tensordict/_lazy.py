@@ -1572,40 +1572,53 @@ def _refuse_packed_members(tds: Sequence[TensorDictBase]) -> None:
         raise NotImplementedError(_NO_PACKED_MEMBERS)
 
 
-def _raise_if_mapped_elsewhere(td, folder: str) -> None:
-    """Raises if ``td`` can't be saved in ``folder``, because a tensor is memory-mapped to another file (#4183).
+def _find_written_tensors(
+    td, folder: str, tensors: list, robust: bool, copy_existing: bool, check: bool
+) -> None:
+    """Appends ``(folder, key, tensor)`` to ``tensors`` for each tensor that a save of ``td`` in ``folder`` writes, in its order.
 
-    ``folder`` is an absolute path that ends with a separator. The save raises
-    the same error, but after it has written the entries before that tensor.
+    ``folder`` is an absolute path that ends with a separator. A tensor that is
+    memory-mapped to another file raises if ``check=True`` and
+    ``copy_existing=False`` (#4183). The save raises the same error, but after
+    it has written the entries before that tensor.
     """
+    args = (tensors, robust, copy_existing, check)
     if type(td)._memmap_ is TensorDict._memmap_:  # also a TensorDictParams
         for key, value in td.items():
             if isinstance(value, MemoryMappedTensor):
-                name = _encode_key_for_filesystem(key)
+                name = _encode_key_for_filesystem(key, robust=robust)
                 filename = f"{folder}{name}.memmap"
-                if (
-                    value._filename != filename
+                if value._filename == filename:
+                    if value._mode != "r":
+                        continue  # in its place already
+                elif (
+                    not copy_existing
                     and value._filename is not None
                     # its data is copied
                     and not value.requires_grad
                     # another spelling of the same path is rare, and slower to compare
                     and Path(value._filename).absolute() != Path(filename)
                 ):
-                    MemoryMappedTensor.from_tensor(value, filename=filename)
+                    if check:
+                        MemoryMappedTensor.from_tensor(value, filename=filename)
+                    continue  # the save raises
             elif _is_tensor_collection(type(value)):
-                name = _encode_key_for_filesystem(key)
-                _raise_if_mapped_elsewhere(value, f"{folder}{name}{os.sep}")
+                name = _encode_key_for_filesystem(key, robust=robust)
+                _find_written_tensors(value, f"{folder}{name}{os.sep}", *args)
+                continue
+            tensors.append((folder, key, value))
     elif _is_tensorclass(type(td)):
-        _raise_if_mapped_elsewhere(td._tensordict, f"{folder}_tensordict{os.sep}")
+        _find_written_tensors(td._tensordict, f"{folder}_tensordict{os.sep}", *args)
     elif type(td)._wrapped_attr is not None:  # a TypedTensorDict
-        _raise_if_mapped_elsewhere(getattr(td, type(td)._wrapped_attr), folder)
+        _find_written_tensors(getattr(td, type(td)._wrapped_attr), folder, *args)
     elif _is_packed(type(td)):
-        _raise_if_mapped_elsewhere(td.rows, f"{folder}rows{os.sep}")
+        _find_written_tensors(td.rows, f"{folder}rows{os.sep}", *args)
+        tensors.append((folder, "counts", td._segments.counts))
     elif isinstance(td, LazyStackedTensorDict):
         for i, member in enumerate(td.tensordicts):
-            _raise_if_mapped_elsewhere(member, f"{folder}{i}{os.sep}")
+            _find_written_tensors(member, f"{folder}{i}{os.sep}", *args)
     elif isinstance(td, (_SubTensorDict, _CustomOpTensorDict)):  # a view
-        _raise_if_mapped_elsewhere(td._source, f"{folder}_source{os.sep}")
+        _find_written_tensors(td._source, f"{folder}_source{os.sep}", *args)
 
 
 def _raise_if_loaded_from_dense(td, root: Path) -> None:

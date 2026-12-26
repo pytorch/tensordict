@@ -2526,6 +2526,7 @@ class TensorDict(TensorDictBase):
             if top_level_save is not None and top_level_save.inplace_futures is not None
             else None
         )
+        copies = getattr(_TOP_LEVEL_SAVE.get(), "copies", None)
         for key, value in self.items():
             type_value = type(value)
             if _is_tensor_collection(type_value):
@@ -2561,6 +2562,9 @@ class TensorDict(TensorDictBase):
                     )
                 continue
             else:
+                if copies:  # of entries whose file is overwritten first (#4190)
+                    filename = _memmap_filename(prefix, key, robust_key)
+                    value = copies.pop(Path(filename).absolute(), value)
                 # Check on the calling thread: memmap() does not re-raise
                 # errors from executor jobs.
                 _raise_if_jagged(value, key)
