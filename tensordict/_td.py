@@ -3802,7 +3802,8 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
                 f"Expected source to be a subclass of TensorDictBase, "
                 f"got {type(source)}"
             )
-        if _is_packed(type(source)):
+        # the test of the type first: no call for the most common source
+        if type(source) is not TensorDict and _is_packed(type(source)):
             raise NotImplementedError(_NO_PACKED_VIEW)
         self._source = source
         idx = (

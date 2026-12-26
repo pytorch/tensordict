@@ -1975,7 +1975,6 @@ def _check_packed_write(
     dense copy of it. One nested in ``value`` raises. For ``own_keys``, see
     ``_overwrites_rows`` in ``_lazy.py``.
     """
-    keys = None
     if is_dynamo_compiling():
         # it would guard on the entries that the write leaves alone
         keys = keys_to_update
@@ -1987,7 +1986,26 @@ def _check_packed_write(
             rows = _whole_rows(_unwrap(td), value, index)
             if rows is not None and not _may_misfit(rows, own_keys):
                 return value
-    if _holds_packed(value, keys):
+        holds = _holds_packed(value, keys)
+    elif (cls := type(value)) is _TENSORDICT_TYPE or cls is dict:
+        # the most common values: what _holds_packed does, without its calls
+        values = (
+            value._tensordict.values() if cls is _TENSORDICT_TYPE else value.values()
+        )
+        for entry in values:
+            if type(entry) is not Tensor:
+                break
+        else:
+            return value
+        if cls is dict:
+            holds = _values_hold_packed(values, True)
+        elif value._is_locked:
+            holds = _holds_packed_locked(value)
+        else:
+            holds = _values_hold_packed(values, False)
+    else:
+        holds = _holds_packed(value)
+    if holds:
         if not (isinstance(value, dict) or _is_tensor_collection(type(value))):
             value = dict(value)  # another mapping
         value = _join_packed(value, td, _holds_packed)
