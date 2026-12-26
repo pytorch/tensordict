@@ -763,41 +763,18 @@ class TestLazyStackedTensorDict:
         for value in std.values(True, True):
             assert (value == 0).all()
 
-    def test_hooks_are_deprecated(self):
+    def test_removed_members(self):
         td = LazyStackedTensorDict(
             TensorDict({"a": torch.zeros(3)}, [3]),
             TensorDict({"a": torch.ones(3)}, [3]),
         )
         assert td._hook_out is None
         assert td._hook_in is None
-
-        def hook(x):
-            return x + 1
-
         for name in ("hook_out", "hook_in"):
-            match = (
-                rf"^LazyStackedTensorDict\.{name} is deprecated and will be removed "
-                r"in TensorDict 0\.17\.$"
-            )
-            with pytest.warns(DeprecationWarning, match=match) as record:
-                assert getattr(td, name) is None
-            assert record[0].filename == __file__
-            with pytest.warns(DeprecationWarning, match=match) as record:
-                setattr(td, name, hook)
-            assert record[0].filename == __file__
-            assert getattr(td, f"_{name}") is hook
-        for name in ("hook_out", "hook_in"):
-            with pytest.warns(
-                DeprecationWarning,
-                match=rf"^LazyStackedTensorDict\({name}=\.\.\.\) is deprecated and "
-                r"will be removed in TensorDict 0\.17\.$",
-            ) as record:
-                td2 = LazyStackedTensorDict(*td.tensordicts, **{name: hook})
-            assert record[0].filename == __file__
-            assert getattr(td2, f"_{name}") is hook
-            if name == "hook_out":
-                # hook_out still applies to the values that get returns
-                assert (td2.get("a") == torch.tensor([[1.0], [2.0]])).all()
+            with pytest.raises(TypeError, match=name):
+                LazyStackedTensorDict(*td.tensordicts, **{name: lambda x: x + 1})
+        for name in ("hook_out", "hook_in", "valid_keys", "get_nestedtensor"):
+            assert not hasattr(td, name)
 
     def test_setstate_hooks_of_old_pickles(self):
         # TensorDict 0.14 pickled the hooks under their public names
@@ -820,46 +797,6 @@ class TestLazyStackedTensorDict:
         loaded = pickle.loads(pickle.dumps(td))
         assert loaded._hook_out is None
         assert (loaded == td).all()
-
-    def test_valid_keys_is_deprecated(self):
-        td = lazy_stack(
-            [
-                TensorDict({"a": torch.zeros(3), "b": {"c": torch.zeros(3)}}, [3]),
-                TensorDict({"a": torch.ones(3), "b": {"c": torch.ones(3)}}, [3]),
-            ]
-        )
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^LazyStackedTensorDict\.valid_keys\(\) is deprecated and will be "
-            r"removed in TensorDict 0\.17\. Use keys\(\) instead\.$",
-        ) as record:
-            keys = td.valid_keys(True, True)
-        assert record[0].filename == __file__
-        assert set(keys) == set(td.keys(True, True)) == {"a", ("b", "c")}
-
-    def test_get_nestedtensor_is_deprecated(self):
-        td = lazy_stack(
-            [
-                TensorDict({"a": torch.zeros(4), "n": {"c": torch.zeros(2)}}, []),
-                TensorDict({"a": torch.ones(5), "n": {"c": torch.ones(3)}}, []),
-            ]
-        )
-        for key in ("a", ("n", "c")):
-            with pytest.warns(
-                DeprecationWarning,
-                match=r"^LazyStackedTensorDict\.get_nestedtensor\(\) is deprecated "
-                r"and will be removed in TensorDict 0\.17\. Use "
-                r"get\(key, as_nested_tensor=True\) instead\.$",
-            ) as record:
-                nested = td.get_nestedtensor(key)
-            # one warning, also for nested keys
-            record = [w for w in record if w.category is DeprecationWarning]
-            assert len(record) == 1
-            assert record[0].filename == __file__
-            assert nested.layout == torch.strided
-            expected = td.get(key, as_nested_tensor=True, layout=torch.strided)
-            for t1, t2 in zip(nested.unbind(), expected.unbind()):
-                assert (t1 == t2).all()
 
     @pytest.mark.skipif(not _has_streaming, reason="streaming is not installed")
     def test_to_mds(self, tmpdir):
@@ -11628,6 +11565,347 @@ class TestLazyStackedTensorDict:
             getattr(td, op)(source)
         assert (td["a"] == 0).all()
 
+    @pytest.mark.parametrize("op", ["update_", "copy_"])
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    @pytest.mark.parametrize("beside", ["nothing", "tensor", "lazy", "lazy_other_dim"])
+    def test_update__entry_of_some_rows(self, op, stack_dim, beside):
+        # #4198: an entry that only some rows of the source have was skipped if
+        # a tensor next to the rows matched, or if self held a lazy stack
+        shape = [2, 3] if stack_dim == 0 else [3, 2]
+        q = TensorDict(
+            a=torch.zeros(*shape, 4),
+            b=torch.zeros(*shape),
+            n=TensorDict(c=torch.zeros(*shape), batch_size=shape),
+            batch_size=shape,
+        )
+        td = TensorDict(q=q, batch_size=shape)
+        rows = [
+            TensorDict(a=torch.ones(3, 4), b=torch.ones(3), batch_size=[3]),
+            TensorDict(
+                b=torch.full((3,), 2.0),
+                n=TensorDict(c=torch.full((3,), 2.0), batch_size=[3]),
+                batch_size=[3],
+            ),
+        ]
+        source = TensorDict(q=lazy_stack(rows, stack_dim), batch_size=shape)
+        if beside == "tensor":
+            td["x"] = torch.zeros(shape)
+            source["x"] = torch.ones(shape)
+        elif beside != "nothing":
+            dim = stack_dim if beside == "lazy" else 1 - stack_dim
+            entry = TensorDict(c=torch.zeros(shape), batch_size=shape)
+            td["q", "x"] = lazy_stack(list(entry.unbind(dim)), dim)
+        keys = ["a", "b", ("n", "c")]
+        ptrs = [q[key].data_ptr() for key in keys]
+        assert getattr(td, op)(source) is td
+        for key, values in zip(keys, ((1, 0), (1, 2), (0, 2))):
+            for i, value in enumerate(values):
+                assert (td["q"][key].select(stack_dim, i) == value).all()
+        assert ptrs == [td["q"][key].data_ptr() for key in keys]
+        if beside == "tensor":
+            assert (td["x"] == 1).all()
+
+    def test_update__entry_of_some_rows_of_rows(self):
+        # #4198: each row is a lazy stack itself, or lacks the nested tensordict
+        n = TensorDict(a=torch.zeros(3, 2), b=torch.zeros(3, 2), batch_size=[3, 2])
+        q = TensorDict(n=n, batch_size=[3])
+        td = TensorDict(q=q, x=torch.zeros(3), batch_size=[3])
+        one = torch.ones(())
+        some = lazy_stack([TensorDict(a=one), TensorDict(b=one)])
+        both = lazy_stack([TensorDict(b=one), TensorDict(b=one)])
+        rows = [TensorDict(n=some), TensorDict(), TensorDict(n=both)]
+        td.update_({"q": lazy_stack(rows), "x": torch.ones(3)})
+        assert td["q", "n", "a"].tolist() == [[1, 0], [0, 0], [0, 0]]
+        assert td["q", "n", "b"].tolist() == [[0, 1], [0, 0], [1, 1]]
+        assert (td["x"] == 1).all()
+
+    @pytest.mark.parametrize("view", [False, True])
+    @pytest.mark.parametrize("order", ["a, z", "z, a"])
+    def test_update__entry_of_some_rows_shares_memory(self, view, order):
+        # #4198: where two entries of td are one tensor, the row that only some
+        # rows of the source have does not change the value that was written
+        t = torch.full((2,), -8.0)
+        entries = {"a": t, "b": torch.zeros(2), "z": t[:] if view else t}
+        if order == "z, a":
+            entries = dict(reversed(entries.items()))
+        q = TensorDict(entries, batch_size=[2])
+        td = TensorDict(x=torch.zeros(2), q=q, batch_size=[2])
+        rows = [
+            TensorDict(b=torch.tensor(1.0), z=torch.tensor(2.0)),
+            TensorDict(a=torch.tensor(3.0), b=torch.tensor(4.0), z=torch.tensor(5.0)),
+        ]
+        td.update_(TensorDict(x=torch.ones(2), q=lazy_stack(rows), batch_size=[2]))
+        assert t.tolist() == [2.0, 5.0]
+        assert td["q", "b"].tolist() == [1.0, 4.0]
+        assert (td["x"] == 1).all()
+
+    @pytest.mark.parametrize("params", [False, True])
+    def test_update__entry_of_some_rows_shares_memory_of_member(self, params):
+        # #4198: in a lazy stack td, the row that only some rows of the source
+        # have is not written where an entry of another member holds its
+        # memory, also of a member that update_ writes on another route
+        t = torch.full((2,), -8.0)
+        m0 = TensorDict(
+            x=torch.zeros(2),
+            q=TensorDict(a=t, b=torch.zeros(2), batch_size=[2]),
+            batch_size=[2],
+        )
+        m1 = TensorDict(
+            x=torch.zeros(2),
+            q=TensorDict(a=torch.zeros(2), b=t, batch_size=[2]),
+            batch_size=[2],
+        )
+        td = lazy_stack([m0, TensorDictParams(m1, no_convert=True) if params else m1])
+
+        def source(k):
+            rows = [
+                TensorDict(b=torch.tensor(1.0 + k)),
+                TensorDict(a=torch.tensor(3.0 + k), b=torch.tensor(4.0 + k)),
+            ]
+            return TensorDict(x=torch.ones(2), q=lazy_stack(rows), batch_size=[2])
+
+        td.update_(lazy_stack([source(0), source(10)]))
+        assert t.tolist() == [11.0, 14.0]
+        assert m0["q", "b"].tolist() == [1.0, 4.0]
+        assert m1["q", "a"].tolist() == [0.0, 13.0]
+
+    def test_update__entry_of_some_rows_copies_no_entry(self):
+        # #4198: the row that only some rows of the source have is written
+        # without a copy of the entries that the update writes
+        class Allocations(TorchDispatchMode):
+            numel = 0
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                out = func(*args, **(kwargs or {}))
+                if not func._schema.is_mutable and not func.is_view:
+                    for leaf in torch.utils._pytree.tree_leaves(out):
+                        if isinstance(leaf, torch.Tensor):
+                            self.numel += leaf.numel()
+                return out
+
+        q = TensorDict(a=torch.zeros(2), b=torch.zeros(2), batch_size=[2])
+        td = TensorDict(x=torch.zeros(2, 1000), q=q, batch_size=[2])
+        x = td["x"]
+        rows = [
+            TensorDict(b=torch.tensor(1.0)),
+            TensorDict(a=torch.tensor(3.0), b=torch.tensor(4.0)),
+        ]
+        source = TensorDict(x=torch.ones(2, 1000), q=lazy_stack(rows), batch_size=[2])
+        with Allocations() as allocations:
+            td.update_(source)
+        assert td["q", "a"].tolist() == [0.0, 3.0]
+        assert td["x"] is x and (x == 1).all()
+        assert allocations.numel < 1000
+
+    def test_update__entry_of_some_rows_shares_memory_reentrant(self):
+        # #4198: a member on another route whose update_ updates another td,
+        # in which two entries are one tensor, keeps the values of that td
+        def update_other():
+            t = torch.full((2,), -8.0)
+            q = TensorDict(a=t, b=torch.zeros(2), z=t, batch_size=[2])
+            other = TensorDict(x=torch.zeros(2), q=q, batch_size=[2])
+            rows = [
+                TensorDict(b=torch.tensor(1.0), z=torch.tensor(2.0)),
+                TensorDict(
+                    a=torch.tensor(3.0), b=torch.tensor(4.0), z=torch.tensor(5.0)
+                ),
+            ]
+            source = TensorDict(x=torch.ones(2), q=lazy_stack(rows), batch_size=[2])
+            other.update_(source)
+            return t.tolist()
+
+        results = []
+
+        class Updates(TensorDict):
+            def update_(self, *args, **kwargs):
+                result = super().update_(*args, **kwargs)
+                results.append(update_other())
+                return result
+
+        def member(cls):
+            q = TensorDict(a=torch.zeros(2), b=torch.zeros(2), batch_size=[2])
+            return cls(x=torch.zeros(2), q=q, batch_size=[2])
+
+        td = lazy_stack([member(TensorDict), member(Updates)])
+        rows = [
+            TensorDict(b=torch.tensor(1.0)),
+            TensorDict(a=torch.tensor(3.0), b=torch.tensor(4.0)),
+        ]
+        source = TensorDict(x=torch.ones(2), q=lazy_stack(rows), batch_size=[2])
+        td.update_(lazy_stack([source, source.clone()]))
+        assert results == [[2.0, 5.0]]
+        assert td["q", "a"].tolist() == [[0.0, 3.0], [0.0, 3.0]]
+
+    def test_update__entry_of_some_rows_shares_memory_two_stacks(self):
+        # #4198: a member on another route whose update_ updates another lazy
+        # stack, whose members share a tensor, keeps the values of that stack
+        def source(k):
+            rows = [
+                TensorDict(b=torch.tensor(1.0 + k)),
+                TensorDict(a=torch.tensor(3.0 + k), b=torch.tensor(4.0 + k)),
+            ]
+            return TensorDict(x=torch.ones(2), q=lazy_stack(rows), batch_size=[2])
+
+        def member(cls=TensorDict, a=None, b=None):
+            q = TensorDict(
+                a=torch.zeros(2) if a is None else a,
+                b=torch.zeros(2) if b is None else b,
+                batch_size=[2],
+            )
+            return cls(x=torch.zeros(2), q=q, batch_size=[2])
+
+        results = []
+
+        def update_other():
+            t = torch.full((2,), -8.0)
+            other = lazy_stack([member(a=t), member(b=t)])
+            other.update_(lazy_stack([source(0), source(10)]))
+            return t.tolist()
+
+        class Updates(TensorDict):
+            def update_(self, *args, **kwargs):
+                result = super().update_(*args, **kwargs)
+                results.append(update_other())
+                return result
+
+        td = lazy_stack([member(), member(Updates)])
+        td.update_(lazy_stack([source(0), source(20)]))
+        assert results == [[11.0, 14.0]]
+        assert td["q", "a"].tolist() == [[0.0, 3.0], [0.0, 23.0]]
+
+    def test_update__entry_of_some_rows_fake(self):
+        # #4198: under FakeTensorMode the row is skipped, as on main, without a
+        # read of the storage of a fake tensor, whose data pointer warns
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        data_ptr = torch.UntypedStorage.data_ptr
+        read = []
+
+        def read_data_ptr(self):
+            read.append(self)
+            return data_ptr(self)
+
+        with (
+            FakeTensorMode(),
+            mock.patch.object(torch.UntypedStorage, "data_ptr", read_data_ptr),
+        ):
+            q = TensorDict(a=torch.zeros(2), b=torch.zeros(2), batch_size=[2])
+            td = TensorDict(x=torch.zeros(2), q=q, batch_size=[2])
+            rows = [
+                TensorDict(b=torch.tensor(1.0)),
+                TensorDict(a=torch.tensor(3.0), b=torch.tensor(4.0)),
+            ]
+            td.update_(TensorDict(x=torch.ones(2), q=lazy_stack(rows), batch_size=[2]))
+        assert not read
+
+    def test_update__entry_of_some_rows_does_not_fit(self):
+        # #4198: a row that does not fit raises next to a tensor, too
+        q = TensorDict(a=torch.zeros(2, 2), batch_size=[2])
+        td = TensorDict(x=torch.zeros(2), q=q, batch_size=[2])
+        rows = lazy_stack([TensorDict(a=torch.ones(3)), TensorDict()])
+        for source in ({"q": rows}, {"q": rows, "x": torch.ones(2)}):
+            with pytest.raises(RuntimeError, match="must match"):
+                td.update_(source)
+        assert (td["q", "a"] == 0).all()
+        assert (td["x"] == 0).all()
+
+    def test_update__entry_of_some_rows_autograd(self):
+        # #4198: the gradient goes to the rows that wrote a value. An entry that
+        # no row has is not written with its own values, which would raise.
+        leaf = torch.ones(3, requires_grad=True)
+        q = TensorDict(a=torch.zeros(3, 2), b=leaf, batch_size=[3])
+        td = TensorDict(q=q, x=torch.zeros(3), batch_size=[3])
+        value = torch.tensor([[3.0, 4.0], [5.0, 6.0]], requires_grad=True)
+        rows = [TensorDict(c=TensorDict(b=value)), *(TensorDict(a=v) for v in value)]
+        td.update_({"q": lazy_stack(rows), "x": torch.ones(3)})
+        assert td["q", "a"].tolist() == [[0, 0], [3, 4], [5, 6]]
+        (td["q", "a"] ** 2).sum().backward()
+        assert value.grad.tolist() == [[6, 8], [10, 12]]
+        assert td["q", "b"] is leaf
+
+    def test_update__entry_of_some_rows_shared_storage(self):
+        # #4198: only the rows with a value are written. "part" shares its
+        # storage with "whole", whose new second row must stay.
+        whole = torch.zeros(2, 3)
+        q = TensorDict(part=whole[:, :2], whole=whole, batch_size=[2])
+        td = TensorDict(q=q, x=torch.zeros(2), batch_size=[2])
+        one, two = torch.ones(3), torch.full((3,), 2.0)
+        rows = [TensorDict(part=one[:2], whole=one), TensorDict(whole=two)]
+        td.update_({"q": lazy_stack(rows), "x": torch.ones(2)})
+        assert whole.tolist() == [[1, 1, 1], [2, 2, 2]]
+        # the values are read before the rows are written
+        a, x = torch.tensor([1.0, 2.0, 3.0]), torch.zeros(3)
+        rows = [TensorDict(a=a[1]), TensorDict(a=a[0]), TensorDict()]
+        for td in (TensorDict(q={"a": a}, x=x), TensorDict(x=x, q={"a": a})):
+            old = a.tolist()
+            td.update_({"q": lazy_stack(rows), "x": a})
+            assert x.tolist() == old
+            assert a.tolist() == [old[1], old[0], 3]
+
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    def test_update__entry_of_some_rows_vmap(self, stack_dim):
+        # #4198: vmap can hide the dim of the stack, and with it the rows
+        q = TensorDict(a=torch.zeros(2, 2), b=torch.zeros(2, 2), batch_size=[2, 2])
+        td = TensorDict(q=q, x=torch.zeros(2, 2), batch_size=[2, 2])
+        one = torch.ones(2)
+        rows = [
+            TensorDict(a=one, b=one, batch_size=[2]),
+            TensorDict(b=one, batch_size=[2]),
+        ]
+        source = TensorDict(q=lazy_stack(rows, stack_dim), x=torch.ones(2, 2))
+        source.batch_size = [2, 2]
+        out = torch.vmap(lambda td, source: td.update_(source))(td, source)
+        assert (out["q", "b"] == 1).all()
+        assert (out["x"] == 1).all()
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "tensorclass",
+            "int64",
+            "more_rows",
+            "unbatched",
+            "expanded",
+            "nested_tensor",
+        ],
+    )
+    def test_update__entry_of_some_rows_by_type(self, case):
+        @tensorclass
+        class Row:
+            a: torch.Tensor | None = None
+
+        one, no_row = torch.ones(()), TensorDict()
+        if case == "tensorclass":
+            # #4198: a field that is None in one row
+            a, rows, expected = torch.zeros(2), [Row(), Row(a=one)], [0, 1]
+        elif case == "int64":
+            # #4198: float32 cannot hold the value that stays
+            a, rows = torch.tensor([0, 2**60 + 1]), [TensorDict(a=one), no_row]
+            expected = [1, 2**60 + 1]
+        elif case == "more_rows":
+            # no row of td is that of the source: nothing is written, as before
+            a, rows = torch.zeros(2), [TensorDict(a=one), no_row, no_row]
+            expected = [0, 0]
+        elif case in ("unbatched", "expanded"):
+            # one value for all rows: nothing is written, as before
+            a = UnbatchedTensor(torch.zeros(2))
+            if case == "expanded":
+                a = torch.zeros(()).expand(2)
+            rows, expected = [TensorDict(a=one), no_row], [0, 0]
+        else:
+            # it cannot be written row by row: the other entries are written
+            a = torch.nested.nested_tensor([torch.zeros(1), torch.zeros(2)])
+            n = TensorDict(a=one)
+            rows = [TensorDict(a=one[None], n=n), TensorDict(n=n)]
+        n = TensorDict(a=torch.zeros(2), batch_size=[2])
+        td = TensorDict(q=TensorDict(a=a, n=n, batch_size=[2]), x=torch.zeros(2))
+        td.update_({"q": lazy_stack(rows), "x": torch.ones(2)})
+        assert (td["x"] == 1).all()
+        if case == "nested_tensor":
+            assert td["q", "n", "a"].tolist() == [1, 1]
+        else:
+            assert td["q", "a"].tolist() == expected
+
     @pytest.mark.parametrize("stack_dim", [0, 1])
     @pytest.mark.parametrize("kind", ["dense", "h5", "holds_h5", "lazy"])
     @pytest.mark.parametrize("kind_rejects", [False, True])
@@ -11988,17 +12266,12 @@ class TestLazyStackedTensorDict:
 
     def test_lazy_update_at_signature(self):
         # LazyStackedTensorDict.update_at_ takes the arguments of
-        # TensorDictBase.update_at_, and still the name `index` for idx
+        # TensorDictBase.update_at_
         lazy = lazy_stack(self._members(2))
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"update_at_\(index=.*0\.17.*update_at_\(idx=",
-        ) as record:
-            assert lazy.update_at_({"a": torch.full((3,), 5.0)}, index=0) is lazy
-        assert record[0].filename == __file__
-        assert (lazy[0]["a"] == 5).all() and (lazy[1]["a"] == 1).all()
+        with pytest.raises(TypeError, match="index"):
+            lazy.update_at_({"a": torch.full((3,), 5.0)}, index=0)
         assert lazy.update_at_({"a": torch.full((3,), 7.0)}, idx=0) is lazy
-        assert (lazy[0]["a"] == 7).all()
+        assert (lazy[0]["a"] == 7).all() and (lazy[1]["a"] == 1).all()
         lazy.update_at_(
             {"a": torch.full((3,), 8.0), "b": torch.ones(3)}, 0, keys_to_update=["a"]
         )

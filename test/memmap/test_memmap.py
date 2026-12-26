@@ -30,7 +30,6 @@ from _utils_internal import get_available_devices, LockContention
 from tensordict import (
     _td as td_module,
     _td_memmap as td_memmap,
-    _utils_key_json as td_key_json,
     lazy_stack,
     LazyStackedTensorDict,
     NonTensorData,
@@ -1030,62 +1029,23 @@ def test_from_tensor_quantized_int_repr(tmp_path):
     assert mapped.tolist() == [0, 10, 20, 30]
 
 
-def test_index_and_parent_shape_are_deprecated():
-    mt = MemoryMappedTensor.from_tensor(torch.zeros(4, 3))[1:]
-    with pytest.warns(
-        DeprecationWarning,
-        match=r"^MemoryMappedTensor\.index is deprecated and will be removed in "
-        r"TensorDict 0\.17\.$",
-    ) as record:
-        assert mt.index == slice(1, None)
-    assert record[0].filename == __file__
-    with pytest.warns(
-        DeprecationWarning,
-        match=r"^MemoryMappedTensor\.parent_shape is deprecated and will be removed "
-        r"in TensorDict 0\.17\.$",
-    ) as record:
-        assert mt.parent_shape == torch.Size([4, 3])
-    assert record[0].filename == __file__
-
-
-def test_from_handler_is_deprecated():
-    mt = MemoryMappedTensor.from_tensor(torch.arange(6.0).view(2, 3))
-    with pytest.warns(
-        DeprecationWarning,
-        match=r"^MemoryMappedTensor\.from_handler\(\) is deprecated and will be "
-        r"removed in TensorDict 0\.17\.$",
-    ) as record:
-        mt2 = MemoryMappedTensor.from_handler(mt._handler, torch.float32, [2, 3], 1)
-    assert record[0].filename == __file__
-    assert isinstance(mt2, MemoryMappedTensor)
-    assert mt2._handler is mt._handler
-    assert (mt2 == mt[1]).all()
-
-
-class _OldHandlerPickle:
-    # Pickles like a MemoryMappedTensor did with TensorDict 0.14.
-    def __init__(self, args):
-        self.args = args
-
-    def __reduce__(self):
-        return MemoryMappedTensor.from_handler, self.args
+def test_removed_attributes():
+    mt = MemoryMappedTensor.from_tensor(torch.zeros(4, 3))
+    assert not hasattr(mt, "parent_shape")
+    assert not hasattr(mt, "from_handler")
+    # torch.Tensor has a method of this name
+    assert "index" not in vars(MemoryMappedTensor)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="the handler pickles through a fd")
 def test_pickle_handler():
     mt = MemoryMappedTensor.from_tensor(torch.arange(6.0).view(2, 3))[1]
-    func, args = mt.__reduce__()
+    func, _ = mt.__reduce__()
     assert func == MemoryMappedTensor._from_handler
     loaded = pickle.loads(ForkingPickler.dumps(mt))
     assert isinstance(loaded, MemoryMappedTensor)
     assert loaded._index == 1
     assert loaded._parent_shape == torch.Size([2, 3])
-    assert (loaded == mt).all()
-    # pickles made with TensorDict 0.14 call the deprecated from_handler
-    payload = ForkingPickler.dumps(_OldHandlerPickle(args))
-    with pytest.warns(DeprecationWarning, match="from_handler"):
-        loaded = pickle.loads(payload)
-    assert isinstance(loaded, MemoryMappedTensor)
     assert (loaded == mt).all()
 
 
@@ -3742,8 +3702,8 @@ class TestThreadedSaveError:
         path.parent.mkdir()
         if before is not None:
             path.write_bytes(before)
-        real_dumps = td_key_json.json_dumps
-        monkeypatch.setattr(td_key_json, "json_dumps", json_dumps)
+        real_dumps = json.dumps
+        monkeypatch.setattr(json, "dumps", json_dumps)
         metadata = json.loads((tmp_path / "expected" / "meta.json").read_bytes())
         td_memmap._save_metadata(td, path.parent, metadata, in_place=True)
         assert seen == [before or b""]

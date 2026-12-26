@@ -17,7 +17,6 @@ from typing import Any, overload, TYPE_CHECKING
 
 import numpy as np
 import torch
-from tensordict._deprecation import deprecated
 from tensordict._indexing import _expand_ellipsis, _INT, _NONE, _read_element, _SLICE
 from tensordict.utils import (
     _maybe_correct_neg_dim,
@@ -1223,28 +1222,6 @@ class MemoryMappedTensor(torch.Tensor):
         return out
 
     @classmethod
-    @deprecated("MemoryMappedTensor.from_handler()", removal="0.17")
-    def from_handler(cls, handler, dtype, shape, index=None):
-        """Rebuilds a MemoryMappedTensor from a shared-memory handler.
-
-        .. deprecated:: 0.15
-            This method will be removed in TensorDict 0.17. The handler is
-            private, and the method has no replacement.
-
-        Args:
-            handler: the shared-memory handler of the data.
-            dtype (torch.dtype): the dtype of the data.
-            shape (torch.Size or torch.Tensor): the shape of the tensor, or
-                a 2-D tensor with the shape of each element of a nested
-                tensor.
-            index (index, optional): an index applied to the result.
-                Defaults to ``None``.
-
-        """
-        # Pickles made with TensorDict 0.14 and earlier call this method.
-        return cls._from_handler(handler, dtype, shape, index)
-
-    @classmethod
     def _from_handler(cls, handler, dtype, shape, index=None):
         out = torch.frombuffer(memoryview(handler.buffer), dtype=dtype)
         if isinstance(shape, torch.Tensor):
@@ -1359,28 +1336,6 @@ class MemoryMappedTensor(torch.Tensor):
             # copies: pickle the last index, as earlier versions did
             return self._parent_shape, self._index
         return self._parent_shape, index
-
-    @property
-    @deprecated("MemoryMappedTensor.index", removal="0.17")
-    def index(self) -> Any:
-        """The index of this tensor in the tensor that it was built from.
-
-        .. deprecated:: 0.15
-            This is internal to pickling and has no replacement. This
-            property will be removed in TensorDict 0.17.
-        """
-        return self._index
-
-    @property
-    @deprecated("MemoryMappedTensor.parent_shape", removal="0.17")
-    def parent_shape(self) -> torch.Size:
-        """The shape of the tensor that this tensor was built from.
-
-        .. deprecated:: 0.15
-            This is internal to pickling and has no replacement. This
-            property will be removed in TensorDict 0.17.
-        """
-        return self._parent_shape
 
     def __getitem__(self, item: IndexType) -> Self | torch.Tensor:
         try:

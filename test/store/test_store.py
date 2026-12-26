@@ -112,25 +112,18 @@ def _count_round_trips(store, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "cls,what",
-    [
-        (TensorDictStore, "TensorDictStore"),
-        (LazyStackedTensorDictStore, "LazyStackedTensorDictStore"),
-        (_StoreStackElementView, r"LazyStackedTensorDictStore\[i\]"),
-    ],
+    "cls", [TensorDictStore, LazyStackedTensorDictStore, _StoreStackElementView]
 )
-def test_to_local_is_deprecated(cls, what, monkeypatch):
-    # no server needed: to_local only forwards to to_tensordict
-    local = TensorDict({"a": torch.zeros(2)}, [2])
-    monkeypatch.setattr(cls, "to_tensordict", lambda self: local)
-    store = cls.__new__(cls)
-    with pytest.warns(
-        DeprecationWarning,
-        match=rf"^{what}\.to_local\(\) is deprecated and will be removed in "
-        r"TensorDict 0\.17\. Use to_tensordict\(\) instead\.$",
-    ) as record:
-        assert store.to_local() is local
-    assert record[0].filename == __file__
+def test_to_local_is_removed(cls):
+    assert not hasattr(cls, "to_local")
+
+
+@pytest.mark.parametrize("name", ["flatten_keys", "unflatten_keys"])
+def test_element_keys_inplace_raises(name):
+    # no server needed: the check comes before the read
+    element = _StoreStackElementView.__new__(_StoreStackElementView)
+    with pytest.raises(ValueError, match=f"Cannot call {name} in_place"):
+        getattr(element, name)(inplace=True)
 
 
 _MISSING_KEY_WARNING = (
@@ -546,20 +539,6 @@ class TestTensorDictStore:
             td.close()
         finally:
             _delete_namespace(prefix, store_kwargs)
-
-    def test_to_local(self, store_td):
-        """Materialize to a local TensorDict."""
-        obs = torch.randn(10, 4)
-        action = torch.randn(10, 2)
-        store_td["obs"] = obs
-        store_td["action"] = action
-
-        with pytest.warns(DeprecationWarning, match="to_local"):
-            local = store_td.to_local()
-        assert isinstance(local, TensorDict)
-        assert local.batch_size == torch.Size([10])
-        assert torch.allclose(local["obs"], obs)
-        assert torch.allclose(local["action"], action)
 
     def test_to_tensordict(self, store_td):
         """to_tensordict materializes to a local TensorDict."""
@@ -3285,7 +3264,7 @@ class TestLazyStackedTensorDictStore:
             store_td.clear_redis()
             store_td.close()
 
-    # ---- to_tensordict / to_local ----
+    # ---- to_tensordict ----
 
     def test_to_tensordict(self, store_stack):
         store_td, tds, lazy_td = store_stack
@@ -3295,13 +3274,6 @@ class TestLazyStackedTensorDictStore:
         for i in range(5):
             assert torch.allclose(local["a"][i], tds[i]["a"])
             assert torch.allclose(local["b"][i], tds[i]["b"])
-
-    def test_to_local(self, store_stack):
-        store_td, tds, lazy_td = store_stack
-        with pytest.warns(DeprecationWarning, match="to_local"):
-            local = store_td.to_local()
-        assert isinstance(local, TensorDict)
-        assert local.batch_size == torch.Size([5, 4])
 
     def test_memmap(self, store_stack, tmp_path):
         """memmap and save write a memory-mapped copy; only memmap_ raises."""
@@ -4917,19 +4889,13 @@ class TestLazyStackedTensorDictStore:
         try:
             store = stores[kind]
             keys = list(store.keys(True, True))
-            if kind == "view":
-                # the view ignores inplace and returns a copy, until 0.17
-                with pytest.warns(DeprecationWarning, match="inplace=True"):
-                    out = getattr(store, op)(inplace=True)
-                assert type(out) is TensorDict
-            else:
-                with mock.patch.object(
-                    type(store), "to_tensordict", side_effect=AssertionError
+            with mock.patch.object(
+                type(store), "to_tensordict", side_effect=AssertionError
+            ):
+                with pytest.raises(
+                    ValueError, match=f"Cannot call {op} in_place with a"
                 ):
-                    with pytest.raises(
-                        ValueError, match=f"Cannot call {op} in_place with a"
-                    ):
-                        getattr(store, op)(inplace=True)
+                    getattr(store, op)(inplace=True)
             assert list(store.keys(True, True)) == keys
             assert_allclose_td(store.to_tensordict(), td[0] if kind == "view" else td)
             flat = store.flatten_keys()

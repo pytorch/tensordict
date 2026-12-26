@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import bisect
 import functools
+import json
 import math
 import numbers
 import operator
@@ -40,7 +41,7 @@ import numpy as np
 import tensordict.base as _td_base
 import torch
 from tensordict._archive import _td_method
-from tensordict._deprecation import deprecated, warn_deprecated
+from tensordict._deprecation import warn_deprecated
 from tensordict._indexing import (
     _advanced_ndim,
     _BOOL,
@@ -100,6 +101,7 @@ from tensordict.base import (
     _SetMissingEntryError,
     _unwrap,
     _UPDATE_MEMBERS_CALL,
+    _UPDATE_ROOT,
     _warn_names_length,
     _warn_read_only,
     _warn_set_at_cast,
@@ -1756,20 +1758,6 @@ class LazyStackedTensorDict(TensorDictBase):
         stack_dim (int, optional): the dimension of the batch size along which the
             tensordicts are stacked. It must be between ``-td.ndim - 1`` and
             ``td.ndim``, where ``td`` is one of the inputs. Defaults to ``0``.
-        hook_out (Callable, optional): a callable to execute after :meth:`~.get`.
-
-            .. deprecated:: 0.15
-                ``hook_out`` belongs to the :func:`~torch.vmap` support of lazy
-                stacks and has no replacement. This argument will be removed
-                in TensorDict 0.17.
-
-        hook_in (Callable, optional): a callable to execute before :meth:`~.set`.
-
-            .. deprecated:: 0.15
-                ``hook_in`` belongs to the :func:`~torch.vmap` support of lazy
-                stacks and has no replacement. This argument will be removed
-                in TensorDict 0.17.
-
         batch_size (torch.Size or list of int, optional): if no tensordict is
             given, the batch size of the stacked tensordicts: the empty stack
             has a ``batch_size`` with ``0`` at ``stack_dim``. If tensordicts
@@ -1838,40 +1826,6 @@ class LazyStackedTensorDict(TensorDictBase):
     _vmap_mark: int | None = None
     _device: torch.device | None = None
 
-    @property
-    @deprecated("LazyStackedTensorDict.hook_out", removal="0.17")
-    def hook_out(self) -> Callable | None:
-        """The callable that the lazy stack applies to the values it returns.
-
-        .. deprecated:: 0.15
-            ``hook_out`` belongs to the :func:`~torch.vmap` support of lazy
-            stacks and has no replacement. This property will be removed in
-            TensorDict 0.17.
-        """
-        return self._hook_out
-
-    @hook_out.setter
-    @deprecated("LazyStackedTensorDict.hook_out", removal="0.17")
-    def hook_out(self, value: Callable | None) -> None:
-        self._hook_out = value
-
-    @property
-    @deprecated("LazyStackedTensorDict.hook_in", removal="0.17")
-    def hook_in(self) -> Callable | None:
-        """The callable that the lazy stack applies to the values it writes.
-
-        .. deprecated:: 0.15
-            ``hook_in`` belongs to the :func:`~torch.vmap` support of lazy
-            stacks and has no replacement. This property will be removed in
-            TensorDict 0.17.
-        """
-        return self._hook_in
-
-    @hook_in.setter
-    @deprecated("LazyStackedTensorDict.hook_in", removal="0.17")
-    def hook_in(self, value: Callable | None) -> None:
-        self._hook_in = value
-
     # Override: reads the pickles of TensorDict 0.14 and earlier.
     def __setstate__(self, state: dict[str, Any]) -> None:
         # Pickles made with TensorDict 0.14 and earlier store the hooks under
@@ -1917,8 +1871,6 @@ class LazyStackedTensorDict(TensorDictBase):
         self,
         *tensordicts: T,
         stack_dim: int = 0,
-        hook_out: callable | None = None,
-        hook_in: callable | None = None,
         batch_size: Sequence[int] | None = None,
         device: torch.device | None = None,
         names: Sequence[str] | None = None,
@@ -1971,12 +1923,8 @@ class LazyStackedTensorDict(TensorDictBase):
             )
 
         self.tensordicts: list[TensorDictBase] = list(tensordicts)
-        if hook_out is not None:
-            warn_deprecated("LazyStackedTensorDict(hook_out=...)", removal="0.17")
-        if hook_in is not None:
-            warn_deprecated("LazyStackedTensorDict(hook_in=...)", removal="0.17")
-        self._hook_out = hook_out
-        self._hook_in = hook_in
+        self._hook_out = None
+        self._hook_in = None
         if batch_size is not None and batch_size != self.batch_size and num_tds != 0:
             raise RuntimeError(
                 f"batch_size does not match self.batch_size: {batch_size} vs {self.batch_size}."
@@ -4245,91 +4193,6 @@ class LazyStackedTensorDict(TensorDictBase):
             result.lock_()
         return result
 
-    @deprecated(
-        "LazyStackedTensorDict.get_nestedtensor()",
-        removal="0.17",
-        replacement="get(key, as_nested_tensor=True)",
-    )
-    def get_nestedtensor(
-        self,
-        key: NestedKey,
-        default: Any = NO_DEFAULT,
-        *,
-        layout: torch.layout | None = None,
-    ) -> CompatibleType:
-        """Returns an entry of the lazy stack as a nested tensor.
-
-        .. deprecated:: 0.15
-            This method will be removed in TensorDict 0.17. Use
-            ``get(key, as_nested_tensor=True)`` instead. It differs in three
-            ways: it builds a ``torch.jagged`` nested tensor unless you pass
-            ``layout=torch.strided``, whereas this method builds a
-            ``torch.strided`` one by default; when a tensor ``default`` is
-            given and some tensordicts lack ``key``, it returns ``default``
-            itself, whereas this method uses ``default`` as the value of the
-            tensordicts that lack ``key``; and when the stack dim is not 0, it
-            nests the tensors along the stack dim and puts that dim first,
-            whereas this method raises.
-
-        Args:
-            key (NestedKey): the entry to nest.
-            default (Any, optional): the value for the tensordicts that lack
-                ``key``. If it is a tensor, it is nested with the entries of
-                the other tensordicts. Otherwise, it is returned as is.
-                Without a default, a missing key raises a ``KeyError``.
-
-        Keyword Args:
-            layout (torch.layout, optional): the layout of the nested tensor.
-                Defaults to ``None``, which builds a ``torch.strided`` one.
-
-        Examples:
-            >>> import torch
-            >>> from tensordict import LazyStackedTensorDict, TensorDict
-            >>> td0 = TensorDict({"a": torch.zeros(4), "b": torch.zeros(4)}, [])
-            >>> td1 = TensorDict({"a": torch.ones(5)}, [])
-            >>> td = LazyStackedTensorDict.lazy_stack([td0, td1], 0)
-            >>> a = td.get_nestedtensor("a")
-            >>> # using a tensor as default uses this default to build the nested tensor
-            >>> b = td.get_nestedtensor("b", default=torch.ones(4))
-            >>> assert (b[1] == 1).all()
-            >>> # using anything else as default returns the default
-            >>> b2 = td.get_nestedtensor("b", None)
-            >>> assert b2 is None
-
-        """
-        return self._get_nestedtensor(key, default, layout=layout)
-
-    def _get_nestedtensor(
-        self,
-        key: NestedKey,
-        default: Any = NO_DEFAULT,
-        *,
-        layout: torch.layout | None = None,
-    ) -> CompatibleType:
-        # disallow getting nested tensor if the stacking dimension is not 0
-        if self.stack_dim != 0:
-            raise RuntimeError(
-                "Because nested tensors can only be stacked along their first "
-                "dimension, LazyStackedTensorDict.get_nestedtensor can only be called "
-                "when the stack_dim is 0."
-            )
-
-        # we can handle the case where the key is a tuple of length 1
-        key = _unravel_key_to_tuple(key)
-        subkey = key[0]
-        if len(key) > 1:
-            tensordict = self.get(subkey, default)
-            if tensordict is default:
-                return default
-            return tensordict._get_nestedtensor(key[1:], default=default, layout=layout)
-        tensors = [td.get(subkey, default=default) for td in self.tensordicts]
-        if not isinstance(default, torch.Tensor) and any(
-            tensor is default for tensor in tensors
-        ):
-            # we don't stack but return the default
-            return default
-        return torch.nested.nested_tensor(tensors, layout=layout)
-
     # Override: stack the entries of the members, padding the exclusive keys.
     def _densify(self, layout: torch.layout) -> TensorDictBase:
         try:
@@ -4614,31 +4477,6 @@ class LazyStackedTensorDict(TensorDictBase):
     # Override: the traversals walk each member.
     def _members_as_lists(self) -> list[TensorDictBase]:
         return self.tensordicts
-
-    @deprecated(
-        "LazyStackedTensorDict.valid_keys()", removal="0.17", replacement="keys()"
-    )
-    def valid_keys(
-        self,
-        include_nested: bool = False,
-        leaves_only: bool = False,
-        is_leaf: Callable[[Type], bool] | None = None,
-        *,
-        sort: bool = False,
-    ) -> _LazyStackedTensorDictKeysView:
-        """Returns the keys of the lazy stack, like :meth:`keys`.
-
-        .. deprecated:: 0.15
-            Use :meth:`keys` instead, which takes the same arguments. Will be
-            removed in TensorDict 0.17.
-        """
-        return LazyStackedTensorDict.keys(
-            self,
-            include_nested=include_nested,
-            leaves_only=leaves_only,
-            is_leaf=is_leaf,
-            sort=sort,
-        )
 
     # Override: stacks the non-tensor leaves that every member holds.
     def non_tensor_items(self, include_nested: bool = False):
@@ -5864,9 +5702,7 @@ class LazyStackedTensorDict(TensorDictBase):
                 if not prefix.exists():
                     os.makedirs(prefix, exist_ok=True)
                 with open(prefix / "meta.json", "wb") as f:
-                    from tensordict._utils_key_json import json_dumps
-
-                    json_str = json_dumps(
+                    json_str = json.dumps(
                         {
                             "_type": str(type(self)),
                             **_format_metadata(type(self)),
@@ -5875,11 +5711,7 @@ class LazyStackedTensorDict(TensorDictBase):
                             **num_members,
                         }
                     )
-                    # Ensure we write bytes to the binary file
-                    if isinstance(json_str, str):
-                        f.write(json_str.encode("utf-8"))
-                    else:
-                        f.write(json_str)
+                    f.write(json_str.encode("utf-8"))
 
             if executor is None:
                 save_metadata()
@@ -6036,7 +5868,6 @@ class LazyStackedTensorDict(TensorDictBase):
         keys_to_update: list[NestedKey] | None,
         is_leaf: Callable[[Type], bool],
         update_batch_size: bool,
-        ignore_lock: bool,
     ) -> Self:
         # We iterate over the tensordicts rather than iterating over the keys,
         # which requires stacking and unbinding but is also not robust to missing keys.
@@ -6058,7 +5889,6 @@ class LazyStackedTensorDict(TensorDictBase):
             "non_blocking": non_blocking,
             "is_leaf": is_leaf,
             "update_batch_size": update_batch_size,
-            "ignore_lock": ignore_lock,
         }
 
         if (
@@ -6281,10 +6111,14 @@ class LazyStackedTensorDict(TensorDictBase):
         else:
             plans = [None] * len(pieces)
         dests, sources, ends = [], [], []
+        # update_ on another route, and the finish of a plan, can write the
+        # rows that only some rows of the source have (#4198)
+        writes_rows = None in plans
         for plan in plans:
             if plan is not None:
                 dests += plan[0]
                 sources += plan[1]
+                writes_rows = writes_rows or plan[2] is not None
             ends.append(len(dests))
         # a copy into the first member, unless it is a lazy stack, raises
         # before the other members are written: their pairs are checked first
@@ -6298,30 +6132,51 @@ class LazyStackedTensorDict(TensorDictBase):
         _raise_if_update_fails(
             self.tensordicts, pieces, plans, dests, sources, ends, non_blocking, start
         )
-        # the members on other routes are written first: one that raises
-        # leaves the planned members unchanged
-        for td_dest, td_source, plan in _zip_strict(self.tensordicts, pieces, plans):
-            if plan is None:
-                td_dest.update_(
-                    td_source,
-                    clone=clone,
-                    non_blocking=non_blocking,
-                    keys_to_update=keys_to_update,
-                )
-        if dests:
-            try:
-                _copy_leaves(dests, sources, non_blocking)
-            except RuntimeError:
-                # the copy checks the leaves that require grad before the
-                # shapes of the first member: raise as update_ of that
-                # member does where both fail
-                _raise_if_update_fails(
-                    self.tensordicts, pieces, plans, dests, sources, ends, non_blocking
-                )
-                raise
-        for plan in plans:
-            if plan is not None and plan[2] is not None:
-                plan[2]()
+        # such a row is only written where no leaf of any member holds its
+        # memory, of self or of a lazy stack whose update_ reached self
+        roots = None
+        if writes_rows and not is_compiling():
+            roots = getattr(_UPDATE_ROOT, "roots", ())
+            if any(root[0] is self for root in roots):
+                roots = None
+            else:
+                _UPDATE_ROOT.roots = (*roots, [self, None])
+        try:
+            # the members on other routes are written first: one that raises
+            # leaves the planned members unchanged
+            for td_dest, td_source, plan in _zip_strict(
+                self.tensordicts, pieces, plans
+            ):
+                if plan is None:
+                    td_dest.update_(
+                        td_source,
+                        clone=clone,
+                        non_blocking=non_blocking,
+                        keys_to_update=keys_to_update,
+                    )
+            if dests:
+                try:
+                    _copy_leaves(dests, sources, non_blocking)
+                except RuntimeError:
+                    # the copy checks the leaves that require grad before the
+                    # shapes of the first member: raise as update_ of that
+                    # member does where both fail
+                    _raise_if_update_fails(
+                        self.tensordicts,
+                        pieces,
+                        plans,
+                        dests,
+                        sources,
+                        ends,
+                        non_blocking,
+                    )
+                    raise
+            for plan in plans:
+                if plan is not None and plan[2] is not None:
+                    plan[2]()
+        finally:
+            if roots is not None:
+                _UPDATE_ROOT.roots = roots
         return self
 
     # Override: joins the plans of the members.
@@ -7988,14 +7843,7 @@ class _CustomOpTensorDict(TensorDictBase):
             for name, value in _format_metadata(type(data)).items():
                 metadata.setdefault(name, value)
             with open(filepath, "wb") as json_metadata:
-                from tensordict._utils_key_json import json_dumps
-
-                json_str = json_dumps(metadata)
-                # Ensure we write bytes to the binary file
-                if isinstance(json_str, str):
-                    json_metadata.write(json_str.encode("utf-8"))
-                else:
-                    json_metadata.write(json_str)
+                json_metadata.write(json.dumps(metadata).encode("utf-8"))
 
         if prefix is not None:
             prefix = Path(prefix)

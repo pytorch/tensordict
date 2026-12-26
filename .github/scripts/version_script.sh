@@ -44,9 +44,6 @@ if [[ -z "${CONDA_RUN:-}" ]]; then
 
     pip install --upgrade "pip>=26.2.2" "certifi>=2026.10.23"
 
-    # for orjson
-    export UNSAFE_PYO3_BUILD_FREE_THREADED=1
-
     # Install setuptools_scm which is required for building with --no-isolation
     # This is done here (not in pre-script) to avoid cache issues
     pip install setuptools_scm
@@ -54,9 +51,6 @@ if [[ -z "${CONDA_RUN:-}" ]]; then
 else
 
     ${CONDA_RUN} pip install --upgrade "pip>=26.2.2" "certifi>=2026.10.23"
-
-    # for orjson
-    export UNSAFE_PYO3_BUILD_FREE_THREADED=1
 
     # Install setuptools_scm which is required for building with --no-isolation
     # This is done here (not in pre-script) to avoid cache issues

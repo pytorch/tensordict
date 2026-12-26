@@ -9,7 +9,6 @@ import collections
 import ctypes
 import dataclasses
 import faulthandler
-import importlib.util
 import io
 import itertools
 import json
@@ -37,7 +36,6 @@ import numpy as np
 import pytest
 import torch
 from tensordict import (
-    _utils_key_json,
     _utils_options,
     capture_non_tensor_stack,
     is_leaf_nontensor,
@@ -88,8 +86,6 @@ else:
         LockContention,
     )
 
-
-_has_orjson = importlib.util.find_spec("orjson", None) is not None
 
 PYTORCH_TEST_FBCODE = os.getenv("PYTORCH_TEST_FBCODE")
 
@@ -3394,19 +3390,7 @@ class TestNonTensorData:
         assert loaded["v"] == {1, 2}
         assert (loaded["x"] == torch.arange(3)).all()
 
-    @pytest.mark.parametrize(
-        "backend",
-        [
-            "json",
-            pytest.param(
-                "orjson",
-                marks=pytest.mark.skipif(not _has_orjson, reason="orjson not found"),
-            ),
-        ],
-    )
-    def test_memmap_int_outside_64_bit(self, tmp_path, backend, monkeypatch):
-        # orjson only writes ints that fit in 64 bits
-        monkeypatch.setattr(_utils_key_json, "_JSON_BACKEND", backend)
+    def test_memmap_int_outside_64_bit(self, tmp_path):
         td = TensorDict(n=NonTensorData(2**64), m=NonTensorData(-(2**63) - 1))
         td.memmap_(tmp_path / "td")
         loaded = TensorDict.load_memmap(tmp_path / "td", allow_pickle=False)
@@ -3496,18 +3480,16 @@ class TestNonTensorData:
         with pytest.raises(TypeError, match="keyword-argument"):
             stack.update_(x=NonTensorData("c"))
         assert stack.update(None) is stack and stack.update_(None) is stack
-        with pytest.warns(DeprecationWarning, match="ignore_lock") as record:
-            assert stack.update(NonTensorStack("c", "d"), ignore_lock=True) is stack
-        assert record[0].filename == __file__
-        assert stack.tolist() == ["c", "d"]
-        with pytest.warns(DeprecationWarning, match=r"update_at_\(index=") as record:
-            assert stack.update_at_(NonTensorData("e"), index=1) is stack
-        assert record[0].filename == __file__
-        assert stack.tolist() == ["c", "e"]
+        for ignore_lock in (False, True):
+            with pytest.raises(TypeError, match="keyword-argument"):
+                stack.update(NonTensorStack("c", "d"), ignore_lock=ignore_lock)
+        with pytest.raises(TypeError, match="index"):
+            stack.update_at_(NonTensorData("e"), index=1)
+        assert stack.tolist() == ["a", "b"]
 
     def test_update_at_idx_keyword(self):
         # NonTensorData.update_at_ names the index idx, as
-        # TensorDict.update_at_ does, and still takes index= until 0.17
+        # TensorDict.update_at_ does
         data = NonTensorData("a")
         assert data.update_at_(NonTensorData("b"), ()) is data
         assert data.data == "b"
@@ -3515,10 +3497,9 @@ class TestNonTensorData:
             warnings.simplefilter("error")
             assert data.update_at_(NonTensorData("c"), idx=()) is data
         assert data.data == "c"
-        with pytest.warns(DeprecationWarning, match=r"update_at_\(index=") as record:
-            assert data.update_at_(NonTensorData("d"), index=()) is data
-        assert record[0].filename == __file__
-        assert data.data == "d"
+        with pytest.raises(TypeError, match="index"):
+            data.update_at_(NonTensorData("d"), index=())
+        assert data.data == "c"
 
     def test_stack_data_reads_threads(self):
         # #3622: NonTensorStack.data turned the capture mode on for the whole
@@ -3823,16 +3804,10 @@ class TestNonTensorData:
             TensorDict.load_memmap(tmpdir).tolist()
         )
 
-    def test_from_nontensordata_is_deprecated(self):
+    def test_from_nontensordata(self):
+        assert not hasattr(NonTensorStack, "from_nontensordata")
         data = NonTensorData(data={"x": 1}, batch_size=[2, 3])
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^NonTensorStack\.from_nontensordata\(\) is deprecated and will be "
-            r"removed in TensorDict 0\.17\. Use NonTensorData\.maybe_to_stack\(\) "
-            r"instead\.$",
-        ) as record:
-            stack = NonTensorStack.from_nontensordata(data)
-        assert record[0].filename == __file__
+        stack = NonTensorStack._from_nontensordata(data)
         assert isinstance(stack, NonTensorStack)
         assert stack.batch_size == torch.Size([2, 3])
         assert stack.tolist() == data.maybe_to_stack().tolist()

@@ -88,7 +88,6 @@ uv_pip_install \
   psutil \
   "hydra-core<1.4" \
   tqdm \
-  orjson \
   ninja \
   pyvers \
   packaging

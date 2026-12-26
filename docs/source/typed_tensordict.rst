@@ -207,12 +207,8 @@ Class options
   different from ``TensorClass["frozen"]``, where attribute assignment raises
   ``dataclasses.FrozenInstanceError``.
 
-``"autocast"``, ``"nocast"``, ``"tensor_only"``
-  Deprecated in 0.15, to be removed in TensorDict 0.17. The class accepts them
-  with the syntax of ``TensorClass``, and subclasses inherit them. They have no
-  effect: a ``TypedTensorDict`` stores values as a ``TensorDict`` does. For
-  example, ``x=1`` is stored as a tensor even with ``"nocast"``. Each of them
-  emits a ``DeprecationWarning``. If you need them, use ``TensorClass``.
+``"autocast"``, ``"nocast"``, and ``"tensor_only"`` are options of
+``TensorClass`` only.
 
 A subclass of a ``"frozen"`` class is also frozen.
 

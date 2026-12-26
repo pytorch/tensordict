@@ -10919,41 +10919,16 @@ print("done")
 
             fake_state_dict.apply(assert_fake, filter_empty=True)
 
-    def test_load_underscore_deprecated(self, tmpdir):
-        td = TensorDict({"a": torch.arange(3), "b": {"c": torch.ones(3)}}, [3])
-        td.memmap(tmpdir)
-        dest = td.clone().zero_()
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^TensorDictBase\.load_\(\) is deprecated and will be removed in "
-            r"TensorDict 0\.17\. Use load_memmap_\(\) instead\.$",
-        ) as record:
-            out = dest.load_(tmpdir)
-        assert record[0].filename == __file__
-        assert out is dest
-        assert (dest == td).all()
-
-    def test_pin_memory_underscore_deprecated(self, monkeypatch):
-        td = TensorDict({"a": torch.arange(3)}, [3])
-        calls = []
-
-        def pin_memory(self, num_threads=None, inplace=False):
-            calls.append((num_threads, inplace))
-            return self
-
-        # pinning needs an accelerator, so check what pin_memory_ forwards
-        monkeypatch.setattr(TensorDict, "pin_memory", pin_memory)
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^TensorDictBase\.pin_memory_\(\) is deprecated and will be "
-            r"removed in TensorDict 0\.17\. Use pin_memory\(inplace=True\) instead\.$",
-        ) as record:
-            assert td.pin_memory_() is td
-        assert record[0].filename == __file__
-        assert calls == [(0, True)]
-        with pytest.warns(DeprecationWarning, match="pin_memory_"):
-            td.pin_memory_(num_threads=2)
-        assert calls[-1] == (2, True)
+    @pytest.mark.parametrize("name", ["load_", "pin_memory_"])
+    def test_removed_methods(self, name):
+        for obj in (
+            TensorDict(),
+            lazy_stack([TensorDict()]),
+            NonTensorData("a"),
+            TensorDictParams(TensorDict()),
+        ):
+            with pytest.raises(AttributeError, match=name):
+                getattr(obj, name)
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     @pytest.mark.parametrize("num_threads", [None, 0, 2])
@@ -11106,16 +11081,6 @@ print("done")
             assert td.pin_memory(num_threads=num_threads, inplace=True) is td
             assert td["p"] is persistent
             assert not td["c"].is_pinned()
-
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
-    def test_pin_memory_underscore_pins(self):
-        td = TensorDict(a=torch.ones(3), nested=TensorDict(b=torch.ones(3)))
-        nested = td["nested"]
-        with pytest.warns(DeprecationWarning, match="pin_memory_"):
-            assert td.pin_memory_() is td
-        assert td["nested"] is nested
-        assert td["a"].is_pinned()
-        assert nested["b"].is_pinned()
 
     @pytest.mark.parametrize(
         "device",
@@ -20895,50 +20860,42 @@ print("done")
         t.update({"a": {"d": [[[1]] * 3] * 2}})
 
     @pytest.mark.parametrize("lazy", [False, True])
-    def test_update_ignore_lock_deprecated(self, lazy):
-        # #2260: ignore_lock=True warns once per call, not once per nested
-        # tensordict, and otherwise behaves as before.
+    @pytest.mark.parametrize("ignore_lock", [False, True])
+    def test_update_ignore_lock_raises(self, lazy, ignore_lock):
+        # TensorDict 0.17 removed the argument: update() does not write it as an
+        # entry, which a dictionary still does.
         td = TensorDict({"a": torch.zeros(3), "n": {"b": {"c": torch.zeros(3)}}}, [3])
         if lazy:
             td = LazyStackedTensorDict(*td.unbind(0))
+        expected = td.clone()
         source = TensorDict({"a": torch.ones(3), "n": {"b": {"c": torch.ones(3)}}}, [3])
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^update\(ignore_lock=True\) is deprecated and will be removed in "
-            r"TensorDict 0\.17\. Use 'with td\.unlock_\(\): td\.update\(\.\.\.\)' instead\.$",
-        ) as record:
-            assert td.update(source, ignore_lock=True) is td
-        assert len(record) == 1
-        assert record[0].filename == __file__
-        assert (td == source).all()
-
-        # On a locked tensordict, the call still raises for a new entry
-        td.lock_()
-        with (
-            pytest.warns(DeprecationWarning, match=r"ignore_lock=True") as record,
-            pytest.raises(RuntimeError, match="Cannot modify locked TensorDict"),
-        ):
-            td.update({"d": torch.ones(3)}, ignore_lock=True)
-        assert len(record) == 1
-        with pytest.warns(DeprecationWarning, match=r"ignore_lock=True") as record:
-            td.update(source.zero_(), inplace=True, ignore_lock=True)
-        assert len(record) == 1
-        assert (td == 0).all()
-
-    @pytest.mark.parametrize("lazy", [False, True])
-    @pytest.mark.parametrize("ignore_lock", [None, False])
-    def test_update_ignore_lock_not_deprecated(self, lazy, ignore_lock):
-        td = TensorDict({"a": torch.zeros(3), "n": {"b": {"c": torch.zeros(3)}}}, [3])
-        if lazy:
-            td = LazyStackedTensorDict(*td.unbind(0))
-        source = TensorDict({"a": torch.ones(3), "n": {"b": {"c": torch.ones(3)}}}, [3])
-        kwargs = {} if ignore_lock is None else {"ignore_lock": ignore_lock}
+        for lock in (False, True):
+            if lock:
+                td.lock_()
+            for args, kwargs in (
+                ((source,), {}),
+                ((source,), {"inplace": True}),
+                (({"a": torch.ones(3)},), {"clone": True}),
+                ((), {"a": torch.ones(3)}),
+                ((), {}),
+            ):
+                with pytest.raises(
+                    TypeError, match="unexpected keyword argument 'ignore_lock'"
+                ):
+                    td.update(*args, **kwargs, ignore_lock=ignore_lock)
+                assert set(td.keys()) == {"a", "n"} and (td == expected).all()
+        td.unlock_()
+        # without the argument, update works as before, locked too
         with warnings.catch_warnings():
             warnings.simplefilter("error", DeprecationWarning)
-            td.update(source, **kwargs)
+            td.update(source)
             td.lock_()
-            td.update(source.zero_(), inplace=True, **kwargs)
+            td.update(source.zero_(), inplace=True)
         assert (td == 0).all()
+        td.unlock_()
+        td.update({"ignore_lock": torch.ones(3)})
+        assert (td["ignore_lock"] == 1).all()
+        assert "ignore_lock" in TensorDict(ignore_lock=torch.ones(3)).keys()
 
     @pytest.mark.parametrize("method", ["set", "update", "update_td", "update_kwargs"])
     @pytest.mark.parametrize("nested", [False, True])
@@ -21267,12 +21224,6 @@ print("done")
         ),
         "update_batch_size": lambda td, t: td.update(
             TensorDict(a=t(2, 4), batch_size=[2]), update_batch_size=True
-        ),
-        "ignore_lock": lambda td, t: td.update(
-            {"a": t(*td["a"].shape)}, ignore_lock=True
-        ),
-        "ignore_lock, inplace": lambda td, t: td.update(
-            {"a": t(*td["a"].shape)}, inplace=True, ignore_lock=True
         ),
         "is_leaf": lambda td, t: td.update(
             {"n": {"y": t(*td.batch_size)}}, is_leaf=lambda cls: True
@@ -22032,41 +21983,34 @@ print("done")
 
     def test_sub_td_update_at_arguments(self):
         # _SubTensorDict.update_at_ and update_ take the arguments of
-        # TensorDictBase, and still discard_idx_attr and input_dict
+        # TensorDictBase, and no longer discard_idx_attr and input_dict
         source = TensorDict(a=torch.zeros(2, 3), batch_size=[2, 3])
         sub = source._get_sub_tensordict(0)
         assert sub.update_at_({"a": torch.ones(())}, 0, True) is sub
         assert sub.update_at_({"a": torch.ones(())}, 0, clone=True) is sub
         assert source["a"][0, 0] == 1 and source["a"][0, 1] == 0
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"discard_idx_attr=.*removed in TensorDict 0\.17.*get_parent_tensordict",
-        ) as record:
-            assert (
-                sub.update_at_({"a": torch.ones(())}, 1, discard_idx_attr=True) is sub
-            )
-        assert record[0].filename == __file__
-        assert (source["a"][1] == 1).all()
-        with pytest.warns(DeprecationWarning, match="discard_idx_attr"):
-            sub.update_at_({"a": torch.ones(())}, 0, discard_idx_attr=False)
-        assert source["a"][0, 0] == 1 and source["a"][0, 1] == 0
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"update_at_\(input_dict=.*0\.17.*update_at_\(input_dict_or_td=",
-        ) as record:
-            sub.update_at_(input_dict={"a": torch.ones(())}, idx=0)
-        assert record[0].filename == __file__
+        for kwargs in (
+            {"idx": 1, "discard_idx_attr": True},
+            {"idx": 1, "discard_idx_attr": False},
+            {"index": 1},
+        ):
+            with pytest.raises(TypeError, match="unexpected keyword argument"):
+                sub.update_at_({"a": torch.ones(())}, **kwargs)
+        with pytest.raises(TypeError, match="input_dict"):
+            sub.update_at_(input_dict={"a": torch.ones(())}, idx=1)
+        assert source["a"].sum() == 1
         assert sub.update_at_({"a": torch.zeros(())}, 0, keys_to_update=[]) is sub
         assert source["a"][0, 0] == 1
         with pytest.raises(TypeError, match="Expected value"):
             sub.update_at_({"a": "text"}, 0)
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"update_\(input_dict=.*0\.17.*update_\(input_dict_or_td=",
-        ) as record:
-            assert sub.update_(input_dict={"a": torch.full((3,), 2.0)}) is sub
-        assert record[0].filename == __file__
-        assert (source["a"][0] == 2).all()
+        # raises, also where update_ skips a key that is missing
+        for kwargs in ({}, {"a": torch.full((3,), 2.0)}):
+            with pytest.raises(TypeError, match="argument 'input_dict'"):
+                sub.update_(input_dict={"a": torch.full((3,), 2.0)}, **kwargs)
+        assert source["a"].sum() == 1
+        # an entry of that name is written
+        td = TensorDict(input_dict=torch.zeros(3))
+        assert (td.update_(input_dict=torch.ones(3))["input_dict"] == 1).all()
         assert sub.update_(a=torch.full((3,), 3.0)) is sub
         assert (source["a"][0] == 3).all()
         assert sub.update_({"a": torch.full((3,), 4.0)}, a=torch.full((3,), 5.0)) is sub
@@ -22086,15 +22030,10 @@ print("done")
             assert sub.update_at_({"a": torch.ones(())}, np.array([0, 1])) is sub
             assert sub.update_at_({"a": torch.ones(())}, np.int64(2)) is sub
         assert (source["a"][0] == 1).all()
-        # discard_idx_attr writes leaf by leaf, so a lazy source broadcasts
         lazy = lazy_stack(
             [TensorDict(a=torch.zeros(3, 2), batch_size=[3]) for _ in range(2)], 1
         )
-        sub = lazy._get_sub_tensordict((slice(None), 0))
-        with pytest.warns(DeprecationWarning, match="discard_idx_attr"):
-            sub.update_at_({"a": torch.tensor(4.0)}, 0, discard_idx_attr=True)
-        assert (lazy["a"][0] == 4).all() and (lazy["a"][1:] == 0).all()
-        # only a _SubTensorDict takes discard_idx_attr
+        # nor do the other containers take discard_idx_attr
         for td in (source, lazy, source.permute(1, 0)):
             with pytest.raises(TypeError, match="discard_idx_attr"):
                 td.update_at_({"a": torch.ones(())}, 0, discard_idx_attr=True)

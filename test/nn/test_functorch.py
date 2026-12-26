@@ -874,15 +874,10 @@ class TestPyTreeNamespace:
     def test_leaked_name_not_in_namespace(self, name):
         assert name not in vars(tensordict)
 
-    @pytest.mark.parametrize("name", _LEAKED_PYTREE_NAMES)
-    def test_leaked_name_is_deprecated(self, name):
-        with pytest.warns(
-            DeprecationWarning,
-            match=f"tensordict.{name} is deprecated and will be removed in TensorDict 0.17",
-        ) as record:
-            obj = getattr(tensordict, name)
-        assert obj is getattr(tensordict._pytree, name)
-        assert record[0].filename == __file__
+    @pytest.mark.parametrize("name", [*_LEAKED_PYTREE_NAMES, "is_batchedtensor"])
+    def test_leaked_name_is_removed(self, name):
+        with pytest.raises(AttributeError, match=f"has no attribute '{name}'"):
+            getattr(tensordict, name)
 
     def test_unknown_attribute_raises(self):
         with pytest.raises(
@@ -901,28 +896,6 @@ class TestPyTreeNamespace:
             ],
             check=True,
         )
-
-
-def test_is_batchedtensor_is_deprecated():
-    assert "is_batchedtensor" not in vars(tensordict)
-    assert "is_batchedtensor" not in tensordict.__all__
-    with pytest.warns(
-        DeprecationWarning,
-        match=r"^tensordict\.is_batchedtensor is deprecated and will be removed in "
-        r"TensorDict 0\.17\. Use torch\._C\._functorch\.is_batchedtensor instead\.$",
-    ) as record:
-        from tensordict import is_batchedtensor
-    assert record[0].filename == __file__
-    assert is_batchedtensor is torch._C._functorch.is_batchedtensor
-    assert not is_batchedtensor(torch.zeros(3))
-    seen = []
-
-    def func(x):
-        seen.append(is_batchedtensor(x))
-        return x
-
-    vmap(func)(torch.zeros(2, 3))
-    assert seen == [True]
 
 
 if __name__ == "__main__":

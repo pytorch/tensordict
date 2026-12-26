@@ -4120,6 +4120,32 @@ def test_update_without_values_for_nested_file(tmp_path, closed, deep):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("row_files", [False, True])
+def test_update_nested_file_from_some_rows(tmp_path, row_files):
+    # #4198: the file did not get "a", which only one row has
+    data = TensorDict(a=torch.zeros(2), b=torch.zeros(2, 2), batch_size=[2])
+    td = TensorDict(
+        n=PersistentTensorDict.from_dict(data, filename=tmp_path / "n.h5"),
+        x=torch.zeros(2),
+        batch_size=[2],
+    )
+    rows = [
+        TensorDict(a=torch.tensor(1.0), b=torch.ones(2)),
+        TensorDict(b=torch.full((2,), 2.0)),
+    ]
+    if row_files:
+        rows = [
+            PersistentTensorDict.from_dict(row, filename=tmp_path / f"{i}.h5")
+            for i, row in enumerate(rows)
+        ]
+    source = TensorDict(n=lazy_stack(rows), x=torch.ones(2), batch_size=[2])
+    assert td.update_(source) is td
+    assert td["n", "a"].tolist() == [1, 0]
+    assert td["n", "b"].tolist() == [[1, 1], [2, 2]]
+    assert td["x"].tolist() == [1, 1]
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 @pytest.mark.parametrize("method", ["update_", "copy_"])
 @pytest.mark.parametrize("dim", [0, 1])
 @pytest.mark.parametrize("values", ["all", "one member", "none"])
@@ -5686,18 +5712,13 @@ def test_fill_write_blocks(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
-def test_kwargs_is_deprecated(tmpdir):
+def test_dataset_kwargs(tmpdir):
     filename = Path(tmpdir) / "file.h5"
     td = PersistentTensorDict(
         filename=filename, batch_size=[3], mode="w", compression="gzip"
     )
-    with pytest.warns(
-        DeprecationWarning,
-        match=r"^PersistentTensorDict\.kwargs is deprecated and will be removed in "
-        r"TensorDict 0\.17\.$",
-    ) as record:
-        assert td.kwargs == {"compression": "gzip"}
-    assert record[0].filename == __file__
+    assert not hasattr(td, "kwargs")
+    assert td._dataset_kwargs == {"compression": "gzip"}
     td["a"] = torch.zeros(3)
     td["b", "c"] = torch.zeros(3, 2)
     assert td.file["b/c"].compression == "gzip"
