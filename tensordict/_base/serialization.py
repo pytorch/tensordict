@@ -41,6 +41,7 @@ from tensordict._nestedkey import NestedKey
 from tensordict._td_memmap import (
     _class_id,
     _complete_save,
+    _finish_threaded_save,
     _LOAD_COMPLETED_SAVE,
     _memmap_top_level,
 )
@@ -2084,11 +2085,7 @@ class _Serialization:
                 concurrent.futures.wait(futures)
                 raise
             if not return_early:
-                concurrent.futures.wait(futures)
-                # re-raise the first error of the workers
-                for future in futures:
-                    future.result()
-                _complete_save(save)
+                _finish_threaded_save(save, futures)
                 return result
             future = TensorDictFuture(futures, result)
             future._on_result = lambda: _complete_save(save)
@@ -2444,11 +2441,7 @@ class _Serialization:
                 concurrent.futures.wait(futures)
                 raise
             if not return_early:
-                concurrent.futures.wait(futures)
-                # re-raise the first error of the workers
-                for future in futures:
-                    future.result()
-                _complete_save(save)
+                _finish_threaded_save(save, futures)
                 return result
             future = TensorDictFuture(futures, result)
             future._on_result = lambda: _complete_save(save)
@@ -2614,6 +2607,7 @@ class _Serialization:
                 result, save = _memmap_top_level(
                     input,
                     prefix,
+                    return_early=return_early,
                     copy_existing=copy_existing,
                     executor=executor,
                     futures=futures,
@@ -2630,11 +2624,7 @@ class _Serialization:
                 concurrent.futures.wait(futures)
                 raise
             if not return_early:
-                concurrent.futures.wait(futures)
-                # re-raise the first error of the workers
-                for future in futures:
-                    future.result()
-                _complete_save(save)
+                _finish_threaded_save(save, futures)
                 return result
             future = TensorDictFuture(futures, result)
             future._on_result = lambda: _complete_save(save)

@@ -4,6 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 import argparse
 import concurrent.futures
+import contextlib
 import gc
 import io
 import itertools
@@ -11,7 +12,9 @@ import json
 import os
 import pickle
 import stat
+import subprocess
 import sys
+import threading
 import time
 import warnings
 import weakref
@@ -25,6 +28,9 @@ import pytest
 import torch
 from _utils_internal import get_available_devices, LockContention
 from tensordict import (
+    _td as td_module,
+    _td_memmap as td_memmap,
+    _utils_key_json as td_key_json,
     lazy_stack,
     LazyStackedTensorDict,
     NonTensorData,
@@ -36,6 +42,7 @@ from tensordict import (
 from tensordict._base import serialization as td_serialization
 from tensordict.memmap import _is_writable, MemoryMappedTensor
 from tensordict.nn import TensorDictParams
+from tensordict.utils import _get_shared_executor
 from torch import multiprocessing as mp
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
@@ -3417,6 +3424,338 @@ class TestLoadMemmapInplaceStack:
         assert [x["a"].tolist() for x in td["n"].tensordicts] == [
             [1.0] * n for n in sizes
         ]
+
+
+@tensorclass
+class _TC4171:
+    a: torch.Tensor
+    info: list
+
+
+class _State4171(TypedTensorDict):
+    a: torch.Tensor
+    b: torch.Tensor
+
+
+class TestThreadedSaveError:
+    """#4171: a save with num_threads that failed or was killed loaded without the data that it had not written."""
+
+    # The file that cannot be written, for each top-level kind
+    FILES = {
+        "dense": "b.memmap",
+        "nested": "n/b.memmap",
+        "nested lazy": "n/1/b.memmap",
+        "tensorclass": "_tensordict/a.memmap",
+        "tensorclass field": "other.pickle",
+        "typed": "b.memmap",
+        "params": "b.memmap",
+    }
+
+    @staticmethod
+    def _td(kind):
+        td = TensorDict(a=torch.ones(2, 3), b=torch.ones(2), batch_size=[2])
+        if kind == "nested":
+            return TensorDict(n=td, c=torch.ones(3))
+        if kind == "nested lazy":
+            return TensorDict(n=LazyStackedTensorDict(td, td.clone()), c=torch.ones(3))
+        if kind.startswith("tensorclass"):
+            return _TC4171(a=torch.ones(3), info={1})
+        if kind == "typed":
+            return _State4171(a=td["a"], b=td["b"], batch_size=[2])
+        if kind == "params":
+            return TensorDictParams(td)
+        return td
+
+    @pytest.mark.parametrize("method", ["memmap", "memmap_", "memmap_like"])
+    @pytest.mark.parametrize("kind", list(FILES))
+    def test_new_directory(self, tmp_path, kind, method):
+        td = self._td(kind)
+        # a directory in the place of the file makes the write fail
+        blocker = tmp_path / self.FILES[kind]
+        blocker.mkdir(parents=True)
+        with pytest.raises((OSError, RuntimeError)):
+            getattr(td, method)(tmp_path, num_threads=2)
+        blocker.rmdir()
+        with pytest.raises(FileNotFoundError):
+            TensorDict.load_memmap(tmp_path, allow_pickle=True)
+        if method == "memmap":
+            # the next save into the directory works
+            td.memmap(tmp_path, num_threads=2)
+            assert (TensorDict.load_memmap(tmp_path, allow_pickle=True) == td).all()
+
+    @pytest.mark.parametrize("method", ["memmap", "memmap_like"])
+    def test_load_in_post_init(self, tmp_path, method):
+        # the save builds its result after the threads have written the tensors
+        loaded = []
+
+        @tensorclass
+        class Data:
+            a: torch.Tensor
+            f: Any = None
+
+            def __post_init__(self):
+                if self.is_memmap():
+                    path = self._tensordict.saved_path
+                    loaded.append(TensorDict.load_memmap(path)["a"].shape)
+
+        data = Data(a=torch.ones(3), batch_size=[])
+        getattr(data, method)(tmp_path / "new", num_threads=2)
+        assert loaded == [(3,)]
+        # the error of the save comes first, not that of a load without its files
+        data.f = lambda: None
+        with pytest.raises(Exception, match="Can't .* local object"):
+            getattr(data, method)(tmp_path / "fails", num_threads=2)
+        assert loaded == [(3,)]
+
+    def test_new_root_over_older_nested_save(self, tmp_path):
+        TensorDict(a=torch.zeros(3)).memmap(tmp_path / "n")
+        (tmp_path / "n" / "b.memmap").mkdir()
+        with pytest.raises((OSError, RuntimeError)):
+            self._td("nested").memmap(tmp_path, num_threads=2)
+        with pytest.raises(FileNotFoundError):
+            TensorDict.load_memmap(tmp_path)
+
+    def test_older_save(self, tmp_path):
+        # Over an older save, meta.json describes the new files, as before: with
+        # the older one, "c" would load with wrong values instead of an error.
+        TensorDict(n=TensorDict(b=torch.zeros(1)), c=torch.zeros(3)).memmap(tmp_path)
+        (tmp_path / "n" / "b.memmap").unlink()
+        (tmp_path / "n" / "b.memmap").mkdir()
+        td = TensorDict(n=TensorDict(b=torch.ones(1)), c=torch.ones(3).double())
+        with pytest.raises((OSError, RuntimeError)):
+            td.memmap(tmp_path, num_threads=2)
+        with pytest.raises((OSError, RuntimeError), match="b.memmap"):
+            TensorDict.load_memmap(tmp_path)
+
+    @pytest.fixture
+    def slow_b(self, monkeypatch):
+        """Events: the file of the tensor "b" exists, and its copy may end."""
+        opened, finish = threading.Event(), threading.Event()
+        populate = td_module._populate_memmap
+
+        def slow(*, key, **kwargs):
+            tensor = populate(key=key, **kwargs)
+            if key == "b":
+                opened.set()
+                assert finish.wait(TIMEOUT)
+            return tensor
+
+        monkeypatch.setattr(td_module, "_populate_memmap", slow)
+        yield opened, finish
+        finish.set()
+
+    def test_tensorclass_without_path_returns_early(self, slow_b):
+        # a save without a path doesn't wait at a tensorclass for the other jobs
+        opened, finish = slow_b
+        td = TensorDict(b=torch.ones(3), tc=_TC4171(a=torch.ones(3), info=[1]))
+        future = td.memmap(num_threads=2, return_early=True)
+        assert not all(job.done() for job in future.futures)
+        finish.set()
+        assert (future.result()["b"] == 1).all()
+
+    @pytest.mark.parametrize("kind", ["nested", "tensorclass"])
+    def test_unfinished_save(self, tmp_path, slow_b, kind):
+        # what a killed save leaves does not load
+        opened, finish = slow_b
+        td = self._td("nested")
+        if kind == "tensorclass":
+            td = _TC4171(a=td, info=[1])
+        thread = threading.Thread(
+            target=td.memmap, args=(tmp_path,), kwargs={"num_threads": 2}
+        )
+        thread.start()
+        assert opened.wait(TIMEOUT)
+        # time for the other thread of the pool to write all that it can
+        thread.join(0.3)
+        assert thread.is_alive()
+        with pytest.raises(FileNotFoundError):
+            TensorDict.load_memmap(tmp_path)
+        finish.set()
+        thread.join(TIMEOUT)
+        assert (TensorDict.load_memmap(tmp_path) == td).all()
+
+    @staticmethod
+    def _assert_completes(path, td):
+        """The threads complete the save at ``path`` after an interrupt."""
+        deadline = time.monotonic() + TIMEOUT
+        while True:
+            # a thread can still have to write other files, or a part of one
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                loaded = TensorDict.load_memmap(path)
+                same_keys = set(loaded.keys(True, True)) == set(td.keys(True, True))
+                if same_keys and (loaded == td).all():
+                    return
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+
+    @staticmethod
+    def _interrupt(monkeypatch, opened, error=KeyboardInterrupt):
+        """Raises ``error`` in the next wait for the threads, once "b" is being written."""
+        real_wait = concurrent.futures.wait
+
+        def interrupt(*args, **kwargs):
+            monkeypatch.setattr(concurrent.futures, "wait", real_wait)
+            assert opened.wait(TIMEOUT)
+            raise error
+
+        monkeypatch.setattr(concurrent.futures, "wait", interrupt)
+
+    @pytest.mark.parametrize("error", [KeyboardInterrupt, TimeoutError])
+    @pytest.mark.parametrize("kind", ["nested", "tensorclass"])
+    def test_interrupted_wait(self, tmp_path, monkeypatch, slow_b, kind, error):
+        # Ctrl+C, or a signal handler that raises, while the call waits
+        opened, finish = slow_b
+        td = self._td("nested")
+        if kind == "tensorclass":
+            td = _TC4171(a=td, info=[1])
+            # memmap() waits for the threads again after an Exception
+            threading.Timer(0.2, finish.set).start()
+        self._interrupt(monkeypatch, opened, error)
+        with pytest.raises(error):
+            td.memmap(tmp_path, num_threads=2)
+        finish.set()
+        self._assert_completes(tmp_path, td)
+
+    def test_interrupted_wait_with_waiting_tensors(self, tmp_path, monkeypatch):
+        # A time limit can kill the program after the signal: the metadata must
+        # not be there before the tensors that the threads have not started.
+        finish, waiting = threading.Event(), threading.Event()
+        waiting.set()
+        executor = _get_shared_executor(2)
+        try:
+            for _ in range(2):
+                executor.submit(finish.wait, TIMEOUT)
+            self._interrupt(monkeypatch, waiting)
+            td = self._td("nested")
+            with pytest.raises(KeyboardInterrupt):
+                td.memmap(tmp_path, num_threads=2)
+            with pytest.raises(FileNotFoundError):
+                TensorDict.load_memmap(tmp_path)
+        finally:
+            finish.set()
+        self._assert_completes(tmp_path, td)
+
+    @pytest.mark.parametrize("num_threads", [0, 4])
+    def test_save_after_interrupted_save(
+        self, tmp_path, monkeypatch, slow_b, num_threads
+    ):
+        # nothing of the interrupted save replaces the metadata of the next one
+        opened, finish = slow_b
+        self._interrupt(monkeypatch, opened)
+        with pytest.raises(KeyboardInterrupt):
+            TensorDict(b=torch.ones(3)).memmap(tmp_path, num_threads=2)
+        # the threads take their tasks in order: once this one has ended, the
+        # metadata of the first save is written
+        executor = _get_shared_executor(2)
+        executor.submit(int).result()
+        td = TensorDict(a=torch.full((3,), 2), c=torch.ones(3))
+        td.memmap(tmp_path, num_threads=num_threads)
+        finish.set()
+        # these end after the first save
+        tasks = [executor.submit(time.sleep, 0.05) for _ in range(4)]
+        concurrent.futures.wait(tasks)
+        loaded = TensorDict.load_memmap(tmp_path)
+        assert loaded.keys() == td.keys()
+        assert (loaded == td).all()
+
+    @pytest.mark.parametrize("error", [KeyboardInterrupt, OSError])
+    def test_metadata_error(self, tmp_path, monkeypatch, error):
+        # an interrupt, and an error that stays, in the write of the last file
+        td = self._td("nested")
+        save_metadata, calls = td_memmap._save_metadata, []
+
+        def fail(*args, **kwargs):
+            calls.append(args)
+            if error is OSError or len(calls) == 1:
+                (tmp_path / "meta.json").write_text("{")
+                raise error("no write")
+            save_metadata(*args, **kwargs)
+
+        monkeypatch.setattr(td_memmap, "_save_metadata", fail)
+        with pytest.raises(error, match="no write"):
+            td.memmap(tmp_path, num_threads=2)
+        if error is OSError:
+            with pytest.raises(json.JSONDecodeError):
+                TensorDict.load_memmap(tmp_path)
+        else:
+            self._assert_completes(tmp_path, td)
+
+    @pytest.mark.parametrize("kind", ["nested", "tensorclass"])
+    def test_change_directory(self, tmp_path, monkeypatch, kind):
+        # another thread can change the working directory during the call
+        real_wait = concurrent.futures.wait
+
+        def wait(*args, **kwargs):
+            done = real_wait(*args, **kwargs)
+            monkeypatch.chdir(tmp_path / "other")
+            return done
+
+        (tmp_path / "other").mkdir()
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(concurrent.futures, "wait", wait)
+        td = self._td(kind)
+        td.memmap("td", num_threads=2)
+        loaded = TensorDict.load_memmap(tmp_path / "td", allow_pickle=True)
+        assert type(loaded) is type(td)
+        assert loaded.keys() == td.keys()
+
+    @pytest.mark.parametrize(
+        "before", [None, b"x", b"x" * 10**5], ids=["new", "shorter", "longer"]
+    )
+    def test_metadata_in_place(self, tmp_path, monkeypatch, before):
+        # Another process that saves the same data can be reading the file: it
+        # is written over, and not emptied first.
+        td = self._td("nested").memmap(tmp_path / "expected")
+        path = tmp_path / "td" / "meta.json"
+        seen = []
+
+        def json_dumps(*args, **kwargs):
+            seen.append(path.read_bytes() if path.exists() else None)
+            return real_dumps(*args, **kwargs)
+
+        path.parent.mkdir()
+        if before is not None:
+            path.write_bytes(before)
+        real_dumps = td_key_json.json_dumps
+        monkeypatch.setattr(td_key_json, "json_dumps", json_dumps)
+        metadata = json.loads((tmp_path / "expected" / "meta.json").read_bytes())
+        td_memmap._save_metadata(td, path.parent, metadata, in_place=True)
+        assert seen == [before or b""]
+        assert path.read_bytes() == (tmp_path / "expected" / "meta.json").read_bytes()
+
+    def test_daemon_thread(self, tmp_path):
+        # Python ends a daemon thread at the end of a program, but not the pool
+        code = """if True:
+            import concurrent.futures, sys, threading, time
+            import torch
+            from tensordict import _td, TensorDict
+
+            populate, wait = _td._populate_memmap, concurrent.futures.wait
+            waiting = threading.Event()
+
+            def slow(**kwargs):
+                time.sleep(0.5)
+                return populate(**kwargs)
+
+            def signal_wait(futures):
+                waiting.set()
+                return wait(futures)
+
+            _td._populate_memmap = slow
+            concurrent.futures.wait = signal_wait
+            td = TensorDict(a=torch.ones(3), b=torch.ones(3))
+            kwargs = {"num_threads": 2}
+            threading.Thread(
+                target=td.memmap, args=sys.argv[1:], kwargs=kwargs, daemon=True
+            ).start()
+            waiting.wait()
+        """
+        path = str(tmp_path / "td")
+        # no check of the exit code: the end of a program with a daemon thread in
+        # torch can abort, after the threads of the pool are done
+        subprocess.run([sys.executable, "-c", code, path], timeout=TIMEOUT)
+        loaded = TensorDict.load_memmap(path)
+        assert (loaded == TensorDict(a=torch.ones(3), b=torch.ones(3))).all()
 
 
 if __name__ == "__main__":

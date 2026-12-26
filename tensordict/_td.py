@@ -2604,7 +2604,15 @@ class TensorDict(TensorDictBase):
                     metadata=metadata,
                 )
             else:
-                futures.append(executor.submit(_save_metadata, dest, prefix, metadata))
+                save = _TOP_LEVEL_SAVE.get()
+                if save is not None and save.new_folder == prefix:
+                    # absolute: the working directory can change until then
+                    save.last_metadata = dest, prefix.absolute(), metadata
+                    future = executor.submit(save.write_if_interrupted, futures)
+                    save.last_job = future
+                else:
+                    future = executor.submit(_save_metadata, dest, prefix, metadata)
+                futures.append(future)
         if executor is not None and not inplace:
             save = _TOP_LEVEL_SAVE.get()
             if save is not None:
