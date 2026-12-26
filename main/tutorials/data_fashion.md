@@ -66,30 +66,28 @@ test_data = datasets.FashionMNIST(
 
 ```
 0%| | 0.00/26.4M [00:00<?, ?B/s]
- 0%| | 65.5k/26.4M [00:00<01:16, 343kB/s]
- 1%| | 164k/26.4M [00:00<00:59, 443kB/s]
- 1%| | 328k/26.4M [00:00<00:41, 631kB/s]
- 3%|▎ | 885k/26.4M [00:00<00:16, 1.53MB/s]
- 12%|█▏ | 3.15M/26.4M [00:00<00:04, 5.23MB/s]
- 27%|██▋ | 7.24M/26.4M [00:01<00:01, 12.8MB/s]
- 43%|████▎ | 11.4M/26.4M [00:01<00:00, 19.4MB/s]
- 59%|█████▉ | 15.6M/26.4M [00:01<00:00, 25.1MB/s]
- 74%|███████▍ | 19.6M/26.4M [00:01<00:00, 28.3MB/s]
- 90%|█████████ | 23.8M/26.4M [00:01<00:00, 28.5MB/s]
-100%|██████████| 26.4M/26.4M [00:01<00:00, 17.0MB/s]
+ 0%| | 65.5k/26.4M [00:00<01:14, 354kB/s]
+ 1%| | 229k/26.4M [00:00<00:39, 666kB/s]
+ 3%|▎ | 918k/26.4M [00:00<00:12, 2.06MB/s]
+ 14%|█▍ | 3.67M/26.4M [00:00<00:03, 7.10MB/s]
+ 33%|███▎ | 8.78M/26.4M [00:00<00:01, 17.4MB/s]
+ 54%|█████▍ | 14.3M/26.4M [00:00<00:00, 24.7MB/s]
+ 70%|██████▉ | 18.4M/26.4M [00:01<00:00, 27.5MB/s]
+ 85%|████████▌ | 22.5M/26.4M [00:01<00:00, 29.0MB/s]
+100%|██████████| 26.4M/26.4M [00:01<00:00, 21.1MB/s]
 
  0%| | 0.00/29.5k [00:00<?, ?B/s]
 100%|██████████| 29.5k/29.5k [00:00<00:00, 317kB/s]
 
  0%| | 0.00/4.42M [00:00<?, ?B/s]
- 1%|▏ | 65.5k/4.42M [00:00<00:12, 342kB/s]
- 4%|▍ | 197k/4.42M [00:00<00:07, 542kB/s]
- 15%|█▍ | 655k/4.42M [00:00<00:02, 1.38MB/s]
- 55%|█████▍ | 2.42M/4.42M [00:00<00:00, 4.47MB/s]
-100%|██████████| 4.42M/4.42M [00:00<00:00, 5.72MB/s]
+ 1%|▏ | 65.5k/4.42M [00:00<00:12, 352kB/s]
+ 5%|▌ | 229k/4.42M [00:00<00:06, 662kB/s]
+ 21%|██ | 918k/4.42M [00:00<00:01, 2.04MB/s]
+ 83%|████████▎ | 3.67M/4.42M [00:00<00:00, 7.06MB/s]
+100%|██████████| 4.42M/4.42M [00:00<00:00, 5.90MB/s]
 
  0%| | 0.00/5.15k [00:00<?, ?B/s]
-100%|██████████| 5.15k/5.15k [00:00<00:00, 56.1MB/s]
+100%|██████████| 5.15k/5.15k [00:00<00:00, 46.0MB/s]
 ```
 
 Create two tensordicts, one for the training data and one for the test
@@ -197,7 +195,7 @@ print(f"TensorDict DataLoader: {time_one_pass(train_dataloader_td):.2f} s")
 ```
 
 ```
-torchvision DataLoader: 1.92 s
+torchvision DataLoader: 1.99 s
 TensorDict DataLoader: 0.06 s
 ```
 
@@ -360,7 +358,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-TensorDict training done! time: 1.6531 s
+TensorDict training done! time: 1.6049 s
 Epoch 1
 -------------------------
 loss: 2.305311 [ 0/60000]
@@ -370,7 +368,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-Training done! time: 3.8622 s
+Training done! time: 3.9090 s
 ```
 
 ## Conclusion
@@ -399,7 +397,7 @@ transforms to whole batches, for a larger image dataset.
 - [Save and load tensordicts](../saving.html#saving) explains how to save the memory-mapped tensordict to disk
 and load it again.
 
-**Total running time of the script:** (0 minutes 14.358 seconds)
+**Total running time of the script:** (0 minutes 14.139 seconds)
 
 [`Download Jupyter notebook: data_fashion.ipynb`](../_downloads/e330622d5b746a093c669dc804b45baf/data_fashion.ipynb)
 
