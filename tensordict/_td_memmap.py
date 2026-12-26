@@ -267,7 +267,7 @@ def _memmap_top_level(td, prefix, *, return_early: bool = False, **kwargs):
     blocking = not (return_early or threading.current_thread().daemon)
     if save is not None and blocking and None not in (prefix, kwargs.get("executor")):
         folder = _tensordict_folder(td, prefix)
-        if not os.path.lexists(folder / "meta.json"):
+        if not os.path.lexists(os.path.join(folder, "meta.json")):
             save.new_folder = folder
     token = _TOP_LEVEL_SAVE.set(save)
     try:
