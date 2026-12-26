@@ -8997,6 +8997,40 @@ class TestClassRegistration:
 
 
 class TestMemmap:
+    @pytest.mark.parametrize("method", ["memmap_", "memmap", "save"])
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("reload", [False, True])
+    def test_memmap_without_path(self, tmp_path, method, num_threads, reload):
+        # #4174: saved_path points to the tensors, one level below the
+        # directory that holds the tensorclass metadata.
+        @tensorclass
+        class Data4174:
+            x: torch.Tensor
+            label: str
+
+        obj = Data4174(torch.ones(2), "a", batch_size=[2]).memmap(tmp_path)
+        if reload:
+            obj = Data4174.load_memmap(tmp_path)
+        result = getattr(obj, method)(num_threads=num_threads)
+        assert result.saved_path == tmp_path / "_tensordict"
+        assert not (result.saved_path / "_tensordict").exists()
+        assert result.memmap_refresh_() is result
+        loaded = Data4174.load_memmap(tmp_path)
+        assert loaded.x.tolist() == [1, 1]
+        assert loaded.label == "a"
+
+    def test_memmap_without_path_nested(self, tmp_path):
+        class Nested4174(TensorClass):
+            x: torch.Tensor
+
+        td = TensorDict(n=Nested4174(x=torch.ones(2))).memmap(tmp_path)
+        obj = td["n"]
+        obj.unlock_()
+        obj.x = torch.zeros(2)
+        obj.memmap_()
+        assert obj.saved_path == tmp_path / "n" / "_tensordict"
+        assert TensorDict.load_memmap(tmp_path)["n"].x.tolist() == [0, 0]
+
     def test_empty_tensor_roundtrip(self, tmp_path):
         @tensorclass
         class MyClass:

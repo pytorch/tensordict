@@ -2756,13 +2756,14 @@ class TestFailedSaveKeepsOlderSave:
 
     @pytest.mark.parametrize("num_threads", [0, 2])
     @pytest.mark.parametrize("method", ["memmap_", "memmap", "save"])
-    def test_tensorclass_without_path(self, tmp_path, method, num_threads):
-        # #4174: the call raises, and the save still loads
+    def test_tensorclass_explicit_inner_path(self, tmp_path, method, num_threads):
+        # #4174: explicitly saving to the inner TensorDict directory still
+        # raises and leaves the original save intact.
         self._td("tensorclass", 1.0).memmap(tmp_path)
         before = self._files(tmp_path)
         tc = _TC4183.load_memmap(tmp_path)
         with pytest.raises(RuntimeError, match="already has a file associated"):
-            getattr(tc, method)(num_threads=num_threads)
+            getattr(tc, method)(tmp_path / "_tensordict", num_threads=num_threads)
         assert self._files(tmp_path) == before
         assert tc.memmap_(tmp_path) is tc
         assert self._files(tmp_path) == before
