@@ -6045,10 +6045,14 @@ class LazyStackedTensorDict(TensorDictBase):
         else:
             plans = [None] * len(pieces)
         dests, sources, ends = [], [], []
+        # update_ on another route, and the finish of a plan, can write the
+        # rows that only some rows of the source have (#4198)
+        writes_rows = None in plans
         for plan in plans:
             if plan is not None:
                 dests += plan[0]
                 sources += plan[1]
+                writes_rows = writes_rows or plan[2] is not None
             ends.append(len(dests))
         # a copy into the first member, unless it is a lazy stack, raises
         # before the other members are written: their pairs are checked first
@@ -6062,9 +6066,13 @@ class LazyStackedTensorDict(TensorDictBase):
         _raise_if_update_fails(
             self.tensordicts, pieces, plans, dests, sources, ends, non_blocking, start
         )
-        # a skipped row of a member is only written where no leaf of any
-        # member holds its memory (#4198)
-        outer = is_compiling() or getattr(_UPDATE_ROOT, "td", None) is not None
+        # such a row is only written where no leaf of any member holds its
+        # memory
+        outer = (
+            not writes_rows
+            or is_compiling()
+            or getattr(_UPDATE_ROOT, "td", None) is not None
+        )
         if not outer:
             _UPDATE_ROOT.td = self
         try:
