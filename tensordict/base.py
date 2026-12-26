@@ -3935,8 +3935,9 @@ def _skipped_rows(
     return result
 
 
-# Set to the lazy stack that update_() writes, while it writes its members:
-# their skipped rows are checked against the leaves of all members (#4198).
+# The lazy stacks that update_() writes, while it writes their members, as
+# [stack, spans] pairs, outermost first: the skipped rows of a member are
+# checked against the leaves of all members of each (#4198).
 _UPDATE_ROOT = local()
 
 
@@ -3966,19 +3967,16 @@ def _write_skipped_rows(new_rows: list, leaves: list, non_blocking: bool) -> lis
 
     Two entries of a tensordict can share their memory: a row that the one
     read of the source skipped is only written into a leaf whose memory no
-    other leaf of ``leaves``, nor of the lazy stack in ``_UPDATE_ROOT``,
+    other leaf of ``leaves``, nor of the lazy stacks in ``_UPDATE_ROOT``,
     holds. Where a leaf has no storage to compare, no row is written (#4198).
     """
     try:
         shared = _shared_spans(leaves)
-        if getattr(_UPDATE_ROOT, "td", None) is not None:
+        for root in getattr(_UPDATE_ROOT, "roots", ()):
             # computed once for all members
-            root = getattr(_UPDATE_ROOT, "shared", None)
-            if root is None:
-                root = _UPDATE_ROOT.shared = _shared_spans(
-                    _UPDATE_ROOT.td._items_list(True, True)[1]
-                )
-            shared |= root
+            if root[1] is None:
+                root[1] = _shared_spans(root[0]._items_list(True, True)[1])
+            shared |= root[1]
         new_rows = [row for row in new_rows if _memory_span(row[1]) not in shared]
     except Exception:
         return []

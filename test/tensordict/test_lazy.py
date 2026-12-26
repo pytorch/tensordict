@@ -11799,6 +11799,43 @@ class TestLazyStackedTensorDict:
         assert results == [[2.0, 5.0]]
         assert td["q", "a"].tolist() == [[0.0, 3.0], [0.0, 3.0]]
 
+    def test_update__entry_of_some_rows_shares_memory_two_stacks(self):
+        # #4198: a member on another route whose update_ updates another lazy
+        # stack, whose members share a tensor, keeps the values of that stack
+        def source(k):
+            rows = [
+                TensorDict(b=torch.tensor(1.0 + k)),
+                TensorDict(a=torch.tensor(3.0 + k), b=torch.tensor(4.0 + k)),
+            ]
+            return TensorDict(x=torch.ones(2), q=lazy_stack(rows), batch_size=[2])
+
+        def member(cls=TensorDict, a=None, b=None):
+            q = TensorDict(
+                a=torch.zeros(2) if a is None else a,
+                b=torch.zeros(2) if b is None else b,
+                batch_size=[2],
+            )
+            return cls(x=torch.zeros(2), q=q, batch_size=[2])
+
+        results = []
+
+        def update_other():
+            t = torch.full((2,), -8.0)
+            other = lazy_stack([member(a=t), member(b=t)])
+            other.update_(lazy_stack([source(0), source(10)]))
+            return t.tolist()
+
+        class Updates(TensorDict):
+            def update_(self, *args, **kwargs):
+                result = super().update_(*args, **kwargs)
+                results.append(update_other())
+                return result
+
+        td = lazy_stack([member(), member(Updates)])
+        td.update_(lazy_stack([source(0), source(20)]))
+        assert results == [[11.0, 14.0]]
+        assert td["q", "a"].tolist() == [[0.0, 3.0], [0.0, 23.0]]
+
     def test_update__entry_of_some_rows_fake(self):
         # #4198: under FakeTensorMode the row is skipped, as on main, without a
         # read of the storage of a fake tensor, whose data pointer warns

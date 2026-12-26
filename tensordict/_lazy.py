@@ -6067,14 +6067,14 @@ class LazyStackedTensorDict(TensorDictBase):
             self.tensordicts, pieces, plans, dests, sources, ends, non_blocking, start
         )
         # such a row is only written where no leaf of any member holds its
-        # memory
-        outer = (
-            not writes_rows
-            or is_compiling()
-            or getattr(_UPDATE_ROOT, "td", None) is not None
-        )
-        if not outer:
-            _UPDATE_ROOT.td = self
+        # memory, of self or of a lazy stack whose update_ reached self
+        roots = None
+        if writes_rows and not is_compiling():
+            roots = getattr(_UPDATE_ROOT, "roots", ())
+            if any(root[0] is self for root in roots):
+                roots = None
+            else:
+                _UPDATE_ROOT.roots = (*roots, [self, None])
         try:
             # the members on other routes are written first: one that raises
             # leaves the planned members unchanged
@@ -6109,8 +6109,8 @@ class LazyStackedTensorDict(TensorDictBase):
                 if plan is not None and plan[2] is not None:
                     plan[2]()
         finally:
-            if not outer:
-                _UPDATE_ROOT.td = _UPDATE_ROOT.shared = None
+            if roots is not None:
+                _UPDATE_ROOT.roots = roots
         return self
 
     # Override: joins the plans of the members.
