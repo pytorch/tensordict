@@ -8993,6 +8993,45 @@ print("done")
         assert tensordict_base._TD_HANDLED_FUNCTIONS is TD_HANDLED_FUNCTIONS
         assert torch.stack in TD_HANDLED_FUNCTIONS
 
+    @pytest.mark.parametrize(
+        "loss, kwargs",
+        [
+            (torch.nn.functional.smooth_l1_loss, {"beta": 0.1}),
+            (torch.nn.functional.smooth_l1_loss, {"beta": 0.1, "reduction": "none"}),
+            (torch.nn.functional.mse_loss, {"weight": "tensor"}),
+            (torch.nn.functional.mse_loss, {"weight": "tensordict"}),
+            (torch.nn.functional.mse_loss, {"reduce": False}),
+            (torch.nn.functional.mse_loss, {"reduce": 0}),
+            (torch.nn.functional.l1_loss, {"size_average": False}),
+        ],
+    )
+    def test_loss_keywords(self, loss, kwargs):
+        # #3599: the loss keywords other than reduction were ignored
+        pred = torch.tensor([[0.0, 0.3, 2.0], [1.0, -0.5, 0.05]])
+        target = torch.zeros(2, 3)
+        pred_td = TensorDict(a=pred, b=TensorDict(c=pred * 2), batch_size=[2])
+        target_td = TensorDict(a=target, b=TensorDict(c=target), batch_size=[2])
+        w = torch.tensor([[1.0, 0.0, 0.5], [2.0, 1.0, 0.0]])
+        # the weight of each leaf, and the weight passed with the tensordicts
+        weight_a = weight_c = td_weight = w
+        if kwargs.get("weight") == "tensordict":
+            weight_c = w.flip(0)
+            td_weight = TensorDict(a=w, b=TensorDict(c=weight_c), batch_size=[2])
+        kw = {k: v for k, v in kwargs.items() if k != "weight"}
+        if "weight" in kwargs:
+            kw_a, kw_c = dict(kw, weight=weight_a), dict(kw, weight=weight_c)
+            kw_td = dict(kw, weight=td_weight)
+        else:
+            kw_a = kw_c = kw_td = kw
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "size_average and reduce", UserWarning)
+            out = loss(pred_td, target_td, **kw_td)
+            expected_a = loss(pred, target, **kw_a)
+            expected_c = loss(pred * 2, target, **kw_c)
+        torch.testing.assert_close(out["a"], expected_a)
+        torch.testing.assert_close(out["b", "c"], expected_c)
+        assert out.batch_size == expected_a.shape[:1]
+
     @pytest.mark.parametrize("idx", [(10, 0), (0, -8), (0, 7), (0, 0, 0, 0, 0)])
     def test_getitem_batch_size_int_tuple_error(self, idx):
         # an int out of range, or too many ints, raise the IndexError of torch
