@@ -2787,6 +2787,208 @@ class TestFailedSaveKeepsOlderSave:
 
 
 @tensorclass
+class _TC4190:
+    a: torch.Tensor
+    b: torch.Tensor
+
+
+class TestSaveOverSource:
+    # #4190: a save wrote into a file of the older save before it read another
+    # entry from it, so that entry got the new values
+
+    KINDS = ["dense", "nested", "tensorclass", "typed", "params", "view", "lazy"]
+    HOWS = {
+        "same": lambda tensor: tensor,
+        "detach": lambda tensor: tensor.detach(),
+        "data": lambda tensor: tensor.data,
+        "view": lambda tensor: tensor.view(1, 3).view(3),
+        "requires_grad": lambda tensor: tensor.detach().requires_grad_(),
+    }
+
+    @staticmethod
+    def _td(kind, a, b):
+        if kind == "nested":
+            return TensorDict(n=TensorDict(a=a), m=TensorDict(a=b))
+        if kind == "tensorclass":
+            return TensorDict(n=_TC4190(a=a, b=b))
+        if kind == "typed":
+            return _Typed4183.from_tensordict(TensorDict(a=a, b=b))
+        if kind == "lazy":
+            return TensorDict(n=lazy_stack([TensorDict(a=a), TensorDict(a=b)]))
+        td = TensorDict(a=a, b=b)
+        if kind == "params":
+            return TensorDict(n=TensorDictParams(td, no_convert="skip"))
+        if kind == "view":
+            td = TensorDict(a=a[None], b=b[None], batch_size=[1])
+            return TensorDict(n=td._get_sub_tensordict(slice(0, 1)))
+        return td
+
+    @staticmethod
+    def _leaves(td):
+        return [leaf.reshape(-1).tolist() for leaf in td.values(True, True)]
+
+    def _check(self, td, path, method="memmap", num_threads=0, **kwargs):
+        """Checks that the save and the returned tensordict have the values of ``td``."""
+        expected = self._leaves(td)
+        kwargs = {"copy_existing": True, "num_threads": num_threads, **kwargs}
+        result = getattr(td, method)(path, **kwargs)
+        if kwargs.get("return_early"):
+            result = result.result()
+        assert self._leaves(TensorDict.load_memmap(path)) == expected
+        if method != "save":
+            assert self._leaves(result) == expected
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("method", ["memmap", "memmap_", "save"])
+    @pytest.mark.parametrize("how", HOWS)
+    @pytest.mark.parametrize("kind", KINDS)
+    def test_swapped(self, tmp_path, kind, how, method, num_threads):
+        if kind == "params" and method == "memmap_":
+            pytest.skip("TensorDictParams refuses memmap_")
+        older = self._td(kind, torch.zeros(3), torch.ones(3)).memmap(tmp_path)
+        if kind == "lazy":
+            tensors = [member["a"] for member in older["n"].tensordicts]
+        else:
+            tensors = older.values(True, True)
+        tensors = [tensor[0] if kind == "view" else tensor for tensor in tensors]
+        a, b = map(self.HOWS[how], tensors)
+        td = self._td(kind, b, a)
+        self._check(td, tmp_path, method, num_threads)
+
+    def test_detached(self, tmp_path):
+        # no error said that the entry is mapped to another file
+        TensorDict(current=torch.tensor(1), previous=torch.tensor(0)).memmap(tmp_path)
+        old = TensorDict.load_memmap(tmp_path)
+        td = TensorDict(current=torch.tensor(2), previous=old["current"].detach())
+        self._check(td, tmp_path, copy_existing=False)
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    def test_lazy_stack_order(self, tmp_path, num_threads):
+        rows = [TensorDict(a=torch.full((3,), i)) for i in range(4)]
+        lazy_stack(rows).memmap(tmp_path)
+        for index in ([1, 0, 3, 2], slice(1, None), slice(None, None, -1)):
+            stack = TensorDict.load_memmap(tmp_path)
+            self._check(stack[index], tmp_path, "memmap", num_threads)
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    def test_nested_tensor(self, tmp_path, num_threads):
+        # the shapes of the old rows are mapped to a file, too
+        def nested(*sizes):
+            return torch.nested.nested_tensor([torch.ones(size) for size in sizes])
+
+        TensorDict(a=nested(2, 3), b=nested(1, 1)).memmap(tmp_path)
+        old = TensorDict.load_memmap(tmp_path)["a"]
+        td = TensorDict(a=nested(4, 1), b=old)
+        td.memmap(tmp_path, copy_existing=True, num_threads=num_threads)
+        loaded = TensorDict.load_memmap(tmp_path)
+        assert loaded["a"]._nested_tensor_size().tolist() == [[4], [1]]
+        assert loaded["b"]._nested_tensor_size().tolist() == [[2], [3]]
+        assert loaded["b"]._nested_tensor_storage_offsets().tolist() == [0, 2]
+
+    @pytest.mark.parametrize("spelling", ["relative", "chdir", "link"])
+    def test_other_path(self, tmp_path, monkeypatch, spelling):
+        monkeypatch.chdir(tmp_path)
+        source, path = "td", tmp_path / "td"
+        if spelling == "link":
+            if sys.platform == "win32":
+                pytest.skip("Windows needs a permission to make links")
+            path.mkdir()
+            source = tmp_path / "link"
+            source.symlink_to(path)
+        self._td("dense", torch.zeros(3), torch.ones(3)).memmap(path)
+        old = TensorDict.load_memmap(source)
+        if spelling == "chdir":
+            (tmp_path / "other").mkdir()
+            monkeypatch.chdir(tmp_path / "other")
+        self._check(self._td("dense", old["b"], old["a"]), path)
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    def test_folder_in_older_save(self, tmp_path, num_threads):
+        # both saves have files x.memmap and n/x.memmap
+        old = TensorDict(x=torch.zeros(3), n=TensorDict(x=torch.ones(3)))
+        old = old.memmap(tmp_path)
+        td = TensorDict(x=torch.full((3,), 2.0), n=TensorDict(x=old["n", "x"]))
+        self._check(td, tmp_path / "n", "memmap", num_threads)
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    def test_copy_on_write(self, tmp_path, num_threads):
+        # the storage of a tensor that is mapped with mode="r" names no file
+        self._td("dense", torch.zeros(3), torch.ones(3)).memmap(tmp_path)
+        old = TensorDict.load_memmap(tmp_path, mode="r")
+        td = self._td("dense", old["b"], old["a"])
+        self._check(td, tmp_path, "memmap", num_threads)
+
+    def test_return_early(self, tmp_path):
+        old = self._td("dense", torch.zeros(3), torch.ones(3)).memmap(tmp_path)
+        td = self._td("dense", old["b"], old["a"])
+        self._check(td, tmp_path, num_threads=2, return_early=True)
+
+    def test_read_first(self, tmp_path):
+        # an entry that is read before its file is written was right, and the
+        # save still writes into that file
+        old = self._td("dense", torch.zeros(3), torch.ones(3)).memmap(tmp_path)
+        td = self._td("dense", old["b"].detach(), torch.full((3,), 2.0))
+        td.memmap(tmp_path)
+        assert self._leaves(TensorDict.load_memmap(tmp_path)) == [[1] * 3, [2] * 3]
+        assert self._leaves(old) == [[1] * 3, [2] * 3]
+
+    @pytest.mark.parametrize("error", ["existsok", "link", "quantized", "sparse"])
+    def test_other_error(self, tmp_path, error):
+        # a save that raises for another reason leaves the older save as it was
+        path = tmp_path / "td"
+        old = self._td("dense", torch.zeros(3), torch.ones(3)).memmap(path)
+        a, kwargs = torch.full((3,), 2.0), {}
+        if error == "existsok":
+            kwargs = {"existsok": False}
+        elif error == "link":
+            if sys.platform == "win32":
+                pytest.skip("Windows needs a permission to make links")
+            (path / "a.memmap").rename(tmp_path / "a")
+            (path / "a.memmap").symlink_to(tmp_path / "a")
+        elif error == "quantized":
+            a = torch.quantize_per_tensor(a, 1.0, 0, torch.quint8)
+        else:
+            a = a.to_sparse()
+        before = TestFailedSaveKeepsOlderSave._files(tmp_path)
+        with pytest.raises((RuntimeError, NotImplementedError)):
+            self._td("dense", a, old["a"].detach()).memmap(path, **kwargs)
+        assert TestFailedSaveKeepsOlderSave._files(tmp_path) == before
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    def test_second_save(self, tmp_path, num_threads):
+        # the older tensordict stays mapped to the files of the save
+        old = self._td("dense", torch.zeros(3), torch.ones(3)).memmap(tmp_path)
+        td = self._td("dense", torch.full((3,), 2.0), old["a"])
+        self._check(td, tmp_path, "memmap", num_threads)
+        assert self._leaves(old) == [[2] * 3, [0] * 3]
+        old["a"].fill_(7)
+        self._check(old, tmp_path, "memmap", num_threads)
+
+    @pytest.mark.skipif(
+        _IS_ROOT or sys.platform == "win32",
+        reason="root and Windows can write to a read-only directory",
+    )
+    def test_read_only_directory(self, tmp_path):
+        old = self._td("dense", torch.zeros(3), torch.ones(3)).memmap(tmp_path)
+        td = self._td("dense", torch.full((3,), 2.0), old["a"])
+        tmp_path.chmod(0o555)
+        try:
+            self._check(td, tmp_path)
+        finally:
+            tmp_path.chmod(0o755)
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    def test_whole_tensors_stay(self, tmp_path, num_threads):
+        # a tensor that starts at the start of its file is not written again
+        td = TensorDict(a=torch.arange(8.0).view(4, 2), batch_size=[4]).memmap(tmp_path)
+        for view in (td, td[:], td[:2]):
+            result = view.memmap(tmp_path, num_threads=num_threads)
+            assert result["a"] is view["a"]
+        loaded = TensorDict.load_memmap(tmp_path)
+        assert loaded["a"].tolist() == [[0.0, 1.0], [2.0, 3.0]]
+
+
+@tensorclass
 class _TC4128:
     a: torch.Tensor
 
