@@ -5113,6 +5113,133 @@ def test_update_lazy_source_raises(tmp_path):
     assert h5td.update_(_lazy_source("held"), keys_to_update=["x"]) is h5td
 
 
+class _ClassN(TensorClass):
+    n: TensorDict
+
+
+class _TypedN(TypedTensorDict):
+    n: TensorDict
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("source_kind", ["stack", "td", "dict"])
+@pytest.mark.parametrize(
+    "container",
+    ["td", "nested", "tensorclass", "typed", "tc-in-td", "typed-in-td"],
+)
+def test_update_inplace_nested_file_from_lazy_stack(tmp_path, container, source_kind):
+    # #4182: td.update(stack, inplace=True) writes into an h5 file held in td
+    # (directly or nested in a TensorDict, tensorclass, or TypedTensorDict) and
+    # keeps the file entry intact instead of replacing it with a lazy stack.
+    h5td = TensorDict(x=torch.zeros(2), batch_size=[2]).to_h5(tmp_path / "file.h5")
+    inner_stack = lazy_stack([TensorDict(x=torch.tensor(i + 1.0)) for i in range(2)])
+    if container == "td":
+        dest = TensorDict(n=h5td, batch_size=[2])
+        read_file = lambda d: d["n"]
+    elif container == "nested":
+        dest = TensorDict(a=TensorDict(n=h5td, batch_size=[2]), batch_size=[2])
+        read_file = lambda d: d["a", "n"]
+    elif container == "tensorclass":
+        dest = _ClassN(n=h5td, batch_size=[2])
+        read_file = lambda d: d.n
+    elif container == "typed":
+        dest = _TypedN.from_tensordict(TensorDict(n=h5td, batch_size=[2]))
+        read_file = lambda d: d["n"]
+    elif container == "tc-in-td":
+        dest = TensorDict(a=_ClassN(n=h5td, batch_size=[2]), batch_size=[2])
+        read_file = lambda d: d["a"].n
+    else:
+        dest = TensorDict(
+            a=_TypedN.from_tensordict(TensorDict(n=h5td, batch_size=[2])),
+            batch_size=[2],
+        )
+        read_file = lambda d: d["a"]["n"]
+
+    nested = container in ("nested", "tc-in-td", "typed-in-td")
+    if source_kind == "stack":
+        if nested:
+            source = lazy_stack(
+                [
+                    TensorDict(a=TensorDict(n=TensorDict(x=torch.tensor(i + 1.0))))
+                    for i in range(2)
+                ]
+            )
+        else:
+            source = lazy_stack(
+                [TensorDict(n=TensorDict(x=torch.tensor(i + 1.0))) for i in range(2)]
+            )
+    elif source_kind == "td":
+        source = (
+            TensorDict(a=TensorDict(n=inner_stack, batch_size=[2]), batch_size=[2])
+            if nested
+            else TensorDict(n=inner_stack, batch_size=[2])
+        )
+    else:
+        source = {"a": {"n": inner_stack}} if nested else {"n": inner_stack}
+
+    assert dest.update(source, inplace=True) is dest
+    assert read_file(dest) is h5td
+    assert h5td["x"].tolist() == [1.0, 2.0]
+    h5td.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("dim", [0, 1])
+def test_update_inplace_nested_file_from_lazy_stack_exclusive_keys(tmp_path, dim):
+    # #4182: exclusive keys of a lazy stack that already exist in the file
+    # update the matching rows; exclusive keys missing from the file raise
+    # without writing partial updates.
+    h5td = TensorDict(
+        x=torch.zeros(2, 3), y=torch.zeros(2, 3), batch_size=[2, 3]
+    ).to_h5(tmp_path / "file.h5")
+    dest = TensorDict(n=h5td, batch_size=[2, 3])
+    size = h5td.batch_size[dim]
+    row_shape = (3,) if dim == 0 else (2,)
+    rows = [
+        TensorDict(
+            n=TensorDict(
+                x=torch.full(row_shape, float(i + 1)),
+                z=torch.full(row_shape, float(i + 10)),
+                batch_size=row_shape,
+            ),
+            batch_size=row_shape,
+        )
+        for i in range(size)
+    ]
+    rows[0]["n", "y"] = torch.full(row_shape, 7.0)
+    assert dest.update(lazy_stack(rows, dim), inplace=True) is dest
+    assert dest["n"] is h5td
+    expected_y = torch.zeros(2, 3)
+    expected_y.select(dim, 0).fill_(7.0)
+    assert (h5td["y"] == expected_y).all()
+    assert (h5td["z"] == h5td["x"] + 9).all()
+
+    # An exclusive key absent from the file raises atomically before any write.
+    before_x = h5td["x"].clone()
+    bad_rows = [
+        TensorDict(
+            n=TensorDict(x=torch.full(row_shape, 99.0), batch_size=row_shape),
+            batch_size=row_shape,
+        )
+        for _ in range(size)
+    ]
+    bad_rows[0]["n", "missing"] = torch.ones(row_shape)
+    with pytest.raises(RuntimeError, match="exclusive keys"):
+        dest.update(lazy_stack(bad_rows, dim), inplace=True)
+    assert dest["n"] is h5td
+    torch.testing.assert_close(h5td["x"], before_x)
+    assert "missing" not in h5td.keys()
+    # Unselected missing exclusive keys are ignored under keys_to_update.
+    assert (
+        dest.update(
+            lazy_stack(bad_rows, dim), inplace=True, keys_to_update=[("n", "x")]
+        )
+        is dest
+    )
+    assert (h5td["x"] == 99.0).all()
+    h5td.close()
+
+
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_inplace_read_only_warns(tmp_path):
     # from_h5 opens files read-only by default: the in-place methods leave the
