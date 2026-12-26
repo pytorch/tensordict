@@ -3698,7 +3698,10 @@ def _load_memmap(
         # redefined under the same name (e.g. in a notebook) also matches.
         tc_out = out if str(type(out)) == str(cls) else None
         out = tc_out._tensordict if tc_out is not None else None
-    if (prefix / "_tensordict").exists():
+    # Non-tensor data never writes a _tensordict directory. One left over from
+    # an older save in the same folder (e.g. a tensorclass that was replaced by
+    # a string) must not be read, so it is only read for other classes.
+    if not issubclass(cls, NonTensorDataBase) and (prefix / "_tensordict").exists():
         td = TensorDict.load_memmap(
             prefix / "_tensordict",
             **kwargs,

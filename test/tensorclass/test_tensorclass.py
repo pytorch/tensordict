@@ -9017,6 +9017,31 @@ class TestMemmap:
         assert loaded.matrix.shape == (2, 0)
         assert loaded.matrix.dtype is torch.float64
 
+    def test_load_memmap_non_tensor_over_tensorclass(self, tmp_path):
+        # A non-tensor value saved over an older tensorclass in the same folder
+        # must load as the non-tensor value, not as the stale tensorclass fields.
+        class Point(TensorClass):
+            x: torch.Tensor
+
+        class WithData(TensorClass):
+            data: torch.Tensor
+
+        TensorDict(
+            a=Point(x=torch.ones(2)),
+            c=WithData(data=torch.ones(2)),
+            loss=torch.tensor(1.0),
+        ).memmap(tmp_path)
+        TensorDict(
+            a="text",
+            c=NonTensorData(None, batch_size=[]),
+            loss=torch.tensor(0.5),
+        ).memmap(tmp_path)
+
+        loaded = TensorDict.load_memmap(tmp_path)
+        assert loaded["a"] == "text"
+        assert loaded["c"] is None
+        assert loaded["loss"].item() == 0.5
+
     @pytest.mark.parametrize("kind", ["subclass", "child", "shadow"])
     def test_memmap_refresh_subclass(self, kind, tmp_path):
         # #4195: for a subclass of TensorClass, this raised after it had loaded
