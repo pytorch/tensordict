@@ -2268,6 +2268,22 @@ class TestLazyStackedTensorDict:
 
         assert listed(_LazyStackedTensorDictKeysView) == listed(_TensorDictKeysView)
 
+    @pytest.mark.parametrize("typed", [False, True])
+    def test_detach_after_member_relocked(self, typed):
+        class State(TypedTensorDict):
+            x: torch.Tensor
+
+        cls = State if typed else TensorDict
+        a, b = (cls(x=torch.zeros(3), batch_size=[3]) for _ in range(2))
+        stack = lazy_stack([a, b])
+        parent = TensorDict(a=a, b=b, batch_size=[3]).lock_()
+        for value in (1.0, 2.0):
+            stack.detach()
+            parent.unlock_()
+            a["x"] = torch.full((3,), value)
+            parent.lock_()
+            torch.testing.assert_close(stack.detach()["x"], stack["x"])
+
     def test_keys_nested_members_relocked(self):
         # A lazy stack whose members are locked caches its sub-tensordicts
         # when _TensorDictKeysView lists them. After the members are changed

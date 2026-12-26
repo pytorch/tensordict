@@ -60,6 +60,7 @@ from tensordict._td import (
     _nested_copies,
     _SubTensorDict,
     _TensorDictKeysView,
+    _ViewRef,
     TensorDict,
 )
 from tensordict._td_memmap import (
@@ -6680,6 +6681,27 @@ class LazyStackedTensorDict(TensorDictBase):
             while consolidated is not None:
                 consolidated["stale"] = True
                 consolidated = consolidated.get("parent")
+
+    _registers_cache = True
+    _cache_view_ref = None
+
+    def _register_cache(self):
+        # An implicitly locked stack is outside its members' lock graph.
+        # Register only on the first cached read, as for a view of one source.
+        if self._is_locked is not None:
+            return
+        refs = self._cache_view_ref
+        if refs is None:
+            refs = self._cache_view_ref = {}
+        for member in self.tensordicts:
+            source = _unwrap_params(member)
+            views = source._cache_views
+            if views is None:
+                views = source.__dict__.setdefault("_cache_views", set())
+            ref = refs.get(id(views))
+            if ref is None:
+                ref = refs[id(views)] = _ViewRef(self, views.discard)
+            views.add(ref)
 
     # Override: a stack is locked when all its members are.
     @TensorDictBase.is_locked.getter
