@@ -1,4 +1,4 @@
-# Flaky Test Report - 2026-12-20
+# Flaky Test Report - 2026-12-26
 
 ## Summary
 
@@ -6,7 +6,7 @@
 - **Affected parameterized cases**: 0
 - **Newly confirmed**: 0
 - **Resolved since previous report**: 0
-- **Total tests analyzed**: 82057
+- **Total tests analyzed**: 85717
 - **CI runs analyzed**: 30
 
 ---
@@ -24,4 +24,4 @@ No test has recent fail/pass evidence on the same commit and CI environment.
 
 ---
 
-*Generated at 2026-12-20T06:20:42.630228+00:00*
+*Generated at 2026-12-26T06:19:27.520657+00:00*
