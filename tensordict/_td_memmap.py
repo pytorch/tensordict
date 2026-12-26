@@ -19,7 +19,7 @@ from pathlib import Path
 import torch
 from tensordict._tensorcollection import TensorCollection
 from tensordict._utils_key_json import _encode_key_for_filesystem
-from tensordict.memmap import _raise_if_jagged, MemoryMappedTensor
+from tensordict.memmap import _is_view, _raise_if_jagged, MemoryMappedTensor
 from tensordict.utils import _shape
 
 __all__ = [
@@ -210,7 +210,9 @@ def _copy_overwritten(
                 starts.append(start)
         for start in starts:
             first = written[source[start:]]
-            if first < i if ordered else first != i:
+            value = tensors[i][2]
+            # a view of its own file overwrites values before it reads them (#3431)
+            if _is_view(value) if first == i else first < i or not ordered:
                 if real_prefix is None:
                     real_prefix = os.path.join(os.path.realpath(prefix), "")
                 # Ask the file system once per older save, not for each folder
@@ -218,7 +220,7 @@ def _copy_overwritten(
                 if real_prefix.endswith(source[starts[-1] : start]) and is_prefix(
                     source[:start]
                 ):
-                    copies[Path(prefix + names[i])] = tensors[i][2].detach().clone()
+                    copies[Path(prefix + names[i])] = value.detach().clone()
                     break
     return copies
 
@@ -252,7 +254,9 @@ def _memmap_top_level(td, prefix, *, return_early: bool = False, **kwargs):
         _find_written_tensors(
             td, folder, tensors, robust, kwargs["copy_existing"], check
         )
-        if len(tensors) > 1:
+        if len(tensors) > 1 or (
+            tensors and _source_file(tensors[0][2]) and _is_view(tensors[0][2])
+        ):
             copies = _copy_overwritten(
                 tensors, folder, robust, kwargs["executor"] is None
             )

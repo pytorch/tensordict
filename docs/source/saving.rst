@@ -191,11 +191,15 @@ a large file by accident. To copy the file, pass ``copy_existing=True``:
   >>> TensorDict.load_memmap(root / "second")["a"]
   MemoryMappedTensor(1)
 
-A view of a loaded tensordict, such as ``td[1:]`` or a transpose, written
-back to the directory that it maps with ``memmap``, ``memmap_`` or ``save``
-can leave wrong data in that directory, without an error. Pass
-``atomic=True`` and ``copy_existing=True``, which write a new directory
-first (not on Windows), or write to another directory:
+A view of a loaded tensordict that does not start at the first row, such as
+``td[1:]``, or that skips values, such as ``td[::2]``, cannot be written back
+to the directory that it maps: ``memmap``, ``memmap_`` and ``save`` raise an
+error before they write a file. Save a copy instead, such as
+``td[1:].clone()``. Or pass ``copy_existing=True`` and write to another
+directory, or pass ``atomic=True`` too, which writes a new directory first
+(not on Windows). If the tensordict was loaded with ``mode="r"``, such a view is
+written back, but a transpose can leave wrong data in the directory, without an
+error, unless you pass ``atomic=True``:
 
   >>> _ = TensorDict({"a": torch.arange(4.0)}, batch_size=[4]).save(root / "trim")
   >>> td = TensorDict.load_memmap(root / "trim")

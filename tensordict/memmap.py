@@ -187,6 +187,11 @@ def _raise_if_jagged(tensor: torch.Tensor, key: str | None = None) -> None:
         )
 
 
+def _is_view(tensor: torch.Tensor) -> bool:
+    """Returns whether the storage of ``tensor`` does not start with its values in order, as for ``mmap[1:]``."""
+    return bool(tensor.storage_offset()) or not tensor.is_contiguous()
+
+
 class MemoryMappedTensor(torch.Tensor):
     """A CPU tensor whose storage is a file on disk, or anonymous shared memory when no filename is given.
 
@@ -405,8 +410,9 @@ class MemoryMappedTensor(torch.Tensor):
         Raises:
             RuntimeError: if ``input`` requires gradients, if ``input`` has
                 a file, ``filename`` is another file and ``copy_existing`` is
-                ``False``, or if ``filename`` exists and ``existsok`` is
-                ``False``.
+                ``False``, if ``filename`` is the file of ``input`` but does
+                not start with its values, as for ``mmap[1:]``, or if
+                ``filename`` exists and ``existsok`` is ``False``.
             TypeError: if ``input`` is a NumPy array.
 
         Examples:
@@ -432,6 +438,16 @@ class MemoryMappedTensor(torch.Tensor):
             ):
                 # either location was not specified, or memmap is already in the
                 # correct location, so just return the MemmapTensor unmodified
+                if filename is not None and copy_data:
+                    if _is_view(input) and input.numel():  # #3431
+                        raise RuntimeError(
+                            "Cannot save a view of a memory-mapped tensor, such as "
+                            f"mmap[1:], over its own file ({filename}): the file would "
+                            "load with other values. Save it to another directory with "
+                            "copy_existing=True. Or save a copy, for example "
+                            "td[1:].clone().memmap(path), which also changes the "
+                            "tensordicts that read this file."
+                        )
                 return input
             elif not copy_existing and (
                 input._filename is not None
