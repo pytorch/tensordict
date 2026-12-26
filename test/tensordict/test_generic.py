@@ -9001,6 +9001,7 @@ print("done")
             (torch.nn.functional.mse_loss, {"weight": "tensor"}),
             (torch.nn.functional.mse_loss, {"weight": "tensordict"}),
             (torch.nn.functional.mse_loss, {"reduce": False}),
+            (torch.nn.functional.mse_loss, {"reduce": 0}),
             (torch.nn.functional.l1_loss, {"size_average": False}),
         ],
     )

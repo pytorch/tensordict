@@ -1409,7 +1409,8 @@ def _loss(loss_function: Callable) -> Callable:
         if kwargs.get("size_average") is not None or kwargs.get("reduce") is not None:
             # the loss of each leaf reads the deprecated keywords, with torch's
             # warning, as on a tensor; they set the batch size here (#3599)
-            reduction = "none" if kwargs.get("reduce") is False else "mean"
+            reduce = kwargs.get("reduce")
+            reduction = "none" if reduce is not None and not reduce else "mean"
         if reduction == "none":
             batch_size = None
         elif reduction == "mean":
