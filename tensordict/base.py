@@ -2304,7 +2304,9 @@ def _nested_nodes(td: TensorDictBase) -> Iterator[TensorCollection]:
     ``values`` walk above, which goes below lazy stacks.
     """
     if type(td) is not _TENSORDICT_TYPE:
-        yield from td.values(True, True, is_leaf=_is_tensor_collection)  # ty: ignore[invalid-yield]  # this is_leaf yields collections only
+        yield from td.values(
+            True, True, is_leaf=_is_tensor_collection
+        )  # ty: ignore[invalid-yield]  # this is_leaf yields collections only
         return
     for value in td._tensordict.values():
         if not _is_tensor_collection(type(value)):
@@ -3567,6 +3569,212 @@ def _has_nested_copies(td: TensorDictBase) -> bool:
         if copies or (copies is not None and _has_nested_copies(value)):
             return True
     return False
+
+
+def _reads_copies_tree(td: TensorDictBase) -> bool:
+    """Whether ``td`` or a nested tensordict it holds has ``_reads_return_copies`` set.
+
+    No data of a file or a store is read.
+    """
+    from tensordict._lazy import LazyStackedTensorDict
+
+    td = _unwrap(td)
+    if td._reads_return_copies:
+        return True
+    if isinstance(td, LazyStackedTensorDict):
+        return any(_reads_copies_tree(member) for member in td.tensordicts)
+    return any(
+        _reads_copies_tree(value)
+        for value in td.values()
+        if _is_tensor_collection(type(value)) and not _is_non_tensor(type(value))
+    )
+
+
+def _lazy_stack_all_top_keys(td: TensorDictBase) -> list[str]:
+    """All top-level keys held by any member of ``td``, preserving first-seen order."""
+    from tensordict._lazy import LazyStackedTensorDict
+
+    td = _unwrap(td)
+    if isinstance(td, LazyStackedTensorDict):
+        seen: dict[str, None] = {}
+        for member in td.tensordicts:
+            for key in _lazy_stack_all_top_keys(member):
+                seen[key] = None
+        return list(seen)
+    return list(td.keys())
+
+
+def _is_top_key_selected(key: str, keys_to_update: Sequence[NestedKey] | None) -> bool:
+    if not keys_to_update:
+        return True
+    return any(
+        key == ktu if isinstance(ktu, str) else key == ktu[0] for ktu in keys_to_update
+    )
+
+
+def _is_nested_collection_entry(td: TensorDictBase, key: str, is_leaf) -> bool:
+    cls = _unwrap(td).entry_class(key)
+    return _is_tensor_collection(cls) and not is_leaf(cls)
+
+
+def _check_all_selected_keys_exist(
+    dest: TensorDictBase,
+    source: Any,
+    keys_to_update: Sequence[NestedKey] | None,
+    is_leaf,
+) -> None:
+    """Raises if ``source`` has a selected key that ``dest`` lacks.
+
+    Used before writing an exclusive key of a lazy stack into a file or a
+    container holding a file via ``update(..., inplace=True)`` (#4182).
+    """
+    from tensordict._lazy import LazyStackedTensorDict
+
+    unwrapped = _unwrap(source) if _is_tensor_collection(type(source)) else source
+    if isinstance(unwrapped, LazyStackedTensorDict):
+        for member in unwrapped.tensordicts:
+            _check_all_selected_keys_exist(dest, member, keys_to_update, is_leaf)
+        return
+    if not (isinstance(unwrapped, dict) or _is_tensor_collection(type(unwrapped))):
+        return
+    dest_keys = set(dest.keys())
+    for key in unwrapped.keys():
+        if not _is_top_key_selected(key, keys_to_update):
+            continue
+        if key not in dest_keys:
+            _raise_on_exclusive_keys("update")
+        if _is_nested_collection_entry(dest, key, is_leaf):
+            sub_source = (
+                unwrapped[key]
+                if isinstance(unwrapped, dict)
+                else (
+                    unwrapped._get_str(key, NO_DEFAULT)
+                    if _is_nested_collection_entry(unwrapped, key, is_leaf)
+                    else None
+                )
+            )
+            if sub_source is not None and (
+                isinstance(sub_source, dict)
+                or (
+                    _is_tensor_collection(type(sub_source))
+                    and not is_leaf(type(sub_source))
+                )
+            ):
+                _check_all_selected_keys_exist(
+                    dest._get_str(key, NO_DEFAULT),
+                    sub_source,
+                    _prune_selected_keys(keys_to_update, key),
+                    is_leaf,
+                )
+
+
+def _has_selected_exclusive_keys(
+    source: TensorDictBase,
+    keys_to_update: Sequence[NestedKey] | None,
+    is_leaf,
+) -> bool:
+    """Whether ``source`` (a lazy stack) has any selected exclusive key at any depth."""
+    from tensordict._lazy import LazyStackedTensorDict
+
+    unwrapped = _unwrap(source)
+    if not isinstance(unwrapped, LazyStackedTensorDict):
+        return False
+    shared = set(unwrapped.keys())
+    for key in _lazy_stack_all_top_keys(unwrapped):
+        if not _is_top_key_selected(key, keys_to_update):
+            continue
+        if key not in shared:
+            return True
+        if all(
+            _is_nested_collection_entry(m, key, is_leaf) for m in unwrapped.tensordicts
+        ):
+            sub_val = unwrapped._get_str(key, NO_DEFAULT)
+            if _has_selected_exclusive_keys(
+                sub_val, _prune_selected_keys(keys_to_update, key), is_leaf
+            ):
+                return True
+    return False
+
+
+def _validate_lazy_stack_exclusive_keys(
+    dest: TensorDictBase,
+    source: TensorDictBase,
+    keys_to_update: Sequence[NestedKey] | None,
+    is_leaf,
+) -> list[str]:
+    """Validates exclusive keys of ``source`` before writing ``dest`` in place.
+
+    Returns the selected top-level exclusive keys of ``source`` that already
+    exist in ``dest`` and should be written to the matching rows of ``dest``.
+    Raises ``RuntimeError`` before any write if a selected exclusive key cannot
+    be added to ``dest``.
+    """
+    from tensordict._lazy import LazyStackedTensorDict
+
+    shared = set(source.keys())
+    all_keys = _lazy_stack_all_top_keys(source)
+    dest_keys = set(dest.keys())
+    dest_is_file = _unwrap(dest)._reads_return_copies
+    exclusive_keys: list[str] = []
+
+    for key in all_keys:
+        if not _is_top_key_selected(key, keys_to_update):
+            continue
+        sub_keys = _prune_selected_keys(keys_to_update, key)
+        if key not in shared:
+            if key not in dest_keys:
+                _raise_on_exclusive_keys("update")
+            if _is_nested_collection_entry(dest, key, is_leaf):
+                sub_dest = dest._get_str(key, NO_DEFAULT)
+                pending = [source]
+                while pending:
+                    u = _unwrap(pending.pop())
+                    if isinstance(u, LazyStackedTensorDict):
+                        pending.extend(u.tensordicts)
+                    elif key in u.keys() and _is_nested_collection_entry(
+                        u, key, is_leaf
+                    ):
+                        _check_all_selected_keys_exist(
+                            sub_dest, u._get_str(key, NO_DEFAULT), sub_keys, is_leaf
+                        )
+            exclusive_keys.append(key)
+        elif key in dest_keys:
+            if _is_nested_collection_entry(dest, key, is_leaf):
+                sub_dest = dest._get_str(key, NO_DEFAULT)
+                if _reads_copies_tree(sub_dest) and all(
+                    _is_nested_collection_entry(m, key, is_leaf)
+                    for m in source.tensordicts
+                ):
+                    sub_src = source._get_str(key, NO_DEFAULT)
+                    if isinstance(sub_src, LazyStackedTensorDict):
+                        _validate_lazy_stack_exclusive_keys(
+                            sub_dest, sub_src, sub_keys, is_leaf
+                        )
+        elif dest_is_file:
+            if all(
+                _is_nested_collection_entry(m, key, is_leaf) for m in source.tensordicts
+            ):
+                sub_src = source._get_str(key, NO_DEFAULT)
+                if isinstance(
+                    sub_src, LazyStackedTensorDict
+                ) and _has_selected_exclusive_keys(sub_src, sub_keys, is_leaf):
+                    _raise_on_exclusive_keys("update")
+    return exclusive_keys
+
+
+def _select_present_top_keys(td: TensorDictBase, wanted: set[str]) -> TensorDictBase:
+    """Returns a shallow copy of ``td`` keeping only top-level keys in ``wanted``."""
+    from tensordict._lazy import LazyStackedTensorDict
+    from tensordict._td import TensorDict
+
+    unwrapped = _unwrap(td)
+    if isinstance(unwrapped, LazyStackedTensorDict):
+        return LazyStackedTensorDict(
+            *(_select_present_top_keys(m, wanted) for m in unwrapped.tensordicts),
+            stack_dim=unwrapped.stack_dim,
+        )
+    present = {k: td._get_str(k, NO_DEFAULT) for k in td.keys() if k in wanted}
+    return TensorDict._new_unsafe(present, batch_size=td.batch_size, device=td.device)
 
 
 def _all_leaf_keys(td: TensorDictBase) -> list:
@@ -8192,6 +8400,17 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # self's batch size is a prefix of the source's (#2957)
             _warn_update_batch_size_prefix()
 
+        exclusive_keys: list[str] = []
+        if inplace and is_collection:
+            from tensordict._lazy import LazyStackedTensorDict
+
+            if isinstance(input_dict_or_td, LazyStackedTensorDict) and (
+                _reads_copies_tree(self)
+            ):
+                exclusive_keys = _validate_lazy_stack_exclusive_keys(
+                    self, input_dict_or_td, keys_to_update, is_leaf
+                )
+
         selection = None
         # whether keys_to_update has a deeper key, under which an entry that
         # self lacks is written whole (#3360): set at the first such entry, to
@@ -8277,7 +8496,11 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
                         value_is_lazy_stack = isinstance(value, LazyStackedTensorDict)
                         target_is_lazy_stack = isinstance(target, LazyStackedTensorDict)
-                        if value_is_lazy_stack and not target_is_lazy_stack:
+                        if (
+                            value_is_lazy_stack
+                            and not target_is_lazy_stack
+                            and not (inplace and _reads_copies_tree(target))
+                        ):
                             sub_keys_to_update = _prune_selected_keys(
                                 keys_to_update, firstkey
                             )
@@ -8374,6 +8597,24 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 inplace=BEST_ATTEMPT_INPLACE if inplace else False,
                 validated=False,
                 non_blocking=non_blocking,
+            )
+        if exclusive_keys:
+            excl_set = set(exclusive_keys)
+            excl_source = _select_present_top_keys(input_dict_or_td, excl_set)
+            excl_keys_to_update = (
+                [
+                    ktu
+                    for ktu in keys_to_update
+                    if (ktu if isinstance(ktu, str) else ktu[0]) in excl_set
+                ]
+                if keys_to_update is not None
+                else None
+            )
+            self.update_(
+                excl_source,
+                clone=clone,
+                non_blocking=non_blocking,
+                keys_to_update=excl_keys_to_update,
             )
         if batch_size_changed:
             bd = self.batch_dims
