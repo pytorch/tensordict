@@ -1727,7 +1727,6 @@ def _holds_packed(td: Any, keys: Sequence[NestedKey] | None = None) -> bool:
     if keys is not None:
         return any([_selects_packed(td, _unravel_key_to_tuple(key)) for key in keys])
     cls = type(td)
-    is_dict = False
     if cls is _TENSORDICT_TYPE or cls is _LAZY_STACK_TYPE:
         if not is_dynamo_compiling() and td._is_locked:
             return _holds_packed_locked(td)
@@ -1735,28 +1734,45 @@ def _holds_packed(td: Any, keys: Sequence[NestedKey] | None = None) -> bool:
             return _values_hold_packed(td._tensordict.values(), False)
         return _values_hold_packed(td.tensordicts, False)
     if isinstance(td, dict):
-        is_dict = True
-        values = td.values()
-    elif not _is_tensor_collection(cls):
+        return _values_hold_packed(td.values(), True)
+    if is_dynamo_compiling():
+        wrapped = _wrapped_entries(cls)
+    else:
+        wrapped = _WRAPPED_ENTRIES.get(cls, False)
+        if wrapped is False:
+            wrapped = _WRAPPED_ENTRIES[cls] = _wrapped_entries(cls)
+    if wrapped is None:
         # hasattr first, as isinstance() with an abstract class is slow
         if not hasattr(cls, "items") or not isinstance(td, Mapping):
             return False
-        is_dict = True
-        values = td.values()
-    else:
-        td = _unwrap_params(td)
-        if type(td) is _TENSORDICT_TYPE or type(td) is _LAZY_STACK_TYPE:
-            return _holds_packed(td)
-        if _is_packed(type(td)):
-            return True
-        if td._is_non_tensor:
+        return _values_hold_packed(td.values(), True)
+    if wrapped:
+        return _holds_packed(getattr(td, wrapped))
+    if _is_packed(cls):
+        return True
+    if td._is_non_tensor:
+        return False
+    values = td._members_as_lists()
+    if values is None:
+        if td._reads_return_copies:
             return False
-        values = td._members_as_lists()
-        if values is None:
-            if td._reads_return_copies:
-                return False
-            values = td.values()
-    return _values_hold_packed(values, is_dict)
+        values = td.values()
+    return _values_hold_packed(values, False)
+
+
+def _wrapped_entries(cls: type) -> str | None:
+    """The attribute that holds the tensordict that an instance of ``cls`` wraps, as for :func:`_unwrap_params`; ``""`` if it holds its own entries, ``None`` if it is not a tensor collection."""
+    if not _is_tensor_collection(cls):
+        return None
+    if _is_tensorclass(cls):
+        return "_tensordict"
+    if issubclass(cls, torch.nn.Module):
+        return "_param_td"
+    return getattr(cls, "_wrapped_attr", None) or ""
+
+
+# _wrapped_entries() of each class that _holds_packed meets, out of compile
+_WRAPPED_ENTRIES: dict[type, str | None] = {}
 
 
 def _holds_packed_locked(td: TensorDictBase) -> bool:
