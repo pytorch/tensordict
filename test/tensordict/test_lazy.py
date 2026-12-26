@@ -11694,18 +11694,53 @@ class TestLazyStackedTensorDict:
         assert (td["x"] == 0).all()
 
     def test_update__entry_of_some_rows_autograd(self):
-        # #4198: the gradient goes to the row that wrote the value. An entry that
+        # #4198: the gradient goes to the rows that wrote a value. An entry that
         # no row has is not written with its own values, which would raise.
-        leaf = torch.ones(2, requires_grad=True)
-        q = TensorDict(a=torch.zeros(2, 3), b=leaf, batch_size=[2])
-        td = TensorDict(q=q, x=torch.zeros(2), batch_size=[2])
-        value = torch.tensor([3.0, 4.0, 5.0], requires_grad=True)
-        rows = lazy_stack([TensorDict(c=TensorDict(b=value)), TensorDict(a=value)])
-        td.update_({"q": rows, "x": torch.ones(2)})
+        leaf = torch.ones(3, requires_grad=True)
+        q = TensorDict(a=torch.zeros(3, 2), b=leaf, batch_size=[3])
+        td = TensorDict(q=q, x=torch.zeros(3), batch_size=[3])
+        value = torch.tensor([[3.0, 4.0], [5.0, 6.0]], requires_grad=True)
+        rows = [TensorDict(c=TensorDict(b=value)), *(TensorDict(a=v) for v in value)]
+        td.update_({"q": lazy_stack(rows), "x": torch.ones(3)})
+        assert td["q", "a"].tolist() == [[0, 0], [3, 4], [5, 6]]
         (td["q", "a"] ** 2).sum().backward()
-        assert value.grad.tolist() == [6, 8, 10]
-        assert td["q", "a"][0].tolist() == [0, 0, 0]
+        assert value.grad.tolist() == [[6, 8], [10, 12]]
         assert td["q", "b"] is leaf
+
+    def test_update__entry_of_some_rows_shared_storage(self):
+        # #4198: only the rows with a value are written. "part" shares its
+        # storage with "whole", whose new second row must stay.
+        whole = torch.zeros(2, 3)
+        q = TensorDict(part=whole[:, :2], whole=whole, batch_size=[2])
+        td = TensorDict(q=q, x=torch.zeros(2), batch_size=[2])
+        one, two = torch.ones(3), torch.full((3,), 2.0)
+        rows = [TensorDict(part=one[:2], whole=one), TensorDict(whole=two)]
+        td.update_({"q": lazy_stack(rows), "x": torch.ones(2)})
+        assert whole.tolist() == [[1, 1, 1], [2, 2, 2]]
+        # the values are read before the rows are written
+        a, x = torch.tensor([1.0, 2.0, 3.0]), torch.zeros(3)
+        rows = [TensorDict(a=a[1]), TensorDict(a=a[0]), TensorDict()]
+        for td in (TensorDict(q={"a": a}, x=x), TensorDict(x=x, q={"a": a})):
+            old = a.tolist()
+            td.update_({"q": lazy_stack(rows), "x": a})
+            assert x.tolist() == old
+            assert a.tolist() == [old[1], old[0], 3]
+
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    def test_update__entry_of_some_rows_vmap(self, stack_dim):
+        # #4198: vmap can hide the dim of the stack, and with it the rows
+        q = TensorDict(a=torch.zeros(2, 2), b=torch.zeros(2, 2), batch_size=[2, 2])
+        td = TensorDict(q=q, x=torch.zeros(2, 2), batch_size=[2, 2])
+        one = torch.ones(2)
+        rows = [
+            TensorDict(a=one, b=one, batch_size=[2]),
+            TensorDict(b=one, batch_size=[2]),
+        ]
+        source = TensorDict(q=lazy_stack(rows, stack_dim), x=torch.ones(2, 2))
+        source.batch_size = [2, 2]
+        out = torch.vmap(lambda td, source: td.update_(source))(td, source)
+        assert (out["q", "b"] == 1).all()
+        assert (out["x"] == 1).all()
 
     @pytest.mark.parametrize(
         "case", ["tensorclass", "int64", "more_rows", "unbatched", "nested_tensor"]
@@ -11732,7 +11767,7 @@ class TestLazyStackedTensorDict:
             a, rows = UnbatchedTensor(torch.zeros(2)), [TensorDict(a=one), no_row]
             expected = [0, 0]
         else:
-            # its rows have different sizes: the other entries are written
+            # it cannot be written row by row: the other entries are written
             a = torch.nested.nested_tensor([torch.zeros(1), torch.zeros(2)])
             n = TensorDict(a=one)
             rows = [TensorDict(a=one[None], n=n), TensorDict(n=n)]

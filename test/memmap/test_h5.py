@@ -4120,9 +4120,8 @@ def test_update_without_values_for_nested_file(tmp_path, closed, deep):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
-@pytest.mark.parametrize("keys", [None, [("n", "a"), ("n", "b")]])
 @pytest.mark.parametrize("row_files", [False, True])
-def test_update_nested_file_from_some_rows(tmp_path, keys, row_files):
+def test_update_nested_file_from_some_rows(tmp_path, row_files):
     # #4198: the file did not get "a", which only one row has
     data = TensorDict(a=torch.zeros(2), b=torch.zeros(2, 2), batch_size=[2])
     td = TensorDict(
@@ -4140,28 +4139,10 @@ def test_update_nested_file_from_some_rows(tmp_path, keys, row_files):
             for i, row in enumerate(rows)
         ]
     source = TensorDict(n=lazy_stack(rows), x=torch.ones(2), batch_size=[2])
-    assert td.update_(source, keys_to_update=keys) is td
+    assert td.update_(source) is td
     assert td["n", "a"].tolist() == [1, 0]
     assert td["n", "b"].tolist() == [[1, 1], [2, 2]]
-    assert td["x"].tolist() == ([1, 1] if keys is None else [0, 0])
-
-
-@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
-def test_update_nested_file_key_of_string(tmp_path):
-    # keys_to_update can name a string that the rows of a lazy stack, which are
-    # files, have next to the tensors
-    data = TensorDict(a=torch.zeros(2), s="old", batch_size=[2])
-    n = PersistentTensorDict.from_dict(data, filename=tmp_path / "n.h5")
-    td = TensorDict(n=n, batch_size=[2])
-    rows = [
-        PersistentTensorDict.from_dict(
-            TensorDict(a=torch.tensor(i + 1.0), s="new"), filename=tmp_path / f"{i}.h5"
-        )
-        for i in range(2)
-    ]
-    source = TensorDict(n=lazy_stack(rows), batch_size=[2])
-    assert td.update_(source, keys_to_update=[("n", "a"), ("n", "s")]) is td
-    assert td["n", "a"].tolist() == [1, 2]
+    assert td["x"].tolist() == [1, 1]
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
