@@ -7474,8 +7474,6 @@ def _copy_added_field(value: Any) -> Any:
     if isinstance(value, Tensor):
         return value.clone()
     if isinstance(value, TensorCollection):
-        if is_dynamo_compiling():
-            return value.clone()
         copying = _FIELDS_BEING_COPIED.get()
         if id(value) in copying:
             # a field that holds a tensordict that holds this entry: its copy
@@ -7913,10 +7911,14 @@ class NonTensorDataBase(TensorClass):
             # the constructor would run __post_init__ on its own result
             return {}
         values = self._non_tensordict
+        compiling = deep and is_dynamo_compiling()
         return {
             name: _copy_added_field(values[name]) if deep else values[name]
             for name in self._added_fields
             if name in values
+            # Dynamo would trace the copy of a tensordict that can hold this
+            # entry without end: there it gets its default, as before
+            and not (compiling and isinstance(values[name], TensorCollection))
         }
 
     def empty(self, recurse=False, *, device=NO_DEFAULT, batch_size=None, names=None):

@@ -6546,6 +6546,18 @@ def test_cat_non_tensor_subclass_tensor_fields():
     assert (result.data, result.batch_size) == ("cat", (4,))
 
 
+def test_clone_non_tensor_subclass_field_holds_own_tensordict():
+    # #4211: in compiled code, a field that holds a tensordict gets its default
+    # in clone(), as before: tracing its copy would not end if it holds the entry
+    class Ref(NonTensorData):
+        source: object = None
+
+    td = TensorDict(x=torch.zeros(2), batch_size=[2])
+    td["label"] = Ref("cat", source=td, batch_size=[2])
+    result = torch.compile(lambda t: t.clone())(td)
+    assert result.get("label").data == "cat"
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="cuda is not available")
 class TestCompileNontensor:
     # Same issue with the decorator @tensorclass version
