@@ -1793,7 +1793,8 @@ def _wrapped_entries(cls: type) -> str | None:
     return ""
 
 
-# _wrapped_entries() of each class that _holds_packed meets, out of compile
+# _wrapped_entries() of each class that _holds_packed meets, out of compile. As for
+# _TENSOR_COLLECTION_MEMO, a class that changes after the first look keeps its answer
 _WRAPPED_ENTRIES: dict[type, str | None] = {}
 
 
@@ -1816,9 +1817,10 @@ _NO_ARGUMENTS = _make_cache_key((), {})
 def _values_hold_packed(values: Iterable[Any], is_dict: bool) -> bool:
     """Whether one of ``values``, the entries of a tensordict or a dict, is or holds a :class:`~tensordict.Packed` entry.
 
-    The loop of :func:`_holds_packed`. It calls no function for a tensor, nor for
-    a TensorDict that holds only tensors, nor for a lazy stack: in a process with an
-    entry, each pointwise method on an ordinary tensordict walks its whole tree.
+    The loop of :func:`_holds_packed`. It makes no call for a tensor, nor for a
+    TensorDict that holds only tensors, and no call of :func:`_holds_packed` for a
+    TensorDict or a lazy stack: in a process with an entry, each pointwise method
+    on an ordinary tensordict walks its whole tree.
     """
     for value in values:
         cls = type(value)
