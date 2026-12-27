@@ -4307,8 +4307,8 @@ class TestTC:
             _set_get_defaults_to_none(set_back)
 
     def test_tc_get_through_tensor_field(self, mode):
-        # eager get warns that this raises from 0.17 (#2979); compiled, it
-        # returns None as on main, since dynamo cannot trace the warning
+        # since TensorDict 0.17, get raises, as TensorDict.get does (#2979),
+        # in compiled code too
         def get(td):
             return td.get(("b", "y"))
 
@@ -4317,9 +4317,14 @@ class TestTC:
         set_back = _get_defaults_to_none()
         try:
             _set_get_defaults_to_none(True)
-            with pytest.warns(FutureWarning, match="TensorDict 0.17"):
-                assert get(data) is None
-            assert get_c(data) is None
+            with pytest.raises(ValueError, match="is a Tensor, not a tensordict"):
+                get(data)
+            # under fullgraph=True, Dynamo reports the error as Unsupported
+            with pytest.raises(
+                (ValueError, torch._dynamo.exc.Unsupported),
+                match="is a Tensor, not a tensordict",
+            ):
+                get_c(data)
         finally:
             _set_get_defaults_to_none(set_back)
 
@@ -6894,8 +6899,8 @@ class TestTCDefaultsCompile:
         assert fn(inp) is None
 
     def test_from_dict_and_update_under_compile(self):
-        # from_dict() checks the fields with a default (#2079) without
-        # breaking the graph, and a compiled call does not warn.
+        # from_dict() fills the fields with a default (#2079) without
+        # breaking the graph.
         @tensorclass
         class WithDefaults:
             a: torch.Tensor
@@ -6916,7 +6921,7 @@ class TestTCDefaultsCompile:
         with warnings.catch_warnings():
             warnings.simplefilter("error", FutureWarning)
             assert from_dict(inp, True).s == "q"
-            assert from_dict(inp, False).s is None
+            assert from_dict(inp, False).s == "hi"
             c = update(WithDefaults(a=torch.zeros(3), s="q", batch_size=[3]), inp)
         assert (c.a == 1).all()
         assert c.s == "q"
@@ -6947,14 +6952,10 @@ class TestTCCustomInitCompile:
             def __init__(self, x):
                 self.x = x * 2
 
-        with pytest.warns(FutureWarning, match="Child.z is shared"):
-
-            class Child(Parent):
-                y: torch.Tensor = None
-                z: torch.Tensor = torch.zeros(3)
-                w: torch.Tensor = dataclasses.field(
-                    default_factory=lambda: torch.ones(3)
-                )
+        class Child(Parent):
+            y: torch.Tensor = None
+            z: torch.Tensor = torch.zeros(3)
+            w: torch.Tensor = dataclasses.field(default_factory=lambda: torch.ones(3))
 
         @torch.compile(backend="eager", fullgraph=True)
         def fn(x):
