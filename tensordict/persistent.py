@@ -2000,6 +2000,20 @@ class PersistentTensorDict(
     tensordict wrote, which it marks with an attribute; reading one as
     ``bytes`` warns until then. Strings that other tools wrote stay ``bytes``.
 
+    .. warning::
+        When another tool also reads the file, check the format of string
+        columns before calling :meth:`~tensordict.TensorDictBase.set_`.
+        A list of distinct strings or a :class:`~tensordict.NonTensorStack`
+        can replace the dataset with a new one in tensordict's stack format.
+        The values can read back correctly even if the dtype or attributes
+        have changed.
+
+        To write into an existing column, pass a NumPy array compatible
+        with its dtype. For example, use ``np.array([b"xx", b"yy", b"zz"])``
+        for an HDF5 byte string column or ``np.array(["xx", "yy", "zz"])``
+        for a Zarr Unicode column of length three. Check each value against
+        the column width first. Fixed-width strings can be truncated.
+
     Keyword Args:
         batch_size (torch.Size or list of int, optional): the batch size of the
             tensordict: the leading dimensions that all its entries share.
