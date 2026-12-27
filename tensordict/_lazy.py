@@ -5022,6 +5022,29 @@ class LazyStackedTensorDict(TensorDictBase):
         if is_tensor_collection(value) or isinstance(value, dict):
             try:
                 indexed_bs = _getitem_batch_size(self.batch_size, index)
+            except IndexError:
+                # A mask of one member's ragged dimension cannot match
+                # the stack's placeholder size (-1). Check the actual size
+                # before using the existing integer-index write (#3836).
+                if not (
+                    isinstance(index, tuple)
+                    and len(index) == 2
+                    and self.stack_dim < 2 <= self.batch_dims
+                    and self.batch_size[1 - self.stack_dim] == -1
+                ):
+                    raise
+                member, mask = index if self.stack_dim == 0 else index[::-1]
+                if not (
+                    type(member) is int
+                    and isinstance(mask, Tensor)
+                    and mask.dtype is torch.bool
+                    and mask.ndim == 1
+                    and len(mask) == self.tensordicts[member].batch_size[0]
+                ):
+                    raise
+                rows = mask.nonzero(as_tuple=True)[0]
+                index = (member, rows) if self.stack_dim == 0 else (rows, member)
+                indexed_bs = _getitem_batch_size(self.batch_size, index)
             except ValueError as err:
                 # a slice of a ragged dim, in eager mode only: under Dynamo,
                 # _slice_length gives it the length 0

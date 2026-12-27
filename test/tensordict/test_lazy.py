@@ -1723,6 +1723,18 @@ class TestLazyStackedTensorDict:
             [0.0],
         ]
 
+    @pytest.mark.parametrize("dim", [0, 1])
+    def test_ragged_setitem_member_mask(self, dim):
+        members = self._ragged_setitem_stack().tensordicts
+        stack = lazy_stack(members, dim)
+        mask = torch.tensor([True, False, True])
+        value = TensorDict(a=torch.tensor([[1.0], [2.0]]), batch_size=[2])
+        stack[(1, mask) if dim == 0 else (mask, 1)] = value
+        assert members[1]["a"].flatten().tolist() == [1.0, 0.0, 2.0]
+        with pytest.raises(IndexError):
+            stack[(0, mask) if dim == 0 else (mask, 0)] = value
+        assert not members[0]["a"].any()
+
     def test_ragged_setitem_slice_ragged_dim_unchanged(self):
         # a value that does not fit keeps the error, and nothing is written
         def value(*bs, b=(), **kwargs):
