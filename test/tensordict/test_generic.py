@@ -2845,6 +2845,26 @@ class TestGeneric:
         assert result.get("d").device == torch.device("cpu")
         assert result.to("meta")["a"].device == torch.device("meta")
 
+    @pytest.mark.parametrize("how", ["pickle", "torch.load", "ForkingPickler"])
+    def test_consolidated_device_index_kept(self, how):
+        # #3860: a CPU storage reports no device index, so a rebuild keeps the
+        # cpu:0 that the record names
+        td = TensorDict(a=torch.zeros(3), s="x", batch_size=[3], device="cpu:0")
+        td = td.consolidate()
+        if how == "pickle":
+            result = pickle.loads(pickle.dumps(td))
+        elif how == "torch.load":
+            buffer = io.BytesIO()
+            torch.save(td, buffer)
+            buffer.seek(0)
+            result = torch.load(buffer, weights_only=False)
+        else:
+            buffer = io.BytesIO()
+            ForkingPickler(buffer, pickle.HIGHEST_PROTOCOL).dump(td)
+            result = pickle.loads(buffer.getvalue())
+        assert result.device == td.device == torch.device("cpu:0")
+        assert result.get("s").device == torch.device("cpu:0")
+
     @pytest.mark.parametrize("where", ["root", "sub"])
     def test_consolidated_device_non_tensor_elsewhere(self, where):
         # #3860: a non-tensor entry of a tensordict with no device may sit on
