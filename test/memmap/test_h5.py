@@ -1089,6 +1089,26 @@ class TestH5Serialization:
             np.testing.assert_array_equal(f["a"][()], ones)
             np.testing.assert_array_equal(f["z"][()], ones)
 
+    # #3989: a locked file read the old strings after set_ wrote them
+    @pytest.mark.parametrize("kind", ["vlen", "S3", "utf8_3"])
+    def test_h5_foreign_strings_set_locked(self, tmp_path, kind):
+        dtype = {
+            "vlen": h5py.string_dtype(),
+            "S3": "S3",
+            "utf8_3": h5py.string_dtype("utf-8", 3),
+        }[kind]
+        path = tmp_path / "file.h5"
+        with h5py.File(path, "w") as f:
+            f.create_dataset("names", (), dtype=dtype)[()] = np.array(
+                b"ann", dtype=dtype
+            )
+        h5td = PersistentTensorDict(filename=path, mode="r+").lock_()
+        assert h5td.detach()["names"] == b"ann"
+        # an object array, as h5py reads a variable-length dataset
+        h5td.set_("names", np.array(b"xx", dtype=object if kind == "vlen" else dtype))
+        assert h5td.detach()["names"] == b"xx"
+        h5td.close()
+
     # #3823: values that h5py cannot write raise as before, with nothing written
     @pytest.mark.parametrize(
         "kind,value,error",
@@ -4578,6 +4598,134 @@ def test_inplace_methods_locked_nested_file_read_again(tmp_path, layout, other):
         nodes = [data, *(v for v in data.values() if is_tensor_collection(v))]
         for td in [*nodes, file["g"], holder]:
             torch.testing.assert_close((td * 1).to_tensordict(), td.to_tensordict())
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("key", [("x",), ("a", "x")], ids=["flat", "nested"])
+@pytest.mark.parametrize("write", ["set_", "set_at_"])
+@pytest.mark.parametrize("lock", ["file", "holder", "outer", "group"])
+def test_set_locked_file_read_again(tmp_path, key, write, lock):
+    # #3989: a locked tensordict caches the leaves that it has read from a
+    # file. After set_ or set_at_ has written the file, it reads them again.
+    dense = TensorDict(
+        x=torch.zeros(3), a=TensorDict(x=torch.zeros(3), batch_size=[3]), batch_size=[3]
+    )
+    file = PersistentTensorDict.from_dict(dense, filename=tmp_path / "file.h5")
+    group = file["a"]
+    # each tensordict, and the key of the leaf in it
+    reads = [(file, key)] + [(group, key[1:])] * (len(key) > 1)
+    if lock == "file":
+        file.lock_()
+    elif lock == "holder":
+        reads.append((TensorDict(f=file, batch_size=[3]).lock_(), ("f", *key)))
+    elif lock == "outer":
+        holder = TensorDict(f=file, batch_size=[3])
+        outer = TensorDict(m=holder, batch_size=[3]).lock_()
+        reads += [(holder, ("f", *key)), (outer, ("m", "f", *key))]
+    elif len(key) > 1:
+        # a locked tensordict holds a group of the unlocked file
+        holder = TensorDict(g=group, batch_size=[3]).lock_()
+        reads.append((holder, ("g", *key[1:])))
+    for i in range(1, 3):
+        for td, _ in reads:
+            td.detach(), td + 0, td.flatten_keys()
+        if write == "set_":
+            file.set_(key, torch.full((3,), float(i)))
+        else:
+            file.set_at_(key, torch.tensor(float(i)), 1)
+        expected = file.to_tensordict()[key]
+        assert (expected != 0).any()
+        for td, k in reads:
+            torch.testing.assert_close(td.detach()[k], expected)
+            torch.testing.assert_close((td + 0)[k], expected)
+            torch.testing.assert_close(td.flatten_keys()[".".join(k)], expected)
+    file.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_locked_file_gives_its_groups_after_write(tmp_path):
+    # #3989: a locked file gives the groups that it gives unlocked, also after
+    # a write has erased its lock cache, a change of its groups, and a reopen
+    def check(td):
+        td.lock_().set_("x", torch.full((3,), 2.0))
+        groups = {k: td.get(k) for k in ("a", ("a", "y"), "c") if k in td.keys(True)}
+        keys = {k: sorted(g.keys(True, True), key=str) for k, g in groups.items()}
+        td.unlock_()
+        for k, g in groups.items():
+            assert td.get(k) is g
+            assert sorted(g.keys(True, True), key=str) == keys[k]
+        return groups
+
+    dense = TensorDict(
+        x=torch.zeros(3),
+        a=TensorDict(
+            x=torch.zeros(3),
+            y=TensorDict(z=torch.zeros(3), batch_size=[3]),
+            batch_size=[3],
+        ),
+        batch_size=[3],
+    )
+    file = PersistentTensorDict.from_dict(dense, filename=tmp_path / "file.h5")
+    assert set(check(file)) == {"a", ("a", "y")}
+    file.set("b", TensorDict(x=torch.ones(3), batch_size=[3]))
+    del file["a"]
+    file.set("a", TensorDict(w=torch.ones(3), batch_size=[3]))
+    file.rename_key_("b", "c")
+    groups = check(file)
+    assert set(groups) == {"a", "c"}
+    assert (file.lock_()["a", "w"] == 1).all()
+    file.unlock_().close()
+    file = PersistentTensorDict(
+        filename=tmp_path / "file.h5", batch_size=[3], mode="r+"
+    )
+    assert set(check(file)) == {"a", "c"}
+    file.close()
+
+
+def _replace_group_through(other):
+    del other["a"]
+    other.set("a", torch.ones(3))
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize(
+    "replace",
+    [
+        lambda td: td.set("a", torch.ones(3)),
+        lambda td: td.update({"a": torch.ones(3)}),
+        lambda td: _replace_group_through(
+            PersistentTensorDict(group=td.file, batch_size=[3])
+        ),
+    ],
+    ids=["set", "update", "other-handle"],
+)
+def test_locked_file_reads_group_replaced_by_tensor(tmp_path, replace):
+    # #3989: a locked file looks a group up in the file, also after a write
+    # has erased its lock cache: a tensor that replaced the group is read
+    dense = TensorDict(
+        x=torch.zeros(3), a=TensorDict(x=torch.zeros(3), batch_size=[3]), batch_size=[3]
+    )
+    file = PersistentTensorDict.from_dict(dense, filename=tmp_path / "file.h5")
+    file["a"]
+    replace(file)
+    file.lock_()
+    torch.testing.assert_close(file["a"], torch.ones(3))
+    file.set_("x", torch.ones(3))
+    torch.testing.assert_close(file["a"], torch.ones(3))
+    file.unlock_().close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_locked_file_get_string_after_set_(tmp_path):
+    # #3989: a locked file read the old string with get() after set_ wrote a
+    # new one
+    data = TensorDict(x=torch.zeros(3, 2), s="old", batch_size=[3])
+    file = data.to_h5(tmp_path / "file.h5").lock_()
+    file.get("s")
+    file.set_("s", NonTensorData("new", batch_size=[3]))
+    value = file.get("s").data
+    assert (value.decode() if isinstance(value, bytes) else value) == "new"
+    file.unlock_().close()
 
 
 class _FileN(TensorClass):

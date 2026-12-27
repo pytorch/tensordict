@@ -2844,6 +2844,68 @@ class TestZarrWriteOps:
             read = (data * 1)["n", "s"] if nested else (data * 1)["s"]
             torch.testing.assert_close(read, expected + i)
 
+    @pytest.mark.parametrize("write", ["set_", "set_at_"])
+    @pytest.mark.parametrize("lock", ["store", "holder", "group"])
+    def test_set_locked_store_read_again(self, ztd, write, lock):
+        # #3989: a locked tensordict caches the leaves that it has read from a
+        # store. After set_ or set_at_ has written it, it reads them again.
+        group = ztd["b"]
+        reads = [(ztd, ("b", "c")), (group, ("c",))]
+        if lock == "store":
+            ztd.lock_()
+        elif lock == "holder":
+            reads.append(
+                (TensorDict(s=ztd, batch_size=[3, 4]).lock_(), ("s", "b", "c"))
+            )
+        else:
+            # a locked tensordict holds a group of the unlocked store
+            reads.append((TensorDict(g=group, batch_size=[3, 4]).lock_(), ("g", "c")))
+        for i in range(1, 3):
+            for td, _ in reads:
+                td.detach(), td.flatten_keys()
+            if write == "set_":
+                ztd.set_(("b", "c"), torch.full((3, 4, 5), float(i)))
+            else:
+                ztd.set_at_(("b", "c"), torch.tensor(float(i)), (1, 2))
+            expected = ztd.to_tensordict()["b", "c"]
+            for td, k in reads:
+                torch.testing.assert_close(td.detach()[k], expected)
+                torch.testing.assert_close(td.flatten_keys()[".".join(k)], expected)
+
+    def test_locked_store_get_string_after_set_(self, tmp_path):
+        # #3989: a locked store read the old string with get() after set_
+        # wrote a new one
+        data = TensorDict(x=torch.zeros(3, 2), s="old", batch_size=[3])
+        store = data.to_zarr(tmp_path / "s.zarr").lock_()
+        store.get("s")
+        store.set_("s", NonTensorData("new", batch_size=[3]))
+        assert store.get("s").data == "new"
+
+    def test_locked_store_gives_its_groups_after_write(self, ztd, tmp_path):
+        # #3989: a locked store gives the groups that it gives unlocked, also
+        # after a write has erased its lock cache, a change of its groups, and
+        # a reopen
+        def check(td):
+            td.lock_().set_("a", torch.full((3, 4), 2.0))
+            groups = {k: td.get(k) for k in ("b", "d") if k in td.keys()}
+            keys = {k: sorted(g.keys(True, True), key=str) for k, g in groups.items()}
+            td.unlock_()
+            for k, g in groups.items():
+                assert td.get(k) is g
+                assert sorted(g.keys(True, True), key=str) == keys[k]
+            return groups
+
+        assert set(check(ztd)) == {"b"}
+        ztd.set("e", TensorDict(x=torch.ones(3, 4), batch_size=[3, 4]))
+        del ztd["b"]
+        ztd.set("b", TensorDict(w=torch.ones(3, 4), batch_size=[3, 4]))
+        ztd.rename_key_("e", "d")
+        assert sorted(check(ztd)) == ["b", "d"]
+        assert (ztd.lock_()["b", "w"] == 1).all()
+        ztd.unlock_()
+        reopened = PersistentTensorDict.from_zarr(tmp_path / "s.zarr", mode="r+")
+        assert sorted(check(reopened)) == ["b", "d"]
+
     def test_inplace_read_only_warns(self, ztd, tmp_path):
         # The in-place methods leave a read-only store unchanged, as before
         # they wrote to stores, and warn that this will raise

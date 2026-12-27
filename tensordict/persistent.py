@@ -15,6 +15,7 @@ import pickle
 import tempfile
 import warnings
 import weakref
+from collections import defaultdict
 from itertools import chain
 from numbers import Number
 from pathlib import Path
@@ -3570,6 +3571,7 @@ class PersistentTensorDict(
                 )
             ):
                 raise
+            self._erase_owner_cache(_unravel_key_to_tuple(key), keep_groups=True)
             return self
         if not inplace:
             if idx is not None:
@@ -3616,9 +3618,13 @@ class PersistentTensorDict(
             return self
 
         if inplace:
+            # a group in the path may be locked without self (#3989)
+            written = key if self._is_locked or len(key) > 1 else None
             # could be called before but will go under further refactoring of set
             key = self._process_key(key)
             array = self.file[key]
+            # a write into a dataset leaves the groups as they are
+            keep_groups = written is not None and self._backend.is_array(array)
             stack = non_tensor and (
                 isinstance(value, _NonTensorStackArray)
                 or self._backend.non_tensor_stack_shape(array) is not None
@@ -3657,6 +3663,8 @@ class PersistentTensorDict(
             else:
                 idx = self._process_index(idx, array)
                 self._backend.write_at(array, idx, value)
+            if written is not None:
+                self._erase_owner_cache(written, keep_groups)
         else:
             key = self._process_key(key, new=True)
             self._backend.check_storable(value, self._dataset_kwargs)
@@ -3675,6 +3683,34 @@ class PersistentTensorDict(
             if subkey:
                 self._get_tuple((first_key, *subkey[:-1]), default=NO_DEFAULT)
         return self
+
+    def _erase_owner_cache(self, key: tuple, keep_groups: bool) -> None:
+        """Erases the lock caches that hold copies of the leaf at ``key``, after a write into it.
+
+        The group that holds the leaf, and the locked tensordicts that hold
+        the group, cache copies of what the file held (#3989). With
+        ``keep_groups``, the groups that the files among them looked up while
+        locked stay cached: the next nested write needs them.
+        """
+        owner = self._nested_owner(key)
+        if not owner._is_locked:
+            return
+        kept = []
+        if keep_groups:
+            parents = owner.__dict__.get("__lock_parents_weakrefs") or ()
+            for td in (owner, *(ref() for ref in parents)):
+                cache = td._cache if isinstance(td, PersistentTensorDict) else None
+                if cache and (found := cache.get("_get_str")):
+                    groups = {
+                        k: v
+                        for k, v in found.items()
+                        if isinstance(v, PersistentTensorDict)
+                    }
+                    if groups:
+                        kept.append((td, groups))
+        owner._erase_cache_and_parents()
+        for td, groups in kept:
+            td._cache = defaultdict(dict, _get_str=groups)
 
     # Override: asks the file, without listing the keys.
     def _contains_str(self, key):
