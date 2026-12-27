@@ -4609,16 +4609,21 @@ def _skipped_rows(
             lazy[name] = skip
         if skip:
             continue
+        if not _held_by_member(input_td, path) or _lazy_on_path(td, path):
+            continue
+        if _PACKED is not None and _packed_above(td, path):
+            # the rows of a Packed entry are not the elements of the batch, and
+            # what only some members hold does not say which rows it is for
+            raise RuntimeError(
+                "Cannot write into the rows of a Packed entry from a lazy stack of "
+                f"which only some members have the key {key!r}."
+            )
         if (
-            _held_by_member(input_td, path)
-            and not _lazy_on_path(td, path)
             # a row of these cannot be written, or shares its memory (expanded)
-            and not _is_unbatched(leaf)
+            not _is_unbatched(leaf)
             and not leaf.is_nested
             and leaf.layout is torch.strided
             and 0 not in leaf.stride()
-            # the rows of a Packed entry are not the elements of the batch
-            and not (_PACKED is not None and _packed_above(td, path))
         ):
             rows = list(_new_rows(leaf.shape, input_td, path))
             if rows:

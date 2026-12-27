@@ -5209,12 +5209,12 @@ class TestLazyStack:
 
     @pytest.mark.parametrize("op", ["update_", "copy_"])
     @pytest.mark.parametrize("holder", [0, 1])
-    def test_entry_that_only_some_members_of_a_value_hold(self, op, holder):
+    @pytest.mark.parametrize("counts", [[0, 2], [2, 0], [1, 1]])
+    def test_entry_that_only_some_members_of_a_value_hold(self, op, holder, counts):
         # update_ writes an entry that only some members of a lazy stack in the
         # value hold into the rows of those members. The rows of a Packed entry are
-        # not the elements of the batch: those of the sample whose member lacks the
-        # entry keep their values, although there are as many rows as members
-        counts = [0, 2] if holder == 0 else [2, 0]
+        # not the elements of the batch, and a plain value of one member does not
+        # say which rows it is for: it raises before anything is written
         td = TensorDict(
             x=torch.zeros(2),
             n=TensorDict(y=torch.zeros(2), batch_size=[2]),
@@ -5225,11 +5225,12 @@ class TestLazyStack:
         members = [TensorDict(y=torch.tensor(1.0)), TensorDict(y=torch.tensor(2.0))]
         members[holder]["a"] = TensorDict(rows=TensorDict(pos=torch.full((3,), 9.0)))
         value = TensorDict(x=torch.ones(2), n=lazy_stack(members), batch_size=[2])
-        getattr(td, op)(value)
+        with pytest.raises(RuntimeError, match="only some members have the key"):
+            getattr(td, op)(value)
         assert td["n", "a"].counts.tolist() == counts
-        assert td["n", "a"][1 - holder].rows["pos"].eq(0).all()
-        assert td["n", "y"].tolist() == [1.0, 2.0]
-        assert td["x"].tolist() == [1.0, 1.0]
+        assert not td["n", "a"].rows["pos"].any()
+        assert not td["n", "y"].any()
+        assert not td["x"].any()
 
     def test_densify_keeps_the_name_of_the_stack_dim(self):
         td = lazy_stack(_samples())
