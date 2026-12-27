@@ -2799,6 +2799,48 @@ class TestZarrWriteOps:
         assert (runs["1", "x"] == 2).all()
         torch.testing.assert_close(ztd.to_tensordict(), expected)
 
+    @pytest.mark.parametrize("dim", [0, 1])
+    def test_update_inplace_lazy_source_into_held_store(self, ztd, tmp_path, dim):
+        # #4182: update(inplace=True) from a lazy stack replaced a store that
+        # the tensordict holds by copies of its rows, and did not write it
+        expected = ztd.to_tensordict()
+        rows = list((expected + 1).unbind(dim))
+        # an entry that only some rows have
+        del rows[0]["a"]
+        source = {"n": lazy_stack(rows, dim)}
+        td = TensorDict(n=ztd, batch_size=[3, 4])
+        td.update(source, inplace=True)
+        assert td["n"] is ztd
+        TensorDict(n=expected, batch_size=[3, 4]).update(source, inplace=True)
+        reopened = PersistentTensorDict.from_zarr(tmp_path / "s.zarr")
+        torch.testing.assert_close(reopened.to_tensordict(), expected)
+
+    @pytest.mark.parametrize("same", [True, False, "mixed"])
+    def test_update_inplace_lazy_source_tensor_for_string(self, tmp_path, same):
+        # #4182: a tensor for a string of the store raises the error of main,
+        # and nothing is written. A string that all rows share is written
+        store = TensorDict(x=torch.zeros(3), s="old", batch_size=[3])
+        store = store.to_zarr(tmp_path / "t.zarr")
+        td = TensorDict(n=store, batch_size=[3]).lock_()
+        rows = [
+            TensorDict(x=torch.ones(()), s=torch.tensor(5 if same else i))
+            for i in range(3)
+        ]
+        if same == "mixed":
+            # a tensor first, then a string
+            rows[1]["s"] = "new"
+        with pytest.raises(RuntimeError, match="Failed to update 's'") as info:
+            td.update({"n": lazy_stack(rows)}, inplace=True)
+        assert type(info.value).__name__ == "_InplaceWriteError"
+        assert not store["x"].any() and store["s"] == "old"
+        for row in rows:
+            row["s"] = "new"
+        td.update({"n": lazy_stack(rows)}, inplace=True)
+        assert td["n"] is store
+        assert store["x"].all() and td["n", "s"] == "new"
+        reopened = PersistentTensorDict.from_zarr(tmp_path / "t.zarr")
+        assert reopened["s"] == "new"
+
     def test_inplace_methods_tensor_write_nested_store(self, ztd, tmp_path):
         # #4106: the in-place math with a tensor operand writes to the zarr
         # store that a tensordict holds and returns the tensordict

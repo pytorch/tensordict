@@ -5233,6 +5233,298 @@ def test_update_lazy_source_raises(tmp_path):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("name", ["dim0", "dim1", "stacks", "ragged"])
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        lambda n: TensorDict(n=n, batch_size=[2, 3]),
+        lambda n: TensorDict(n=_ClassXN._from_tensordict(n), batch_size=[2, 3]),
+        lambda n: TensorDict(n=_TypedXN.from_tensordict(n), batch_size=[2, 3]),
+        lambda n: _ClassXN(x=None, n=n, other=None, batch_size=[2, 3]),
+    ],
+    ids=["td", "holds-tensorclass", "holds-typed", "tensorclass"],
+)
+def test_update_inplace_lazy_source_into_held_file(tmp_path, wrap, name):
+    # #4182: update(inplace=True) from a lazy stack replaced a file that the
+    # tensordict holds by copies of its rows, and did not write it
+    source = {"n": _lazy_source(name)}
+    if name == "dim0":
+        # the stack holds the entry
+        source = lazy_stack([TensorDict(n=row) for row in source["n"].tensordicts])
+    expected = _lazy_dest()
+    file = PersistentTensorDict.from_dict(expected, filename=tmp_path / "file.h5")
+    td = wrap(file)
+    held = td.get("n")
+    td.update(source, inplace=True)
+    assert td.get("n") is held
+    TensorDict(n=expected, batch_size=[2, 3]).update(source, inplace=True)
+    assert (expected["n", "y"] > 0).any()
+    torch.testing.assert_close(file.to_tensordict(), expected)
+    # a later write reaches the file too
+    held.zero_()
+    assert (file["x"] == 0).all()
+    file.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        lambda n: TensorDict(n, batch_size=[2, 3]),
+        lambda n: _ClassXN(**n, batch_size=[2, 3]),
+        lambda n: _TypedXN(**n, batch_size=[2, 3]),
+    ],
+    ids=["td", "tensorclass", "typed"],
+)
+@pytest.mark.parametrize("name", ["dim0", "dim1"])
+def test_update_inplace_lazy_source_above_held_file(tmp_path, wrap, name):
+    # #4182: the lazy stack meets a tensordict in memory that holds the file
+    old = _lazy_dest()
+    file = PersistentTensorDict.from_dict(old, filename=tmp_path / "file.h5")
+    held = wrap({"x": old["x"], "n": file, "other": old["other"]})
+    td = TensorDict(deep=TensorDict(held=held, batch_size=[2, 3]), batch_size=[2, 3])
+    source = _lazy_source(name)
+    new = source.to_tensordict()
+    rows = []
+    for row in source.tensordicts:
+        size = row.batch_size
+        row = TensorDict(n=row, x=row["x"], batch_size=size)
+        rows.append(TensorDict(held=row, batch_size=size))
+    td.update({"deep": lazy_stack(rows, source.stack_dim)}, inplace=True)
+    assert td["deep"].get("held") is held
+    assert held.get("n") is file
+    # the tensors in memory are written in place
+    torch.testing.assert_close(old["x"], new["x"])
+    torch.testing.assert_close(file["x"], new["x"])
+    torch.testing.assert_close(file["n", "y"], new["n", "y"])
+    assert (file["other"] == -2).all()
+    file.close()
+
+
+def _file_and_neighbors(tmp_path, to_file=True):
+    """A tensordict that holds a tensordict with a file, a tensor, and a string."""
+    file = TensorDict(x=torch.zeros(3, 3), y=torch.zeros(3), s="old", batch_size=[3])
+    if to_file:
+        file = file.to_h5(tmp_path / "file.h5")
+    n = TensorDict(file=file, x=torch.zeros(3, 3), name="old", batch_size=[3])
+    return TensorDict(n=n, batch_size=[3])
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("keys", [None, [("n", "file"), ("n", "name")]])
+@pytest.mark.parametrize("files", [False, True], ids=["rows", "file-rows"])
+def test_update_inplace_lazy_source_as_in_memory(tmp_path, keys, files):
+    # #4182: each row is broadcast to its own row, only some rows have y, and
+    # the entries next to the file are written too
+    rows = []
+    for i in range(3):
+        x = torch.tensor(i + 1.0)
+        row = TensorDict(file=TensorDict(x=x), x=x, name=f"{i}")
+        if i:
+            row["file", "y"] = x
+        if files:
+            row = row.to_h5(tmp_path / f"{i}.h5")
+        rows.append(row)
+    tds = [_file_and_neighbors(tmp_path, to_file) for to_file in (True, False)]
+    n = tds[0]["n"]
+    for td in tds:
+        td.update({"n": lazy_stack(rows)}, inplace=True, keys_to_update=keys)
+    assert tds[0]["n"] is n
+    file, memory = n["file"], tds[1]["n"]
+    assert isinstance(file, PersistentTensorDict)
+    assert file["x"].tolist() == [[1.0] * 3, [2.0] * 3, [3.0] * 3]
+    assert file["y"].tolist() == [0, 2, 3]
+    assert (n["x"] == (0 if keys else file["x"])).all()
+    for key in ("x", ("file", "x"), ("file", "y")):
+        torch.testing.assert_close(n[key], memory[key])
+    assert n.get("name").tolist() == memory.get("name").tolist() != ["old"] * 3
+    file.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize(
+    "key",
+    [("file", "new"), "new", ("file", "s"), ("file", "y")],
+    ids=["new", "next", "string", "lazy"],
+)
+def test_update_inplace_lazy_source_refused(tmp_path, key):
+    # #4182: update_ cannot add an entry, and keeps a string of the file, which
+    # takes one string for all rows. Next to a lazy stack, it skips an entry that
+    # only some rows have. This raises before anything is written
+    td = _file_and_neighbors(tmp_path)
+    n, file = td["n"], td["n", "file"]
+    one = torch.ones(3)
+    rows = [TensorDict(file=TensorDict(x=one), x=one) for _ in range(3)]
+    for i, row in enumerate(rows):
+        row[key] = f"new{i}" if key == ("file", "s") else one
+    if key == ("file", "y"):
+        n["lazy"] = lazy_stack([TensorDict(z=one) for _ in range(3)])
+        for row in rows:
+            row[key] = one[0]
+        del rows[0][key]
+    source = lazy_stack(rows)
+    with pytest.raises(KeyError, match="cannot write the entries .* of a lazy stack"):
+        td.update({"n": source}, inplace=True)
+    assert td["n"] is n
+    assert not n["x"].any() and not file["x"].any()
+    # the way out that the error names
+    td.update({"n": source.to_tensordict()}, inplace=True)
+    assert td["n"] is n
+    assert n["x"].all() and file["x"].all()
+    if key == ("file", "s"):
+        assert list(file["s"]) == ["new0", "new1", "new2"]
+    else:
+        assert n[key].all() == (key != ("file", "y"))
+    file.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("value", ["old", "new", None], ids=["same", "new", "own"])
+def test_update_inplace_lazy_source_shared_string_of_file(tmp_path, value):
+    # #4182: a string that all rows share is written into the file once, as from
+    # a dense source, and nothing is written if the file has it already
+    file = _file_and_neighbors(tmp_path)["n", "file"]
+    td = TensorDict(n=file, batch_size=[3])
+    # None: the file's own rows
+    rows = [TensorDict(x=torch.ones(3), s=value) for _ in range(3)]
+    rows = file.unbind(0) if value is None else rows
+    td.update({"n": lazy_stack(rows)}, inplace=True)
+    assert td["n"] is file
+    assert file["s"] == (b"new" if value == "new" else b"old")
+    assert (file["x"] == (0 if value is None else 1)).all()
+    file.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("nested", [False, True])
+def test_update_inplace_lazy_source_shared_string_locked(tmp_path, nested):
+    # #4182: a locked tensordict reads the new string of the file
+    file = TensorDict(s="old", g=TensorDict(s="old"), batch_size=[3])
+    file = file.to_h5(tmp_path / "file.h5")
+    td = TensorDict(n=file, batch_size=[3]).lock_()
+    key = ("g", "s") if nested else ("s",)
+    row = TensorDict(g=TensorDict(s="new")) if nested else TensorDict(s="new")
+    assert td.get(("n", *key)).data == b"old"
+    td.update({"n": lazy_stack([row] * 3)}, inplace=True)
+    assert td["n"] is file
+    assert td.get(("n", *key)).data == b"new"
+    file.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("same", [True, False, "mixed"])
+def test_update_inplace_lazy_source_tensor_for_string_of_file(tmp_path, same):
+    # #4182: a tensor for a string of the file raises the error of main, and
+    # nothing is written
+    file = TensorDict(x=torch.zeros(3), s="old", batch_size=[3])
+    file = file.to_h5(tmp_path / "file.h5")
+    td = TensorDict(n=file, batch_size=[3])
+    rows = [
+        TensorDict(x=torch.ones(()), s=torch.tensor(5 if same else i)) for i in range(3)
+    ]
+    if same == "mixed":
+        # a tensor first, then a string
+        rows[1]["s"] = "new"
+    with pytest.raises(RuntimeError, match="Failed to update 's'") as info:
+        td.update({"n": lazy_stack(rows)}, inplace=True)
+    assert type(info.value).__name__ == "_InplaceWriteError"
+    assert not file["x"].any() and file["s"] == b"old"
+    file.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_update_inplace_lazy_source_bad_shape_next_to_string(tmp_path):
+    # #4182: an error leaves the string next to the file as it was
+    td = _file_and_neighbors(tmp_path)
+    n, file = td["n"], td["n", "file"]
+    rows = [
+        TensorDict(file=TensorDict(x=torch.ones(5)), x=torch.ones(3), name=f"{i}")
+        for i in range(3)
+    ]
+    with pytest.raises(RuntimeError, match="shape"):
+        td.update({"n": lazy_stack(rows)}, inplace=True)
+    assert td["n"] is n
+    assert type(n.get("name")) is NonTensorData and n["name"] == "old"
+    assert not n["x"].any() and not file["x"].any()
+    file.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("nested", [False, True])
+def test_update_inplace_lazy_source_into_read_only_file(tmp_path, nested):
+    # #4182: as from a dense source, but before anything else is written
+    TensorDict(x=torch.zeros(3), batch_size=[3]).to_h5(tmp_path / "file.h5").close()
+    file = PersistentTensorDict.from_h5(tmp_path / "file.h5")
+    x = torch.zeros(3)
+    td = TensorDict(n=TensorDict(x=x, file=file), batch_size=[3])
+    td["n"].batch_size = [3]
+    one = torch.ones(())
+    row = TensorDict(x=one, file=TensorDict(x=one))
+    if not nested:
+        td, row = TensorDict(n=file, batch_size=[3]), row["file"]
+    held = td["n"]
+    with pytest.raises(OSError, match="no write intent"):
+        td.update({"n": lazy_stack([row] * 3)}, inplace=True)
+    assert td["n"] is held
+    assert not x.any() and not file["x"].any()
+    file.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_update_inplace_lazy_source_without_value_for_file(tmp_path):
+    # #4182: these calls write the entries that they wrote before
+    td = _file_and_neighbors(tmp_path)
+    x, file = td["n", "x"], td["n", "file"]
+    rows = [TensorDict(x=torch.ones(3)), TensorDict(), TensorDict(new=torch.ones(3))]
+    td.update({"n": lazy_stack(rows)}, inplace=True)
+    assert x[:, 0].tolist() == [1, 0, 0]
+    assert not file["x"].any()
+    # the file itself stays the entry
+    td = TensorDict(n=file, batch_size=[3])
+    rows = [TensorDict(x=torch.zeros(i)) for i in (3, 4, 5)]
+    td.update({"n": lazy_stack(rows)}, inplace=True, keys_to_update=[("n", "y")])
+    assert td["n"] is file
+    file.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_update_inplace_file_rows_into_held_file(tmp_path):
+    # #4182: the rows of the source can be files, also the rows of the
+    # destination in another order
+    old = _lazy_dest()
+    old["x"] = torch.arange(6.0).view(2, 3)
+    file = PersistentTensorDict.from_dict(old, filename=tmp_path / "file.h5")
+    td = TensorDict(n=file, batch_size=[2, 3])
+    td.update({"n": lazy_stack(file.unbind(0)[::-1])}, inplace=True)
+    torch.testing.assert_close(file["x"], old["x"].flip(0))
+    rows = [
+        PersistentTensorDict.from_dict(row, filename=tmp_path / f"{i}.h5")
+        for i, row in enumerate(_lazy_source("dim0").tensordicts)
+    ]
+    td.update({"n": lazy_stack(rows)}, inplace=True, keys_to_update=[("n", "x")])
+    assert td["n"] is file
+    torch.testing.assert_close(file["x"], _lazy_source("dim0")["x"])
+    torch.testing.assert_close(file["n", "y"], old["n", "y"])
+    for f in (file, *rows):
+        f.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_update_inplace_shorter_lazy_source_into_held_file(tmp_path):
+    # #4182: with another number of rows, the entry becomes a lazy stack in
+    # memory, as before
+    old = TensorDict(x=torch.zeros(3), batch_size=[3])
+    file = PersistentTensorDict.from_dict(old, filename=tmp_path / "file.h5")
+    td = TensorDict(n=file)
+    source = lazy_stack([TensorDict(x=torch.ones(())) for _ in range(2)])
+    td.update({"n": source}, inplace=True, update_batch_size=True)
+    assert td["n"].batch_size == (2,)
+    assert (td["n", "x"] == 1).all()
+    assert (file["x"] == 0).all()
+    file.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_inplace_read_only_warns(tmp_path):
     # from_h5 opens files read-only by default: the in-place methods leave the
     # file unchanged, as before they wrote to files, and warn that this will

@@ -237,6 +237,7 @@ T = TypeVar("T", bound="TensorCollection")
 
 
 if TYPE_CHECKING:
+    from tensordict._lazy import LazyStackedTensorDict
     from typing_extensions import Self
 else:
     Self = Any
@@ -4338,6 +4339,146 @@ def _copy_of_entries(
                 value = _copy_of_entries(value, nested, None if copied else set())
         copies[name] = value
     return TensorDict._new_unsafe(copies, batch_size=td.batch_size, device=td.device)
+
+
+def _held_files(td: TensorDictBase) -> dict[tuple[str, ...], TensorDictBase]:
+    """The h5 and zarr files in ``td``, by their key as a tuple: ``()`` if it is one, or wraps one.
+
+    The members of a lazy stack are left out: ``update`` writes these files.
+    """
+    if type(td) is not _TENSORDICT_TYPE:
+        from tensordict._td import TensorDict
+        from tensordict.persistent import PersistentTensorDict
+
+        td = _unwrap(td)
+        if not isinstance(td, TensorDict):
+            return {(): td} if isinstance(td, PersistentTensorDict) else {}
+    return {
+        (name, *path): file
+        for name, value in td._tensordict.items()
+        # the first two tests only save time
+        if type(value) is not Tensor
+        and (type(value) is _TENSORDICT_TYPE or _is_tensor_collection(type(value)))
+        for path, file in _held_files(value).items()
+    }
+
+
+def _update_held_files(
+    td: TensorDictBase,
+    stack: LazyStackedTensorDict,
+    keys_to_update: tuple | None,
+    non_blocking: bool,
+) -> bool:
+    """Calls ``td.update_(stack)`` if it writes into an h5 or zarr file that ``td`` is or holds, else returns ``False``.
+
+    ``update`` would write into the rows of the file, which are copies. What
+    ``update_`` cannot write raises before anything is written.
+    """
+    files = _held_files(td)
+    if not files:
+        return False
+    from tensordict.tensorclass import NonTensorData, NonTensorDataBase
+
+    dim = slice(stack.stack_dim, stack.stack_dim + 1)
+    if td.shape[dim] != stack.shape[dim]:
+        return False
+    keys = set(_all_leaf_keys(stack))
+    if keys_to_update is not None:
+        selection = _selection_trie(keys_to_update)
+        keys = {key for key in keys if _is_key_selected(key, selection)}
+    in_files = {
+        key: (file, key[len(path) :])
+        for path, file in files.items()
+        for key in keys
+        if key[: len(path)] == path != key
+    }
+    if not in_files:
+        # nothing for the file: if it is td, it stays as it is
+        return () in files
+    held = td.keys(True, True, is_leaf=_is_leaf_nontensor)
+    # next to a lazy stack, update_() skips the entries that only some rows have,
+    # and broadcasts the rows from the wrong end
+    held = () if _has_lazy_stack(td) else map(_unravel_key_to_tuple, held)
+    refused = keys.difference(held)
+    # the non-tensor data in the files: one value for all rows, written as by a
+    # dense source
+    shared = {}
+    for key, (file, subkey) in in_files.items():
+        if key in refused or not _is_non_tensor(file.entry_class(subkey)):
+            continue
+        # a tensor for non-tensor data of the file: update() raises as it did,
+        # before it writes the file
+        try:
+            value = stack.get(key, None)
+        except (TypeError, AttributeError):
+            # the rows mix tensors and non-tensor data: a TypeError if a row with
+            # non-tensor data comes first, an AttributeError if a tensor does
+            return False
+        if isinstance(value, Tensor):
+            return False
+        # one value if all rows hold it
+        value = getattr(value, "data", NO_DEFAULT)
+        if value is NO_DEFAULT:
+            refused.add(key)
+        else:
+            shared[key] = value
+    for key, (file, subkey) in in_files.items():
+        if key not in refused and file._storage_is_read_only():
+            # raises the error of the file
+            file.set_(subkey, file.get(subkey))
+    if refused:
+        raise KeyError(
+            "update() cannot write the entries "
+            f"{[unravel_key(key) for key in sorted(refused)]} of a lazy stack into, or "
+            "next to, an h5 or zarr file: the destination lacks them, the file "
+            "holds non-tensor data there that the rows do not share, or the "
+            "destination holds a lazy stack too. "
+            "Call to_tensordict() on the lazy stack first: this leaves out the "
+            "entries that only some rows have."
+        )
+    converted = []
+    for key in keys.difference(in_files):
+        value = td._get_tuple(key, None)
+        if isinstance(value, NonTensorDataBase):
+            # update_() does not write into a value that all rows share
+            converted.append((key, value))
+            td._set_tuple(
+                key,
+                value.maybe_to_stack(),
+                inplace=False,
+                validated=True,
+                non_blocking=non_blocking,
+            )
+    source = stack
+    if keys_to_update is not None or shared:
+        # update_(keys_to_update=...) makes a lazy stack of files dense
+        keys -= shared.keys()
+        source = stack._fast_apply(
+            lambda key, value: value if _unravel_key_to_tuple(key) in keys else None,
+            named=True,
+            nested_keys=True,
+            filter_empty=True,
+            is_leaf=_is_leaf_nontensor,
+        )
+    try:
+        td.update_(source, non_blocking=non_blocking)
+    except BaseException:
+        # leave what the call found
+        for key, value in converted:
+            td._set_tuple(
+                key, value, inplace=False, validated=True, non_blocking=non_blocking
+            )
+        raise
+    for key, value in shared.items():
+        file, subkey = in_files[key]
+        old = file.get(subkey)
+        same = getattr(old, "data", NO_DEFAULT) == value
+        if not (isinstance(same, bool) and same):
+            file.set_(subkey, NonTensorData(value, batch_size=old.batch_size))
+            # a locked file would read the old value (#3589)
+            holder = file._get_tuple(subkey[:-1], NO_DEFAULT) if subkey[1:] else file
+            holder._erase_cache_and_parents()
+    return True
 
 
 def _has_nested_copies(td: TensorDictBase) -> bool:
@@ -9229,6 +9370,20 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
                         value_is_lazy_stack = isinstance(value, LazyStackedTensorDict)
                         target_is_lazy_stack = isinstance(target, LazyStackedTensorDict)
+                        if (
+                            inplace
+                            and value_is_lazy_stack
+                            and not is_compiling()
+                            and not self._reads_return_copies
+                            and _update_held_files(
+                                target,
+                                value,
+                                _prune_selected_keys(keys_to_update, firstkey),
+                                non_blocking,
+                            )
+                        ):
+                            # the rows of a file are copies (#4182)
+                            continue
                         if value_is_lazy_stack and not target_is_lazy_stack:
                             sub_keys_to_update = _prune_selected_keys(
                                 keys_to_update, firstkey
