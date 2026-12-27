@@ -13,6 +13,7 @@ mixin imports in ``tensordict/base.py`` gives the other rules.
 
 from __future__ import annotations
 
+import bisect
 import collections
 import concurrent.futures
 import itertools
@@ -22,6 +23,7 @@ import shutil
 import sys
 import tempfile
 import warnings
+import weakref
 from concurrent.futures import wait
 from copy import copy
 from pathlib import Path
@@ -472,6 +474,113 @@ def _check_flat_state_dict_keys(td, prefix: str) -> None:
             f"in the flat state dict key {flat_key!r}. Use state_dict(flatten=False) "
             "to keep them apart."
         )
+
+
+class _SavedFolder(weakref.ref):
+    """A weakref to the tensordict of a tensorclass loaded from ``folder``."""
+
+    __slots__ = ("folder", "key")
+
+
+def _forget_saved_folder(ref: _SavedFolder) -> None:
+    if _SAVED_FOLDERS.get(ref.key) is ref:
+        _SAVED_FOLDERS.pop(ref.key, None)
+
+
+# The folder that a tensorclass was loaded from, by the id() of its tensordict:
+# kept out of both objects, so that no call of either sees it (#4174)
+_SAVED_FOLDERS: dict[int, _SavedFolder] = {}
+
+
+def _record_saved_folder(td, folder) -> None:
+    ref = _SavedFolder(td, _forget_saved_folder)
+    ref.folder, ref.key = folder, id(td)
+    _SAVED_FOLDERS[ref.key] = ref
+
+
+# The data of a non-tensor entry that memmap_() without a path saves into the
+# folder: plain values, by exact type, which map no file
+_PLAIN_DATA_TYPES = frozenset({str, bytes, int, float, bool, complex, type(None)})
+
+
+def _maps_files(kept: list) -> bool:
+    """Whether each ``(filename, address)`` of ``kept`` maps the file that is at ``filename`` now (Linux only)."""
+    try:
+        with open("/proc/self/maps") as maps:
+            lines = [line.split(maxsplit=5) for line in maps]
+        starts = [int(fields[0].split("-")[0], 16) for fields in lines]
+        for filename, address in kept:
+            fields = lines[bisect.bisect_right(starts, address) - 1]
+            start, end = (int(x, 16) for x in fields[0].split("-"))
+            major, minor = (int(x, 16) for x in fields[3].split(":"))
+            st = os.stat(filename)
+            if not start <= address < end or (
+                os.makedev(major, minor),
+                int(fields[4]),
+            ) != (st.st_dev, st.st_ino):
+                return False
+    except Exception:  # no /proc (macOS, Windows), or a file is gone
+        return False
+    return True
+
+
+def _saved_folder(td, copy_existing: bool, return_early: bool):
+    """The directory that memmap_() writes to without a path."""
+    prefix = td._memmap_prefix
+    if copy_existing or return_early or not _is_tensorclass(type(td)):
+        return prefix
+    # #4174: a tensorclass loaded from a folder keeps its tensors in
+    # folder/_tensordict, its _memmap_prefix. A save there raises if a tensor
+    # is mapped to a file of the folder: save into the folder, as
+    # memmap_(folder) does, if each such tensor maps the file at its path
+    inner = td._tensordict
+    ref = _SAVED_FOLDERS.get(id(inner))
+    if ref is None or ref() is not inner:
+        return prefix
+    folder = ref.folder
+    if prefix != folder / "_tensordict":
+        return prefix
+    files = os.path.join(os.path.abspath(prefix), "")
+    # main's route writes into this folder: a tensor mapped there may be in
+    # its place already
+    second = os.path.join(files, "_tensordict", "")
+    # Imported here: these modules import this one.
+    from tensordict._td import TensorDict
+    from tensordict.tensorclass import NonTensorStack
+
+    # Only TensorDicts, tensorclasses over one, and non-tensor entries of
+    # plain values, opened leaf by leaf; any other container (a lazy stack,
+    # a view, a subclass) takes main's route
+    kept = []
+    nodes = [td]
+    for value in nodes:
+        cls = type(value)
+        if isinstance(value, torch.Tensor):
+            if (
+                isinstance(value, MemoryMappedTensor)
+                and value._filename is not None
+                and not value.requires_grad
+            ):
+                filename = os.path.abspath(value._filename)
+                if filename.startswith(files) and not filename.startswith(second):
+                    kept.append((filename, value.untyped_storage().data_ptr()))
+        elif cls is TensorDict:
+            nodes += value._tensordict.values()
+        elif cls is NonTensorStack:
+            nodes += value.tensordicts
+        elif not _is_tensorclass(cls) or type(value._tensordict) is not TensorDict:
+            return prefix
+        elif not cls._is_non_tensor:
+            nodes.append(value._tensordict)
+        elif value._tensordict._tensordict or any(
+            type(data) not in _PLAIN_DATA_TYPES
+            for key, data in value._non_tensordict.items()
+            if key != "_metadata"
+        ):  # a non-tensor entry whose data can map a file
+            return prefix
+    if kept and _maps_files(kept):
+        return folder
+    return prefix
 
 
 class _Serialization:
@@ -1999,7 +2108,11 @@ class _Serialization:
             raise RuntimeError(
                 "Converting a sub-tensordict values to memmap cannot be done."
             )
-        prefix = Path(prefix) if prefix is not None else self._memmap_prefix
+        prefix = (
+            Path(prefix)
+            if prefix is not None
+            else _saved_folder(self, copy_existing, return_early and num_threads > 1)
+        )
         if atomic:
             if return_early:
                 raise NotImplementedError(
