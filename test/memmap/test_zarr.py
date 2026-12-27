@@ -2872,6 +2872,15 @@ class TestZarrWriteOps:
                 torch.testing.assert_close(td.detach()[k], expected)
                 torch.testing.assert_close(td.flatten_keys()[".".join(k)], expected)
 
+    def test_locked_store_get_string_after_set_(self, tmp_path):
+        # #3989: a locked store read the old string with get() after set_
+        # wrote a new one
+        data = TensorDict(x=torch.zeros(3, 2), s="old", batch_size=[3])
+        store = data.to_zarr(tmp_path / "s.zarr").lock_()
+        store.get("s")
+        store.set_("s", NonTensorData("new", batch_size=[3]))
+        assert store.get("s").data == "new"
+
     def test_locked_store_gives_its_groups_after_write(self, ztd, tmp_path):
         # #3989: a locked store gives the groups that it gives unlocked, also
         # after a write has erased its lock cache, a change of its groups, and

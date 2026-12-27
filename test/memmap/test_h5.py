@@ -4715,6 +4715,19 @@ def test_locked_file_reads_group_replaced_by_tensor(tmp_path, replace):
     file.unlock_().close()
 
 
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_locked_file_get_string_after_set_(tmp_path):
+    # #3989: a locked file read the old string with get() after set_ wrote a
+    # new one
+    data = TensorDict(x=torch.zeros(3, 2), s="old", batch_size=[3])
+    file = data.to_h5(tmp_path / "file.h5").lock_()
+    file.get("s")
+    file.set_("s", NonTensorData("new", batch_size=[3]))
+    value = file.get("s").data
+    assert (value.decode() if isinstance(value, bytes) else value) == "new"
+    file.unlock_().close()
+
+
 class _FileN(TensorClass):
     n: TensorDict
 
