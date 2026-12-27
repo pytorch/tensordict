@@ -8668,9 +8668,8 @@ explains it.
 Run the examples in order in one Python session:
 
 ```
->>> import dataclasses
 >>> import torch
->>> from tensordict import NonTensorData, TensorClass, TensorDict, is_floating
+>>> from tensordict import NonTensorData, TensorDict, is_floating
 ```
 
 ## `len`, `bool`, and `==` do not look at the keys
@@ -8947,36 +8946,6 @@ batch, wrap it in a [`NonTensorData`](reference/generated/tensordict.NonTensorDa
 ```
 
 [Non-tensor data and unbatched entries](concepts/non_tensor.html#non-tensor-data) explains how strings and other objects are stored.
-
-## A tensor default of a tensorclass field is shared
-
-Python evaluates the default of a field once, when it creates the class. A
-tensor default is therefore one tensor that every instance shares, and an
-in-place change through one instance shows in all of them:
-
-```
->>> class Counter(TensorClass):
-... count: torch.Tensor = torch.zeros(3)
->>> a, b = Counter(), Counter()
->>> _ = a.count.add_(1)
->>> b.count
-tensor([1., 1., 1.])
-```
-
-To give each instance its own tensor, use
-[`dataclasses.field()`](https://docs.python.org/3/library/dataclasses.html#dataclasses.field) with a `default_factory`:
-
-```
->>> class Counter(TensorClass):
-... count: torch.Tensor = dataclasses.field(default_factory=lambda: torch.zeros(3))
->>> a, b = Counter(), Counter()
->>> _ = a.count.add_(1)
->>> b.count
-tensor([0., 0., 0.])
-```
-
-A default of `None` that `__post_init__` replaces works too (see
-[__post_init__](tensorclass.html#tensorclass-post-init)).
 
 ---
 
@@ -12189,14 +12158,14 @@ these keyword arguments: `Foo(tensor=..., batch_size=[3])`.
 
 A field declared with [`dataclasses.field()`](https://docs.python.org/3/library/dataclasses.html#dataclasses.field) keeps its `default`,
 `default_factory` and `metadata`, and `repr=False` leaves it out of
-the repr. The options `init=False`, `compare=False` and
-`kw_only=True` are ignored, and the class warns about each when it is
-defined, unless a method of the class (`__init__`, `__eq__` and
-`__ne__`) replaces the one that ignores the option. Positional arguments
-go to the fields in the order they are declared, and warn where the
-signature of `__init__` maps them differently. The class keyword
-`kw_only=True` makes the fields of the class keyword-only, as in a
-dataclass. A [`dataclasses.InitVar`](https://docs.python.org/3/library/dataclasses.html#dataclasses.InitVar) goes to `__post_init__`, as
+the repr. The options `init=False` and `compare=False` are ignored,
+and the class warns about each when it is defined, unless a method of the
+class (`__init__`, `__eq__` and `__ne__`) replaces the one that
+ignores the option. Positional arguments follow the signature of
+`__init__`, as in a dataclass, so they skip a field with `kw_only=True`
+or `init=False`. The class keyword `kw_only=True` makes the fields of
+the class keyword-only. Each instance gets its own copy of a tensor
+default. A [`dataclasses.InitVar`](https://docs.python.org/3/library/dataclasses.html#dataclasses.InitVar) goes to `__post_init__`, as
 in a dataclass. See [Field options, kw_only and InitVar](../../tensorclass.html#tensorclass-field-options).
 
 Keyword Arguments:
@@ -12422,11 +12391,9 @@ torch.Size([1, 3])
 
 Builds an instance of the tensorclass from a dictionary of its fields.
 
-The fields that `input_dict` misses are set to `None`, also those that
-declare a default or a default factory. Starting with TensorDict 0.17, the
-default will change to filling these fields with their defaults, as the
-constructor does. Until then, a call that misses such a field warns with a
-[`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning).
+Since TensorDict 0.17, the fields that `input_dict` misses get their
+default or the value of their default factory, as in the constructor. Those
+without a default are set to `None`.
 
 Parameters:
 
@@ -12436,9 +12403,10 @@ tensordicts, or tensorclasses for the fields annotated with one.
 Keyword Arguments:
 
 - **auto_batch_size** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, sets the batch size to
-the largest leading shape that all the entries share. Defaults to
-`None`, which behaves like `False`, unless `batch_dims` is
-passed: then it behaves like `True`.
+the largest leading shape that all the entries of `input_dict`
+share. A default that does not fit it raises, as in the
+constructor. Defaults to `None`, which behaves like `False`,
+unless `batch_dims` is passed: then it behaves like `True`.
 - **batch_size** ([*Size*](https://docs.pytorch.org/docs/stable/size.html#torch.Size)*or*[*list*](https://docs.python.org/3/builtins/stdtypes.html#list)*of*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the batch size of
 the result: the leading dimensions that all its entries share.
 Defaults to `None`, which gives an empty batch size unless
@@ -12516,11 +12484,9 @@ arguments of [`get()`](tensordict.TensorDictBase.get.html#tensordict.TensorDictB
 fields.
 
 A nested key that runs through a tensor field, such as
-`tc.get(("x", "y"))` for a tensor `x`, returns `None` and warns.
-Starting with TensorDict 0.17, the default will change to raising the
-`ValueError` that [`get()`](tensordict.TensorDictBase.get.html#tensordict.TensorDictBase.get) raises. A
-default passed explicitly, as in `tc.get(("x", "y"), None)`, is
-returned without a warning.
+`tc.get(("x", "y"))` for a tensor `x`, raises a `ValueError`, as
+[`get()`](tensordict.TensorDictBase.get.html#tensordict.TensorDictBase.get) does. A default passed explicitly,
+as in `tc.get(("x", "y"), None)`, is returned.
 
 Parameters:
 
@@ -12728,12 +12694,6 @@ arguments: the existing tensors keep their storage. The fields can also
 be passed as keyword arguments, `tc.update_(x=value)`. `inplace` has
 no effect.
 
-A tensorclass or dict source ignores `clone`, `non_blocking` and
-`keys_to_update`: the entries that `keys_to_update` leaves out are
-written too, and the call warns. Starting with TensorDict 0.17, the default
-will change to writing only the entries in `keys_to_update`, as for a
-TensorDict source.
-
 Examples
 
 ```
@@ -12753,14 +12713,20 @@ update_at_(*input_dict_or_td: [dict](https://docs.python.org/3/builtins/stdtypes
 Writes the entries of a dictionary, a tensordict or a tensorclass in place at an index, and returns `self`.
 
 Works as [`update_at_()`](tensordict.TensorDictBase.update_at_.html#tensordict.TensorDictBase.update_at_), which describes
-the arguments, with one difference. A tensorclass or dict source that
-[`update()`](tensordict.TensorDictBase.update.html#tensordict.TensorDictBase.update) accepts, such as one with the
-batch size of the tensorclass, goes to
-[`update()`](tensordict.TensorDictBase.update.html#tensordict.TensorDictBase.update) instead: its entries replace
-those of the tensorclass whatever the index, and the call warns. Starting
-with TensorDict 0.17, the default will change to writing such a source in
-place at the index, as [`update_at_()`](tensordict.TensorDictBase.update_at_.html#tensordict.TensorDictBase.update_at_)
-does.
+the arguments: the existing tensors keep their storage, and the source has
+the shape of `tc[idx]`.
+
+Examples
+
+```
+>>> import torch
+>>> from tensordict import TensorClass
+>>> class Foo(TensorClass):
+... x: torch.Tensor
+>>> foo = Foo(x=torch.zeros(3), batch_size=[3])
+>>> foo.update_at_(Foo(x=torch.ones(())), 0).x
+tensor([1., 0., 0.])
+```
 
 ## Tutorials that use `TensorClass`
 
@@ -29190,16 +29156,19 @@ number of batch dimensions. Exclusive with `batch_size`.
 Defaults to `None`.
 - **names** ([*list*](https://docs.python.org/3/builtins/stdtypes.html#list)*of*[*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*,**optional*) - the names of the batch dimensions,
 one per dimension. Defaults to `None`.
-- **check** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, warns with a
-[`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning) when `input_dict` misses a required
-field. Starting with TensorDict 0.17, the default will change
-to raising the `TypeError` that the constructor raises. Pass
-`False` to build an instance without these fields; reading
-one then raises `AttributeError`. Defaults to `True`.
+- **check** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, checks that `input_dict`
+holds every required field. Pass `False` to build an instance
+without these fields; reading one then raises
+`AttributeError`. Defaults to `True`.
 
 Returns:
 
 A new instance of the class.
+
+Raises:
+
+[**TypeError**](https://docs.python.org/3/builtins/exceptions.html#TypeError) - if `check=True` and `input_dict` misses required
+ fields (since TensorDict 0.17).
 
 Examples
 
@@ -30653,12 +30622,7 @@ where it is.
 
 The class flags are described in [`TensorClass`](tensordict.TensorClass.html#tensordict.TensorClass). Pass
 at most one of `autocast`, `nocast` and `tensor_only`, as for
-[`tensorclass()`](tensordict.tensorclass.html#tensordict.tensorclass). When the flags are applied (not with
-`dest_cls`, and not for a type that is already a tensorclass),
-`autocast` with `nocast`, or, for a type, `tensor_only` with either
-of them, emits a `FutureWarning` today. Starting with TensorDict 0.17,
-the default will change to raising the `TypeError` that
-[`tensorclass()`](tensordict.tensorclass.html#tensordict.tensorclass) raises.
+[`tensorclass()`](tensordict.tensorclass.html#tensordict.tensorclass).
 
 Returns:
 
@@ -30667,9 +30631,11 @@ otherwise.
 
 Raises:
 
-[**TypeError**](https://docs.python.org/3/builtins/exceptions.html#TypeError) - if `obj` is not a dataclass instance or type, or if, for
- an instance, `tensor_only` is combined with `autocast` or
- `nocast`, or `auto_batch_size=True` with `batch_size`.
+[**TypeError**](https://docs.python.org/3/builtins/exceptions.html#TypeError) - if `obj` is not a dataclass instance or type, if
+ `auto_batch_size=True` is combined with `batch_size` for an
+ instance, or if exclusive class flags are combined. The flags are
+ not checked where they have no effect: with `dest_cls`, and for
+ a type that is already a tensorclass.
 
 Examples
 
@@ -42527,25 +42493,25 @@ have a different layout that this page does not specify.
 
 # Computation times
 
-**01:21.176** total execution time for 16 files **from all galleries**:
+**01:26.410** total execution time for 16 files **from all galleries**:
 
 | Example | Time | Mem (MB) |
 | --- | --- | --- |
-| [Benchmarking TensorDict serialization speed](tutorials/serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`reference/generated/tutorials/serialization_speed.py`) | 00:32.280 | 0.0 |
-| [Building models with TensorDictModule](tutorials/tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`reference/generated/tutorials/tensordict_module.py`) | 00:16.273 | 0.0 |
-| [Using TensorDict for datasets](tutorials/data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`reference/generated/tutorials/data_fashion.py`) | 00:14.402 | 0.0 |
-| [Building tensordicts from streams](tutorials/streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`reference/generated/tutorials/streamed_tensordict.py`) | 00:06.319 | 0.0 |
-| [Training on crystals of different sizes](tutorials/packed_crystals.html#sphx-glr-tutorials-packed-crystals-py) (`reference/generated/tutorials/packed_crystals.py`) | 00:04.953 | 0.0 |
-| [Using tensorclasses for datasets](tutorials/tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`reference/generated/tutorials/tensorclass_fashion.py`) | 00:04.036 | 0.0 |
-| [Batched data loading with tensorclasses](tutorials/tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`reference/generated/tutorials/tensorclass_imagenet.py`) | 00:01.450 | 0.0 |
-| [Simulating particles with a tensorclass](tutorials/tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`reference/generated/tutorials/tensorclass_particles.py`) | 00:00.813 | 0.0 |
-| [Changing the shape of a TensorDict](tutorials/tensordict_shapes.html#sphx-glr-tutorials-tensordict-shapes-py) (`reference/generated/tutorials/tensordict_shapes.py`) | 00:00.351 | 0.0 |
-| [Storing TensorDicts in zarr](tutorials/zarr_storage.html#sphx-glr-tutorials-zarr-storage-py) (`reference/generated/tutorials/zarr_storage.py`) | 00:00.149 | 0.0 |
+| [Benchmarking TensorDict serialization speed](tutorials/serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`reference/generated/tutorials/serialization_speed.py`) | 00:35.930 | 0.0 |
+| [Building models with TensorDictModule](tutorials/tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`reference/generated/tutorials/tensordict_module.py`) | 00:16.952 | 0.0 |
+| [Using TensorDict for datasets](tutorials/data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`reference/generated/tutorials/data_fashion.py`) | 00:14.675 | 0.0 |
+| [Building tensordicts from streams](tutorials/streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`reference/generated/tutorials/streamed_tensordict.py`) | 00:06.328 | 0.0 |
+| [Training on crystals of different sizes](tutorials/packed_crystals.html#sphx-glr-tutorials-packed-crystals-py) (`reference/generated/tutorials/packed_crystals.py`) | 00:04.972 | 0.0 |
+| [Using tensorclasses for datasets](tutorials/tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`reference/generated/tutorials/tensorclass_fashion.py`) | 00:04.606 | 0.0 |
+| [Batched data loading with tensorclasses](tutorials/tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`reference/generated/tutorials/tensorclass_imagenet.py`) | 00:01.506 | 0.0 |
+| [Simulating particles with a tensorclass](tutorials/tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`reference/generated/tutorials/tensorclass_particles.py`) | 00:00.817 | 0.0 |
+| [Changing the shape of a TensorDict](tutorials/tensordict_shapes.html#sphx-glr-tutorials-tensordict-shapes-py) (`reference/generated/tutorials/tensordict_shapes.py`) | 00:00.362 | 0.0 |
 | [Exporting tensordict modules](tutorials/export.html#sphx-glr-tutorials-export-py) (`reference/generated/tutorials/export.py`) | 00:00.122 | 0.0 |
-| [Functional calls and ensembles with TensorDict](tutorials/functional.html#sphx-glr-tutorials-functional-py) (`reference/generated/tutorials/functional.py`) | 00:00.008 | 0.0 |
+| [Storing TensorDicts in zarr](tutorials/zarr_storage.html#sphx-glr-tutorials-zarr-storage-py) (`reference/generated/tutorials/zarr_storage.py`) | 00:00.107 | 0.0 |
+| [Functional calls and ensembles with TensorDict](tutorials/functional.html#sphx-glr-tutorials-functional-py) (`reference/generated/tutorials/functional.py`) | 00:00.009 | 0.0 |
 | [Getting, setting, and nesting keys](tutorials/tensordict_keys.html#sphx-glr-tutorials-tensordict-keys-py) (`reference/generated/tutorials/tensordict_keys.py`) | 00:00.008 | 0.0 |
-| [Devices and memory-mapped tensors](tutorials/tensordict_memory.html#sphx-glr-tutorials-tensordict-memory-py) (`reference/generated/tutorials/tensordict_memory.py`) | 00:00.005 | 0.0 |
-| [Slicing, indexing, and masking](tutorials/tensordict_slicing.html#sphx-glr-tutorials-tensordict-slicing-py) (`reference/generated/tutorials/tensordict_slicing.py`) | 00:00.004 | 0.0 |
+| [Devices and memory-mapped tensors](tutorials/tensordict_memory.html#sphx-glr-tutorials-tensordict-memory-py) (`reference/generated/tutorials/tensordict_memory.py`) | 00:00.006 | 0.0 |
+| [Slicing, indexing, and masking](tutorials/tensordict_slicing.html#sphx-glr-tutorials-tensordict-slicing-py) (`reference/generated/tutorials/tensordict_slicing.py`) | 00:00.005 | 0.0 |
 | [Filling a TensorDict row by row](tutorials/tensordict_preallocation.html#sphx-glr-tutorials-tensordict-preallocation-py) (`reference/generated/tutorials/tensordict_preallocation.py`) | 00:00.003 | 0.0 |
 
 ---
@@ -43260,12 +43226,10 @@ True
 ```
 
 Assigning a name that is not a field, as an attribute or with `set()`,
-raises `AttributeError`. `set_non_tensor()`, `setdefault()`,
-`create_nested()`, `rename_key_()`, `update()` with a `TensorDict`
-or another tensorclass, and an indexed assignment of a `TensorDict`
-(`data[idx] = td`) still store such a key, and warn with a
-`DeprecationWarning`. Storing such a key with them is deprecated and will be
-removed in TensorDict 0.17: they will then raise `AttributeError` too.
+raises `AttributeError`. Since TensorDict 0.17, so do `set_non_tensor()`,
+`setdefault()`, `create_nested()`, `rename_key_()`, `update()` with a
+`TensorDict` or another tensorclass, and an indexed assignment of a
+`TensorDict` (`data[idx] = td`).
 
 To test whether an object is a tensordict or a tensorclass, use
 [`is_tensor_collection()`](reference/generated/tensordict.is_tensor_collection.html#tensordict.is_tensor_collection). `to_tensordict()` returns a copy
@@ -43321,30 +43285,36 @@ tensor([0.4000, 0.2000, 0.2000, 0.2000])
 
 ### Field defaults
 
-A field can have a default, as in a dataclass. A tensor default, such as
-`step: torch.Tensor = torch.tensor(0)`, is one tensor that every instance
-shares, and the class too: an in-place change on one instance, such as
-`obj.step.add_(1)`, changes the others and the default. The same holds for
-a `TensorDict` or tensorclass default. Python 3.11 and later refuse most of
-these, as they refuse a `list` default (a `TensorDict`, a tensorclass that
-is not frozen), but accept a frozen tensorclass or a `TensorDictParams`
-default; Python 3.10 accepts them all. Creating a class
-with such a default emits a `FutureWarning` for each such field. Starting
-with TensorDict 0.17, the default will change to giving each instance its own
-copy (a clone) of the default. To get a copy for each instance now, use a
-default factory:
+A field can have a default, as in a dataclass. Since TensorDict 0.17, each
+instance gets its own copy of a tensor default (a clone, or a new parameter for
+an `nn.Parameter`), so an in-place change on one instance leaves the others
+as they are:
 
 ```
->>> import dataclasses
 >>> class State(TensorClass):
-... step: torch.Tensor = dataclasses.field(
-... default_factory=lambda: torch.tensor(0)
-... )
+... step: torch.Tensor = torch.tensor(0)
 >>> a, b = State(), State()
 >>> a.step.add_(1)
 tensor(1)
 >>> b.step
 tensor(0)
+```
+
+The same holds for a `TensorDict` or tensorclass default, but Python 3.11
+and later refuse most of these, as they refuse a `list` default. Use a
+default factory for them, and for a default to compute for each instance:
+
+```
+>>> import dataclasses
+>>> from tensordict import TensorDict
+>>> class Buffer(TensorClass):
+... data: TensorDict = dataclasses.field(default_factory=TensorDict)
+... noise: torch.Tensor = dataclasses.field(
+... default_factory=lambda: torch.randn(3)
+... )
+>>> a, b = Buffer(), Buffer()
+>>> a.data is b.data, torch.equal(a.noise, b.noise)
+(False, False)
 ```
 
 ### `__post_init__`
@@ -43449,30 +43419,22 @@ Traceback (most recent call last):
 TypeError: Config.__init__() takes 1 positional arguments but 2 were given
 ```
 
-The other options are ignored, and the class warns about each when it is
-defined: `init=False` and `kw_only=True` on a field (`__init__` still
-takes the field, by name or in order), and `compare=False` (`==` compares
-the fields elementwise and returns a tensorclass).
+Two options are ignored, and the class warns about each when it is defined:
+`init=False` (`__init__` still takes the field, by name), and
+`compare=False` (`==` compares the fields elementwise and returns a
+tensorclass).
 
-Positional arguments go to the fields in the order they are declared, as in
-earlier releases, whereas the signature of `__init__`, which [`help()`](https://docs.python.org/3/builtins/functions.html#help)
-and IDEs show, leaves out the `init=False` and keyword-only fields, as in a
-dataclass. A call that the field order makes raise and that the signature
-allows follows the signature. A call that the signature maps differently
-emits a `FutureWarning`: starting with TensorDict 0.17, the default will
-change to positional arguments that follow the signature. Pass those fields by
-keyword to get the same result in every release:
+Since TensorDict 0.17, positional arguments follow the signature of
+`__init__`, as in a dataclass. It leaves out the `init=False` and
+keyword-only fields:
 
 ```
 >>> class Sample(TensorClass):
 ... label: torch.Tensor = dataclasses.field(default=None, kw_only=True)
 ... x: torch.Tensor = None
->>> Sample(torch.ones(2), label=torch.zeros(2), batch_size=[2]).x
-tensor([1., 1.])
->>> Sample(torch.ones(2), batch_size=[2]).label # FutureWarning
-tensor([1., 1.])
->>> Sample(x=torch.ones(2), batch_size=[2]).label is None
-True
+>>> sample = Sample(torch.ones(2), batch_size=[2])
+>>> sample.x, sample.label
+(tensor([1., 1.]), None)
 ```
 
 A [`dataclasses.InitVar`](https://docs.python.org/3/library/dataclasses.html#dataclasses.InitVar) is an argument of the generated `__init__`
@@ -43500,9 +43462,8 @@ tensor([3., 3.])
 This holds for a class whose `__post_init__` cannot be called without its
 InitVars. If `__post_init__` gives them defaults of its own, it gets the
 InitVars only when they are given, and the other calls pass none. Without
-`__post_init__`, the InitVars are taken by name and dropped. In both
-cases, positional arguments go to the fields in order, as above, and warn
-where the signature, which takes the InitVars, maps them differently. A class
+`__post_init__`, the InitVars are taken and dropped. In both cases,
+positional arguments follow the signature, which takes the InitVars. A class
 whose `__post_init__` does not take its InitVars does not accept them as
 arguments.
 
@@ -43913,11 +43874,8 @@ Without `autocast` or `nocast`, `from_dataclass(X(a=0, ...))` casts
 `a` to a 0-d tensor and emits the `FutureWarning` of `nocast` above.
 
 It accepts the flags of a tensorclass (`autocast`, `nocast`, `frozen`,
-`tensor_only`, `shadow`). When it applies them (not with `dest_cls`,
-and not to a type that is already a tensorclass), `autocast` with
-`nocast`, or `tensor_only` with either of them on a type, emits a
-`FutureWarning`. Starting with TensorDict 0.17, the default will change to
-raising the `TypeError` of the decorator.
+`tensor_only`, `shadow`), and raises the `TypeError` of the decorator if
+two of `autocast`, `nocast`, and `tensor_only` are combined.
 
 ## Saving and loading
 
@@ -44822,28 +44780,31 @@ test_data = datasets.FashionMNIST(
 
 ```
 0%| | 0.00/26.4M [00:00<?, ?B/s]
- 0%| | 65.5k/26.4M [00:00<01:10, 373kB/s]
- 1%| | 229k/26.4M [00:00<00:37, 702kB/s]
- 3%|▎ | 918k/26.4M [00:00<00:11, 2.17MB/s]
- 14%|█▍ | 3.67M/26.4M [00:00<00:03, 7.48MB/s]
- 42%|████▏ | 11.0M/26.4M [00:00<00:00, 23.4MB/s]
- 59%|█████▉ | 15.6M/26.4M [00:00<00:00, 24.6MB/s]
- 87%|████████▋ | 22.9M/26.4M [00:01<00:00, 35.8MB/s]
-100%|██████████| 26.4M/26.4M [00:01<00:00, 22.5MB/s]
+ 0%| | 65.5k/26.4M [00:00<01:14, 352kB/s]
+ 1%| | 197k/26.4M [00:00<00:46, 558kB/s]
+ 3%|▎ | 688k/26.4M [00:00<00:15, 1.67MB/s]
+ 5%|▌ | 1.38M/26.4M [00:00<00:08, 2.86MB/s]
+ 17%|█▋ | 4.59M/26.4M [00:00<00:02, 10.7MB/s]
+ 32%|███▏ | 8.59M/26.4M [00:00<00:00, 18.5MB/s]
+ 49%|████▉ | 12.9M/26.4M [00:00<00:00, 25.4MB/s]
+ 65%|██████▍ | 17.1M/26.4M [00:01<00:00, 30.1MB/s]
+ 79%|███████▉ | 21.0M/26.4M [00:01<00:00, 30.1MB/s]
+ 95%|█████████▍| 25.1M/26.4M [00:01<00:00, 33.2MB/s]
+100%|██████████| 26.4M/26.4M [00:01<00:00, 19.9MB/s]
 
  0%| | 0.00/29.5k [00:00<?, ?B/s]
-100%|██████████| 29.5k/29.5k [00:00<00:00, 335kB/s]
+100%|██████████| 29.5k/29.5k [00:00<00:00, 319kB/s]
 
  0%| | 0.00/4.42M [00:00<?, ?B/s]
- 1%|▏ | 65.5k/4.42M [00:00<00:11, 372kB/s]
- 4%|▎ | 164k/4.42M [00:00<00:08, 481kB/s]
- 8%|▊ | 360k/4.42M [00:00<00:05, 770kB/s]
- 26%|██▌ | 1.15M/4.42M [00:00<00:01, 2.22MB/s]
- 97%|█████████▋| 4.29M/4.42M [00:00<00:00, 7.84MB/s]
-100%|██████████| 4.42M/4.42M [00:00<00:00, 5.01MB/s]
+ 1%|▏ | 65.5k/4.42M [00:00<00:12, 341kB/s]
+ 4%|▍ | 197k/4.42M [00:00<00:07, 541kB/s]
+ 16%|█▌ | 688k/4.42M [00:00<00:02, 1.64MB/s]
+ 32%|███▏ | 1.41M/4.42M [00:00<00:01, 2.85MB/s]
+ 96%|█████████▋| 4.26M/4.42M [00:00<00:00, 9.54MB/s]
+100%|██████████| 4.42M/4.42M [00:00<00:00, 5.72MB/s]
 
  0%| | 0.00/5.15k [00:00<?, ?B/s]
-100%|██████████| 5.15k/5.15k [00:00<00:00, 40.4MB/s]
+100%|██████████| 5.15k/5.15k [00:00<00:00, 46.1MB/s]
 ```
 
 Create two tensordicts, one for the training data and one for the test
@@ -44951,7 +44912,7 @@ print(f"TensorDict DataLoader: {time_one_pass(train_dataloader_td):.2f} s")
 ```
 
 ```
-torchvision DataLoader: 2.01 s
+torchvision DataLoader: 2.11 s
 TensorDict DataLoader: 0.06 s
 ```
 
@@ -45114,7 +45075,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-TensorDict training done! time: 1.6789 s
+TensorDict training done! time: 1.6725 s
 Epoch 1
 -------------------------
 loss: 2.305311 [ 0/60000]
@@ -45124,7 +45085,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-Training done! time: 4.1236 s
+Training done! time: 4.0253 s
 ```
 
 ## Conclusion
@@ -45153,7 +45114,7 @@ transforms to whole batches, for a larger image dataset.
 - [Save and load tensordicts](../saving.html#saving) explains how to save the memory-mapped tensordict to disk
 and load it again.
 
-**Total running time of the script:** (0 minutes 14.402 seconds)
+**Total running time of the script:** (0 minutes 14.675 seconds)
 
 [`Download Jupyter notebook: data_fashion.ipynb`](../_downloads/e330622d5b746a093c669dc804b45baf/data_fashion.ipynb)
 
@@ -45752,7 +45713,7 @@ the other modules of `tensordict.nn`.
 from [`TensorDictModule`](../reference/generated/tensordict.nn.TensorDictModule.html#tensordict.nn.TensorDictModule).
 - [tensordict.nn](../reference/nn.html#api-nn) lists all the classes of `tensordict.nn`.
 
-**Total running time of the script:** (0 minutes 0.008 seconds)
+**Total running time of the script:** (0 minutes 0.009 seconds)
 
 [`Download Jupyter notebook: functional.ipynb`](../_downloads/105b30183ad4a9afd272c38cb842a9b7/functional.ipynb)
 
@@ -45910,7 +45871,7 @@ torch.manual_seed(0)
 ```
 
 ```
-<torch._C.Generator object at 0x7fecbcba66d0>
+<torch._C.Generator object at 0x7f85442ea6d0>
 ```
 
 ## One crystal
@@ -46124,7 +46085,7 @@ stacks, and padding.
 simulation, with the same number of particles in each system.
 - [TensorClass: a dataclass of tensors](../tensorclass.html#tensorclass-guide) describes tensorclasses.
 
-**Total running time of the script:** (0 minutes 4.953 seconds)
+**Total running time of the script:** (0 minutes 4.972 seconds)
 
 [`Download Jupyter notebook: packed_crystals.ipynb`](../_downloads/f4a259015e6395c2cd4d1df34ad98d04/packed_crystals.ipynb)
 
@@ -46627,7 +46588,7 @@ tracks these operations with `pytest-benchmark`.
 offline version of the format comparison, with larger payloads, more
 layouts, and read timings.
 
-**Total running time of the script:** (0 minutes 32.280 seconds)
+**Total running time of the script:** (0 minutes 35.930 seconds)
 
 [`Download Jupyter notebook: serialization_speed.ipynb`](../_downloads/7587cc1b855a09e68c4f61c6c20f4220/serialization_speed.ipynb)
 
@@ -46641,25 +46602,25 @@ layouts, and read timings.
 
 # Computation times
 
-**01:21.176** total execution time for 16 files **from tutorials**:
+**01:26.410** total execution time for 16 files **from tutorials**:
 
 | Example | Time | Mem (MB) |
 | --- | --- | --- |
-| [Benchmarking TensorDict serialization speed](serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`serialization_speed.py`) | 00:32.280 | 0.0 |
-| [Building models with TensorDictModule](tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`tensordict_module.py`) | 00:16.273 | 0.0 |
-| [Using TensorDict for datasets](data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`data_fashion.py`) | 00:14.402 | 0.0 |
-| [Building tensordicts from streams](streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`streamed_tensordict.py`) | 00:06.319 | 0.0 |
-| [Training on crystals of different sizes](packed_crystals.html#sphx-glr-tutorials-packed-crystals-py) (`packed_crystals.py`) | 00:04.953 | 0.0 |
-| [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`tensorclass_fashion.py`) | 00:04.036 | 0.0 |
-| [Batched data loading with tensorclasses](tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`tensorclass_imagenet.py`) | 00:01.450 | 0.0 |
-| [Simulating particles with a tensorclass](tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`tensorclass_particles.py`) | 00:00.813 | 0.0 |
-| [Changing the shape of a TensorDict](tensordict_shapes.html#sphx-glr-tutorials-tensordict-shapes-py) (`tensordict_shapes.py`) | 00:00.351 | 0.0 |
-| [Storing TensorDicts in zarr](zarr_storage.html#sphx-glr-tutorials-zarr-storage-py) (`zarr_storage.py`) | 00:00.149 | 0.0 |
+| [Benchmarking TensorDict serialization speed](serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`serialization_speed.py`) | 00:35.930 | 0.0 |
+| [Building models with TensorDictModule](tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`tensordict_module.py`) | 00:16.952 | 0.0 |
+| [Using TensorDict for datasets](data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`data_fashion.py`) | 00:14.675 | 0.0 |
+| [Building tensordicts from streams](streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`streamed_tensordict.py`) | 00:06.328 | 0.0 |
+| [Training on crystals of different sizes](packed_crystals.html#sphx-glr-tutorials-packed-crystals-py) (`packed_crystals.py`) | 00:04.972 | 0.0 |
+| [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`tensorclass_fashion.py`) | 00:04.606 | 0.0 |
+| [Batched data loading with tensorclasses](tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`tensorclass_imagenet.py`) | 00:01.506 | 0.0 |
+| [Simulating particles with a tensorclass](tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`tensorclass_particles.py`) | 00:00.817 | 0.0 |
+| [Changing the shape of a TensorDict](tensordict_shapes.html#sphx-glr-tutorials-tensordict-shapes-py) (`tensordict_shapes.py`) | 00:00.362 | 0.0 |
 | [Exporting tensordict modules](export.html#sphx-glr-tutorials-export-py) (`export.py`) | 00:00.122 | 0.0 |
-| [Functional calls and ensembles with TensorDict](functional.html#sphx-glr-tutorials-functional-py) (`functional.py`) | 00:00.008 | 0.0 |
+| [Storing TensorDicts in zarr](zarr_storage.html#sphx-glr-tutorials-zarr-storage-py) (`zarr_storage.py`) | 00:00.107 | 0.0 |
+| [Functional calls and ensembles with TensorDict](functional.html#sphx-glr-tutorials-functional-py) (`functional.py`) | 00:00.009 | 0.0 |
 | [Getting, setting, and nesting keys](tensordict_keys.html#sphx-glr-tutorials-tensordict-keys-py) (`tensordict_keys.py`) | 00:00.008 | 0.0 |
-| [Devices and memory-mapped tensors](tensordict_memory.html#sphx-glr-tutorials-tensordict-memory-py) (`tensordict_memory.py`) | 00:00.005 | 0.0 |
-| [Slicing, indexing, and masking](tensordict_slicing.html#sphx-glr-tutorials-tensordict-slicing-py) (`tensordict_slicing.py`) | 00:00.004 | 0.0 |
+| [Devices and memory-mapped tensors](tensordict_memory.html#sphx-glr-tutorials-tensordict-memory-py) (`tensordict_memory.py`) | 00:00.006 | 0.0 |
+| [Slicing, indexing, and masking](tensordict_slicing.html#sphx-glr-tutorials-tensordict-slicing-py) (`tensordict_slicing.py`) | 00:00.005 | 0.0 |
 | [Filling a TensorDict row by row](tensordict_preallocation.html#sphx-glr-tutorials-tensordict-preallocation-py) (`tensordict_preallocation.py`) | 00:00.003 | 0.0 |
 
 ---
@@ -46932,7 +46893,7 @@ operations of a lazy stack.
 - The [torch.nested documentation](https://pytorch.org/docs/stable/nested.html)
 explains the jagged layout of nested tensors.
 
-**Total running time of the script:** (0 minutes 6.319 seconds)
+**Total running time of the script:** (0 minutes 6.328 seconds)
 
 [`Download Jupyter notebook: streamed_tensordict.ipynb`](../_downloads/ea350b8ef859f0797dd9ceffacb742e6/streamed_tensordict.ipynb)
 
@@ -47198,7 +47159,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-Tensorclass training done! time: 1.6725 s
+Tensorclass training done! time: 1.8951 s
 ```
 
 ## Conclusion
@@ -47219,7 +47180,7 @@ share it between processes.
 - [Batched data loading with tensorclasses](tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) applies random
 transforms to whole batches, for a larger image dataset.
 
-**Total running time of the script:** (0 minutes 4.036 seconds)
+**Total running time of the script:** (0 minutes 4.606 seconds)
 
 [`Download Jupyter notebook: tensorclass_fashion.ipynb`](../_downloads/5a8f2d6b38b250cbfadc2a295255dde6/tensorclass_fashion.ipynb)
 
@@ -47582,8 +47543,8 @@ measure(train_dataloader_tc, "train, tensorclass DataLoader")
 ```
 
 ```
-train, regular DataLoader: 1150 images per second, 0.19 s
-train, tensorclass DataLoader: 2819 images per second, 0.08 s
+train, regular DataLoader: 991 images per second, 0.22 s
+train, tensorclass DataLoader: 2668 images per second, 0.08 s
 ```
 
 The tensorclass data loader reads `uint8` batches from the memory-mapped
@@ -47600,8 +47561,8 @@ measure(val_dataloader_tc, "val, tensorclass DataLoader")
 ```
 
 ```
-val, regular DataLoader: 610 images per second, 0.21 s
-val, tensorclass DataLoader: 12878 images per second, 0.01 s
+val, regular DataLoader: 598 images per second, 0.22 s
+val, tensorclass DataLoader: 20709 images per second, 0.01 s
 ```
 
 The rates above come from the machine that built this page. They depend on
@@ -47648,7 +47609,7 @@ again.
 - [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) applies the same idea to
 a smaller dataset and trains a model on it.
 
-**Total running time of the script:** (0 minutes 1.450 seconds)
+**Total running time of the script:** (0 minutes 1.506 seconds)
 
 [`Download Jupyter notebook: tensorclass_imagenet.ipynb`](../_downloads/a4db2295c156dd86b1f4437d354c9744/tensorclass_imagenet.ipynb)
 
@@ -47695,7 +47656,7 @@ torch.manual_seed(0)
 ```
 
 ```
-<torch._C.Generator object at 0x7fecbcba66d0>
+<torch._C.Generator object at 0x7f85442ea6d0>
 ```
 
 ## The state of a system
@@ -47928,7 +47889,7 @@ step by step.
 - [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) uses a tensorclass to
 load a dataset.
 
-**Total running time of the script:** (0 minutes 0.813 seconds)
+**Total running time of the script:** (0 minutes 0.817 seconds)
 
 [`Download Jupyter notebook: tensorclass_particles.ipynb`](../_downloads/5e4a1de83fdd13c95fcfa6bf4edda621/tensorclass_particles.ipynb)
 
@@ -48577,7 +48538,7 @@ another one.
 - [Batched data loading with tensorclasses](tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) loads an image dataset
 from memory-mapped tensors.
 
-**Total running time of the script:** (0 minutes 0.005 seconds)
+**Total running time of the script:** (0 minutes 0.006 seconds)
 
 [`Download Jupyter notebook: tensordict_memory.ipynb`](../_downloads/8e7998c9628f210b43934d3aead5e4e6/tensordict_memory.ipynb)
 
@@ -48835,13 +48796,13 @@ for name, module in [
 
 ```
 Eager
- Regular: 131.7 us
- TDM: 146.2 us
- Sequential: 193.4 us
+ Regular: 134.3 us
+ TDM: 147.1 us
+ Sequential: 194.8 us
 Compiled
- Regular: 136.9 us
- TDM: 150.9 us
- Sequential: 160.9 us
+ Regular: 136.8 us
+ TDM: 150.5 us
+ Sequential: 161.0 us
 ```
 
 The numbers above come from the machine that built this page, which runs on
@@ -48984,7 +48945,7 @@ graph that takes and returns plain tensors.
 and runs ensembles with [`torch.vmap()`](https://docs.pytorch.org/docs/stable/generated/torch.vmap.html#torch.vmap).
 - [tensordict.nn](../reference/nn.html#api-nn) lists all the classes of `tensordict.nn`.
 
-**Total running time of the script:** (0 minutes 16.273 seconds)
+**Total running time of the script:** (0 minutes 16.952 seconds)
 
 [`Download Jupyter notebook: tensordict_module.ipynb`](../_downloads/ba42555713e16dc342a5f3e550dec192/tensordict_module.ipynb)
 
@@ -49169,7 +49130,7 @@ torch.manual_seed(0)
 ```
 
 ```
-<torch._C.Generator object at 0x7fecbcba66d0>
+<torch._C.Generator object at 0x7f85442ea6d0>
 ```
 
 ## Indexing
@@ -49510,7 +49471,7 @@ form of a tensordict with typed fields (see [TensorClass: a dataclass of tensors
 and writing into a tensordict with an index.
 - [Shape, batch dimensions, and stacking](../reference/td.html#api-methods-shape) lists all the shape methods.
 
-**Total running time of the script:** (0 minutes 0.351 seconds)
+**Total running time of the script:** (0 minutes 0.362 seconds)
 
 [`Download Jupyter notebook: tensordict_shapes.ipynb`](../_downloads/11a23e1bafc489334eaf020bf977a5bb/tensordict_shapes.ipynb)
 
@@ -49698,7 +49659,7 @@ operations: reshape, split, stack, permute.
 tensordict row by row with an index.
 - [Indexing, masking, and splitting](../reference/td.html#api-methods-indexing) lists the indexing methods.
 
-**Total running time of the script:** (0 minutes 0.004 seconds)
+**Total running time of the script:** (0 minutes 0.005 seconds)
 
 [`Download Jupyter notebook: tensordict_slicing.ipynb`](../_downloads/245c7aad3c5052fda391900ac51962d9/tensordict_slicing.ipynb)
 
@@ -49925,7 +49886,7 @@ the other on-disk formats.
 - The [zarr documentation](https://zarr.readthedocs.io) covers stores,
 codecs, and the v3 format in depth.
 
-**Total running time of the script:** (0 minutes 0.149 seconds)
+**Total running time of the script:** (0 minutes 0.107 seconds)
 
 [`Download Jupyter notebook: zarr_storage.ipynb`](../_downloads/299d79c6946d13f056a08f21d56a241b/zarr_storage.ipynb)
 
@@ -50233,13 +50194,11 @@ The declared fields describe a valid instance. They do not change what the
 
 Only the keyword constructor rejects keys that the class does not declare.
 `from_dict`, the positional form `PredictorState({...}, batch_size=...)`,
-`from_tensordict`, `set`, and `__setitem__` keep them. `from_dict` and
-the positional form warn with a `FutureWarning` when a required field is
-missing, and return an instance without it. Starting with TensorDict 0.17, the
-default will change to raising the `TypeError` that the keyword constructor
-raises. `from_dict(..., check=False)` builds the instance without the
-warning. `from_dict_instance` checks no fields, because tensordict calls it
-with the entries that a nested write such as
+`from_tensordict`, `set`, and `__setitem__` keep them. All constructors
+raise a `TypeError` when a required field is missing (since TensorDict 0.17
+for `from_dict` and the positional form). `from_dict(..., check=False)`
+builds the instance without it. `from_dict_instance` checks no fields,
+because tensordict calls it with the entries that a nested write such as
 `outer[0:2] = {"inner": {"eta": value}}` changes.
 
 ## Type checking

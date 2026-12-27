@@ -33,14 +33,14 @@ these keyword arguments: `Foo(tensor=..., batch_size=[3])`.
 
 A field declared with [`dataclasses.field()`](https://docs.python.org/3/library/dataclasses.html#dataclasses.field) keeps its `default`,
 `default_factory` and `metadata`, and `repr=False` leaves it out of
-the repr. The options `init=False`, `compare=False` and
-`kw_only=True` are ignored, and the class warns about each when it is
-defined, unless a method of the class (`__init__`, `__eq__` and
-`__ne__`) replaces the one that ignores the option. Positional arguments
-go to the fields in the order they are declared, and warn where the
-signature of `__init__` maps them differently. The class keyword
-`kw_only=True` makes the fields of the class keyword-only, as in a
-dataclass. A [`dataclasses.InitVar`](https://docs.python.org/3/library/dataclasses.html#dataclasses.InitVar) goes to `__post_init__`, as
+the repr. The options `init=False` and `compare=False` are ignored,
+and the class warns about each when it is defined, unless a method of the
+class (`__init__`, `__eq__` and `__ne__`) replaces the one that
+ignores the option. Positional arguments follow the signature of
+`__init__`, as in a dataclass, so they skip a field with `kw_only=True`
+or `init=False`. The class keyword `kw_only=True` makes the fields of
+the class keyword-only. Each instance gets its own copy of a tensor
+default. A [`dataclasses.InitVar`](https://docs.python.org/3/library/dataclasses.html#dataclasses.InitVar) goes to `__post_init__`, as
 in a dataclass. See [Field options, kw_only and InitVar](../../tensorclass.html#tensorclass-field-options).
 
 Keyword Arguments:
@@ -266,11 +266,9 @@ torch.Size([1, 3])
 
 Builds an instance of the tensorclass from a dictionary of its fields.
 
-The fields that `input_dict` misses are set to `None`, also those that
-declare a default or a default factory. Starting with TensorDict 0.17, the
-default will change to filling these fields with their defaults, as the
-constructor does. Until then, a call that misses such a field warns with a
-[`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning).
+Since TensorDict 0.17, the fields that `input_dict` misses get their
+default or the value of their default factory, as in the constructor. Those
+without a default are set to `None`.
 
 Parameters:
 
@@ -280,9 +278,10 @@ tensordicts, or tensorclasses for the fields annotated with one.
 Keyword Arguments:
 
 - **auto_batch_size** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, sets the batch size to
-the largest leading shape that all the entries share. Defaults to
-`None`, which behaves like `False`, unless `batch_dims` is
-passed: then it behaves like `True`.
+the largest leading shape that all the entries of `input_dict`
+share. A default that does not fit it raises, as in the
+constructor. Defaults to `None`, which behaves like `False`,
+unless `batch_dims` is passed: then it behaves like `True`.
 - **batch_size** ([*Size*](https://docs.pytorch.org/docs/stable/size.html#torch.Size)*or*[*list*](https://docs.python.org/3/builtins/stdtypes.html#list)*of*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the batch size of
 the result: the leading dimensions that all its entries share.
 Defaults to `None`, which gives an empty batch size unless
@@ -360,11 +359,9 @@ arguments of [`get()`](tensordict.TensorDictBase.get.html#tensordict.TensorDictB
 fields.
 
 A nested key that runs through a tensor field, such as
-`tc.get(("x", "y"))` for a tensor `x`, returns `None` and warns.
-Starting with TensorDict 0.17, the default will change to raising the
-`ValueError` that [`get()`](tensordict.TensorDictBase.get.html#tensordict.TensorDictBase.get) raises. A
-default passed explicitly, as in `tc.get(("x", "y"), None)`, is
-returned without a warning.
+`tc.get(("x", "y"))` for a tensor `x`, raises a `ValueError`, as
+[`get()`](tensordict.TensorDictBase.get.html#tensordict.TensorDictBase.get) does. A default passed explicitly,
+as in `tc.get(("x", "y"), None)`, is returned.
 
 Parameters:
 
@@ -572,12 +569,6 @@ arguments: the existing tensors keep their storage. The fields can also
 be passed as keyword arguments, `tc.update_(x=value)`. `inplace` has
 no effect.
 
-A tensorclass or dict source ignores `clone`, `non_blocking` and
-`keys_to_update`: the entries that `keys_to_update` leaves out are
-written too, and the call warns. Starting with TensorDict 0.17, the default
-will change to writing only the entries in `keys_to_update`, as for a
-TensorDict source.
-
 Examples
 
 ```
@@ -597,14 +588,20 @@ update_at_(*input_dict_or_td: [dict](https://docs.python.org/3/builtins/stdtypes
 Writes the entries of a dictionary, a tensordict or a tensorclass in place at an index, and returns `self`.
 
 Works as [`update_at_()`](tensordict.TensorDictBase.update_at_.html#tensordict.TensorDictBase.update_at_), which describes
-the arguments, with one difference. A tensorclass or dict source that
-[`update()`](tensordict.TensorDictBase.update.html#tensordict.TensorDictBase.update) accepts, such as one with the
-batch size of the tensorclass, goes to
-[`update()`](tensordict.TensorDictBase.update.html#tensordict.TensorDictBase.update) instead: its entries replace
-those of the tensorclass whatever the index, and the call warns. Starting
-with TensorDict 0.17, the default will change to writing such a source in
-place at the index, as [`update_at_()`](tensordict.TensorDictBase.update_at_.html#tensordict.TensorDictBase.update_at_)
-does.
+the arguments: the existing tensors keep their storage, and the source has
+the shape of `tc[idx]`.
+
+Examples
+
+```
+>>> import torch
+>>> from tensordict import TensorClass
+>>> class Foo(TensorClass):
+... x: torch.Tensor
+>>> foo = Foo(x=torch.zeros(3), batch_size=[3])
+>>> foo.update_at_(Foo(x=torch.ones(())), 0).x
+tensor([1., 0., 0.])
+```
 
 ## Tutorials that use `TensorClass`
 

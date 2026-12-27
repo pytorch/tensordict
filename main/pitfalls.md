@@ -9,9 +9,8 @@ explains it.
 Run the examples in order in one Python session:
 
 ```
->>> import dataclasses
 >>> import torch
->>> from tensordict import NonTensorData, TensorClass, TensorDict, is_floating
+>>> from tensordict import NonTensorData, TensorDict, is_floating
 ```
 
 ## `len`, `bool`, and `==` do not look at the keys
@@ -288,33 +287,3 @@ batch, wrap it in a [`NonTensorData`](reference/generated/tensordict.NonTensorDa
 ```
 
 [Non-tensor data and unbatched entries](concepts/non_tensor.html#non-tensor-data) explains how strings and other objects are stored.
-
-## A tensor default of a tensorclass field is shared
-
-Python evaluates the default of a field once, when it creates the class. A
-tensor default is therefore one tensor that every instance shares, and an
-in-place change through one instance shows in all of them:
-
-```
->>> class Counter(TensorClass):
-... count: torch.Tensor = torch.zeros(3)
->>> a, b = Counter(), Counter()
->>> _ = a.count.add_(1)
->>> b.count
-tensor([1., 1., 1.])
-```
-
-To give each instance its own tensor, use
-[`dataclasses.field()`](https://docs.python.org/3/library/dataclasses.html#dataclasses.field) with a `default_factory`:
-
-```
->>> class Counter(TensorClass):
-... count: torch.Tensor = dataclasses.field(default_factory=lambda: torch.zeros(3))
->>> a, b = Counter(), Counter()
->>> _ = a.count.add_(1)
->>> b.count
-tensor([0., 0., 0.])
-```
-
-A default of `None` that `__post_init__` replaces works too (see
-[__post_init__](tensorclass.html#tensorclass-post-init)).

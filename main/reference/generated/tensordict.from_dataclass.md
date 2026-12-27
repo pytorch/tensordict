@@ -67,12 +67,7 @@ where it is.
 
 The class flags are described in [`TensorClass`](tensordict.TensorClass.html#tensordict.TensorClass). Pass
 at most one of `autocast`, `nocast` and `tensor_only`, as for
-[`tensorclass()`](tensordict.tensorclass.html#tensordict.tensorclass). When the flags are applied (not with
-`dest_cls`, and not for a type that is already a tensorclass),
-`autocast` with `nocast`, or, for a type, `tensor_only` with either
-of them, emits a `FutureWarning` today. Starting with TensorDict 0.17,
-the default will change to raising the `TypeError` that
-[`tensorclass()`](tensordict.tensorclass.html#tensordict.tensorclass) raises.
+[`tensorclass()`](tensordict.tensorclass.html#tensordict.tensorclass).
 
 Returns:
 
@@ -81,9 +76,11 @@ otherwise.
 
 Raises:
 
-[**TypeError**](https://docs.python.org/3/builtins/exceptions.html#TypeError) - if `obj` is not a dataclass instance or type, or if, for
- an instance, `tensor_only` is combined with `autocast` or
- `nocast`, or `auto_batch_size=True` with `batch_size`.
+[**TypeError**](https://docs.python.org/3/builtins/exceptions.html#TypeError) - if `obj` is not a dataclass instance or type, if
+ `auto_batch_size=True` is combined with `batch_size` for an
+ instance, or if exclusive class flags are combined. The flags are
+ not checked where they have no effect: with `dest_cls`, and for
+ a type that is already a tensorclass.
 
 Examples
 

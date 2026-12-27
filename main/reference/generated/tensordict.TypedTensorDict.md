@@ -129,16 +129,19 @@ number of batch dimensions. Exclusive with `batch_size`.
 Defaults to `None`.
 - **names** ([*list*](https://docs.python.org/3/builtins/stdtypes.html#list)*of*[*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*,**optional*) - the names of the batch dimensions,
 one per dimension. Defaults to `None`.
-- **check** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, warns with a
-[`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning) when `input_dict` misses a required
-field. Starting with TensorDict 0.17, the default will change
-to raising the `TypeError` that the constructor raises. Pass
-`False` to build an instance without these fields; reading
-one then raises `AttributeError`. Defaults to `True`.
+- **check** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, checks that `input_dict`
+holds every required field. Pass `False` to build an instance
+without these fields; reading one then raises
+`AttributeError`. Defaults to `True`.
 
 Returns:
 
 A new instance of the class.
+
+Raises:
+
+[**TypeError**](https://docs.python.org/3/builtins/exceptions.html#TypeError) - if `check=True` and `input_dict` misses required
+ fields (since TensorDict 0.17).
 
 Examples
 
