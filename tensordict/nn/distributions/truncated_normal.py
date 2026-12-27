@@ -12,7 +12,6 @@ from numbers import Number
 from typing import Sequence
 
 import torch
-from tensordict._deprecation import deprecated_attributes
 from torch.distributions import constraints, Distribution
 from torch.distributions.utils import broadcast_all
 
@@ -265,16 +264,3 @@ class TruncatedNormal(TruncatedStandardNormal):
         return (
             _CONST_LOG_INV_SQRT_2PI - self._log_Z - (value**2) * 0.5 - self._log_scale
         )
-
-
-__getattr__ = deprecated_attributes(
-    __name__,
-    {
-        "CONST_SQRT_2": (_CONST_SQRT_2, None),
-        "CONST_INV_SQRT_2PI": (_CONST_INV_SQRT_2PI, None),
-        "CONST_INV_SQRT_2": (_CONST_INV_SQRT_2, None),
-        "CONST_LOG_INV_SQRT_2PI": (_CONST_LOG_INV_SQRT_2PI, None),
-        "CONST_LOG_SQRT_2PI_E": (_CONST_LOG_SQRT_2PI_E, None),
-    },
-    removal="0.17",
-)
