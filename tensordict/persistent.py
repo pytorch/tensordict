@@ -341,6 +341,10 @@ _H5_NUMBER_KINDS = {
     np.float64: "float",
     np.complex128: "complex",
 }
+# the (file name, dataset name) pairs of the marked numbers that have warned in
+# this process. A set's add and lookup are thread-safe on CPython, also on
+# free-threaded builds: two threads may both warn, which is harmless.
+_H5_NUMBER_WARNED: set[tuple[bytes, bytes]] = set()
 # the lengths of the bytes in an h5 dataset if one of them ends in a NUL character,
 # which h5py drops: an int, or an array of one length per value (#4089)
 _H5_LENGTHS_ATTR = "__tensordict_lengths__"
@@ -604,18 +608,24 @@ class _H5Backend(_PersistentBackend):
                 stacklevel=_user_stacklevel(),
             )
         elif isinstance(value, np.generic) and self._has_attr(node, _H5_NUMBER_ATTR):
-            # h5py is slow to read an attribute: read the mark only for another type
-            kind = _H5_NUMBER_KINDS.get(type(value)) or node.attrs[_H5_NUMBER_ATTR]
-            warnings.warn(
-                f"The h5 backend of PersistentTensorDict reads the {kind} "
-                f"{node.name!r}, which tensordict wrote, as numpy."
-                f"{type(value).__name__}. Starting with TensorDict 0.18, the "
-                f"default will change to reading it as {kind}, as the other "
-                "backends do. To support both, convert only NumPy scalars: "
-                "`value.item() if isinstance(value, np.generic) else value`.",
-                FutureWarning,
-                stacklevel=_user_stacklevel(),
-            )
+            import h5py
+
+            # warns once per file and dataset
+            where = (h5py.h5f.get_name(node.id), h5py.h5i.get_name(node.id))
+            if where not in _H5_NUMBER_WARNED:
+                _H5_NUMBER_WARNED.add(where)
+                # h5py reads attributes slowly: read the mark only for another type
+                kind = _H5_NUMBER_KINDS.get(type(value)) or node.attrs[_H5_NUMBER_ATTR]
+                warnings.warn(
+                    f"The h5 backend of PersistentTensorDict reads the {kind} "
+                    f"{node.name!r}, which tensordict wrote, as numpy."
+                    f"{type(value).__name__}. Starting with TensorDict 0.18, the "
+                    f"default will change to reading it as {kind}, as the other "
+                    "backends do. To support both, convert only NumPy scalars: "
+                    "`value.item() if isinstance(value, np.generic) else value`.",
+                    FutureWarning,
+                    stacklevel=_user_stacklevel(),
+                )
         if (
             isinstance(value, bytes)
             # np.bytes_ is a fixed-width value: one of full length is complete

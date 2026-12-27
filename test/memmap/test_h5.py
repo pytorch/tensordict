@@ -9,6 +9,7 @@ import json
 import operator
 import os
 import pickle
+import re
 import subprocess
 import sys
 import threading
@@ -947,27 +948,45 @@ class TestH5Serialization:
             },
             [3],
         )
-        h5td = PersistentTensorDict.from_dict(td, filename=tmp_path / "file.h5")
-        for key, kind, expected in (
+        numbers = (
             ("i", "int", np.int64(7)),
             ("f", "float", np.float64(1.5)),
             (("n", "b"), "bool", np.True_),
             ("c", "complex", np.complex128(1j)),
+        )
+        files = [
+            PersistentTensorDict.from_dict(td, filename=tmp_path / f"file{i}.h5")
+            for i in range(3)
+        ]
+        for source in (
+            lambda: files[0],
+            lambda: files[1].to_tensordict(),
+            lambda: TensorDict.from_h5(tmp_path / "file2.h5", batch_size=[3]),
         ):
-            match = (
-                rf"reads the {kind} .* as numpy\.{type(expected).__name__}\. "
-                r"Starting with TensorDict 0\.18, the default will change to "
-                rf"reading it as {kind}"
-            )
-            for source in (
-                lambda: h5td,
-                lambda: h5td.to_tensordict(),
-                lambda: TensorDict.from_h5(tmp_path / "file.h5", batch_size=[3]),
-            ):
-                with pytest.warns(FutureWarning, match=match) as record:
-                    value = source()[key]
+            # the first read of each file and key warns, at the caller's line
+            with pytest.warns(FutureWarning) as record:
+                data = source()
+                values = [data[key] for key, _, _ in numbers]
+            assert {r.filename for r in record} == {__file__}
+            messages = [str(r.message) for r in record]
+            for (_, kind, expected), value in zip(numbers, values):
                 assert type(value) is type(expected) and value == expected
-                assert {r.filename for r in record} == {__file__}
+                match = (
+                    rf"reads the {kind} .* as numpy\.{type(expected).__name__}\. "
+                    r"Starting with TensorDict 0\.18, the default will change to "
+                    rf"reading it as {kind}"
+                )
+                assert sum(bool(re.search(match, m)) for m in messages) == 1
+            # later reads of the same file and key do not warn
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                data = source()
+                for key, _, expected in numbers:
+                    assert data[key] == expected
+        for f in files:
+            f.close()
+
+        h5td = PersistentTensorDict.from_dict(td, filename=tmp_path / "writes.h5")
         # stored NumPy scalars and stacks of numbers do not warn
         with warnings.catch_warnings():
             warnings.simplefilter("error")
@@ -980,9 +999,8 @@ class TestH5Serialization:
         # update reads the entry that it replaces, as it does for strings
         with pytest.warns(FutureWarning, match="reads the float"):
             h5td.update(TensorDict(f=NonTensorData(np.float32(2.5), batch_size=[3])))
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            assert h5td["f"] == 2.5
+        assert "__tensordict_number__" not in h5td.file["f"].attrs
+        assert h5td["f"] == 2.5
         # a Python number written over another value is marked
         h5td.set_("i", NonTensorData(9, batch_size=[3]))
         h5td.update(TensorDict(np=NonTensorData(5, batch_size=[3])))
