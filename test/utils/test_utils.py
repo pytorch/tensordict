@@ -1350,12 +1350,6 @@ _WARNING_EXEMPT = {
     "tensordict/nn/functional_modules.py:<module>": {"os.environ"},
     # small ints, dims, dtypes, bools and file names
     "tensordict/_base/serialization.py:consolidate": {"filename"},
-    "tensordict/_td_memmap.py:_warn_if_existing_file_smaller": {
-        "filename",
-        "os.path.getsize(filename)",
-        "value.dtype.itemsize * numel",
-        "value.dtype",
-    },
     "tensordict/base.py:_warn_names_length": {"batch_dims"},
     "tensordict/base.py:_warn_tuple_dtype": {
         "torch.as_tensor(array).dtype",

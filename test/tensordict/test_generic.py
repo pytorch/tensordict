@@ -12063,24 +12063,22 @@ print("done")
                 dtype=torch.float32,
             )
 
-    def test_make_memmap_from_storage_no_file_warns(self, tmpdir):
-        # #2952: load_memmap and memmap_refresh_ drop an entry made from a
-        # storage without a file in a tensordict with a directory.
+    def test_make_memmap_from_storage_no_file_raises(self, tmpdir):
+        # #2952: load_memmap and memmap_refresh_ would drop an entry made from
+        # a storage without a file in a tensordict with a directory.
         td_base = TensorDict({"a": torch.zeros(3)}).memmap_(Path(tmpdir) / "base")
         td = TensorDict().memmap_(Path(tmpdir) / "base")
         src = torch.arange(4.0)
-        with pytest.warns(FutureWarning, match="TensorDict 0.17, the default"):
-            entry = td.make_memmap_from_storage(
+        with pytest.raises(RuntimeError, match="storage without a file"):
+            td.make_memmap_from_storage(
                 "b", src.untyped_storage(), shape=[4], dtype=torch.float32
             )
-        # The entry still shares the storage of the caller.
-        src[0] = 10
-        assert entry[0] == 10
-        assert td["b"][0] == 10
-        with pytest.warns(FutureWarning, match="make_memmap_from_tensor"):
+        with pytest.raises(RuntimeError, match="make_memmap_from_tensor"):
             td.make_memmap_from_storage(
                 ("n", "c"), torch.ones(2).untyped_storage(), shape=[2]
             )
+        assert "b" not in td.keys()
+        assert ("n", "c") not in td.keys(True)
 
         with warnings.catch_warnings(record=True) as record:
             warnings.simplefilter("always")
@@ -16745,8 +16743,8 @@ print("done")
     @pytest.mark.parametrize("num_threads", [0, 2])
     def test_memmap_like_existing_file_size(self, tmpdir, num_threads):
         # https://github.com/pytorch/tensordict/issues/2968
-        # memmap_like maps an existing file as it is, and warns when its size
-        # is not that of the new leaf, which raises from TensorDict 0.17.
+        # memmap_like maps an existing file as it is, and raises when it is
+        # smaller than the new leaf.
         def memmap_like(prefix, **kwargs):
             with warnings.catch_warnings(record=True) as record:
                 warnings.simplefilter("always")
@@ -16772,13 +16770,10 @@ print("done")
         assert out["a"].tolist() == [1.0, 2.0]
         assert out["b"].tolist() == [1.0]
         assert messages == []
-        # a larger leaf grows the file with zeros, and warns
-        out, messages = memmap_like(prefix, a=torch.zeros(5), b=torch.zeros(2))
-        assert out["a"].tolist() == [1.0, 2.0, 3.0, 0.0, 0.0]
-        assert out["b"].tolist() == [1.0, 1.0]
-        assert len(messages) == 1
-        assert "TensorDict 0.17" in messages[0]
-        assert "a.memmap from 12 to 20 bytes" in messages[0]
+        # a larger leaf raises, and leaves the file as it is
+        with pytest.raises(RuntimeError, match=r"a\.memmap of 12 bytes, smaller"):
+            memmap_like(prefix, a=torch.zeros(5), b=torch.zeros(2))
+        assert (prefix / "a.memmap").stat().st_size == 12
         # new files are zero-filled, silently
         out, messages = memmap_like(Path(tmpdir) / "new", a=torch.ones(3))
         assert out["a"].tolist() == [0.0, 0.0, 0.0]
