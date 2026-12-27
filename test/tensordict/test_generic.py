@@ -21059,6 +21059,25 @@ print("done")
         with pytest.raises(RuntimeError, match="keys_to_update"):
             td0.update(td1, update_batch_size=True, keys_to_update=[("a",)])
 
+    def test_update_batch_size_names(self):
+        # #4236: the fix for h5 and zarr files leaves this as it was: a new
+        # batch size drops the old names, and takes those of a named
+        # sub-tensordict of the source
+        td = TensorDict(a=torch.zeros(3, 2), batch_size=[3], names=["time"])
+        td.update(
+            TensorDict(a=torch.ones(4, 2), batch_size=[4]), update_batch_size=True
+        )
+        assert td.names == [None]
+        td = TensorDict(a=torch.zeros(3, 2), batch_size=[3], names=["time"])
+        src = TensorDict(
+            a=torch.ones(4, 2),
+            sub=TensorDict(b=torch.ones(4), batch_size=[4], names=["env"]),
+            batch_size=[4],
+        )
+        td.update(src, update_batch_size=True)
+        assert td.names == ["env"]
+        assert (td["a"] == 1).all()
+
     def test_update_batch_size_prefix(self):
         # #2957: a destination batch size that is a prefix of the source's is
         # replaced, as for any other mismatch, since TensorDict 0.17. More

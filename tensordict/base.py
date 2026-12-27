@@ -52,7 +52,7 @@ from tensordict._contextlib import LAST_OP_MAPS
 
 # isort: split
 from tensordict._archive import _td_method
-from tensordict._base.unsupported import _unsupported
+from tensordict._base.unsupported import _NoSelectExclude, _unsupported
 from tensordict._deprecation import (
     deprecated,
     deprecation_message,
@@ -9125,6 +9125,10 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     f"batch_size of source={input_dict_or_td.batch_size}, batch_size of dest={self.batch_size}, "
                     f"keys in dest but not in source: {{{keys_dest - keys_source}}}."
                 )
+            if isinstance(self, _NoSelectExclude):
+                # an h5 or zarr file (or a store) cannot exclude: raise
+                # before the batch size changes (#4236)
+                self.exclude(inplace=True)
             # We can swap target with value if the batch sizes are incongruent. We must make sure the id of target
             # stays the same though
             self.batch_size = ()
