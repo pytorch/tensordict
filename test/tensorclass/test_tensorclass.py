@@ -12524,6 +12524,65 @@ class TestDeprecations:
         assert "written over the NonTensorData entry" in str(record[0].message)
         assert c.n == torch.tensor(4)
 
+    @pytest.mark.parametrize("batch_size", [[], [2]])
+    def test_scalar_field_routes(self, batch_size):
+        # #1199: every way to build or change an instance keeps the Python
+        # value of an int field, with any batch size
+        class MyClass(TensorClass):
+            n: int
+            x: torch.Tensor = None
+
+        def check(c, value=4):
+            assert type(c._tensordict.get("n")) is NonTensorData
+            assert type(c.n) is int and c.n == value
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            c = MyClass(n=4, batch_size=batch_size)
+            check(c)
+            check(MyClass.from_dict({"n": 4}, batch_size=batch_size))
+            check(dataclasses.replace(c, n=5), 5)
+            for update in (lambda: c.update({"n": 6}), lambda: c.update(n=6)):
+                update()
+                check(c, 6)
+            c.set("n", 7)
+            check(c, 7)
+            check(c.clone(), 7)
+            check(torch.stack([c, c])[0], 7)
+            check(c.to("cpu"), 7)
+        if not batch_size:
+            # in place, the tensor of the field takes the value
+            t = MyClass(n=torch.zeros((), dtype=torch.long))
+            t.set("n", 3, inplace=True)
+            assert isinstance(t.n, torch.Tensor) and t.n == 3
+
+    def test_state_dict_non_tensor_stack(self):
+        # #3721: a field with one value per element is stored in the state
+        # dict, also nested, and loads into another instance
+        class Row(TensorClass):
+            x: torch.Tensor
+            s: str
+
+        class Outer(TensorClass):
+            r: Row
+            y: torch.Tensor
+
+        def make(texts, value):
+            row = Row(
+                x=torch.full((3,), value), s=NonTensorStack(*texts), batch_size=[3]
+            )
+            return Outer(r=row, y=torch.full((3,), value), batch_size=[3])
+
+        for flatten in (True, False):
+            dst = make("xyz", 0.0)
+            dst.load_state_dict(make("abc", 1.0).state_dict(flatten=flatten))
+            assert dst.r.get("s").tolist() == ["a", "b", "c"]
+            assert (dst.r.x == 1).all()
+        # an instance without the field takes it
+        empty = Row(x=torch.zeros(3), s=None, batch_size=[3])
+        empty.load_state_dict(make("abc", 1.0).r.state_dict())
+        assert empty.get("s").tolist() == ["a", "b", "c"]
+
     def test_scalar_field_unchanged(self):
         # no warning and no change: a value of another type, a field that is not
         # annotated int, float or bool, and the classes that cast by annotation

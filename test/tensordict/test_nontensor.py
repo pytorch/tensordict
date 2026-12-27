@@ -1508,6 +1508,17 @@ class TestNonTensorData:
         assert td.get("a").tolist() == expected
 
     @pytest.mark.parametrize(
+        "value", [3, [1, 2], "z", NonTensorData(3)], ids=["int", "list", "str", "ntd"]
+    )
+    @pytest.mark.parametrize("stacked", [False, True], ids=["data", "stack"])
+    def test_set_at_non_tensor_returns_self(self, value, stacked):
+        # #2522: set_at_ into a non-tensor entry returns self, as its docstring says
+        td = TensorDict(
+            box=NonTensorStack("x", "y") if stacked else "x", batch_size=[2]
+        )
+        assert td.set_at_("box", value, 0) is td
+
+    @pytest.mark.parametrize(
         "value", [3, 2.5, True, np.int64(3), np.float32(2.5)], ids=type
     )
     @pytest.mark.parametrize(

@@ -71,11 +71,10 @@ from tensordict.base import (
     _packed_above,
     _raise_if_not_a_tensordict,
     _register_tensor_class,
+    _SCALAR_OR_LIST_TYPES,
     _SCALAR_TYPES,
     _select_entry,
     _SELF_NESTING_ERROR,
-    _SET_AT_CAST_TYPES,
-    _set_at_each_key,
     _set_subtensordict_type,
     _set_tensordict_type,
     _SetMissingEntryError,
@@ -84,8 +83,6 @@ from tensordict.base import (
     _update_selected_entry,
     _warn_empty_names,
     _warn_lazy_is_empty,
-    _warn_scalar_over_non_tensor,
-    _warn_set_at_cast,
     _wrap_extra_state,
     _write_back_members,
     _Written,
@@ -493,7 +490,7 @@ class TensorDict(TensorDictBase):
     """
 
     _td_dim_names = None
-    _set_at_warns_cast = True
+    _set_at_each_key_skips_non_tensor = True
 
     def __init__(
         self,
@@ -1886,26 +1883,22 @@ class TensorDict(TensorDictBase):
                 device = self._device
                 validated = device is None or value._device == device
             if not validated:
-                original = value
-                value = self._validate_value(
-                    value, check_shape=True, non_blocking=non_blocking, key=key
-                )
-                # a scalar is converted to a tensor: check the type only when it
-                # replaces a NonTensorData entry, not a NonTensorStack, and the
-                # write below goes through (not in place, not locked)
                 if (
                     not inplace
-                    and original is not value
                     and not self._batch_size
-                    and not (self._is_locked and not ignore_lock)
+                    and isinstance(value, _SCALAR_TYPES)
+                    and is_non_tensor(dest := self._tensordict.get(key))
+                    and is_tensorclass(dest)
                 ):
-                    dest = self._tensordict.get(key)
-                    if (
-                        is_non_tensor(dest)
-                        and is_tensorclass(dest)
-                        and isinstance(original, _SCALAR_TYPES)
-                    ):
-                        _warn_scalar_over_non_tensor(key, original)
+                    # a number stays non-tensor data over a NonTensorData
+                    # entry, but not over a NonTensorStack (#1199)
+                    from tensordict.tensorclass import NonTensorData
+
+                    value = self._validate_value(NonTensorData(data=value))
+                else:
+                    value = self._validate_value(
+                        value, check_shape=True, non_blocking=non_blocking, key=key
+                    )
         if not inplace:
             if self._is_locked and not ignore_lock:
                 raise RuntimeError(_LOCK_ERROR)
@@ -2016,9 +2009,7 @@ class TensorDict(TensorDictBase):
         "to see how to properly pre-allocate memory in shared contexts."
     )
 
-    def _set_at_str(
-        self, key, value, idx, *, validated, non_blocking: bool, warn_cast: bool = True
-    ):
+    def _set_at_str(self, key, value, idx, *, validated, non_blocking: bool):
         tensor_in = self._get_str(key, NO_DEFAULT)
         converted = False
         if not validated:
@@ -2028,16 +2019,25 @@ class TensorDict(TensorDictBase):
                 and not is_non_tensor(tensor_in)
             ):
                 # each entry of the nested tensordict casts the scalar
-                nested = (
-                    tensor_in._tensordict if is_tensorclass(tensor_in) else tensor_in
-                )
-                if warn_cast or not type(nested)._set_at_warns_cast:
-                    tensor_in[idx] = value
-                else:
-                    # td[index] = value has decided whether to warn
-                    _set_at_each_key(nested, value, idx, warn_cast=False)
+                tensor_in[idx] = value
                 return self
             original = value
+            if (
+                # the numbers that the cast below holds: others still raise
+                (
+                    isinstance(value, float)
+                    or (isinstance(value, int) and -(2**63) <= value < 2**63)
+                )
+                and getattr(type(tensor_in), "_is_non_tensor", False)
+                # shared and memmap containers refuse the write below
+                and not (self._is_shared or self._is_memmap)
+            ):
+                # a number is stored whole in each element, as non-tensor
+                # data (#2522): wrapped before the cast, which would put an
+                # op in a compiled graph
+                from tensordict.tensorclass import NonTensorData
+
+                value = NonTensorData(data=value)
             value = _cast_scalar(value, tensor_in)
             converted = not is_tensor_collection(value)
             value = self._validate_value(
@@ -2045,19 +2045,30 @@ class TensorDict(TensorDictBase):
             )
             validated = True
             if (
-                warn_cast
-                and type(tensor_in) is not Tensor
-                and isinstance(original, _SET_AT_CAST_TYPES)
+                type(tensor_in) is not Tensor
+                and isinstance(original, _SCALAR_OR_LIST_TYPES)
                 and not is_tensor_collection(value)
                 # shared and memmap containers refuse the write below
                 and not (self._is_shared or self._is_memmap)
             ):
                 if getattr(type(tensor_in), "_is_non_tensor", False):
-                    _warn_set_at_cast(key, original)
+                    # so is a list of numbers, which only the cast tells from
+                    # a list of strings
+                    from tensordict.tensorclass import NonTensorData
+
+                    value = self._validate_value(
+                        NonTensorData(data=original), check_shape=False
+                    )
                 elif is_tensor_collection(tensor_in) and tensor_in._has_non_tensor:
-                    # written into each entry of the nested tensordict, as
-                    # td[index] = value does
-                    _warn_set_at_cast(None, original)
+                    # as td[index] = value does, which leaves the non-tensor
+                    # entries unchanged
+                    nested = (
+                        tensor_in._tensordict
+                        if is_tensorclass(tensor_in)
+                        else tensor_in
+                    )
+                    nested[idx] = original
+                    return self
 
         if is_non_tensor(value) and not (self._is_shared or self._is_memmap):
             if (
@@ -2164,7 +2175,7 @@ class TensorDict(TensorDictBase):
             #         inplace=False,
             #         ignore_lock=True,
             #     )
-            return
+            return self
 
         # torch reads a tuple inside an index as a list (#3632)
         tensor_out = _set_item(
@@ -3794,7 +3805,11 @@ _NO_PACKED_MEMBERS = (
 
 
 class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
-    """A TensorDict that only sees an index of the stored tensors."""
+    """A TensorDict that only sees an index of the stored tensors.
+
+    ``sub[index] = number`` writes the number into the non-tensor entries
+    too, where a :class:`~tensordict.TensorDict` leaves them unchanged.
+    """
 
     _lazy = True
     _masking_on_dense_copy = True

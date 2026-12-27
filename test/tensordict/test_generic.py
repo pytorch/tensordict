@@ -11648,6 +11648,63 @@ print("done")
         with pytest.warns(FutureWarning, match="leaves out the values"):
             td.state_dict(flatten=False)
 
+    @pytest.mark.parametrize("flatten", [True, False])
+    def test_state_dict_non_tensor_stack_old_state_dict(self, flatten):
+        # #3721: a state dict without the values of a NonTensorStack, as
+        # TensorDict 0.16 wrote it, still loads, strict or not, and keeps the
+        # values of the destination
+        src = TensorDict(
+            obs=torch.arange(3.0), text=NonTensorStack("a", "b", "c"), batch_size=[3]
+        )
+        sd = src.state_dict(flatten=flatten)
+        metadata = sd._metadata["text"] if flatten else sd["text"]._metadata[""]
+        assert metadata.pop("_non_tensor_stack") == ["a", "b", "c"]
+        for strict in (True, False):
+            dst = TensorDict(
+                obs=torch.zeros(3), text=NonTensorStack("x", "y", "z"), batch_size=[3]
+            )
+            dst.load_state_dict(sd, strict=strict)
+            assert dst["obs"].tolist() == [0.0, 1.0, 2.0]
+            assert dst.get("text").tolist() == ["x", "y", "z"]
+
+    def test_state_dict_non_tensor_stack_weights_only(self):
+        # #3721: the values of a NonTensorStack survive torch.load with
+        # weights_only=True, and load into a NonTensorData entry
+        src = TensorDict(
+            obs=torch.arange(3.0),
+            text=NonTensorStack("a", "b", "c"),
+            n={"m": NonTensorStack.from_list([[1, 2], [3, 4], [5, 6]])},
+            batch_size=[3],
+        )
+        buffer = io.BytesIO()
+        torch.save(src.state_dict(), buffer)
+        buffer.seek(0)
+        sd = torch.load(buffer, weights_only=True)
+        dst = TensorDict(
+            obs=torch.zeros(3),
+            text="x",
+            n={"m": NonTensorData(0, batch_size=[3, 2])},
+            batch_size=[3],
+        ).lock_()
+        dst.load_state_dict(sd)
+        assert dst.get("text").tolist() == ["a", "b", "c"]
+        assert dst.get(("n", "m")).tolist() == [[1, 2], [3, 4], [5, 6]]
+        assert TensorDict().load_state_dict(sd, strict=False).get(
+            "text"
+        ).tolist() == list("abc")
+
+    @pytest.mark.parametrize("strict", [True, False])
+    def test_state_dict_non_tensor_stack_dotted_key(self, strict):
+        # #3721: a flat state dict with a dotted key loads into a destination
+        # without the NonTensorStack as before, with the dotted key kept whole
+        src = TensorDict(
+            {"a.b": torch.ones(2), "s": NonTensorStack("p", "q")}, batch_size=[2]
+        )
+        dst = TensorDict({"a.b": torch.zeros(2)}, batch_size=[2])
+        dst.load_state_dict(src.state_dict(), strict=strict)
+        assert list(dst.keys(True, True)) == ["a.b"]
+        assert dst["a.b"].tolist() == [1.0, 1.0]
+
     def test_state_dict_non_tensor_stack_017_spellings(self, tmp_path):
         # #3721: the ways that the warning names to keep the values run
         # without a warning and give the strings back
@@ -18035,6 +18092,12 @@ print("done")
             warnings.simplefilter("error", FutureWarning)
             td.set("a", x, inplace=True, non_blocking=False)
             td.set("b", x)
+
+    def test_set_tuple_of_numbers_overflow(self):
+        # #2679: a tuple with an int that torch.tensor cannot hold keeps the
+        # dtype that NumPy gives it
+        td = TensorDict(a=(2**63, 1))
+        assert td["a"].dtype == torch.float64
 
     def test_set_tuple_no_warning(self):
         # Tuples that do not hold only Python numbers, and lists, do not warn (#2679)

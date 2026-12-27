@@ -56,6 +56,7 @@ import torch
 from tensordict import base as _td_base
 from tensordict._base.serialization import (
     _check_flat_state_dict_keys,
+    _load_non_tensor_stack,
     _record_saved_folder,
 )
 from tensordict._lazy import (
@@ -3021,20 +3022,6 @@ def _scalar_annotation_types(type_hint: Any) -> tuple[type, ...] | None:
     return tuple(types) or None
 
 
-def _warn_scalar_field(cls: type, key: str, value: Any) -> None:
-    """Warns that ``value``, given to the int, float or bool field ``key``, becomes a 0-d tensor today."""
-    warnings.warn(
-        f"The {type(value).__name__} given to the field {key!r} of "
-        f"{cls.__name__} is stored as a 0-d tensor today. Starting with "
-        "TensorDict 0.17, the default will change to "
-        "keeping the Python value of fields annotated int/float/bool, as "
-        "NonTensorData. Annotate the field torch.Tensor to keep the tensor, or "
-        "use the nocast class option to keep the Python value now.",
-        FutureWarning,
-        stacklevel=_user_stacklevel(),
-    )
-
-
 def _set_tensorclass_type_hints(cls: type, type_hints: dict[str, Any]) -> None:
     """Store resolved hints and cache the TensorDict-, tensorclass-, Packed- and scalar-annotated fields."""
     cls._tensordict_fields = frozenset(
@@ -4624,9 +4611,9 @@ def _clear_none_entries(self, keys: list[str], keys_to_update=None) -> None:
 def _update_scalar_fields(self, input_dict: dict, keys_to_update) -> dict:
     """Sets the numbers that ``input_dict`` gives to ``int``, ``float`` or ``bool`` fields as ``setattr`` does.
 
-    With a non-empty batch size, ``setattr`` keeps such a number as
-    ``NonTensorData`` (#1199), where the dict path of ``update`` would make it
-    a 0-d tensor that does not fit the batch size. Returns the other entries.
+    ``setattr`` keeps such a number as ``NonTensorData`` (#1199), where the
+    dict path of ``update`` would make it a 0-d tensor. Returns the other
+    entries.
     """
     scalar_fields = type(self)._scalar_fields
     selected = (
@@ -4730,10 +4717,11 @@ def _update(
             and not update_batch_size
             and not type(self)._nocast
             and not self._is_non_tensor
-            and self._tensordict.batch_dims
+            # an autocast class keeps the 0-d tensor of an empty batch size
+            and (self._tensordict.batch_dims or not type(self)._autocast)
             and not self._tensordict.is_locked
         ):
-            # As setattr does (#1199): these calls raised before
+            # As setattr does (#1199)
             input_dict_or_td = _update_scalar_fields(
                 self, input_dict_or_td, keys_to_update
             )
@@ -5323,6 +5311,12 @@ def _from_dict(
         auto_batch_size=auto_batch_size,
         non_tensor_scalars=not for_update,
     )
+    if not for_update and not (td.batch_dims or cls._nocast or cls._autocast):
+        # Keep the Python value of an int, float or bool field, as the
+        # constructor does (#1199). With a non-empty batch size, td has it.
+        for key, scalar_types in cls._scalar_fields.items():
+            if isinstance(input_dict.get(key), scalar_types):
+                td.set_non_tensor(key, input_dict[key])
     if defaults and not _FROM_DICT_AS_GIVEN.value:
         _set_defaults(cls, td, defaults)
     return cls.from_tensordict(tensordict=td, non_tensordict={})
@@ -5766,17 +5760,11 @@ def _set(
                 and not self_is_non_tensor
                 and isinstance(value, scalar_types)
             ):
-                if self._tensordict.batch_dims:
-                    # A 0-d tensor would not fit the batch size and raise:
-                    # keep the Python value, as all batch sizes will from 0.17.
-                    # A write in place still raises the batch-size mismatch.
-                    if not inplace:
-                        return set_tensor(non_tensor=True)
-                elif not is_dynamo_compiling():
-                    dest = self._tensordict._get_str(key, None)
-                    # over a NonTensorData entry, TensorDict.set warns (#2432)
-                    if inplace or not (is_non_tensor(dest) and is_tensorclass(dest)):
-                        _warn_scalar_field(cls, key, value)
+                # Keep the Python value (#1199). A write in place goes into the
+                # tensor that the field holds, or raises.
+                td = self._tensordict
+                if not inplace or not (td.batch_dims or key in td.keys()):
+                    return set_tensor(non_tensor=True)
             return set_tensor()
         elif issubclass(value_type, list) and list_to_stack():
             # set() will take care of casting to non tensor
@@ -6269,7 +6257,8 @@ def _state_dict(
     the arguments. The tensor fields are the entries of the state dict. The
     non-tensor fields and the name of the class go to the ``_metadata``
     attribute, under the ``"_non_tensor"`` and ``"_type"`` keys of their
-    level.
+    level. A field that holds one value per batch element goes under
+    ``"_non_tensor_stacks"``.
 
     Examples:
         >>> import torch
@@ -6298,12 +6287,17 @@ def _state_dict(
     non_tensor = dict(_non_tensordict)
     if not type(self)._is_non_tensor:
         non_tensor.update(dict.fromkeys(_none_fields(self)))
+    non_tensor_stacks = {}
     dotted = False
     for key, item in td.items():
         if "." in key:
             dotted = True
         if is_non_tensor(item):
-            non_tensor[key] = item.data
+            try:
+                non_tensor[key] = item.data
+            except AttributeError:
+                # a NonTensorStack of different values
+                non_tensor_stacks[key] = item.state_dict()._metadata[""]
         elif not _is_tensor_collection(type(item)):
             if not keep_vars:
                 destination[prefix + key] = item.detach()
@@ -6330,6 +6324,8 @@ def _state_dict(
         "_type": type(self).__qualname__,
         "_non_tensor": non_tensor,
     }
+    if non_tensor_stacks:
+        destination._metadata[metadata_key]["_non_tensor_stacks"] = non_tensor_stacks
     if flatten and (dotted or (not prefix.endswith(".") and "" in td.keys())):
         _check_flat_state_dict_keys(self, prefix)
 
@@ -6410,6 +6406,11 @@ def _load_state_dict(
                     ),
                     inplace=not assign,
                 )
+        for key, value in local_metadata.get("_non_tensor_stacks", {}).items():
+            if key not in type(self).__dataclass_fields__:
+                raise KeyError(f"Key '{key}' wasn't expected in the state-dict.")
+            _non_tensordict.pop(key, None)
+            _load_non_tensor_stack(td, key, value, assign)
 
     td = super(type(self), self).__getattribute__("_tensordict")
     td_keys = {k for k in td.keys() if not is_non_tensor(td.get(k, default=None))}
@@ -7040,11 +7041,15 @@ class TensorClass(TensorCollection, metaclass=_TensorClassMeta):
           tensor(1)
 
       A Python scalar given to a field annotated ``int``, ``float`` or
-      ``bool`` (or an optional or union of these) is cast too, with a
-      ``FutureWarning``: starting with TensorDict 0.17, the default will
-      change to keeping the Python value of fields annotated int/float/bool,
-      as :class:`~tensordict.NonTensorData`. With a non-empty batch size,
-      where a 0-d tensor does not fit, the value is kept already.
+      ``bool`` (or an optional or union of these) stays a Python value,
+      stored as :class:`~tensordict.NonTensorData` (since TensorDict 0.17,
+      also with an empty batch size). Annotate the field ``torch.Tensor`` to
+      cast it.
+
+          >>> class Foo(TensorClass):
+          ...     n: int
+          >>> Foo(n=1).n
+          1
 
     - ``autocast``: when a field is set, the value is converted to the
       annotated type. For example, an ``int`` field set to
@@ -8918,12 +8923,10 @@ class NonTensorStack(LazyStackedTensorDict):
     value for the whole batch, use :class:`~tensordict.MetaData`. See
     :ref:`non-tensor-data`.
 
-    .. note:: ``torch.utils._pytree.tree_unflatten`` and ``tree_map`` rebuild a
-        :class:`NonTensorStack` entry of a tensordict whose values are all equal
-        from the input, as a :class:`~tensordict.NonTensorData`, and drop the value
-        that the function returned for it; they warn when that changes the result.
-        Starting with TensorDict 0.17, the default will change to keeping the
-        returned value, as they do when the values differ.
+    .. note:: ``torch.utils._pytree.tree_unflatten`` and ``tree_map`` keep the
+        non-tensor data that the function returned for a :class:`NonTensorStack`
+        entry of a tensordict. Before TensorDict 0.17, they rebuilt a stack whose values
+        are all equal from the input, as a :class:`~tensordict.NonTensorData`.
 
     Examples:
         >>> import torch

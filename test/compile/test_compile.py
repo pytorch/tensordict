@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import copy
 import dataclasses
+import enum
 import gc
 import importlib.util
 import inspect
@@ -412,6 +413,31 @@ def test_set_at_cast_non_tensor(setitem, value, lazy):
     assert torch.equal(td[1]["a"], torch.as_tensor(value))
 
 
+@pytest.mark.parametrize(
+    "value", [3, 1.5, True, enum.IntEnum("Level", ["A"]).A], ids=type
+)
+def test_set_at_number_non_tensor_mask_graphs(value):
+    # #2522: set_at_ of a number with a mask into a non-tensor entry builds
+    # as many graphs as with NonTensorData(number), also for an int subclass
+    mask = torch.tensor([True, False, True])
+    frames = []
+    for written in (value, NonTensorData(value)):
+
+        def fn(td, written=written):
+            td.set_at_("a", written, mask)
+            return td
+
+        td = TensorDict(
+            a=NonTensorData("s", batch_size=[3]), b=torch.zeros(3), batch_size=[3]
+        )
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("eager")
+        torch.compile(fn, backend=counter)(td)
+        assert td.get("a").tolist() == [value, "s", value]
+        frames.append(counter.frame_count)
+    assert frames[0] == frames[1]
+
+
 @pytest.mark.parametrize("lazy", [False, True], ids=["dense", "lazy"])
 @pytest.mark.parametrize("non_tensor", [False, True], ids=["tensors", "non-tensor"])
 @pytest.mark.parametrize("value", ["number", "tensordict"])
@@ -558,6 +584,23 @@ def test_state_dict_non_tensor_stack_compiles(where, flatten):
         backend="eager",
     )(td)
     torch.testing.assert_close(out, expected)
+
+
+def test_load_flat_state_dict_non_tensor_stack_compiled_missing():
+    # #3721: compiled, a flat state dict leaves out a NonTensorStack that the
+    # destination lacks, as in 0.16, rather than adding an empty tensordict
+    src = TensorDict(x=torch.zeros(2), t=NonTensorStack("a", "b"), batch_size=[2])
+    sd = src.state_dict()
+
+    def load(td):
+        td.load_state_dict(sd)
+        return td
+
+    td = torch.compile(load, backend="eager")(
+        TensorDict(x=torch.ones(2), batch_size=[2])
+    )
+    assert list(td.keys()) == ["x"]
+    assert (td["x"] == 0).all()
 
 
 @pytest.mark.parametrize("op", ["copy_", "update_"])

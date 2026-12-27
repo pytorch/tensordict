@@ -3396,27 +3396,13 @@ def _warn_stack_dim_name_taken(name: str) -> None:
     )
 
 
-# the scalars that _warn_scalar_over_non_tensor warns about
+# the numbers that stay non-tensor data where they are written over it
 _SCALAR_TYPES = (bool, int, float, np.bool_, np.integer, np.floating)
+_SCALAR_OR_LIST_TYPES = (list, *_SCALAR_TYPES)
 
 
-def _warn_scalar_over_non_tensor(
-    key: str, value: bool | int | float | np.bool_ | np.integer | np.floating
-) -> None:
-    """Warns that ``value``, written over the non-tensor entry ``key``, becomes a tensor today."""
-    warnings.warn(
-        f"The {type(value).__name__} written over the NonTensorData entry "
-        f"{key!r} is stored as a 0-d tensor today. Starting with TensorDict "
-        "0.17, the default will change to storing it as NonTensorData, like "
-        "the entry it replaces. Write torch.tensor(value) to keep the tensor, "
-        "or NonTensorData(value) to keep the non-tensor entry now.",
-        FutureWarning,
-        stacklevel=_user_stacklevel(),
-    )
-
-
-# the numbers that _warn_tuple_dtype warns about, in tuples and nested tuples;
-# exact types, since NumPy scalars such as np.float64 subclass float
+# the numbers of a tuple that is stored as torch.tensor(value) gives it; exact
+# types, since NumPy scalars such as np.float64 subclass float and keep their dtype
 _NUMBER_TYPES = frozenset((bool, int, float, complex))
 
 
@@ -3442,113 +3428,37 @@ def _is_nested_tuple_of_numbers(value: tuple) -> bool:
     )
 
 
-def _warn_tuple_dtype(value: tuple, array: np.ndarray) -> None:
-    """Warns that the tuple of numbers ``value``, stored as ``array``, will get the dtype of ``torch.tensor(value)``.
-
-    NumPy stores a float or complex tuple of Python numbers as float64 or
-    complex128, and ``torch.tensor`` as the default dtype or its complex
-    counterpart: they differ exactly when the default dtype is not float64.
-    """
-    if is_compiling():
-        # Dynamo can trace neither the frame walk nor warnings.warn
-        return
-    new = torch.get_default_dtype()
-    if new == torch.float64 or not _is_tuple_of_numbers(value):
-        return
-    old = torch.as_tensor(array).dtype
-    if old.is_complex:
-        # torch has no complex dtype for a bfloat16 default
-        new = {torch.float16: torch.complex32, torch.float32: torch.complex64}.get(new)
-        if new is None:
-            return
-    warnings.warn(
-        f"A tuple of numbers is stored as a {old} tensor today. Starting with "
-        "TensorDict 0.17, the default will change to the tensor that "
-        f"torch.tensor(value) gives ({new}), as for a list of numbers. Pass "
-        f"torch.tensor(value) to get {new} now, or "
-        f"torch.tensor(value, dtype={old}) or a NumPy array to keep {old}.",
-        FutureWarning,
-        stacklevel=_user_stacklevel(),
-    )
-
-
-# the values that set_at_ casts to a tensor in a non-tensor entry, and warns about
-_SET_AT_CAST_TYPES = (list, *_SCALAR_TYPES)
-
-
-def _warn_set_at_cast(
-    key: str | None,
-    value: list | bool | int | float | np.bool_ | np.integer | np.floating,
-) -> None:
-    """Warns that ``value``, written at an index of a non-tensor entry, becomes a tensor today.
-
-    ``key`` is the entry for a direct ``set_at_``, and ``None`` for
-    ``td[index] = value``, which announces its own default change.
-    """
-    if is_compiling():
-        # Dynamo can trace neither the frame walk nor warnings.warn
-        return
-    if key is None:
-        message = (
-            f"The {type(value).__name__} written with [index] = value is cast "
-            "to a tensor in the non-tensor entries today. Starting with "
-            "TensorDict 0.17, the default will change to leaving the non-tensor "
-            "entries unchanged, as a TensorDictStore does for a number. Write "
-            "into td.exclude(<non-tensor keys>)[index] to leave them unchanged "
-            "now."
-        )
-    else:
-        message = (
-            f"The {type(value).__name__} written at an index of the non-tensor "
-            f"entry {key!r} is cast to a tensor today. Starting with TensorDict "
-            "0.17, the default will change to storing it as non-tensor data. "
-            "Write torch.tensor(value) to keep the tensor, or "
-            "NonTensorData(value) to store it as non-tensor data now."
-        )
-    warnings.warn(message, FutureWarning, stacklevel=_user_stacklevel())
-
-
-def _set_at_each_key(
-    td: TensorDictBase, value: Any, index: IndexType, *, warn_cast: bool = True
-) -> None:
+def _set_at_each_key(td: TensorDictBase, value: Any, index: IndexType) -> None:
     """Writes ``value`` at ``index`` of every entry of ``td``: the write step of ``td[index] = value``.
 
     ``value`` is not a tensor collection, and ``index`` has been read by
-    ``__setitem__`` (no Ellipsis left; ``None`` may remain). Every entry is
-    written: a tensor entry casts the value to its dtype, a nested tensordict
-    writes it into each of its entries, and a non-tensor entry casts a list or
-    a number to a tensor. No entry is skipped.
+    ``__setitem__`` (no Ellipsis left; ``None`` may remain). A tensor entry
+    casts the value to its dtype, and a nested tensordict writes it into each
+    of its entries. A list of numbers or a number leaves the non-tensor
+    entries unchanged, where any other value is written into them too. The
+    choice depends on the type of ``value`` and the types of the entries,
+    never on tensor data.
 
-    When ``warn_cast`` is ``True`` and the call casts a list or a number into a
-    non-tensor entry, at any depth, it emits one :class:`FutureWarning` at the
-    user's line, before the writes: from TensorDict 0.17 the non-tensor entries
-    are left unchanged. It decides from the type of ``value`` and the types of
-    the entries, never from tensor data. It does not warn under
-    ``torch.compile``, nor for a shared or memmap container, which refuses
-    these writes. The writes of the entries do not warn: the nested calls get
-    ``warn_cast=False``. Containers whose ``_set_at_str`` does not take
-    ``warn_cast`` (``_set_at_warns_cast`` is ``False``) write each entry with
-    ``set_at_`` and do not warn.
+    A shared or memmap container raises for a number and a non-tensor entry.
+    Containers whose ``_set_at_each_key_skips_non_tensor`` is ``False`` write
+    each entry with ``set_at_``.
     """
-    if not type(td)._set_at_warns_cast:
-        # these containers never warn of the cast
+    if not type(td)._set_at_each_key_skips_non_tensor:
         for key in td.keys():
             td.set_at_(key, value, index)
         return
-    if (
-        warn_cast
-        and isinstance(value, _SET_AT_CAST_TYPES)
+    skip_non_tensor = (
+        isinstance(value, _SCALAR_OR_LIST_TYPES)
         and td._has_non_tensor
-        and _set_at_casts(td, value)
-    ):
-        _warn_set_at_cast(None, value)
+        and _is_numeric(td, value)
+    )
     if not isinstance(index, (int, slice, Tensor)):
         # a lazy stack passes the index on as it is
         index = _entry_index(index)
     for key in td.keys():
-        td._set_at_str(
-            key, value, index, validated=False, non_blocking=False, warn_cast=False
-        )
+        if skip_non_tensor and _is_non_tensor(td.entry_class(key)):
+            continue
+        td._set_at_str(key, value, index, validated=False, non_blocking=False)
 
 
 def _empty_misfit(
@@ -3705,9 +3615,10 @@ def _warn_empty_names(
     )
 
 
-def _set_at_casts(td: TensorDictBase, value: Any) -> bool:
-    """Whether writing the list or number ``value`` at an index of every entry of ``td``, which has a non-tensor entry, casts it to a tensor there."""
-    if is_compiling() or td._is_shared or td._is_memmap:
+def _is_numeric(td: TensorDictBase, value: Any) -> bool:
+    """Whether the list or number ``value`` becomes a tensor in ``td``, which is not shared nor a memmap."""
+    if td._is_shared or td._is_memmap:
+        # these refuse to write a number into a non-tensor entry
         return False
     if isinstance(value, list):
         # a list of strings, for instance, is stored as non-tensor data
@@ -5686,9 +5597,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
     _is_locked: bool = False
     _is_shared: bool = False
     _is_memmap: bool = False
-    # whether _set_at_str takes warn_cast and may warn of a list or a number
-    # cast to a tensor in a non-tensor entry (gh-2522)
-    _set_at_warns_cast: bool = False
+    # whether td[index] = value leaves the non-tensor entries unchanged for a
+    # number or a list of numbers (gh-2522)
+    _set_at_each_key_skips_non_tensor: bool = False
     _cache: dict | None = None
     _is_non_tensor: bool = False
     _memmap_prefix = None
@@ -6063,14 +5974,10 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
     ) -> None:
         """Writes ``value`` at a key, or at an index of every entry.
 
-        A list or a number written at an index, as in ``td[mask] = 0``, goes
-        into every entry, and is cast to a tensor in the non-tensor entries
-        too. That write emits a :class:`FutureWarning`: starting with
-        TensorDict 0.17, the default will change to leaving the non-tensor
-        entries unchanged, as a :class:`~tensordict.store.TensorDictStore`
-        does for a number. To leave them unchanged now, write into
-        ``td.exclude(<non-tensor keys>)[index]``, which shares the tensors of
-        ``td``.
+        A number or a list of numbers written at an index, as in
+        ``td[mask] = 0``, goes into every tensor entry, and leaves the
+        non-tensor entries unchanged (since TensorDict 0.17). To write it into
+        a non-tensor entry, use :meth:`set_at_`.
 
         On a dense :class:`~tensordict.TensorDict`, when ``td[index] = src``
         brings a new non-tensor key, a :class:`~tensordict.NonTensorData`
@@ -8140,12 +8047,11 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         Arrays and numbers are converted to tensors. Strings and other
         objects are stored as :class:`~tensordict.NonTensorData`.
 
-        A ``bool``, ``int`` or ``float``, or a NumPy scalar of one of these
-        kinds, written over an existing :class:`~tensordict.NonTensorData`
-        entry is stored as a 0-d tensor, and the write emits a
-        :class:`FutureWarning`. Starting with TensorDict 0.17, the default will
-        change to storing it as :class:`~tensordict.NonTensorData`, like the
-        entry it replaces.
+        In a tensordict without batch dimensions, a ``bool``, ``int`` or
+        ``float``, or a NumPy scalar of one of these kinds, written over an
+        existing :class:`~tensordict.NonTensorData` entry is stored as
+        :class:`~tensordict.NonTensorData` too (since TensorDict 0.17). Write
+        ``torch.tensor(value)`` to replace the entry by a tensor.
 
         Args:
             key (NestedKey): the key to set: a string, or a tuple of strings
@@ -8435,14 +8341,12 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
         ``td.set_at_(key, value, index)`` is the same as ``td[key][index] = value``.
 
-        A list, or a ``bool``, ``int`` or ``float`` (also as a NumPy scalar),
-        written into a non-tensor entry is cast to a tensor, and the write
-        emits a :class:`FutureWarning`. Starting with TensorDict 0.17, the
-        default will change to storing it as non-tensor data. Wrap the value
-        in :class:`~tensordict.NonTensorData` to store it as non-tensor data
-        now, or pass a tensor to keep the tensor. ``td[index] = value`` writes
-        through ``set_at_`` too, but announces another change: see
-        :meth:`__setitem__`.
+        A list of numbers, or a ``bool``, ``int`` or ``float`` (also as a
+        NumPy scalar), written into a non-tensor entry is stored as
+        non-tensor data (since TensorDict 0.17): each element that ``index``
+        selects gets the whole value. Pass a tensor to store a tensor.
+        ``td[index] = value`` leaves the non-tensor entries unchanged instead:
+        see :meth:`__setitem__`.
 
         The entry keeps its storage, so ``set_at_`` works on a locked
         tensordict.
@@ -13277,9 +13181,21 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         elif isinstance(array, (list, tuple)):
             value = array
             array = np.asarray(array)
-            castable = array.dtype.kind in ("c", "i", "f", "b", "u")
-            if array.dtype.kind in ("c", "f") and isinstance(value, tuple):
-                _warn_tuple_dtype(value, array)
+            kind = array.dtype.kind
+            castable = kind in ("c", "i", "f", "b", "u")
+            if (
+                kind in ("c", "f")
+                and isinstance(value, tuple)
+                and _is_tuple_of_numbers(value)
+                # torch has no complex dtype for a bfloat16 default
+                and (kind == "f" or torch.get_default_dtype() != torch.bfloat16)
+            ):
+                try:
+                    # the default dtype, as for a list, where NumPy gives float64
+                    return torch.tensor(value, device=self.device)
+                except (OverflowError, RuntimeError, ValueError):
+                    # an int beyond int64: keep the dtype that NumPy gives
+                    pass
         elif hasattr(array, "numpy"):
             # tf.Tensor with no shape can't be converted otherwise
             array = array.numpy()

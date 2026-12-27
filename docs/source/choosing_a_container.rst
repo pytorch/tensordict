@@ -177,7 +177,8 @@ differences follow from this:
      - Attribute access returns a ``NonTensorData`` wrapper.
        ``obj["key"]`` returns the ``str``.
    * - A Python number
-     - Becomes a tensor, unless the class has the ``nocast`` flag.
+     - Becomes a tensor, unless the field is annotated ``int``, ``float`` or
+       ``bool``, or the class has the ``nocast`` flag.
      - Becomes a tensor.
    * - Optional fields
      - ``x: Tensor | None = None``. A field that is not set is not in
