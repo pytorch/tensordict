@@ -14858,20 +14858,28 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 # #3202: where TensorDict 0.16 indexed the leaves with the
                 # index (ints, lists, tensors or masks past the batch dims, on
                 # leaves that have more dims), say how to do that now
-                leaf = next(
-                    (v for v in self.values(True, True) if isinstance(v, Tensor)),
-                    None,
-                )
                 try:
                     dims, _, _, used = _read_index(_entry_index(index), batch_dims)
                 except (IndexError, RuntimeError, TypeError, ValueError):
                     dims, used = (), 0
-                if (
-                    used > batch_dims
-                    and leaf is not None
-                    and leaf.ndim > batch_dims
-                    and all(dim is None or dim < batch_dims for dim, _ in dims)
+                leaf = None
+                if used > batch_dims and all(
+                    dim is None or dim < batch_dims for dim, _ in dims
                 ):
+                    try:
+                        # a lazy stack of members of different shapes can't
+                        # give its leaves: raise the error of the index
+                        leaf = next(
+                            (
+                                v
+                                for v in self.values(True, True)
+                                if isinstance(v, Tensor)
+                            ),
+                            None,
+                        )
+                    except Exception:
+                        leaf = None
+                if leaf is not None and leaf.ndim > batch_dims:
                     raise IndexError(
                         f"{err}. To index the leaves, write "
                         "td.apply(lambda x: x[:, idx]), which keeps the batch size."

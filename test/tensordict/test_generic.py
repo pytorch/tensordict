@@ -9459,6 +9459,22 @@ print("done")
             with pytest.raises(IndexError):
                 td[index] = TensorDict()
 
+    @pytest.mark.parametrize(
+        "index",
+        [5, -5, (0, 0), (slice(None), 5), torch.tensor([True, False, True])],
+        ids=["int", "negative", "tuple", "past-batch-dims", "mask"],
+    )
+    def test_getitem_out_of_range_ragged_lazy_stack(self, index):
+        # #3202: an index out of range of a tensordict that holds a lazy stack
+        # of members of different shapes raises the IndexError of the index,
+        # as before TensorDict 0.17, not the error of stacking the members
+        td = TensorDict(
+            n=lazy_stack([TensorDict(x=torch.zeros(3)), TensorDict(x=torch.zeros(4))]),
+            batch_size=[2],
+        )
+        with pytest.raises(IndexError):
+            td[index]
+
     def test_getitem_past_batch_dims_raises(self):
         # An index that runs past the batch dims raises an IndexError, which
         # names the spelling that indexes the leaves, since TensorDict 0.17
