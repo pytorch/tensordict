@@ -31,7 +31,6 @@ import torch
 from tensordict import (
     is_memmap_archive,
     is_tensorclass,
-    lazy_legacy,
     lazy_stack,
     LazyStackedTensorDict,
     load as tensordict_load,
@@ -49,7 +48,6 @@ from tensordict import (
 )
 from tensordict._archive import _ArchiveReader
 from tensordict._indexing import convert_ellipsis_to_idx
-from tensordict._lazy import _CustomOpTensorDict
 from tensordict._td import _str_to_index, _SubTensorDict, is_tensor_collection
 from tensordict._torch_func import _stack as stack_td
 from tensordict.base import _is_leaf_nontensor, TensorDictBase
@@ -75,7 +73,6 @@ if os.getenv("PYTORCH_TEST_FBCODE"):
         DummyPicklableClass,
         get_available_devices,
         is_npu_available,
-        legacy_lazy_mode,
         TestTensorDictsBase,
     )
 else:
@@ -84,7 +81,6 @@ else:
         DummyPicklableClass,
         get_available_devices,
         is_npu_available,
-        legacy_lazy_mode,
         TestTensorDictsBase,
     )
 
@@ -131,27 +127,6 @@ elif is_npu_available():
     npu_device_count = torch.npu.device_count()
 
 
-def _compare_tensors_identity(td0, td1):
-    if isinstance(td0, LazyStackedTensorDict):
-        if not isinstance(td1, LazyStackedTensorDict):
-            return False
-        for _td0, _td1 in zip(td0.tensordicts, td1.tensordicts):
-            if not _compare_tensors_identity(_td0, _td1):
-                return False
-        return True
-    if td0 is td1:
-        return True
-    for key, val in td0.items():
-        if is_tensor_collection(val):
-            if not _compare_tensors_identity(val, td1.get(key)):
-                return False
-        else:
-            if val is not td1.get(key):
-                return False
-    else:
-        return True
-
-
 @pytest.mark.parametrize(
     "td_name,device",
     TestTensorDictsBase.TYPES_DEVICES,
@@ -187,9 +162,6 @@ class TestTensorDicts(TestTensorDictsBase):
         if td_name not in (
             "sub_td",
             "sub_td2",
-            "permute_td",
-            "unsqueezed_td",
-            "squeezed_td",
         ):
             check(op_td.unsqueeze(0))
             check(op_td.permute(*range(op_td.batch_dims - 1, -1, -1)))
@@ -436,9 +408,7 @@ class TestTensorDicts(TestTensorDictsBase):
             # a lazy tensordict cannot change its batch size: auto_batch_size_
             # finds the batch size that it has and returns, and raises for a
             # smaller one
-            assert isinstance(
-                td, (LazyStackedTensorDict, _SubTensorDict, _CustomOpTensorDict)
-            )
+            assert isinstance(td, (LazyStackedTensorDict, _SubTensorDict))
             td.auto_batch_size_()
             assert td.batch_size == batch_size
             with pytest.raises(type(error)):
@@ -639,9 +609,6 @@ class TestTensorDicts(TestTensorDictsBase):
         # batch-size: check errors (or not)
         if td_name in (
             "stacked_td",
-            "unsqueezed_td",
-            "squeezed_td",
-            "permute_td",
             "nested_stacked_td",
         ):
             with pytest.raises(TypeError, match="Cannot pass batch-size to "):
@@ -673,9 +640,6 @@ class TestTensorDicts(TestTensorDictsBase):
             del td_dtype_device
         if td_name in (
             "stacked_td",
-            "unsqueezed_td",
-            "squeezed_td",
-            "permute_td",
             "nested_stacked_td",
         ):
             with pytest.raises(TypeError, match="Cannot pass batch-size to "):
@@ -693,9 +657,6 @@ class TestTensorDicts(TestTensorDictsBase):
         batch_size = td.batch_size[:-1]
         if td_name in (
             "stacked_td",
-            "unsqueezed_td",
-            "squeezed_td",
-            "permute_td",
             "nested_stacked_td",
         ):
             with pytest.raises(TypeError, match="Cannot pass batch-size to "):
@@ -852,7 +813,7 @@ class TestTensorDicts(TestTensorDictsBase):
             # the leaves are not moved (a file reads its leaves onto the device
             # of the tensordict, so without one they come back as stored)
             assert [leaf.device for leaf in td.values(True, True)] == leaf_devices
-        if isinstance(td, (_SubTensorDict, _CustomOpTensorDict, TypedTensorDict)):
+        if isinstance(td, (_SubTensorDict, TypedTensorDict)):
             # a view reports the device of the tensordict it reads, which
             # clear_device_ leaves alone
             assert td.device == torch.device(device)
@@ -878,11 +839,8 @@ class TestTensorDicts(TestTensorDictsBase):
             "stacked_td",
             "nested_stacked_td",
             "saved_td",
-            "squeezed_td",
-            "unsqueezed_td",
             "sub_td",
             "sub_td2",
-            "permute_td",
             "td_h5",
         ):
             assert td.clone(recurse=False).get("a") is not td.get("a")
@@ -893,13 +851,8 @@ class TestTensorDicts(TestTensorDictsBase):
     @pytest.mark.parametrize("named", [False, True])
     def test_contiguous_result_state(self, td_name, device, locked, named):
         td = getattr(self, td_name)(device)
-        if (
-            named
-            and td_name != "td_with_unbatched"
-            and not isinstance(td, _CustomOpTensorDict)
-        ):
-            # an UnbatchedTensor has no batch dims to name, and the names of a
-            # legacy lazy view cannot be set
+        if named and td_name != "td_with_unbatched":
+            # an UnbatchedTensor has no batch dims to name
             if isinstance(td, _SubTensorDict):
                 td._source.names = [f"n{i}" for i in range(td._source.ndim)]
             else:
@@ -917,8 +870,7 @@ class TestTensorDicts(TestTensorDictsBase):
         for key, value in td.items():
             if is_tensorclass(value):
                 assert type(result.get(key)) is type(value)
-        # only the legacy lazy views keep the lock
-        assert result.is_locked is (locked and isinstance(td, _CustomOpTensorDict))
+        assert not result.is_locked
 
     @pytest.mark.skipif(
         torch.cuda.device_count() == 0 and npu_device_count == 0,
@@ -935,10 +887,6 @@ class TestTensorDicts(TestTensorDictsBase):
         assert td_device.device == torch.device(f"{cur_device}:0")
         assert td_back.device == torch.device("cpu")
 
-    # getting values from lazy tensordicts in non-lazy contexts messes things up
-    # so we set it to True. When we'll deprecate lazy tensordicts, we will just
-    # remove this decorator
-    @legacy_lazy_mode()
     def test_create_nested(self, td_name, device):
         td = getattr(self, td_name)(device)
         with td.unlock_():
@@ -956,9 +904,6 @@ class TestTensorDicts(TestTensorDictsBase):
             # entries. Lazy views replace each level, and a typed tensordict
             # created a typed "some", which is replaced.
             if td_name not in (
-                "permute_td",
-                "unsqueezed_td",
-                "squeezed_td",
                 "typed_td",
                 "nested_typed_td",
             ):
@@ -1026,7 +971,7 @@ class TestTensorDicts(TestTensorDictsBase):
         # names=None drops the names of a TensorDict, and keeps them on the
         # other classes (and with recurse=True)
         td = getattr(self, td_name)(device)
-        if isinstance(td, (_SubTensorDict, _CustomOpTensorDict)):
+        if isinstance(td, _SubTensorDict):
             # their names cannot be set
             return
         names = ["w", "x", "y", "z"]
@@ -1092,9 +1037,6 @@ class TestTensorDicts(TestTensorDictsBase):
             # we do not call skip to avoid systematic skips in internal code base
             return
         td = getattr(self, td_name)(device)
-        if isinstance(td, _CustomOpTensorDict):
-            # we do not call skip to avoid systematic skips in internal code base
-            return
         td_empty = torch.empty_like(td)
 
         td.apply_(lambda x: x + 1.0)
@@ -1215,9 +1157,6 @@ class TestTensorDicts(TestTensorDictsBase):
         if td_name in (
             "sub_td",
             "sub_td2",
-            "permute_td",
-            "squeezed_td",
-            "unsqueezed_td",
         ):
             with pytest.raises(RuntimeError, match="Cannot call exclude"):
                 td.exclude("a", inplace=True)
@@ -1232,9 +1171,6 @@ class TestTensorDicts(TestTensorDictsBase):
             "td_h5",
             "sub_td",
             "sub_td2",
-            "permute_td",
-            "squeezed_td",
-            "unsqueezed_td",
         ):
             pytest.skip(f"{td_name} does not support exclude(inplace=True)")
         td = getattr(self, td_name)(device)
@@ -1288,9 +1224,6 @@ class TestTensorDicts(TestTensorDictsBase):
         if td_name not in (
             "sub_td",
             "sub_td2",
-            "unsqueezed_td",
-            "squeezed_td",
-            "permute_td",
             "td_params",
         ):
             # TODO: document this as an edge-case: with a sub-tensordict, exclude acts on the parent tensordict
@@ -1364,9 +1297,6 @@ class TestTensorDicts(TestTensorDictsBase):
             if inplace and td_name in (
                 "sub_td",
                 "sub_td2",
-                "squeezed_td",
-                "unsqueezed_td",
-                "permute_td",
             ):
                 with pytest.raises(RuntimeError, match="Cannot call exclude"):
                     td_flatten = td.flatten_keys(inplace=inplace, separator=separator)
@@ -1409,9 +1339,6 @@ class TestTensorDicts(TestTensorDictsBase):
         if td_name in (
             "sub_td",
             "sub_td2",
-            "squeezed_td",
-            "unsqueezed_td",
-            "permute_td",
             "td_h5",
         ):
             with pytest.raises((RuntimeError, ValueError)):
@@ -1494,13 +1421,10 @@ class TestTensorDicts(TestTensorDictsBase):
         shapes = {key: val.shape for key, val in td.items(True, True)}
         if td_name in (
             "nested_stacked_td",
-            "permute_td",
-            "squeezed_td",
             "stacked_td",
             "sub_td",
             "sub_td2",
             "td_h5",
-            "unsqueezed_td",
         ):
             with pytest.raises(NotImplementedError):
                 getattr(td, op)(*args, inplace=True)
@@ -1522,13 +1446,10 @@ class TestTensorDicts(TestTensorDictsBase):
         td.unlock_()
         if td_name in (
             "nested_stacked_td",
-            "permute_td",
-            "squeezed_td",
             "stacked_td",
             "sub_td",
             "sub_td2",
             "td_h5",
-            "unsqueezed_td",
         ):
             return
         batch_size = td.batch_size
@@ -1746,27 +1667,6 @@ class TestTensorDicts(TestTensorDictsBase):
         td_idx = td[:, index[:1]]
         assert td_idx.names == [names[0], None, names[1], *names[2:]]
 
-    def test_inferred_view_size(self, td_name, device):
-        if td_name in ("permute_td", "sub_td2"):
-            pytest.skip("view incompatible with stride / permutation")
-        torch.manual_seed(1)
-        td = getattr(self, td_name)(device)
-        for i in range(len(td.shape)):
-            # replacing every index one at a time
-            # with -1, to test that td.view(..., -1, ...)
-            # always returns the original tensordict
-            new_shape = [
-                dim_size if dim_idx != i else -1
-                for dim_idx, dim_size in enumerate(td.shape)
-            ]
-            if lazy_legacy():
-                if td_name in ("td_params",):
-                    assert td.view(-1).view(*new_shape)._param_td is td._param_td
-                    assert td.view(*new_shape)._param_td is td._param_td
-                else:
-                    assert td.view(*new_shape) is td
-                    assert td.view(-1).view(*new_shape) is td
-
     def test_is_contiguous_per_type(self, td_name, device, monkeypatch):
         td = getattr(self, td_name)(device)
         if isinstance(td, (LazyStackedTensorDict, PersistentTensorDict)):
@@ -1929,10 +1829,6 @@ class TestTensorDicts(TestTensorDictsBase):
                 continue
             assert val.names[: td.ndim] == [str(-i) for i in range(td.ndim)]
 
-    # getting values from lazy tensordicts in non-lazy contexts messes things up
-    # so we set it to True. When we'll deprecate lazy tensordicts, we will just
-    # remove this decorator
-    @legacy_lazy_mode()
     def test_lock_nested(self, td_name, device):
         td = getattr(self, td_name)(device)
         if td_name in ("sub_td", "sub_td2") and td.is_locked:
@@ -1979,9 +1875,6 @@ class TestTensorDicts(TestTensorDictsBase):
             if td_name in (
                 "sub_td",
                 "sub_td2",
-                "permute_td",
-                "squeezed_td",
-                "unsqueezed_td",
             ):
                 # we can't call select inplace on these guys so we exit here
                 return
@@ -2328,19 +2221,6 @@ class TestTensorDicts(TestTensorDictsBase):
                         )
                     )
                     for td2_, td4_ in zip(td2.tensordicts, td4.tensordicts)
-                )
-            elif td_name in ("permute_td", "squeezed_td", "unsqueezed_td"):
-                assert all(
-                    td3._source[key] is value
-                    for key, value in td._source.items(
-                        include_nested=True, leaves_only=True
-                    )
-                )
-                assert all(
-                    td4._source[key] is value
-                    for key, value in td2._source.items(
-                        include_nested=True, leaves_only=True
-                    )
                 )
             else:
                 assert all(
@@ -2824,10 +2704,6 @@ class TestTensorDicts(TestTensorDictsBase):
         if td._has_non_tensor:
             assert tdn._has_non_tensor
 
-    # This test fails on lazy tensordicts when lazy-legacy is False
-    # Deprecating lazy modules will make this decorator useless (the test should
-    # still run ok).
-    @legacy_lazy_mode()
     def test_non_tensor_data(self, td_name, device):
         td = getattr(self, td_name)(device)
         # check lock
@@ -2875,10 +2751,6 @@ class TestTensorDicts(TestTensorDictsBase):
                 check, td.get_non_tensor(("this", "other", "tensor"))
             )
 
-    # This test fails on lazy tensordicts when lazy-legacy is False
-    # Deprecating lazy modules will make this decorator useless (the test should
-    # still run ok).
-    @legacy_lazy_mode()
     def test_non_tensor_data_flatten_keys(self, td_name, device):
         td = getattr(self, td_name)(device)
         with td.unlock_():
@@ -2904,10 +2776,6 @@ class TestTensorDicts(TestTensorDictsBase):
 
         torch.utils._pytree.tree_map(check, td_flat.get_non_tensor("this.will"))
 
-    # This test fails on lazy tensordicts when lazy-legacy is False
-    # Deprecating lazy modules will make this decorator useless (the test should
-    # still run ok).
-    @legacy_lazy_mode()
     def test_non_tensor_data_pickle(self, td_name, device, tmpdir):
         if td_name == "td_with_unbatched":
             # UnbatchedTensor memmap/pickle requires special metadata handling
@@ -2996,58 +2864,12 @@ class TestTensorDicts(TestTensorDictsBase):
         with pytest.raises(RuntimeError):
             pad(td, [0])
 
-    @legacy_lazy_mode()
-    def test_permute_applied_twice(self, td_name, device):
-        torch.manual_seed(0)
-        tensordict = getattr(self, td_name)(device)
-        for _ in range(10):
-            p = torch.randperm(4)
-            inv_p = p.argsort()
-            other_p = inv_p
-            while (other_p == inv_p).all():
-                other_p = torch.randperm(4)
-            other_p = tuple(other_p.tolist())
-            p = tuple(p.tolist())
-            inv_p = tuple(inv_p.tolist())
-            if td_name in ("td_params",):
-                # TODO: Should we break this?
-                assert (
-                    tensordict.permute(*p).permute(*inv_p)._param_td
-                    is tensordict._param_td
-                )
-                assert (
-                    tensordict.permute(*p).permute(*other_p)._param_td
-                    is not tensordict._param_td
-                )
-                assert (
-                    torch.permute(tensordict, p).permute(inv_p)._param_td
-                    is tensordict._param_td
-                )
-                assert (
-                    torch.permute(tensordict, p).permute(other_p)._param_td
-                    is not tensordict._param_td
-                )
-            else:
-                assert assert_allclose_td(
-                    tensordict.permute(*p).permute(*inv_p), tensordict
-                )
-                assert tensordict.permute(*p).permute(*inv_p) is tensordict
-                assert tensordict.permute(*p).permute(*other_p) is not tensordict
-                assert assert_allclose_td(
-                    torch.permute(tensordict, p).permute(inv_p), tensordict
-                )
-                assert torch.permute(tensordict, p).permute(inv_p) is tensordict
-                assert torch.permute(tensordict, p).permute(other_p) is not tensordict
-
     @set_lazy_legacy(False)
     def test_permute_decorator(self, td_name, device):
         td = getattr(self, td_name)(device)
         is_lazy = td_name in (
             "sub_td",
             "sub_td2",
-            "permute_td",
-            "unsqueezed_td",
-            "squeezed_td",
             "td_h5",
         )
         error_dec = (
@@ -3550,9 +3372,6 @@ class TestTensorDicts(TestTensorDictsBase):
         if inplace and td_name in (
             "sub_td",
             "sub_td2",
-            "permute_td",
-            "squeezed_td",
-            "unsqueezed_td",
         ):
             with pytest.raises(RuntimeError, match="Cannot call select"):
                 td.select(*keys, strict=strict, inplace=inplace)
@@ -3592,108 +3411,6 @@ class TestTensorDicts(TestTensorDictsBase):
             td2 = td.select("tada", strict=strict)
             assert td2 is not td
             assert len(list(td2.keys())) == 0
-
-    @legacy_lazy_mode()
-    def test_set_lazy_legacy(self, td_name, device):
-        if td_name in (
-            "sub_td",
-            "sub_td2",
-            "td_h5",
-            "squeezed_td",
-            "unsqueezed_td",
-            "permute_td",
-            "transpose_td",
-        ):
-            raiser = pytest.raises(RuntimeError)
-            raiser_view = raiser
-        else:
-            raiser = contextlib.nullcontext()
-            raiser_view = raiser
-
-        def test_not_id(td, td_name=td_name, raiser=raiser, raiser_view=raiser_view):
-            # view
-            with raiser_view:
-                td_view = td.view(-1).view(td.shape)
-                if td_name in ("td_params",):
-                    assert isinstance(td_view, TensorDict)
-                else:
-                    assert td_view is not td
-            # permute
-            with raiser:
-                td_perm = td.permute(3, 2, 1, 0).permute(3, 2, 1, 0)
-                if td_perm in ("td_params",):
-                    assert isinstance(td_view, TensorDict)
-                else:
-                    assert td_perm is not td
-            # transpose
-            with raiser if "stack" not in td_name else contextlib.nullcontext():
-                td_trsp = td.transpose(-1, -2).transpose(-2, -1)
-                if td_name in ("td_params",):
-                    assert isinstance(td_view, TensorDict)
-                else:
-                    assert td_trsp is not td
-            # squeeze
-            with raiser:
-                td_squeeze = td.squeeze(-1).unsqueeze(-1)
-                if td_name in ("td_params",):
-                    assert isinstance(td_view, TensorDict)
-                else:
-                    assert td_squeeze is not td
-            # unsqueeze
-            with raiser:
-                td_unsqueeze = td.unsqueeze(-1).squeeze(-1)
-                if td_name in ("td_params",):
-                    assert isinstance(td_view, TensorDict)
-                else:
-                    assert td_unsqueeze is not td
-
-        def test_id(td, td_name=td_name):
-            # view
-            td_view = td.view(-1).view(td.shape)
-            if td_name in ("td_params",):
-                assert td_view._param_td is td._param_td
-            else:
-                assert td_view is td
-            # permute
-            td_perm = td.permute(3, 2, 1, 0).permute(3, 2, 1, 0)
-            if td_name in ("td_params",):
-                assert td_perm._param_td is td._param_td
-            else:
-                assert td_perm is td
-            # transpose
-            td_trsp = td.transpose(-1, -2).transpose(-2, -1)
-            if td_name in ("td_params",):
-                assert td_trsp._param_td is td._param_td
-            else:
-                assert td_trsp is td
-            if "stacked_td" not in td_name and td_name not in (
-                "unsqueezed_td",
-                "squeezed_td",
-            ):
-                # squeeze
-                td_squeeze = td.squeeze(-1).unsqueeze(-1)
-                if td_name in ("td_params",):
-                    assert td_squeeze._param_td is td._param_td
-                else:
-                    assert td_squeeze.shape == td.shape
-                    assert td_squeeze is td
-                # unsqueeze
-                td_unsqueeze = td.unsqueeze(-1).squeeze(-1)
-                if td_name in ("td_params",):
-                    assert td_unsqueeze._param_td is td._param_td
-                else:
-                    assert td_unsqueeze.shape == td.shape
-                    assert td_unsqueeze is td
-
-        td = getattr(self, td_name)(device)
-        with legacy_lazy_mode():
-            assert lazy_legacy()
-            test_id(td)
-            with set_lazy_legacy(False):
-                assert not lazy_legacy()
-                test_not_id(td)
-            assert lazy_legacy()
-            test_id(td)
 
     def test_set_nested_batch_size(self, td_name, device):
         td = getattr(self, td_name)(device)
@@ -4027,10 +3744,7 @@ class TestTensorDicts(TestTensorDictsBase):
         if td.is_locked:
             target = td
         elif td_name not in ("sub_td", "sub_td2"):  # we cannot lock sub tensordicts
-            if isinstance(td, _CustomOpTensorDict):
-                target = td._source
-            else:
-                target = td
+            target = td
             assert target._cache is None
             td.lock_()
         else:
@@ -4150,28 +3864,6 @@ class TestTensorDicts(TestTensorDictsBase):
         for key in td1.keys(True, True):
             assert key not in td0
 
-    @legacy_lazy_mode()
-    def test_squeeze_legacy(self, td_name, device, squeeze_dim=-1):
-        torch.manual_seed(1)
-        td = getattr(self, td_name)(device)
-        with td.unlock_():  # make sure that the td is not locked
-            td_squeeze = torch.squeeze(td, dim=-1)
-            tensor_squeeze_dim = td.batch_dims + squeeze_dim
-            tensor = torch.ones_like(td.get("a").squeeze(tensor_squeeze_dim))
-            if td_name in ("sub_td", "sub_td2"):
-                td_squeeze.set_("a", tensor)
-            else:
-                td_squeeze.set("a", tensor)
-            assert td.batch_size[squeeze_dim] == 1
-            assert (td_squeeze.get("a") == tensor).all()
-            assert (td.get("a") == tensor.unsqueeze(tensor_squeeze_dim)).all()
-            if td_name != "unsqueezed_td":
-                assert _compare_tensors_identity(td_squeeze.unsqueeze(squeeze_dim), td)
-            else:
-                assert td_squeeze is td._source
-            assert (td_squeeze.get("a") == 1).all()
-            assert (td.get("a") == 1).all()
-
     @set_lazy_legacy(False)
     def test_squeeze(self, td_name, device, squeeze_dim=-1):
         torch.manual_seed(1)
@@ -4180,9 +3872,6 @@ class TestTensorDicts(TestTensorDictsBase):
         is_lazy = td_name in (
             "sub_td",
             "sub_td2",
-            "permute_td",
-            "unsqueezed_td",
-            "squeezed_td",
             "td_h5",
         )
         error_dec = (
@@ -4212,9 +3901,6 @@ class TestTensorDicts(TestTensorDictsBase):
         is_lazy = td_name in (
             "sub_td",
             "sub_td2",
-            "permute_td",
-            "unsqueezed_td",
-            "squeezed_td",
             "td_h5",
         )
         error_dec = (
@@ -4252,20 +3938,6 @@ class TestTensorDicts(TestTensorDictsBase):
             pass
         assert td.batch_size == batch_size
 
-    @legacy_lazy_mode()
-    def test_squeeze_with_none_legacy(self, td_name, device, squeeze_dim=None):
-        torch.manual_seed(1)
-        td = getattr(self, td_name)(device)
-        # torch.squeeze no longer accepts dim=None; omitting dim is equivalent
-        td_squeeze = torch.squeeze(td)
-        tensor = torch.ones_like(td.get("a").squeeze())
-        td_squeeze.set_("a", tensor)
-        assert (td_squeeze.get("a") == tensor).all()
-        if td_name == "unsqueezed_td":
-            assert td_squeeze._source is td
-        assert (td_squeeze.get("a") == 1).all()
-        assert (td.get("a") == 1).all()
-
     @set_lazy_legacy(False)
     def test_squeeze_with_none(self, td_name, device, squeeze_dim=None):
         torch.manual_seed(1)
@@ -4273,9 +3945,6 @@ class TestTensorDicts(TestTensorDictsBase):
         is_lazy = td_name in (
             "sub_td",
             "sub_td2",
-            "permute_td",
-            "unsqueezed_td",
-            "squeezed_td",
             "td_h5",
         )
         error_dec = (
@@ -4296,7 +3965,6 @@ class TestTensorDicts(TestTensorDictsBase):
             assert (td.get("a") == 1).all()
 
     @pytest.mark.filterwarnings("error")
-    @legacy_lazy_mode()
     def test_stack_onto(self, td_name, device, tmpdir):
         if td_name == "td_with_unbatched":
             # UnbatchedTensor: stack_onto has issues with UnbatchedTensor validation
@@ -4318,17 +3986,10 @@ class TestTensorDicts(TestTensorDictsBase):
             else:
                 td1.apply_(lambda x: x.zero_() + 1)
 
-        is_lazy = (
-            td_name
-            in (
-                "sub_td",
-                "sub_td2",
-                "permute_td",
-                "unsqueezed_td",
-                "squeezed_td",
-                "td_h5",
-            )
-            and not lazy_legacy()
+        is_lazy = td_name in (
+            "sub_td",
+            "sub_td2",
+            "td_h5",
         )
         error_dec = (
             pytest.raises(RuntimeError, match="to_tensordict")
@@ -4353,7 +4014,6 @@ class TestTensorDicts(TestTensorDictsBase):
         assert (td_stack == td_out).all()
 
     @pytest.mark.filterwarnings("error")
-    @legacy_lazy_mode()
     def test_stack_subclasses_on_td(self, td_name, device):
         if td_name == "td_with_unbatched":
             # UnbatchedTensor: stack subclasses has validation issues with UnbatchedTensor
@@ -4593,7 +4253,7 @@ class TestTensorDicts(TestTensorDictsBase):
                 TypeError,
                 match="Cannot send a _SubTensorDict instance to device/dtype inplace",
             )
-        elif td_name in ("permute_td", "unsqueezed_td", "squeezed_td", "td_h5"):
+        elif td_name == "td_h5":
             cm_device = cm_dtype = pytest.raises(
                 TypeError, match="Cannot use inplace=True with"
             )
@@ -4753,44 +4413,6 @@ class TestTensorDicts(TestTensorDictsBase):
             assert r.batch_size == e.batch_size
             assert (r == e).all()
 
-    @legacy_lazy_mode()
-    def test_transpose_legacy(self, td_name, device):
-        td = getattr(self, td_name)(device)
-        if td_name == "td_with_unbatched":
-            original_unbatched = td.get("unbatched")
-            tdt = td.transpose(0, 1)
-            assert tdt.get("unbatched").data_ptr() == original_unbatched.data_ptr()
-            assert tdt.get("unbatched").batch_size == tdt.batch_size
-            return
-        tdt = td.transpose(0, 1)
-        assert tdt.shape == torch.Size([td.shape[1], td.shape[0], *td.shape[2:]])
-        for key, value in tdt.items(True):
-            assert value.shape == torch.Size(
-                [td.get(key).shape[1], td.get(key).shape[0], *td.get(key).shape[2:]]
-            )
-        tdt = td.transpose(-1, -2)
-        for key, value in tdt.items(True):
-            assert value.shape == td.get(key).transpose(2, 3).shape
-        if td_name in ("td_params",):
-            assert tdt.transpose(-1, -2)._param_td is td._param_td
-        else:
-            assert tdt.transpose(-1, -2) is td
-        with td.unlock_():
-            tdt.set(("some", "transposed", "tensor"), torch.zeros(tdt.shape))
-        assert td.get(("some", "transposed", "tensor")).shape == td.shape
-        if td_name in ("td_params",):
-            assert td.transpose(0, 0)._param_td is td._param_td
-        else:
-            assert td.transpose(0, 0) is td
-        with pytest.raises(
-            ValueError, match="The provided dimensions are incompatible"
-        ):
-            td.transpose(-5, -6)
-        with pytest.raises(
-            ValueError, match="The provided dimensions are incompatible"
-        ):
-            tdt.transpose(-5, -6)
-
     @set_lazy_legacy(False)
     def test_transpose(self, td_name, device):
         td = getattr(self, td_name)(device)
@@ -4803,9 +4425,6 @@ class TestTensorDicts(TestTensorDictsBase):
         is_lazy = td_name in (
             "sub_td",
             "sub_td2",
-            "permute_td",
-            "unsqueezed_td",
-            "squeezed_td",
             "td_h5",
         )
         error_dec = (
@@ -4844,9 +4463,6 @@ class TestTensorDicts(TestTensorDictsBase):
         is_lazy = td_name in (
             "sub_td",
             "sub_td2",
-            "permute_td",
-            "unsqueezed_td",
-            "squeezed_td",
             "td_h5",
         )
         error_dec = (
@@ -4879,9 +4495,6 @@ class TestTensorDicts(TestTensorDictsBase):
         is_lazy = td_name in (
             "sub_td",
             "sub_td2",
-            "permute_td",
-            "unsqueezed_td",
-            "squeezed_td",
             "td_h5",
         )
         error_dec = (
@@ -4910,9 +4523,6 @@ class TestTensorDicts(TestTensorDictsBase):
         is_lazy = td_name in (
             "sub_td",
             "sub_td2",
-            "permute_td",
-            "unsqueezed_td",
-            "squeezed_td",
             "td_h5",
         )
         error_dec = (
@@ -4956,9 +4566,6 @@ class TestTensorDicts(TestTensorDictsBase):
         is_lazy = td_name in (
             "sub_td",
             "sub_td2",
-            "permute_td",
-            "unsqueezed_td",
-            "squeezed_td",
             "td_h5",
         )
         error_dec = (
@@ -4981,9 +4588,6 @@ class TestTensorDicts(TestTensorDictsBase):
         is_lazy = td_name in (
             "sub_td",
             "sub_td2",
-            "permute_td",
-            "unsqueezed_td",
-            "squeezed_td",
             "td_h5",
         )
         error_dec = (
@@ -5163,9 +4767,6 @@ class TestTensorDicts(TestTensorDictsBase):
             if inplace and td_name in (
                 "sub_td",
                 "sub_td2",
-                "permute_td",
-                "squeezed_td",
-                "unsqueezed_td",
             ):
                 with pytest.raises(RuntimeError, match="Cannot call exclude"):
                     td_flatten = td.flatten_keys(inplace=inplace, separator=separator)
@@ -5191,25 +4792,6 @@ class TestTensorDicts(TestTensorDictsBase):
         assert not td.is_memmap()
 
     @pytest.mark.parametrize("squeeze_dim", [0, 1])
-    @legacy_lazy_mode()
-    def test_unsqueeze_legacy(self, td_name, device, squeeze_dim):
-        torch.manual_seed(1)
-        td = getattr(self, td_name)(device)
-        with td.unlock_():  # make sure that the td is not locked
-            td_unsqueeze = torch.unsqueeze(td, dim=squeeze_dim)
-            tensor = torch.ones_like(td.get("a").unsqueeze(squeeze_dim))
-            if td_name in ("sub_td", "sub_td2"):
-                td_unsqueeze.set_("a", tensor)
-            else:
-                td_unsqueeze.set("a", tensor)
-        assert (td_unsqueeze.get("a") == tensor).all()
-        assert (td.get("a") == tensor.squeeze(squeeze_dim)).all()
-        # the tensors should match
-        assert _compare_tensors_identity(td_unsqueeze.squeeze(squeeze_dim), td)
-        assert (td_unsqueeze.get("a") == 1).all()
-        assert (td.get("a") == 1).all()
-
-    @pytest.mark.parametrize("squeeze_dim", [0, 1])
     @set_lazy_legacy(False)
     def test_unsqueeze(self, td_name, device, squeeze_dim):
         torch.manual_seed(1)
@@ -5217,9 +4799,6 @@ class TestTensorDicts(TestTensorDictsBase):
         is_lazy = td_name in (
             "sub_td",
             "sub_td2",
-            "permute_td",
-            "unsqueezed_td",
-            "squeezed_td",
             "td_h5",
         )
         error_dec = (
@@ -5246,9 +4825,6 @@ class TestTensorDicts(TestTensorDictsBase):
         is_lazy = td_name in (
             "sub_td",
             "sub_td2",
-            "permute_td",
-            "unsqueezed_td",
-            "squeezed_td",
             "td_h5",
         )
         error_dec = (
@@ -5266,9 +4842,6 @@ class TestTensorDicts(TestTensorDictsBase):
         assert (td == 1).all()
 
     @pytest.mark.parametrize("clone", [True, False])
-    # This is needed because update in lazy permute/view etc does not behave correctly when
-    # legacy is False. When these classes will be deprecated, we can just remove the decorator
-    @legacy_lazy_mode()
     def test_update(self, td_name, device, clone):
         td = getattr(self, td_name)(device)
         td.unlock_()  # make sure that the td is not locked
@@ -5348,11 +4921,9 @@ class TestTensorDicts(TestTensorDictsBase):
         td.set(("n", "y"), torch.zeros(td.shape, device=device))
         x = torch.ones(shape, device=device)
         sources = [{("n", "x"): x, ("n", "y"): x * 2}]
-        if td_name not in ("permute_td", "unsqueezed_td", "squeezed_td"):
-            # set_at_ cannot write a nested tensordict into these
-            sources.append(
-                TensorDict({"n": {"x": x, "y": x * 3}}, batch_size=shape, device=device)
-            )
+        sources.append(
+            TensorDict({"n": {"x": x, "y": x * 3}}, batch_size=shape, device=device)
+        )
         for source in sources:
             td.update_at_(source, 0, keys_to_update=[("n", "y")])
             assert (td["n", "y"][0] == source["n", "y"]).all()
@@ -5428,7 +4999,6 @@ class TestTensorDicts(TestTensorDictsBase):
 
         assert td.get("val").tolist() == [0, 1] * 5
 
-    @legacy_lazy_mode()
     def test_update__nontensor_and_tensor(self, td_name, device):
         # update_ writes the non-tensor leaves of the source also when the source
         # shares tensor leaves with the dest.
@@ -5493,9 +5063,6 @@ class TestTensorDicts(TestTensorDictsBase):
         assert td["x"].tolist() == [0, 1, 1]
         assert td.get("z").tolist() == ["a", "a", "b"]
 
-    # This is needed because update in lazy permute/view etc does not behave correctly when
-    # legacy is False. When these classes will be deprecated, we can just remove the decorator
-    @legacy_lazy_mode()
     def test_update_select(self, td_name, device):
         if td_name in ("memmap_td",):
             pytest.skip(reason="update not possible with memory-mapped td")
@@ -5682,7 +5249,6 @@ class TestTensorDicts(TestTensorDictsBase):
             assert (td["z"][written] == 1).all()
         assert tensordict_base._update_keys_nest.cache_info().hits > hits
 
-    @legacy_lazy_mode()
     def test_update_select_sub_tensordict(self, td_name, device):
         # A key of keys_to_update that names a sub-tensordict of td writes all
         # of its entries, as td.update(other.select(*keys_to_update)) does.
@@ -5754,40 +5320,11 @@ class TestTensorDicts(TestTensorDictsBase):
         assert (sub_td == 2).all()
         assert (td[index] == 2).all()
 
-    @legacy_lazy_mode()
-    def test_view_legacy(self, td_name, device):
-        if td_name in ("permute_td", "sub_td2"):
-            pytest.skip("view incompatible with stride / permutation")
-        torch.manual_seed(1)
-        td = getattr(self, td_name)(device)
-        with td.unlock_():  # make sure that the td is not locked
-            td_view = td.view(-1)
-            tensor = td.get("a")
-            tensor = tensor.view(-1, tensor.numel() // math.prod(td.batch_size))
-            tensor = torch.ones_like(tensor)
-            if td_name == "sub_td":
-                td_view.set_("a", tensor)
-            else:
-                td_view.set("a", tensor)
-            assert (td_view.get("a") == tensor).all()
-            assert (td.get("a") == tensor.view(td.get("a").shape)).all()
-            if td_name in ("td_params",):
-                assert td_view.view(td.shape)._param_td is td._param_td
-                assert td_view.view(*td.shape)._param_td is td._param_td
-            else:
-                assert td_view.view(td.shape) is td
-                assert td_view.view(*td.shape) is td
-            assert (td_view.get("a") == 1).all()
-            assert (td.get("a") == 1).all()
-
     @set_lazy_legacy(False)
     def test_view(self, td_name, device):
         is_lazy = td_name in (
             "sub_td",
             "sub_td2",
-            "permute_td",
-            "unsqueezed_td",
-            "squeezed_td",
             "td_h5",
         )
         error_dec = (
@@ -5828,9 +5365,6 @@ class TestTensorDicts(TestTensorDictsBase):
         is_lazy = td_name in (
             "sub_td",
             "sub_td2",
-            "permute_td",
-            "unsqueezed_td",
-            "squeezed_td",
             "td_h5",
         )
         error_dec = (
@@ -6464,7 +5998,6 @@ def test_set__unexisting_nested_lazy_stack_some_members():
     assert "x" not in members[1].keys()
 
 
-@legacy_lazy_mode()
 def test_set__unexisting_nested_view_raises():
     # #3391: a view raised the KeyError for the leaf, after it created the
     # empty entry in its source: it raises for the entry, and creates nothing.
@@ -6472,9 +6005,7 @@ def test_set__unexisting_nested_view_raises():
     # also a RuntimeError.
     views = (
         _SubTensorDict(_set_nested_td(), slice(0, 2)),
-        _set_nested_td().unsqueeze(0),
         _SubTensorDict(_set_nested_td().lock_(), slice(0, 2)),
-        _set_nested_td().lock_().unsqueeze(0),
     )
     for view in views:
         source = view._source

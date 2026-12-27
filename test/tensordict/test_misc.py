@@ -30,7 +30,7 @@ from tensordict import (
     TypedTensorDict,
     UnbatchedTensor,
 )
-from tensordict._lazy import _CustomOpTensorDict, _PermutedTensorDict
+from tensordict._lazy import _PermutedTensorDict
 from tensordict._td import is_tensor_collection
 from tensordict._torch_func import _POINTWISE_FUNCTIONS
 from tensordict.base import TensorDictBase
@@ -51,12 +51,10 @@ from torch.func import hessian, jacfwd, jacrev
 if os.getenv("PYTORCH_TEST_FBCODE"):
     from pytorch.tensordict.test._utils_internal import (
         get_available_devices,
-        legacy_lazy_mode,
     )
 else:
     from _utils_internal import (
         get_available_devices,
-        legacy_lazy_mode,
     )
 
 
@@ -2218,7 +2216,6 @@ class TestJacobians:
         "stacked_td",
         "sub_td",
         "idx_td",
-        "unsqueezed_td",
         "td_reset_bs",
     ],
 )
@@ -2255,9 +2252,6 @@ class TestTensorDictsRequiresGrad:
         is_lazy = td_name in (
             "sub_td",
             "sub_td2",
-            "permute_td",
-            "unsqueezed_td",
-            "squeezed_td",
             "td_h5",
         )
         error_dec = (
@@ -2276,9 +2270,6 @@ class TestTensorDictsRequiresGrad:
         is_lazy = td_name in (
             "sub_td",
             "sub_td2",
-            "permute_td",
-            "unsqueezed_td",
-            "squeezed_td",
             "td_h5",
         )
         error_dec = (
@@ -2306,10 +2297,6 @@ class TestTensorDictsRequiresGrad:
         td = td.unsqueeze(-1).to_tensordict(retain_none=True)
         td.batch_size = torch.Size([3, 1])
         return td
-
-    @legacy_lazy_mode()
-    def unsqueezed_td(self, device):
-        return self.td(device).unsqueeze(0)
 
 
 class TestMakeTensorDict:
@@ -3140,37 +3127,33 @@ class TestMemmap:
             ("permute", {"dims": [-1, -3, -2]}),
         ],
     )
-    @legacy_lazy_mode()
     def test_saved_view_operation_roundtrip(
-        self, tmp_path, monkeypatch, archive, device, op, kwargs
+        self, tmp_path, archive, device, op, kwargs
     ):
-        # The stdlib backend serializes the torch.Size emitted by legacy view().
-        monkeypatch.setattr("tensordict._utils_key_json._JSON_BACKEND", "json")
         source = TensorDict(
             {"x": torch.arange(24).reshape(2, 1, 3, 4)}, batch_size=[2, 1, 3]
         )
         view = getattr(source, op)(**kwargs)
-        assert isinstance(view, _CustomOpTensorDict)
         path = tmp_path / "view"
-        view.memmap(path)
+        self._save_view(path, source, op, kwargs)
         if archive:
             path = pack_memmap(path, tmp_path / "view.tdz")
         loaded = TensorDict.load_memmap(path, device=device, allow_pickle=False)
-        assert type(loaded) is type(view)
+        assert type(loaded) is TensorDict
         assert loaded.batch_size == view.batch_size
         assert loaded["x"].shape == view["x"].shape
         assert loaded["x"].device == torch.device(device)
         if device == "cpu":
             torch.testing.assert_close(loaded["x"], view["x"])
             loaded.set_("x", torch.zeros_like(view["x"]))
-            assert not loaded._source["x"].any()
+            if not archive:
+                # the write reaches the files (never those of an archive)
+                assert not TensorDict.load_memmap(path)["x"].any()
 
     @pytest.mark.parametrize("archive", [False, True])
     @pytest.mark.parametrize(
         "shape,op,kwargs",
         [
-            ([1, 2, 1], "squeeze", {"dim": (0, -1)}),
-            ([1, 2, 1], "squeeze", {"dim": ()}),
             ([1, 2, 1], "squeeze", {}),
             ([], "unsqueeze", {"dim": -1}),
             ([1], "view", {"size": ()}),
@@ -3185,51 +3168,40 @@ class TestMemmap:
         self, tmp_path, archive, shape, op, kwargs
     ):
         source = TensorDict({"x": torch.ones(shape)}, batch_size=shape)
-        view = _CustomOpTensorDict(source, op, custom_op_kwargs=kwargs)
         path = tmp_path / "view"
-        view.memmap(path)
+        self._save_view(path, source, op, kwargs)
         if archive:
             path = pack_memmap(path, tmp_path / "view.tdz")
         loaded = TensorDict.load_memmap(path, allow_pickle=False)
-        assert type(loaded) is _CustomOpTensorDict
-        assert loaded.inv_op is None
-        assert loaded.batch_size == view.batch_size
-        torch.testing.assert_close(loaded["x"], view["x"])
+        expected = getattr(source["x"], op)(**kwargs)
+        assert type(loaded) is TensorDict
+        assert loaded.batch_size == expected.shape
+        torch.testing.assert_close(loaded["x"], expected)
 
     @pytest.mark.parametrize("archive", [False, True])
-    @legacy_lazy_mode()
     def test_saved_view_operation_pickle_policy(self, tmp_path, archive):
         source = TensorDict({"x": torch.ones(2), "value": {1, 2}}, batch_size=[2])
-        view = source.unsqueeze(0)
         path = tmp_path / "view"
-        view.memmap(path)
+        self._save_view(path, source, "unsqueeze", {"dim": 0})
         if archive:
             path = pack_memmap(path, tmp_path / "view.tdz")
         with pytest.raises(RuntimeError, match="allow_pickle=True"):
             TensorDict.load_memmap(path, allow_pickle=False)
         loaded = TensorDict.load_memmap(path, allow_pickle=True)
-        assert loaded._source["value"] == {1, 2}
-        torch.testing.assert_close(loaded["x"], view["x"])
+        assert loaded[0]["value"] == {1, 2}
+        torch.testing.assert_close(loaded["x"], source["x"].unsqueeze(0))
 
     @pytest.mark.parametrize("archive", [False, True])
-    @pytest.mark.parametrize(
-        "field,op",
-        [
-            (field, op)
-            for field in ("custom_op", "inv_op")
-            for op in ("clone", "zero_", "__getattribute__", "", [])
-        ]
-        + [("custom_op", None)],
-    )
-    @legacy_lazy_mode()
+    @pytest.mark.parametrize("op", ["clone", "zero_", "__getattribute__", "", [], None])
     def test_saved_view_operation_rejects_name(
-        self, tmp_path, monkeypatch, archive, field, op
+        self, tmp_path, monkeypatch, archive, op
     ):
         path = tmp_path / "view"
-        TensorDict({"x": torch.ones(2)}, [2]).unsqueeze(0).memmap(path)
+        source = TensorDict({"x": torch.ones(2)}, [2])
+        self._save_view(path, source, "unsqueeze", {"dim": 0})
         meta_path = path / "meta.json"
         metadata = json.loads(meta_path.read_text())
-        metadata[field] = op
+        metadata["custom_op"] = op
         meta_path.write_text(json.dumps(metadata))
         if archive:
             path = pack_memmap(path, tmp_path / "view.tdz")
@@ -3242,7 +3214,6 @@ class TestMemmap:
             TensorDict.load_memmap(path)
 
     @pytest.mark.parametrize("archive", [False, True])
-    @pytest.mark.parametrize("field", ["custom_op", "inv_op"])
     @pytest.mark.parametrize(
         "op,kwargs",
         [
@@ -3258,16 +3229,16 @@ class TestMemmap:
             ("permute", []),
         ],
     )
-    @legacy_lazy_mode()
     def test_saved_view_operation_rejects_kwargs(
-        self, tmp_path, monkeypatch, archive, field, op, kwargs
+        self, tmp_path, monkeypatch, archive, op, kwargs
     ):
         path = tmp_path / "view"
-        TensorDict({"x": torch.ones(2)}, [2]).unsqueeze(0).memmap(path)
+        source = TensorDict({"x": torch.ones(2)}, [2])
+        self._save_view(path, source, "unsqueeze", {"dim": 0})
         meta_path = path / "meta.json"
         metadata = json.loads(meta_path.read_text())
-        metadata[field] = op
-        metadata[field + "_kwargs"] = kwargs
+        metadata["custom_op"] = op
+        metadata["custom_op_kwargs"] = kwargs
         meta_path.write_text(json.dumps(metadata))
         if archive:
             path = pack_memmap(path, tmp_path / "view.tdz")

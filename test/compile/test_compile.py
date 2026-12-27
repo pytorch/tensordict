@@ -27,7 +27,7 @@ import pytest
 import tensordict.base
 import tensordict.utils
 import torch
-from _utils_internal import is_npu_available, legacy_lazy_mode
+from _utils_internal import is_npu_available
 from packaging import version
 from tensordict import (
     assert_close,
@@ -50,11 +50,7 @@ from tensordict import (
     TypedTensorDict,
 )
 from tensordict._unbatched import _HAS_WRAPPER_SUBCLASS_FIX, UnbatchedTensor
-from tensordict.base import (
-    _get_defaults_to_none,
-    _maybe_broadcast_other,
-    _set_get_defaults_to_none,
-)
+from tensordict.base import _maybe_broadcast_other
 from tensordict.nn import (
     composite_lp_aggregate,
     CompositeDistribution,
@@ -2346,24 +2342,21 @@ class TestTD:
         assert (data_transpose == data_transpose_c).all()
 
     @pytest.mark.parametrize("dims", [(1, 0), (0, 1)])
-    @pytest.mark.parametrize("legacy", [False, True])
-    def test_permute(self, dims, legacy, mode):
+    def test_permute(self, dims, mode):
         def permute(td):
             return td.permute(*dims)["a", "b"]
 
         def permute_twice(td):
-            # In legacy mode, the second permute is applied to a permuted td.
             return td.permute(*dims).permute(*dims)["a", "b"]
 
         permute_c = torch.compile(permute, fullgraph=True, mode=mode)
         permute_twice_c = torch.compile(permute_twice, fullgraph=True, mode=mode)
         data = TensorDict({"a": {"b": torch.arange(6).view(2, 3)}}, [2, 3])
-        with legacy_lazy_mode() if legacy else contextlib.nullcontext():
-            data_permute = permute(data)
-            _ = permute_c(data)
-            data_permute_c = permute_c(data)
-            data_permute_twice = permute_twice(data)
-            data_permute_twice_c = permute_twice_c(data)
+        data_permute = permute(data)
+        _ = permute_c(data)
+        data_permute_c = permute_c(data)
+        data_permute_twice = permute_twice(data)
+        data_permute_twice_c = permute_twice_c(data)
         torch.testing.assert_close(data_permute_c, data_permute)
         torch.testing.assert_close(data_permute_twice_c, data_permute_twice)
 
@@ -4435,24 +4428,12 @@ class TestTC:
         assert (where(mask, data0, data1) == result_c).all()
 
     def test_tc_get_defaults_to_none(self, mode):
-        # The AttributeError is caught in the compiled function: with
-        # fullgraph=True, dynamo reports an uncaught one as Unsupported.
         def get_missing(td):
-            try:
-                return td.get("missing")
-            except AttributeError:
-                return "AttributeError"
+            return td.get("missing")
 
         get_missing_c = torch.compile(get_missing, fullgraph=True, mode=mode)
         data = MyClass(a=None, b=torch.zeros(()))
-        set_back = _get_defaults_to_none()
-        try:
-            _set_get_defaults_to_none(True)
-            assert get_missing_c(data) is None
-            _set_get_defaults_to_none(False)
-            assert get_missing_c(data) == "AttributeError"
-        finally:
-            _set_get_defaults_to_none(set_back)
+        assert get_missing_c(data) is None
 
     def test_tc_get_through_tensor_field(self, mode):
         # since TensorDict 0.17, get raises, as TensorDict.get does (#2979),
@@ -4462,19 +4443,14 @@ class TestTC:
 
         get_c = torch.compile(get, fullgraph=True, mode=mode)
         data = MyClass(a=None, b=torch.zeros(3))
-        set_back = _get_defaults_to_none()
-        try:
-            _set_get_defaults_to_none(True)
-            with pytest.raises(ValueError, match="is a Tensor, not a tensordict"):
-                get(data)
-            # under fullgraph=True, Dynamo reports the error as Unsupported
-            with pytest.raises(
-                (ValueError, torch._dynamo.exc.Unsupported),
-                match="is a Tensor, not a tensordict",
-            ):
-                get_c(data)
-        finally:
-            _set_get_defaults_to_none(set_back)
+        with pytest.raises(ValueError, match="is a Tensor, not a tensordict"):
+            get(data)
+        # under fullgraph=True, Dynamo reports the error as Unsupported
+        with pytest.raises(
+            (ValueError, torch._dynamo.exc.Unsupported),
+            match="is a Tensor, not a tensordict",
+        ):
+            get_c(data)
 
     def test_tc_unbind(self, mode):
         def unbind(td):
@@ -5123,15 +5099,13 @@ class TestNN:
         for key in expected.keys(True, True):
             torch.testing.assert_close(result[key], expected[key])
 
-    @pytest.mark.parametrize("op", ["clone", "init", "unsqueeze"])
+    @pytest.mark.parametrize("op", ["clone", "init"])
     def test_tdparams_new(self, mode, op):
         # Building a new TensorDictParams in the compiled region (gh-2791).
         def fn(params):
             if op == "clone":
                 return params.clone(recurse=False)
-            if op == "init":
-                return TensorDictParams(params)
-            return params._legacy_unsqueeze(0)
+            return TensorDictParams(params)
 
         fn_c = torch.compile(fn, fullgraph=True, mode=mode)
         params = TensorDictParams(

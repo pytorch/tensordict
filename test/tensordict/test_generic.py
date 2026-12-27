@@ -58,7 +58,6 @@ from tensordict import (
 )
 from tensordict._base import device as td_device, serialization as td_serialization
 from tensordict._indexing import convert_ellipsis_to_idx
-from tensordict._lazy import _CustomOpTensorDict
 from tensordict._td import _SubTensorDict, _TensorDictKeysView, is_tensor_collection
 from tensordict._torch_func import _stack as stack_td, TD_HANDLED_FUNCTIONS
 from tensordict.base import _NESTED_TENSORS_AS_LISTS, NO_DEFAULT, TensorDictBase
@@ -105,7 +104,6 @@ if os.getenv("PYTORCH_TEST_FBCODE"):
         DummyPicklableClass,
         get_available_devices,
         is_npu_available,
-        legacy_lazy_mode,
         streaming_dataset,
         TestTensorDictsBase,
     )
@@ -116,7 +114,6 @@ else:
         DummyPicklableClass,
         get_available_devices,
         is_npu_available,
-        legacy_lazy_mode,
         streaming_dataset,
         TestTensorDictsBase,
     )
@@ -332,18 +329,6 @@ class TestGeneric:
         # an unchanged batch size returns, also as a list
         subtd.batch_size = [3, 2]
         subtd.to_tensordict(retain_none=True).batch_size = [3]
-
-        td = TensorDict({"a": torch.randn(3, 4)}, [3, 4])
-        with legacy_lazy_mode():
-            td_u = td.unsqueeze(0)
-            with pytest.raises(
-                RuntimeError,
-                match=re.escape(
-                    "Modifying the batch size of a lazy representation of a tensordict is not permitted. Consider instantiating the tensordict first by calling `td = td.to_tensordict()` before resetting the batch size."
-                ),
-            ):
-                td_u.batch_size = [1]
-            td_u.to_tensordict(retain_none=True).batch_size = [1]
 
     @pytest.mark.parametrize("count_duplicates", [False, True])
     def test_bytes(self, count_duplicates, device_fixture):
@@ -4736,7 +4721,7 @@ print("done")
             (("meta", torch.float64, True), {}, True, True),
         ],
     )
-    @pytest.mark.parametrize("kind", ["td", "sub", "view"])
+    @pytest.mark.parametrize("kind", ["td", "sub"])
     def test_to_positional_non_blocking(
         self, monkeypatch, args, kwargs, leaf_non_blocking, synced, kind
     ):
@@ -4749,10 +4734,6 @@ print("done")
         )
         if kind == "sub":
             td = td._get_sub_tensordict(slice(None))
-        elif kind == "view":
-            with legacy_lazy_mode():
-                td = td.unsqueeze(0)
-            assert isinstance(td, _CustomOpTensorDict)
         calls = []
         tensor_to = torch.Tensor.to
 
@@ -6557,10 +6538,6 @@ print("done")
         "td_type", ["tensordict", "view", "unsqueeze", "squeeze", "stack"]
     )
     @pytest.mark.parametrize("update", [True, False])
-    # getting values from lazy tensordicts in non-lazy contexts messes things up
-    # so we set it to True. When we'll deprecate lazy tensordicts, we will just
-    # remove this decorator
-    @legacy_lazy_mode()
     def test_filling_empty_tensordict(self, device, td_type, update):
         if td_type == "tensordict":
             td = TensorDict(batch_size=[16], device=device)
@@ -6590,12 +6567,10 @@ print("done")
         assert td.device == device
         assert td.get("a").device == device
         assert (td.get("b") == 1).all()
-        if td_type == "view":
-            assert td._source["a"].shape == torch.Size([4, 4, 10])
+        if td_type in ("view", "squeeze"):
+            assert td["a"].shape == torch.Size([16, 10])
         elif td_type == "unsqueeze":
-            assert td._source["a"].shape == torch.Size([16, 10])
-        elif td_type == "squeeze":
-            assert td._source["a"].shape == torch.Size([16, 1, 10])
+            assert td["a"].shape == torch.Size([16, 1, 10])
         elif td_type == "stack":
             assert (td[-1] == other_td.to(device)).all()
 
@@ -10401,22 +10376,19 @@ print("done")
         ):
             td.get(("t", "y", "z"))
 
-    @legacy_lazy_mode()
     def test_inferred_view_size(self):
         td = TensorDict({"a": torch.randn(3, 4)}, [3, 4])
-        assert td.view(-1).view(-1, 4) is td
-
-        assert td.view(-1, 4) is td
-        assert td.view(3, -1) is td
+        for view in (td.view(-1).view(-1, 4), td.view(-1, 4), td.view(3, -1)):
+            assert view.batch_size == td.batch_size
+            assert (view == td).all()
         assert td.view(3, 4) is td
         assert td.view(-1, 12).shape == torch.Size([1, 12])
 
-    @legacy_lazy_mode()
     def test_inferred_view_size_zero_size_dim(self):
         td = TensorDict({"a": torch.zeros(0, 3, 4)}, [0, 3])
         assert td.view(-1).batch_size == torch.Size([0])
         assert td.view(-1)["a"].shape == torch.Size([0, 4])
-        assert td.view(-1).view(-1, 3) is td
+        assert td.view(-1).view(-1, 3).batch_size == td.batch_size
         assert td.view(0, 3) is td
         assert td.view(3, 0).view(-1).batch_size == torch.Size([0])
 
@@ -10469,10 +10441,7 @@ print("done")
 
         s = lazy_stack([TensorDict(a=torch.ones(())), TensorDict(b=torch.ones(()))])
         tc = lazy_stack([TC(x=s[0]), TC(x=s[1])])
-        with legacy_lazy_mode():
-            view = TensorDict(x=s, batch_size=[2]).unsqueeze(0)
-        assert isinstance(view, _CustomOpTensorDict)
-        for td in (tc, Typed.from_tensordict(s), view):
+        for td in (tc, Typed.from_tensordict(s)):
             with pytest.warns(FutureWarning, match="returning True only if every"):
                 assert td.is_empty()
 
@@ -14474,124 +14443,6 @@ print("done")
         assert f"found a {type(s).__name__} at key {key!r}" in str(err.value)
         assert "inplace=False" in str(err.value)
 
-    @legacy_lazy_mode()
-    @pytest.mark.parametrize(
-        "op,call",
-        [
-            ("reshape", lambda td: td.reshape(3, 2, inplace=True)),
-            ("flatten", lambda td: td.flatten(inplace=True)),
-            ("unflatten", lambda td: td.unflatten(1, (3, 1), inplace=True)),
-            ("repeat", lambda td: td.repeat(2, 1, inplace=True)),
-            (
-                "repeat_interleave",
-                lambda td: td.repeat_interleave(2, dim=0, inplace=True),
-            ),
-            (
-                "gather",
-                lambda td: td.gather(
-                    1, torch.tensor([[2, 1, 0], [0, 2, 1]]), inplace=True
-                ),
-            ),
-            (
-                "masked_select",
-                lambda td: td.masked_select(
-                    torch.tensor([[True, False, True], [False, True, True]]),
-                    inplace=True,
-                ),
-            ),
-        ],
-    )
-    @pytest.mark.parametrize("view", ["permute", "transpose"])
-    def test_inplace_shape_op_nested_legacy_lazy_view(self, op, call, view):
-        # The legacy lazy views refuse these ops before anything is rewritten.
-        src = TensorDict(y=torch.arange(6).view(3, 2), batch_size=[3, 2])
-        x = torch.arange(6).view(2, 3)
-        td = TensorDict(x=x, batch_size=[2, 3])
-        td["s"] = src.permute(1, 0) if view == "permute" else src.transpose(1, 0)
-        ref = td.to_tensordict()
-        with pytest.raises(NotImplementedError, match=rf"{op}\(inplace=True\)"):
-            call(td)
-        assert td.batch_size == torch.Size([2, 3])
-        assert torch.equal(td["x"], x)
-        assert torch.equal(td["s", "y"], ref["s", "y"])
-
-    @pytest.mark.parametrize("op", ["reshape", "repeat_interleave"])
-    @pytest.mark.parametrize("view", ["permute", "unsqueeze", "nested_permute"])
-    def test_inplace_reshape_legacy_lazy_view_keeps_source(self, op, view):
-        # Found while fixing #3371: the in-place call writes the reshaped leaves
-        # into the view's source, whose batch size stays.
-        src = TensorDict(y=torch.arange(24).view(3, 2, 4), batch_size=[3, 2])
-        with legacy_lazy_mode():
-            td = src.unsqueeze(0) if view == "unsqueeze" else src.permute(1, 0)
-        if view == "nested_permute":
-            td = TensorDict(s=td, batch_size=[2, 3])
-        args = {"reshape": (-1,), "repeat_interleave": (2, 0)}[op]
-        try:
-            getattr(td, op)(*args, inplace=True)
-        except NotImplementedError:
-            pass
-        assert src.batch_size == (3, 2)
-        assert src["y"].shape == (3, 2, 4)
-        assert src.to_tensordict()["y"].shape == (3, 2, 4)
-
-    @pytest.mark.parametrize("op", ["reshape", "repeat_interleave"])
-    @pytest.mark.parametrize(
-        "view", ["permute", "transpose", "unsqueeze", "squeeze", "view"]
-    )
-    @pytest.mark.parametrize("container", ["view", "tensordict", "tensorclass"])
-    def test_inplace_reshape_repeat_interleave_legacy_lazy_view_raises(
-        self, op, view, container
-    ):
-        # #3406: on a legacy lazy view these wrote the reshaped leaves into the
-        # view's source, whose batch size stayed. They now raise
-        # NotImplementedError before any write, as flatten and repeat do, on
-        # the view and on a tensordict or tensorclass that holds it.
-        @tensorclass
-        class Holder:
-            s: Any
-
-        if view == "squeeze":
-            src = TensorDict(y=torch.arange(24).view(3, 1, 2, 4), batch_size=[3, 1, 2])
-        else:
-            src = TensorDict(y=torch.arange(24).view(3, 2, 4), batch_size=[3, 2])
-        src_batch_size = src.batch_size
-        src_y = src["y"].clone()
-        with legacy_lazy_mode():
-            s = {
-                "permute": lambda: src.permute(1, 0),
-                "transpose": lambda: src.transpose(0, 1),
-                "unsqueeze": lambda: src.unsqueeze(0),
-                "squeeze": lambda: src.squeeze(1),
-                "view": lambda: src.view(6),
-            }[view]()
-        assert isinstance(s, _CustomOpTensorDict)
-        if container == "view":
-            td = s
-            match = f"{op}.inplace=True. is not supported on {type(s).__name__};"
-        else:
-            cls = TensorDict if container == "tensordict" else Holder
-            td = cls(s=s, batch_size=s.batch_size)
-            match = (
-                f"{op}.inplace=True. is not supported on a tensordict that holds "
-                f"a lazy tensordict .*found a {type(s).__name__} at key 's'"
-            )
-        batch_size = td.batch_size
-        args = {"reshape": (batch_size.numel(), 1), "repeat_interleave": (2, 0)}[op]
-        with pytest.raises(NotImplementedError, match=match):
-            getattr(td, op)(*args, inplace=True)
-        assert td.batch_size == batch_size
-        assert s.batch_size == batch_size
-        assert src.batch_size == src_batch_size
-        assert torch.equal(src["y"], src_y)
-        assert torch.equal(src.to_tensordict()["y"], src_y)
-        if container == "view" and op == "reshape":
-            # an invalid shape raises the in-place error too
-            for shape in [(7,), (-1, -1), (-2,), (2.5,), ({"a": 1},), ("ab",)]:
-                with pytest.raises(NotImplementedError, match=match):
-                    td.reshape(*shape, inplace=True)
-        # a reshape that keeps the batch size still returns self
-        assert td.reshape(batch_size, inplace=True) is td
-
     @pytest.mark.parametrize("inplace", [True, False])
     def test_unflatten_minus_one(self, inplace):
         # The -1 is inferred, as in torch.unflatten
@@ -15839,7 +15690,6 @@ print("done")
         assert td2["a"].shape == torch.Size((4, 5, 6, 9))
 
     @pytest.mark.parametrize("device", get_available_devices())
-    @legacy_lazy_mode()
     def test_permute_applied_twice(self, device):
         torch.manual_seed(1)
         d = {
@@ -15850,45 +15700,12 @@ print("done")
         td1 = TensorDict(batch_size=(4, 5, 6), source=d)
         td2 = torch.permute(td1, dims=(2, 1, 0))
         td3 = torch.permute(td2, dims=(2, 1, 0))
-        assert td3 is td1
+        assert td3.batch_size == td1.batch_size
+        assert (td3 == td1).all()
         td1 = TensorDict(batch_size=(4, 5, 6), source=d)
         td2 = torch.permute(td1, dims=(2, 1, 0))
         td3 = torch.permute(td2, dims=(0, 1, 2))
         assert td3 is not td1
-
-    @pytest.mark.parametrize("device", get_available_devices())
-    @legacy_lazy_mode()
-    def test_permute_exceptions_legacy(self, device):
-        torch.manual_seed(1)
-        d = {
-            "a": torch.randn(4, 5, 6, 7, device=device),
-            "b": torch.randn(4, 5, 6, 8, 9, device=device),
-        }
-        td1 = TensorDict(batch_size=(4, 5, 6), source=d)
-
-        with pytest.raises(RuntimeError):
-            td2 = td1.permute(1, 1, 0)
-            _ = td2.shape
-
-        with pytest.raises(RuntimeError):
-            td2 = td1.permute(3, 2, 1, 0)
-            _ = td2.shape
-
-        with pytest.raises(RuntimeError):
-            td2 = td1.permute(2, -1, 0)
-            _ = td2.shape
-
-        with pytest.raises(IndexError):
-            td2 = td1.permute(2, 3, 0)
-            _ = td2.shape
-
-        with pytest.raises(IndexError):
-            td2 = td1.permute(2, -4, 0)
-            _ = td2.shape
-
-        with pytest.raises(RuntimeError):
-            td2 = td1.permute(2, 1)
-            _ = td2.shape
 
     @pytest.mark.parametrize("device", get_available_devices())
     @set_lazy_legacy(False)
@@ -15947,7 +15764,6 @@ print("done")
         td1 = stack_td(
             [TensorDict(batch_size=(4, 5), source=d).clone() for _ in range(6)],
             2,
-            contiguous=False,
         ).permute(2, 1, 0)
         assert td1.shape == torch.Size((6, 5, 4))
 
@@ -16044,7 +15860,6 @@ print("done")
         td2 = stack_td(
             [TensorDict(batch_size=(4, 5), source=d2).clone() for _ in range(6)],
             2,
-            contiguous=False,
         ).movedim(0, 2)
         assert td2.shape == torch.Size((5, 6, 4))
 
@@ -18062,15 +17877,6 @@ print("done")
             torch.set_default_dtype(default)
         assert td["i"].dtype == torch.complex128
 
-    @pytest.fixture
-    def _set_list_none(self):
-        import tensordict.utils
-
-        v = tensordict.utils._LIST_TO_STACK
-        tensordict.utils._LIST_TO_STACK = None
-        yield
-        tensordict.utils._LIST_TO_STACK = v
-
     def test_set_nested_keys(self):
         tensor = torch.randn(4, 5, 6, 7)
         tensor2 = torch.ones(4, 5, 6, 7)
@@ -18205,92 +18011,90 @@ print("done")
         assert (tensordict["a", "b", "d"] == 1).all()
         assert tensordict.get(("a", "b", "d")) is tensor2
 
-    @pytest.mark.parametrize("lazy_leg", [True, False])
     @pytest.mark.parametrize("shared", [True, False])
-    def test_shared_inheritance(self, shared, lazy_leg):
-        with legacy_lazy_mode() if lazy_leg else set_lazy_legacy(False):
-            if shared:
+    def test_shared_inheritance(self, shared):
+        if shared:
 
-                def assert_not_shared(td0):
-                    assert not td0.is_shared()
-                    assert not td0.is_locked
-
-                def assert_shared(td0):
-                    assert td0.is_shared()
-                    assert td0.is_locked
-
-            else:
-
-                def assert_not_shared(td0):
-                    assert not td0.is_memmap()
-                    assert not td0.is_locked
-
-                def assert_shared(td0):
-                    assert td0.is_memmap()
-                    assert td0.is_locked
-
-            td = TensorDict({"a": torch.randn(3, 4)}, [3, 4])
-            if shared:
-                td.share_memory_()
-            else:
-                td.memmap_()
-
-            # Key-based operations propagate the shared status
-            td0 = td.exclude("a")
-            assert_not_shared(td0)
-
-            td0 = td.select("a")
-            assert_not_shared(td0)
-
-            with td.unlock_():
-                td0 = td.rename_key_("a", "a.a")
-            if not shared:
-                assert not td0.is_memmap()
-            else:
+            def assert_not_shared(td0):
                 assert not td0.is_shared()
-            assert td.is_locked
-            if not shared:
-                assert not td.is_memmap()
-            else:
-                assert not td.is_shared()
-            if shared:
-                td.share_memory_()
-            else:
-                td.memmap_()
+                assert not td0.is_locked
 
-            td0 = td.unflatten_keys(".")
+            def assert_shared(td0):
+                assert td0.is_shared()
+                assert td0.is_locked
+
+        else:
+
+            def assert_not_shared(td0):
+                assert not td0.is_memmap()
+                assert not td0.is_locked
+
+            def assert_shared(td0):
+                assert td0.is_memmap()
+                assert td0.is_locked
+
+        td = TensorDict({"a": torch.randn(3, 4)}, [3, 4])
+        if shared:
+            td.share_memory_()
+        else:
+            td.memmap_()
+
+        # Key-based operations propagate the shared status
+        td0 = td.exclude("a")
+        assert_not_shared(td0)
+
+        td0 = td.select("a")
+        assert_not_shared(td0)
+
+        with td.unlock_():
+            td0 = td.rename_key_("a", "a.a")
+        if not shared:
+            assert not td0.is_memmap()
+        else:
+            assert not td0.is_shared()
+        assert td.is_locked
+        if not shared:
+            assert not td.is_memmap()
+        else:
+            assert not td.is_shared()
+        if shared:
+            td.share_memory_()
+        else:
+            td.memmap_()
+
+        td0 = td.unflatten_keys(".")
+        assert_not_shared(td0)
+
+        td0 = td.flatten_keys(".")
+        assert_not_shared(td0)
+
+        # Shape operations propagate the shared status
+        td0, *_ = td.unbind(1)
+        assert_shared(td0)
+
+        td0, *_ = td.split(1, 0)
+        assert_shared(td0)
+
+        td0 = td.view(-1)
+        assert_shared(td0)
+
+        td0 = td.permute(1, 0)
+        assert_shared(td0)
+
+        td0 = td.unsqueeze(0)
+        assert_shared(td0)
+
+        td0 = td0.squeeze(0)
+        assert_shared(td0)
+
+        # Indexing propagates the shared status if it gives a view
+        td0 = td[0]
+        assert_shared(td0)
+
+        # torch reads a bool as a 0-d mask, which copies
+        for index in (True, False, (0, True), torch.tensor(True)):
+            td0 = td[index]
             assert_not_shared(td0)
-
-            td0 = td.flatten_keys(".")
-            assert_not_shared(td0)
-
-            # Shape operations propagate the shared status
-            td0, *_ = td.unbind(1)
-            assert_shared(td0)
-
-            td0, *_ = td.split(1, 0)
-            assert_shared(td0)
-
-            td0 = td.view(-1)
-            assert_shared(td0)
-
-            td0 = td.permute(1, 0)
-            assert_shared(td0)
-
-            td0 = td.unsqueeze(0)
-            assert_shared(td0)
-
-            td0 = td0.squeeze(0)
-            assert_shared(td0)
-
-            # Indexing propagates the shared status if it gives a view
-            td0 = td[0]
-            assert_shared(td0)
-
-            # torch reads a bool as a 0-d mask, which copies
-            for index in (True, False, (0, True), torch.tensor(True)):
-                td0 = td[index]
-                assert_not_shared(td0)
 
     def test_sorted_keys(self):
         td = TensorDict(
@@ -18777,24 +18581,19 @@ print("done")
             td.split([], 1)
 
     def test_chunk_zero_size_dim_views(self, tmp_path):
-        # sub-tensordicts, legacy lazy views and h5 tensordicts have their own
-        # chunk, which must give `chunks` empty pieces like torch.chunk
+        # sub-tensordicts and h5 tensordicts have their own chunk, which must give `chunks` empty pieces like torch.chunk
         big = TensorDict({"a": torch.zeros(2, 0, 4)}, [2, 0])
         cases = [(big._get_sub_tensordict(0), 0)]
-        with legacy_lazy_mode():
-            cases += [(big.unsqueeze(0), 2), (big.permute(1, 0), 0)]
-            if _has_h5py:
-                h5 = PersistentTensorDict.from_dict(big, filename=tmp_path / "file.h5")
-                cases.append((h5, 1))
-            for td, dim in cases:
-                for chunks in (2, 3):
-                    pieces = td.chunk(chunks, dim)
-                    ref_pieces = torch.zeros(td.batch_size).chunk(chunks, dim)
-                    assert [p.batch_size for p in pieces] == [
-                        r.shape for r in ref_pieces
-                    ]
-                    for piece in pieces:
-                        assert piece["a"].shape == (*piece.batch_size, 4)
+        if _has_h5py:
+            h5 = PersistentTensorDict.from_dict(big, filename=tmp_path / "file.h5")
+            cases.append((h5, 1))
+        for td, dim in cases:
+            for chunks in (2, 3):
+                pieces = td.chunk(chunks, dim)
+                ref_pieces = torch.zeros(td.batch_size).chunk(chunks, dim)
+                assert [p.batch_size for p in pieces] == [r.shape for r in ref_pieces]
+                for piece in pieces:
+                    assert piece["a"].shape == (*piece.batch_size, 4)
 
     def test_chunk_arguments(self):
         # every class shares one chunk: same checks, and numpy integers work
@@ -18964,10 +18763,6 @@ print("done")
             result = stack(sub_tds, dim)
             assert type(result) is TensorDict
             assert (result == expected).all()
-        with legacy_lazy_mode():
-            unsqueezed = [td[0].unsqueeze(0), td[1].unsqueeze(0)]
-        expected = torch.stack([td[0].unsqueeze(0), td[1].unsqueeze(0)], dim)
-        assert (torch.stack(unsqueezed, dim) == expected).all()
 
     class _StackSlowPathTensorDict(TensorDict):
         """A TensorDict subclass: torch.stack never takes the fast path of TensorDict."""
@@ -19760,13 +19555,13 @@ print("done")
         td_select = td[None, :2]
         td_select._check_batch_size()
 
-        td_reconstruct = stack_td(list(td), 0, contiguous=False)
+        td_reconstruct = stack_td(list(td), 0)
         assert (td_reconstruct == td).all(), (
             f"td and td_reconstruct differ, got {td} and {td_reconstruct}"
         )
 
-        superlist = [stack_td(list(_td), 0, contiguous=False) for _td in td]
-        td_reconstruct = stack_td(superlist, 0, contiguous=False)
+        superlist = [stack_td(list(_td), 0) for _td in td]
+        td_reconstruct = stack_td(superlist, 0)
         assert (td_reconstruct == td).all(), (
             f"td and td_reconstruct differ, got {td == td_reconstruct}"
         )

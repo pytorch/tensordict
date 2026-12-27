@@ -8,22 +8,18 @@ import argparse
 import gc
 import os
 import re
-import subprocess
-import sys
 import threading
 import warnings
 
 import pytest
 import torch
 from tensordict import (
-    get_defaults_to_none,
     is_tensorclass,
     lazy_stack,
     LazyStackedTensorDict,
     NonTensorData,
     NonTensorStack,
     pad_sequence,
-    set_get_defaults_to_none,
     TensorClass,
     tensorclass,
     TensorDict,
@@ -32,9 +28,7 @@ from tensordict import (
     UnbatchedTensor,
 )
 from tensordict.base import (
-    _get_defaults_to_none,
     _is_tensor_collection,
-    _set_get_defaults_to_none,
 )
 from tensordict.nn import TensorDictParams
 from tensordict.utils import _GENERIC_NESTED_ERR, _LOCK_ERROR
@@ -439,239 +433,60 @@ class TestErrors:
     def test_error_get(self):
         td = TensorDict({"a": 0, "b": {"c": 1}})
 
-        def run_assertions():
-            if _get_defaults_to_none():
-                assert td.get("c") is None
-                assert td.get(("b", "d")) is None
-            elif _get_defaults_to_none() is None:
-                with pytest.raises(KeyError), pytest.warns(DeprecationWarning):
-                    td.get("c")
-                with pytest.raises(KeyError), pytest.warns(DeprecationWarning):
-                    td.get(("b", "d"))
-            else:
-                with pytest.raises(KeyError), warnings.catch_warnings():
-                    td.get("c")
-                with pytest.raises(KeyError), warnings.catch_warnings():
-                    td.get(("b", "d"))
-
-        set_back = _get_defaults_to_none()
-        try:
-            run_assertions()
-            _set_get_defaults_to_none(False)
-            assert not _get_defaults_to_none()
-            run_assertions()
-            _set_get_defaults_to_none(True)
-            assert _get_defaults_to_none()
-            run_assertions()
-            _set_get_defaults_to_none(None)
-            assert _get_defaults_to_none() is False
-            run_assertions()
-        finally:
-            _set_get_defaults_to_none(set_back)
+        assert td.get("c") is None
+        assert td.get(("b", "d")) is None
 
     def test_getitem(self):
         td = TensorDict({"a": 0, "b": {"c": 1}})
 
-        def run_assertions():
-            with pytest.raises(KeyError), warnings.catch_warnings():
-                td["c"]
-            with pytest.raises(KeyError), warnings.catch_warnings():
-                td["b", "d"]
-
-        set_back = _get_defaults_to_none()
-        try:
-            run_assertions()
-            _set_get_defaults_to_none(False)
-            assert not _get_defaults_to_none()
-            run_assertions()
-            _set_get_defaults_to_none(True)
-            assert _get_defaults_to_none()
-            run_assertions()
-            _set_get_defaults_to_none(None)
-            assert _get_defaults_to_none() is False
-            run_assertions()
-        finally:
-            _set_get_defaults_to_none(set_back)
+        with pytest.raises(KeyError), warnings.catch_warnings():
+            td["c"]
+        with pytest.raises(KeyError), warnings.catch_warnings():
+            td["b", "d"]
 
     def test_rename(self):
         td = TensorDict({"a": 0, "b": {"c": 1}})
 
-        def run_assertions():
-            tdclone = td.clone()
-            with pytest.raises(KeyError), warnings.catch_warnings():
-                td.rename_key_("c", "d")
-            assert (td == tdclone).all()
-            with pytest.raises(KeyError), warnings.catch_warnings():
-                td.rename_key_(("b", "d"), "c")
-            assert (td == tdclone).all()
-
-        set_back = _get_defaults_to_none()
-        try:
-            run_assertions()
-            _set_get_defaults_to_none(False)
-            assert not _get_defaults_to_none()
-            run_assertions()
-            _set_get_defaults_to_none(True)
-            assert _get_defaults_to_none()
-            run_assertions()
-            _set_get_defaults_to_none(None)
-            assert _get_defaults_to_none() is False
-            run_assertions()
-        finally:
-            _set_get_defaults_to_none(set_back)
+        tdclone = td.clone()
+        with pytest.raises(KeyError), warnings.catch_warnings():
+            td.rename_key_("c", "d")
+        assert (td == tdclone).all()
+        with pytest.raises(KeyError), warnings.catch_warnings():
+            td.rename_key_(("b", "d"), "c")
+        assert (td == tdclone).all()
 
     def test_del(self):
         td = TensorDict({"a": 0, "b": {"c": 1}})
 
-        def run_assertions():
-            tdclone = td.clone()
-            with pytest.raises(KeyError), warnings.catch_warnings():
-                td.del_("c")
-            assert (td == tdclone).all()
-            with pytest.raises(KeyError), warnings.catch_warnings():
-                td.del_(("b", "d"))
-            assert (td == tdclone).all()
-
-        set_back = _get_defaults_to_none()
-        try:
-            run_assertions()
-            _set_get_defaults_to_none(False)
-            assert not _get_defaults_to_none()
-            run_assertions()
-            _set_get_defaults_to_none(True)
-            assert _get_defaults_to_none()
-            run_assertions()
-            _set_get_defaults_to_none(None)
-            assert _get_defaults_to_none() is False
-            run_assertions()
-        finally:
-            _set_get_defaults_to_none(set_back)
+        tdclone = td.clone()
+        with pytest.raises(KeyError), warnings.catch_warnings():
+            td.del_("c")
+        assert (td == tdclone).all()
+        with pytest.raises(KeyError), warnings.catch_warnings():
+            td.del_(("b", "d"))
+        assert (td == tdclone).all()
 
     def test_select(self):
         td = TensorDict({"a": 0, "b": {"c": 1}})
 
-        def run_assertions():
-            tdclone = td.clone()
-            with pytest.raises(KeyError), warnings.catch_warnings():
-                td.select("c")
-            assert (td == tdclone).all()
-            with pytest.raises(KeyError), warnings.catch_warnings():
-                td.select(("b", "d"))
-            assert (td == tdclone).all()
-
-        set_back = _get_defaults_to_none()
-        try:
-            run_assertions()
-            _set_get_defaults_to_none(False)
-            assert not _get_defaults_to_none()
-            run_assertions()
-            _set_get_defaults_to_none(True)
-            assert _get_defaults_to_none()
-            run_assertions()
-            _set_get_defaults_to_none(None)
-            assert _get_defaults_to_none() is False
-            run_assertions()
-        finally:
-            _set_get_defaults_to_none(set_back)
+        tdclone = td.clone()
+        with pytest.raises(KeyError), warnings.catch_warnings():
+            td.select("c")
+        assert (td == tdclone).all()
+        with pytest.raises(KeyError), warnings.catch_warnings():
+            td.select(("b", "d"))
+        assert (td == tdclone).all()
 
     def test_split_keys(self):
         td = TensorDict({"a": 0, "b": {"c": 1}})
 
-        def run_assertions():
-            tdclone = td.clone()
-            with pytest.raises(KeyError), warnings.catch_warnings():
-                td.split_keys(["c"])
-            assert (td == tdclone).all()
-            with pytest.raises(KeyError), warnings.catch_warnings():
-                td.split_keys([("b", "d")])
-            assert (td == tdclone).all()
-
-        set_back = _get_defaults_to_none()
-        try:
-            run_assertions()
-            _set_get_defaults_to_none(False)
-            assert not _get_defaults_to_none()
-            run_assertions()
-            _set_get_defaults_to_none(True)
-            assert _get_defaults_to_none()
-            run_assertions()
-            _set_get_defaults_to_none(None)
-            assert _get_defaults_to_none() is False
-            run_assertions()
-        finally:
-            _set_get_defaults_to_none(set_back)
-
-    def test_set_get_defaults_to_none_is_deprecated(self):
-        td = TensorDict({"a": 0})
-        message = (
-            "set_get_defaults_to_none() is deprecated and will be removed in "
-            "TensorDict 0.17. Use td[key] to raise a KeyError for a missing key "
-            "instead."
-        )
-        set_back = _get_defaults_to_none()
-        try:
-            with warnings.catch_warnings(record=True) as record:
-                warnings.simplefilter("always")
-                set_get_defaults_to_none(False)
-            assert len(record) == 1
-            assert record[0].category is DeprecationWarning
-            assert str(record[0].message) == message
-            assert record[0].filename == __file__
-            # the function still works
-            assert _get_defaults_to_none() is False
-            with pytest.raises(KeyError):
-                td.get("b")
-            with pytest.warns(DeprecationWarning, match=re.escape(message)):
-                set_get_defaults_to_none(True)
-            assert td.get("b") is None
-        finally:
-            _set_get_defaults_to_none(set_back)
-
-    def test_get_defaults_to_none_is_deprecated(self):
-        with warnings.catch_warnings(record=True) as record:
-            warnings.simplefilter("always")
-            result = get_defaults_to_none()
-        assert len(record) == 1
-        assert record[0].category is DeprecationWarning
-        assert str(record[0].message) == (
-            "get_defaults_to_none() is deprecated and will be removed in "
-            "TensorDict 0.17. Use td[key] to raise a KeyError for a missing key "
-            "instead."
-        )
-        assert record[0].filename == __file__
-        assert result == _get_defaults_to_none()
-
-    @pytest.mark.parametrize("value", ["0", "1"])
-    def test_get_defaults_to_none_env_var(self, value):
-        # TD_GET_DEFAULTS_TO_NONE=0 warns once at import, the default (1) does not
-        code = (
-            "import warnings\n"
-            "with warnings.catch_warnings(record=True) as caught:\n"
-            "    warnings.simplefilter('always')\n"
-            "    import tensordict\n"
-            "    from tensordict import TensorDict\n"
-            "for w in caught:\n"
-            "    if 'TD_GET_DEFAULTS_TO_NONE' in str(w.message):\n"
-            "        print(w.category.__name__, w.message)\n"
-            "try:\n"
-            "    print('get:', TensorDict().get('missing'))\n"
-            "except KeyError:\n"
-            "    print('get: KeyError')\n"
-        )
-        env = {**os.environ, "TD_GET_DEFAULTS_TO_NONE": value}
-        result = subprocess.run(
-            [sys.executable, "-c", code], env=env, capture_output=True, text=True
-        )
-        assert result.returncode == 0, result.stderr
-        if value == "0":
-            assert result.stdout.splitlines() == [
-                "FutureWarning TD_GET_DEFAULTS_TO_NONE=0 is deprecated and will "
-                "be removed in TensorDict 0.17. Use td[key] to raise a KeyError for "
-                "a missing key instead.",
-                "get: KeyError",
-            ]
-        else:
-            assert result.stdout.splitlines() == ["get: None"]
+        tdclone = td.clone()
+        with pytest.raises(KeyError), warnings.catch_warnings():
+            td.split_keys(["c"])
+        assert (td == tdclone).all()
+        with pytest.raises(KeyError), warnings.catch_warnings():
+            td.split_keys([("b", "d")])
+        assert (td == tdclone).all()
 
 
 class TestLock:

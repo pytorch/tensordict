@@ -23,7 +23,6 @@ import functools
 import importlib
 import inspect
 import operator
-import os
 import re
 import sys
 import threading
@@ -84,13 +83,6 @@ THREAD_UNSAFE_TESTS = (
         ),
     ),
     (
-        "sets the lazy legacy mode, which is process-wide",
-        (
-            "test/tensordict/test_conformance.py::TestContainersMatchDense::test_ops",
-            "test/tensordict/test_misc.py::TestTensorDictsRequiresGrad::test_squeeze",
-        ),
-    ),
-    (
         "sets a tensordict mode that is process-wide (interaction type, composite_lp_aggregate, ...)",
         (
             "test/nn/test_nn.py::TestInteractionType::test_process_wide_default",
@@ -127,13 +119,6 @@ THREAD_UNSAFE_TESTS = (
             "test/nn/test_nn.py::TestInteractionType::test_reentry_stops_warnings_threads",
             "test/nn/test_nn.py::TestInteractionType::test_thread_local_block_in_generator_resumed_in_other_thread_threads",
             "test/nn/test_nn.py::TestInteractionType::test_thread_local_block_inside_default_block_keeps_warnings_threads",
-        ),
-    ),
-    (
-        "sets list_to_stack, which is process-wide, and the option getters race with that change",
-        (
-            "test/tensordict/test_generic.py::TestGeneric::test_save_load_memmap_stacked_td",
-            "test/tensordict/test_lazy.py::TestLazyStackedTensorDict::test_stacked_td_nested_keys",
         ),
     ),
     (
@@ -218,14 +203,6 @@ THREAD_UNSAFE_TESTS = (
         ),
     ),
     (
-        "builds its data in a helper that enters the capture mode, which is process-wide",
-        (
-            # get_nested enters _set_capture_non_tensor_stack(True), which the
-            # source scan of the test function does not see
-            "test/tensorclass/test_tensorclass.py::TestNesting::*",
-        ),
-    ),
-    (
         "mutates a fixture or parameter object that every thread shares",
         (
             # every test of these classes gets the same fixture object in all
@@ -295,12 +272,6 @@ THREAD_UNSAFE_TESTS = (
 # matching tests that take one of these values
 THREAD_UNSAFE_PARAMETERS = (
     (
-        "the td builder enters the lazy legacy mode, which is process-wide",
-        "*",
-        "td_name",
-        ("permute_td", "unsqueezed_td", "squeezed_td"),
-    ),
-    (
         "converts with a torch.__future__ flag set, which is process-wide",
         "test/nn/test_nn.py::TestTensorDictParams::*",
         "op",
@@ -321,19 +292,15 @@ THREAD_UNSAFE_PARAMETERS = (
 )
 
 # A test whose source (decorators included) calls one of these is marked: they
-# set process-wide state, unless called with thread_local=True. The td builders
-# enter the lazy legacy mode.
+# set process-wide state, unless called with thread_local=True.
 _SETTER_CALL = re.compile(
-    r"\b(set_lazy_legacy|legacy_lazy_mode|set_printoptions|_?set_list_to_stack"
-    r"|_?set_capture_non_tensor_stack|_?set_get_defaults_to_none"
+    r"\b(set_printoptions"
     r"|set_interaction_type|set_exploration_type|set_composite_lp_aggregate"
     r"|set_skip_existing|_set_skip_existing_None|_set_dispatch_td_nn_modules"
     r"|set_default_dtype|set_swap_module_params_on_conversion"
     r"|set_overwrite_module_params_on_conversion|use_deterministic_algorithms"
-    r"|_exclude_td_from_pytree|register_module_\w*hook"
-    r"|squeezed_td|unsqueezed_td|permute_td)\(([^)]*)"
+    r"|_exclude_td_from_pytree|register_module_\w*hook)\(([^)]*)"
 )
-_TD_BUILDERS = ("squeezed_td", "unsqueezed_td", "permute_td")
 # A test whose source forks: a fork while the test's other threads run can
 # copy their locks held, and libraries such as filelock refuse it
 _FORK_CALL = re.compile(r"\b(os\.fork|_run_in_fork_while_held)\(")
@@ -358,10 +325,7 @@ def _setter_reason(function):
             name, args = match.groups()
             if "thread_local=True" in args:
                 continue
-            if name in _TD_BUILDERS:
-                reason = f"calls {name}, a td builder that enters the lazy legacy mode, which is process-wide"
-            else:
-                reason = f"calls {name}, which sets a process-wide mode"
+            reason = f"calls {name}, which sets a process-wide mode"
             break
         if reason is None and _FORK_CALL.search(source):
             reason = (
@@ -532,36 +496,15 @@ def _mode(name, manager):
     return name, lambda: manager._mode, lambda value: setattr(manager, "_mode", value)
 
 
-def _env(name):
-    def restore(value):
-        if value is None:
-            os.environ.pop(name, None)
-        else:
-            os.environ[name] = value
-
-    return f"os.environ[{name!r}]", lambda: os.environ.get(name), restore
-
-
 _torch_module = torch.nn.modules.module
 # tensordict.tensorclass is the decorator, which hides the module
 _tensorclass_module = importlib.import_module("tensordict.tensorclass")
 
 # (name, get, restore) of each process-wide state that a test can leave changed
 _leak_guard_states = [
-    _global(tensordict._utils_options, "_LAZY_OP"),
-    _global(tensordict._utils_options, "_LIST_TO_STACK"),
-    _global(tensordict._utils_options, "_CAPTURE_NONTENSOR_STACK"),
     _dict("tensordict print options", tensordict._utils_options._REPR_OPTIONS),
-    _env("LAZY_LEGACY_OP"),
-    _env("LIST_TO_STACK"),
-    _env("CAPTURE_NONTENSOR_STACK"),
-    _global(tensordict.base, "_GET_DEFAULTS_TO_NONE"),
     _value(
         "tensordict.tensorclass._BREAK_ON_MEMMAP", _tensorclass_module._BREAK_ON_MEMMAP
-    ),
-    _value(
-        "tensordict._utils_options._CAPTURE_IN_THREAD",
-        tensordict._utils_options._CAPTURE_IN_THREAD,
     ),
     _mode("interaction type", tensordict.nn.probabilistic._interaction_type),
     _mode("skip existing", tensordict.nn.utils._skip_existing),

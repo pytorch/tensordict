@@ -68,7 +68,6 @@ if os.getenv("PYTORCH_TEST_FBCODE"):
         decompose,
         get_available_devices,
         is_npu_available,
-        legacy_lazy_mode,
         streaming_dataset,
     )
 else:
@@ -76,7 +75,6 @@ else:
         decompose,
         get_available_devices,
         is_npu_available,
-        legacy_lazy_mode,
         streaming_dataset,
     )
 
@@ -5555,39 +5553,6 @@ class TestLazyStackedTensorDict:
             assert td["a"].data_ptr() == ptr
             assert (td["a"] == torch.arange(3.0)).all()
 
-    @pytest.mark.parametrize("batch_size", [[3, 4], [3, 4, 5]])
-    @pytest.mark.parametrize("nested", [False, True])
-    def test_stack_onto_legacy_permuted_view(self, batch_size, nested):
-        # torch.stack(..., out=view) into a legacy permuted view writes the
-        # stacked values back into the source. With two batch dims the inverse
-        # permutation has a single numpy int, which permute took for a list
-        # of dims (#3536).
-        source = {"a": torch.zeros(*batch_size, 2)}
-        if nested:
-            source["b"] = {"c": torch.zeros(*batch_size)}
-        td = TensorDict(source, batch_size=batch_size)
-        dims = list(range(len(batch_size)))[::-1]
-        expected = td.clone().apply(lambda x: torch.rand_like(x))
-        with legacy_lazy_mode():
-            view = td.permute(*dims)
-            pieces = list(expected.permute(*dims).unbind(0))
-            assert torch.stack(pieces, 0, out=view) is view
-        assert (td == expected).all()
-
-    def test_legacy_view_of_field_named_view(self):
-        # The field hides the method of the tensorclass inside the legacy view
-        class Data(TensorClass):
-            x: torch.Tensor
-            view: torch.Tensor
-
-        data = Data(x=torch.arange(4.0), view=torch.arange(4.0), batch_size=[4])
-        td = TensorDict(data=data, batch_size=[4])
-        with legacy_lazy_mode():
-            legacy = td.view(2, 2)
-            assert legacy["data"].view.shape == (2, 2)
-            legacy["data"] = legacy["data"] + 1
-        assert (td["data"].view == torch.arange(1.0, 5)).all()
-
     def test_create_names_with_members_warns(self):
         # With members, the constructor ignores names until 0.17 (#2559).
         tds = [TensorDict(batch_size=[3]), TensorDict(batch_size=[3])]
@@ -10783,7 +10748,7 @@ class TestLazyStackedTensorDict:
         tensordicts3 = tensordicts[3]
         sub_td = LazyStackedTensorDict(*tensordicts, stack_dim=stack_dim)
 
-        std_bis = stack_td(tensordicts, dim=stack_dim, contiguous=False)
+        std_bis = stack_td(tensordicts, dim=stack_dim)
         assert (sub_td == std_bis).all()
 
         item = (*[slice(None) for _ in range(stack_dim)], 0)

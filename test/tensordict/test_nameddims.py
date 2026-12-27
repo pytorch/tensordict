@@ -641,13 +641,6 @@ class TestNamedDims(TestTensorDictsBase):
         assert tdp.names == ["y", "x", "z"]
         assert tdp["sub"].names == ["y", "x", "z"]
 
-    def test_permute_td(self):
-        td = self.unsqueezed_td("cpu")
-        with pytest.raises(
-            RuntimeError, match="Names of a lazy tensordict cannot be modified"
-        ):
-            td.names = list("abcd")
-
     def test_refine_names(self):
         td = TensorDict(batch_size=[3, 4, 5, 6])
         tdr = td.refine_names(None, None, None, "d")
@@ -924,13 +917,6 @@ class TestNamedDims(TestTensorDictsBase):
         assert tds.batch_size == torch.Size([])
         assert tds.names == []
         assert tds["td", "a"].shape == torch.Size([1, 2])
-
-    def test_squeeze_td(self):
-        td = self.squeezed_td("cpu")
-        with pytest.raises(
-            RuntimeError, match="Names of a lazy tensordict cannot be modified"
-        ):
-            td.names = list("abcd")
 
     def test_stack(self):
         td = TensorDict(batch_size=[3, 4, 5, 6], names=["a", "b", "c", "d"])
@@ -1543,13 +1529,6 @@ class TestNamedDims(TestTensorDictsBase):
             assert res.batch_size == td.batch_size
             assert res.names == ["x", "y"]
         assert getattr(td, reduction)(dim, return_indices=False).names == ["x", "y"]
-
-    def test_unsqueeze_td(self):
-        td = self.unsqueezed_td("cpu")
-        with pytest.raises(
-            RuntimeError, match="Names of a lazy tensordict cannot be modified"
-        ):
-            td.names = list("abcd")
 
 
 if __name__ == "__main__":

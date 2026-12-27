@@ -23,7 +23,6 @@ import numpy as np
 import pytest
 import tensordict.persistent as tensordict_persistent
 import torch
-from _utils_internal import legacy_lazy_mode
 from tensordict import (
     lazy_stack,
     LazyStackedTensorDict,
@@ -2020,17 +2019,6 @@ class TestH5Serialization:
             with pytest.raises(KeyError):
                 call()
         assert set(h5td.keys(True)) == set(td.keys(True))
-        assert (h5td == td).all()
-        h5td.close()
-
-    # #4090: a lazy view creates the first group of a new nested key itself
-    def test_h5_lazy_view_write_key_with_nul_raises(self, tmp_path):
-        td = TensorDict(old={"x": torch.zeros(2)}, batch_size=[2])
-        h5td = td.to_h5(tmp_path / "file.h5")
-        with legacy_lazy_mode():
-            view = h5td.unsqueeze(0)
-        with pytest.raises(ValueError, match="cannot hold a NUL character"):
-            view.set(("old\0new", "x"), torch.ones(1, 2))
         assert (h5td == td).all()
         h5td.close()
 
