@@ -7,6 +7,7 @@ from __future__ import annotations
 import copyreg
 import weakref
 from multiprocessing import reduction
+from multiprocessing.context import get_spawning_popen
 
 import tensordict.base as _td_base
 import torch
@@ -45,9 +46,13 @@ def _consolidated_cls(name: str) -> type:
 def _rebuild_tensordict_files_consolidated(
     metadata,
     storage,
+    from_file=False,
 ):
     def from_metadata(metadata=metadata, prefix=None, parent=None):
         consolidated = {"storage": storage, "metadata": metadata}
+        if from_file:
+            # from_consolidated: the storage maps the file (see _reduce_td)
+            consolidated["from_file"] = True
         if parent is not None:
             # A write to this sub-tensordict makes the parent's state stale too
             consolidated["parent"] = parent
@@ -148,7 +153,7 @@ def _make_td(cls, state):
     return td
 
 
-def _reduce_td(data: TensorDict):
+def _reduce_td(data: TensorDict, shared: bool = False):
     consolidated = getattr(data, "_consolidated", None)
     if consolidated and consolidated.get("stale", False):
         # memmap_() or a non-tensor write made the consolidated state stale:
@@ -156,6 +161,18 @@ def _reduce_td(data: TensorDict):
         consolidated = data.consolidate(metadata=True)._consolidated
     if consolidated and consolidated["metadata"] is not None:
         storage = consolidated["storage"]
+        if (
+            shared
+            and consolidated.get("from_file")
+            and get_sharing_strategy() == "file_descriptor"
+            and get_spawning_popen() is None
+            and storage.untyped_storage()._share_fd_cpu_()[0] < 0
+        ):
+            # #3950: torch cannot send a storage mapped with torch.from_file
+            # by its descriptor, which is -1: send a copy, which torch shares
+            # as an in-memory one. Not for the arguments of a spawned process,
+            # which the copy would not outlive.
+            storage = storage.clone()
         storge_metadata = consolidated["metadata"]
         return (
             _rebuild_tensordict_files_consolidated,
@@ -172,28 +189,8 @@ def _reduce_td(data: TensorDict):
 
 
 def _reduce_td_shared(data: TensorDict):
-    # The reduction of multiprocessing queues, pipes and ForkingPickler.
-    rebuild, args = _reduce_td(data)
-    if (
-        rebuild is _rebuild_tensordict_files_consolidated
-        and get_sharing_strategy() == "file_descriptor"
-    ):
-        metadata, storage = args
-        untyped = storage.untyped_storage()
-        # #3950: torch cannot send a storage mapped with torch.from_file
-        # (consolidate(filename=...), from_consolidated) by its descriptor,
-        # which is -1: send a copy, which torch shares as an in-memory one. A
-        # storage that is not shared yet would be moved into shared memory by
-        # the call, so it is left to torch; a MemoryMappedTensor has its own
-        # reduction.
-        if (
-            type(storage) is torch.Tensor
-            and untyped.device.type == "cpu"
-            and untyped.is_shared()
-            and untyped._share_fd_cpu_()[0] < 0
-        ):
-            args = (metadata, storage.clone())
-    return rebuild, args
+    # The reduction of multiprocessing queues, pipes and ForkingPickler
+    return _reduce_td(data, shared=True)
 
 
 reduction.register(TensorDict, _reduce_td_shared)
