@@ -247,6 +247,8 @@ class _Reductions:
             dim=dim,
             keepdim=keepdim,
             further_reduce=reduce,
+            # an int dim takes the int path, which is faster
+            tuple_ok=not isinstance(dim, int),
             values_only=True,
             call_on_nested=False,
         )
@@ -409,6 +411,8 @@ class _Reductions:
             dim=dim,
             keepdim=keepdim,
             further_reduce=reduce,
+            # an int dim takes the int path, which is faster
+            tuple_ok=not isinstance(dim, int),
             values_only=True,
             call_on_nested=False,
         )
