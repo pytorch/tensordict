@@ -3391,6 +3391,10 @@ class _Serialization:
                 if device_type == "cuda" and hasattr(device_module, "current_stream"):
                     stream = device_module.current_stream(non_cpu_device)
                     _sync_cuda_transfer(stream)
+                elif device_type == "tpu":
+                    # torch.tpu.current_stream raises if it is called from outside
+                    # of torch
+                    torch.accelerator.current_stream(non_cpu_device).synchronize()
                 elif hasattr(device_module, "current_stream"):
                     device_module.current_stream(non_cpu_device).synchronize()
                 else:
