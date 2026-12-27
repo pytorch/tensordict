@@ -5895,6 +5895,27 @@ class TestNonTensorIndexing:
             store.clear_redis()
             store.close()
 
+    @pytest.mark.parametrize("value", [3, {"id": 1}, [1, 2], None])
+    @pytest.mark.parametrize("batch_size", [[], [2]])
+    def test_non_tensor_materialization(self, store_kwargs, value, batch_size):
+        store = TensorDictStore(batch_size=batch_size, **store_kwargs)
+        try:
+            store["label"] = NonTensorData(value, batch_size=batch_size)
+            result = store.to_tensordict().get("label")
+            assert isinstance(result, NonTensorData)
+            assert result.batch_size == torch.Size(batch_size)
+            assert result.data == value
+            clone = store.clone()
+            try:
+                assert clone.entry_class("label") is NonTensorData
+                assert clone.to_tensordict().get("label").data == value
+            finally:
+                clone.clear_redis()
+                clone.close()
+        finally:
+            store.clear_redis()
+            store.close()
+
     def test_non_tensor_pickle_read(self, store_kwargs):
         """A value that JSON cannot encode is stored with pickle and reads
         back as it was written."""
