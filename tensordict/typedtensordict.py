@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import inspect
 import sys
-import warnings
 from collections.abc import Callable, Sequence
 from typing import Any, ClassVar
 
@@ -24,14 +23,17 @@ from tensordict.base import (
     NO_DEFAULT,
     TensorDictBase,
 )
-from tensordict.tensorclass import dataclass_transform
+from tensordict.tensorclass import (
+    _FROM_DICT_AS_GIVEN,
+    _from_dict_as_given,
+    dataclass_transform,
+)
 from tensordict.utils import (
     _as_context_manager,
     _cache_while_locked,
     _is_non_tensor,
     _is_tensorclass,
     _unravel_key_to_tuple,
-    _user_stacklevel,
 )
 from torch.compiler import is_compiling, is_dynamo_compiling
 
@@ -168,29 +170,23 @@ def _collect_fields(
     return frozenset(expected), frozenset(required), frozenset(optional), defaults
 
 
-def _warn_missing_required(
-    cls: type, td: TensorDictBase, call: str, opt_out: str
+def _check_required(
+    cls: type, td: TensorDictBase, call: str, skip_as_given: bool = True
 ) -> None:
-    """Warns if ``td``, the backend of a new ``cls`` built by ``call``, lacks a required field.
+    """Raises if ``td``, the backend that ``call`` gives a new ``cls``, lacks a required field.
 
-    ``call`` names the call, with ``{}`` for the class name.
+    With ``skip_as_given``, a call inside ``_from_dict_as_given()`` does not
+    check: it rebuilds a saved instance, which can miss them.
     """
     # the backing dict: a keys() view costs about 2 us more per call.
     # from_dict passes other tensor collections through unchanged.
     keys = td._tensordict if type(td) is TensorDict else td.keys()
     missing = cls.__required_keys__.difference(keys)
-    # Dynamo cannot trace warnings.warn: a compiled call stays silent.
-    if not missing or is_compiling():
-        return
-    warnings.warn(
-        f"{call.format(cls.__name__)} returns an instance of {cls.__name__} that "
-        f"misses the required field(s) {', '.join(sorted(missing))}. Starting "
-        "with TensorDict 0.17, the default will change to raising the TypeError "
-        f"that the constructor raises. Pass these fields, or {opt_out} to keep "
-        "the instance without them.",
-        FutureWarning,
-        stacklevel=_user_stacklevel(),
-    )
+    if missing and not (skip_as_given and _FROM_DICT_AS_GIVEN.value):
+        raise TypeError(
+            f"{cls.__name__}{call} missing required field(s): "
+            f"{', '.join(sorted(missing))}"
+        )
 
 
 def _make_init(cls: type) -> Callable:
@@ -223,12 +219,7 @@ def _make_init(cls: type) -> Callable:
                 non_blocking=non_blocking,
                 lock=lock,
             )
-            _warn_missing_required(
-                cls,
-                self._source,
-                "{}(dict)",
-                "use from_dict(..., check=False)",
-            )
+            _check_required(cls, self._source, "()")
             return
         # The Dynamo of torch 2.11 cannot trace frozenset - dict.keys() (nor
         # dict.keys() - frozenset); these set methods also run faster in eager.
@@ -761,12 +752,7 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
             TypeError: State.from_tensordict() missing required field(s): x
         """
         if check:
-            missing = cls.__required_keys__ - set(td.keys())
-            if missing:
-                missing_str = ", ".join(sorted(missing))
-                raise TypeError(
-                    f"{cls.__name__}.from_tensordict() missing required field(s): {missing_str}"
-                )
+            _check_required(cls, td, ".from_tensordict()", skip_as_given=False)
         obj = cls.__new__(cls)
         obj._source = td
         return obj
@@ -1414,15 +1400,17 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
                 Defaults to ``None``.
             names (list of str, optional): the names of the batch dimensions,
                 one per dimension. Defaults to ``None``.
-            check (bool, optional): if ``True``, warns with a
-                :class:`FutureWarning` when ``input_dict`` misses a required
-                field. Starting with TensorDict 0.17, the default will change
-                to raising the ``TypeError`` that the constructor raises. Pass
-                ``False`` to build an instance without these fields; reading
-                one then raises ``AttributeError``. Defaults to ``True``.
+            check (bool, optional): if ``True``, checks that ``input_dict``
+                holds every required field. Pass ``False`` to build an instance
+                without these fields; reading one then raises
+                ``AttributeError``. Defaults to ``True``.
 
         Returns:
             A new instance of the class.
+
+        Raises:
+            TypeError: if ``check=True`` and ``input_dict`` misses required
+                fields (since TensorDict 0.17).
 
         Examples:
             >>> import torch
@@ -1444,7 +1432,7 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
             names=names,
         )
         if check:
-            _warn_missing_required(cls, td, "{}.from_dict()", "pass check=False")
+            _check_required(cls, td, ".from_dict()")
         return cls._wrap_td(td)
 
     # Override: a consolidated record of an instance over a lazy stack holds
@@ -1455,14 +1443,13 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
         """Rebuilds an instance from the record of :meth:`_reduce_get_metadata`.
 
         A record with a ``stack_dim`` rebuilds the members under ``"0"``,
-        ``"1"``, ... as a lazy stack and wraps it, with the warning of
-        :meth:`from_dict` for a missing field; any other record goes to
-        :meth:`from_dict`.
+        ``"1"``, ... as a lazy stack and wraps it; any other record goes to
+        :meth:`from_dict`, which then checks no field. The instance that was
+        saved can miss a required field, so neither route checks them.
         """
         if "stack_dim" not in kwargs:
-            return cls.from_dict(*args, **kwargs)
+            return _from_dict_as_given(cls, *args, **kwargs)
         td = LazyStackedTensorDict._from_dict_validated(*args, **kwargs)
-        _warn_missing_required(cls, td, "{}.from_dict()", "pass check=False")
         return cls._wrap_td(td)
 
     # Override: an instance over a lazy stack records the stack's metadata,

@@ -1492,6 +1492,18 @@ class _StackedPair(TypedTensorDict):
     y: Tensor
 
 
+class _PairFromDict(TypedTensorDict):
+    # its own from_dict(), without check or **kwargs (#2661)
+    x: Tensor
+    y: Tensor
+
+    @classmethod
+    def from_dict(cls, input_dict, *, batch_size=None, device=None, names=None):
+        return super().from_dict(
+            input_dict, batch_size=batch_size, device=device, names=names
+        )
+
+
 class TestFromTensordict:
     def _make_td(self):
         return TensorDict(
@@ -2497,6 +2509,42 @@ class TestFromTensordict:
         assert type(rebuilt) is _StackedState
         assert type(rebuilt._source) is TensorDict
         assert rebuilt.batch_size == torch.Size([2])
+
+    def test_from_dict_validated_calls_from_dict(self):
+        # #2661: a dense record is rebuilt through the class's from_dict, with
+        # the arguments of the record, and does not check for the required
+        # fields that the saved instance misses
+        calls = []
+
+        class Pair(TypedTensorDict):
+            x: Tensor
+            y: Tensor
+
+            @classmethod
+            def from_dict(cls, *args, **kwargs):
+                calls.append(sorted(kwargs))
+                return super().from_dict(*args, **kwargs)
+
+        rebuilt = Pair._from_dict_validated(
+            {"x": torch.zeros(2, 3)}, batch_size=[2], device=None, names=None
+        )
+        assert calls == [["batch_size", "device", "names"]]
+        assert type(rebuilt) is Pair
+        assert set(rebuilt.keys()) == {"x"}
+        # outside of a rebuild, from_dict checks
+        with pytest.raises(TypeError, match="missing required field"):
+            Pair.from_dict({"x": torch.zeros(2, 3)}, batch_size=[2])
+
+    @pytest.mark.parametrize("route", ["pickle", "save", "mmap", "twice"])
+    def test_load_from_dict_without_check(self, route, tmp_path):
+        # #2661: a saved instance of a class whose from_dict() takes no check
+        # loads, as it did before
+        pair = _PairFromDict(x=torch.zeros(2, 3), y=torch.ones(2), batch_size=[2])
+        td = TensorDict(m=pair, batch_size=[2]).consolidate()
+        result = self._consolidated_round_trip(td, route, tmp_path)["m"]
+        assert type(result) is _PairFromDict
+        torch.testing.assert_close(result["x"], pair["x"])
+        torch.testing.assert_close(result["y"], pair["y"])
 
 
 # ---------------------------------------------------------------------------

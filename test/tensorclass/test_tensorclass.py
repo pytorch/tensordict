@@ -7587,6 +7587,33 @@ class TestTensorClass:
         assert "nope" not in tc._tensordict.keys()
         assert key in tc._tensordict.keys()
 
+    @pytest.mark.parametrize("key", [5, (), None, [1], ("x", 5)])
+    def test_write_invalid_key(self, key):
+        # #2171: a key that is not a valid key raises the error of TensorDict,
+        # not the AttributeError of a key that is not a field
+        @tensorclass
+        class TC:
+            x: torch.Tensor
+
+        calls = [
+            lambda c: c.set_non_tensor(key, "v"),
+            lambda c: c.setdefault(key, torch.ones(3)),
+            lambda c: c.create_nested(key),
+            lambda c: c.rename_key_("x", key),
+            lambda c: c.rename_key_(key, "nope"),
+            lambda c: c.update(
+                TensorDict(nope=torch.ones(3), batch_size=[3]),
+                keys_to_update=[key, "nope"],
+            ),
+        ]
+        for call in calls:
+            tc = TC(x=torch.zeros(3), batch_size=[3])
+            with pytest.raises(Exception) as td_error:
+                call(tc._tensordict)
+            with pytest.raises(Exception) as tc_error:
+                call(tc)
+            assert tc_error.type is td_error.type
+
     @pytest.mark.parametrize("index", ["int", "slice", "ellipsis", "mask"])
     @pytest.mark.parametrize("nested", [False, True])
     def test_setitem_non_field_key(self, index, nested):
@@ -8522,6 +8549,144 @@ class TestTensorClass:
             warnings.simplefilter("error")
             tc.update_at_(source, slice(1, 3))
         assert tc.a.tolist() == [0.0, 1.0, 1.0, 0.0]
+
+    def test_update_at_lazy_stack_of_tensorclasses(self):
+        # #4040: a source with the shape of the index is written at the index
+        @tensorclass
+        class Point:
+            x: torch.Tensor
+
+        members = [Point(x=torch.tensor(float(i)), batch_size=[]) for i in range(3)]
+        xs = [member.x for member in members]
+        points = lazy_stack(members)
+        assert points.update_at_(points[[2, 0]], [0, 2]) is points
+        assert points.get("x").tolist() == [2.0, 1.0, 0.0]
+        source = Point(x=torch.tensor([5.0, 6.0]), batch_size=[2])
+        points.lock_()
+        points.update_at_(source, [0, 2])
+        assert points.get("x").tolist() == [5.0, 1.0, 6.0]
+        # in place: the members keep their tensors, which hold the new values
+        assert [td.get("x").data_ptr() for td in points.tensordicts] == [
+            x.data_ptr() for x in xs
+        ]
+        assert [x.item() for x in xs] == [5.0, 1.0, 6.0]
+
+    def test_mutable_default_per_instance(self):
+        # #3095: each instance gets its own copy of a tensor default, and its
+        # own parameter for an nn.Parameter default
+        class Model(TensorClass):
+            step: torch.Tensor = torch.tensor(0)
+            weight: torch.Tensor = torch.nn.Parameter(torch.zeros(2))
+            state: TensorDict = None
+
+        default_weight = Model.__dataclass_fields__["weight"].default
+        a, b = Model(), Model()
+        a.step.add_(1)
+        assert b.step == 0 and Model().step == 0
+        assert type(a.weight) is torch.nn.Parameter and a.weight.is_leaf
+        assert a.weight is not b.weight and a.weight is not default_weight
+        a.weight.sum().backward()
+        assert a.weight.grad is not None
+        assert b.weight.grad is None and default_weight.grad is None
+        assert Model.from_dict({}).step is not Model.from_dict({}).step
+
+    def test_mutable_default_per_instance_old_file(self, tmp_path):
+        # #3095: a file from before a NonTensorData subclass had a field gives
+        # each loaded instance its own copy of the tensor default
+        default = torch.zeros(1)
+
+        class Tagged(NonTensorData):
+            extra: torch.Tensor = default
+
+        Tagged(data="x").memmap(tmp_path)
+        # the file that holds the field
+        (tmp_path / "other.pickle").unlink()
+        first, second = Tagged.load_memmap(tmp_path), Tagged.load_memmap(tmp_path)
+        assert (first.extra == default).all()
+        assert first.extra is not default and first.extra is not second.extra
+
+    @pytest.mark.parametrize("kwargs", [{"auto_batch_size": True}, {"batch_dims": 1}])
+    def test_from_dict_inferred_batch_size_default(self, kwargs):
+        # #2079: the batch size comes from the entries of the dict, and a
+        # default that does not fit it raises, as in the constructor
+        class Counter(TensorClass):
+            x: torch.Tensor
+            step: torch.Tensor = torch.tensor(0)
+
+        with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+            Counter.from_dict({"x": torch.zeros(3, 4)}, **kwargs)
+        with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+            Counter(x=torch.zeros(3, 4), batch_size=[3])
+        given = {"x": torch.zeros(3, 4), "step": torch.zeros(3)}
+        assert Counter.from_dict(given, **kwargs).batch_size == (3,)
+
+    @pytest.mark.parametrize("method", ["update", "update_", "update_at_"])
+    def test_update_custom_from_dict_keeps_fields(self, method):
+        # #2079: the update methods keep the fields that a dict misses, also
+        # through a from_dict() of the class that calls super()
+        in_thread = []
+
+        class Point(TensorClass):
+            x: torch.Tensor
+            norm: torch.Tensor = None
+            y: torch.Tensor = torch.zeros(3)
+            s: str = "default"
+
+            @classmethod
+            def from_dict(cls, input_dict, *, auto_batch_size=None, batch_size=None):
+                # a from_dict() in another thread fills the defaults
+                thread = threading.Thread(
+                    target=lambda: in_thread.append(
+                        super(Point, Point).from_dict({}, batch_size=[3]).s
+                    )
+                )
+                thread.start()
+                thread.join()
+                input_dict = {**input_dict, "norm": input_dict["x"].abs()}
+                return super().from_dict(
+                    input_dict, auto_batch_size=auto_batch_size, batch_size=batch_size
+                )
+
+        tc = Point(
+            x=torch.zeros(3),
+            norm=torch.zeros(3),
+            y=torch.full((3,), 7.0),
+            s="mine",
+            batch_size=[3],
+        )
+        source = {"x": torch.full((3,), -2.0)}
+        if method == "update_at_":
+            tc.update_at_(source, slice(None))
+        else:
+            getattr(tc, method)(source)
+        assert tc.x.tolist() == [-2.0] * 3
+        # the field that the override computes is written
+        assert tc.norm.tolist() == [2.0] * 3
+        assert tc.y.tolist() == [7.0] * 3
+        assert tc.s == "mine"
+        assert in_thread == ["default"]
+        built = Point.from_dict(source, batch_size=[3])
+        assert built.y.tolist() == [0.0] * 3 and built.s == "default"
+
+    def test_update__none_keys_to_update(self):
+        # #2179: with keys_to_update, a None for a tensor field raises when
+        # the dict holds nothing else, and leaves the field when it holds
+        # other entries, as without keys_to_update
+        @tensorclass
+        class TC:
+            x: torch.Tensor
+            y: torch.Tensor = None
+
+        tc = TC(x=torch.zeros(3), y=torch.ones(3), batch_size=[3])
+        for keys_to_update in (None, ["y"]):
+            with pytest.raises(TypeError):
+                tc.update_({"y": None}, keys_to_update=keys_to_update)
+            tc.update_({"x": torch.ones(3), "y": None}, keys_to_update=keys_to_update)
+            assert tc.y.tolist() == [1.0] * 3
+        # an entry that keys_to_update leaves out is not written
+        tc = TC(x=torch.zeros(3), batch_size=[3])
+        tc.update_({"y": None}, keys_to_update=["x"])
+        assert tc.y is None
 
     @pytest.mark.parametrize("source_type", ["tensorclass", "dict"])
     def test_update__keys_to_update(self, source_type):
