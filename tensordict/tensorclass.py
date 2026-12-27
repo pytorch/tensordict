@@ -6326,8 +6326,8 @@ def _get_at_whole_value(self, key, index):
     # _UNSET to keep the value indexed. Only for a top-level field stored in
     # the dense tensordict as an entry of type NonTensorData or MetaData (a
     # NonTensorStack gives a list) that holds a value of a type in
-    # _WHOLE_VALUE_TYPES, read with an int, a slice, a tuple of these or a
-    # list of ints, each int within the batch (#3955). The value comes from the entry, not from
+    # _WHOLE_VALUE_TYPES, read with an int, a slice, None, Ellipsis, a tuple
+    # of these or a list of ints, each int within the batch (#3955). The value comes from the entry, not from
     # getattr: an entry of the instance __dict__ can shadow the field, and
     # obj[index] does not copy it. No compile check here, so that compiled
     # code gives the eager result.
@@ -6355,8 +6355,6 @@ def _get_at_whole_value(self, key, index):
     if entry._tensordict.batch_size[: len(batch_size)] != batch_size:
         return _UNSET
     if type(index) is list:
-        if not index:
-            return _UNSET
         n = batch_size[0]
         for i in index:
             if type(i) is not int or not -n <= i < n:
@@ -6364,9 +6362,13 @@ def _get_at_whole_value(self, key, index):
         return value
     if type(index) is not tuple:
         index = (index,)
-    if not index or len(index) > len(batch_size):
+    if not index:
         # obj[()] raises
         return _UNSET
+    if len(index) > len(batch_size):
+        return _get_at_whole_value(
+            self, key, _index_without_none(index, len(batch_size))
+        )
     for i, n in zip(index, batch_size):
         if type(i) is int:
             if not -n <= i < n:
@@ -6378,9 +6380,27 @@ def _get_at_whole_value(self, key, index):
                 and (i.step is None or (type(i.step) is int and i.step > 0))
             ):
                 return _UNSET
+        elif i is None or i is Ellipsis:
+            return _get_at_whole_value(
+                self, key, _index_without_none(index, len(batch_size))
+            )
         else:
             return _UNSET
     return value
+
+
+def _index_without_none(index, ndim):
+    # The tuple index with None dropped and Ellipsis spelled out as slices,
+    # which read the same batch dims (#3918), or () where obj[index] raises:
+    # for two Ellipsis, or more items than batch dims.
+    items = [i for i in index if i is not None]
+    dots = [k for k, i in enumerate(items) if i is Ellipsis]
+    if len(dots) > 1 or len(items) - len(dots) > ndim:
+        return ()
+    if dots:
+        k = dots[0]
+        items[k : k + 1] = [slice(None)] * (ndim - len(items) + 1)
+    return tuple(items) or (slice(None),)
 
 
 def _data(self):

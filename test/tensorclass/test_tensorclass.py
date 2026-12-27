@@ -8270,6 +8270,56 @@ class TestTensorClass:
         assert data.get_at("s", 1) == 1
         assert (data.get_at("s", [0, 2]) == arr[[0, 2]]).all()
 
+    @pytest.mark.parametrize(
+        "index",
+        [
+            [],
+            None,
+            Ellipsis,
+            (None,),
+            (None, Ellipsis),
+            (Ellipsis, 1),
+            (1, Ellipsis),
+            (0, None),
+            (None, -1, None, slice(1, 3)),
+            (Ellipsis, None, 1, 2),
+            (1, Ellipsis, 2),
+        ],
+    )
+    def test_tensorclass_get_at_non_tensor_none_ellipsis(self, index):
+        # #3918: an empty list, None and Ellipsis give the whole value of a
+        # non-tensor field, as obj[index].field does; a dict field whose keys
+        # are None and Ellipsis too
+        @tensorclass(nocast=True)
+        class Data:
+            x: torch.Tensor
+            s: Any = None
+
+        values = ["abcd", b"abcd", (1, 2, 3, 4), 5, 1.5, True]
+        values += [{None: "a", Ellipsis: "b", 0: "c"}]
+        values += [NonTensorData("abcd", batch_size=[3, 4])]
+        for value in values:
+            data = Data(x=torch.zeros(3, 4), s=value, batch_size=[3, 4])
+            result = data.get_at("s", index)
+            assert result is data.s
+            assert result == data[index].s
+
+    @pytest.mark.parametrize(
+        "index",
+        [(Ellipsis, Ellipsis), (0, 1, 2), (None, 0, 1, 2), (None, 3), (Ellipsis, 4)],
+    )
+    def test_tensorclass_get_at_non_tensor_none_ellipsis_errors(self, index):
+        # #3918: indices with None or Ellipsis that obj[index] rejects keep
+        # main's error
+        @tensorclass(nocast=True)
+        class Data:
+            x: torch.Tensor
+            s: Any = None
+
+        data = Data(x=torch.zeros(3, 4), s="abcd", batch_size=[3, 4])
+        with pytest.raises(TypeError, match="string indices"):
+            data.get_at("s", index)
+
     def test_tensorclass_set_at_(self):
         @tensorclass
         class MyDataNest:
