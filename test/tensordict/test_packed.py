@@ -3468,19 +3468,18 @@ class TestKeys:
     @pytest.mark.parametrize("lazy", [False, True])
     @pytest.mark.parametrize("flip", [False, True])
     def test_key_and_a_key_below_it(self, lazy, flip):
-        # The first key selects the whole entry, as in update_ without an entry
+        # Only the key below is written, as in update_ without an entry
         batch = _batch(_samples("nested"))
         want, value = _flat(batch.clone()), batch.apply(lambda x: x.flip(-1))
-        td = lazy_stack(list(batch.unbind(0))) if lazy else batch
+        start = lazy_stack(list(batch.unbind(0))) if lazy else batch
         for keys in (
             ["system", ("system", "inner", "atoms", "rows", "pos")],
             [("system", "inner"), ("system", "inner", "bonds")],
         ):
-            td = td.clone()
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", FutureWarning)  # until 0.17
-                td.update_(value, keys_to_update=keys[::-1] if flip else keys)
-            new = {k: x for k, x in _flat(value).items() if k[0] == "system"}
+            td = start.clone()
+            td.update_(value, keys_to_update=keys[::-1] if flip else keys)
+            below = keys[1]
+            new = {k: x for k, x in _flat(value).items() if k[: len(below)] == below}
             _assert_flat(_flat(_dense(td)), [{**want, **new}])
 
     @pytest.mark.parametrize("form", ["dense", "lazy", "view"])

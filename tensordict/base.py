@@ -9497,9 +9497,11 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 return self
             keys_to_update = [_unravel_key_to_tuple(key) for key in keys_to_update]
             if _PACKED is not None and _holds_packed(input_dict_or_td):
-                input_dict_or_td = _packed_to_update(
-                    self, input_dict_or_td, keys_to_update
-                )
+                # only the keys that _update_ writes: see _narrow_update_keys
+                keys = keys_to_update
+                if len(keys) > 1:
+                    keys = _narrow_update_keys(input_dict_or_td, keys)
+                input_dict_or_td = _packed_to_update(self, input_dict_or_td, keys)
         try:
             result = self._update_(
                 input_dict_or_td,
@@ -10069,12 +10071,12 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             ]
         idx = _entry_index(idx)
         if _PACKED is not None:
+            # only the keys that _update_at_ writes: see _narrow_update_keys
+            keys = keys_to_update
+            if keys is not None and len(keys) > 1:
+                keys = _narrow_update_keys(input_dict_or_td, keys)
             input_dict_or_td = _check_packed_write(
-                self,
-                input_dict_or_td,
-                idx,
-                keys_to_update=keys_to_update,
-                own_keys=True,
+                self, input_dict_or_td, idx, keys_to_update=keys, own_keys=True
             )
         return self._update_at_(
             input_dict_or_td,

@@ -6021,12 +6021,14 @@ class LazyStackedTensorDict(TensorDictBase):
                 and _reorders_members(inner.tensordicts, self.tensordicts)
             ):
                 input_dict_or_td = inner
-        if _td_base._PACKED is not None and _td_base._holds_packed(
-            self, keys_to_update
-        ):
+        keys = keys_to_update
+        if _td_base._PACKED is not None and keys is not None and len(keys) > 1:
+            # only the keys that the members write: see _narrow_update_keys
+            keys = _td_base._narrow_update_keys(input_dict_or_td, keys)
+        if _td_base._PACKED is not None and _td_base._holds_packed(self, keys):
             # before a member is written, and also for a value without such an entry
             _td_base._PACKED._check_write(
-                self, input_dict_or_td, keys_to_update=keys_to_update, broadcasts=True
+                self, input_dict_or_td, keys_to_update=keys, broadcasts=True
             )
         reorders = isinstance(
             input_dict_or_td, LazyStackedTensorDict
