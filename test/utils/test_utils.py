@@ -1339,13 +1339,8 @@ _WARNING_PASS_THROUGH = frozenset(
 # and cheap to print, by "path:function" of the call site and the part's text.
 _WARNING_EXEMPT = {
     # constants, key and field names, and string templates
-    "tensordict/_contextlib.py:_warn_kept_in_place": {"result"},
     "tensordict/tensorclass.py:_set": {"type(self)._set_dict_warn_msg"},
     "tensordict/base.py:_warn_update_skipped": {"skipped"},
-    "tensordict/_base/convert.py:_warn_structseq_keys": {
-        "range(len(obj))",
-        "obj_type.__match_args__",
-    },
     "tensordict/nn/cudagraphs.py:_warn_if_interaction_type_changed": {
         "self._graph_interaction_types",
         "self._interaction_types()",
@@ -1362,13 +1357,11 @@ _WARNING_EXEMPT = {
         "value.dtype",
     },
     "tensordict/base.py:_warn_names_length": {"batch_dims"},
-    "tensordict/utils.py:_warn_batch_dims_ignored": {"batch_dims"},
     "tensordict/base.py:_warn_tuple_dtype": {
         "torch.as_tensor(array).dtype",
         "torch.get_default_dtype()",
         "{torch.float16: torch.complex32, torch.float32: torch.complex64}.get(new)",
     },
-    "tensordict/base.py:_warn_unsupported_operand": {"result"},
     "tensordict/tensorclass.py:_warn_if_int_wraps": {"ctypes.c_longlong(val).value"},
     "tensordict/tensorclass.py:_update_shared_nontensor": {
         "len(nontensor)",
@@ -1556,13 +1549,6 @@ def test_warning_once_per_call_site(case):
     )
 
 
-def _from_list_batch_sizes():
-    td = TensorDict(a=torch.zeros(3))
-    return (lambda size: TensorDict.from_list([td, td], batch_size=[2, size])), range(
-        1, 21
-    )
-
-
 def _empty_names_batch_sizes():
     td = TensorDict()
     return (lambda size: td.empty(batch_size=[size, 2], names=["a", "a"])), range(1, 21)
@@ -1571,7 +1557,6 @@ def _empty_names_batch_sizes():
 @pytest.mark.parametrize(
     "case",
     [
-        pytest.param(_from_list_batch_sizes, id="from_list-tensor-collections"),
         pytest.param(_empty_names_batch_sizes, id="empty-names"),
     ],
 )

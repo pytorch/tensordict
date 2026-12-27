@@ -3897,6 +3897,21 @@ def test_from_any_batch_size(tmpdir, batch_dims):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("batch_dims", [False, 0.0, True])
+def test_from_any_batch_dims_not_int(tmpdir, batch_dims):
+    # #2979: batch_dims alone turns auto_batch_size on and applies as given,
+    # where auto_batch_size=True ignores a batch_dims that is not an int
+    filename = Path(tmpdir) / "file.h5"
+    with h5py.File(filename, "w") as f:
+        f["a"] = np.zeros((3, 4))
+    with h5py.File(filename, "r") as f:
+        td = TensorDict.from_any(f, batch_dims=batch_dims)
+        assert td.batch_size == torch.Size([3, 4][: int(batch_dims)])
+        td = TensorDict.from_any(f, auto_batch_size=True, batch_dims=batch_dims)
+        assert td.batch_size == (3, 4)
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_kwargs_passthrough_nested(tmpdir):
     # create_dataset kwargs must reach the leaves of nested tensordicts too
     # https://github.com/pytorch/tensordict/issues/1758

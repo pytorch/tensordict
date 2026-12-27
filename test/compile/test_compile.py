@@ -10,6 +10,7 @@ import gc
 import importlib.util
 import inspect
 import io
+import operator
 import pickle
 import platform
 import re
@@ -3334,19 +3335,19 @@ class TestTD:
         assert result.batch_size == expected.batch_size == (2,)
         assert_close(result, expected)
 
-    def test_compare_unsupported_operand_future_warning(self, mode):
-        # eager mode warns on these calls (#2979); compiled code skips the warning
+    def test_compare_unsupported_operand(self, mode):
+        # an operand that is not a tensor or a number raises in eager mode and
+        # in compiled code (#2979)
         def compare(x):
             td = TensorDict(a=x)
-            return td ^ "x", td < None, x + 1
+            return td < None, x + 1
 
         x = torch.ones(3, dtype=torch.bool)
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            expected = compare(x)
-        compare_c = torch.compile(compare, fullgraph=True, mode=mode)
-        result = compare_c(x)
-        assert result[:2] == expected[:2] == (True, False)
-        torch.testing.assert_close(result[2], expected[2])
+        with pytest.raises(TypeError):
+            compare(x)
+        compare_c = torch.compile(compare, mode=mode)
+        with pytest.raises(TypeError):
+            compare_c(x)
 
     @pytest.mark.parametrize("lazy", [False, True])
     def test_detach_no_grad(self, lazy, mode):
@@ -3362,6 +3363,31 @@ class TestTD:
         detach_c = torch.compile(detach_, fullgraph=True, mode=mode)
         assert detach_c(td) is td
         assert_close(td, expected)
+
+    @pytest.mark.parametrize("fullgraph", [False, True])
+    @pytest.mark.parametrize("reflected", [False, True])
+    @pytest.mark.parametrize("op", ["lt", "le", "gt", "ge", "or_", "xor"])
+    @pytest.mark.parametrize("tc", [False, True])
+    def test_compare_unsupported_operand_ops(self, tc, op, reflected, fullgraph, mode):
+        # #2979: every operator that has no result for an operand that is not
+        # a tensor or a number raises in compiled code, as in eager mode
+        op = getattr(operator, op)
+
+        def compare(td):
+            return op(None, td) if reflected else op(td, None)
+
+        x = torch.ones(3, dtype=torch.bool)
+        td = (
+            MyClass(a=None, b=x, batch_size=[3])
+            if tc
+            else TensorDict(a=x, batch_size=[3])
+        )
+        with pytest.raises(TypeError):
+            compare(td)
+        compare_c = torch.compile(compare, fullgraph=fullgraph, mode=mode)
+        # with fullgraph=True, Dynamo reports the TypeError as unsupported
+        with pytest.raises(torch._dynamo.exc.Unsupported if fullgraph else TypeError):
+            compare_c(td)
 
     @pytest.mark.parametrize("after_empty", ["tensor", "nested"])
     def test_tree_map_empty_nested_first(self, after_empty, mode):

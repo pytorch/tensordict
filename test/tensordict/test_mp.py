@@ -70,10 +70,6 @@ pytestmark = [
         "ignore:No PYTORCH_KERNEL_CACHE_PATH or HOME environment variable set"
     ),
     pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning"),
-    # map and map_iter without a generator, until TensorDict 0.17 (#2954)
-    pytest.mark.filterwarnings(
-        r"ignore:map(_iter)?\(\) got no generator:FutureWarning"
-    ),
 ]
 
 mp_ctx = "spawn"
@@ -640,9 +636,9 @@ class TestMap:
         return td
 
     @pytest.mark.parametrize("method", ["map", "map_iter"])
-    def test_map_seed_default_warns(self, method):
-        # #2954: without a generator, every call seeds the workers alike. From
-        # 0.17 the base seed comes from the global RNG, so only that call warns.
+    def test_map_seed_default(self, method):
+        # #2954: without a generator, the base seed comes from the global RNG,
+        # which advances by one draw, and no call warns.
         gc.collect()
         td = TensorDict(a=torch.arange(4), batch_size=[4])
 
@@ -658,12 +654,14 @@ class TestMap:
                 out = torch.cat(list(out))
             assert (out["a"] == td["a"]).all()
 
-        with pytest.warns(FutureWarning, match="TensorDict 0.17") as record:
-            run()
-        (seed_warning,) = [w for w in record if "got no generator" in str(w.message)]
-        assert seed_warning.filename == __file__
         with warnings.catch_warnings(record=True) as record:
             warnings.simplefilter("always")
+            state = torch.get_rng_state()
+            run()
+            after = torch.get_rng_state()
+            torch.set_rng_state(state)
+            torch.empty((), dtype=torch.int64).random_()
+            assert torch.equal(torch.get_rng_state(), after)
             run(generator=torch.default_generator)
             run(generator=torch.Generator())
             with mp.get_context(mp_ctx).Pool(1) as pool:
