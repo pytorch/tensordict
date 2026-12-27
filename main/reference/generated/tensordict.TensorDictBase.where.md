@@ -40,10 +40,9 @@ when the result is written into `out`. If `True`, a lazy
 stack `out` gets as many members as the result. When
 `other` is not a tensordict, or `self` is a lazy stack, an
 `out` whose batch size is a prefix of the result's
-(`[]` for `[2]`) keeps it, with a [`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning):
-starting with TensorDict 0.17, the default will change to
-giving `out` the batch size of the result, as
-[`update()`](tensordict.TensorDictBase.update.html#tensordict.TensorDictBase.update) does. Defaults to `False`.
+(`[]` for `[2]`) gets the batch size of the result, as
+with [`update()`](tensordict.TensorDictBase.update.html#tensordict.TensorDictBase.update), since TensorDict 0.17. Defaults to
+`False`.
 
 Examples
 

@@ -44,14 +44,13 @@ these keys are written, without the cost of
 `td.update(other.select(*keys_to_update))`. Defaults to
 `None`, which writes every entry. A deeper key such as
 `("nested", "b")` under an entry that the tensordict lacks
-writes that entry whole, with all of `other["nested"]`, and
-warns with a [`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning) where it holds other
-entries: starting with TensorDict 0.17, the default will change
-to writing only the listed keys, as `select` does and as an
-update into an existing `"nested"` does. List `"nested"`
-alone to keep the current result, or pass
-`other.select(*keys_to_update)` to get the new one now
-([#3360](https://github.com/pytorch/tensordict/issues/3360)).
+writes only the listed keys of `other["nested"]`, as
+`select` does (since TensorDict 0.17), except that a leaf
+with a key listed under it is written too. From an h5 or zarr
+file, or a store, the written entry is then a
+[`TensorDict`](tensordict.TensorDict.html#tensordict.TensorDict) in memory with the listed entries, unless
+every leaf of the entry is listed. List `"nested"` alone to
+write all of it.
 - **is_leaf** (*Callable**[**[*[*type*](https://docs.python.org/3/builtins/functions.html#type)*]**,*[*bool*](https://docs.python.org/3/builtins/functions.html#bool)*]**,**optional*) - tells which types of
 values are written whole. The other values are merged key by
 key. Defaults to `None`, which is
@@ -63,9 +62,8 @@ A lazy stack is then refilled with copies of the tensordicts of
 the input. It needs `keys_to_update=None` and
 `inplace=False`, and the keys of the tensordict must all be in
 the input. A batch size that is a prefix of the input's (`[]`
-for an input of batch size `[2]`) is kept, with a
-[`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning): starting with TensorDict 0.17, the
-default will change to replacing it as well. A batch size whose
+for an input of batch size `[2]`) is replaced as well, since
+TensorDict 0.17. A batch size whose
 leading dims are those of the input (`[2, 3]` for `[2]`) is
 kept. Defaults to `False`.
 - ****kwargs** - entries to write at the top level, by key.

@@ -21,10 +21,8 @@ test that a key is a leaf, call `is_leaf(td.entry_class(key))`,
 with [`default_is_leaf()`](tensordict.default_is_leaf.html#tensordict.default_is_leaf) as the default
 `is_leaf`. A nested key is never in a view built with
 `include_nested=False`: `("nested", "b") in td.keys()` is
-`False`. On a [`LazyStackedTensorDict`](tensordict.LazyStackedTensorDict.html#tensordict.LazyStackedTensorDict), a
-[`TensorDictStore`](tensordict.store.TensorDictStore.html#tensordict.store.TensorDictStore) and a
-[`LazyStackedTensorDictStore`](tensordict.store.LazyStackedTensorDictStore.html#tensordict.store.LazyStackedTensorDictStore), it is still
-`True`, with a `FutureWarning`, until TensorDict 0.17.
+`False`, on a [`LazyStackedTensorDict`](tensordict.LazyStackedTensorDict.html#tensordict.LazyStackedTensorDict) and a
+store too since TensorDict 0.17.
 
 Parameters:
 

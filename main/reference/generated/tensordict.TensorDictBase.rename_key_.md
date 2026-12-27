@@ -5,9 +5,8 @@ TensorDictBase.rename_key_(*old_key: [NestedKey](tensordict.NestedKey.html#tenso
 Renames an entry of the tensordict in place and returns the tensordict.
 
 The value is not copied. A locked tensordict raises `RuntimeError`
-(see [`lock_()`](tensordict.TensorDictBase.lock_.html#tensordict.TensorDictBase.lock_)). Until TensorDict 0.17, a locked
-[`PersistentTensorDict`](tensordict.PersistentTensorDict.html#tensordict.PersistentTensorDict) or store renames the key and
-warns instead.
+(see [`lock_()`](tensordict.TensorDictBase.lock_.html#tensordict.TensorDictBase.lock_)), a [`PersistentTensorDict`](tensordict.PersistentTensorDict.html#tensordict.PersistentTensorDict)
+and a store too since TensorDict 0.17.
 
 Parameters:
 

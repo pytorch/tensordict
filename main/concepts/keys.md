@@ -129,12 +129,10 @@ True
 False
 ```
 
-On a [`LazyStackedTensorDict`](../reference/generated/tensordict.LazyStackedTensorDict.html#tensordict.LazyStackedTensorDict), a
+This holds for a [`LazyStackedTensorDict`](../reference/generated/tensordict.LazyStackedTensorDict.html#tensordict.LazyStackedTensorDict), a
 [`TensorDictStore`](../reference/generated/tensordict.store.TensorDictStore.html#tensordict.store.TensorDictStore) and a
-[`LazyStackedTensorDictStore`](../reference/generated/tensordict.store.LazyStackedTensorDictStore.html#tensordict.store.LazyStackedTensorDictStore),
-`("arm", "pos") in td.keys()` is `True` and emits a `FutureWarning`. This
-result is deprecated and will be removed in TensorDict 0.17: from then on, the
-check returns `False`.
+[`LazyStackedTensorDictStore`](../reference/generated/tensordict.store.LazyStackedTensorDictStore.html#tensordict.store.LazyStackedTensorDictStore) too, since TensorDict
+0.17.
 
 On a [`TensorDict`](../reference/generated/tensordict.TensorDict.html#tensordict.TensorDict), and on most other types,
 `key in td.keys(include_nested=True, leaves_only=True)` checks that the key
@@ -196,10 +194,8 @@ the key does not exist, it is added.
 - `td.set(key, value, inplace=True)` copies `value` into the existing
 tensor if the key exists. If the key does not exist, it is added.
 - `td.set_(key, value)` copies `value` into the existing tensor. If the key
-does not exist, it raises a `KeyError`. For a nested key such as
-`("a", "b")` where `"a"` does not exist, a tensordict, a lazy stack and a
-tensorclass create `"a"` and emit a `FutureWarning`: starting with
-TensorDict 0.17, the default will change to raising the `KeyError`.
+does not exist, it raises a `KeyError`, also for a nested key such as
+`("a", "b")` where `"a"` does not exist.
 
 For example:
 

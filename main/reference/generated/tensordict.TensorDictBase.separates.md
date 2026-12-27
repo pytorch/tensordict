@@ -20,10 +20,9 @@ Keyword Arguments:
 and the result holds `default` under it, as
 [`split_keys()`](tensordict.TensorDictBase.split_keys.html#tensordict.TensorDictBase.split_keys) does. A `default` of `None` gives a
 `None` entry. A `default` that does not fit the batch size
-(for example `0` with a batch size of `[3]`) also gives a
-`None` entry, with a `FutureWarning`: starting with
-TensorDict 0.17, the default will change to raising the error
-of [`split_keys()`](tensordict.TensorDictBase.split_keys.html#tensordict.TensorDictBase.split_keys).
+(for example `0` with a batch size of `[3]`) raises the
+error of [`split_keys()`](tensordict.TensorDictBase.split_keys.html#tensordict.TensorDictBase.split_keys), since TensorDict 0.17, and the
+tensordict keeps its entries.
 - **strict** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, a missing key raises a
 `KeyError`. If `False`, the result holds `default` under
 it, or a `None` entry if no `default` is given. Defaults to
