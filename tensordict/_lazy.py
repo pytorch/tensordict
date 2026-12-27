@@ -3193,7 +3193,10 @@ class LazyStackedTensorDict(TensorDictBase):
             batch_size=constituent_batch_size,
         )
 
-    def _set_at_str(self, key, value, index, *, validated, non_blocking: bool):
+    def _set_at_str(
+        self, key, value, index, *, validated, non_blocking: bool, index_read=False
+    ):
+        # index_read is unused: each member reads its part of the index
         if not self._is_vmapped and self._ellipsis_covers_entry_dims(key, index):
             # torch reads the index on the entry, where the Ellipsis also
             # covers the dims after the batch dims: write through the stacked

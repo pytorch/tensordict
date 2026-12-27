@@ -1403,6 +1403,45 @@ class TestNonTensorData:
         assert td[2]["n", "s"] == "v"
         assert (td.get(("n", "x"))[:2] == torch.as_tensor(value)).all()
 
+    @pytest.mark.parametrize("nested", ["tensorclass", "tensordict", "lazy"])
+    @pytest.mark.parametrize(
+        "index",
+        [0, slice(0, 2), torch.tensor([True, False, True]), (None, 1), ...],
+        ids=["int", "slice", "mask", "none", "ellipsis"],
+    )
+    def test_setitem_number_into_nested_non_tensor(self, index, nested):
+        # #4277: td[index] = number writes into the nested collections of a
+        # TensorDict directly, with the result of nested[index] = number
+        @tensorclass
+        class Named:
+            x: torch.Tensor
+            s: str
+
+        if nested == "tensorclass":
+            inner = Named(x=torch.zeros(3, 2), s="v", batch_size=[3])
+        elif nested == "lazy":
+            inner = lazy_stack(
+                [TensorDict(x=torch.zeros(2), s=NonTensorData("v")) for _ in range(3)]
+            )
+        else:
+            inner = TensorDict(
+                x=torch.zeros(3, 2),
+                s=NonTensorData("v", batch_size=[3]),
+                t=NonTensorStack("a", "b", "c"),
+                batch_size=[3],
+            )
+        td = TensorDict(a=torch.zeros(3), n=inner, batch_size=[3])
+        expected = torch.zeros(3, 2)
+        expected[index] = 1.5
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            td[index] = 1.5
+        assert (td.get(("n", "x")) == expected).all()
+        assert (td["a"] == expected[:, 0]).all()
+        assert td[0]["n", "s"] == "v"
+        if nested == "tensordict":
+            assert td.get(("n", "t")).tolist() == ["a", "b", "c"]
+
     def test_set_at_non_tensor_stack_data(self):
         # The members of a NonTensorStack are NonTensorData: set_at_ writes
         # the value into the first one, which holds it as it is

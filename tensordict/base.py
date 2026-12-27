@@ -3458,7 +3458,9 @@ def _set_at_each_key(td: TensorDictBase, value: Any, index: IndexType) -> None:
     for key in td.keys():
         if skip_non_tensor and _is_non_tensor(td.entry_class(key)):
             continue
-        td._set_at_str(key, value, index, validated=False, non_blocking=False)
+        td._set_at_str(
+            key, value, index, validated=False, non_blocking=False, index_read=True
+        )
 
 
 def _empty_misfit(

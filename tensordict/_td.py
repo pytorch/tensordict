@@ -75,6 +75,7 @@ from tensordict.base import (
     _SCALAR_TYPES,
     _select_entry,
     _SELF_NESTING_ERROR,
+    _set_at_each_key,
     _set_subtensordict_type,
     _set_tensordict_type,
     _SetMissingEntryError,
@@ -2009,7 +2010,9 @@ class TensorDict(TensorDictBase):
         "to see how to properly pre-allocate memory in shared contexts."
     )
 
-    def _set_at_str(self, key, value, idx, *, validated, non_blocking: bool):
+    def _set_at_str(
+        self, key, value, idx, *, validated, non_blocking: bool, index_read=False
+    ):
         tensor_in = self._get_str(key, NO_DEFAULT)
         converted = False
         if not validated:
@@ -2019,16 +2022,30 @@ class TensorDict(TensorDictBase):
                 and not is_non_tensor(tensor_in)
             ):
                 # each entry of the nested tensordict casts the scalar
+                if not is_compiling() and index_read:
+                    # perf: td[index] = value has read the index, which
+                    # tensor_in[idx] = value reads again. Compiled code reads
+                    # it again and skips index_read, which would add guards.
+                    nested = (
+                        tensor_in._tensordict
+                        if is_tensorclass(tensor_in)
+                        else tensor_in
+                    )
+                    if type(nested)._set_at_each_key_skips_non_tensor:
+                        _set_at_each_key(nested, value, idx)
+                        return self
                 tensor_in[idx] = value
                 return self
             original = value
             if (
+                # perf: the entry first, a tensor for most writes
+                type(tensor_in) is not Tensor
+                and getattr(type(tensor_in), "_is_non_tensor", False)
                 # the numbers that the cast below holds: others still raise
-                (
+                and (
                     isinstance(value, float)
                     or (isinstance(value, int) and -(2**63) <= value < 2**63)
                 )
-                and getattr(type(tensor_in), "_is_non_tensor", False)
                 # shared and memmap containers refuse the write below
                 and not (self._is_shared or self._is_memmap)
             ):

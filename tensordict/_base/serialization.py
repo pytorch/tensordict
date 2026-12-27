@@ -790,13 +790,16 @@ class _Serialization:
                     # Compiled code can't load them and would add an empty
                     # tensordict, so it leaves the entry out, as 0.16 did.
                     not is_compiling()
-                    and not any("." in key for key in sd_keys)
+                    # perf: skip the any() below, False when "" is the only
+                    # level, as for a tensordict without nested entries
+                    and (len(_metadata) > 1 or "" not in _metadata)
                     and any(
                         level
                         and isinstance(level_metadata, dict)
                         and "_non_tensor_stack" in level_metadata
                         for level, level_metadata in _metadata.items()
                     )
+                    and not any("." in key for key in sd_keys)
                 )
             else:
                 from_flatten = False
