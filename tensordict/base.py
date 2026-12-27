@@ -9375,8 +9375,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                         if (
                             inplace
                             and value_is_lazy_stack
-                            and _FILES_OPENED
+                            # is_compiling() first: compiled code never reads the flag
                             and not is_compiling()
+                            and _FILES_OPENED
                             and not self._reads_return_copies
                             and _update_held_files(
                                 target,
