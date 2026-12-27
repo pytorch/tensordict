@@ -2199,22 +2199,20 @@ class TestTensorDicts(TestTensorDictsBase):
 
     @pytest.mark.parametrize("name", ["var", "std"])
     @pytest.mark.parametrize("flag", [False, True])
-    def test_var_std_positional_bool_warns(self, td_name, device, name, flag):
-        # #3720: torch reads a bool after dim as unbiased, and tensordict as
-        # keepdim. The call warns once, at the caller's line, and keeps today's
-        # result until 0.17.
+    def test_var_std_positional_bool_is_unbiased(self, td_name, device, name, flag):
+        # #3720: torch.var and torch.std read a bool after dim as unbiased, as
+        # torch does, since TensorDict 0.17
         td = getattr(self, td_name)(device).float()
         func = getattr(torch, name)
-        with warnings.catch_warnings(record=True) as record:
-            warnings.simplefilter("always")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
             out = func(td, 0, flag)
-        assert len(record) == 1
-        assert record[0].category is FutureWarning
-        assert "Starting with TensorDict 0.17" in str(record[0].message)
-        assert record[0].filename == __file__
-        assert (out == getattr(td, name)(0, keepdim=flag)).all()
-        with pytest.warns(FutureWarning, match="read a bool passed by position"):
-            func(td, 0, flag)
+            out_all = func(td, flag)
+        assert (out == getattr(td, name)(0, correction=int(flag))).all()
+        assert (out_all == getattr(td, name)(correction=int(flag))).all()
+        for key, value in td.items(True, True):
+            if not isinstance(value, UnbatchedTensor):
+                torch.testing.assert_close(out[key], func(value, 0, flag))
 
     @pytest.mark.parametrize("name", ["var", "std"])
     def test_var_std_without_positional_bool_silent(self, td_name, device, name):

@@ -494,8 +494,8 @@ def test_lazy_get_padded_mixed_dtypes_compiles():
 @pytest.mark.parametrize("name", ["var", "std"])
 @pytest.mark.parametrize("flag", [False, True])
 def test_var_std_positional_bool_compiles(name, flag):
-    # #3720: the FutureWarning for a positional bool is skipped under compile,
-    # so the call keeps compiling without a graph break and keeps its result
+    # #3720: a positional bool is unbiased, as torch reads it, also under
+    # compile, without a graph break
     td = TensorDict(
         a=torch.randn(3, 4),
         b=TensorDict(c=torch.randn(3, 2), batch_size=[3]),
@@ -505,7 +505,7 @@ def test_var_std_positional_bool_compiles(name, flag):
     out = torch.compile(lambda td: func(td, 0, flag), fullgraph=True, backend="eager")(
         td
     )
-    expected = getattr(td, name)(0, keepdim=flag)
+    expected = getattr(td, name)(0, correction=int(flag))
     for key, value in expected.items(True, True):
         torch.testing.assert_close(out.get(key), value)
 

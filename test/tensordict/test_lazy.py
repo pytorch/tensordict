@@ -5227,26 +5227,23 @@ class TestLazyStackedTensorDict:
         with pytest.raises(RuntimeError, match="batch dimension mismatch"):
             stack.to_tensordict()
 
-    def test_to_tensordict_negative_stack_dim_warns(self):
-        # #3509
+    def test_to_tensordict_negative_stack_dim_nested_raises(self):
+        # #3509: from_dict keeps a stack dim below the batch dims, which
+        # raises an IndexError when the members are stacked, since TensorDict
+        # 0.17 (#2148)
         stack = LazyStackedTensorDict.from_dict(
             [{"sub": {"b": torch.full((3, 4, 5), float(i))}} for i in range(2)],
             batch_size=[3],
             stack_dim=-4,
         )
         assert stack.stack_dim == -4
-        with pytest.warns(FutureWarning, match="TensorDict 0.17"):
-            dense = stack.to_tensordict()
-        assert type(dense) is TensorDict
-        assert dense.batch_size == torch.Size([2, 3])
-        assert dense["sub"].batch_size == torch.Size([2, 3])
-        assert dense["sub", "b"].shape == torch.Size([2, 3, 4, 5])
-        assert (dense["sub", "b"][1] == 1).all()
-        assert (dense["sub", "b"][0] == 0).all()
+        with pytest.raises(IndexError, match="Dimension out of range"):
+            stack.to_tensordict()
 
     def test_to_tensordict_negative_stack_dim_sub_stack_raises(self):
-        # #3509: the sub-stack of such a stack keeps the stack's batch size,
-        # which its members and stack dim do not give
+        # #3509: the sub-stack of such a stack is stacked along its stack dim,
+        # which is below the batch dims: an IndexError since TensorDict 0.17
+        # (#2148)
         stack = LazyStackedTensorDict.from_dict(
             [
                 {"a": torch.zeros(3, 4), "sub": {"b": torch.zeros(3, 4)}}
@@ -5255,14 +5252,10 @@ class TestLazyStackedTensorDict:
             batch_size=[3],
             stack_dim=-3,
         )
-        with pytest.warns(FutureWarning, match="TensorDict 0.17"):
-            sub = stack.get("sub")
-        assert sub.batch_size == torch.Size([2, 3])
-        with pytest.raises(RuntimeError, match="batch dimension mismatch"):
-            sub.to_tensordict()
-        with pytest.warns(FutureWarning, match="TensorDict 0.17"):
-            with pytest.raises(RuntimeError, match="batch dimension mismatch"):
-                stack.to_tensordict()
+        with pytest.raises(IndexError, match="Dimension out of range"):
+            stack.get("sub")
+        with pytest.raises(IndexError, match="Dimension out of range"):
+            stack.to_tensordict()
 
     def test_to_tensordict_stack_dim_past_batch_dims_raises(self):
         # #3509: from_dict keeps a positive stack_dim past the batch dims too
@@ -8767,9 +8760,9 @@ class TestLazyStackedTensorDict:
         assert lazy_stack([td0, td1], -1).shape == (-1, 5, 2)
         assert lazy_stack([td0, td1], -2).shape == (-1, 2, 5)
         assert lazy_stack([td0, td1], -3).shape == (2, -1, 5)
-        # a dim below the batch dims wraps around again, and warns (#2148)
-        with pytest.warns(FutureWarning, match="lazy_stack got a dim outside"):
-            assert lazy_stack([td0, td1], -4).shape == (-1, 5, 2)
+        # a dim below the batch dims raises, since TensorDict 0.17 (#2148)
+        with pytest.raises(IndexError, match="Dimension out of range"):
+            lazy_stack([td0, td1], -4)
         with pytest.raises(RuntimeError):
             assert lazy_stack([td0, td1, TensorDict()])
         with pytest.raises(RuntimeError):
@@ -10167,19 +10160,14 @@ class TestLazyStackedTensorDict:
         with pytest.raises(RuntimeError, match="repeats must have the same size"):
             td.repeat_interleave(torch.tensor([1, 2, 3]), stack_dim)
 
-    def test_repeat_interleave_past_batch_dims_warns(self):
-        # a stack of 0-d members warns for a dim past its batch dims, as a
-        # TensorDict does (#2148), and keeps the result of its members, which
-        # unsqueeze to batch size [1] and repeat along it
+    def test_repeat_interleave_past_batch_dims_raises(self):
+        # a stack of 0-d members raises an IndexError for a dim past its batch
+        # dims, as a TensorDict does, since TensorDict 0.17 (#2148)
         td = LazyStackedTensorDict(
             *[TensorDict(a=torch.arange(4.0) + i) for i in range(3)]
         )
-        with pytest.warns(FutureWarning, match="repeat_interleave got a dim outside"):
-            out = td.repeat_interleave(2, 1)
-        assert type(out) is LazyStackedTensorDict
-        assert out.batch_size == (3, 2)
-        expected = td.to_tensordict()["a"].unsqueeze(1).expand(3, 2, 4)
-        assert (out["a"] == expected).all()
+        with pytest.raises(IndexError, match="Dimension out of range"):
+            td.repeat_interleave(2, 1)
 
     def test_densify_paths(self):
         # an exclusive key is stacked with empty entries for the members that
