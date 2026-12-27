@@ -615,7 +615,10 @@ class _H5Backend(_PersistentBackend):
             if where not in _H5_NUMBER_WARNED:
                 _H5_NUMBER_WARNED.add(where)
                 # h5py reads attributes slowly: read the mark only for another type
-                kind = _H5_NUMBER_KINDS.get(type(value)) or node.attrs[_H5_NUMBER_ATTR]
+                if type(value) in _H5_NUMBER_KINDS:
+                    kind = _H5_NUMBER_KINDS[type(value)]
+                else:
+                    kind = node.attrs[_H5_NUMBER_ATTR]
                 warnings.warn(
                     f"The h5 backend of PersistentTensorDict reads the {kind} "
                     f"{node.name!r}, which tensordict wrote, as numpy."
