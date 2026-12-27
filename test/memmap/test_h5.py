@@ -283,13 +283,139 @@ class TestH5Serialization:
         assert (nested_td.to_tensordict() == twin).all()
         assert not (twin == 9).any()
 
-    @pytest.mark.xfail(strict=True, reason="#3741")
     def test_nested_set_at_missing_key_creates_no_group(self, nested_td):
         # as td["n"].set_at_("zz", value, 0) does, the call creates the group
         # n/zz before its KeyError; a TensorDict raises and writes nothing
         with pytest.raises(KeyError):
             nested_td.set_at_(("n", "zz"), TensorDict(y=torch.ones(2)), 0)
         assert "zz" not in nested_td["n"].keys()
+
+    @pytest.mark.parametrize("key", ["zz", ("n", "zz")])
+    @pytest.mark.parametrize("method", ["set_at_", "update_at_"])
+    def test_set_at_missing_key_raises_before_group(self, nested_td, key, method):
+        # #3741: the group of a missing key was created before the KeyError;
+        # a TensorDict raises and writes nothing
+        value = TensorDict(w=TensorDict(), y=torch.ones(2))
+        with pytest.raises(KeyError):
+            if method == "set_at_":
+                nested_td.set_at_(key, value, 0)
+            else:
+                nested_td.update_at_({key: value}, 0)
+        assert set(nested_td.keys(True)) == set(_nested_source().keys(True))
+
+    @pytest.mark.parametrize(
+        "index",
+        [0, -1, (1,)],
+        ids=["int", "negative", "tuple"],
+    )
+    @pytest.mark.parametrize("key", ["n", ("n", "m")])
+    @pytest.mark.parametrize("method", ["set_at_", "update_at_"])
+    def test_set_at_value_with_new_key(self, nested_td, key, method, index):
+        # #3741: a key of the value that td[key] lacks raised KeyError after
+        # the other entries were written; a TensorDict adds it
+        size = torch.zeros(3)[index].shape
+        value = TensorDict(
+            z=torch.ones(*size, 4),
+            y=torch.full((*size, 2), 7.0),
+            w=TensorDict(q=torch.ones(*size, 1), batch_size=size),
+            batch_size=size,
+        )
+        twin = _nested_source()
+        for td in (nested_td, twin):
+            if method == "set_at_":
+                assert td.set_at_(key, value, index) is td
+            else:
+                assert td.update_at_({key: value}, index) is td
+        assert set(nested_td.keys(True)) == set(twin.keys(True))
+        assert nested_td[key, "w"].batch_size == twin[key, "w"].batch_size
+        assert (nested_td.to_tensordict() == twin).all()
+
+    def test_set_at_read_only_file_unchanged(self, tmp_path):
+        # #3741 left a read-only file on the old path: a missing key raises
+        # the file's ValueError and a new key in a group raises KeyError
+        path = tmp_path / "ro.h5"
+        PersistentTensorDict.from_dict(
+            _nested_source(), filename=path, backend="h5"
+        ).close()
+        td = PersistentTensorDict(filename=path, mode="r", backend="h5", batch_size=[3])
+        try:
+            with pytest.raises(ValueError):
+                td.set_at_("zz", TensorDict(y=torch.ones(2)), 0)
+            with pytest.raises(KeyError):
+                td.set_at_("n", TensorDict(z=torch.ones(2)), 0)
+        finally:
+            td.close()
+
+    @pytest.mark.parametrize(
+        "index,size",
+        [
+            (torch.tensor([2, 0]), [2]),
+            (torch.tensor([0, 0]), [2]),
+            (torch.tensor([0, 5]), [2]),
+            (torch.tensor([True, False, True]), [2]),
+            ((0, None), [1]),
+            (slice(0, 2), [2]),
+            ((..., 0), []),
+            ((0, 0), []),
+        ],
+        ids=[
+            "unsorted",
+            "repeated",
+            "out-of-range",
+            "mask",
+            "none",
+            "slice",
+            "ellipsis",
+            "too-many",
+        ],
+    )
+    def test_set_at_new_key_tensor_index_unchanged(self, nested_td, index, size):
+        # #3741 left an index other than ints on the old path: the file may
+        # refuse it after the new entry is made, so the call raises KeyError
+        # and writes nothing, as before
+        value = TensorDict(z=torch.ones(*size, 2), batch_size=size)
+        with pytest.raises(KeyError):
+            nested_td.set_at_("n", value, index)
+        assert set(nested_td.keys(True)) == set(_nested_source().keys(True))
+
+    @pytest.mark.parametrize("key", ["zz", ("n", "zz")])
+    def test_set_at_empty_slice_unchanged(self, nested_td, key):
+        # #3741 left an empty slice on the old path: a missing key with an
+        # empty NonTensorStack raises the IndexError that it raised before
+        value = TensorDict(u=NonTensorStack(), batch_size=[0])
+        with pytest.raises(IndexError):
+            nested_td.set_at_(key, value, slice(2, 1))
+
+    def test_set_at_new_key_nested_empty_batch_size(self, nested_td):
+        # #3741: an empty sub-tensordict two levels under a new key got the
+        # batch size of the value, where a TensorDict gives it its own
+        value = TensorDict(zz=TensorDict(w=TensorDict(q=torch.ones(2), e=TensorDict())))
+        twin = _nested_source()
+        for td in (nested_td, twin):
+            assert td.update_at_({"n": value}, 0) is td
+        assert nested_td["n", "zz", "w", "e"].batch_size == torch.Size([3])
+        assert set(nested_td.keys(True)) == set(twin.keys(True))
+        assert (nested_td.to_tensordict() == twin).all()
+
+    @pytest.mark.parametrize("method", ["set_at_", "update_at_"])
+    def test_set_at_empty_or_string_value_unchanged(self, nested_td, method):
+        # #3741 left these alone: an empty value returns, at a missing key
+        # (which gets a group) or an index out of range, and a new string
+        # entry still raises KeyError
+        def write(key, value, index):
+            if method == "set_at_":
+                return nested_td.set_at_(key, value, index)
+            return nested_td.update_at_({key: value}, index)
+
+        assert write("zz", TensorDict(), 0) is nested_td
+        assert "zz" in nested_td.keys()
+        assert write("n", TensorDict(), 5) is nested_td
+        assert write("n", TensorDict(w=TensorDict()), 0) is nested_td
+        assert ("n", "w") in nested_td.keys(True)
+        with pytest.raises(KeyError):
+            write("n", TensorDict(u="x"), 0)
+        assert "u" not in nested_td["n"].keys()
+        torch.testing.assert_close(nested_td["n", "y"], _nested_source()["n", "y"])
 
     @pytest.mark.parametrize("allow_pickle", [None, True, False])
     def test_zarr_pickle_policy_does_not_change_h5(self, tmp_path, allow_pickle):
