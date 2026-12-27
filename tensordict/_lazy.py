@@ -39,11 +39,7 @@ import numpy as np
 import tensordict.base as _td_base
 import torch
 from tensordict._archive import _td_method
-from tensordict._base.serialization import (
-    _SAVED_VIEW_LOAD,
-    _SAVED_VIEW_NAMES,
-    _SavedView,
-)
+from tensordict._base.serialization import _SavedView
 from tensordict._deprecation import warn_deprecated
 from tensordict._indexing import (
     _advanced_ndim,
@@ -7329,10 +7325,12 @@ _set_lazy_stack_type(LazyStackedTensorDict)
 _register_tensor_class(LazyStackedTensorDict)
 
 
-def __getattr__(name: str) -> Any:
-    # the classes that pickles of the lazy views of tensordict 0.16 and older name
-    if name in _SAVED_VIEW_NAMES:
-        # A pickle looks the class up once, so that its views warn once.
-        _SAVED_VIEW_LOAD.set([False])
-        return _SavedView
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+# The classes that pickles of the lazy views of tensordict 0.16 and older name,
+# as plain names: a module __getattr__ would run at every import from this
+# module inside a function.
+_CustomOpTensorDict = _SavedView
+_UnsqueezedTensorDict = _SavedView
+_SqueezedTensorDict = _SavedView
+_ViewedTensorDict = _SavedView
+_TransposedTensorDict = _SavedView
+_PermutedTensorDict = _SavedView

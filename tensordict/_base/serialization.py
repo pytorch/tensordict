@@ -131,8 +131,8 @@ _SAVED_VIEW_KWARGS = {
 }
 
 
-# The load that runs, as [whether it warned about a lazy view], so that it warns once:
-# a lazy stack holds a view of each member.
+# The load_memmap that runs, as [whether it warned about a lazy view], so that it
+# warns once: a lazy stack holds a view of each member. A pickle warns at each view.
 _SAVED_VIEW_LOAD: contextvars.ContextVar[list[bool] | None] = contextvars.ContextVar(
     "_SAVED_VIEW_LOAD", default=None
 )

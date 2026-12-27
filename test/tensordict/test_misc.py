@@ -3053,7 +3053,7 @@ class TestMemmap:
     def test_pickled_view_of_lazy_stack(self, index, op, kwargs):
         # The lazy views were removed in 0.17: the pickles of views of a lazy
         # stack of _SubTensorDicts load as views of their sources where they
-        # can, and else as a copy with one warning per pickle
+        # can, and else as a copy with one warning per view
         parents = [
             TensorDict(x=torch.arange(9).reshape(3, 3) + 9 * i, batch_size=[3, 3])
             for i in range(2)
@@ -3091,7 +3091,7 @@ class TestMemmap:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             parents, views = pickle.loads(data)
-        assert len(caught) == copies
+        assert len(caught) == 2 * copies
         assert views[0]["x"].tolist() == expected.tolist()
         views[0].zero_()
         assert all(bool(parent["x"][index].any()) is copies for parent in parents)
