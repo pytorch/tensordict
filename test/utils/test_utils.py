@@ -1341,18 +1341,10 @@ _WARNING_EXEMPT = {
     # constants, key and field names, and string templates
     "tensordict/_contextlib.py:_warn_kept_in_place": {"result"},
     "tensordict/tensorclass.py:_set": {"type(self)._set_dict_warn_msg"},
-    "tensordict/typedtensordict.py:_warn_missing_required": {
-        "call",
-        "cls.__required_keys__.difference(keys)",
-        "opt_out",
-    },
     "tensordict/base.py:_warn_update_skipped": {"skipped"},
     "tensordict/_base/convert.py:_warn_structseq_keys": {
         "range(len(obj))",
         "obj_type.__match_args__",
-    },
-    "tensordict/tensorclass.py:_warn_get_through_tensor": {
-        "_key_through_leaf_error(key, 1, entry)"
     },
     "tensordict/nn/cudagraphs.py:_warn_if_interaction_type_changed": {
         "self._graph_interaction_types",
@@ -1378,11 +1370,6 @@ _WARNING_EXEMPT = {
     },
     "tensordict/base.py:_warn_unsupported_operand": {"result"},
     "tensordict/tensorclass.py:_warn_if_int_wraps": {"ctypes.c_longlong(val).value"},
-    "tensordict/tensorclass.py:_warn_exclusive_flags": {
-        "autocast",
-        "nocast",
-        "tensor_only",
-    },
     "tensordict/tensorclass.py:_update_shared_nontensor": {
         "len(nontensor)",
         "len(val)",

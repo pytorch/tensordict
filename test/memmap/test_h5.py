@@ -4885,6 +4885,36 @@ def test_locked_file_get_string_after_set_(tmp_path):
     file.unlock_().close()
 
 
+class _GrowsCacheWhenChecked:
+    """A lock-cache entry whose type check adds another entry, as a read in another thread can."""
+
+    def __init__(self, cache):
+        self.cache = cache
+
+    @property
+    def __class__(self):
+        self.cache[f"other{len(self.cache)}"] = None
+        return type(self)
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_locked_file_write_while_lock_cache_grows(tmp_path):
+    # a write into a locked file keeps the groups of its lock cache. A read in
+    # another thread can add to that cache meanwhile, which raised
+    # "dictionary changed size during iteration"
+    dense = TensorDict(
+        x=torch.zeros(3), a=TensorDict(x=torch.zeros(3), batch_size=[3]), batch_size=[3]
+    )
+    file = PersistentTensorDict.from_dict(dense, filename=tmp_path / "file.h5").lock_()
+    group = file["a"]
+    cache = file._cache["_get_str"]
+    cache["grows"] = _GrowsCacheWhenChecked(cache)
+    file.set_("x", torch.ones(3))
+    torch.testing.assert_close(file["x"], torch.ones(3))
+    assert file["a"] is group
+    file.unlock_().close()
+
+
 class _FileN(TensorClass):
     n: TensorDict
 

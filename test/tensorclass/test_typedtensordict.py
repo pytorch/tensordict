@@ -115,12 +115,13 @@ class TestConstruction:
         assert other.batch_size == (4,)
         assert (other.X == 2).all()
         assert (state.X == 1).all()
-        # a missing required field warns (it raises from 0.17) and gives an
-        # instance without it; check=False gives the same instance silently
-        with pytest.warns(FutureWarning, match="misses the required field.*X, beta"):
-            partial = PredictorState.from_dict({"eta": torch.zeros(4)}, batch_size=[4])
-        assert type(partial) is PredictorState
-        assert list(partial.keys()) == ["eta"]
+        # since TensorDict 0.17, a missing required field raises the TypeError
+        # of the constructor; check=False gives an instance without it
+        with pytest.raises(
+            TypeError,
+            match=r"PredictorState\.from_dict\(\) missing required field\(s\): X, beta",
+        ):
+            PredictorState.from_dict({"eta": torch.zeros(4)}, batch_size=[4])
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             partial = PredictorState.from_dict(
@@ -143,10 +144,12 @@ class TestConstruction:
             assert type(outer["inner"]) is PredictorState
             assert (outer["inner", "X"][1:3] == 3).all()
             assert (outer["inner", "X"][::3] == 1).all()
-        # the positional constructor warns the same way
-        with pytest.warns(FutureWarning, match=r"PredictorState\(dict\).*X, beta"):
-            partial = PredictorState({"eta": torch.zeros(4)}, batch_size=[4])
-        assert list(partial.keys()) == ["eta"]
+        # the positional constructor raises the same way
+        with pytest.raises(
+            TypeError,
+            match=r"PredictorState\(\) missing required field\(s\): X, beta",
+        ):
+            PredictorState({"eta": torch.zeros(4)}, batch_size=[4])
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             assert sorted(PredictorState(data, batch_size=[4]).keys()) == sorted(data)
@@ -1492,6 +1495,18 @@ class _StackedPair(TypedTensorDict):
     y: Tensor
 
 
+class _PairFromDict(TypedTensorDict):
+    # its own from_dict(), without check or **kwargs (#2661)
+    x: Tensor
+    y: Tensor
+
+    @classmethod
+    def from_dict(cls, input_dict, *, batch_size=None, device=None, names=None):
+        return super().from_dict(
+            input_dict, batch_size=batch_size, device=device, names=names
+        )
+
+
 class TestFromTensordict:
     def _make_td(self):
         return TensorDict(
@@ -2466,12 +2481,13 @@ class TestFromTensordict:
         torch.testing.assert_close(result["x"], state["x"])
 
     def test_from_tensordict_lazy_stack_consolidated_missing_field(self):
-        # #3890: with check=False and a missing field, the load raised; now it
-        # warns as from_dict does, as for the same instance over a TensorDict.
+        # #3890: with check=False and a missing field, the load raised. It
+        # loads, without a check, as for the same instance over a TensorDict.
         tds = [TensorDict(x=torch.full((3,), float(i))) for i in range(2)]
         state = _StackedPair.from_tensordict(lazy_stack(tds), check=False)
         td = TensorDict(m=state, batch_size=[2]).consolidate()
-        with pytest.warns(FutureWarning, match="misses the required field"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
             result = pickle.loads(pickle.dumps(td))["m"]
         assert type(result) is _StackedPair
         assert type(result._source) is LazyStackedTensorDict
@@ -2497,6 +2513,42 @@ class TestFromTensordict:
         assert type(rebuilt) is _StackedState
         assert type(rebuilt._source) is TensorDict
         assert rebuilt.batch_size == torch.Size([2])
+
+    def test_from_dict_validated_calls_from_dict(self):
+        # #2661: a dense record is rebuilt through the class's from_dict, with
+        # the arguments of the record, and does not check for the required
+        # fields that the saved instance misses
+        calls = []
+
+        class Pair(TypedTensorDict):
+            x: Tensor
+            y: Tensor
+
+            @classmethod
+            def from_dict(cls, *args, **kwargs):
+                calls.append(sorted(kwargs))
+                return super().from_dict(*args, **kwargs)
+
+        rebuilt = Pair._from_dict_validated(
+            {"x": torch.zeros(2, 3)}, batch_size=[2], device=None, names=None
+        )
+        assert calls == [["batch_size", "device", "names"]]
+        assert type(rebuilt) is Pair
+        assert set(rebuilt.keys()) == {"x"}
+        # outside of a rebuild, from_dict checks
+        with pytest.raises(TypeError, match="missing required field"):
+            Pair.from_dict({"x": torch.zeros(2, 3)}, batch_size=[2])
+
+    @pytest.mark.parametrize("route", ["pickle", "save", "mmap", "twice"])
+    def test_load_from_dict_without_check(self, route, tmp_path):
+        # #2661: a saved instance of a class whose from_dict() takes no check
+        # loads, as it did before
+        pair = _PairFromDict(x=torch.zeros(2, 3), y=torch.ones(2), batch_size=[2])
+        td = TensorDict(m=pair, batch_size=[2]).consolidate()
+        result = self._consolidated_round_trip(td, route, tmp_path)["m"]
+        assert type(result) is _PairFromDict
+        torch.testing.assert_close(result["x"], pair["x"])
+        torch.testing.assert_close(result["y"], pair["y"])
 
 
 # ---------------------------------------------------------------------------
