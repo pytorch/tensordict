@@ -510,6 +510,20 @@ def test_var_std_positional_bool_compiles(name, flag):
         torch.testing.assert_close(out.get(key), value)
 
 
+def test_setitem_past_batch_dims_raises_compiled():
+    # #3202: td[:, idx] = value raises an IndexError under compile too, before
+    # it writes anything
+    td = TensorDict(a=torch.zeros(4, 3), batch_size=[4])
+
+    def write(td):
+        td[:, 0] = 1.0
+        return td
+
+    with pytest.raises(IndexError, match="runs past the 1 batch dims"):
+        torch.compile(write, backend="eager")(td)
+    assert (td["a"] == 0).all()
+
+
 # The full version, not TORCH_VERSION, so that 2.16 nightlies such as
 # 2.16.0.dev20261102, which still have #2793, are skipped too
 @pytest.mark.skipif(

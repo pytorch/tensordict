@@ -19510,6 +19510,20 @@ print("done")
             torch.cat([td["a"], td["b"]], dim).prod(dim, keepdim=True),
         )
 
+    @pytest.mark.parametrize("dim", [-1, -2])
+    def test_prod_keepdim_reduce_negative_dim(self, dim):
+        # #2044: with feature dims, keepdim=True keeps the batch dim that a
+        # negative dim names, not a dim counted from the end of the leaves
+        x = torch.rand(3, 4, 5)
+        td = TensorDict(
+            a=x, b=TensorDict(c=x + 1, batch_size=(3, 4)), batch_size=(3, 4)
+        )
+        batch_dim = dim % td.batch_dims
+        torch.testing.assert_close(
+            td.prod(dim, keepdim=True, reduce=True),
+            torch.cat([x, x + 1], batch_dim).prod(batch_dim, keepdim=True),
+        )
+
     def test_quantile(self):
         """Test quantile reduction functionality."""
         td = TensorDict(

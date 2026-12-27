@@ -5283,15 +5283,11 @@ def _warn_unbatched_saved_as_plain() -> None:
     )
 
 
-def _warn_dim_past_batch_dims(op: str) -> None:
-    """Warns that ``op`` got a dim outside the batch dims, which raises from 0.17 (#2148)."""
-    warnings.warn(
-        f"{op} got a dim outside the batch dims, and uses it on the dims of "
-        "the leaves instead. Starting with TensorDict 0.17, the default will "
-        "change to raising an IndexError, as torch does for a tensor of the "
-        "batch size.",
-        FutureWarning,
-        stacklevel=_user_stacklevel(),
+def _dim_out_of_range(dim: int, ndim: int) -> IndexError:
+    """The error that torch raises for a ``dim`` outside ``[-ndim, ndim - 1]`` (#2148)."""
+    return IndexError(
+        f"Dimension out of range (expected to be in range of [{-ndim}, "
+        f"{ndim - 1}], but got {dim})"
     )
 
 
