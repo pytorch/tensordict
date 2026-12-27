@@ -74,13 +74,17 @@ def pad(
             tensors, and the call returns it. A lazy stack pads each of its
             tensordicts in place and grows along the stack dimension with new
             tensordicts filled with ``value``. A negative side along its
-            stack dimension drops its tensordicts on that side, when the pad
-            changes no other dimension, the stack is not locked, the crop
-            takes no more tensordicts than the stack has and leaves at least
-            one, and ``safe`` is ``True``. A tensordict that the lazy stack
-            passed to ``pad`` holds at several places is padded once, when
-            ``safe`` is ``True``, no side along the stack dimension is
-            negative, every tensordict in the stack is exactly a
+            stack dimension drops its tensordicts on that side, unpadded,
+            when the stack is not locked, the crop takes no more tensordicts
+            than the stack has and leaves at least one, and ``safe`` is
+            ``True``. When the pad also changes another dimension, the crop
+            also needs a call that is not compiled, one of the stack's own
+            tensordicts to stay, and every tensordict in the stack to be
+            exactly a :class:`~tensordict.TensorDict` that holds only
+            tensors. A tensordict that the lazy stack passed to ``pad`` holds
+            at several places is padded once, when ``safe`` is ``True``, no
+            side along the stack dimension is negative or the stack is
+            cropped, every tensordict in the stack is exactly a
             :class:`~tensordict.TensorDict` that holds only tensors,
             ``NonTensorData``, and unbatched entries, and the call is not
             compiled. See :ref:`inplace-conventions`. Defaults to ``False``.
@@ -558,16 +562,18 @@ def _pad_lazy_stack_inplace(
 
     ``direct`` is true only for the stack that the caller pads with
     ``safe=True``: :func:`pad` passes its ``safe``, which its own recursive
-    calls set to ``False``. It gates two things. With ``direct=True``, a pad
-    of the stack dim alone (every other pair is zero) drops the members on
-    its negative sides, if the stack is not locked, keeps at least one
-    member, and the crop is not larger than it; and a pad of another dim
-    with no negative side along the stack dim pads a member that the stack
-    holds at several places once, when not compiling and when every member
-    is a ``TensorDict`` whose entries the pad replaces (tensors,
-    ``NonTensorData``, unbatched entries). With ``direct=False``, every
-    member stays and is padded once per place. ``direct`` has no default, as
-    a default adds a guard to every compiled pad.
+    calls set to ``False``. It gates two things. With ``direct=True``, a
+    negative side along the stack dim drops the members on that side,
+    unpadded, if the stack is not locked, keeps at least one member, and
+    the crop is not larger than it (with a pad of another dim, also if not
+    compiling, one original member stays, and every member is a
+    ``TensorDict`` that holds only tensors); and a pad of another dim, with
+    no negative side along the stack dim or with the crop, pads a member
+    that the stack holds at several places once, when not compiling and
+    when every member is a ``TensorDict`` whose entries the pad replaces
+    (tensors, ``NonTensorData``, unbatched entries). With ``direct=False``,
+    every member stays and is padded once per place. ``direct`` has no
+    default, as a default adds a guard to every compiled pad.
     """
     stack_dim = tensordict.stack_dim
     pairs = [(pad_size[2 * i], pad_size[2 * i + 1]) for i in range(len(pad_size) // 2)]
@@ -583,29 +589,49 @@ def _pad_lazy_stack_inplace(
 
     # A negative side along the stack dim crops the members on that side.
     # Only unlocked stacks that keep at least one member, with a crop no
-    # larger than the stack and no pad of another dim, are cropped: every
-    # other input is left as it was.
+    # larger than the stack, are cropped: every other input is left as it
+    # was. With a pad of another dim, the call must not be compiled, every
+    # member must be a TensorDict that holds only tensors, so that the pad
+    # below reaches each kept tensor once, and one of the original members
+    # must stay, as the new members copy the shape of a padded edge member.
+    pads_other_dims = any(constituent_pad_size)
     crops = (
         direct
         and (left < 0 or right < 0)
-        and not any(constituent_pad_size)
+        and (
+            not pads_other_dims
+            or (
+                not is_compiling()
+                and all(
+                    type(td_i) is TensorDict
+                    and all(
+                        isinstance(v, torch.Tensor) for v in td_i._tensordict.values()
+                    )
+                    for td_i in tensordict.tensordicts
+                )
+            )
+        )
         and not tensordict.is_locked
         and len(tensordict.tensordicts) + left + right > 0
-        and len(tensordict.tensordicts) + min(left, 0) + min(right, 0) >= 0
+        and len(tensordict.tensordicts) + min(left, 0) + min(right, 0)
+        >= (1 if pads_other_dims else 0)
     )
 
-    if constituent_pad_size and any(p != 0 for p in constituent_pad_size):
+    if pads_other_dims:
         members = tensordict.tensordicts
+        if crops:
+            # Crop first: the members that the crop drops are not padded.
+            members = members[max(-left, 0) : len(members) + min(right, 0)]
         # A stack can hold a tensordict at several places (stack[[0, 0]],
         # lazy_stack([td] * 2)): pad it once. Only for the stack the caller
-        # pads, with no negative side along the stack dim (#3862), not under
-        # torch.compile, where id() would guard on every member, and only for
-        # flat members: a nested tensordict, lazy stack or NonTensorStack is
-        # padded in place, and two members could share it.
+        # pads, with no negative side along the stack dim unless it crops
+        # (#3862), not under torch.compile, where id() would guard on every
+        # member, and only for flat members: a nested tensordict, lazy stack
+        # or NonTensorStack is padded in place, and two members could share
+        # it.
         if (
             direct
-            and left >= 0
-            and right >= 0
+            and (crops or (left >= 0 and right >= 0))
             and not is_dynamo_compiling()
             and len(set(map(id, members))) < len(members)
         ):
