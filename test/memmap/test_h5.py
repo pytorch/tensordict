@@ -2585,6 +2585,42 @@ class TestH5Serialization:
         assert set(h5td.keys(True, True)) == {"a", ("nested", "w")}
         h5td.close()
 
+    @pytest.mark.parametrize(
+        "key",
+        [
+            "",
+            ("",),
+            ("nested", ""),
+            "/",
+            "nested/",
+            ".",
+            ("nested", "."),
+            "..",
+            ("nested", ".."),
+        ],
+        ids=repr,
+    )
+    def test_del_and_pop_invalid_path_keys_keep_entries(self, tmp_path, key):
+        # https://github.com/pytorch/tensordict/issues/4273
+        td = TensorDict(
+            a=torch.zeros(3),
+            nested=TensorDict(d=torch.ones(3), batch_size=[3]),
+            batch_size=[3],
+        )
+        h5td = PersistentTensorDict.from_dict(td, filename=tmp_path / "file.h5")
+        try:
+            with pytest.raises(ValueError):
+                h5td.del_(())
+            with pytest.raises(KeyError):
+                h5td.del_(key)
+            with pytest.raises(KeyError):
+                h5td.pop(key)
+            assert h5td.pop(key, None) is None
+            assert set(h5td.keys(True, True)) == {"a", ("nested", "d")}
+            torch.testing.assert_close(h5td["nested", "d"], torch.ones(3))
+        finally:
+            h5td.close()
+
     def test_create_nested_existing(self, tmp_path):
         # A string key replaces the existing entry. A tuple key keeps the
         # groups already on the path, as in TensorDict (#3008).

@@ -3208,6 +3208,58 @@ class TestZarrWriteOps:
         assert record[0].filename == __file__
         assert set(ztd.keys(True, True)) == {"a", ("b", "c")}
 
+    def test_del_empty_tuple_raises_and_keeps_store(self, tmp_path):
+        # https://github.com/pytorch/tensordict/issues/4273
+        path = tmp_path / "store.zarr"
+        td = TensorDict(a=torch.zeros(3), n={"b": torch.ones(3)}, batch_size=[3])
+        ztd = PersistentTensorDict.from_dict(td, filename=path, backend="zarr")
+        try:
+            with pytest.raises(ValueError):
+                ztd.del_(())
+            with pytest.raises(ValueError):
+                del ztd[()]
+            assert path.exists()
+            assert set(ztd.keys(True, True)) == {"a", ("n", "b")}
+
+            with pytest.raises(ValueError):
+                ztd["n"].del_(())
+            assert set(ztd.keys(True, True)) == {"a", ("n", "b")}
+        finally:
+            ztd.close()
+
+        root = zarr.open_group(str(path), mode="r+")
+        sub = PersistentTensorDict(group=root["n"], backend="zarr", mode="r+")
+        try:
+            with pytest.raises(ValueError):
+                sub.del_(())
+            assert list(sub.keys()) == ["b"]
+        finally:
+            sub.close()
+
+    @pytest.mark.parametrize(
+        "key",
+        ["", ("",), ("n", ""), "/", "n/", ".", ("n", "."), "..", ("n", "..")],
+        ids=repr,
+    )
+    def test_del_and_pop_invalid_path_keys_keep_store(self, tmp_path, key):
+        # https://github.com/pytorch/tensordict/issues/4273
+        path = tmp_path / "store.zarr"
+        td = TensorDict(a=torch.zeros(3), n={"b": torch.ones(3)}, batch_size=[3])
+        ztd = PersistentTensorDict.from_dict(td, filename=path, backend="zarr")
+        try:
+            with pytest.raises(KeyError):
+                ztd.del_(key)
+            with pytest.raises(KeyError):
+                del ztd[key]
+            with pytest.raises(KeyError):
+                ztd.pop(key)
+            assert ztd.pop(key, None) is None
+            assert path.exists()
+            assert set(ztd.keys(True, True)) == {"a", ("n", "b")}
+            torch.testing.assert_close(ztd["n", "b"], torch.ones(3))
+        finally:
+            ztd.close()
+
     def test_rename_key(self, ztd):
         ztd.rename_key_("a", "a2")
         assert "a2" in ztd.keys()

@@ -138,15 +138,19 @@ class _PersistentTDKeysView(_TensorDictKeysView):
         key_tuple = _unravel_key_to_tuple(key)
         if len(key_tuple) > 1 and not self.include_nested:
             return False
-        # "/" is the storage path separator and "", "." and ".." are resolved as
-        # paths by the storage library: such keys cannot be stored entries
-        if any("/" in subkey or subkey in ("", ".", "..") for subkey in key_tuple):
+        if _is_invalid_storage_key(key_tuple):
             return False
         try:
             metadata = self.tensordict._get_metadata(key)
         except (KeyError, ValueError):
             return False
         return self._accepts(key, metadata)
+
+
+def _is_invalid_storage_key(key: tuple[str, ...]) -> bool:
+    # "/" is the storage path separator and "", "." and ".." are resolved as
+    # paths by the storage library: such keys cannot be stored entries
+    return any("/" in subkey or subkey in ("", ".", "..") for subkey in key)
 
 
 # The largest block that _H5Backend.write_full allocates, unless one row of
@@ -2625,8 +2629,13 @@ class PersistentTensorDict(
                 )
 
     def _get_array(self, key, default=NO_DEFAULT):
+        key_tuple = _unravel_key_to_tuple(key)
+        if not key_tuple or _is_invalid_storage_key(key_tuple):
+            if default is not NO_DEFAULT:
+                return default
+            raise KeyError(f"key {key} not found in PersistentTensorDict {self.file}")
         try:
-            key = self._process_key(key)
+            key = self._backend.path(key_tuple)
             array = self.file[key]
             return array
         except self._backend.missing_errors:
@@ -3033,6 +3042,13 @@ class PersistentTensorDict(
 
     # Override: deletes the node in the file.
     def _del(self, key: tuple[str, ...]) -> None:
+        if not key:
+            raise ValueError(f"Cannot delete empty key () from {type(self).__name__}.")
+        if _is_invalid_storage_key(key):
+            raise KeyError(
+                f"key {key[0] if len(key) == 1 else key!r} not found in "
+                f"{type(self).__name__} {self.file}"
+            )
         path = self._process_key(key)
         # h5py raises a KeyError for a missing key, zarr does not
         missing = self.backend == "zarr" and not self._backend.contains(self.file, path)
