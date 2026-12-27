@@ -1442,6 +1442,57 @@ class TestNonTensorData:
         if nested == "tensordict":
             assert td.get(("n", "t")).tolist() == ["a", "b", "c"]
 
+    @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+    @pytest.mark.parametrize("lazy", [False, True], ids=["dense", "lazy"])
+    @pytest.mark.parametrize(
+        "index", [0, torch.tensor([True, False])], ids=["int", "mask"]
+    )
+    def test_setitem_number_skips_nested_setitem_override(self, index, lazy, compiled):
+        # #4277: td[index] = number writes the fields of a nested tensorclass
+        # directly, as 0.16 did, also compiled and in the members of a lazy
+        # stack: the tensorclass's own __setitem__ is not called
+        calls = []
+
+        class Scaled(TensorClass):
+            x: torch.Tensor
+
+            def __setitem__(self, index, value):
+                calls.append(value)
+                super().__setitem__(index, value * 10)
+
+        def make():
+            def member():
+                return TensorDict(
+                    a=torch.zeros(2),
+                    t=Scaled(x=torch.zeros(2), batch_size=[2]),
+                    batch_size=[2],
+                )
+
+            return lazy_stack([member(), member()]) if lazy else member()
+
+        def write(td, value):
+            td[index] = value
+            return td
+
+        if compiled:
+            torch.compiler.reset()
+            write = torch.compile(write, fullgraph=True, backend="eager")
+        for _ in range(2):
+            td = write(make(), 7)
+            expected = torch.zeros(td.batch_size)
+            expected[index] = 7
+            assert (td["a"] == expected).all()
+            assert (td["t"].x == expected).all()
+        assert calls == []
+
+    def test_setitem_number_lazy_stack_of_views(self):
+        # #4277: the members of a lazy stack that write through their own
+        # _set_at_str, such as views, get td[index] = number as before
+        td = TensorDict(x=torch.zeros(2, 3), batch_size=[2, 3])
+        stack = lazy_stack([td._get_sub_tensordict(0), td._get_sub_tensordict(1)])
+        stack[0] = 3
+        assert td["x"].tolist() == [[3.0, 3.0, 3.0], [0.0, 0.0, 0.0]]
+
     def test_set_at_non_tensor_stack_data(self):
         # The members of a NonTensorStack are NonTensorData: set_at_ writes
         # the value into the first one, which holds it as it is

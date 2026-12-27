@@ -3196,7 +3196,6 @@ class LazyStackedTensorDict(TensorDictBase):
     def _set_at_str(
         self, key, value, index, *, validated, non_blocking: bool, index_read=False
     ):
-        # index_read is unused: each member reads its part of the index
         if not self._is_vmapped and self._ellipsis_covers_entry_dims(key, index):
             # torch reads the index on the entry, where the Ellipsis also
             # covers the dims after the batch dims: write through the stacked
@@ -3211,7 +3210,12 @@ class LazyStackedTensorDict(TensorDictBase):
             # each member writes a Python scalar in the dtype of its entry, as
             # torch does, or as non-tensor data into a non-tensor entry
             self._set_at_members(
-                key, value, index, validated=False, non_blocking=non_blocking
+                key,
+                value,
+                index,
+                validated=False,
+                non_blocking=non_blocking,
+                index_read=index_read,
             )
             return self
         converted = False
@@ -3346,16 +3350,38 @@ class LazyStackedTensorDict(TensorDictBase):
             and entry.ndim > entry_batch_dims
         )
 
-    def _set_at_members(self, key, value, index, *, validated, non_blocking: bool):
-        """Write ``value``, the same for every element, at ``index`` of each member that the index reaches."""
+    def _set_at_members(
+        self, key, value, index, *, validated, non_blocking: bool, index_read=False
+    ):
+        """Write ``value``, the same for every element, at ``index`` of each member that the index reaches.
+
+        With ``index_read``, from ``td[index] = value``, the members that take
+        it write a number into their nested collections directly.
+        """
         for member, member_index, _ in self._split_index(index).parts:
-            self.tensordicts[member]._set_at_str(
-                key,
-                value,
-                () if member_index is None else member_index,
-                validated=validated,
-                non_blocking=non_blocking,
-            )
+            td = self.tensordicts[member]
+            member_index = () if member_index is None else member_index
+            # only TensorDict and LazyStackedTensorDict members take
+            # index_read; tensorclasses do not have the attribute
+            if index_read and getattr(
+                type(td), "_set_at_each_key_skips_non_tensor", False
+            ):
+                td._set_at_str(
+                    key,
+                    value,
+                    member_index,
+                    validated=validated,
+                    non_blocking=non_blocking,
+                    index_read=True,
+                )
+            else:
+                td._set_at_str(
+                    key,
+                    value,
+                    member_index,
+                    validated=validated,
+                    non_blocking=non_blocking,
+                )
 
     def _member_entry(self, key: str):
         """The entry ``key`` of the first member that has it and the batch dims of that member, or ``(None, None)``."""

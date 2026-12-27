@@ -2022,10 +2022,10 @@ class TensorDict(TensorDictBase):
                 and not is_non_tensor(tensor_in)
             ):
                 # each entry of the nested tensordict casts the scalar
-                if not is_compiling() and index_read:
-                    # perf: td[index] = value has read the index, which
-                    # tensor_in[idx] = value reads again. Compiled code reads
-                    # it again and skips index_read, which would add guards.
+                if index_read:
+                    # td[index] = value has read the index: write the fields
+                    # directly, as 0.16 did, and not through the __setitem__
+                    # of the nested class, which may be its own
                     nested = (
                         tensor_in._tensordict
                         if is_tensorclass(tensor_in)
