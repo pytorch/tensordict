@@ -15,11 +15,9 @@ Parameters:
 
 - **input** (*sequence**of*[*TensorDictBase*](tensordict.TensorDictBase.html#tensordict.TensorDictBase)*or**tensorclass instances*) - the
 tensordicts to concatenate.
-- **dim** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the batch dimension to concatenate along.
-Defaults to `0`. A `dim` below `-batch_dims` warns, and is
-used on the dims of the leaves. Starting with TensorDict 0.17,
-the default will change to raising an `IndexError`, as for a
-tensor.
+- **dim** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the batch dimension to concatenate along. Defaults to
+`0`. A `dim` below `-batch_dims` raises an `IndexError`, as for a
+tensor, since TensorDict 0.17.
 
 Keyword Arguments:
 

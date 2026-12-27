@@ -10,20 +10,18 @@ size of the tensordict.
 
 Parameters:
 
-**dim** ([*int*](https://docs.python.org/3/builtins/functions.html#int)) - the batch dimension along which to compute it. A negative
-`dim` counts from the end of the batch dimensions. A tuple uses
-only its first dimension; passing one is deprecated and will be
-removed in TensorDict 0.17.
+**dim** ([*int*](https://docs.python.org/3/builtins/functions.html#int)) - the batch dimension along which to compute it. A negative `dim`
+counts from the end of the batch dimensions. Since TensorDict 0.17, a
+tuple raises a `TypeError`, as in torch.
 
 Keyword Arguments:
 
-- **reduce** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, concatenates the leaves along
-`dim`, which requires them to have the same number of dimensions,
-and returns what [`torch.cummin()`](https://docs.pytorch.org/docs/stable/generated/torch.cummin.html#torch.cummin) returns for the result. With
-feature dimensions, a negative `dim` counts from the end of each
-leaf. Starting with TensorDict 0.17, the default will change to
-counting it from the end of the batch dimensions, as with
-`reduce=False`. Defaults to `False`.
+- **reduce** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, concatenates the leaves along `dim`,
+which requires them to have the same number of dimensions, and returns
+what [`torch.cummin()`](https://docs.pytorch.org/docs/stable/generated/torch.cummin.html#torch.cummin) returns for the result. Since TensorDict 0.17,
+a negative `dim` counts from the end of the batch dimensions, as with
+`reduce=False`, also when the leaves have feature dimensions. Defaults
+to `False`.
 - **return_indices** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `False`, returns only the values
 tensordict. Defaults to `True`.
 

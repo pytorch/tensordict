@@ -11,23 +11,22 @@ the same structure, `values` and `indices`.
 Parameters:
 
 - **dim** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the batch dimension to reduce. A negative `dim`
-counts from the end of the batch dimensions. A tuple reduces only
-its first dimension; passing one is deprecated and will be removed
-in TensorDict 0.17. Defaults to `None`, which reduces every
-element of each leaf, and the result has an empty batch size.
+counts from the end of the batch dimensions. Since TensorDict 0.17, a
+tuple raises a `TypeError`, as in torch. Defaults to `None`, which
+reduces every element of each leaf, and the result has an empty batch
+size.
 - **keepdim** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, the reduced batch dimension is
 kept with size 1. Needs an int `dim`. Defaults to `False`.
 
 Keyword Arguments:
 
-- **reduce** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, reduces all the leaves together
-and returns a single tensor. Without `dim`, the result is a
-scalar. With `dim`, the leaves are concatenated along `dim`
-first, so they must have the same number of dimensions. With feature
-dimensions, a negative `dim` counts from the end of each leaf.
-Starting with TensorDict 0.17, the default will change to counting
-it from the end of the batch dimensions, as with `reduce=False`.
-Defaults to `False`.
+- **reduce** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, reduces all the leaves together and
+returns a single tensor. Without `dim`, the result is a scalar. With
+`dim`, the leaves are concatenated along `dim` first, so they must
+have the same number of dimensions. Since TensorDict 0.17, a negative
+`dim` counts from the end of the batch dimensions, as with
+`reduce=False`, also when the leaves have feature dimensions. Defaults
+to `False`.
 - **return_indices** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `False` and `dim` is given,
 returns only the values tensordict. Defaults to `True`.
 

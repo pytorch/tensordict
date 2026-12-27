@@ -79,7 +79,7 @@
 
 <meta name="llm:navigation-file" content="https://docs.pytorch.org/tensordict/stable/llms.txt">
 <meta name="llm:sitemap" content="https://docs.pytorch.org/tensordict/stable/sitemap.xml">
-<meta name="llm:version" content="main (0.15.0.dev7787+ga9db5d544.d20261227)">
+<meta name="llm:version" content="main (0.15.0.dev7791+gfcffc27ab.d20261227)">
 <meta name="llm:project" content="tensordict">
 <meta name="llm:page-type" content="api">
 <link rel="alternate" type="text/plain" href="https://docs.pytorch.org/tensordict/stable/llms.txt" title="LLM Navigation Guide">
@@ -185,7 +185,7 @@
   fbq('track', 'PageView');
 </script>
 <script>
-  document.documentElement.setAttribute('data-version', 'main (0.15.0.dev7787+ga9db5d544.d20261227)');
+  document.documentElement.setAttribute('data-version', 'main (0.15.0.dev7791+gfcffc27ab.d20261227)');
 </script>
 <noscript>
   <img height="1" width="1" src="https://www.facebook.com/tr?id=243028289693773&ev=PageView&noscript=1" />
@@ -1796,24 +1796,23 @@ the same structure, <code class="docutils literal notranslate"><span class="pre"
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
 <li><p><strong>dim</strong> (<a class="reference external" href="https://docs.python.org/3/builtins/functions.html#int" title="(in Python v3.15)"><em>int</em></a><em>, </em><em>optional</em>) – the batch dimension to reduce. A negative <code class="docutils literal notranslate"><span class="pre">dim</span></code>
-counts from the end of the batch dimensions. A tuple reduces only
-its first dimension; passing one is deprecated and will be removed
-in TensorDict 0.17. Defaults to <code class="docutils literal notranslate"><span class="pre">None</span></code>, which reduces every
-element of each leaf, and the result has an empty batch size.</p></li>
+counts from the end of the batch dimensions. Since TensorDict 0.17, a
+tuple raises a <code class="docutils literal notranslate"><span class="pre">TypeError</span></code>, as in torch. Defaults to <code class="docutils literal notranslate"><span class="pre">None</span></code>, which
+reduces every element of each leaf, and the result has an empty batch
+size.</p></li>
 <li><p><strong>keepdim</strong> (<a class="reference external" href="https://docs.python.org/3/builtins/functions.html#bool" title="(in Python v3.15)"><em>bool</em></a><em>, </em><em>optional</em>) – if <code class="docutils literal notranslate"><span class="pre">True</span></code>, the reduced batch dimension is
 kept with size 1. Needs an int <code class="docutils literal notranslate"><span class="pre">dim</span></code>. Defaults to <code class="docutils literal notranslate"><span class="pre">False</span></code>.</p></li>
 </ul>
 </dd>
 <dt class="field-even">Keyword Arguments<span class="colon">:</span></dt>
 <dd class="field-even"><ul class="simple">
-<li><p><strong>reduce</strong> (<a class="reference external" href="https://docs.python.org/3/builtins/functions.html#bool" title="(in Python v3.15)"><em>bool</em></a><em>, </em><em>optional</em>) – if <code class="docutils literal notranslate"><span class="pre">True</span></code>, reduces all the leaves together
-and returns a single tensor. Without <code class="docutils literal notranslate"><span class="pre">dim</span></code>, the result is a
-scalar. With <code class="docutils literal notranslate"><span class="pre">dim</span></code>, the leaves are concatenated along <code class="docutils literal notranslate"><span class="pre">dim</span></code>
-first, so they must have the same number of dimensions. With feature
-dimensions, a negative <code class="docutils literal notranslate"><span class="pre">dim</span></code> counts from the end of each leaf.
-Starting with TensorDict 0.17, the default will change to counting
-it from the end of the batch dimensions, as with <code class="docutils literal notranslate"><span class="pre">reduce=False</span></code>.
-Defaults to <code class="docutils literal notranslate"><span class="pre">False</span></code>.</p></li>
+<li><p><strong>reduce</strong> (<a class="reference external" href="https://docs.python.org/3/builtins/functions.html#bool" title="(in Python v3.15)"><em>bool</em></a><em>, </em><em>optional</em>) – if <code class="docutils literal notranslate"><span class="pre">True</span></code>, reduces all the leaves together and
+returns a single tensor. Without <code class="docutils literal notranslate"><span class="pre">dim</span></code>, the result is a scalar. With
+<code class="docutils literal notranslate"><span class="pre">dim</span></code>, the leaves are concatenated along <code class="docutils literal notranslate"><span class="pre">dim</span></code> first, so they must
+have the same number of dimensions. Since TensorDict 0.17, a negative
+<code class="docutils literal notranslate"><span class="pre">dim</span></code> counts from the end of the batch dimensions, as with
+<code class="docutils literal notranslate"><span class="pre">reduce=False</span></code>, also when the leaves have feature dimensions. Defaults
+to <code class="docutils literal notranslate"><span class="pre">False</span></code>.</p></li>
 <li><p><strong>return_indices</strong> (<a class="reference external" href="https://docs.python.org/3/builtins/functions.html#bool" title="(in Python v3.15)"><em>bool</em></a><em>, </em><em>optional</em>) – if <code class="docutils literal notranslate"><span class="pre">False</span></code> and <code class="docutils literal notranslate"><span class="pre">dim</span></code> is given,
 returns only the values tensordict. Defaults to <code class="docutils literal notranslate"><span class="pre">True</span></code>.</p></li>
 </ul>
@@ -2204,7 +2203,7 @@ other methods, see <a class="reference internal" href="../td.html#api-tensordict
        "headline": "TensorDictBase.min",
        "description": "A dict[str, torch.Tensor] that behaves like one tensor. - TensorDictBase.min",
        "url": "/reference/generated/tensordict.TensorDictBase.min.html",
-       "articleBody": "TensorDictBase.min# TensorDictBase.min(dim: int | NO_DEFAULT = NO_DEFAULT, keepdim: bool = False, *, reduce: bool | None = None, return_indices: bool = True) \u2192 Self | Tensor# Returns the minimum of every leaf, over all its elements or along a batch dimension. Without dim, the result is a tensordict of scalar leaves. With dim, as with torch.min(), the result is a named tuple of two tensordicts of the same structure, values and indices. Parameters: dim (int, optional) \u2013 the batch dimension to reduce. A negative dim counts from the end of the batch dimensions. A tuple reduces only its first dimension; passing one is deprecated and will be removed in TensorDict 0.17. Defaults to None, which reduces every element of each leaf, and the result has an empty batch size. keepdim (bool, optional) \u2013 if True, the reduced batch dimension is kept with size 1. Needs an int dim. Defaults to False. Keyword Arguments: reduce (bool, optional) \u2013 if True, reduces all the leaves together and returns a single tensor. Without dim, the result is a scalar. With dim, the leaves are concatenated along dim first, so they must have the same number of dimensions. With feature dimensions, a negative dim counts from the end of each leaf. Starting with TensorDict 0.17, the default will change to counting it from the end of the batch dimensions, as with reduce=False. Defaults to False. return_indices (bool, optional) \u2013 if False and dim is given, returns only the values tensordict. Defaults to True. Returns: A new tensordict, or a named tuple (values, indices) of tensordicts when dim is given and return_indices=True. With reduce=True, a tensor, or what torch.min() returns when dim is given. Examples \u003e\u003e\u003e import torch \u003e\u003e\u003e from tensordict import TensorDict \u003e\u003e\u003e _ = torch.manual_seed(0) \u003e\u003e\u003e td = TensorDict( ... a=torch.randn(3, 4, 5), ... b=TensorDict(c=torch.randn(3, 4, 5, 6), batch_size=(3, 4, 5)), ... batch_size=(3, 4), ... ) \u003e\u003e\u003e td.min(dim=0).values.batch_size torch.Size([4]) \u003e\u003e\u003e td.min(dim=0).indices[\"b\", \"c\"].dtype torch.int64 \u003e\u003e\u003e td.min()[\"a\"].shape torch.Size([]) \u003e\u003e\u003e td.min(reduce=True) tensor(-2.8891) Every tensordict class and every tensorclass has this method. For the other methods, see Methods by task.",
+       "articleBody": "TensorDictBase.min# TensorDictBase.min(dim: int | NO_DEFAULT = NO_DEFAULT, keepdim: bool = False, *, reduce: bool | None = None, return_indices: bool = True) \u2192 Self | Tensor# Returns the minimum of every leaf, over all its elements or along a batch dimension. Without dim, the result is a tensordict of scalar leaves. With dim, as with torch.min(), the result is a named tuple of two tensordicts of the same structure, values and indices. Parameters: dim (int, optional) \u2013 the batch dimension to reduce. A negative dim counts from the end of the batch dimensions. Since TensorDict 0.17, a tuple raises a TypeError, as in torch. Defaults to None, which reduces every element of each leaf, and the result has an empty batch size. keepdim (bool, optional) \u2013 if True, the reduced batch dimension is kept with size 1. Needs an int dim. Defaults to False. Keyword Arguments: reduce (bool, optional) \u2013 if True, reduces all the leaves together and returns a single tensor. Without dim, the result is a scalar. With dim, the leaves are concatenated along dim first, so they must have the same number of dimensions. Since TensorDict 0.17, a negative dim counts from the end of the batch dimensions, as with reduce=False, also when the leaves have feature dimensions. Defaults to False. return_indices (bool, optional) \u2013 if False and dim is given, returns only the values tensordict. Defaults to True. Returns: A new tensordict, or a named tuple (values, indices) of tensordicts when dim is given and return_indices=True. With reduce=True, a tensor, or what torch.min() returns when dim is given. Examples \u003e\u003e\u003e import torch \u003e\u003e\u003e from tensordict import TensorDict \u003e\u003e\u003e _ = torch.manual_seed(0) \u003e\u003e\u003e td = TensorDict( ... a=torch.randn(3, 4, 5), ... b=TensorDict(c=torch.randn(3, 4, 5, 6), batch_size=(3, 4, 5)), ... batch_size=(3, 4), ... ) \u003e\u003e\u003e td.min(dim=0).values.batch_size torch.Size([4]) \u003e\u003e\u003e td.min(dim=0).indices[\"b\", \"c\"].dtype torch.int64 \u003e\u003e\u003e td.min()[\"a\"].shape torch.Size([]) \u003e\u003e\u003e td.min(reduce=True) tensor(-2.8891) Every tensordict class and every tensorclass has this method. For the other methods, see Methods by task.",
        "author": {
          "@type": "Organization",
          "name": "PyTorch Contributors",

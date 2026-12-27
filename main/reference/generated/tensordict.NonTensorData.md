@@ -207,10 +207,8 @@ unless a dimension that changes has size 0: the result is then an
 empty `NonTensorData`.
 A shape that [`torch.Tensor.expand()`](https://docs.pytorch.org/docs/stable/generated/torch.Tensor.expand.html#torch.Tensor.expand) rejects (fewer sizes than
 batch dimensions, or a size that differs from a batch dimension that
-is not 1) warns, and the batch size of the result can differ from the
-shape. Starting with TensorDict 0.17, the default will change to
-raising a RuntimeError for such shapes, as
-[`expand()`](tensordict.TensorDictBase.expand.html#tensordict.TensorDictBase.expand) does.
+is not 1) raises a `RuntimeError`, as
+[`expand()`](tensordict.TensorDictBase.expand.html#tensordict.TensorDictBase.expand) does, since TensorDict 0.17.
 
 Parameters:
 

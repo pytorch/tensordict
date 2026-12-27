@@ -20,15 +20,14 @@ Keyword Arguments:
 
 - **correction** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the difference between the sample size and
 the degrees of freedom. Defaults to `1`, Bessel's correction.
-- **reduce** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, reduces all the leaves together
-and returns a single tensor. Without `dim`, the result is a
-scalar. With an int `dim`, the leaves are concatenated along
-`dim` first, so they must have the same number of dimensions. With
-`dim="feature"`, the result has the batch size as its shape. With
-feature dimensions, a negative `dim` counts from the end of each
-leaf. Starting with TensorDict 0.17, the default will change to
-counting it from the end of the batch dimensions, as with
-`reduce=False`. Defaults to `False`.
+- **reduce** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, reduces all the leaves together and
+returns a single tensor. Without `dim`, the result is a scalar. With
+an int `dim`, the leaves are concatenated along `dim` first, so they
+must have the same number of dimensions. With `dim="feature"`, the
+result has the batch size as its shape. Since TensorDict 0.17, a
+negative `dim` counts from the end of the batch dimensions, as with
+`reduce=False`, also when the leaves have feature dimensions. Defaults
+to `False`.
 - **key_transform** (*Callable**,**optional*) - a function applied to the name of
 every entry of the result, at every level of nesting, such as
 `lambda key: f"std_{key}"`. Ignored when `reduce=True`. Defaults

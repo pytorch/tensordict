@@ -10,9 +10,8 @@ layout allows it, and a copy otherwise. The flattened dimension has no
 name. A tensordict without batch dimensions gets one batch dimension
 of size 1.
 
-A `start_dim` or `end_dim` outside the batch dimensions warns, and
-is used on the dimensions of the leaves. Starting with TensorDict 0.17,
-the default will change to raising an `IndexError`, as for a tensor.
+A `start_dim` or `end_dim` outside the batch dimensions raises an
+`IndexError`, as for a tensor, since TensorDict 0.17.
 
 It can be used as a context manager, as [`unsqueeze()`](tensordict.TensorDictBase.unsqueeze.html#tensordict.TensorDictBase.unsqueeze) can: when
 the `with` block exits, the entries of the block are written back to

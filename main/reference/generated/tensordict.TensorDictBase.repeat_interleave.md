@@ -16,9 +16,8 @@ element, broadcast to the size of `dim`.
 - **dim** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the batch dimension to repeat along. Defaults
 to `None`, which flattens the batch dimensions first, so the
 result has one batch dimension. A `dim` past the batch
-dimensions warns, and is used on the dimensions of the leaves.
-Starting with TensorDict 0.17, the default will change to
-raising an `IndexError`, as for a tensor.
+dimensions raises an `IndexError`, as for a tensor, since
+TensorDict 0.17.
 
 Keyword Arguments:
 

@@ -1,6 +1,6 @@
 # TensorDictBase.amin
 
-TensorDictBase.amin(*dim: [int](https://docs.python.org/3/builtins/functions.html#int) | NO_DEFAULT = NO_DEFAULT*, *keepdim: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*, ***, *reduce: [bool](https://docs.python.org/3/builtins/functions.html#bool) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*) → Self | [Tensor](https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor)
+TensorDictBase.amin(*dim: int | ~typing.Tuple[int*, *...] | <NO_DEFAULT: 0> = NO_DEFAULT*, *keepdim: bool = False*, ***, *reduce: bool | None = None*) → Self | [Tensor](https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor)
 
 Returns the minimum of every leaf, over all its elements or along a batch dimension.
 
@@ -9,26 +9,24 @@ values only.
 
 Parameters:
 
-- **dim** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the batch dimension to reduce. A negative `dim`
-counts from the end of the batch dimensions. A tuple reduces only
-its first dimension and is not checked against the batch dimensions.
-Starting with TensorDict 0.17, the default will change to reducing
-every dimension of the tuple, as [`torch.amin()`](https://docs.pytorch.org/docs/stable/generated/torch.amin.html#torch.amin) does. Defaults
-to `None`, which reduces every element of each leaf, and the
-result has an empty batch size.
+- **dim** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*or*[*tuple*](https://docs.python.org/3/builtins/stdtypes.html#tuple)*of*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the batch dimension to reduce. A
+negative `dim` counts from the end of the batch dimensions. A tuple
+reduces each of its dimensions, counted from the batch dimensions, as
+[`torch.amin()`](https://docs.pytorch.org/docs/stable/generated/torch.amin.html#torch.amin) does (since TensorDict 0.17). Defaults to `None`,
+which reduces every element of each leaf, and the result has an empty
+batch size.
 - **keepdim** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, the reduced batch dimension is
 kept with size 1. Defaults to `False`.
 
 Keyword Arguments:
 
-**reduce** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, reduces all the leaves together
-and returns a single tensor. Without `dim`, the result is a
-scalar. With `dim`, the leaves are concatenated along `dim`
-first, so they must have the same number of dimensions. With feature
-dimensions, a negative `dim` counts from the end of each leaf.
-Starting with TensorDict 0.17, the default will change to counting
-it from the end of the batch dimensions, as with `reduce=False`.
-Defaults to `False`.
+**reduce** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, reduces all the leaves together and
+returns a single tensor. Without `dim`, the result is a scalar. With
+`dim`, the leaves are concatenated along `dim` first, so they must
+have the same number of dimensions. Since TensorDict 0.17, a negative
+`dim` counts from the end of the batch dimensions, as with
+`reduce=False`, also when the leaves have feature dimensions. Defaults
+to `False`.
 
 Returns:
 

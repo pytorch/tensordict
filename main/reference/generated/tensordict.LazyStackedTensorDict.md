@@ -365,11 +365,9 @@ Parameters:
 
 - **items** (*Sequence**of*[*TensorDictBase*](tensordict.TensorDictBase.html#tensordict.TensorDictBase)) - the tensordicts to stack. It
 must not be empty, or a `RuntimeError` is raised.
-- **dim** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the dimension along which to stack. Defaults
-to `0`. A `dim` below `-batch_dims - 1` warns and wraps
-around once more (and raises if it is still out of range).
-Starting with TensorDict 0.17, the default will change to
-raising an `IndexError`, as for a tensor.
+- **dim** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the dimension along which to stack. Defaults to `0`.
+A `dim` below `-batch_dims - 1` raises an `IndexError`, as for a
+tensor, since TensorDict 0.17.
 
 Keyword Arguments:
 
@@ -442,11 +440,9 @@ Parameters:
 
 - **items** (*Sequence**of*[*TensorDictBase*](tensordict.TensorDictBase.html#tensordict.TensorDictBase)*or**tensorclass instances*) - the
 tensordicts to stack.
-- **dim** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the new dimension. Defaults to `0`. A
-`dim` outside `[-batch_dims - 1, batch_dims]` warns, and
-is used on the dims of the leaves. Starting with TensorDict
-0.17, the default will change to raising an `IndexError`,
-as for a tensor.
+- **dim** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the new dimension. Defaults to `0`. A `dim` outside
+`[-batch_dims - 1, batch_dims]` raises an `IndexError`, as for a
+tensor, since TensorDict 0.17.
 - **out** ([*TensorDictBase*](tensordict.TensorDictBase.html#tensordict.TensorDictBase)*,**optional*) - a tensordict to write the result
 into. Defaults to `None`.
 - **strict** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - used only with `out`. If `True`,
