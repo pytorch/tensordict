@@ -54,7 +54,7 @@ from typing import (
 import numpy as np
 import torch
 from tensordict import base as _td_base
-from tensordict._base.serialization import _check_flat_state_dict_keys
+from tensordict._base.serialization import _check_flat_state_dict_keys, _SAVED_FOLDER
 from tensordict._deprecation import warn_deprecated
 from tensordict._lazy import _GATHER, _where_selects_whole, LazyStackedTensorDict
 from tensordict._nestedkey import NestedKey
@@ -3722,7 +3722,10 @@ def _load_memmap(
     if tc_out is not None and (td is out or _holds_loaded(out, td)):
         tc_out._non_tensordict.clear()
         tc_out._non_tensordict.update(result._non_tensordict)
-        return tc_out
+        result = tc_out
+    if not cls._is_non_tensor:
+        # #4174: memmap_() without a path saves into prefix (_saved_folder())
+        result.__dict__[_SAVED_FOLDER] = prefix
     return result
 
 
