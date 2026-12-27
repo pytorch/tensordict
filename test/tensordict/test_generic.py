@@ -2080,6 +2080,24 @@ class TestGeneric:
         assert td_file.consolidate(filename=filename, share_memory=True) is td_file
         assert td_file.consolidate(share_memory=True) is td_file
 
+    def test_consolidate_consolidated_inplace(self, tmpdir):
+        # #3116: with inplace=True, a new device or shared memory is honoured
+        # as for a tensordict that is not consolidated: a locked one raises,
+        # an unlocked one is consolidated in place
+        td = TensorDict(a=torch.zeros(3), b={"c": torch.ones(3)}).consolidate()
+        for kwargs in ({"device": "meta"}, {"share_memory": True}):
+            with pytest.raises(RuntimeError, match="Cannot modify locked TensorDict"):
+                td.consolidate(inplace=True, **kwargs)
+        assert td.consolidate(inplace=True) is td
+        filename = Path(tmpdir) / "file.td"
+        td.contiguous().consolidate(filename=filename)
+        loaded = TensorDict.from_consolidated(filename)
+        assert not loaded.is_locked
+        assert loaded.consolidate(device="meta", inplace=True) is loaded
+        assert loaded.is_consolidated()
+        assert loaded["b", "c"].device == torch.device("meta")
+        assert loaded._consolidated["storage"].device == torch.device("meta")
+
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     def test_consolidate_pin_memory_consolidated_cuda(self):
         td = TensorDict(a=torch.zeros(3), b={"c": torch.ones(3)}).consolidate()
@@ -4983,6 +5001,47 @@ print("done")
                 assert leaf.device == torch.device("meta")
             else:
                 assert leaf.dtype == torch.float64
+
+    @pytest.mark.parametrize("deep", [False, True])
+    @pytest.mark.parametrize("dest", ["meta", torch.float64, "cpu"])
+    def test_to_device_batch_size_nested_frozen(self, dest, deep):
+        # #2374: to(device_or_dtype, batch_size=...) gives a nested frozen
+        # tensorclass with fewer batch dims the batch size, as it builds the
+        # result, and leaves the input as it is
+        @tensorclass(frozen=True)
+        class Frozen:
+            x: torch.Tensor
+
+        inner = Frozen(x=torch.zeros(2, 3), batch_size=[2])
+        if deep:
+            inner = Frozen(x=inner, batch_size=[2])
+        td = TensorDict(t=inner, batch_size=[2])
+        result = td.to(dest, batch_size=[2, 3])
+        assert result.batch_size == (2, 3)
+        assert result["t"].batch_size == (2, 3)
+        assert td["t"].batch_size == (2,)
+        if deep:
+            assert result["t"].x.batch_size == (2, 3)
+            assert td["t"].x.batch_size == (2,)
+        # the setter of a frozen tensorclass still raises
+        with pytest.raises(AttributeError, match="cannot assign to field"):
+            td.batch_size = [2, 3]
+
+    def test_to_device_batch_size_root_setattr(self):
+        # #2374: to(device, batch_size=...) sets the batch size of the result
+        # through the __setattr__ of its class
+        seen = []
+
+        class Logged(TensorDict):
+            def __setattr__(self, key, value):
+                seen.append(key)
+                super().__setattr__(key, value)
+
+        td = Logged(a=torch.zeros(2, 3), batch_size=[2])
+        result = td.to("meta", batch_size=[2, 3])
+        assert type(result) is Logged
+        assert result.batch_size == (2, 3)
+        assert "batch_size" in seen
 
     @pytest.mark.skipif(not _has_h5py, reason="h5py needed for persistent tensordicts")
     def test_persistent_to_batch_size_same_device(self, tmp_path):

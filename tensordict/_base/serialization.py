@@ -1174,22 +1174,20 @@ class _Serialization:
         ``consolidate()`` on it first
         (see :ref:`Consolidated files <saving-torch-save-views>`).
 
-        If the tensordict is already consolidated, ``self`` is returned and
-        the other arguments are ignored, except ``pin_memory=True``: a
+        If the tensordict is already consolidated, a ``device`` other than
+        the one of its storage, and ``share_memory=True`` with a storage that
+        is not in shared memory, are honored as for a tensordict that is not
+        consolidated (since TensorDict 0.17): the call returns a new
+        consolidated tensordict, or with ``inplace=True`` consolidates it in
+        place, which raises if it is locked. Otherwise ``self`` is returned
+        and the other arguments are ignored, except ``pin_memory=True``: a
         storage on the CPU that is not pinned is then copied into a pinned
         one, and a new tensordict is returned, unless ``filename``,
         ``inplace=True``, ``return_early=True`` with ``num_threads > 1`` or a
         ``device`` other than the CPU is given, or no accelerator is
         available. A ``filename`` other than its own
         file writes nothing and emits a :class:`UserWarning`:
-        ``td.contiguous().consolidate(filename=other)`` writes a new file. A
-        ``device`` other than the one of the storage, and
-        ``share_memory=True`` with a storage that is not in shared memory,
-        are ignored with a :class:`FutureWarning`. Starting with TensorDict
-        0.17, the default will change to honouring them, as for a tensordict
-        that is not consolidated: the call will return a new consolidated
-        tensordict. ``td.contiguous().consolidate(...)`` gives that result
-        now.
+        ``td.contiguous().consolidate(filename=other)`` writes a new file.
 
         Args:
             filename (str or Path, optional): a file to use as the storage. The
@@ -1321,68 +1319,55 @@ class _Serialization:
             self._update_consolidated_metadata()
             consolidated = self._consolidated
             storage = consolidated["storage"]
-            if (
-                filename is not None
-                and consolidated.get("filename") == Path(filename).resolve()
-                and consolidated["file_id"] == _file_id(filename)
-            ):
-                _write_consolidated_metadata(
-                    filename,
-                    consolidated["metadata"],
-                    data_size=consolidated["storage"].numel(),
-                )
-                consolidated["file_id"] = _file_id(filename)
-            elif filename is not None:
-                if consolidated.get("filename") is None:
-                    reason = (
-                        "it has no file of its own to rewrite (it was "
-                        "consolidated in memory or loaded with "
-                        "from_consolidated)"
-                    )
-                else:
-                    reason = "only the file it was consolidated into is rewritten"
-                warnings.warn(
-                    f"consolidate(filename={str(filename)!r}) writes nothing: "
-                    f"the tensordict is already consolidated, and {reason}. "
-                    "Call td.contiguous().consolidate(filename=...) to write a "
-                    "new file.",
-                    UserWarning,
-                    stacklevel=_user_stacklevel(),
-                )
-            ignored = []
-            if device is not None:
-                try:
-                    device = torch.device(device)
-                except (RuntimeError, TypeError):
-                    # An invalid device is ignored as well, as before
-                    device = storage.device
-                if device.type != storage.device.type or (
-                    device.type != "cpu"
-                    and device.index is not None
-                    and device.index != storage.device.index
-                ):
-                    ignored.append(f"device={str(device)!r}")
-            if (
+            # A new device, or shared memory, is honored as for a tensordict
+            # that is not consolidated
+            moves = (
                 share_memory
                 and filename is None
                 and storage.device.type == "cpu"
                 and not storage.is_shared()
-            ):
-                ignored.append("share_memory=True")
-            if ignored:
-                warnings.warn(
-                    f"consolidate() ignores {' and '.join(ignored)} on a "
-                    "tensordict that is already consolidated, and returns it "
-                    "as is. Starting with TensorDict 0.17, the default will "
-                    "change to honouring "
-                    f"{'them' if len(ignored) > 1 else 'it'}, as for a "
-                    "tensordict that is not consolidated, and returning a new "
-                    "consolidated tensordict. Call "
-                    "td.contiguous().consolidate(...) to get that result now.",
-                    FutureWarning,
-                    stacklevel=_user_stacklevel(),
+            )
+            if device is not None and not moves:
+                try:
+                    target = torch.device(device)
+                except (RuntimeError, TypeError):
+                    # An invalid device is ignored, as before
+                    target = storage.device
+                moves = target.type != storage.device.type or (
+                    target.type != "cpu"
+                    and target.index is not None
+                    and target.index != storage.device.index
                 )
-            return self
+            if not moves:
+                if (
+                    filename is not None
+                    and consolidated.get("filename") == Path(filename).resolve()
+                    and consolidated["file_id"] == _file_id(filename)
+                ):
+                    _write_consolidated_metadata(
+                        filename,
+                        consolidated["metadata"],
+                        data_size=consolidated["storage"].numel(),
+                    )
+                    consolidated["file_id"] = _file_id(filename)
+                elif filename is not None:
+                    if consolidated.get("filename") is None:
+                        reason = (
+                            "it has no file of its own to rewrite (it was "
+                            "consolidated in memory or loaded with "
+                            "from_consolidated)"
+                        )
+                    else:
+                        reason = "only the file it was consolidated into is rewritten"
+                    warnings.warn(
+                        f"consolidate(filename={str(filename)!r}) writes nothing: "
+                        f"the tensordict is already consolidated, and {reason}. "
+                        "Call td.contiguous().consolidate(filename=...) to write a "
+                        "new file.",
+                        UserWarning,
+                        stacklevel=_user_stacklevel(),
+                    )
+                return self
 
         (
             metadata_dict,
