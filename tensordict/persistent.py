@@ -3027,7 +3027,7 @@ class PersistentTensorDict(
                 ):
                     # a group that reopens with fewer batch dims (a zip
                     # store) drops these names: drop them without the
-                    # warning for a list of the wrong length
+                    # ValueError for a list of the wrong length
                     td_names = [None] * item.batch_dims
                 item.rename_(*td_names)
 

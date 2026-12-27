@@ -19,7 +19,7 @@ import weakref
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import copy, deepcopy
-from itertools import islice, repeat, zip_longest
+from itertools import chain, islice, repeat, zip_longest
 from pathlib import Path
 from textwrap import indent
 from typing import (
@@ -41,7 +41,6 @@ import numpy as np
 import tensordict.base as _td_base
 import torch
 from tensordict._archive import _td_method
-from tensordict._deprecation import warn_deprecated
 from tensordict._indexing import (
     _advanced_ndim,
     _BOOL,
@@ -74,7 +73,6 @@ from tensordict._unbatched import _unbatched_with_batch_size
 from tensordict.base import (
     _copy_leaves,
     _default_is_leaf,
-    _empty_misfit,
     _has_lazy_stack,
     _has_packed,
     _is_leaf_nontensor,
@@ -98,12 +96,11 @@ from tensordict.base import (
     _set_at_each_key,
     _set_lazy_stack_type,
     _SetMissingEntryError,
+    _StackedOther,
     _unwrap,
     _UPDATE_ROOT,
-    _warn_names_length,
     _warn_read_only,
     _warn_set_at_cast,
-    _warn_stack_dim_name_taken,
     _write_back_members,
     _Written,
     CompatibleType,
@@ -148,7 +145,6 @@ from tensordict.utils import (
     _td_fields,
     _unravel_key_to_tuple,
     _user_stacklevel,
-    _warn_lazy_shape_args,
     _zip_strict,
     DeviceType,
     expand_right,
@@ -903,51 +899,170 @@ def _is_plain_leaf(tensor) -> bool:
     return True
 
 
-def _broadcasts(shape: torch.Size, other_shape: torch.Size) -> bool:
-    try:
-        torch.broadcast_shapes(shape, other_shape)
-    except RuntimeError:
+def _where_splits(td: TensorDictBase, shape: tuple) -> bool:
+    """Whether lazy where with a tensor ``other`` of ``shape`` gives the dense result by splitting ``other`` along the stack dims, as 0.16 did.
+
+    That holds when ``other`` starts with the batch shape up to each stack dim,
+    each leaf has the dims of ``other``, and ``other`` widens no batch dim of a
+    member or of its sub-tensordicts. It is the fast path: the per-leaf
+    broadcasting of ``_StackedOther`` gives the same result. ``shape`` is a
+    tuple, which slices faster than a ``torch.Size``.
+    """
+    if type(td) is TensorDict:
+        batch_size = td._batch_size
+        values = td._tensordict.values()
+    elif isinstance(td, LazyStackedTensorDict):
+        stack_dim = td.stack_dim
+        if shape[: stack_dim + 1] != td._batch_size[: stack_dim + 1]:
+            return False
+        shape = shape[:stack_dim] + shape[stack_dim + 1 :]
+        for member in td.tensordicts:
+            if not _where_splits(member, shape):
+                return False
+        return True
+    elif is_non_tensor(td):
         return False
+    elif (inner := _unwrap_params(td)) is not td:
+        # a tensorclass, TypedTensorDict or TensorDictParams runs where on the
+        # tensordict that it wraps
+        return _where_splits(inner, shape)
+    else:
+        batch_size = td.batch_size
+        values = td.values()
+    if shape[: len(batch_size)] != batch_size and any(
+        size != batch and size != 1 for size, batch in zip(shape, batch_size)
+    ):
+        return False
+    if type(td) is TensorDict:
+        types = set(map(type, values))
+        if {Tensor}.issuperset(types) or all(
+            issubclass(cls, Tensor) and not getattr(cls, "_pass_through", False)
+            for cls in types
+        ):
+            # a member of tensors only (an UnbatchedTensor has no batch dims to
+            # split), checked without a Python loop per leaf
+            return {len(shape)}.issuperset(map(Tensor.dim, values))
+    for value in values:
+        if isinstance(value, Tensor):
+            # an UnbatchedTensor has no batch dims to split
+            if value.ndim != len(shape) or _is_unbatched(value):
+                return False
+        elif is_non_tensor(value):
+            # 0.16 split `other` past non-tensor data too
+            continue
+        elif (
+            not _is_tensor_collection(type(value))
+            # the where of a dense tensordict gives a lazy stack below it all
+            # of `other`, unsplit
+            or isinstance(_unwrap_params(value), LazyStackedTensorDict)
+            or not _where_splits(value, shape)
+        ):
+            return False
     return True
 
 
-def _where_split_differs(td: TensorDictBase, ndim: int) -> bool:
-    """Whether lazy where with a tensor ``other`` of ``ndim`` dims differs from TensorDict.where.
+def _where_keeps_batch(leaf: tuple, shape: tuple, batch_dims: int) -> bool:
+    """Whether torch.where of a leaf of shape ``leaf`` and a tensor of ``shape`` gives a shape that starts with the first ``batch_dims`` dims of ``leaf``.
 
-    The lazy stack splits ``other`` along the stack dim. The pieces line up
-    with the leaves as in TensorDict.where, which aligns ``other`` with each
-    leaf from the right, only for the leaves with ``ndim`` dims.
+    In Python: under torch.compile, torch.broadcast_shapes adds an op.
     """
+    ndim = max(len(leaf), len(shape))
+    result = []
+    for size, other in zip(
+        (1,) * (ndim - len(leaf)) + tuple(leaf),
+        (1,) * (ndim - len(shape)) + tuple(shape),
+    ):
+        if size != other and size != 1 and other != 1:
+            return False
+        result.append(size if other == 1 else other)
+    return tuple(result[:batch_dims]) == tuple(leaf[:batch_dims])
+
+
+def _where_whole_fits(td: TensorDictBase, shape: tuple, member: bool = True) -> bool:
+    """Whether ``td``, a member of a lazy stack, keeps its batch shape when its where gets all of a tensor ``other`` of ``shape``.
+
+    0.16 gave each member all of ``other``, without a warning, where ``other``
+    did not start with the batch shape up to the stack dim. Its result stays
+    where it is well-formed. A lazy stack member runs its own where on
+    ``other``, and a sparse leaf raises the error of torch.where, as in 0.16.
+    """
+    td = _unwrap_params(td)
+    if is_non_tensor(td):
+        return True
     if isinstance(td, LazyStackedTensorDict):
-        # This runs on every lazy where with a tensor `other`. The leaves of a
-        # member have one dim less than those of the stack.
-        dims = {ndim - 1}
-        for member in td.tensordicts:
-            if type(member) is TensorDict:
-                try:
-                    # a member of tensors only, checked without a Python loop
-                    if not dims.issuperset(
-                        map(Tensor.dim, member._tensordict.values())
-                    ):
-                        return True
-                    continue
-                except TypeError:
-                    # a sub-tensordict or non-tensor data
-                    pass
-            if _where_split_differs(member, ndim - 1):
-                return True
-        return False
-    for value in _td_method(td, "values")():
-        if isinstance(value, Tensor):
-            if value.ndim != ndim:
-                return True
-        elif (
-            _is_tensor_collection(type(value))
-            and not is_non_tensor(value)
-            and _where_split_differs(value, ndim)
+        stack_dim = td.stack_dim
+        if member and shape[:stack_dim] == td._batch_size[:stack_dim]:
+            # its own where splits `other`, as 0.16 did where that gives the
+            # dense result
+            return _where_splits(td, shape)
+        # its own where gives each member all of `other`, and so does the
+        # where of a dense tensordict above it
+        return _where_whole_fits_all(td.tensordicts, shape, member)
+    batch_dims = td.batch_dims
+    if type(td) is TensorDict:
+        values = td._tensordict.values()
+        types = set(map(type, values))
+        if {Tensor}.issuperset(types) or all(
+            issubclass(cls, Tensor) and not getattr(cls, "_pass_through", False)
+            for cls in types
         ):
+            # a member of tensors, checked by their numbers of dims without a
+            # Python loop per leaf. A size of `other` that meets a batch dim
+            # must be 1 or that size. A misfit of the other dims raises, as in
+            # the dense result
+            batch_size = tuple(td._batch_size)
+            for ndim in set(map(Tensor.dim, values)):
+                start = ndim - len(shape)
+                if start < 0:
+                    return all(
+                        _where_keeps_batch(leaf, shape, batch_dims)
+                        for leaf in set(map(Tensor.size, values))
+                    )
+                if any(
+                    size != 1 and size != batch
+                    for size, batch in zip(shape, batch_size[start:])
+                ):
+                    return False
             return True
-    return False
+    for value in td.values():
+        if isinstance(value, Tensor):
+            if value.layout is not torch.strided:
+                return True
+            if _is_unbatched(value) or not _where_keeps_batch(
+                value.shape, shape, batch_dims
+            ):
+                return False
+        elif _is_tensor_collection(type(value)) and not _where_whole_fits(
+            value, shape, member=False
+        ):
+            return False
+    return True
+
+
+def _where_whole_fits_all(tds: list, shape: tuple, member: bool = True) -> bool:
+    """Whether :func:`_where_whole_fits` holds for every member in ``tds``.
+
+    Members that are TensorDicts of tensors of the same batch size share one
+    check of the numbers of dims of all their leaves, where no leaf has fewer
+    dims than ``other``: it is exact there, as each dim is checked alone.
+    """
+    if set(map(type, tds)) == {TensorDict} and len({td._batch_size for td in tds}) == 1:
+        # without a Python loop per leaf
+        values = [*chain.from_iterable(td._tensordict.values() for td in tds)]
+        types = set(map(type, values))
+        if {Tensor}.issuperset(types) or all(
+            issubclass(cls, Tensor) and not getattr(cls, "_pass_through", False)
+            for cls in types
+        ):
+            ndims = set(map(Tensor.dim, values))
+            if min(ndims, default=len(shape)) >= len(shape):
+                batch_size = tds[0]._batch_size
+                for ndim in ndims:
+                    for size, batch in zip(shape, batch_size[ndim - len(shape) :]):
+                        if size != 1 and size != batch:
+                            return False
+                return True
+    return all(_where_whole_fits(td, shape, member) for td in tds)
 
 
 def _where_pad_missing(result: TensorDictBase, other: TensorDictBase, pad) -> None:
@@ -1762,12 +1877,12 @@ class LazyStackedTensorDict(TensorDictBase):
         device (torch.device, optional): the device of an empty stack. If
             tensordicts are given, the stack takes the device of the first
             one and ignores this argument. Defaults to ``None``.
-        names (list of str, optional): the dimension names of an empty stack.
-            If tensordicts are given, the names come from them, and this
-            argument is ignored with a ``FutureWarning``. To name the dimensions
-            of such a stack, pass ``stack_dim_name``, or set ``names`` on the
-            stack. Starting with TensorDict 0.17, the default will change to
-            applying these names to the stack.
+        names (list of str, optional): the names of the dimensions of the
+            stack, stack dimension included, as the ``names`` setter takes them
+            (since TensorDict 0.17). The names of the other dimensions are set
+            on the given tensordicts themselves. If no tensordict is given,
+            these are the names of ``batch_size``, without the stack dimension.
+            Defaults to ``None``, which keeps the names of the tensordicts.
         stack_dim_name (str, optional): the name of the stack dimension.
             Defaults to ``None``.
         strict_shape (bool, optional): if ``True``, the batch sizes of the
@@ -1861,7 +1976,7 @@ class LazyStackedTensorDict(TensorDictBase):
     _leaves_built_on_read = True
     _inplace_shape_ops_unsupported = True
     _flatten_lenient = True
-    _get_ignores_kwargs = False
+    _get_gives_rows = False
 
     def __init__(
         self,
@@ -1891,16 +2006,6 @@ class LazyStackedTensorDict(TensorDictBase):
             ):
                 raise NotImplementedError(_NO_PACKED_MEMBERS)
             device = td0.device
-            if names is not None:
-                warnings.warn(
-                    "LazyStackedTensorDict(*tensordicts, names=...) ignores the "
-                    "names when tensordicts are given. To name the dims, pass "
-                    "stack_dim_name=, or set names on the stack. Starting with "
-                    "TensorDict 0.17, the default will change to applying the "
-                    "names to the stack.",
-                    FutureWarning,
-                    stacklevel=2,
-                )
         if stack_dim < 0:
             ndim = td0.ndim
             try:
@@ -1928,7 +2033,16 @@ class LazyStackedTensorDict(TensorDictBase):
             raise RuntimeError(
                 f"batch_size does not match self.batch_size: {batch_size} vs {self.batch_size}."
             )
-        if stack_dim_name is not None:
+        if names is not None and num_tds:
+            # raise for a wrong list before the names reach a member
+            names = TensorDict(batch_size=self.batch_size, names=names).names
+            if stack_dim_name not in (None, names[stack_dim]):
+                raise ValueError(
+                    f"stack_dim_name={stack_dim_name!r} and names={names} give the "
+                    "stack dim different names."
+                )
+            self.names = names
+        elif stack_dim_name is not None:
             self._td_dim_name = stack_dim_name
             # the stack has names only if its members share them
             if num_tds and td0._has_names():
@@ -1938,7 +2052,9 @@ class LazyStackedTensorDict(TensorDictBase):
                     # a lazy stack whose members disagree on names has none
                     taken = False
                 if taken:
-                    _warn_stack_dim_name_taken(stack_dim_name)
+                    raise ValueError(
+                        f"The dimension name {stack_dim_name} is already taken."
+                    )
 
     def _new_impl(
         self,
@@ -2167,15 +2283,9 @@ class LazyStackedTensorDict(TensorDictBase):
             stack_dim (int, optional): the stack dimension. Defaults to ``0``.
             names (list of str, optional): the names of the dimensions of the
                 result, stack dimension included. Exclusive with
-                ``stack_dim_name``. Without a ``batch_size``, only
-                ``names[stack_dim]`` is used today and the members get no
-                names. Starting with TensorDict 0.17, the default will change
-                to giving the others to the members once their batch size is
-                known (a :class:`FutureWarning` is emitted when this changes
-                the result). Passing other entries whose number differs from
-                the member batch dimensions is deprecated and will be removed
-                in TensorDict 0.17 (a :class:`DeprecationWarning` is emitted);
-                use ``stack_dim_name`` instead.
+                ``stack_dim_name``, which names only the stack dimension. A
+                list with another number of names raises a ``ValueError``
+                (since TensorDict 0.17 also without a ``batch_size``).
 
         Returns:
             A :class:`~tensordict.LazyStackedTensorDict`.
@@ -2192,7 +2302,7 @@ class LazyStackedTensorDict(TensorDictBase):
             torch.Size([4])
 
         """
-        member_names = names
+        member_names = names if batch_size is not None else None
         if names is not None:
             if stack_dim_name is not None:
                 raise ValueError("names and stack_dim_name are exclusive.")
@@ -2228,43 +2338,20 @@ class LazyStackedTensorDict(TensorDictBase):
             if stack_dim_name in stack_names:
                 stack_names.insert(stack_dim % (len(stack_names) + 1), stack_dim_name)
                 raise ValueError(f"Some dimension names are non-unique: {stack_names}.")
-        if names is not None and batch_size is None:
-            # TensorDict.from_dict dropped the names: say when that changes
-            dropped = list(names)
-            del dropped[stack_dim]
-            if dropped or any(td.batch_dims for td in tensordicts):
-                stacklevel = _user_stacklevel()
-                if all(td.batch_dims == len(dropped) for td in tensordicts):
-                    warnings.warn(
-                        "LazyStackedTensorDict.from_dict without a batch_size "
-                        "uses only names[stack_dim] and leaves the members "
-                        "unnamed. Starting with TensorDict 0.17, the default "
-                        "will change to giving the other entries of names, "
-                        f"{dropped}, to the members once their batch size is "
-                        "known.",
-                        FutureWarning,
-                        stacklevel=stacklevel,
-                    )
-                else:
-                    warn_deprecated(
-                        "LazyStackedTensorDict.from_dict with names whose "
-                        "entries other than names[stack_dim] do not match the "
-                        "member batch dimensions",
-                        removal="0.17",
-                        replacement="stack_dim_name",
-                        stacklevel=stacklevel,
-                    )
-
         if stack_dim < 0 and tensordicts:
             # count from the end of the stack's dims, as __init__ does
             ndim = tensordicts[0].batch_dims + 1
             if stack_dim >= -ndim:
                 stack_dim += ndim
-        return cls._new_lazy_unsafe(
+        result = cls._new_lazy_unsafe(
             *tensordicts,
             stack_dim=stack_dim,
             stack_dim_name=stack_dim_name,
         )
+        if names is not None and batch_size is None and tensordicts:
+            # the batch size of the members is known now
+            result.names = TensorDict(batch_size=result.batch_size, names=names).names
+        return result
 
     # Override: stacks one tensordict per element; batch_size is the members' (#1955).
     @classmethod
@@ -2385,22 +2472,12 @@ class LazyStackedTensorDict(TensorDictBase):
         # An empty stack has no members, so any list that reaches the stack
         # dim is kept. With members, the stack dim name may not be one the
         # members use after the rename, as on a TensorDict: undo the rename
-        # if it is, or if a rename_ fails. A name the members use only after
-        # the rename was accepted before 0.15, so it warns until 0.17.
+        # if it is, or if a rename_ fails.
         names_list = list(names)
         stack_name = names_list.pop(self.stack_dim)
         taken = stack_name is not None and any(
             td._check_dim_name(stack_name) for td in self.tensordicts
         )
-        member_dims = self.batch_dims - 1
-        if (
-            len(names_list) != member_dims
-            and self.tensordicts
-            and sum(n is None for n in names_list) == member_dims
-        ):
-            # each member would drop these names and warn: warn once
-            _warn_names_length(list(names), self.batch_dims)
-            names_list = [None] * member_dims
         previous_stack_name = self._td_dim_name
         previous_empty_names = self._empty_stack_names
         renamed = []
@@ -2414,17 +2491,16 @@ class LazyStackedTensorDict(TensorDictBase):
             # The rename gives the members names_list and keeps the names of
             # the dims their nested tensordicts add, so a name free before
             # the rename is taken after it only if it is in names_list.
-            if taken:
-                if stack_name in names_list or any(
-                    td._check_dim_name(stack_name) for td in self.tensordicts
-                ):
-                    raise ValueError(
-                        f"The dimension name {stack_name} is already taken."
-                    )
-            elif (
-                self.tensordicts and stack_name is not None and stack_name in names_list
+            if (
+                self.tensordicts
+                and stack_name is not None
+                and (
+                    stack_name in names_list
+                    or taken
+                    and any(td._check_dim_name(stack_name) for td in self.tensordicts)
+                )
             ):
-                _warn_stack_dim_name_taken(stack_name)
+                raise ValueError(f"The dimension name {stack_name} is already taken.")
         except Exception:
             self._td_dim_name = previous_stack_name
             self._empty_stack_names = previous_empty_names
@@ -4293,9 +4369,7 @@ class LazyStackedTensorDict(TensorDictBase):
     def _empty(self, recurse, batch_size, device, names):
         # names=None keeps the names of the stack and of its members
         name = self._td_dim_name
-        warning = None
         if batch_size is not None:
-            given = batch_size
             if type(batch_size) is not torch.Size:
                 batch_size = torch.Size(batch_size)
             if self._is_non_tensor:
@@ -4307,62 +4381,65 @@ class LazyStackedTensorDict(TensorDictBase):
                 stack_end = self.stack_dim + 1
             if batch_size[:stack_end] != self._batch_size[:stack_end]:
                 # the members cannot give the leading dims or the stack dim:
-                # the result is a TensorDict. Before 0.15, the members got the
-                # batch size without the stack dim when the dims before it were
-                # equal (a list never compared equal to them): until 0.17, keep
-                # that result where the TensorDict cannot be built, or would get
-                # invalid names (empty() warns of these, #2711).
-                stack_dim = self.stack_dim
-                members_before = (
-                    not stack_dim or given[:stack_dim] == self._batch_size[:stack_dim]
-                )
+                # the result is a TensorDict
                 source = self
-                problem = None
-                if (
-                    members_before
-                    and names is not None
-                    and len(names) != len(batch_size)
-                ):
-                    problem = "names"
-                elif recurse:
+                if recurse:
                     # a TensorDict with the sub-tensordicts of self
                     source = self._empty(True, None, NO_DEFAULT, None).to_tensordict()
-                    misfit = (
-                        _empty_misfit(source, batch_size) if members_before else None
-                    )
-                    if misfit is not None:
-                        key, _ = misfit
-                        problem = (
-                            f"cannot give that batch size to the entry {key!r}, whose "
-                            "batch size does not start with it",
-                            "a RuntimeError, as TensorDict.empty does",
-                        )
-                if problem is None:
-                    return TensorDict.empty(
-                        source,
-                        recurse=recurse,
-                        batch_size=batch_size,
-                        device=device if device is not NO_DEFAULT else self.device,
-                        names=names if names is not None else NO_DEFAULT,
-                    )
-                if problem != "names":
-                    warning = (
-                        "LazyStackedTensorDict.empty with recurse=True and a new "
-                        f"batch size {problem[0]}, and "
-                        "returns the empty stack of its members, which keeps the "
-                        "size of the stack dim. Starting with TensorDict 0.17, the "
-                        f"default will change to raising {problem[1]}."
-                    )
+                return TensorDict.empty(
+                    source,
+                    recurse=recurse,
+                    batch_size=batch_size,
+                    device=device if device is not NO_DEFAULT else self.device,
+                    names=names if names is not None else NO_DEFAULT,
+                )
         names_kwarg = {}
+        asked = self._batch_size if batch_size is None else batch_size
+        if batch_size is not None:
+            batch_size = torch.Size(
+                [b for i, b in enumerate(batch_size) if i != self.stack_dim]
+            )
+        if (
+            names is not None
+            # names of the right length whose only repeat is None pass the
+            # setter
+            and (
+                len(names) != len(asked)
+                or len(unique := set(names)) != len(names)
+                and len(unique - {None}) != len(names) - list(names).count(None)
+            )
+            and (
+                # 0.16 gave a stack without members, NonTensorStack.from_list([])
+                # for instance, no names without a warning when its result had
+                # the batch size asked for and names had one None per dim of it
+                self.tensordicts
+                or len(names) <= self.stack_dim
+                or names[self.stack_dim] is not None
+                or list(names).count(None) != len(asked)
+                or type(self)(stack_dim=self.stack_dim).batch_size != asked
+            )
+        ):
+            try:
+                # the names setter's errors, for the names of the whole stack
+                names = TensorDict(batch_size=asked, names=names).names
+            except Exception:
+                if recurse and batch_size is not None:
+                    # each member raises first what it raised in 0.16, a misfit
+                    # sub-tensordict or its share of the names. Valid names
+                    # meet the misfit below
+                    member_names = [
+                        n for i, n in enumerate(names) if i != self.stack_dim
+                    ]
+                    for td in self.tensordicts:
+                        td.empty(
+                            recurse=True, batch_size=batch_size, names=member_names
+                        )
+                raise
         if names is not None:
             name = names[self.stack_dim] if len(names) > self.stack_dim else None
             names_kwarg["names"] = [
                 name for i, name in enumerate(names) if i != self.stack_dim
             ]
-        if batch_size is not None:
-            batch_size = torch.Size(
-                [b for i, b in enumerate(batch_size) if i != self.stack_dim]
-            )
         result = type(self)(
             *[
                 td.empty(
@@ -4373,9 +4450,6 @@ class LazyStackedTensorDict(TensorDictBase):
             stack_dim=self.stack_dim,
             stack_dim_name=name,
         )
-        if warning is not None:
-            # once the result exists: a call that raises, as before 0.15, warns not
-            warnings.warn(warning, FutureWarning, stacklevel=_user_stacklevel())
         if not is_dynamo_compiling() and self._vmap_mark is not None:
             _copy_vmap_mark(self, result)
         return result
@@ -6588,33 +6662,11 @@ class LazyStackedTensorDict(TensorDictBase):
         if condition.ndim < self.ndim:
             condition = expand_right(condition, self.batch_size)
         condition = condition.unbind(self.stack_dim)
-        # A 0-dim tensor goes whole to each member, as a scalar does
-        if _is_tensor_collection(type(other)) or (
-            isinstance(other, Tensor)
-            and other.ndim > 0
-            and other.shape[: self.stack_dim] == self.shape[: self.stack_dim]
-        ):
-            if (
-                isinstance(other, Tensor)
-                and (
-                    other.ndim <= self.stack_dim
-                    or other.shape[self.stack_dim] != self.shape[self.stack_dim]
-                )
-                and _broadcasts(other.shape, self.shape)
-            ):
-                # A tensor that does not broadcast against the batch fails
-                # below as it does on TensorDict
-                raise ValueError(
-                    "A tensor `other` in LazyStackedTensorDict.where must be 0-dim "
-                    "or start with the batch shape up to the stack dim, "
-                    f"{self.shape[: self.stack_dim + 1]}, got shape {other.shape}. "
-                    f"Expand it to the batch shape {self.shape} first."
-                )
-            other_tensor = other if isinstance(other, Tensor) else None
+        if _is_tensor_collection(type(other)):
             other = other.unbind(self.stack_dim)
 
             def where(td, cond, other, pad):
-                if cond.numel() > 1 or isinstance(other, Tensor):
+                if cond.numel() > 1:
                     return td.where(cond, other, pad=pad)
                 # The condition selects a whole member. Copy its tensors so the
                 # result shares no memory with the inputs (clone would also
@@ -6635,30 +6687,60 @@ class LazyStackedTensorDict(TensorDictBase):
                 self.stack_dim,
                 stack_dim_name=self._td_dim_name,
             )
-            # once the result exists: a call that raises does not warn
-            if (
-                other_tensor is not None
-                and not is_compiling()
-                and _where_split_differs(self, other_tensor.ndim)
-            ):
-                warnings.warn(
-                    "LazyStackedTensorDict.where splits a tensor `other` along "
-                    "the stack dim and gives each member its piece, which "
-                    "differs from TensorDict.where for the leaves that do not "
-                    "have as many dims as `other`. "
-                    "Starting with TensorDict 0.17, the default will change to "
-                    "broadcasting like TensorDict.where, which aligns `other` with "
-                    "each leaf from the right. To keep the current result, add "
-                    "size-1 dims to `other` after its stack dim until it has the "
-                    "dims of the leaves, or pass a tensordict.",
-                    FutureWarning,
-                    stacklevel=_user_stacklevel(),
-                )
         else:
+            others = [other] * len(self.tensordicts)
+            # A 0-dim tensor goes whole to each member, as a scalar does
+            if isinstance(other, Tensor) and other.ndim:
+                stack_dim = self.stack_dim
+                shape = tuple(other.shape)
+                if _has_packed(self):
+                    # The checks below read the leaves of a Packed entry, which
+                    # do not start with the batch dims: 0.16's route
+                    batch_size = self.batch_size
+                    if shape[:stack_dim] == batch_size[:stack_dim]:
+                        if (
+                            len(shape) <= stack_dim
+                            or shape[stack_dim] != batch_size[stack_dim]
+                        ):
+                            try:
+                                torch.broadcast_shapes(other.shape, batch_size)
+                            except RuntimeError:
+                                pass
+                            else:
+                                raise ValueError(
+                                    "A tensor `other` in LazyStackedTensorDict.where "
+                                    "must be 0-dim or start with the batch shape up to "
+                                    f"the stack dim, {batch_size[: stack_dim + 1]}, got "
+                                    f"shape {other.shape}. Expand it to the batch shape "
+                                    f"{batch_size} first."
+                                )
+                        others = other.unbind(stack_dim)
+                elif _where_splits(self, shape):
+                    others = other.unbind(stack_dim)
+                # 0.16 gave each member all of an `other` that does not start
+                # with the batch shape up to the stack dim: so does this where
+                # the members keep their batch shape
+                elif shape[:stack_dim] == self._batch_size[
+                    :stack_dim
+                ] or not _where_whole_fits_all(self.tensordicts, shape):
+                    other = _StackedOther(other)
+            if isinstance(other, _StackedOther):
+                # each member broadcasts with its part of the tensor
+                size = len(self.tensordicts)
+                batch_sizes = (*other.batch_sizes, self.batch_size)
+                others = [
+                    other._replace(
+                        path=(*other.path, (self.stack_dim, i, size)),
+                        batch_sizes=batch_sizes,
+                    )
+                    for i in range(size)
+                ]
             result = LazyStackedTensorDict.lazy_stack(
                 [
-                    td.where(cond, other, pad=pad)
-                    for td, cond in _zip_strict(self.tensordicts, condition)
+                    td.where(cond, _other, pad=pad)
+                    for td, cond, _other in _zip_strict(
+                        self.tensordicts, condition, others
+                    )
                 ],
                 self.stack_dim,
                 stack_dim_name=self._td_dim_name,
@@ -7271,6 +7353,7 @@ class LazyStackedTensorDict(TensorDictBase):
         invalid = any(dim < 0 or dim >= ndim for dim in dims_list) or sorted(
             dims_list
         ) != list(range(len(dims_list)))
+        given = dims_list
         # find the new stack dim, as np.argsort(dims_list)[self.stack_dim]: a
         # Python int, which torch.compile traces
         stack_dim = sorted(range(len(dims_list)), key=dims_list.__getitem__)[
@@ -7280,14 +7363,21 @@ class LazyStackedTensorDict(TensorDictBase):
         dims_list = [
             d if d < self.stack_dim else d - 1 for d in dims_list if d != self.stack_dim
         ]
-        result = LazyStackedTensorDict.lazy_stack(
-            [td.permute(dims_list) for td in self.tensordicts],
-            stack_dim,
-            stack_dim_name=self._td_dim_name,
-        )
+        try:
+            result = LazyStackedTensorDict.lazy_stack(
+                [td.permute(dims_list) for td in self.tensordicts],
+                stack_dim,
+                stack_dim_name=self._td_dim_name,
+            )
+        except ValueError:
+            # other errors of the members come first, as in 0.16, but a
+            # nested stack prints its own dims
+            if not invalid:
+                raise
+            result = None
         if invalid:
-            _warn_lazy_shape_args(
-                "permute", "dims that are not a permutation of its batch dims"
+            raise ValueError(
+                f"The dims {given} are not a permutation of the {ndim} batch dims."
             )
         return result
 
@@ -7352,17 +7442,18 @@ class LazyStackedTensorDict(TensorDictBase):
                         stack_dim_name=self._td_dim_name,
                     )
                     start = stop
-                if negative or start != len(self.tensordicts):
-                    # stacklevel 4: skip this generator, _split and split
-                    warnings.warn(
-                        "LazyStackedTensorDict.split got sizes along the stack "
-                        "dim that are negative or do not add up to the stack "
-                        "size. Today the "
-                        "pieces miss members or have a wrong batch size. Starting "
-                        "with TensorDict 0.17, the default will change to raising "
-                        "a RuntimeError, as TensorDict.split and torch.split do.",
-                        FutureWarning,
-                        stacklevel=4,
+                # the errors of TensorDict.split, checked after the loop, which
+                # keeps the hot path as short as in 0.16
+                if not split_sizes and self.tensordicts:
+                    raise RuntimeError("Insufficient number of elements in split_size.")
+                if negative:
+                    raise RuntimeError(
+                        f"split sizes must be non-negative, but got {split_sizes}."
+                    )
+                if start != len(self.tensordicts):
+                    raise RuntimeError(
+                        "Split method expects split_size to sum exactly to "
+                        f"{len(self.tensordicts)}, but got sum({split_sizes}) = {start}"
                     )
 
             return tuple(iter_across_tds())

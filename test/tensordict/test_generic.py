@@ -10512,6 +10512,23 @@ print("done")
             warnings.simplefilter("error", FutureWarning)
             assert td.is_empty() is expected
 
+    def test_is_empty_typed_over_tensorclass_of_lazy_no_warning(self):
+        # #2807: a shared key answers is_empty() before the members are
+        # read, so a wrapper chain gives no new warning.
+        @tensorclass
+        class TC:
+            a: torch.Tensor
+
+        class Typed(TypedTensorDict):
+            a: torch.Tensor
+
+        s = lazy_stack([TensorDict(a=torch.zeros(3), batch_size=[3])] * 4)
+        typed = Typed.from_tensordict(TC.from_tensordict(s))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert not typed.is_empty()
+            assert not TensorDict(t=typed, batch_size=[4]).is_empty()
+
     def test_items_values_sort_flat(self):
         td = TensorDict(b=torch.ones(()), a=torch.zeros(()))
         assert [key for key, _ in td.items(sort=True)] == ["a", "b"]

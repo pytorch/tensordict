@@ -291,9 +291,7 @@ to compare it with the shapes in their metadata.
 | `_rename_key_lenient` | `rename_key_` renames in a locked tensordict with a warning, until 0.17 | file, store, lazy store |
 | `_inplace_shape_ops_unsupported` | `reshape` and `repeat_interleave` with `inplace=True` raise before they write | lazy |
 | `_inplace_batch_size_change` | `False`: the in-place shape ops that change the batch size raise before they write | file (`False`); typed (a property: `False` over a lazy stack, a sub-tensordict or a file) |
-| `_flatten_lenient` | `flatten(d, d)` returns `self`; with `start_dim > end_dim`, `flatten` inserts a dim of size 1 with a `FutureWarning` until 0.17, where the others raise | lazy |
-| `_gather_inplace_warns` | `gather(inplace=True)` with an index of the batch shape writes, and warns that it raises from 0.17 | typed (a property: over a lazy stack) |
-| `_get_ignores_kwargs` | `False`: `get` honors `as_list` and `as_nested_tensor` instead of warning | lazy (`False`) |
+| `_flatten_lenient` | `flatten(d, d)` returns `self` | lazy |
 | `_setitem_key_inplace` | the `inplace` argument with which `td[key] = value` calls `_set_tuple` | `BEST_ATTEMPT_INPLACE` on sub, file, store, lazy store, element |
 
 A view reports the state of the tensordict that it reads, `_source`:
@@ -336,8 +334,8 @@ The implementations also reuse code in three ways:
   forwards to `_param_td` through the `_fallback` decorators in
   `nn/params.py`, so that the results keep their parameters.
   `TypedTensorDict` forwards to `_source` through the `_*_DELEGATES` lists
-  at the end of `typedtensordict.py`, and derives `_reads_return_copies`,
-  `_inplace_batch_size_change` and `_gather_inplace_warns` from it, so that
+  at the end of `typedtensordict.py`, and derives `_reads_return_copies` and
+  `_inplace_batch_size_change` from it, so that
   an in-place operation over a lazy stack, a sub-tensordict or a file takes
   the same path as on the source.
 - The two store classes share their connection, server keys, pickling and

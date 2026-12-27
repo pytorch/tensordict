@@ -44,6 +44,7 @@ from tensordict.base import (
     _packed_operand,
     _refuse_packed,
     _same_leaf_keys,
+    _StackedOther,
     _unsupported_operand,
     _unwrap,
     _write_back_inplace,
@@ -1554,12 +1555,7 @@ class _PointwiseOps:
             weight (TensorDictBase, torch.Tensor or float): the interpolation
                 weight: a number for all the leaves, or a tensordict or a
                 tensor paired like ``end``. One of ``end`` and ``weight`` can
-                be a tensordict and the other a tensor. Where a lazy stack
-                meets a tensordict that is not one, a ``weight`` tensor that
-                does not broadcast with the batch dims broadcasts with each
-                leaf from the right instead, with a ``FutureWarning``.
-                Starting with TensorDict 0.17, the default will change to
-                raising the error of the other tensordicts.
+                be a tensordict and the other a tensor.
 
         Examples:
             >>> import torch
@@ -2784,17 +2780,16 @@ class _PointwiseOps:
                 dimensions.
             other (TensorDictBase, torch.Tensor or Number): the values to take
                 where ``condition`` is ``False``. A tensordict is paired with
-                the tensordict key by key. On a
-                :class:`~tensordict.LazyStackedTensorDict`, a tensor ``other``
-                that starts with the batch shape up to the stack dimension is
-                split along that dimension, one piece per member, so it must
-                have the stack size there: expand it to the batch shape first.
-                The pieces line up with the leaves as in
-                :class:`~tensordict.TensorDict` only for the leaves with as
-                many dims as ``other``; for the others the lazy stack emits a
-                :class:`FutureWarning`: starting with TensorDict 0.17, the
-                default will change to broadcasting like TensorDict.where,
-                which aligns ``other`` with each leaf from the right.
+                the tensordict key by key. A tensor broadcasts from the right
+                with each leaf, as in :func:`torch.where`; on a
+                :class:`~tensordict.LazyStackedTensorDict`, with each stacked
+                leaf (since TensorDict 0.17). A tensor that does not start
+                with the batch shape up to the stack dim goes whole to each
+                member, as in 0.16. A lazy stack that holds a ``Packed`` entry
+                splits along the stack dim a tensor that starts with the batch
+                shape up to it, as 0.16 did. A lazy stack raises
+                a ``RuntimeError`` where a member cannot hold its row of the
+                result, or where that row mixes the data of several members.
 
         Keyword Args:
             out (TensorDictBase, optional): the tensordict to write the result
@@ -2853,8 +2848,12 @@ class _PointwiseOps:
         Takes the arguments of :meth:`where` as they are and returns its result,
         written into ``out`` when ``out`` is given. The base pairs the entries
         by key. :class:`~tensordict.LazyStackedTensorDict` splits ``condition``
-        (and a tensordict or batch-shaped tensor ``other``) along the stack dim,
-        runs :meth:`where` on each member and stacks the results lazily.
+        (and a tensordict ``other``) along the stack dim, runs :meth:`where` on
+        each member and stacks the results lazily. It splits a tensor ``other``
+        too where that gives the dense result, and else passes it as a
+        ``_StackedOther``, which gives each member leaf its row of the dense
+        result. A stack that holds a ``Packed`` entry splits a tensor ``other``
+        as 0.16 did.
         """
         expanded = {}
         if _is_tensor_collection(type(other)):
@@ -2927,17 +2926,48 @@ class _PointwiseOps:
                 )
             return result
         else:
+            if isinstance(other, _StackedOther):
+                parts = {}
 
-            def func(tensor):
-                return torch.where(
-                    condition=_expand_as_right_by_shape(expanded, condition, tensor),
-                    input=tensor,
-                    other=other,
+                def func(key, tensor):
+                    if not isinstance(tensor, Tensor):
+                        # None: 0.16 checked no lazy stack below a dense member
+                        return tensor.where(
+                            condition,
+                            other._replace(batch_sizes=(*other.batch_sizes, None)),
+                        )
+                    cond = _expand_as_right_by_shape(expanded, condition, tensor)
+                    # the leaf of a sub-tensordict keeps the batch dims of that
+                    # sub-tensordict, which holds it
+                    holder = (
+                        self if type(key) is str else self._get_tuple(key[:-1], None)
+                    )
+                    # through the class, as ty cannot narrow `other` here
+                    return _StackedOther.where(
+                        other, cond, tensor, holder.batch_dims, parts
+                    )
+
+                result = self._fast_apply(
+                    func,
+                    named=True,
+                    nested_keys=True,
+                    propagate_lock=True,
+                    is_leaf=_is_leaf_or_lazy_stack,
                 )
+            else:
 
-            result = self._fast_apply(
-                func, propagate_lock=True, is_leaf=_leaf_with_packed()
-            )
+                def func(tensor):
+                    return torch.where(
+                        condition=_expand_as_right_by_shape(
+                            expanded, condition, tensor
+                        ),
+                        input=tensor,
+                        other=other,
+                    )
+
+                result = self._fast_apply(
+                    func, propagate_lock=True, is_leaf=_leaf_with_packed()
+                )
             if out is not None:
                 # As in LazyStackedTensorDict.where. A result without leaves
                 # has nothing to write, and out may be locked.
