@@ -2760,15 +2760,6 @@ def test_pin_mem_stops_when_another_thread_took_the_last_input(monkeypatch):
 # Modules that another change turns into deprecated shims over private modules.
 _NOT_PUBLIC_MODULES = {"tensordict.tabular", "tensordict.testing"}
 
-# Public functions and classes that other changes of the API cleanup remove or
-# make private, and so are left out of ``__all__``. Remove the entries as those
-# changes land; entries for names that no longer exist are ignored.
-_NOT_IN_ALL_PENDING = {
-    "tensordict.nn.functional_modules": {"set_tensor", "set_tensor_dict"},
-    "tensordict.nn.params": {"implements_for_tdparam"},
-    "tensordict.nn.utils": {"StrEnum"},
-}
-
 # Public functions and classes that stay out of ``__all__`` on purpose.
 _NOT_IN_ALL = {
     # Python < 3.11 has no typing.dataclass_transform, so these modules define a
@@ -2776,7 +2767,7 @@ _NOT_IN_ALL = {
     "tensordict.tensorclass": {"dataclass_transform"},
     "tensordict.typedtensordict": {"dataclass_transform"},
     # The names in ``discrete.__all__`` are the classes of
-    # ``tensordict.nn.distributions.distributions_maps``. rand_one_hot is
+    # ``tensordict.nn.distributions._distributions_maps``. rand_one_hot is
     # public through ``tensordict.nn``.
     "tensordict.nn.distributions.discrete": {"rand_one_hot"},
 }
@@ -2809,9 +2800,7 @@ def test_public_module_all(module_name):
     # A name served by a module __getattr__ is not in vars(module).
     undefined = [name for name in module_all if name not in namespace]
     assert not undefined, f"{module_name}.__all__ lists undefined names: {undefined}"
-    exempt = _NOT_IN_ALL_PENDING.get(module_name, set()) | _NOT_IN_ALL.get(
-        module_name, set()
-    )
+    exempt = _NOT_IN_ALL.get(module_name, set())
     missing = sorted(
         name
         for name, obj in namespace.items()
