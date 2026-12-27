@@ -2618,9 +2618,21 @@ class LazyStackedTensorDict(TensorDictBase):
                     _bs = td.batch_size
                     _device = td.device
                     if device != _device:
-                        raise RuntimeError(
-                            f"devices differ, got {device} and {_device}"
+                        # A mapped string can keep device=None when its
+                        # parent moves to CPU (#3875). Keep both members
+                        # intact: the stack reports no common device.
+                        unset, other = (
+                            (td0, _device) if device is None else (td, device)
                         )
+                        if not (
+                            self._is_non_tensor
+                            and unset.device is None
+                            and other.type == "cpu"
+                            and unset.is_memmap()
+                        ):
+                            raise RuntimeError(
+                                f"devices differ, got {device} and {_device}"
+                            )
                     if _bs != _batch_size:
                         if strict_shape or len(_bs) != len(_batch_size):
                             raise RuntimeError(

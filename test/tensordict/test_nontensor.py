@@ -162,6 +162,24 @@ class TestNonTensorData:
             batch_size=[],
         )
 
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_memmap_string_with_cpu_member(self, reverse):
+        mapped = TensorDict(s="a").memmap_()
+        plain = TensorDict(s="b", device="cpu")
+        rows = [plain, mapped] if reverse else [mapped, plain]
+        for stack in (lazy_stack, torch.stack):
+            result = stack(rows).get("s")
+            assert result.tolist() == [row["s"] for row in rows]
+            assert result.device is None
+        assert mapped.get("s").device is None
+
+    def test_memmap_string_device_mismatch(self):
+        mapped = TensorDict(s="a").memmap_().get("s")
+        with pytest.raises(RuntimeError, match="devices differ"):
+            NonTensorStack(mapped, NonTensorData("b", device="meta"))
+        with pytest.raises(RuntimeError, match="devices differ"):
+            lazy_stack([TensorDict(), TensorDict(device="cpu")])
+
     @set_capture_non_tensor_stack(False)
     def test_consolidate_nested(self):
         import pickle
