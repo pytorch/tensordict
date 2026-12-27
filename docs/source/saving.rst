@@ -801,11 +801,10 @@ which round-trips them exactly without unpickling arbitrary objects:
 
 The zarr backend has a separate, additive ``allow_pickle`` read policy on
 ``from_zarr`` and ``PersistentTensorDict``. ``False`` rejects pickle before
-decoding; ``True`` permits it for trusted data; the current default,
-``None``, reads it with a ``FutureWarning`` only when a pickled field is
-accessed. Starting with TensorDict 0.17, the default will change to
-``allow_pickle=False`` for zarr. The memory-mapped loader already rejects
-pickle by default since 0.16. Tensor and JSON zarr entries need no opt-in.
+decoding; ``True`` permits it for trusted data. The default, ``None``,
+rejects it as ``False`` does (since TensorDict 0.17), when a pickled field
+is accessed. The memory-mapped loader rejects pickle by default since 0.16.
+Tensor and JSON zarr entries need no opt-in.
 See :ref:`storage-zarr` for the policy of newly written stores.
 
 tensordict also protects the paths that it writes:

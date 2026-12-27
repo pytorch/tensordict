@@ -28,9 +28,9 @@ __all__ = [
     "_populate_empty",
     "_populate_memmap",
     "_populate_storage",
+    "_raise_if_existing_file_smaller",
     "_save_metadata",
     "_update_metadata",
-    "_warn_if_existing_file_smaller",
 ]
 
 
@@ -410,16 +410,12 @@ def _memmap_filename(prefix, key, robust_key) -> str | None:
     return str(prefix / f"{safe_key}.memmap")
 
 
-def _warn_if_existing_file_smaller(value, key, filename) -> None:
-    """Warns that ``memmap_like`` will grow an existing file smaller than ``value``.
+def _raise_if_existing_file_smaller(value, key, filename) -> None:
+    """Raises if ``memmap_like`` would map an existing file smaller than ``value`` (#2968).
 
-    Call it on the thread of the user's call, before the file is mapped. A
-    warning emitted in an executor thread is not seen by the caller's
-    ``warnings.catch_warnings`` on free-threaded builds, and its stacklevel
-    would point at the thread pool (#2968).
+    Call it on the thread of the user's call, before a job maps and grows the
+    file, so that the error comes at the call.
     """
-    from .utils import _user_stacklevel
-
     if os.path.islink(filename):
         # Mapping through a symlink raises anyway.
         return
@@ -434,16 +430,11 @@ def _warn_if_existing_file_smaller(value, key, filename) -> None:
         numel = value.numel()
     nbytes = value.dtype.itemsize * numel
     if file_size < nbytes:
-        warnings.warn(
-            f"memmap_like grew the existing file {filename} from "
-            f"{file_size} to {nbytes} bytes for the leaf {key!r} of dtype "
-            f"{value.dtype}, so the leaf mixes the old values and zeros. "
-            "Starting with TensorDict 0.17, the default will change to "
-            "raising a RuntimeError when an existing file is smaller than "
-            "the leaf. Remove the file, or use a new prefix, to get a "
-            "file filled with zeros.",
-            FutureWarning,
-            stacklevel=_user_stacklevel(),
+        raise RuntimeError(
+            f"memmap_like found the existing file {filename} of {file_size} "
+            f"bytes, smaller than the {nbytes} bytes of the leaf {key!r} of "
+            f"dtype {value.dtype}. Remove the file, or use a new prefix, to "
+            "get a file filled with zeros."
         )
 
 
@@ -457,15 +448,14 @@ def _populate_memmap(
     like,
     existsok,
     robust_key,
-    warn_existing_size=True,
+    check_existing_size=True,
 ):
     """Populates ``dest`` with a memory-mapped copy of ``value``.
 
-    With ``like=True`` and ``warn_existing_size=True`` (as in ``memmap_like``),
-    an existing file smaller than the leaf is grown and mapped with a
-    FutureWarning (#2968). A caller that runs this in an executor passes
-    ``warn_existing_size=False`` and calls
-    :func:`_warn_if_existing_file_smaller` itself first.
+    With ``like=True`` and ``check_existing_size=True`` (as in ``memmap_like``),
+    an existing file smaller than the leaf raises (#2968). A caller that runs
+    this in an executor passes ``check_existing_size=False`` and calls
+    :func:`_raise_if_existing_file_smaller` itself first.
     """
     _raise_if_jagged(value, key)
     filename = _memmap_filename(prefix, key, robust_key)
@@ -473,8 +463,8 @@ def _populate_memmap(
     if value.is_nested:
         # a copy, because value can read it from the file that is written below
         shape = _shape(value, nested_shape=True).clone()
-    if like and warn_existing_size and existsok and filename is not None:
-        _warn_if_existing_file_smaller(value, key, filename)
+    if like and check_existing_size and existsok and filename is not None:
+        _raise_if_existing_file_smaller(value, key, filename)
     memmap_tensor = MemoryMappedTensor.from_tensor(
         value.data if value.requires_grad else value,
         filename=filename,
@@ -552,7 +542,7 @@ def _warn_if_reserved_entry_name(key) -> None:
     """Warns that the entry ``key`` is not loaded back, if meta.json uses its name (#3455).
 
     Call it on the thread of the user's call, as for
-    :func:`_warn_if_existing_file_smaller`.
+    :func:`_raise_if_existing_file_smaller`.
     """
     if key in _RESERVED_ENTRY_NAMES:
         from .utils import _user_stacklevel

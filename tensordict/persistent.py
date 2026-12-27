@@ -167,10 +167,14 @@ class _PersistentBackend:
     # set while from_dict writes data with a known batch size: groups then get
     # their metadata when they are created
     metadata_on_create = False
-    # Pickles made before the zarr read policy retain the warning default.
+    # Pickles made before the zarr read policy get the default, which rejects
+    # pickled values.
     allow_pickle: bool | None = None
     # what the storage library raises for a missing key
     missing_errors: tuple[type[Exception], ...] = (KeyError,)
+    # set by from_h5, whose h5 files restore their stored batch sizes and
+    # names (#3263): an h5 file opened otherwise keeps those of the call
+    restores_metadata = False
 
     def __init__(self, locking=None):
         self.locking = locking
@@ -618,16 +622,9 @@ class _H5Backend(_PersistentBackend):
     def read_non_tensor(self, node):
         value = node[()]
         if isinstance(value, bytes) and self._has_attr(node, _H5_STR_ATTR):
-            warnings.warn(
-                f"The h5 backend of PersistentTensorDict reads the string "
-                f"{node.name!r}, which tensordict wrote, as bytes. Starting with "
-                "TensorDict 0.17, the default will change to reading it as str, "
-                "as the other backends do. To support both, decode only bytes: "
-                "`value.decode() if isinstance(value, bytes) else value`.",
-                FutureWarning,
-                stacklevel=_user_stacklevel(),
-            )
-        elif isinstance(value, np.generic) and self._has_attr(node, _H5_NUMBER_ATTR):
+            # a str that tensordict wrote, which h5py stores as UTF-8
+            return value.decode()
+        if isinstance(value, np.generic) and self._has_attr(node, _H5_NUMBER_ATTR):
             import h5py
 
             # warns once per file and dataset
@@ -765,6 +762,9 @@ class _H5Backend(_PersistentBackend):
             type(value) is np.ndarray and value.dtype.kind == "S"
         ):
             self._write_lengths(node, value)
+            if not isinstance(value, str) and self._has_attr(node, _H5_STR_ATTR):
+                # bytes over a str that tensordict wrote read back as bytes
+                del node.attrs[_H5_STR_ATTR]
         if isinstance(value, str) or (
             # the dtype of a non-tensor value carries metadata
             type(value) is np.ndarray and value.dtype.metadata
@@ -1105,8 +1105,6 @@ class _H5Backend(_PersistentBackend):
     def create_group(self, file, key, metadata=None) -> None:
         file.create_group(key)
 
-    # read_attrs_metadata stays a no-op until 0.17, when from_h5 starts to
-    # restore the stored metadata (#3263); stored_attrs_metadata reads it
     def write_attrs_metadata(self, group, metadata: dict) -> None:
         try:
             group.attrs[_H5_METADATA_ATTR] = json.dumps(metadata)
@@ -1114,8 +1112,10 @@ class _H5Backend(_PersistentBackend):
             # best effort, as with zarr
             pass
 
-    def stored_attrs_metadata(self, group) -> dict | None:
+    def read_attrs_metadata(self, group) -> dict | None:
         """The metadata that :meth:`write_attrs_metadata` stored on ``group``, or ``None``."""
+        if not self.restores_metadata:
+            return None
         try:
             metadata = json.loads(group.attrs[_H5_METADATA_ATTR])
         except Exception:
@@ -1549,22 +1549,12 @@ class _ZarrBackend(_PersistentBackend):
             return json.loads(node[...].tobytes().decode("utf-8"))
         if encoding != "pickle":
             raise ValueError(f"Unknown zarr non-tensor encoding: {encoding!r}.")
-        if self.allow_pickle is False:
+        if not self.allow_pickle:
             raise RuntimeError(
                 "Refusing to load pickled non-tensor data from a zarr TensorDict. "
                 "Pickle can execute arbitrary code. Pass allow_pickle=True only "
                 "when the saved data is trusted. "
                 f"Refused node: {node.name!r}"
-            )
-        if self.allow_pickle is None:
-            warnings.warn(
-                "PersistentTensorDict is loading a pickled non-tensor zarr field. "
-                "This is only safe for trusted data. Starting with TensorDict "
-                "0.17, the default will change to allow_pickle=False. Pass "
-                "allow_pickle=True to acknowledge trusted data or "
-                "allow_pickle=False to reject pickle now.",
-                FutureWarning,
-                stacklevel=_user_stacklevel(),
             )
         return pickle.loads(node[...].tobytes())
 
@@ -2090,10 +2080,9 @@ class PersistentTensorDict(
     mean that the data is stored on that device: the entries are cast to it
     when they are read.
 
-    With the h5 backend, a string comes back as ``bytes``. Starting with
-    TensorDict 0.17, the default will change to ``str`` for the strings that
-    tensordict wrote, which it marks with an attribute; reading one as
-    ``bytes`` warns until then. Strings that other tools wrote stay ``bytes``.
+    With the h5 backend, a string that tensordict wrote, which it marks with
+    an attribute, comes back as ``str`` (since TensorDict 0.17, as with the
+    other backends). Strings that other tools wrote come back as ``bytes``.
 
     With the h5 backend, a Python ``int``, ``float``, ``bool`` or ``complex``
     comes back as a NumPy scalar, such as ``numpy.int64``. Starting with
@@ -2137,10 +2126,9 @@ class PersistentTensorDict(
         allow_pickle (bool, optional): with the zarr backend, whether
             pickled non-tensor entries can be read. Pickle can run arbitrary
             code: pass ``True`` only for trusted data. ``False`` raises
-            before decoding a pickle. Defaults to ``None``, which reads them
-            with a ``FutureWarning``. Starting with TensorDict 0.17, the
-            default will change to ``allow_pickle=False``. Tensor and JSON
-            entries, and the h5 backend, are not affected.
+            before decoding a pickle. Defaults to ``None``, which raises as
+            ``False`` does (since TensorDict 0.17). Tensor and JSON entries,
+            and the h5 backend, are not affected.
         **kwargs: passed to :meth:`h5py.Group.create_dataset` (h5 backend) or
             :meth:`zarr.Group.create_array` (zarr backend) when an entry is
             written. With the zarr backend, arrays are stored as a single
@@ -2308,21 +2296,29 @@ class PersistentTensorDict(
         mode="r",
         batch_size: torch.Size | None = None,
         non_tensor_as_stack: bool = False,
+        auto_batch_size: bool = False,
     ):
         """Opens an h5 file; the public :meth:`~.from_h5` calls it.
 
-        Without ``batch_size``, each nested tensordict gets the largest batch
-        size that its entries share.
+        The batch sizes and names are restored as by :meth:`~._open_zarr`.
+        With ``auto_batch_size``, a stored root batch size that does not fit
+        the entries is inferred instead, as before 0.17.
         """
         out = cls(
             filename=filename,
             mode=mode,
             batch_size=batch_size,
             non_tensor_as_stack=non_tensor_as_stack,
+            validate_batch_size=False,
         )
+        # before the check of the batch size, which reads the nested groups
+        out._backend.restores_metadata = True
         if batch_size is None:
-            # determine batch size
-            _set_max_batch_size(out)
+            out._restore_batch_size(
+                infer_unfit=auto_batch_size, resized=auto_batch_size
+            )
+        else:
+            out._check_batch_size(out._batch_size)
         return out
 
     @classmethod
@@ -2334,6 +2330,7 @@ class PersistentTensorDict(
         batch_size: torch.Size | None = None,
         non_tensor_as_stack: bool = False,
         allow_pickle: bool | None = None,
+        auto_batch_size: bool = False,
     ):
         """Opens a zarr store; the public :meth:`~.from_zarr` calls it.
 
@@ -2351,18 +2348,45 @@ class PersistentTensorDict(
             allow_pickle=allow_pickle,
         )
         if batch_size is None:
-            metadata = out._backend.read_attrs_metadata(out.file)
-            if metadata is not None and metadata.get("batch_size") is not None:
-                batch_size = torch.Size(metadata["batch_size"])
-                out._check_batch_size(batch_size)
-                out._batch_size = batch_size
-                names = metadata.get("names")
-                if names:
-                    out.names = names
-            else:
-                # foreign zarr store: determine batch size
-                _set_max_batch_size(out)
+            out._restore_batch_size(resized=auto_batch_size)
         return out
+
+    def _restore_batch_size(
+        self, infer_unfit: bool = False, resized: bool = False
+    ) -> None:
+        """Sets the batch size and names stored in the attributes of the root, or else the largest batch size of the entries.
+
+        Each nested tensordict gets its stored batch size when it is read (see
+        :meth:`~._make_nested`). A stored batch size that does not fit the
+        entries raises, or with ``infer_unfit`` is inferred. ``resized`` says
+        that :meth:`~.auto_batch_size_` follows.
+        """
+        metadata = self._backend.read_attrs_metadata(self.file) or {}
+        batch_size = metadata.get("batch_size")
+        if batch_size is not None:
+            batch_size = torch.Size(batch_size)
+            # the check caches the nested tensordicts: one without a stored
+            # batch size takes the root's, unless auto_batch_size_ follows
+            old_batch_size = self._batch_size
+            if not resized:
+                self._batch_size = batch_size
+            try:
+                self._check_batch_size(batch_size)
+            except ValueError:
+                self._batch_size = old_batch_size
+                if not infer_unfit:
+                    raise
+                # such as an UnbatchedTensor, saved as a plain array
+                batch_size = None
+        if batch_size is not None:
+            self._batch_size = batch_size
+            names = metadata.get("names")
+            if names:
+                self.names = names
+        else:
+            # a file written by another program or an older tensordict, or a
+            # stored batch size that from_h5(auto_batch_size=True) infers
+            _set_max_batch_size(self)
 
     @classmethod
     def from_dict(
@@ -2996,31 +3020,26 @@ class PersistentTensorDict(
             self._erase_names()
             self._set_names(list(names[:ndim]) + [None] * (ndim - len(names)))
 
-    # Override: a nested name that clashes with the new names warns and is
-    # dropped until 0.17, where it raises as on TensorDict.
+    # Override: renames the cached sub-tensordicts. A nested name that clashes
+    # with the new names, at any depth, raises before any is renamed, as on
+    # TensorDict.
     def _rename_subtds(self, names):
+        for item, td_names in self._subtd_renames(names):
+            item.rename_(*td_names)
+
+    def _subtd_renames(self, names) -> list:
+        """The cached sub-tensordicts and their new names; raises for a name clash at any depth."""
         if names is None:
             names = [None] * self.ndim
+        renames = []
         for key, item in self._nested_tensordicts.items():
             if is_tensor_collection(item):
                 td_names = list(names) + list(item.names)[self.ndim :]
-                clash = [
-                    n for n in td_names[self.ndim :] if n is not None and n in names
-                ]
-                if clash:
-                    # nested names were dropped before #2252, so this did not raise
-                    warnings.warn(
-                        f"The new names {list(names)} clash with the names "
-                        f"{clash} of the nested tensordict at key {key!r}, so "
-                        "those dims are left unnamed. Starting with TensorDict "
-                        "0.17, the default will change to raising a "
-                        "ValueError, as TensorDict does.",
-                        FutureWarning,
-                        stacklevel=4,
+                if any(n is not None and n in names for n in td_names[self.ndim :]):
+                    raise ValueError(
+                        f"Some dimension names are non-unique: {td_names} "
+                        f"for the nested tensordict at key {key}."
                     )
-                    td_names = list(names) + [
-                        None if n in clash else n for n in td_names[self.ndim :]
-                    ]
                 if (
                     item.batch_dims < self.ndim
                     and sum(n is None for n in td_names) == item.batch_dims
@@ -3029,27 +3048,26 @@ class PersistentTensorDict(
                     # store) drops these names: drop them without the
                     # warning for a list of the wrong length
                     td_names = [None] * item.batch_dims
-                item.rename_(*td_names)
+                if isinstance(item, PersistentTensorDict):
+                    # checks the groups below it
+                    item._subtd_renames(td_names)
+                renames.append((item, td_names))
+        return renames
 
     # Override: deletes the node in the file.
     def _del(self, key: tuple[str, ...]) -> None:
         path = self._process_key(key)
         # h5py raises a KeyError for a missing key, zarr does not
         missing = self.backend == "zarr" and not self._backend.contains(self.file, path)
+        # zarr raises its read-only error first
         self._backend.delete(self.file, path)
         # a sub-tensordict read before keeps the deleted group: drop it, so that
         # a new entry at this key gets a fresh one
         self._forget_nested(key)
         if missing:
-            # stacklevel 4: skip del_ and its _lock_blocked wrapper
-            warnings.warn(
-                f"{type(self).__name__}.del_ of a missing key "
-                f"{key[0] if len(key) == 1 else key!r} does "
-                "nothing today with the zarr backend. Starting with TensorDict "
-                "0.17, the default will change to raising a KeyError, as "
-                "TensorDict does.",
-                FutureWarning,
-                stacklevel=4,
+            raise KeyError(
+                f"key {key[0] if len(key) == 1 else key!r} not found in "
+                f"{type(self).__name__}."
             )
 
     # Override: a TensorDict skeleton, built without reading the tensors: only
@@ -4012,6 +4030,7 @@ class PersistentTensorDict(
                 self.mode,
             )
             clone.mode = self.mode
+            clone._backend.restores_metadata = self._backend.restores_metadata
             clone._nested_tensordicts = nested_tds
             clone._link_nested()
             clone._pin_mem = False
@@ -4098,105 +4117,6 @@ class PersistentTensorDict(
 
 
 _register_tensor_class(PersistentTensorDict)
-
-
-def _restored_batch_size(metadata, parent_size):
-    """The batch size that a group gets from its stored ``metadata``, as on zarr: its own, or else its parent's."""
-    if metadata is not None and metadata.get("batch_size") is not None:
-        return metadata["batch_size"]
-    return parent_size
-
-
-def _auto_batch_size_kept(group, size, batch_dims):
-    """The batch size that ``auto_batch_size_`` gives the tensordict of the h5 ``group`` when it starts with ``size``, or ``None`` if it doesn't depend on it.
-
-    An empty tensordict keeps ``size``, and a non-tensor entry other than a
-    stack has it, as ``auto_batch_size_`` does. Reads the types of the
-    datasets only.
-    """
-    import h5py
-
-    gid = group.id
-    names = list(gid)
-    if not names:
-        return size[:batch_dims] if batch_dims else size
-    for name in names:
-        try:
-            dataset = h5py.h5d.open(gid, name)
-        except _H5Backend.missing_errors:
-            # a nested group
-            continue
-        if dataset.get_type().get_class() in (h5py.h5t.INTEGER, h5py.h5t.FLOAT):
-            continue
-        if dataset.dtype not in _NUMPY_TO_TORCH_DTYPE_DICT and not h5py.h5a.exists(
-            dataset, _STACK_ATTR.encode()
-        ):
-            return size if batch_dims is None else size[:batch_dims]
-    return None
-
-
-def _warn_h5_metadata_differs(
-    td: PersistentTensorDict, batch_size, auto_batch_size: bool, batch_dims
-) -> None:
-    """Warns when ``from_h5`` returns other batch sizes or names than restoring the stored ones would, as ``from_zarr`` does (#3263).
-
-    Reads the group attributes only. Restoring them, the root keeps
-    ``batch_size`` when it is passed, and gets no names then; with
-    ``auto_batch_size``, the inferred batch sizes replace the stored ones,
-    except where :func:`_auto_batch_size_kept`.
-    """
-    stored = td._backend.stored_attrs_metadata
-    metadata = stored(td.file)
-    if metadata is None:
-        # every writer stores the root: a file written before 0.15.4, or by
-        # another program, loads as it did, without a warning
-        return
-    if batch_size is None:
-        differs = any(name is not None for name in metadata.get("names") or ())
-        # from_h5 has opened every nested group to infer its batch size; the
-        # cache also holds entries under nested keys, which are not walked
-        pending = [(td, None)]
-        while pending and not differs:
-            td, parent_size = pending.pop()
-            size = _restored_batch_size(stored(td.file), parent_size)
-            restored = size
-            if auto_batch_size and size is not None and size != list(td.batch_size):
-                restored = _auto_batch_size_kept(td.file, size, batch_dims)
-            differs = restored is not None and restored != list(td.batch_size)
-            pending.extend(
-                (nested, size)
-                for key, nested in td._nested_tensordicts.items()
-                if isinstance(key, str) or len(key) == 1
-            )
-    else:
-        import h5py
-
-        # every nested tensordict has the batch size of the root, so a group
-        # without a stored one keeps it; list the groups without opening the
-        # datasets
-        batch_size = list(td.batch_size)
-        groups = []
-        h5py.h5o.visit(
-            td.file.id,
-            lambda name, info: (
-                groups.append(name) if info.type == h5py.h5o.TYPE_GROUP else None
-            ),
-            info=True,
-        )
-        differs = any(
-            _restored_batch_size(stored(td.file[name]), batch_size) != batch_size
-            for name in groups
-        )
-    if differs:
-        warnings.warn(
-            "This h5 file stores the batch sizes or the dim names of the "
-            "tensordict it was written from, and from_h5 returns other ones. "
-            "Starting with TensorDict 0.17, the default will change to "
-            "restoring the stored ones, as from_zarr does. With batch_size, "
-            "only the nested tensordicts get their stored batch sizes.",
-            FutureWarning,
-            stacklevel=_user_stacklevel(),
-        )
 
 
 def _set_max_batch_size(source: PersistentTensorDict):

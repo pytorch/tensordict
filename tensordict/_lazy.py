@@ -90,7 +90,9 @@ from tensordict.base import (
     _NestedReadsCopies,
     _on_copies,
     _packed_above,
-    _READ_ONLY_CALL,
+    _raise_if_read_only,
+    _raise_read_only,
+    _reads_copies_under,
     _register_tensor_class,
     _rename_entries,
     _SELF_NESTING_ERROR,
@@ -101,7 +103,6 @@ from tensordict.base import (
     _unwrap,
     _UPDATE_ROOT,
     _warn_names_length,
-    _warn_read_only,
     _warn_set_at_cast,
     _warn_stack_dim_name_taken,
     _write_back_members,
@@ -1079,6 +1080,40 @@ def _is_plain_tensor(tensor) -> bool:
         and not tensor.is_nested
         and not tensor.is_quantized
         and not torch._C._functorch.is_batchedtensor(tensor)
+    )
+
+
+def _holds_read_only_file(td: TensorDictBase, keys: list | None) -> bool:
+    """Whether ``td`` is or holds a tensordict stored in a file opened read-only, such as an h5 file, that ``td.update_(..., keys_to_update=keys)`` can write.
+
+    With ``keys``, only the entries that ``_reads_copies_under`` reads are
+    read where ``td`` reads no copies itself. No data of a file is read.
+    """
+    if type(td) is not TensorDict:
+        td = _unwrap(td)
+        if td._reads_return_copies:
+            return td._storage_is_read_only()
+    elif keys is not None:
+        # the walk of _reads_copies_under, for the common case at less cost
+        for key in keys:
+            node = td
+            for part in key:
+                node = node._tensordict.get(part)
+                if type(node) is not TensorDict:
+                    break
+            if type(node) is not Tensor:
+                break
+        else:
+            # each key leads through exact TensorDicts to a tensor
+            return False
+    if keys is not None and not _reads_copies_under(td, keys):
+        return False
+    if isinstance(td, LazyStackedTensorDict):
+        return any(_holds_read_only_file(member, None) for member in td.tensordicts)
+    return any(
+        _holds_read_only_file(value, None)
+        for value in td.values()
+        if _is_tensor_collection(type(value)) and not _is_non_tensor(type(value))
     )
 
 
@@ -4555,24 +4590,15 @@ class LazyStackedTensorDict(TensorDictBase):
 
     # Override: where a member reads copies, each member zeros itself, so that
     # a file member writes zeros without reading its data, as one file does
-    # (_fills_without_reading). A read-only member is left unchanged, with one
-    # warning for the call, as in the other in-place methods of a stack.
+    # (_fills_without_reading). A read-only member raises before any member
+    # is written, as in the other in-place methods of a stack.
     def zero_(self) -> Self:
         if not self._reads_return_copies:
             return self._zero_()
-        running = getattr(_READ_ONLY_CALL, "running", False)
-        _READ_ONLY_CALL.running = True
-        try:
-            for td in self.tensordicts:
-                # a nested stack skips its own read-only members
-                if isinstance(td, LazyStackedTensorDict) or not (
-                    td._storage_is_read_only()
-                ):
-                    td.zero_()
-        finally:
-            _READ_ONLY_CALL.running = running
         if self._storage_is_read_only():
-            _warn_read_only("zero_")
+            _raise_read_only("zero_")
+        for td in self.tensordicts:
+            td.zero_()
         return self
 
     # Override: the base implementation reads the leaves of the stack under
@@ -4585,6 +4611,7 @@ class LazyStackedTensorDict(TensorDictBase):
         name = method.__name__.lstrip("_")
         written = _Written(name, (*args, *kwargs.values()))
         copies = self._stack_of_copies(written)
+        _raise_if_read_only(written, name)
         result = method(copies, *args, **kwargs)
         if result is not copies:
             # broadcasting self returns a new tensordict and writes nothing
@@ -6128,17 +6155,22 @@ class LazyStackedTensorDict(TensorDictBase):
                 _UPDATE_ROOT.roots = (*roots, [self, None])
         try:
             # the members on other routes are written first: one that raises
-            # leaves the planned members unchanged
-            for td_dest, td_source, plan in _zip_strict(
-                self.tensordicts, pieces, plans
-            ):
-                if plan is None:
-                    td_dest.update_(
-                        td_source,
-                        clone=clone,
-                        non_blocking=non_blocking,
-                        keys_to_update=keys_to_update,
-                    )
+            # leaves the planned members unchanged. Of these, the members that
+            # hold a file opened read-only go first, so that their error comes
+            # before any other member is written.
+            tds = self.tensordicts
+            others = [i for i, plan in enumerate(plans) if plan is None]
+            if any(_holds_read_only_file(tds[i], keys_to_update) for i in others[1:]):
+                others.sort(
+                    key=lambda i: not _holds_read_only_file(tds[i], keys_to_update)
+                )
+            for i in others:
+                tds[i].update_(
+                    pieces[i],
+                    clone=clone,
+                    non_blocking=non_blocking,
+                    keys_to_update=keys_to_update,
+                )
             if dests:
                 try:
                     _copy_leaves(dests, sources, non_blocking)
