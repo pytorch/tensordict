@@ -274,7 +274,6 @@
   "invalid-assignment": 4,
   "invalid-overload": 2,
   "invalid-property-type-override": 1,
-  "invalid-return-type": 2,
   "no-matching-overload": 5,
   "possibly-missing-submodule": 1,
   "unresolved-attribute": 4
@@ -285,7 +284,6 @@
   "invalid-assignment": 2,
   "invalid-overload": 2,
   "invalid-property-type-override": 1,
-  "invalid-return-type": 1,
   "no-matching-overload": 1
  },
  "tensordict/nn/tensorclass_module.py": {

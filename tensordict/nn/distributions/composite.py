@@ -9,7 +9,6 @@ from collections.abc import Mapping
 from typing import Any, Dict, TYPE_CHECKING
 
 import torch
-from tensordict._deprecation import warn_deprecated
 from tensordict._td import TensorDict
 from tensordict.base import _refuse_rows, TensorDictBase
 from tensordict.nn.utils import composite_lp_aggregate
@@ -641,7 +640,6 @@ class CompositeDistribution(d.Distribution, Mapping):
         self,
         samples_mc: int = 1,
         *,
-        aggregate_probabilities: bool | None = None,
         include_sum: bool | None = None,
     ) -> torch.Tensor | TensorDictBase:
         """Computes the entropy of each component, or their sum.
@@ -655,10 +653,6 @@ class CompositeDistribution(d.Distribution, Mapping):
                 estimate. Defaults to ``1``.
 
         Keyword Args:
-            aggregate_probabilities (bool, optional): deprecated and ignored,
-                will be removed in TensorDict 0.17. A value other than
-                ``None`` emits a ``DeprecationWarning``. Use
-                :func:`~tensordict.nn.set_composite_lp_aggregate` instead.
             include_sum (bool, optional): used while
                 :func:`~tensordict.nn.composite_lp_aggregate` is ``False``: if
                 ``True``, the tensordict also holds the summed entropy at
@@ -689,12 +683,6 @@ class CompositeDistribution(d.Distribution, Mapping):
             ...     dist.entropy()
             tensor([7.9783, 7.9783, 7.9783])
         """
-        if aggregate_probabilities is not None:
-            warn_deprecated(
-                "CompositeDistribution.entropy(aggregate_probabilities=...), which has no effect,",
-                removal="0.17",
-                replacement="set_composite_lp_aggregate",
-            )
         aggregate_probabilities = composite_lp_aggregate()
         if include_sum is None:
             include_sum = composite_lp_aggregate()

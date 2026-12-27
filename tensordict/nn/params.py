@@ -31,7 +31,6 @@ from typing import (
 
 import torch
 from tensordict._archive import _td_method
-from tensordict._deprecation import deprecated_attributes
 from tensordict._lazy import _CustomOpTensorDict, LazyStackedTensorDict
 from tensordict._nestedkey import NestedKey
 from tensordict._td import _SubTensorDict, TensorDict
@@ -2562,13 +2561,3 @@ def _empty_like(td: TensorDictBase, *args, **kwargs) -> TensorDictBase:
 
 
 _register_tensor_class(TensorDictParams)
-
-
-__getattr__ = deprecated_attributes(
-    __name__,
-    {
-        "TDPARAM_HANDLED_FUNCTIONS": (_TDPARAM_HANDLED_FUNCTIONS, None),
-        "implements_for_tdparam": (_implements_for_tdparam, None),
-    },
-    removal="0.17",
-)

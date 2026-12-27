@@ -12,7 +12,6 @@ from enum import Enum
 from typing import Any, Callable
 
 import torch
-from tensordict._deprecation import deprecated_attributes
 from tensordict._nestedkey import NestedKey
 from tensordict.utils import (
     _ContextManager,
@@ -926,8 +925,3 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
     def unset(self):
         """Restores the mode that :meth:`set` replaced."""
         return self.__exit__(None, None, None)
-
-
-__getattr__ = deprecated_attributes(
-    __name__, {"StrEnum": (_StrEnum, None)}, removal="0.17"
-)

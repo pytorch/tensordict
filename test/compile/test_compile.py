@@ -4818,8 +4818,7 @@ class TestNN:
 
     @set_composite_lp_aggregate(False)
     def test_prob_module_default_out_key(self, mode):
-        # Without out_keys, the sample is written at "_"; the FutureWarning
-        # about it must not break a fullgraph compile (#2971)
+        # Without out_keys, the sample is not written at "_" (#2971)
         prob_mod = Prob(
             in_keys=["loc", "scale"],
             distribution_class=torch.distributions.Normal,
@@ -4828,7 +4827,7 @@ class TestNN:
         td = TensorDict(loc=torch.randn(3), scale=torch.ones(3))
         prob_mod_c = torch.compile(prob_mod, fullgraph=True, mode=mode)
         out = prob_mod_c(td.copy())
-        assert set(out.keys()) == {"_", "__log_prob", "loc", "scale"}
+        assert set(out.keys()) == {"__log_prob", "loc", "scale"}
 
     @pytest.mark.parametrize("mean_raises", [False, True])
     def test_prob_module_mean(self, mode, mean_raises):
@@ -6187,10 +6186,10 @@ class TestCudaGraphs:
             ):
                 func(torch.zeros(()), 2.0)
 
-    def test_td_input_nontensor_arg_change_warns(self, compiled):
+    def test_td_input_nontensor_arg_change_raises(self, compiled):
         # pytorch/tensordict#2075: the replay of a function that takes a
         # tensordict reads the captured non-tensor arguments. A call with other
-        # values warns that it will raise in 0.17, and keeps today's result.
+        # values raises, and the next call replays.
         if not torch.cuda.is_available():
             pytest.skip("CudaGraphModule only replays graphs on CUDA")
 
@@ -6211,13 +6210,31 @@ class TestCudaGraphs:
             ((True,), {"scale": 2.0}),
             ((True, 2.0), {}),
         ]:
-            with pytest.warns(
-                FutureWarning, match="Starting with TensorDict 0.17"
-            ) as record:
-                assert func(td, *args, **kwargs)["y"] == 100
-            assert {w.filename for w in record if w.category is FutureWarning} == {
-                __file__
-            }
+            with pytest.raises(ValueError, match="other non-tensor arguments"):
+                func(td, *args, **kwargs)
+            assert func(td, True)["y"] == 100
+
+    def test_td_input_nontensor_arg_change_check(self, compiled):
+        # pytorch/tensordict#2075: the check runs before the replay, so a module
+        # put in its replay state shows it without a CUDA device
+        func = self._make_cudagraph(
+            lambda td, flag, scale=1.0: td, compiled, in_keys=[], out_keys=[]
+        )
+        func.counter = func._warmup
+        func._graph_args = [True, 2.0]
+        func._prob_modules = []
+        func._graph_batch_size = torch.Size([4])
+        td = TensorDict(x=torch.zeros(3), batch_size=[3])
+        for args, kwargs in [
+            ((False, 2.0), {}),
+            ((True,), {"scale": 3.0}),
+            ((True,), {}),
+        ]:
+            with pytest.raises(ValueError, match="other non-tensor arguments"):
+                func(td, *args, **kwargs)
+        # the same arguments pass, and the next check raises
+        with pytest.raises(ValueError, match="captured with batch_size"):
+            func(td, 1, scale=2)
 
     def test_interaction_type_change_warns(self, compiled):
         # pytorch/tensordict#2547: the replay repeats the branch that the

@@ -477,58 +477,6 @@ class TestNativeFunctorch:
         assert_close(grads, (td * 2).exp() * 2)
 
 
-class TestSetTensor:
-    def test_set_tensor_deprecation(self):
-        module = nn.Linear(2, 3)
-        module.register_buffer("buf", torch.zeros(()))
-        weight = nn.Parameter(torch.ones(3, 2))
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^tensordict\.nn\.functional_modules\.set_tensor\(\) is "
-            r"deprecated and will be removed in TensorDict 0\.17\.$",
-        ) as record:
-            tensordict.nn.functional_modules.set_tensor(module, "weight", weight)
-        assert record[0].filename == __file__
-        assert module._parameters["weight"] is weight
-        buf = torch.ones(())
-        with pytest.warns(DeprecationWarning, match="set_tensor"):
-            tensordict.nn.functional_modules.set_tensor(module, "buf", buf)
-        assert module._buffers["buf"] is buf
-        bias = torch.zeros(3)
-        with pytest.warns(DeprecationWarning, match="set_tensor"):
-            tensordict.nn.functional_modules.set_tensor(module, "bias", bias)
-        assert "bias" not in module._parameters
-        assert module.__dict__["bias"] is bias
-
-    def test_set_tensor_dict_deprecation(self):
-        module = nn.Linear(2, 3)
-        module.register_buffer("buf", torch.zeros(()))
-        weight = nn.Parameter(torch.ones(3, 2))
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^tensordict\.nn\.functional_modules\.set_tensor_dict\(\) is "
-            r"deprecated and will be removed in TensorDict 0\.17\.$",
-        ) as record:
-            tensordict.nn.functional_modules.set_tensor_dict(
-                module.__dict__, module, "weight", weight
-            )
-        assert record[0].filename == __file__
-        assert module._parameters["weight"] is weight
-        buf = torch.ones(())
-        with pytest.warns(DeprecationWarning, match="set_tensor_dict"):
-            tensordict.nn.functional_modules.set_tensor_dict(
-                module.__dict__, module, "buf", buf
-            )
-        assert module._buffers["buf"] is buf
-        bias = torch.zeros(3)
-        with pytest.warns(DeprecationWarning, match="set_tensor_dict"):
-            tensordict.nn.functional_modules.set_tensor_dict(
-                module.__dict__, module, "bias", bias
-            )
-        assert "bias" not in module._parameters
-        assert module.__dict__["bias"] is bias
-
-
 class TestPyTree(TestTensorDictsBase):
     def test_pytree_map(self):
         td = TensorDict({"a": {"b": {"c": 1}, "d": 1}, "e": 1}, [])

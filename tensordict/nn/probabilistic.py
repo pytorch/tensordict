@@ -15,7 +15,6 @@ from textwrap import indent
 from typing import Any, Callable, Dict, List, overload, TYPE_CHECKING
 
 import torch
-from tensordict._deprecation import deprecated, deprecated_attributes, warn_deprecated
 from tensordict._nestedkey import NestedKey
 from tensordict._td import TensorDict
 from tensordict.base import (
@@ -23,7 +22,6 @@ from tensordict.base import (
     _check_packed_above,
     _is_inside,
     _refuse_rows,
-    _update_keeping_whole_entries,
     is_tensor_collection,
 )
 from tensordict.nn.common import dispatch, TensorDictModuleBase
@@ -53,7 +51,6 @@ from tensordict.utils import (
     _ModeManager,
     _OwnModeBlock,
     _UNSET_MODE,
-    _user_stacklevel,
     _zip_strict,
     unravel_key,
 )
@@ -513,18 +510,12 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
             unless :func:`~tensordict.nn.skip_existing` is ``True``. Defaults
             to ``None``: for a
             :class:`~tensordict.nn.distributions.CompositeDistribution`, the
-            values of the ``name_map`` of ``distribution_kwargs`` if it has
-            one, and the keys of its ``distribution_map`` otherwise. A
-            component that ``name_map`` leaves out is written under its own
-            name but is not in ``out_keys``, and the module warns. Starting
-            with TensorDict 0.17, the default will change to ``out_keys`` that
-            include these components. For another distribution, ``None``
-            gives the key ``"_"``: the module writes the sample there, and
-            warns the first time it does.
-            Starting with TensorDict 0.17, the default will change to not
-            writing the sample at ``"_"``, which marks an output that is not
-            written, as in :class:`~tensordict.nn.TensorDictModule`. Pass
-            ``out_keys`` to keep the current keys.
+            values of the ``name_map`` of ``distribution_kwargs``, then the
+            names of the ``distribution_map`` components that it leaves out
+            (included since TensorDict 0.17). For another distribution,
+            ``None`` gives the key ``"_"``, which marks an output that is not
+            written, as in :class:`~tensordict.nn.TensorDictModule`: since
+            TensorDict 0.17, the module does not write the sample.
 
     Keyword Args:
         default_interaction_type (InteractionType or str, optional): the
@@ -572,11 +563,8 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
             ``distribution_class`` is a class (and, for a
             ``CompositeDistribution``, when ``distribution_kwargs`` holds its
             ``distribution_map``).
-        cache_dist (bool, optional): has no effect. Deprecated: passing
-            ``True`` warns, and support for ``True`` will be removed in
-            TensorDict 0.17. ``cache_dist=False``, the default, does not warn,
-            and will keep working, doing nothing, after the removal. Defaults
-            to ``False``.
+        cache_dist (bool, optional): has no effect. Since TensorDict 0.17,
+            ``True`` raises a ``ValueError``. Defaults to ``False``.
         n_empirical_estimate (int, optional): the number of samples that
             ``MEAN`` averages when the distribution has no mean. Defaults to
             ``1000``.
@@ -729,26 +717,19 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
                         "distribution_kwargs whenever the distribution is of type CompositeDistribution."
                     )
                 name_map = distribution_kwargs.get("name_map")
+                out_keys = []
                 if name_map is not None:
-                    out_keys = list(name_map.values())
+                    out_keys += name_map.values()
                     mapped = {unravel_key(name) for name in name_map}
-                    if any(
-                        unravel_key(name) not in mapped for name in distribution_map
-                    ):
-                        warnings.warn(
-                            "ProbabilisticTensorDictModule got a name_map that leaves "
-                            "out components of distribution_map and no out_keys: these "
-                            "components are written but are not in out_keys. Starting "
-                            "with TensorDict 0.17, the default will change to out_keys "
-                            "that include them. Pass out_keys to keep the current keys.",
-                            FutureWarning,
-                            stacklevel=_user_stacklevel(),
-                        )
-                else:
-                    out_keys = list(distribution_map.keys())
+                    distribution_map = [
+                        name
+                        for name in distribution_map
+                        if unravel_key(name) not in mapped
+                    ]
+                out_keys += distribution_map
             else:
                 out_keys = ["_"]
-                self._warn_default_out_key = True
+                self._writes_sample = False
         if isinstance(in_keys, dict):
             dist_keys, in_keys = zip(*in_keys.items())
             if set(map(type, dist_keys)) != {str}:
@@ -812,12 +793,9 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
             self._check_log_prob_keys(log_prob_keys, log_prob_key)
         self.n_empirical_estimate = n_empirical_estimate
         if cache_dist:
-            # Only True is deprecated. Wrapper modules pass the default on
-            # explicitly, so cache_dist=False stays accepted after the removal.
-            warn_deprecated(
-                "ProbabilisticTensorDictModule(cache_dist=True)", removal="0.17"
-            )
-        self.cache_dist = cache_dist if hasattr(distribution_class, "update") else False
+            # Wrapper modules pass the default on explicitly: False stays accepted.
+            raise ValueError("cache_dist=True has no effect: remove the argument.")
+        self.cache_dist = False
         self.return_log_prob = return_log_prob
         if isinstance(num_samples, (int, torch.SymInt)):
             num_samples = torch.Size((num_samples,))
@@ -1034,8 +1012,8 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
 
     build_dist_from_params = get_dist
 
-    # Set when out_keys defaults to ["_"]; the sample is not written there from 0.17
-    _warn_default_out_key = False
+    # False when out_keys defaults to ["_"]
+    _writes_sample = True
 
     _CHANGE_IN_C_LP_A = "The value returned by composite_lp_aggregate changed between init of {} and its execution ({} -> {}). Make sure the mode matches."
 
@@ -1222,23 +1200,9 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
             else:
                 if isinstance(out_tensors, Tensor):
                     out_tensors = (out_tensors,)
-                if (
-                    self._warn_default_out_key
-                    and not torch.compiler.is_dynamo_compiling()
-                ):
-                    self._warn_default_out_key = False
-                    warnings.warn(
-                        "ProbabilisticTensorDictModule got no out_keys and writes "
-                        'its sample at "_". Starting with TensorDict 0.17, the '
-                        'default will change to not writing the sample at "_". '
-                        "Pass out_keys to write the sample at a key of your "
-                        "choice and silence this warning.",
-                        FutureWarning,
-                        stacklevel=_user_stacklevel(),
-                    )
-                tensordict_out.update(
-                    dict(_zip_strict(self.dist_sample_keys, out_tensors))
-                )
+                samples = dict(_zip_strict(self.dist_sample_keys, out_tensors))
+                if self._writes_sample:
+                    tensordict_out.update(samples)
                 if self.return_log_prob:
                     if log_prob is None:
                         log_prob = dist.log_prob(*out_tensors)
@@ -1533,11 +1497,9 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
             With ``False`` or ``"empty"``, the modules run on a shallow copy
             of the input, so the input does not change.
 
-            Where the output lacks the sub-tensordict of a nested out key, the
-            sequence writes that whole sub-tensordict, entries that are not
-            out keys included, and warns if it holds any. Starting with
-            TensorDict 0.17, the default will change to writing only the
-            ``out_keys``.
+            The sequence writes only its ``out_keys``: since TensorDict 0.17,
+            a nested out key does not bring the other entries of its
+            sub-tensordict into the output.
 
     Raises:
         ValueError: if ``modules`` is empty.
@@ -1841,21 +1803,6 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
     _dist_sample = ProbabilisticTensorDictModule._dist_sample
     _draw_dist_sample = ProbabilisticTensorDictModule._draw_dist_sample
 
-    @property
-    @deprecated(
-        "ProbabilisticTensorDictSequential.det_part",
-        removal="0.17",
-        replacement="ProbabilisticTensorDictSequential.get_dist_params()",
-    )
-    def det_part(self):
-        """The modules that compute the distribution parameters.
-
-        .. deprecated:: 0.15
-            This property will be removed in TensorDict 0.17. Use
-            :meth:`get_dist_params` to compute the distribution parameters.
-        """
-        return self._det_part
-
     def get_dist_params(
         self,
         tensordict: TensorDictBase,
@@ -1942,9 +1889,7 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
                 tensordict_exec = tds._run_module(m, tensordict_exec, **module_kwargs)
             if tensordict_out is None:
                 return tensordict_exec
-            return _update_keeping_whole_entries(
-                tensordict_out, tensordict_exec, keys_to_update=tds.out_keys
-            )
+            return tensordict_out.update(tensordict_exec, keys_to_update=tds.out_keys)
 
     @property
     def log_prob_keys(self):
@@ -2418,9 +2363,7 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
 
         if tensordict_out is not None:
             result = tensordict_out
-            _update_keeping_whole_entries(
-                result, tensordict_exec, keys_to_update=self.out_keys
-            )
+            result.update(tensordict_exec, keys_to_update=self.out_keys)
         else:
             result = tensordict_exec
             if self._select_before_return:
@@ -2435,9 +2378,7 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
                     ]
                 else:
                     keys = list(set(self.out_keys).union(tensordict.keys(True, True)))
-                return _update_keeping_whole_entries(
-                    tensordict, result, keys_to_update=keys
-                )
+                return tensordict.update(result, keys_to_update=keys)
         return result
 
 
@@ -2452,15 +2393,3 @@ def _dynamo_friendly_to_dict(data):
                 items[k] = v.data
         return items
     return data
-
-
-__getattr__ = deprecated_attributes(
-    __name__,
-    {
-        "DETERMINISTIC_REGISTER": (
-            _DETERMINISTIC_REGISTER,
-            "a deterministic_sample attribute on the distribution",
-        ),
-    },
-    removal="0.17",
-)

@@ -4203,13 +4203,6 @@ def _trie_keys(trie: dict, prefix: tuple[str, ...] = ()) -> Iterator[tuple[str, 
             yield from _trie_keys(child, (*prefix, part))
 
 
-def _update_keeping_whole_entries(
-    dest: TensorCollection, source: Any, **kwargs: Any
-) -> TensorCollection:
-    """``dest.update(source, **kwargs)``, with which the ``tensordict.nn`` modules write their outputs (#3360, #3367)."""
-    return dest.update(source, **kwargs)
-
-
 def _warn_unsupported_operand(op: str, other: Any, result: bool) -> None:
     """Warns that ``op`` (``"__xor__"``, ``"__lt__"``, ...) returns ``result`` for ``other``, which is not a tensor collection, a tensor or a number, until 0.17 (#2979)."""
     if is_compiling():
