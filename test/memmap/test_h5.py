@@ -4213,6 +4213,31 @@ def test_update_select_empty_group_h5_source(tmp_path):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("batch_size", [[4], [3, 5]])
+def test_update_batch_size_h5_unchanged(tmp_path, batch_size):
+    # #4236: a new batch size raises before the file changes, which kept
+    # batch size [] after the error
+    file = TensorDict(
+        a=torch.zeros(3, 2),
+        n=TensorDict(b=torch.zeros(3), batch_size=[3]),
+        batch_size=[3],
+        names=["t"],
+    ).to_h5(tmp_path / "file.h5")
+    new = TensorDict(
+        a=torch.ones(*batch_size, 2),
+        n=TensorDict(b=torch.ones(*batch_size), batch_size=batch_size),
+        batch_size=batch_size,
+    )
+    with pytest.raises(NotImplementedError, match="Cannot call exclude"):
+        file.update(new, update_batch_size=True)
+    assert file.batch_size == (3,)
+    assert file.names == ["t"]
+    assert file["n"].batch_size == (3,)
+    assert (file[1]["a"] == 0).all()
+    assert (file["n", "b"] == 0).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 @pytest.mark.parametrize("row_files", [False, True])
 def test_update_nested_file_from_some_rows(tmp_path, row_files):
     # #4198: the file did not get "a", which only one row has

@@ -4066,6 +4066,31 @@ def test_update_select_empty_group_zarr_source(tmp_path):
         _update_from_file_as_select(file, data, keys_to_update)
 
 
+@pytest.mark.skipif(not _has_zarr, reason="zarr>=3.0 not found.")
+@pytest.mark.parametrize("batch_size", [[4], [3, 5]])
+def test_update_batch_size_zarr_unchanged(tmp_path, batch_size):
+    # #4236: a new batch size raises before the file changes, which kept
+    # batch size [] after the error
+    file = TensorDict(
+        a=torch.zeros(3, 2),
+        n=TensorDict(b=torch.zeros(3), batch_size=[3]),
+        batch_size=[3],
+        names=["t"],
+    ).to_zarr(tmp_path / "file.zarr")
+    new = TensorDict(
+        a=torch.ones(*batch_size, 2),
+        n=TensorDict(b=torch.ones(*batch_size), batch_size=batch_size),
+        batch_size=batch_size,
+    )
+    with pytest.raises(NotImplementedError, match="Cannot call exclude"):
+        file.update(new, update_batch_size=True)
+    assert file.batch_size == (3,)
+    assert file.names == ["t"]
+    assert file["n"].batch_size == (3,)
+    assert (file[1]["a"] == 0).all()
+    assert (file["n", "b"] == 0).all()
+
+
 if __name__ == "__main__":
     args, unknown = argparse.ArgumentParser().parse_known_args()
     pytest.main([__file__, "--capture", "no", "--exitfirst"] + unknown)
