@@ -44,10 +44,11 @@ from tensordict.base import (
     _packed_operand,
     _refuse_packed,
     _same_leaf_keys,
+    _unsupported_operand,
     _unwrap,
-    _warn_unsupported_operand,
     _write_back_inplace,
     CompatibleType,
+    is_compiling,
     is_tensor_collection,
     NO_DEFAULT,
     Self,
@@ -366,6 +367,17 @@ def _clamp_leaves(td, min, max):
     return td._fast_apply(clamp_leaf, is_leaf=_is_leaf_or_lazy_stack)
 
 
+# the ops of _compare that raise a TypeError for an unsupported operand
+_OPERATOR_SYMBOLS = {
+    "__lt__": "<",
+    "__le__": "<=",
+    "__gt__": ">",
+    "__ge__": ">=",
+    "__or__": "|",
+    "__xor__": "^",
+}
+
+
 class _PointwiseOps:
     """Elementwise arithmetic, comparison and logical operations."""
 
@@ -512,16 +524,15 @@ class _PointwiseOps:
         """
         return self._compare(other, "__ne__", "__ne__", default=True)
 
-    def __xor__(self, other: Any) -> Self | bool:
+    def __xor__(self, other: Any) -> Self:
         """Computes ``self ^ other`` leaf by leaf and returns a new tensordict.
 
         The operation is a logical XOR for boolean leaves and a bitwise XOR for
         integer leaves. ``other`` is paired as in :meth:`~.__eq__`: a
         tensordict or ``dict`` must have the same keys, or a ``KeyError`` is
         raised. An ``other`` of another type, such as ``None`` or a string,
-        gives ``True`` and a ``FutureWarning``. Starting with TensorDict 0.17,
-        the default will change to returning ``NotImplemented``, so that
-        Python raises a ``TypeError``, as it does for tensors and for ``&``.
+        raises a ``TypeError``, as for tensors and for ``&`` (since TensorDict
+        0.17).
 
         The result is a new tensordict that is not locked and, except with
         a tensor ``other`` of one or more dims, has no dim names. ``&``, ``~``
@@ -537,16 +548,15 @@ class _PointwiseOps:
         """Computes ``other ^ self``, which is the same as ``self ^ other``."""
         return self.__xor__(other)
 
-    def __or__(self, other: Any) -> Self | bool:
+    def __or__(self, other: Any) -> Self:
         """Computes ``self | other`` leaf by leaf and returns a new tensordict.
 
         The operation is a logical OR for boolean leaves and a bitwise OR for
         integer leaves. ``other`` is paired as in :meth:`~.__eq__`: a
         tensordict or ``dict`` must have the same keys, or a ``KeyError`` is
         raised. An ``other`` of another type, such as ``None`` or a string,
-        gives ``False`` and a ``FutureWarning``. Starting with TensorDict 0.17,
-        the default will change to returning ``NotImplemented``, so that
-        Python raises a ``TypeError``, as it does for tensors and for ``&``.
+        raises a ``TypeError``, as for tensors and for ``&`` (since TensorDict
+        0.17).
 
         The result is a new tensordict that is not locked and, except with
         a tensor ``other`` of one or more dims, has no dim names. ``&``, ``~``
@@ -625,12 +635,10 @@ class _PointwiseOps:
         differ); a tensor, which is aligned with the batch dimensions of each
         leaf; or a number. A batch size that differs from the tensordict's is
         broadcast with it. An ``other`` of another type, such as ``None``,
-        gives ``False``. The other comparisons (``!=``, ``<``, ``<=``, ``>``,
-        ``>=``) work the same way, except for such an ``other``: ``!=`` gives
-        ``True``, and ``<``, ``<=``, ``>`` and ``>=`` give ``False`` and a
-        ``FutureWarning``. Starting with TensorDict 0.17, the default will
-        change to returning ``NotImplemented``, so that Python raises a
-        ``TypeError``, as it does for tensors and for ``&``.
+        gives ``False``, as for tensors. The other comparisons (``!=``,
+        ``<``, ``<=``, ``>``, ``>=``) work the same way, except for such an
+        ``other``: ``!=`` gives ``True``, and ``<``, ``<=``, ``>`` and ``>=``
+        raise a ``TypeError``, as for tensors (since TensorDict 0.17).
 
         The result is a new tensordict that is not locked and, except with
         a tensor ``other`` of one or more dims, has no dim names. ``&``, ``~``
@@ -658,75 +666,67 @@ class _PointwiseOps:
         """
         return self._compare(other, "__eq__", "__eq__", default=False)
 
-    def __ge__(self, other: Any) -> Self | bool:
+    def __ge__(self, other: Any) -> Self:
         """Compares the tensordict with ``other`` leaf by leaf with ``>=``.
 
         Works as :meth:`~.__eq__`, except that an ``other`` of another type,
-        such as ``None``, gives ``False`` and a ``FutureWarning``. Starting
-        with TensorDict 0.17, the default will change to returning
-        ``NotImplemented``, so that Python raises a ``TypeError``, as it does
-        for tensors and for ``&``.
+        such as ``None``, raises a ``TypeError``, as for tensors (since
+        TensorDict 0.17).
 
         Args:
             other (TensorDictBase, dict, torch.Tensor or Number): the value to
                 compare with.
 
         Returns:
-            A new tensordict of boolean leaves, or ``False``.
+            A new tensordict of boolean leaves.
         """
         return self._compare(other, "__ge__", "__le__", default=False)
 
-    def __gt__(self, other: Any) -> Self | bool:
+    def __gt__(self, other: Any) -> Self:
         """Compares the tensordict with ``other`` leaf by leaf with ``>``.
 
         Works as :meth:`~.__eq__`, except that an ``other`` of another type,
-        such as ``None``, gives ``False`` and a ``FutureWarning``. Starting
-        with TensorDict 0.17, the default will change to returning
-        ``NotImplemented``, so that Python raises a ``TypeError``, as it does
-        for tensors and for ``&``.
+        such as ``None``, raises a ``TypeError``, as for tensors (since
+        TensorDict 0.17).
 
         Args:
             other (TensorDictBase, dict, torch.Tensor or Number): the value to
                 compare with.
 
         Returns:
-            A new tensordict of boolean leaves, or ``False``.
+            A new tensordict of boolean leaves.
         """
         return self._compare(other, "__gt__", "__lt__", default=False)
 
-    def __le__(self, other: Any) -> Self | bool:
+    def __le__(self, other: Any) -> Self:
         """Compares the tensordict with ``other`` leaf by leaf with ``<=``.
 
         Works as :meth:`~.__eq__`, except that an ``other`` of another type,
-        such as ``None``, gives ``False`` and a ``FutureWarning``. Starting
-        with TensorDict 0.17, the default will change to returning
-        ``NotImplemented``, so that Python raises a ``TypeError``, as it does
-        for tensors and for ``&``.
+        such as ``None``, raises a ``TypeError``, as for tensors (since
+        TensorDict 0.17).
 
         Args:
             other (TensorDictBase, dict, torch.Tensor or Number): the value to
                 compare with.
 
         Returns:
-            A new tensordict of boolean leaves, or ``False``.
+            A new tensordict of boolean leaves.
         """
         return self._compare(other, "__le__", "__ge__", default=False)
 
-    def __lt__(self, other: Any) -> Self | bool:
+    def __lt__(self, other: Any) -> Self:
         """Compares the tensordict with ``other`` leaf by leaf with ``<``.
 
         Works as :meth:`~.__eq__`, except that an ``other`` of another type,
-        such as ``None``, gives ``False`` and a ``FutureWarning``. Starting
-        with TensorDict 0.17, the default will change to returning
-        ``NotImplemented``, so that Python raises a ``TypeError``, as it does
-        for tensors and for ``&``.
+        such as ``None``, raises a ``TypeError``, as for tensors (since
+        TensorDict 0.17).
 
         Args:
             other (TensorDictBase, dict, torch.Tensor or Number): the value to
                 compare with.
 
         Returns:
-            A new tensordict of boolean leaves, or ``False``.
+            A new tensordict of boolean leaves.
         """
         return self._compare(other, "__lt__", "__gt__", default=False)
 
@@ -737,8 +737,9 @@ class _PointwiseOps:
 
         The comparison dunders call this with their ``op``, the op that gives
         the same result with the operands swapped (``reflected_op``), called
-        on a tensorclass ``other``, and the value to return for an operand that
-        is not a tensor, number, dict or tensor collection (``default``).
+        on a tensorclass ``other``, and the value that ``==`` and ``!=`` return
+        for an operand that is not a tensor, number, dict or tensor collection
+        (``default``).
 
         The base broadcasts the batch shapes against a tensor or a tensor
         collection, then pairs the leaves by key into a new dense
@@ -746,8 +747,8 @@ class _PointwiseOps:
         key sets. :class:`~tensordict.LazyStackedTensorDict` compares each
         member and stacks the results lazily; it returns ``default`` only for
         ``==`` and ``!=``, and raises ``ValueError`` for the other ops. The
-        base warns before it returns ``default`` for the ops other than ``==``
-        and ``!=``, which return ``NotImplemented`` from TensorDict 0.17.
+        base returns ``NotImplemented`` for the other ops, so that Python
+        raises a ``TypeError``, and raises it in compiled code.
         """
         TensorDict = _td_base._TENSORDICT_TYPE
 
@@ -796,9 +797,13 @@ class _PointwiseOps:
                 self.batch_size,
                 device=self.device,
             )
-        if op not in ("__eq__", "__ne__"):
-            _warn_unsupported_operand(op, other, default)
-        return default
+        if op in ("__eq__", "__ne__"):
+            return default
+        if is_compiling():
+            # Dynamo can return NotImplemented to the caller instead of
+            # raising: raise as Python does
+            raise _unsupported_operand(_OPERATOR_SYMBOLS[op], self, other)
+        return NotImplemented
 
     def isfinite(self) -> Self:
         """Returns a new tensordict with :func:`torch.isfinite` applied to every leaf.

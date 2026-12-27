@@ -839,13 +839,13 @@ class TestNonTensorData:
         assert result.batch_size == (2, 0)
         assert result.tolist() == [[], []]
 
-    def test_expand_rejected_shape_warns(self):
-        # The shapes that torch.Tensor.expand rejects warn, and give the same
-        # result as before, until they raise in 0.17 (#2175)
+    def test_expand_rejected_shape_raises(self):
+        # The shapes that torch.Tensor.expand rejects raise a RuntimeError, as
+        # TensorDict.expand does, since TensorDict 0.17 (#2175)
         d = NonTensorData(0, batch_size=(1, 3))
-        for shape, batch_size in [((2, 4), (4, 2, 3)), ((3,), (1, 3))]:
-            with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-                assert d.expand(*shape).batch_size == batch_size
+        for shape in [(2, 4), (3,)]:
+            with pytest.raises(RuntimeError, match="Cannot expand a NonTensorData"):
+                d.expand(*shape)
         for shape in [(5, 3), (2, 1, 3), (-1, 3), (1, 3), (2, 4, 3)]:
             with warnings.catch_warnings():
                 warnings.simplefilter("error")
@@ -855,20 +855,9 @@ class TestNonTensorData:
         stack = NonTensorStack(
             *[NonTensorStack(*[NonTensorData(0) for _ in range(5)]) for _ in range(3)]
         )
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
+        with pytest.raises(RuntimeError):
             stack[1] = NonTensorData(1, batch_size=(3,))
-        assert stack.tolist() == [[0] * 5, [1] * 5, [0] * 5]
-
-    def test_expand_rejected_shape_warns_once(self):
-        # #3256: the message held the shapes, so Python's default filter
-        # showed the warning again for each new shape from one call site
-        d = NonTensorData("a", batch_size=[2])
-        with warnings.catch_warnings(record=True) as record:
-            warnings.simplefilter("default")
-            for size in range(1, 51):
-                d.expand(size, 3)
-        assert len(record) == 1
-        assert record[0].category is FutureWarning
+        assert stack.tolist() == [[0] * 5, [0] * 5, [0] * 5]
 
     @pytest.mark.parametrize(
         "in_out", [(None, None), (0, -1), (None, 0), (0, None), (0, 0)]

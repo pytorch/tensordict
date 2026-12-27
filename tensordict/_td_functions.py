@@ -191,12 +191,8 @@ def from_pytree(
         auto_batch_size (bool, optional): if ``True``, sets the batch size to
             the largest leading shape that all the leaves share. Defaults to
             ``False``.
-        batch_dims (int, optional): with ``auto_batch_size``, the maximum
-            number of batch dimensions. Ignored without
-            ``auto_batch_size``, with a ``FutureWarning`` when it would
-            change the result. Starting with TensorDict 0.17, the default
-            will change to turning on ``auto_batch_size`` when
-            ``batch_dims`` is given, as ``from_dict`` does. Defaults to
+        batch_dims (int, optional): the maximum number of batch dimensions.
+            Turns on ``auto_batch_size`` (since TensorDict 0.17). Defaults to
             ``None``.
 
     Returns:
@@ -238,9 +234,8 @@ def stack(input: Sequence["T"], dim: int = 0, *, out=None) -> "T":
         input (sequence of TensorDictBase or tensorclass instances): the
             tensordicts to stack.
         dim (int, optional): the new dimension. Defaults to ``0``. A ``dim`` outside
-            ``[-batch_dims - 1, batch_dims]`` warns, and is used on the dimensions
-            of the leaves. Starting with TensorDict 0.17, the default will
-            change to raising an ``IndexError``, as for a tensor.
+            ``[-batch_dims - 1, batch_dims]`` raises an ``IndexError``, as for a tensor,
+            since TensorDict 0.17.
 
     Keyword Args:
         out (TensorDictBase, optional): a tensordict to write the result
@@ -285,11 +280,9 @@ def lazy_stack(input: Sequence["T"], dim: int = 0, *, out=None, **kwargs) -> "T"
             tensordicts to stack. It must not be empty. The batch sizes must
             have the same number of dimensions. If a dimension differs
             between inputs, it is ``-1`` in the stacked batch size.
-        dim (int, optional): the new dimension. Defaults to ``0``. A ``dim``
-            below ``-batch_dims - 1`` warns and wraps around once more (and
-            raises if it is still out of range).
-            Starting with TensorDict 0.17, the default will change to raising
-            an ``IndexError``, as for a tensor.
+        dim (int, optional): the new dimension. Defaults to ``0``. A ``dim`` below
+            ``-batch_dims - 1`` raises an ``IndexError``, as for a tensor, since
+            TensorDict 0.17.
 
     Keyword Args:
         out (TensorDictBase, optional): a lazy stack to write the result
@@ -337,11 +330,9 @@ def cat(input: Sequence["T"], dim: int = 0, *, out=None) -> "T":
     Args:
         input (sequence of TensorDictBase or tensorclass instances): the
             tensordicts to concatenate.
-        dim (int, optional): the batch dimension to concatenate along.
-            Defaults to ``0``. A ``dim`` below ``-batch_dims`` warns, and is
-            used on the dims of the leaves. Starting with TensorDict 0.17,
-            the default will change to raising an ``IndexError``, as for a
-            tensor.
+        dim (int, optional): the batch dimension to concatenate along. Defaults to
+            ``0``. A ``dim`` below ``-batch_dims`` raises an ``IndexError``, as for a
+            tensor, since TensorDict 0.17.
 
     Keyword Args:
         out (TensorDictBase, optional): a tensordict to write the result
@@ -382,9 +373,8 @@ def maybe_dense_stack(input: Sequence["T"], dim: int = 0, *, out=None, **kwargs)
         input (sequence of TensorDictBase or tensorclass instances): the
             tensordicts to stack.
         dim (int, optional): the new dimension. Defaults to ``0``. A ``dim`` outside
-            ``[-batch_dims - 1, batch_dims]`` warns, and is used on the dimensions
-            of the leaves. Starting with TensorDict 0.17, the default will
-            change to raising an ``IndexError``, as for a tensor.
+            ``[-batch_dims - 1, batch_dims]`` raises an ``IndexError``, as for a tensor,
+            since TensorDict 0.17.
 
     Keyword Args:
         out (TensorDictBase, optional): a tensordict to write the result

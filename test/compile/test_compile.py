@@ -10,6 +10,7 @@ import gc
 import importlib.util
 import inspect
 import io
+import operator
 import pickle
 import platform
 import re
@@ -494,8 +495,8 @@ def test_lazy_get_padded_mixed_dtypes_compiles():
 @pytest.mark.parametrize("name", ["var", "std"])
 @pytest.mark.parametrize("flag", [False, True])
 def test_var_std_positional_bool_compiles(name, flag):
-    # #3720: the FutureWarning for a positional bool is skipped under compile,
-    # so the call keeps compiling without a graph break and keeps its result
+    # #3720: a positional bool is unbiased, as torch reads it, also under
+    # compile, without a graph break
     td = TensorDict(
         a=torch.randn(3, 4),
         b=TensorDict(c=torch.randn(3, 2), batch_size=[3]),
@@ -505,9 +506,23 @@ def test_var_std_positional_bool_compiles(name, flag):
     out = torch.compile(lambda td: func(td, 0, flag), fullgraph=True, backend="eager")(
         td
     )
-    expected = getattr(td, name)(0, keepdim=flag)
+    expected = getattr(td, name)(0, correction=int(flag))
     for key, value in expected.items(True, True):
         torch.testing.assert_close(out.get(key), value)
+
+
+def test_setitem_past_batch_dims_raises_compiled():
+    # #3202: td[:, idx] = value raises an IndexError under compile too, before
+    # it writes anything
+    td = TensorDict(a=torch.zeros(4, 3), batch_size=[4])
+
+    def write(td):
+        td[:, 0] = 1.0
+        return td
+
+    with pytest.raises(IndexError, match="runs past the 1 batch dims"):
+        torch.compile(write, backend="eager")(td)
+    assert (td["a"] == 0).all()
 
 
 # The full version, not TORCH_VERSION, so that 2.16 nightlies such as
@@ -1273,6 +1288,114 @@ def test_compiled_lazy_stack_write_read_of_itself(write, stack_dim, backend):
     torch._dynamo.reset()
     result = torch.compile(swap, backend=backend)(make())
     assert (result.to_tensordict() == expected.to_tensordict()).all()
+
+
+@pytest.mark.parametrize("fullgraph", [True, False])
+def test_compiled_tensorclass_copy_of_itself_reordered(fullgraph):
+    # #3822: a compiled copy_ into a lazy stack of tensorclasses from a read
+    # of the same stack in another order read members it had overwritten
+    @tensorclass
+    class Data:
+        a: torch.Tensor
+
+    def make(offset=0.0):
+        return lazy_stack(
+            [Data(a=torch.full((2,), i + offset), batch_size=[]) for i in range(3)]
+        )
+
+    def copy_into(data, source):
+        data.copy_(source)
+
+    torch._dynamo.reset()
+    data = make()
+    torch.compile(copy_into, fullgraph=fullgraph, backend="eager")(
+        data, data[[2, 1, 0]]
+    )
+    assert data.a[:, 0].tolist() == [2.0, 1.0, 0.0]
+
+    # a copy from another stack compiles once, not once per stack
+    torch._dynamo.reset()
+    counter = CompileCounterWithBackend("eager")
+    compiled = torch.compile(copy_into, fullgraph=fullgraph, backend=counter)
+    for _ in range(4):
+        data = make()
+        for _ in range(2):
+            compiled(data, make(10.0))
+        assert data.a[:, 0].tolist() == [10.0, 11.0, 12.0]
+    assert counter.frame_count == 1
+
+
+@pytest.mark.parametrize("source", ["repeat", "shift", "reverse"])
+def test_compiled_tensorclass_copy_of_itself_new_stacks(source):
+    # #3822: a compiled copy_ into new lazy stacks of tensorclasses from their
+    # own members at other positions compiles once, and writes the right rows
+    @tensorclass
+    class Data:
+        a: torch.Tensor
+
+    def member(value):
+        return Data(a=torch.full((2,), value), batch_size=[])
+
+    def read(data):
+        if source == "repeat":
+            return data[[1, 1, 2, 3]]
+        if source == "shift":
+            return lazy_stack([data[1], data[2], data[3], member(9.0)])
+        return data[[3, 2, 1, 0]]
+
+    def copy_into(data, source):
+        data.copy_(source)
+
+    expected = {"repeat": [1, 1, 2, 3], "shift": [1, 2, 3, 9], "reverse": [3, 2, 1, 0]}
+    torch._dynamo.reset()
+    counter = CompileCounterWithBackend("eager")
+    compiled = torch.compile(copy_into, fullgraph=True, backend=counter)
+    for _ in range(10):
+        data = lazy_stack([member(float(i)) for i in range(4)])
+        compiled(data, read(data))
+        assert data.a[:, 0].tolist() == expected[source]
+    assert counter.frame_count == 1
+
+
+@pytest.mark.parametrize(
+    "index",
+    [[0, 0, 2, 3], [1, 2, 3, 3], [1, 0, 2, 3], "routes"],
+    ids=["0023", "1233", "1023", "routes"],
+)
+def test_compiled_tensorclass_copy_of_itself_rows(index):
+    # #3822: a compiled copy_ into a lazy stack of tensorclasses from its own
+    # members writes the rows of eager code, also when a member takes the
+    # update_ route, which writes it before the others
+    @tensorclass
+    class Data:
+        a: torch.Tensor
+
+    def make():
+        members = [Data(a=torch.full((2,), float(i)), batch_size=[]) for i in range(4)]
+        if index == "routes":
+            params = TensorDictParams(
+                TensorDict(a=torch.full((2,), 2.0)), no_convert=True
+            )
+            members[2] = Data._from_tensordict(params)
+        return lazy_stack(members)
+
+    def read(data):
+        if index == "routes":
+            other = Data(a=torch.full((2,), 9.0), batch_size=[])
+            return lazy_stack([data[2], data[1], other, data[3]])
+        return data[index]
+
+    def copy_into(data, source):
+        data.copy_(source)
+
+    expected = make()
+    with torch.no_grad():
+        copy_into(expected, read(expected))
+    torch._dynamo.reset()
+    data = make()
+    with torch.no_grad():
+        torch.compile(copy_into, fullgraph=True, backend="eager")(data, read(data))
+    assert data.a[:, 0].tolist() == expected.a[:, 0].tolist()
 
 
 class _RowTyped(TypedTensorDict):
@@ -3320,19 +3443,19 @@ class TestTD:
         assert result.batch_size == expected.batch_size == (2,)
         assert_close(result, expected)
 
-    def test_compare_unsupported_operand_future_warning(self, mode):
-        # eager mode warns on these calls (#2979); compiled code skips the warning
+    def test_compare_unsupported_operand(self, mode):
+        # an operand that is not a tensor or a number raises in eager mode and
+        # in compiled code (#2979)
         def compare(x):
             td = TensorDict(a=x)
-            return td ^ "x", td < None, x + 1
+            return td < None, x + 1
 
         x = torch.ones(3, dtype=torch.bool)
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            expected = compare(x)
-        compare_c = torch.compile(compare, fullgraph=True, mode=mode)
-        result = compare_c(x)
-        assert result[:2] == expected[:2] == (True, False)
-        torch.testing.assert_close(result[2], expected[2])
+        with pytest.raises(TypeError):
+            compare(x)
+        compare_c = torch.compile(compare, mode=mode)
+        with pytest.raises(TypeError):
+            compare_c(x)
 
     @pytest.mark.parametrize("lazy", [False, True])
     def test_detach_no_grad(self, lazy, mode):
@@ -3348,6 +3471,31 @@ class TestTD:
         detach_c = torch.compile(detach_, fullgraph=True, mode=mode)
         assert detach_c(td) is td
         assert_close(td, expected)
+
+    @pytest.mark.parametrize("fullgraph", [False, True])
+    @pytest.mark.parametrize("reflected", [False, True])
+    @pytest.mark.parametrize("op", ["lt", "le", "gt", "ge", "or_", "xor"])
+    @pytest.mark.parametrize("tc", [False, True])
+    def test_compare_unsupported_operand_ops(self, tc, op, reflected, fullgraph, mode):
+        # #2979: every operator that has no result for an operand that is not
+        # a tensor or a number raises in compiled code, as in eager mode
+        op = getattr(operator, op)
+
+        def compare(td):
+            return op(None, td) if reflected else op(td, None)
+
+        x = torch.ones(3, dtype=torch.bool)
+        td = (
+            MyClass(a=None, b=x, batch_size=[3])
+            if tc
+            else TensorDict(a=x, batch_size=[3])
+        )
+        with pytest.raises(TypeError):
+            compare(td)
+        compare_c = torch.compile(compare, fullgraph=fullgraph, mode=mode)
+        # with fullgraph=True, Dynamo reports the TypeError as unsupported
+        with pytest.raises(torch._dynamo.exc.Unsupported if fullgraph else TypeError):
+            compare_c(td)
 
     @pytest.mark.parametrize("after_empty", ["tensor", "nested"])
     def test_tree_map_empty_nested_first(self, after_empty, mode):
@@ -4307,8 +4455,8 @@ class TestTC:
             _set_get_defaults_to_none(set_back)
 
     def test_tc_get_through_tensor_field(self, mode):
-        # eager get warns that this raises from 0.17 (#2979); compiled, it
-        # returns None as on main, since dynamo cannot trace the warning
+        # since TensorDict 0.17, get raises, as TensorDict.get does (#2979),
+        # in compiled code too
         def get(td):
             return td.get(("b", "y"))
 
@@ -4317,9 +4465,14 @@ class TestTC:
         set_back = _get_defaults_to_none()
         try:
             _set_get_defaults_to_none(True)
-            with pytest.warns(FutureWarning, match="TensorDict 0.17"):
-                assert get(data) is None
-            assert get_c(data) is None
+            with pytest.raises(ValueError, match="is a Tensor, not a tensordict"):
+                get(data)
+            # under fullgraph=True, Dynamo reports the error as Unsupported
+            with pytest.raises(
+                (ValueError, torch._dynamo.exc.Unsupported),
+                match="is a Tensor, not a tensordict",
+            ):
+                get_c(data)
         finally:
             _set_get_defaults_to_none(set_back)
 
@@ -6894,8 +7047,8 @@ class TestTCDefaultsCompile:
         assert fn(inp) is None
 
     def test_from_dict_and_update_under_compile(self):
-        # from_dict() checks the fields with a default (#2079) without
-        # breaking the graph, and a compiled call does not warn.
+        # from_dict() fills the fields with a default (#2079) without
+        # breaking the graph.
         @tensorclass
         class WithDefaults:
             a: torch.Tensor
@@ -6916,7 +7069,7 @@ class TestTCDefaultsCompile:
         with warnings.catch_warnings():
             warnings.simplefilter("error", FutureWarning)
             assert from_dict(inp, True).s == "q"
-            assert from_dict(inp, False).s is None
+            assert from_dict(inp, False).s == "hi"
             c = update(WithDefaults(a=torch.zeros(3), s="q", batch_size=[3]), inp)
         assert (c.a == 1).all()
         assert c.s == "q"
@@ -6947,14 +7100,10 @@ class TestTCCustomInitCompile:
             def __init__(self, x):
                 self.x = x * 2
 
-        with pytest.warns(FutureWarning, match="Child.z is shared"):
-
-            class Child(Parent):
-                y: torch.Tensor = None
-                z: torch.Tensor = torch.zeros(3)
-                w: torch.Tensor = dataclasses.field(
-                    default_factory=lambda: torch.ones(3)
-                )
+        class Child(Parent):
+            y: torch.Tensor = None
+            z: torch.Tensor = torch.zeros(3)
+            w: torch.Tensor = dataclasses.field(default_factory=lambda: torch.ones(3))
 
         @torch.compile(backend="eager", fullgraph=True)
         def fn(x):

@@ -43,11 +43,56 @@ def _consolidated_cls(name: str) -> type:
     )
 
 
+def _consolidated_storage_device(metadata: dict) -> str | None:
+    """Returns the one device that a consolidated ``metadata`` records for the members of a lazy stack, or ``None``."""
+    device = None
+    for key, value in metadata.items():
+        if key in ("cls_metadata", "non_tensors", "leaves") or not isinstance(
+            value, dict
+        ):
+            continue
+        cls_metadata = value["cls_metadata"]
+        if "device" in cls_metadata:
+            member = cls_metadata["device"]
+        else:
+            member = _consolidated_storage_device(value)
+        if member is None or (device is not None and member != device):
+            return None
+        device = member
+    return device
+
+
 def _rebuild_tensordict_files_consolidated(
     metadata,
     storage,
     from_file=False,
 ):
+    # The leaves are views of the storage, which consolidate() and to(device)
+    # put on the device recorded for the tensordict (for a lazy stack, for its
+    # members). A storage on another device, from torch.load(map_location=...)
+    # or a receive into another device, holds the leaves there: each recorded
+    # device equal to that one becomes the storage's. Other devices, such as
+    # that of a non-tensor entry of a tensordict with no device, stay.
+    remap = {}
+    cls_metadata = metadata["cls_metadata"]
+    if "device" in cls_metadata:
+        old_device = cls_metadata["device"]
+    else:
+        # a lazy stack records no device: its members do
+        old_device = _consolidated_storage_device(metadata)
+    if old_device is not None:
+        storage_device_str = str(storage.device)
+        if old_device != storage_device_str:
+            storage_device = storage.device
+            parsed = torch.device(old_device)
+            # A CPU storage reports no index: an index counts only on both sides
+            if parsed.type != storage_device.type or (
+                parsed.index is not None
+                and storage_device.index is not None
+                and parsed.index != storage_device.index
+            ):
+                remap[old_device] = storage_device_str
+
     def from_metadata(metadata=metadata, prefix=None, parent=None):
         consolidated = {"storage": storage, "metadata": metadata}
         if from_file:
@@ -62,6 +107,14 @@ def _rebuild_tensordict_files_consolidated(
         cls = metadata.pop("cls")
         cls_metadata = dict(metadata.pop("cls_metadata"))
         is_locked = cls_metadata.pop("is_locked", False)
+        if remap:
+            if "device" in cls_metadata:
+                device = cls_metadata["device"]
+                cls_metadata["device"] = remap.get(device, device)
+            non_tensor = {
+                key: (data, batch_size, remap.get(device, device))
+                for (key, (data, batch_size, device)) in non_tensor.items()
+            }
 
         d = {
             key: NonTensorData(

@@ -5,14 +5,13 @@
 from __future__ import annotations
 
 import contextlib
-import warnings
 from typing import Literal
 
 import numpy as np
 import torch
 from tensordict._tensorcollection import TensorCollection
 from tensordict.base import _refuse_packed
-from tensordict.utils import _user_stacklevel, is_non_tensor
+from tensordict.utils import is_non_tensor
 
 
 def to_mds(
@@ -25,7 +24,7 @@ def to_mds(
     hashes: list[str] | None = None,
     size_limit: int | str | None = 1 << 26,
     writer: "streaming.MDSWriter" | None = None,  # noqa # type-ignore
-    finish_writer: bool | None = None,
+    finish_writer: bool = False,
     **kwargs,
 ) -> None:
     """Writes the tensordict to a MosaicML Streaming (MDS) dataset.
@@ -73,11 +72,9 @@ def to_mds(
             ``writer`` after writing, which writes the dataset index. Pass
             ``False`` to write more samples through it, and finish it
             yourself afterwards, once. A writer that ``to_mds`` creates is
-            always finished. Defaults to ``None``, which leaves the writer
-            open for a tensordict without batch dimensions, and finishes it,
-            with a ``FutureWarning``, for a tensordict with batch dimensions.
-            Starting with TensorDict 0.17, the default will change to leaving
-            the writer open in both cases.
+            always finished. Defaults to ``False``, which leaves the writer
+            open, also for a tensordict with batch dimensions (since
+            TensorDict 0.17).
         **kwargs: passed to ``streaming.MDSWriter``.
 
     Raises:
@@ -126,16 +123,6 @@ def to_mds(
                 hashes=hashes,
                 size_limit=size_limit,
                 **kwargs,
-            )
-            finish_writer = True
-        elif finish_writer is None:
-            warnings.warn(
-                "to_mds finished the writer passed by the caller after a "
-                "tensordict with batch dims. Starting with TensorDict 0.17, the "
-                "default will change to leaving it open, as for a tensordict "
-                "without batch dims. Pass finish_writer=True or False to choose.",
-                FutureWarning,
-                stacklevel=_user_stacklevel(),
             )
             finish_writer = True
         td_dict = self.tolist(convert_tensors="numpy")

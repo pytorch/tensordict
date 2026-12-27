@@ -1517,7 +1517,7 @@ class TestTensorDicts(TestTensorDictsBase):
         assert (td == 1).all()
 
     def test_flatten_decorator_inplace_to_last_dim(self, td_name, device):
-        # this block kept the flat shape before gh-2700: it still does, and warns
+        # this block kept the flat shape before gh-2700: it restores it now
         td = getattr(self, td_name)(device)
         td.unlock_()
         if td_name in (
@@ -1531,10 +1531,10 @@ class TestTensorDicts(TestTensorDictsBase):
             "unsqueezed_td",
         ):
             return
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            with td.flatten(0, -1, inplace=True):
-                pass
-        assert td.batch_size == (24,)
+        batch_size = td.batch_size
+        with td.flatten(0, -1, inplace=True) as flat:
+            assert flat.batch_size == (24,)
+        assert td.batch_size == batch_size
 
     def test_flatten_unflatten_bis(self, td_name, device):
         td = getattr(self, td_name)(device)
@@ -2199,22 +2199,20 @@ class TestTensorDicts(TestTensorDictsBase):
 
     @pytest.mark.parametrize("name", ["var", "std"])
     @pytest.mark.parametrize("flag", [False, True])
-    def test_var_std_positional_bool_warns(self, td_name, device, name, flag):
-        # #3720: torch reads a bool after dim as unbiased, and tensordict as
-        # keepdim. The call warns once, at the caller's line, and keeps today's
-        # result until 0.17.
+    def test_var_std_positional_bool_is_unbiased(self, td_name, device, name, flag):
+        # #3720: torch.var and torch.std read a bool after dim as unbiased, as
+        # torch does, since TensorDict 0.17
         td = getattr(self, td_name)(device).float()
         func = getattr(torch, name)
-        with warnings.catch_warnings(record=True) as record:
-            warnings.simplefilter("always")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
             out = func(td, 0, flag)
-        assert len(record) == 1
-        assert record[0].category is FutureWarning
-        assert "Starting with TensorDict 0.17" in str(record[0].message)
-        assert record[0].filename == __file__
-        assert (out == getattr(td, name)(0, keepdim=flag)).all()
-        with pytest.warns(FutureWarning, match="read a bool passed by position"):
-            func(td, 0, flag)
+            out_all = func(td, flag)
+        assert (out == getattr(td, name)(0, correction=int(flag))).all()
+        assert (out_all == getattr(td, name)(correction=int(flag))).all()
+        for key, value in td.items(True, True):
+            if not isinstance(value, UnbatchedTensor):
+                torch.testing.assert_close(out[key], func(value, 0, flag))
 
     @pytest.mark.parametrize("name", ["var", "std"])
     def test_var_std_without_positional_bool_silent(self, td_name, device, name):
@@ -7163,6 +7161,170 @@ def test_flatten_keys_context_manager_inplace_separator_in_key():
     assert set(td.keys(True, True)) == {"a", ("c", "d")}
 
 
+def test_flatten_keys_context_manager_keyword_separator_inplace_in_key():
+    # #2700: with inplace=True and a key that held the keyword separator
+    # before the block, the with-block restores every key exactly.
+    td = TensorDict(
+        {"a,b": torch.zeros(2), "c": {"d,e": torch.ones(2), "f": torch.ones(2)}},
+        [2],
+    )
+    with td.flatten_keys(separator=",", inplace=True) as t:
+        assert t is td
+        assert set(t.keys()) == {"a,b", "c,d,e", "c,f"}
+        t["c,f"] = t["c,f"] + 1
+    assert set(td.keys(True, True)) == {"a,b", ("c", "d,e"), ("c", "f")}
+    assert (td["c", "f"] == 2).all()
+
+
+def test_flatten_keys_context_manager_keyword_empty_separator_inplace():
+    # #2700: with separator="" and inplace=True, the with-block restores
+    # every key exactly on exit.
+    td = TensorDict({"a": {"b": torch.zeros(2)}, "z": torch.ones(2)}, [2])
+    with td.flatten_keys(separator="", inplace=True) as t:
+        assert set(t.keys()) == {"ab", "z"}
+    assert set(td.keys(True, True)) == {("a", "b"), "z"}
+
+
+@pytest.mark.parametrize("inner", ["batch_size", "tensorclass", "names", "empty"])
+def test_flatten_keys_context_manager_keyword_inplace_containers(inner):
+    # #2700: a with-block around flatten_keys(separator=..., inplace=True)
+    # puts back the nested tensordicts, with their class, batch size and
+    # names, as without inplace=True.
+    @tensorclass
+    class MyClass:
+        c: torch.Tensor
+
+    def make():
+        if inner == "tensorclass":
+            b = MyClass(c=torch.zeros(2), batch_size=[2])
+        else:
+            b = TensorDict(c=torch.zeros(2, 5), batch_size=[2, 5])
+        td = TensorDict({"b": b, "z": torch.ones(2)}, [2])
+        if inner == "names":
+            td.refine_names("n")
+        if inner == "empty":
+            td["e"] = TensorDict(batch_size=[2, 4])
+        return td
+
+    results = []
+    for inplace in (False, True):
+        td = make()
+        with td.flatten_keys(separator="/", inplace=inplace):
+            pass
+        results.append(
+            {
+                key: (type(value), value.batch_size, value.names)
+                for key, value in td.items(True)
+                if is_tensor_collection(value)
+            }
+        )
+    assert results[1] == results[0]
+
+
+def test_flatten_keys_inplace_pickle():
+    # #2700: the nested tensordicts that flatten_keys(inplace=True) removes
+    # are kept for a with-block only: a pickle does not carry them.
+    td = TensorDict({"a": {"b": torch.zeros(2)}, "z": torch.ones(2)}, [2])
+    state_keys = set(td.__getstate__())
+    td.flatten_keys(separator="/", inplace=True)
+    state = td.__getstate__()
+    assert set(state) == state_keys
+    assert set(state["_tensordict"]) == {"a/b", "z"}
+    assert not any(is_tensor_collection(v) for v in state["_tensordict"].values())
+    copy = pickle.loads(pickle.dumps(td))
+    assert "_inplace_flatten_keys" not in vars(copy)
+    assert set(copy.keys()) == {"a/b", "z"}
+
+
+@pytest.mark.parametrize("dims", [(0, 0), (1, 1), (-1, -1)])
+def test_flatten_context_manager_inplace_one_dim_locked(dims):
+    # #2700: a flatten of one dim changes nothing, so the with-block leaves a
+    # locked tensordict as it is on exit.
+    td = TensorDict(a=torch.zeros(2, 3, 4), batch_size=[2, 3, 4]).lock_()
+    with td.flatten(*dims, inplace=True) as t:
+        assert t is td
+    assert td.batch_size == (2, 3, 4)
+    assert td.is_locked
+
+
+@pytest.mark.parametrize("inner", ["block", "call"])
+@pytest.mark.parametrize("dims", [((0, -1), (0, -1)), ((1, 2), (0, 1))])
+def test_flatten_context_manager_inplace_nested(dims, inner):
+    # #2700: each with-block around flatten(inplace=True) restores its own
+    # shape, also around another block or call that flattens in place.
+    outer, inner_dims = dims
+    results = []
+    for inplace in (False, True):
+        td = TensorDict(a=torch.zeros(2, 3, 4), batch_size=[2, 3, 4])
+        try:
+            with td.flatten(*outer, inplace=inplace) as t:
+                if inner == "block":
+                    with t.flatten(*inner_dims, inplace=inplace):
+                        pass
+                else:
+                    t.flatten(*inner_dims, inplace=True)
+        except IndexError:
+            # the call left a shape that the exit cannot unflatten
+            results.append(IndexError)
+        else:
+            results.append(td.batch_size)
+    expected = IndexError if (inner, outer) == ("call", (1, 2)) else (2, 3, 4)
+    assert results == [expected, expected]
+
+
+@pytest.mark.parametrize("inner", ["block", "call"])
+def test_flatten_keys_context_manager_keyword_inplace_nested(inner):
+    # #2700: each with-block around flatten_keys(separator=..., inplace=True)
+    # restores its own keys, also around another block or call that
+    # flattens the keys in place.
+    results = []
+    for inplace in (False, True):
+        td = TensorDict({("a", "b"): torch.zeros(2), "z": torch.ones(2)}, [2])
+        with td.flatten_keys(separator="/", inplace=inplace) as t:
+            if inner == "block":
+                with t.flatten_keys(separator="/", inplace=inplace):
+                    pass
+            else:
+                t.flatten_keys(separator="/", inplace=True)
+        results.append(set(td.keys(True, True)))
+    assert results == [{("a", "b"), "z"}, {("a", "b"), "z"}]
+
+
+def test_flatten_keys_context_manager_keyword_inplace_added_key():
+    # #2700: a key added in a with-block around
+    # flatten_keys(separator=..., inplace=True) stays as it is on exit, as
+    # without inplace=True.
+    results = []
+    for inplace in (False, True):
+        td = TensorDict({"flat": torch.zeros(2)}, [2])
+        with td.flatten_keys(separator="/", inplace=inplace) as t:
+            t["new/k"] = torch.ones(2)
+        results.append(set(td.keys(True, True)))
+    assert results == [{"flat", "new/k"}, {"flat", "new/k"}]
+
+
+@pytest.mark.parametrize(
+    "dims,names",
+    [
+        ((0, -1), ["x", "y", "z"]),
+        ((1, 2), ["x", "y", "z"]),
+        # the result of TensorDict 0.16, which did not warn
+        ((0, 1), [None, None, "z"]),
+    ],
+)
+def test_flatten_context_manager_inplace_names(dims, names):
+    # #2700: a with-block around flatten(inplace=True) restores the dim names
+    # where TensorDict 0.16 kept the flat shape, as without inplace=True.
+    td = TensorDict(a=torch.zeros(2, 3, 4), batch_size=[2, 3, 4], names=["x", "y", "z"])
+    with td.flatten(*dims) as t:
+        pass
+    assert td.names == ["x", "y", "z"]
+    with td.flatten(*dims, inplace=True) as t:
+        assert t is td
+    assert td.batch_size == (2, 3, 4)
+    assert td.names == names
+
+
 @pytest.mark.parametrize("op", ["flatten_keys", "unflatten_keys"])
 @pytest.mark.parametrize("keyword", [False, True])
 @pytest.mark.parametrize("locked", [False, True])
@@ -7237,20 +7399,18 @@ def test_flatten_keys_context_manager_keyword_separator_overlap():
 @pytest.mark.parametrize("keyword", [False, True])
 def test_flatten_keys_context_manager_keyword_separator_inplace(keyword):
     # #3430 changes the non-inplace with-blocks only: with inplace=True, the
-    # keyword separator keeps the keys flat with a FutureWarning (gh-2700),
+    # keyword separator restores the keys as the positional one (gh-2700),
     # and unflatten_keys leaves the keys that it left before.
     td = TensorDict(a=torch.ones(2), b={"c": torch.ones(2)}, batch_size=[2])
-    if keyword:
-        with pytest.warns(FutureWarning, match="keys flat"):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        if keyword:
             with td.flatten_keys(separator="/", inplace=True):
                 pass
-        assert set(td.keys(True, True)) == {"a", "b/c"}
-    else:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
+        else:
             with td.flatten_keys("/", inplace=True):
                 pass
-        assert set(td.keys(True, True)) == {"a", ("b", "c")}
+    assert set(td.keys(True, True)) == {"a", ("b", "c")}
 
     td = TensorDict({"a": torch.ones(2), "b/c": torch.ones(2)}, batch_size=[2])
     with warnings.catch_warnings():

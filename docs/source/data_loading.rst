@@ -400,15 +400,13 @@ This script computes the kinetic energy of 8 particles in two processes:
                num_workers=2,
                chunksize=2,
                out=out,
-               generator=torch.default_generator,
            )
            # MemoryMappedTensor([ 0.0000,  1.5000,  6.0000, 13.5000])
            print(out["energy"][:4])
 
 ``map`` also takes ``num_chunks``, a ``pool`` that you create, and a
-``generator`` that seeds each worker. Starting with TensorDict 0.17, the
-default will change to drawing the seed from the global RNG;
-``generator=torch.default_generator`` does that now.
+``generator`` that seeds each worker. By default, the seed comes from the
+global RNG (since TensorDict 0.17).
 :meth:`~tensordict.TensorDictBase.map_iter` returns the results one chunk at
 a time.
 

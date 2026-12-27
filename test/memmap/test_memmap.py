@@ -3586,6 +3586,113 @@ class TestSaveOverSource:
 
 
 @tensorclass
+class _TC4261:
+    a: torch.Tensor
+    n: TensorDict
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows cannot move or delete a mapped file"
+)
+class TestSaveAfterMove:
+    # #4261: a save to the path of a save that was moved or deleted wrote no
+    # tensor that still mapped a file of the old save
+
+    @staticmethod
+    def _td(kind):
+        a = torch.arange(3.0)
+        if kind == "dense":
+            return TensorDict(a=a)
+        if kind == "nested":
+            return TensorDict(a=a, n=TensorDict(b=a + 1))
+        if kind == "lazy":
+            return lazy_stack([TensorDict(a=a), TensorDict(a=a + 1)])
+        return _TC4261(a=a, n=TensorDict(b=a + 1))
+
+    @staticmethod
+    def _values(td):
+        if isinstance(td, _TC4261):
+            td = td._tensordict
+        return {key: value.tolist() for key, value in td.items(True, True)}
+
+    @staticmethod
+    def _files(td):
+        if isinstance(td, _TC4261):
+            td = td._tensordict
+        members = td.tensordicts if isinstance(td, LazyStackedTensorDict) else [td]
+        return [value.filename for td in members for value in td.values(True, True)]
+
+    @pytest.mark.parametrize("kind", ["dense", "nested", "lazy", "tensorclass"])
+    @pytest.mark.parametrize("change", ["moved", "deleted", "loaded"])
+    @pytest.mark.parametrize(
+        "save",
+        ["memmap_", "memmap", "save", "copy_existing", "threads", "atomic"],
+    )
+    def test_save_writes_values(self, tmp_path, kind, change, save):
+        path = tmp_path / "old"
+        td = self._td(kind).memmap(path)
+        if change == "loaded":
+            td = type(td).load_memmap(path)
+        expected = self._values(td)
+        if change == "deleted":
+            shutil.rmtree(path)
+        else:
+            shutil.move(path, tmp_path / "new")
+        if save == "memmap_":
+            out = td.memmap_(path)
+        elif save == "memmap":
+            out = td.memmap(path)
+        elif save == "save":
+            out = td.save(path)
+        elif save == "copy_existing":
+            out = td.memmap_(path, copy_existing=True)
+        elif save == "threads":
+            out = td.memmap_(path, num_threads=2)
+        else:
+            out = td.memmap_(path, copy_existing=True, atomic=True)
+        assert self._values(type(td).load_memmap(path)) == expected
+        # the result maps the new files
+        files = self._files(out)
+        assert files and all(Path(file).is_relative_to(path) for file in files)
+
+    def test_unchanged_save_keeps_tensors(self, tmp_path):
+        # #4261: a save that is still in place keeps the tensors that map it
+        td = TensorDict(a=torch.arange(3.0), n=TensorDict(b=torch.ones(2)))
+        td.memmap_(tmp_path)
+        a, b = td["a"], td["n", "b"]
+        for _ in range(2):
+            td.memmap_(tmp_path)
+            assert td["a"] is a and td["n", "b"] is b
+        file = tmp_path / "a.memmap"
+        assert MemoryMappedTensor.from_tensor(a, filename=file) is a
+        view = MemoryMappedTensor.from_storage(
+            a.untyped_storage(), filename=file, shape=(3,), dtype=a.dtype
+        )
+        assert MemoryMappedTensor.from_tensor(view, filename=file) is view
+
+    def test_unchanged_save_keeps_storage(self, tmp_path):
+        # #4261: a tensor of make_memmap_from_storage keeps its storage
+        td = TensorDict().memmap_(tmp_path)
+        storage = torch.UntypedStorage.from_file(
+            str(tmp_path / "a.memmap"), shared=True, nbytes=12
+        )
+        td.make_memmap_from_storage("a", storage, shape=(3,), dtype=torch.float32)
+        td.memmap_()
+        td.memmap_(tmp_path)
+        assert td["a"].untyped_storage().data_ptr() == storage.data_ptr()
+
+    def test_moved_save_still_raises(self, tmp_path):
+        # #4261: in a new folder, a view of its file and a tensor of another
+        # file without copy_existing raise as before
+        td = TensorDict(a=torch.arange(4.0)).memmap(tmp_path / "old")
+        shutil.move(tmp_path / "old", tmp_path / "new")
+        with pytest.raises(RuntimeError, match="over its own file"):
+            TensorDict(a=td["a"][1:]).memmap_(tmp_path / "old")
+        with pytest.raises(RuntimeError, match="pass copy_existing=True"):
+            td.memmap_(tmp_path / "other")
+
+
+@tensorclass
 class _TC4128:
     a: torch.Tensor
 

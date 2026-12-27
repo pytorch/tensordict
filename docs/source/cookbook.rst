@@ -495,7 +495,6 @@ and run it with ``python``. It normalizes each image of a dataset on disk:
                num_workers=2,
                chunksize=100,
                out=out,
-               generator=torch.default_generator,
            )
            print(out["image"][0].mean().abs() < 1e-5)  # tensor(True)
 

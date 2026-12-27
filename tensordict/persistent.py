@@ -15,12 +15,15 @@ import pickle
 import tempfile
 import warnings
 import weakref
+from collections import defaultdict
+from functools import cache
 from itertools import chain
 from numbers import Number
 from pathlib import Path
 from typing import Any, Callable, overload, Type, TYPE_CHECKING
 
 import numpy as np
+import tensordict.base as _td_base
 import torch
 from tensordict._base.unsupported import (
     _NoSelectExclude,
@@ -332,6 +335,20 @@ class _PersistentBackend:
 
 # marks the h5 string datasets that tensordict wrote
 _H5_STR_ATTR = "__tensordict_str__"
+# marks the h5 datasets of a Python int, float, bool or complex that tensordict
+# wrote (#4246): an attribute with no value, which h5py creates fastest
+_H5_NUMBER_ATTR = "__tensordict_number__"
+# the type of the NumPy scalar that h5 reads for each marked Python number
+_H5_NUMBER_KINDS = {
+    np.bool_: "bool",
+    np.int64: "int",
+    np.float64: "float",
+    np.complex128: "complex",
+}
+# the (file name, dataset name) pairs of the marked numbers that have warned in
+# this process. A set's add and lookup are thread-safe on CPython, also on
+# free-threaded builds: two threads may both warn, which is harmless.
+_H5_NUMBER_WARNED: set[tuple[bytes, bytes]] = set()
 # the lengths of the bytes in an h5 dataset if one of them ends in a NUL character,
 # which h5py drops: an int, or an array of one length per value (#4089)
 _H5_LENGTHS_ATTR = "__tensordict_lengths__"
@@ -516,6 +533,22 @@ def _cached_nested(nested):
         yield from _cached_nested(td._nested_tensordicts)
 
 
+@cache
+def _h5_null_space():
+    """The h5 dataspace of an attribute with no value."""
+    import h5py
+
+    return h5py.h5s.create(h5py.h5s.NULL)
+
+
+@cache
+def _h5_number_dtype(dtype, kind):
+    """The opaque h5 dtype of a Python number of type ``kind``, read as ``dtype``, with its mark."""
+    import h5py
+
+    return np.dtype(h5py.opaque_dtype(dtype), metadata={_H5_NUMBER_ATTR: kind})
+
+
 class _H5Backend(_PersistentBackend):
     """h5py storage dialect."""
 
@@ -594,6 +627,29 @@ class _H5Backend(_PersistentBackend):
                 FutureWarning,
                 stacklevel=_user_stacklevel(),
             )
+        elif isinstance(value, np.generic) and self._has_attr(node, _H5_NUMBER_ATTR):
+            import h5py
+
+            # warns once per file and dataset
+            where = (h5py.h5f.get_name(node.id), h5py.h5i.get_name(node.id))
+            if where not in _H5_NUMBER_WARNED:
+                _H5_NUMBER_WARNED.add(where)
+                # h5py reads attributes slowly: read the mark only for another type
+                if type(value) in _H5_NUMBER_KINDS:
+                    kind = _H5_NUMBER_KINDS[type(value)]
+                else:
+                    # the type that the conversion in the warning gives
+                    kind = type(value.item()).__name__
+                warnings.warn(
+                    f"The h5 backend of PersistentTensorDict reads the {kind} "
+                    f"{node.name!r}, which tensordict wrote, as numpy."
+                    f"{type(value).__name__}. Starting with TensorDict 0.18, the "
+                    f"default will change to reading it as {kind}, as the other "
+                    "backends do. To support both, convert only NumPy scalars: "
+                    "`value.item() if isinstance(value, np.generic) else value`.",
+                    FutureWarning,
+                    stacklevel=_user_stacklevel(),
+                )
         if (
             isinstance(value, bytes)
             # np.bytes_ is a fixed-width value: one of full length is complete
@@ -709,6 +765,33 @@ class _H5Backend(_PersistentBackend):
             type(value) is np.ndarray and value.dtype.kind == "S"
         ):
             self._write_lengths(node, value)
+        if isinstance(value, str) or (
+            # the dtype of a non-tensor value carries metadata
+            type(value) is np.ndarray and value.dtype.metadata
+        ):
+            self._write_number_mark(node, value)
+
+    def _write_number_mark(self, node, value) -> None:
+        """Marks ``node`` if ``value``, just written to it, is a Python number, or removes an old mark."""
+        metadata = value.dtype.metadata if isinstance(value, np.ndarray) else None
+        kind = (metadata or {}).get(_H5_NUMBER_ATTR)
+        marked = self._has_attr(node, _H5_NUMBER_ATTR)
+        if kind is not None and value.shape == node.shape:
+            if not marked:
+                self._mark_number(node)
+        elif marked:
+            import h5py
+
+            h5py.h5a.delete(node.id, _H5_NUMBER_ATTR.encode())
+
+    @staticmethod
+    def _mark_number(node) -> None:
+        """Adds the number mark to ``node``, which has none, through h5py's fast low-level API."""
+        import h5py
+
+        h5py.h5a.create(
+            node.id, _H5_NUMBER_ATTR.encode(), h5py.h5t.STD_U8LE, _h5_null_space()
+        )
 
     @staticmethod
     def _check_empty_fits(node, idx, value) -> None:
@@ -990,6 +1073,8 @@ class _H5Backend(_PersistentBackend):
                     node.attrs[_STACK_ATTR] = list(stack_shape)
                 if _H5_LENGTHS_ATTR in (value.dtype.metadata or ()):
                     self._write_lengths(node, value)
+                if _H5_NUMBER_ATTR in (value.dtype.metadata or ()):
+                    self._mark_number(node)
             return True
         except (ValueError, OSError) as err:
             if "name already exists" in str(err):
@@ -1013,7 +1098,7 @@ class _H5Backend(_PersistentBackend):
 
     def copy_dataset(self, dest_file, key, src_node, kwargs) -> None:
         node = self._create_dataset(dest_file, key, src_node, kwargs)
-        for attr in (_H5_STR_ATTR, _STACK_ATTR, _H5_LENGTHS_ATTR):
+        for attr in (_H5_STR_ATTR, _STACK_ATTR, _H5_LENGTHS_ATTR, _H5_NUMBER_ATTR):
             if attr in src_node.attrs:
                 node.attrs[attr] = src_node.attrs[attr]
 
@@ -1125,6 +1210,9 @@ class _H5Backend(_PersistentBackend):
         import h5py
 
         out = np.array(value)
+        if type(value) in (int, float, bool, complex):
+            # marks the dataset, to read it as a Python value in 0.18 (#4246)
+            return out.astype(_h5_number_dtype(out.dtype, type(value).__name__))
         out = out.astype(h5py.opaque_dtype(out.dtype))
         return self._add_lengths(out, [value]) if isinstance(value, bytes) else out
 
@@ -1954,6 +2042,13 @@ _BACKENDS: dict[str, Type[_PersistentBackend]] = {
 }
 
 
+def _leaves(value) -> list:
+    """The tensors and non-tensor data in ``value``, or ``[value]`` for a leaf."""
+    if is_tensor_collection(value) and not is_non_tensor(value):
+        return list(value.values(True, True, is_leaf=_is_leaf_nontensor))
+    return [value]
+
+
 def _holds_mask_tensor(element) -> bool:
     """Whether a tuple or list in an index holds a bool or uint8 tensor or NumPy array, at any depth."""
     for e in element:
@@ -2013,6 +2108,13 @@ class PersistentTensorDict(
         for an HDF5 byte string column or ``np.array(["xx", "yy", "zz"])``
         for a Zarr Unicode column of length three. Check each value against
         the column width first. Fixed-width strings can be truncated.
+
+    With the h5 backend, a Python ``int``, ``float``, ``bool`` or ``complex``
+    comes back as a NumPy scalar, such as ``numpy.int64``. Starting with
+    TensorDict 0.18, the default will change to the Python value for the
+    numbers that tensordict wrote, which it marks with an attribute; reading
+    one as a NumPy scalar warns until then. Stored NumPy scalars, and numbers
+    that other tools or older versions wrote, stay NumPy scalars.
 
     Keyword Args:
         batch_size (torch.Size or list of int, optional): the batch size of the
@@ -2175,6 +2277,7 @@ class PersistentTensorDict(
             raise TypeError("allow_pickle must be a bool or None.")
         if batch_size is None:
             batch_size = torch.Size(())
+        _td_base._FILES_OPENED = True
         self._lock_id = set()
         backend_cls = _BACKENDS.get(backend)
         if backend_cls is None:
@@ -3584,6 +3687,7 @@ class PersistentTensorDict(
                 )
             ):
                 raise
+            self._erase_owner_cache(_unravel_key_to_tuple(key), keep_groups=True)
             return self
         if not inplace:
             if idx is not None:
@@ -3596,8 +3700,24 @@ class PersistentTensorDict(
         if is_tensor_collection(value):
             # raises before a group of the path is created (#4090)
             self._process_key(key, new=not inplace)
+            # #3741: set_at_ checks and adds keys as a TensorDict does at an
+            # int index, or a tuple of ints within the batch dims. A read-only
+            # file and any other index (the file may refuse it after a new
+            # entry is made) keep the old path.
+            items = idx if type(idx) is tuple else (idx,)
+            add_keys = (
+                not self._storage_is_read_only()
+                and len(items) <= self.batch_dims
+                and all(type(i) is int for i in items)
+            )
             target_td = self._get_str(first_key, default=None)
             if target_td is None:
+                if add_keys and any(
+                    True for _ in value.keys(True, True, is_leaf=_is_leaf_nontensor)
+                ):
+                    # #3741: the write needs the key, as on a TensorDict:
+                    # raise before the group is created
+                    self._get_str(first_key, default=NO_DEFAULT)
                 metadata = None
                 if self._backend.metadata_on_create:
                     metadata = _attrs_metadata(value.batch_size, _source_names(value))
@@ -3625,14 +3745,44 @@ class PersistentTensorDict(
                     ):
                         # Resolve batch axes before writing individual leaves.
                         idx = convert_ellipsis_to_idx(idx, target_td.batch_size)
-                    target_td.update_at_(value, idx=idx)
+                    # #3741: a key that target_td lacks is added, as
+                    # target_td[idx] = value does, if the new entries hold
+                    # tensors. A string is not written at an index yet, and
+                    # update_at_ sends an empty index to update_.
+                    new = {}
+                    if add_keys:
+                        keys = target_td.keys()
+                        new = {
+                            k: _leaves(value.get(k))
+                            for k in value.keys()
+                            if k not in keys
+                        }
+                    if (
+                        any(new.values())
+                        and not (isinstance(idx, tuple) and not idx)
+                        and not any(map(is_non_tensor, chain(*new.values())))
+                    ):
+                        subtd = target_td._get_sub_tensordict(idx)
+                        for k in value.keys():
+                            if k in new:
+                                # an empty sub-tensordict too, with the batch
+                                # size that a TensorDict gives it
+                                subtd.set(k, value.get(k), inplace=True)
+                            else:
+                                target_td.update_at_({k: value.get(k)}, idx)
+                    else:
+                        target_td.update_at_(value, idx=idx)
 
             return self
 
         if inplace:
+            # a group in the path may be locked without self (#3989)
+            written = key if self._is_locked or len(key) > 1 else None
             # could be called before but will go under further refactoring of set
             key = self._process_key(key)
             array = self.file[key]
+            # a write into a dataset leaves the groups as they are
+            keep_groups = written is not None and self._backend.is_array(array)
             stack = non_tensor and (
                 isinstance(value, _NonTensorStackArray)
                 or self._backend.non_tensor_stack_shape(array) is not None
@@ -3671,6 +3821,8 @@ class PersistentTensorDict(
             else:
                 idx = self._process_index(idx, array)
                 self._backend.write_at(array, idx, value)
+            if written is not None:
+                self._erase_owner_cache(written, keep_groups)
         else:
             key = self._process_key(key, new=True)
             self._backend.check_storable(value, self._dataset_kwargs)
@@ -3689,6 +3841,35 @@ class PersistentTensorDict(
             if subkey:
                 self._get_tuple((first_key, *subkey[:-1]), default=NO_DEFAULT)
         return self
+
+    def _erase_owner_cache(self, key: tuple, keep_groups: bool) -> None:
+        """Erases the lock caches that hold copies of the leaf at ``key``, after a write into it.
+
+        The group that holds the leaf, and the locked tensordicts that hold
+        the group, cache copies of what the file held (#3989). With
+        ``keep_groups``, the groups that the files among them looked up while
+        locked stay cached: the next nested write needs them.
+        """
+        owner = self._nested_owner(key)
+        if not owner._is_locked:
+            return
+        kept = []
+        if keep_groups:
+            parents = owner.__dict__.get("__lock_parents_weakrefs") or ()
+            for td in (owner, *(ref() for ref in parents)):
+                cache = td._cache if isinstance(td, PersistentTensorDict) else None
+                if cache and (found := cache.get("_get_str")):
+                    # a copy: another thread can add to the cache meanwhile
+                    groups = {
+                        k: v
+                        for k, v in found.copy().items()
+                        if isinstance(v, PersistentTensorDict)
+                    }
+                    if groups:
+                        kept.append((td, groups))
+        owner._erase_cache_and_parents()
+        for td, groups in kept:
+            td._cache = defaultdict(dict, _get_str=groups)
 
     # Override: asks the file, without listing the keys.
     def _contains_str(self, key):
@@ -3872,6 +4053,7 @@ class PersistentTensorDict(
 
     # Override: reopens the file, and reads the pickles of TensorDict 0.14.
     def __setstate__(self, state):
+        _td_base._FILES_OPENED = True
         backend = state["_backend"]
         try:
             state["file"] = backend.setstate(state)

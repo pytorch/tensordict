@@ -17,10 +17,10 @@ import collections
 import importlib.util
 import numbers
 import uuid
-import warnings
 import weakref
 from collections import UserDict
 from copy import copy
+from dataclasses import fields
 from typing import Any, List, Literal, Sequence, Type, TYPE_CHECKING
 
 import numpy as np
@@ -68,8 +68,6 @@ from tensordict.utils import (
     _is_unbatched,
     _maybe_correct_neg_dim,
     _set_max_batch_size,
-    _user_stacklevel,
-    _warn_batch_dims_ignored,
     ftdim,
     is_non_tensor,
     LinkedList,
@@ -86,8 +84,8 @@ if TYPE_CHECKING:
 
 
 def _int_batch_dims(batch_dims):
-    # for backward compatibility, from_any ignores a batch_dims that is not an
-    # int for dataclasses and h5py files
+    # for backward compatibility, from_any with auto_batch_size=True ignores a
+    # batch_dims that is not an int for dataclasses and h5py files
     if isinstance(batch_dims, numbers.Integral) and not isinstance(batch_dims, bool):
         return batch_dims
     return None
@@ -154,19 +152,15 @@ def _pytree_dict_key(key):
     return key
 
 
-def _warn_structseq_keys(obj) -> None:
-    """Warns that ``from_any`` will key a structseq by its field names."""
-    obj_type = type(obj)
-    positional = [str(i) for i in range(len(obj))]
-    named = list(obj_type.__match_args__)
-    warnings.warn(
-        f"from_any converts a {obj_type.__module__}.{obj_type.__name__} like a "
-        f"plain tuple, with the keys {positional}. Starting with TensorDict "
-        f"0.17, the default will change to its field names {named}, as "
-        "from_namedtuple gives. Pass it to from_namedtuple to get the field "
-        "names now, or convert it with tuple() to keep the keys of a tuple.",
-        FutureWarning,
-        stacklevel=_user_stacklevel(),
+def _reads_defaults(dataclass: type) -> bool:
+    """Whether every field of a dataclass type can be read from the class (#2960)."""
+    from tensordict.tensorclass import _FieldGetter
+
+    # The field getters of a tensorclass are not defaults.
+    return all(
+        hasattr(dataclass, field.name)
+        and not isinstance(getattr(dataclass, field.name), _FieldGetter)
+        for field in fields(dataclass)
     )
 
 
@@ -382,11 +376,9 @@ class _Conversion:
 
         Each dict is converted with :meth:`from_dict` and the results are
         stacked along a new leading dimension. A tensordict or tensorclass in
-        the list is stacked as it is: the keyword arguments do not apply to
-        it. When the result does not get the ``batch_size`` or ``device``
-        asked for, a ``FutureWarning`` is emitted: starting with TensorDict
-        0.17, the default will change to applying them to the result, which
-        raises if the batch size does not fit, as for a list of dicts.
+        the list gets the ``batch_size`` and ``device`` of a dict, which
+        raises if the batch size does not fit (since TensorDict 0.17). The
+        other keyword arguments do not apply to it.
 
         Args:
             input (list): the dicts or tensor collections to stack.
@@ -416,7 +408,9 @@ class _Conversion:
                 stack otherwise. See :ref:`stacking`.
 
         Raises:
-            ValueError: if ``batch_size[0]`` is not the length of the list.
+            ValueError: if ``batch_size[0]`` is not the length of the list, or
+                if ``names`` does not have one name per batch dimension of the
+                result.
 
         Examples:
             >>> import torch
@@ -457,9 +451,11 @@ class _Conversion:
             from tensordict import TensorDict
 
             cls = TensorDict
-        input = [
-            (
-                cls.from_dict(
+        elements = []
+        resized = False
+        for d in input:
+            if not is_tensor_collection(d):
+                d = cls.from_dict(
                     d,
                     auto_batch_size=auto_batch_size,
                     batch_size=bsz,
@@ -467,46 +463,29 @@ class _Conversion:
                     device=device,
                     names=member_names,
                 )
-                if not is_tensor_collection(d)
-                else d
-            )
-            for d in input
-        ]
-        out = stack(input)
-        ignored = []
-        if batch_size is not None and out.batch_size != torch.Size(batch_size):
-            ignored.append("batch_size")
-        if device is not None:
-            from tensordict._td import _parse_device
-
-            if out.device != _parse_device(device, memoize=False)[0]:
-                ignored.append("device")
-        if ignored:
-            # the tensor collections of the list skip from_dict (#2979)
-            warnings.warn(
-                f"from_list ignores {' and '.join(ignored)} for the tensor "
-                "collections of the list: the result keeps the batch size "
-                "and device of their stack. Starting with TensorDict 0.17, "
-                "the default will change to applying them to the result, "
-                "which raises if the batch size does not fit, as for a list "
-                "of dicts.",
-                FutureWarning,
-                stacklevel=_user_stacklevel(),
-            )
+            else:
+                # a tensor collection gets the batch size and device of a dict
+                if bsz is not None and d.batch_size != torch.Size(bsz):
+                    d = d.copy()
+                    d.batch_size = bsz
+                    resized = True
+                if device is not None:
+                    d = d.to(device)
+            elements.append(d)
+        out = stack(elements)
+        if resized and isinstance(out, _td_base._LAZY_STACK_TYPE):
+            # A nested tensordict keeps its batch size, which a lazy stack
+            # checks only when it is read: read the keys, to raise here
+            list(out.keys(True))
         if names is not None:
             # the stack does not name the list dimension, and from_dict does
             # not apply names with auto_batch_size: name the result
-            if len(names) == out.batch_dims:
-                out.names = names
-            else:
-                warnings.warn(
-                    f"from_list ignores names={names}, whose length is not the "
-                    "number of batch dims of the result, today. Starting with TensorDict "
-                    "0.17, the default will change to raising a ValueError, "
-                    "as for a batch_size of another length.",
-                    FutureWarning,
-                    stacklevel=2,
+            if len(names) != out.batch_dims:
+                raise ValueError(
+                    f"from_list got {len(names)} names for a result with "
+                    f"{out.batch_dims} batch dims."
                 )
+            out.names = names
         return out
 
     def from_dict_instance(
@@ -663,13 +642,9 @@ class _Conversion:
             auto_batch_size (bool, optional): if ``True``, sets the batch size
                 to the largest leading shape that all the entries share.
                 Defaults to ``False``.
-            batch_dims (int, optional): with ``auto_batch_size``, the maximum
-                number of batch dimensions. Ignored without
-                ``auto_batch_size``, with a ``FutureWarning`` when it would
-                change the result. Starting with TensorDict 0.17, the default
-                will change to turning on ``auto_batch_size`` when
-                ``batch_dims`` is given, as ``from_dict`` does. Defaults to
-                ``None``.
+            batch_dims (int, optional): the maximum number of batch dimensions.
+                Turns on ``auto_batch_size`` (since TensorDict 0.17). Defaults
+                to ``None``.
 
         .. note::
             A module ``state_dict()`` round-trips through ``from_pytree``, and its
@@ -784,11 +759,8 @@ class _Conversion:
             source["_pytree_type"] = type(pytree)
             result = TensorDict(source, batch_size=batch_size)
         if result is not None:
-            if auto_batch_size:
+            if auto_batch_size or batch_dims is not None:
                 result.auto_batch_size_(batch_dims)
-            elif batch_dims is not None:
-                # auto_batch_size applies after batch_size here: it does not raise
-                _warn_batch_dims_ignored("from_pytree", result, batch_dims, None)
             return result
         if isinstance(pytree, (int, float, np.ndarray)):
             return torch.as_tensor(pytree)
@@ -887,13 +859,9 @@ class _Conversion:
             auto_batch_size (bool, optional): if ``True``, sets the batch size
                 to the largest leading shape that all the entries share.
                 Exclusive with ``batch_size``. Defaults to ``False``.
-            batch_dims (int, optional): with ``auto_batch_size``, the maximum
-                number of batch dimensions. Ignored without
-                ``auto_batch_size``, with a ``FutureWarning`` when it would
-                change the result. Starting with TensorDict 0.17, the default
-                will change to turning on ``auto_batch_size`` when
-                ``batch_dims`` is given, as ``from_dict`` does. Defaults to
-                ``None``.
+            batch_dims (int, optional): the maximum number of batch dimensions.
+                Turns on ``auto_batch_size`` (since TensorDict 0.17). Defaults
+                to ``None``.
             batch_size (torch.Size or list of int, optional): the batch size of
                 the result: the leading dimensions that all its entries share.
                 Exclusive with ``auto_batch_size``. Defaults to ``None``, which
@@ -949,12 +917,10 @@ class _Conversion:
             batch_size=batch_size,
             non_tensor_as_stack=non_tensor_as_stack,
         )
-        if auto_batch_size:
+        if auto_batch_size or batch_dims is not None:
             if batch_size is not None:
                 raise TypeError(cls._CONFLICTING_BATCH_SIZES.format("from_h5"))
             result.auto_batch_size_(batch_dims=batch_dims)
-        elif batch_dims is not None:
-            _warn_batch_dims_ignored("from_h5", result, batch_dims, batch_size)
         _warn_h5_metadata_differs(result, batch_size, auto_batch_size, batch_dims)
         return result
 
@@ -988,13 +954,9 @@ class _Conversion:
             auto_batch_size (bool, optional): if ``True``, sets the batch size
                 to the largest leading shape that all the entries share.
                 Exclusive with ``batch_size``. Defaults to ``False``.
-            batch_dims (int, optional): with ``auto_batch_size``, the maximum
-                number of batch dimensions. Ignored without
-                ``auto_batch_size``, with a ``FutureWarning`` when it would
-                change the result. Starting with TensorDict 0.17, the default
-                will change to turning on ``auto_batch_size`` when
-                ``batch_dims`` is given, as ``from_dict`` does. Defaults to
-                ``None``.
+            batch_dims (int, optional): the maximum number of batch dimensions.
+                Turns on ``auto_batch_size`` (since TensorDict 0.17). Defaults
+                to ``None``.
             batch_size (torch.Size or list of int, optional): the batch size of
                 the result: the leading dimensions that all its entries share.
                 Exclusive with ``auto_batch_size``. Defaults to ``None``, which
@@ -1047,12 +1009,10 @@ class _Conversion:
             non_tensor_as_stack=non_tensor_as_stack,
             allow_pickle=allow_pickle,
         )
-        if auto_batch_size:
+        if auto_batch_size or batch_dims is not None:
             if batch_size is not None:
                 raise TypeError(cls._CONFLICTING_BATCH_SIZES.format("from_zarr"))
             result.auto_batch_size_(batch_dims=batch_dims)
-        elif batch_dims is not None:
-            _warn_batch_dims_ignored("from_zarr", result, batch_dims, batch_size)
         return result
 
     @classmethod
@@ -2218,19 +2178,17 @@ class _Conversion:
         entries:
 
         - a dict or :class:`collections.UserDict`: :meth:`~.from_dict`;
-        - a named tuple: :meth:`~.from_namedtuple`;
+        - a named tuple: :meth:`~.from_namedtuple`. This includes a
+          structseq such as the results of ``torch.return_types`` (``max``,
+          ``sort``, ``topk``, ...), keyed by their field names
+          (``"values"``, ``"indices"``, ...) since TensorDict 0.17;
         - a tuple: :meth:`~.from_tuple`, with the keys ``"0"``, ``"1"``, ...
-          This includes the results of ``torch.return_types`` (``max``,
-          ``sort``, ``topk``, ...), which also emit a :class:`FutureWarning`.
-          Starting with TensorDict 0.17, the default will change to their
-          field names (``"values"``, ``"indices"``, ...), as
-          :meth:`~.from_namedtuple` gives;
+          This includes a structseq with unnamed fields, such as
+          ``os.stat_result``, so that no value is lost;
         - a dataclass instance: :meth:`~.from_dataclass` (the result is a
           tensordict, not a tensorclass). A dataclass type whose fields all
-          have defaults gives a tensordict of the defaults too, with a
-          :class:`FutureWarning`. Starting with TensorDict 0.17, the default
-          will change to returning the type unchanged, as for any other
-          class;
+          have defaults is returned unchanged, as any other class (since
+          TensorDict 0.17);
         - a NumPy structured array: :meth:`~.from_struct_array`;
         - a pandas DataFrame: :meth:`~.from_pandas`;
         - an open :class:`h5py.File`: a
@@ -2250,13 +2208,9 @@ class _Conversion:
                 Exclusive with ``batch_size``, except for a dict, where
                 ``batch_size`` wins, and for an :class:`h5py.File`, where
                 ``auto_batch_size`` wins. Defaults to ``False``.
-            batch_dims (int, optional): with ``auto_batch_size``, the maximum
-                number of batch dimensions. Ignored without
-                ``auto_batch_size``, with a ``FutureWarning`` when it would
-                change the result. Starting with TensorDict 0.17, the default
-                will change to turning on ``auto_batch_size`` when
-                ``batch_dims`` is given, as ``from_dict`` does. Defaults to
-                ``None``.
+            batch_dims (int, optional): the maximum number of batch dimensions.
+                Turns on ``auto_batch_size`` (since TensorDict 0.17). Defaults
+                to ``None``.
             device (torch.device, str or int, optional): the device of the
                 result. Leaves on another device are moved to it. ``None``
                 leaves each leaf where it is, and the result has no device.
@@ -2293,17 +2247,17 @@ class _Conversion:
         """
         if type(obj) is Tensor or is_tensor_collection(obj):
             return obj
+        # batch_dims alone turns auto_batch_size on and applies as given
+        batch_dims_alone = not auto_batch_size and batch_dims is not None
+        auto_batch_size = auto_batch_size or batch_dims_alone
         if isinstance(obj, (dict, UserDict)):
-            result = cls.from_dict(
+            return cls.from_dict(
                 obj if isinstance(obj, dict) else dict(obj),
                 auto_batch_size=auto_batch_size,
                 batch_dims=batch_dims,
                 device=device,
                 batch_size=batch_size,
             )
-            if batch_dims is not None and not auto_batch_size:
-                _warn_batch_dims_ignored("from_any", result, batch_dims, batch_size)
-            return result
         if (
             isinstance(obj, np.ndarray)
             and hasattr(obj.dtype, "names")
@@ -2317,7 +2271,11 @@ class _Conversion:
                 batch_size=batch_size,
             )
         if isinstance(obj, tuple):
-            if _is_namedtuple(obj):
+            # A structseq with unnamed fields (os.stat_result) keeps the keys
+            # of a tuple: from_namedtuple would drop the unnamed values.
+            if _is_namedtuple(obj) or (
+                is_structseq_instance(obj) and type(obj).n_unnamed_fields == 0
+            ):
                 return cls.from_namedtuple(
                     obj,
                     auto_batch_size=auto_batch_size,
@@ -2325,8 +2283,6 @@ class _Conversion:
                     device=device,
                     batch_size=batch_size,
                 )
-            if is_structseq_instance(obj):
-                _warn_structseq_keys(obj)
             return cls.from_tuple(
                 obj,
                 auto_batch_size=auto_batch_size,
@@ -2341,8 +2297,12 @@ class _Conversion:
                 from tensordict.tensorclass import NonTensorStack
 
                 return NonTensorStack.from_list(obj)
+        if isinstance(obj, type) and is_dataclass(obj) and _reads_defaults(obj):
+            return obj
         if is_dataclass(obj):
-            dataclass_batch_dims = _int_batch_dims(batch_dims)
+            dataclass_batch_dims = (
+                batch_dims if batch_dims_alone else _int_batch_dims(batch_dims)
+            )
             if auto_batch_size and dataclass_batch_dims is not None:
                 try:
                     return cls.from_dataclass(
@@ -2356,15 +2316,12 @@ class _Conversion:
                     # for backward compatibility, a batch_dims that cannot be
                     # applied, for example to a nested NonTensorStack, is ignored
                     pass
-            result = cls.from_dataclass(
+            return cls.from_dataclass(
                 obj,
                 auto_batch_size=auto_batch_size,
                 device=device,
                 batch_size=batch_size,
             )
-            if batch_dims is not None and not auto_batch_size:
-                _warn_batch_dims_ignored("from_any", result, batch_dims, batch_size)
-            return result
         if not is_compiling() and importlib.util.find_spec("pandas") is not None:
             import pandas as pd
 
@@ -2394,16 +2351,14 @@ class _Conversion:
                         # size or that the file does not take is ignored
                         pass
                     else:
-                        if batch_dims is not None:
-                            _warn_batch_dims_ignored(
-                                "from_any", result, batch_dims, batch_size
-                            )
                         return result
                 obj = PersistentTensorDict(group=obj)
                 if auto_batch_size:
-                    obj.auto_batch_size_(batch_dims=_int_batch_dims(batch_dims))
-                elif batch_dims is not None:
-                    _warn_batch_dims_ignored("from_any", obj, batch_dims, batch_size)
+                    obj.auto_batch_size_(
+                        batch_dims=batch_dims
+                        if batch_dims_alone
+                        else _int_batch_dims(batch_dims)
+                    )
                 return obj
         return obj
 
@@ -2429,13 +2384,9 @@ class _Conversion:
             auto_batch_size (bool, optional): if ``True``, sets the batch size
                 to the largest leading shape that all the entries share.
                 Exclusive with ``batch_size``. Defaults to ``False``.
-            batch_dims (int, optional): with ``auto_batch_size``, the maximum
-                number of batch dimensions. Ignored without
-                ``auto_batch_size``, with a ``FutureWarning`` when it would
-                change the result. Starting with TensorDict 0.17, the default
-                will change to turning on ``auto_batch_size`` when
-                ``batch_dims`` is given, as ``from_dict`` does. Defaults to
-                ``None``.
+            batch_dims (int, optional): the maximum number of batch dimensions.
+                Turns on ``auto_batch_size`` (since TensorDict 0.17). Defaults
+                to ``None``.
             device (torch.device, str or int, optional): the device of the
                 result. Leaves on another device are moved to it. ``None``
                 leaves each leaf where it is, and the result has no device.
@@ -2473,12 +2424,10 @@ class _Conversion:
             batch_size=batch_size,
             device=device,
         )
-        if auto_batch_size:
+        if auto_batch_size or batch_dims is not None:
             if batch_size is not None:
                 raise TypeError(cls._CONFLICTING_BATCH_SIZES.format("from_tuple"))
             result.auto_batch_size_(batch_dims=batch_dims)
-        elif batch_dims is not None:
-            _warn_batch_dims_ignored("from_tuple", result, batch_dims, batch_size)
         return result
 
     @classmethod
@@ -2504,10 +2453,6 @@ class _Conversion:
         Args:
             dataclass: the dataclass instance to convert. With
                 ``as_tensorclass=True``, it can also be a dataclass type.
-                Without it, a dataclass type whose fields all have defaults
-                gives a tensordict of the defaults, with a
-                :class:`FutureWarning`. Starting with TensorDict 0.17, the
-                default will change to raising a :class:`TypeError` for it.
 
         Keyword Args:
             dest_cls (type, optional): with ``as_tensorclass=True``, the
@@ -2517,13 +2462,9 @@ class _Conversion:
             auto_batch_size (bool, optional): if ``True``, sets the batch size
                 to the largest leading shape that all the entries share.
                 Exclusive with ``batch_size``. Defaults to ``False``.
-            batch_dims (int, optional): with ``auto_batch_size``, the maximum
-                number of batch dimensions. Ignored without
-                ``auto_batch_size``, with a ``FutureWarning`` when it would
-                change the result. Starting with TensorDict 0.17, the default
-                will change to turning on ``auto_batch_size`` when
-                ``batch_dims`` is given, as ``from_dict`` does. Defaults to
-                ``None``.
+            batch_dims (int, optional): the maximum number of batch dimensions.
+                Turns on ``auto_batch_size`` (since TensorDict 0.17). Defaults
+                to ``None``.
             as_tensorclass (bool, optional): if ``True``, returns a
                 tensorclass instance (or a tensorclass type, for a dataclass
                 type) through :func:`~tensordict.from_dataclass`. Defaults to
@@ -2542,12 +2483,10 @@ class _Conversion:
             type if ``as_tensorclass=True``.
 
         Raises:
-            TypeError: if ``dataclass`` is not a dataclass and
-                ``as_tensorclass=False``, if it is a dataclass type with a
-                field that cannot be read from the class (a field without a
-                default, or a field of a tensorclass type) and
-                ``as_tensorclass=False``, or if both ``auto_batch_size=True``
-                and ``batch_size`` are given.
+            TypeError: if ``dataclass`` is not a dataclass instance and
+                ``as_tensorclass=False`` (a dataclass type too, since
+                TensorDict 0.17), or if both ``auto_batch_size=True`` and
+                ``batch_size`` are given.
 
         Examples:
             >>> import dataclasses
@@ -2577,36 +2516,22 @@ class _Conversion:
                 batch_size=batch_size,
                 device=device,
             )
-        from dataclasses import fields
-
         from tensordict import TensorDict
-        from tensordict.tensorclass import _FieldGetter
 
         if not is_dataclass(dataclass):
             raise TypeError(
                 f"Expected a dataclass input, got a {type(dataclass)} input instead."
             )
-        # The field getters of a tensorclass are not defaults.
-        if isinstance(dataclass, type) and not all(
-            hasattr(dataclass, field.name)
-            and not isinstance(getattr(dataclass, field.name), _FieldGetter)
-            for field in fields(dataclass)
-        ):
+        if isinstance(dataclass, type) and not _reads_defaults(dataclass):
             raise TypeError(
                 f"from_dataclass() got the dataclass type {dataclass.__name__}, "
                 "whose fields cannot all be read from the class. Pass an "
                 "instance, or as_tensorclass=True to convert the type."
             )
         if isinstance(dataclass, type):
-            warnings.warn(
-                f"The dataclass type {dataclass.__name__} was converted to a "
-                "tensordict of its field defaults. Starting with TensorDict "
-                "0.17, the default will change to raising a TypeError in "
-                "from_dataclass, and to keeping the type as it is in from_any "
-                "and from_dict, as for any other class. Pass an instance to "
-                "convert the defaults.",
-                FutureWarning,
-                stacklevel=_user_stacklevel(),
+            raise TypeError(
+                f"from_dataclass() got the dataclass type {dataclass.__name__}. "
+                "Pass an instance, or as_tensorclass=True to convert the type."
             )
         source = {}
         for field in fields(dataclass):
@@ -2614,12 +2539,10 @@ class _Conversion:
                 getattr(dataclass, field.name), device=device, batch_size=batch_size
             )
         result = TensorDict(source, device=device, batch_size=batch_size)
-        if auto_batch_size:
+        if auto_batch_size or batch_dims is not None:
             if batch_size is not None:
                 raise TypeError(cls._CONFLICTING_BATCH_SIZES.format("from_dataclass"))
             result.auto_batch_size_(batch_dims=batch_dims)
-        elif batch_dims is not None:
-            _warn_batch_dims_ignored("from_dataclass", result, batch_dims, batch_size)
         return result
 
     @classmethod
@@ -2647,13 +2570,9 @@ class _Conversion:
             auto_batch_size (bool, optional): if ``True``, sets the batch size
                 to the largest leading shape that all the entries share.
                 Exclusive with ``batch_size``. Defaults to ``False``.
-            batch_dims (int, optional): with ``auto_batch_size``, the maximum
-                number of batch dimensions. Ignored without
-                ``auto_batch_size``, with a ``FutureWarning`` when it would
-                change the result. Starting with TensorDict 0.17, the default
-                will change to turning on ``auto_batch_size`` when
-                ``batch_dims`` is given, as ``from_dict`` does. Defaults to
-                ``None``.
+            batch_dims (int, optional): the maximum number of batch dimensions.
+                Turns on ``auto_batch_size`` (since TensorDict 0.17). Defaults
+                to ``None``.
             device (torch.device, str or int, optional): the device of the
                 result. Leaves on another device are moved to it. ``None``
                 leaves each leaf where it is, and the result has no device.
@@ -2709,12 +2628,10 @@ class _Conversion:
         result = TensorDict(
             namedtuple_to_dict(named_tuple), device=device, batch_size=batch_size
         )
-        if auto_batch_size:
+        if auto_batch_size or batch_dims is not None:
             if batch_size is not None:
                 raise TypeError(cls._CONFLICTING_BATCH_SIZES.format("from_namedtuple"))
             result.auto_batch_size_(batch_dims=batch_dims)
-        elif batch_dims is not None:
-            _warn_batch_dims_ignored("from_namedtuple", result, batch_dims, batch_size)
         return result
 
     @classmethod
@@ -2747,13 +2664,9 @@ class _Conversion:
                 to the largest leading shape that all the entries share,
                 which can add the dimensions of array fields. Exclusive with
                 ``batch_size``. Defaults to ``False``.
-            batch_dims (int, optional): with ``auto_batch_size``, the maximum
-                number of batch dimensions. Ignored without
-                ``auto_batch_size``, with a ``FutureWarning`` when it would
-                change the result. Starting with TensorDict 0.17, the default
-                will change to turning on ``auto_batch_size`` when
-                ``batch_dims`` is given, as ``from_dict`` does. Defaults to
-                ``None``.
+            batch_dims (int, optional): the maximum number of batch dimensions.
+                Turns on ``auto_batch_size`` (since TensorDict 0.17). Defaults
+                to ``None``.
             device (torch.device, str or int, optional): the device of the
                 result. Leaves on another device are moved to it. ``None``
                 leaves each leaf where it is, and the result has no device.
@@ -2799,14 +2712,12 @@ class _Conversion:
             batch_size=struct_array.shape if batch_size is None else batch_size,
             device=device,
         )
-        if auto_batch_size:
+        if auto_batch_size or batch_dims is not None:
             if batch_size is not None:
                 raise TypeError(
                     cls._CONFLICTING_BATCH_SIZES.format("from_struct_array")
                 )
             td.auto_batch_size_(batch_dims=batch_dims)
-        elif batch_dims is not None:
-            _warn_batch_dims_ignored("from_struct_array", td, batch_dims, batch_size)
         return td
 
     def to_struct_array(self) -> np.ndarray:
@@ -2978,13 +2889,9 @@ class _Conversion:
             auto_batch_size (bool, optional): if ``True``, sets the batch size
                 to the largest leading shape that all the entries share.
                 Exclusive with ``batch_size``. Defaults to ``False``.
-            batch_dims (int, optional): with ``auto_batch_size``, the maximum
-                number of batch dimensions. Ignored without
-                ``auto_batch_size``, with a ``FutureWarning`` when it would
-                change the result. Starting with TensorDict 0.17, the default
-                will change to turning on ``auto_batch_size`` when
-                ``batch_dims`` is given, as ``from_dict`` does. Defaults to
-                ``None``.
+            batch_dims (int, optional): the maximum number of batch dimensions.
+                Turns on ``auto_batch_size`` (since TensorDict 0.17). Defaults
+                to ``None``.
             device (torch.device, str or int, optional): the device of the
                 result. Leaves on another device are moved to it. ``None``
                 leaves each leaf where it is, and the result has no device.
@@ -3028,12 +2935,10 @@ class _Conversion:
             separator=separator,
             dtype=dtype,
         )
-        if auto_batch_size:
+        if auto_batch_size or batch_dims is not None:
             if batch_size is not None:
                 raise TypeError(cls._CONFLICTING_BATCH_SIZES.format("from_pandas"))
             result.auto_batch_size_(batch_dims=batch_dims)
-        elif batch_dims is not None:
-            _warn_batch_dims_ignored("from_pandas", result, batch_dims, batch_size)
         return result
 
     def to_pandas(self, *, separator: str | None = None):
@@ -3123,13 +3028,9 @@ class _Conversion:
             auto_batch_size (bool, optional): if ``True``, sets the batch size
                 to the largest leading shape that all the entries share.
                 Exclusive with ``batch_size``. Defaults to ``False``.
-            batch_dims (int, optional): with ``auto_batch_size``, the maximum
-                number of batch dimensions. Ignored without
-                ``auto_batch_size``, with a ``FutureWarning`` when it would
-                change the result. Starting with TensorDict 0.17, the default
-                will change to turning on ``auto_batch_size`` when
-                ``batch_dims`` is given, as ``from_dict`` does. Defaults to
-                ``None``.
+            batch_dims (int, optional): the maximum number of batch dimensions.
+                Turns on ``auto_batch_size`` (since TensorDict 0.17). Defaults
+                to ``None``.
             device (torch.device, str or int, optional): the device of the
                 result. Leaves on another device are moved to it. ``None``
                 leaves each leaf where it is, and the result has no device.
@@ -3182,12 +3083,10 @@ class _Conversion:
             dtype=dtype,
             num_rows=num_rows,
         )
-        if auto_batch_size:
+        if auto_batch_size or batch_dims is not None:
             if batch_size is not None:
                 raise TypeError(cls._CONFLICTING_BATCH_SIZES.format("from_csv"))
             result.auto_batch_size_(batch_dims=batch_dims)
-        elif batch_dims is not None:
-            _warn_batch_dims_ignored("from_csv", result, batch_dims, batch_size)
         return result
 
     def to_csv(self, path, *, separator: str | None = None, **kwargs):
@@ -3262,13 +3161,9 @@ class _Conversion:
             auto_batch_size (bool, optional): if ``True``, sets the batch size
                 to the largest leading shape that all the entries share.
                 Exclusive with ``batch_size``. Defaults to ``False``.
-            batch_dims (int, optional): with ``auto_batch_size``, the maximum
-                number of batch dimensions. Ignored without
-                ``auto_batch_size``, with a ``FutureWarning`` when it would
-                change the result. Starting with TensorDict 0.17, the default
-                will change to turning on ``auto_batch_size`` when
-                ``batch_dims`` is given, as ``from_dict`` does. Defaults to
-                ``None``.
+            batch_dims (int, optional): the maximum number of batch dimensions.
+                Turns on ``auto_batch_size`` (since TensorDict 0.17). Defaults
+                to ``None``.
             device (torch.device, str or int, optional): the device of the
                 result. Leaves on another device are moved to it. ``None``
                 leaves each leaf where it is, and the result has no device.
@@ -3323,12 +3218,10 @@ class _Conversion:
             dtype=dtype,
             num_rows=num_rows,
         )
-        if auto_batch_size:
+        if auto_batch_size or batch_dims is not None:
             if batch_size is not None:
                 raise TypeError(cls._CONFLICTING_BATCH_SIZES.format("from_parquet"))
             result.auto_batch_size_(batch_dims=batch_dims)
-        elif batch_dims is not None:
-            _warn_batch_dims_ignored("from_parquet", result, batch_dims, batch_size)
         return result
 
     def to_parquet(self, path, *, separator: str | None = None, **kwargs):
@@ -3407,13 +3300,9 @@ class _Conversion:
             auto_batch_size (bool, optional): if ``True``, sets the batch size
                 to the largest leading shape that all the entries share.
                 Exclusive with ``batch_size``. Defaults to ``False``.
-            batch_dims (int, optional): with ``auto_batch_size``, the maximum
-                number of batch dimensions. Ignored without
-                ``auto_batch_size``, with a ``FutureWarning`` when it would
-                change the result. Starting with TensorDict 0.17, the default
-                will change to turning on ``auto_batch_size`` when
-                ``batch_dims`` is given, as ``from_dict`` does. Defaults to
-                ``None``.
+            batch_dims (int, optional): the maximum number of batch dimensions.
+                Turns on ``auto_batch_size`` (since TensorDict 0.17). Defaults
+                to ``None``.
             device (torch.device, str or int, optional): the device of the
                 result. Leaves on another device are moved to it. ``None``
                 leaves each leaf where it is, and the result has no device.
@@ -3471,12 +3360,10 @@ class _Conversion:
             dtype=dtype,
             num_rows=num_rows,
         )
-        if auto_batch_size:
+        if auto_batch_size or batch_dims is not None:
             if batch_size is not None:
                 raise TypeError(cls._CONFLICTING_BATCH_SIZES.format("from_json"))
             result.auto_batch_size_(batch_dims=batch_dims)
-        elif batch_dims is not None:
-            _warn_batch_dims_ignored("from_json", result, batch_dims, batch_size)
         return result
 
     def to_json(

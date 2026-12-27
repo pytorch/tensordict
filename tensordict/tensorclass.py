@@ -58,7 +58,6 @@ from tensordict._base.serialization import (
     _check_flat_state_dict_keys,
     _record_saved_folder,
 )
-from tensordict._deprecation import warn_deprecated
 from tensordict._lazy import (
     _GATHER,
     _raise_if_loaded_from_dense,
@@ -89,9 +88,8 @@ from tensordict.base import (
     _SELF_NESTING_ERROR,
     _TENSORDICTBASE_MIXINS,
     _UNSET,
+    _unsupported_operand,
     _warn_get_kwargs,
-    _warn_unsupported_operand,
-    _warn_update_invalid_key,
     CompatibleType,
 )
 from tensordict.utils import (  # @manual=//pytorch/tensordict:_C
@@ -117,7 +115,6 @@ from tensordict.utils import (  # @manual=//pytorch/tensordict:_C
     _TENSORCLASS_MEMO,
     _unravel_key_to_tuple,
     _user_stacklevel,
-    _warn_batch_dims_ignored,
     _zip_strict,
     capture_non_tensor_stack,
     DeviceType,
@@ -807,12 +804,7 @@ class _tensorclass_dec:
         cast_filter: Callable | None = None,
         kw_only: bool = False,
     ):
-        if autocast and nocast:
-            raise TypeError("autocast is exclusive with nocast.")
-        if tensor_only and (autocast or nocast):
-            raise TypeError(
-                "tensor_only and autocast or nocast are exclusive features."
-            )
+        _check_exclusive_flags(autocast, nocast, tensor_only)
         self.autocast = autocast
         self.frozen = frozen
         self.nocast = nocast
@@ -842,6 +834,13 @@ class _tensorclass_dec:
             None if self.cast_filter is None else staticmethod(self.cast_filter)
         )
         return clz
+
+
+def _check_exclusive_flags(autocast: bool, nocast: bool, tensor_only: bool) -> None:
+    if autocast and nocast:
+        raise TypeError("autocast is exclusive with nocast.")
+    if tensor_only and (autocast or nocast):
+        raise TypeError("tensor_only and autocast or nocast are exclusive features.")
 
 
 def from_dataclass(
@@ -887,13 +886,10 @@ def from_dataclass(
         auto_batch_size (bool, optional): for an instance, if ``True``, sets
             the batch size to the largest leading shape that all the entries
             share. Exclusive with ``batch_size``. Defaults to ``False``.
-        batch_dims (int, optional): with ``auto_batch_size``, the maximum
-            number of batch dimensions. Ignored without ``auto_batch_size``,
-            with a ``FutureWarning`` when it would change the result.
-            Starting with TensorDict 0.17, the default will change to
-            turning on ``auto_batch_size`` when ``batch_dims`` is given, as
-            ``from_dict`` does. Defaults to ``None``, which allows as many as
-            the entries share.
+        batch_dims (int, optional): for an instance, the maximum number of
+            batch dimensions. Turns on ``auto_batch_size`` (since TensorDict
+            0.17). Defaults to ``None``, which allows as many as the entries
+            share.
         batch_size (torch.Size or list of int, optional): for an instance, the
             batch size of the result: the leading dimensions that all its
             entries share. Defaults to ``None``, which gives an empty batch
@@ -922,21 +918,18 @@ def from_dataclass(
 
     The class flags are described in :class:`~tensordict.TensorClass`. Pass
     at most one of ``autocast``, ``nocast`` and ``tensor_only``, as for
-    :func:`~tensordict.tensorclass`. When the flags are applied (not with
-    ``dest_cls``, and not for a type that is already a tensorclass),
-    ``autocast`` with ``nocast``, or, for a type, ``tensor_only`` with either
-    of them, emits a ``FutureWarning`` today. Starting with TensorDict 0.17,
-    the default will change to raising the ``TypeError`` that
-    :func:`~tensordict.tensorclass` raises.
+    :func:`~tensordict.tensorclass`.
 
     Returns:
         A tensorclass type if ``obj`` is a type, a tensorclass instance
         otherwise.
 
     Raises:
-        TypeError: if ``obj`` is not a dataclass instance or type, or if, for
-            an instance, ``tensor_only`` is combined with ``autocast`` or
-            ``nocast``, or ``auto_batch_size=True`` with ``batch_size``.
+        TypeError: if ``obj`` is not a dataclass instance or type, if
+            ``auto_batch_size=True`` is combined with ``batch_size`` for an
+            instance, or if exclusive class flags are combined. The flags are
+            not checked where they have no effect: with ``dest_cls``, and for
+            a type that is already a tensorclass.
 
     Examples:
         >>> from dataclasses import dataclass
@@ -969,18 +962,6 @@ def from_dataclass(
             for field in source.__dataclass_fields__.values()
         ]
 
-    def _warn_exclusive_flags():
-        # Called only where the flags are applied to a class.
-        if (autocast and nocast) or (tensor_only and (autocast or nocast)):
-            warnings.warn(
-                f"from_dataclass() got autocast={autocast}, nocast={nocast} and "
-                f"tensor_only={tensor_only}, flags that @tensorclass rejects as "
-                "exclusive. Starting with TensorDict 0.17, the default will "
-                "change to raising the TypeError that @tensorclass raises.",
-                FutureWarning,
-                stacklevel=3,
-            )
-
     if isinstance(obj, type):
         if is_tensorclass(obj):
             return obj
@@ -993,6 +974,7 @@ def from_dataclass(
             )
         else:
             cls = obj
+        _check_exclusive_flags(autocast, nocast, tensor_only)
         clz = _tensorclass(cls, frozen=frozen, shadow=shadow, tensor_only=tensor_only)
         _set_tensorclass_type_hints(clz, type_hints)
         clz._autocast = autocast
@@ -1000,17 +982,13 @@ def from_dataclass(
         clz._shadow = shadow
         clz._frozen = frozen
         clz._tensor_only = tensor_only
-        _warn_exclusive_flags()
         return clz
 
     if not is_dataclass(obj):
         raise TypeError(f"Expected a obj input, got a {type(obj)} input instead.")
     name = obj.__class__.__name__ + "_tc"
     if dest_cls is None:
-        if tensor_only and (autocast or nocast):
-            raise TypeError(
-                "tensor_only and autocast or nocast are exclusive features."
-            )
+        _check_exclusive_flags(autocast, nocast, tensor_only)
         try:
             type_hints = get_type_hints(type(obj))
         except (NameError, TypeError):
@@ -1024,8 +1002,6 @@ def from_dataclass(
             frozen=frozen,
             shadow=shadow,
             tensor_only=tensor_only,
-            # the result gets deep copies of the instance's values, not the defaults
-            _warn_defaults=False,
         )
         if type_hints is not None:
             _set_tensorclass_type_hints(clz, type_hints)
@@ -1044,16 +1020,12 @@ def from_dataclass(
         for key in clz._tensordict_fields:
             data[key] = getattr(obj, key)
     result = clz(**data, batch_size=batch_size, device=device)
-    if auto_batch_size:
+    if auto_batch_size or batch_dims is not None:
         if batch_size is not None:
             raise TypeError(
                 TensorDictBase._CONFLICTING_BATCH_SIZES.format("from_dataclass")
             )
         result = result.auto_batch_size_(batch_dims=batch_dims)
-    elif batch_dims is not None:
-        _warn_batch_dims_ignored("from_dataclass", result, batch_dims, batch_size)
-    if dest_cls is None:
-        _warn_exclusive_flags()
     return result
 
 
@@ -1274,16 +1246,11 @@ def _own_annotation_names(cls: type) -> list[str]:
     return list(annotations)
 
 
-# The dataclasses.field options that tensorclasses ignore: the value that a
-# plain dataclass honours, and what the tensorclass does instead (#3073).
+# The dataclasses.field options whose value False tensorclasses ignore, and
+# what they do instead (#3073).
 _IGNORED_FIELD_OPTIONS = {
-    "init": (False, "__init__ still takes the field as an argument"),
-    "compare": (False, "== and != still compare the field"),
-    "kw_only": (
-        True,
-        "__init__ still takes the field as a positional argument, and warns "
-        "when it does",
-    ),
+    "init": "__init__ still takes the field as an argument",
+    "compare": "== and != still compare the field",
 }
 
 
@@ -1294,11 +1261,10 @@ def _warn_ignored_field_options(cls: type, options: list[str]) -> None:
         if field.name not in own_names:
             continue
         for option in options:
-            value, effect = _IGNORED_FIELD_OPTIONS[option]
-            if getattr(field, option) is value:
+            if getattr(field, option) is False:
                 warnings.warn(
                     f"{cls.__name__}.{field.name}: tensorclasses ignore the "
-                    f"field option {option}={value}: {effect}.",
+                    f"field option {option}=False: {_IGNORED_FIELD_OPTIONS[option]}.",
                     UserWarning,
                     stacklevel=_user_stacklevel(),
                 )
@@ -1453,26 +1419,31 @@ def _check_field_name(cls: type, name: str) -> None:
     )
 
 
-def _warn_shared_defaults(cls: type) -> None:
-    """Warns for each field of ``cls`` with a tensor default, which every instance shares until 0.17 (#3095)."""
-    own_names = _own_annotation_names(cls)
-    for field in dataclasses.fields(cls):
-        default = field.default
-        if field.name in own_names and (
-            isinstance(default, Tensor) or _is_tensor_collection(type(default))
-        ):
-            warnings.warn(
-                f"The {type(default).__name__} default of the field "
-                f"{cls.__name__}.{field.name} is shared by every instance of the "
-                "class: an in-place change on one instance changes the others "
-                "and the default. Starting with TensorDict 0.17, the "
-                "default will change to giving each instance its own copy "
-                "(a clone) of the default. To get a copy for each instance now, "
-                "use dataclasses.field(default_factory=...), as in "
-                "`dataclasses.field(default_factory=lambda: torch.tensor(0))`.",
-                FutureWarning,
-                stacklevel=_user_stacklevel(),
-            )
+def _is_mutable_default(default: Any) -> bool:
+    """Whether each instance gets a copy of ``default``: a tensor or a tensor collection (#3095)."""
+    return isinstance(default, Tensor) or _is_tensor_collection(type(default))
+
+
+def _copy_default(default: Any) -> Any:
+    """The copy of a tensor or tensor collection ``default`` that a new instance gets."""
+    if (
+        isinstance(default, Tensor)
+        and default.requires_grad
+        and default.is_leaf
+        and not is_compiling()
+    ):
+        # A clone would send its gradient to the default, and is no longer a
+        # Parameter. Dynamo cannot create a leaf: a compiled call clones.
+        return deepcopy(default)
+    return default.clone()
+
+
+def _field_default(field: dataclasses.Field) -> Any:
+    """The default of ``field`` for a new instance, or ``dataclasses.MISSING``."""
+    if field.default_factory is not dataclasses.MISSING:
+        return field.default_factory()
+    default = field.default
+    return _copy_default(default) if _is_mutable_default(default) else default
 
 
 def _attribute_functions(value: Any) -> tuple[FunctionType, ...]:
@@ -1626,7 +1597,6 @@ def _tensorclass(
     shadow: bool,
     tensor_only: bool,
     kw_only: bool = False,
-    _warn_defaults: bool = True,
 ) -> T:
     def __torch_function__(
         cls,
@@ -1772,11 +1742,6 @@ def _tensorclass(
     # Breaks some tests, don't do that:
     # if not dataclasses.is_dataclass(cls):
     cls = dataclass(cls, frozen=frozen, kw_only=kw_only)
-    # Positional arguments skip the keyword-only fields of a class with the
-    # class option kw_only, and of its subclasses (see _init_wrapper).
-    cls.__tensorclass_kw_only__ = kw_only or cls.__dict__.get(
-        "__tensorclass_kw_only__", False
-    )
     for name in own_operators:
         if name in cls.__dict__ and name not in attrs_before:
             # dataclass() replaced an inherited __repr__ or __eq__
@@ -1788,8 +1753,8 @@ def _tensorclass(
     expected_keys = cls.__expected_keys__ = {
         field.name for field in dataclasses.fields(cls)
     }
-    # The fields that from_dict() will fill with their defaults in 0.17. A
-    # non-tensor class keeps the input of from_dict() as its data.
+    # The fields that from_dict() fills with their defaults. A non-tensor class
+    # keeps the input of from_dict() as its data.
     cls._from_dict_defaults = (
         ()
         if _is_non_tensor
@@ -1800,9 +1765,6 @@ def _tensorclass(
             or (field.default is not dataclasses.MISSING and field.default is not None)
         )
     )
-    if _warn_defaults and "_is_tensorclass" not in cls.__dict__:
-        # not on the second pass of a class decorated twice
-        _warn_shared_defaults(cls)
 
     if not shadow:
         for attr in expected_keys:
@@ -1898,12 +1860,10 @@ def _tensorclass(
         # Warn about the field options that the class ignores, except where
         # a method of the user's replaces the one that ignores them.
         ignored_options = []
-        if user_init is None:
-            if not _has_custom_setattr:
-                # the dataclass __init__ sets the fields: it honours init
-                ignored_options.append("init")
-            if not _follows_signature(cls, needs_init_vars and not _has_custom_setattr):
-                ignored_options.append("kw_only")
+        if user_init is None and not _has_custom_setattr:
+            # with a custom __setattr__, the dataclass __init__ sets the
+            # fields: it honours init
+            ignored_options.append("init")
         if not {"__eq__", "__ne__"} <= own_operators:
             ignored_options.append("compare")
         _warn_ignored_field_options(cls, ignored_options)
@@ -2284,18 +2244,12 @@ def _no_attribute_error(self, item: str) -> AttributeError:
     )
 
 
-def _warn_unknown_tensor_only_fields(cls, kwargs: dict) -> None:
-    # The tensor_only path of __init__ stores the arguments that are not
-    # fields. The other paths raise AttributeError for them, and this path
-    # will too once the deprecation ends.
-    unknown_keys = sorted(key for key in kwargs if key not in cls.__expected_keys__)
-    warn_deprecated(
-        f"Passing arguments that are not fields ({unknown_keys}) to the tensor_only "
-        f"tensorclass {cls.__name__}, which other tensorclasses reject with "
-        "AttributeError,",
-        removal="0.17",
-        replacement=f"only its fields ({sorted(cls.__expected_keys__)})",
-        stacklevel=3,
+def _no_field_error(cls: type, key: str) -> AttributeError:
+    """The error of writing ``key``, which is not a field of ``cls``."""
+    fields = sorted(cls.__expected_keys__)
+    return AttributeError(
+        f"Cannot set the attribute {key!r}: {cls.__name__} has no such field. "
+        f"Its fields are {fields}.{_did_you_mean(key, fields)}"
     )
 
 
@@ -2325,9 +2279,8 @@ def _init_vars(cls) -> tuple[tuple[tuple[str, Any], ...], bool]:
     takes one positional argument per InitVar (it passes them on). The
     InitVars are needed if ``__post_init__`` cannot be called without them:
     such a class raised on every construction before #3103. Only then do
-    omitted InitVars and rebuilds give ``__post_init__`` the defaults, and
-    positional arguments follow the signature. The other classes keep their
-    old behaviour for the calls that worked before.
+    omitted InitVars and rebuilds give ``__post_init__`` the defaults. The
+    other classes keep their old behaviour for the calls that worked before.
     """
     init_vars = tuple(
         (name, field.default)
@@ -2349,19 +2302,6 @@ def _init_vars(cls) -> tuple[tuple[tuple[str, Any], ...], bool]:
     return init_vars, False
 
 
-def _follows_signature(cls, needs_init_vars: bool) -> bool:
-    """Whether positional arguments follow the signature of the dataclass ``__init__``.
-
-    They do for a class whose ``__post_init__`` needs its InitVars, or with
-    the class option ``kw_only`` (in its own definition or in that of a
-    parent). The other classes assign them to the fields in order,
-    keyword-only fields included (#3100).
-    """
-    return needs_init_vars or any(
-        base.__dict__.get("__tensorclass_kw_only__", False) for base in cls.__mro__
-    )
-
-
 def _post_init_args(cls) -> tuple:
     """The InitVar defaults that ``cls.__post_init__`` gets outside ``__init__``.
 
@@ -2370,52 +2310,6 @@ def _post_init_args(cls) -> tuple:
     """
     post_init, defaults = cls.__tensorclass_init_var_defaults__
     return defaults if cls.__post_init__ is post_init else ()
-
-
-def _positional_names(
-    cls, args, kwargs, old_names, signature_names, required, not_init_names
-) -> tuple[str, ...]:
-    """The fields that the positional arguments of ``cls(*args, **kwargs)`` go to.
-
-    Positional arguments go to the fields in order, keyword-only and
-    ``init=False`` fields included, where the signature of ``__init__`` does
-    not take them positionally (#3100). A call that this order makes raise,
-    and that the signature allows, follows the signature. A call that works
-    in field order warns, as the signature would map it differently.
-    """
-
-    def maps(names):
-        mapped = names[: len(args)]
-        return (
-            len(args) <= len(names)
-            and not any(name in kwargs or name in not_init_names for name in mapped)
-            and all(name in kwargs or name in mapped for name in required)
-        )
-
-    if not maps(old_names) and maps(signature_names):
-        return signature_names
-    if maps(old_names) and not is_dynamo_compiling():
-        first = next(
-            i
-            for i, name in enumerate(old_names[: len(args)])
-            if i >= len(signature_names) or name != signature_names[i]
-        )
-        moved = old_names[first : len(args)]
-        warnings.warn(
-            f"{cls.__name__}() assigns positional arguments to the fields in "
-            "the order they are declared, not as the signature of __init__ "
-            f"takes them: this call sets {', '.join(map(repr, moved))} by "
-            "position. Starting with TensorDict 0.17, the default will change "
-            "to positional arguments that follow the signature, as in "
-            "dataclasses, which takes "
-            f"{', '.join(map(repr, signature_names)) or 'no argument'} by "
-            "position (keyword-only and init=False fields are not positional). "
-            "To keep this result, pass these fields by keyword: "
-            f"{cls.__name__}({', '.join(f'{name}=...' for name in moved)}).",
-            FutureWarning,
-            stacklevel=_user_stacklevel(),
-        )
-    return old_names
 
 
 def _init_wrapper(
@@ -2442,51 +2336,22 @@ def _init_wrapper(
     required_fields = frozenset(field_names)
     init_vars = () if _custom_init else _init_vars
     # The dataclass __init__ of a custom __setattr__ passes the InitVars on
-    # itself, and positional arguments go to the fields in order, as before.
+    # itself.
     needs_init_vars = _needs_init_vars and not _custom_init and not _has_custom_setattr
     # a subclass that replaces this __post_init__ keeps the old behaviour
     post_init = getattr(cls, "__post_init__", None)
     init_var_names = frozenset(name for name, _ in init_vars)
-    signature_names = tuple(
-        p.name for p in params[1:] if p.kind is p.POSITIONAL_OR_KEYWORD
+    # The fields whose default each instance gets a copy of (#3095)
+    copied_defaults = frozenset(
+        field.name for field in fields if _is_mutable_default(field.default)
     )
-    # The InitVars are among the positional arguments that follow the
-    # signature, and the keyword-only fields are not.
-    positional_names = (
-        signature_names
-        if not _custom_init and _follows_signature(cls, needs_init_vars)
-        else field_names
-    )
-    old_positional_names = (
-        signature_names
-        if not _custom_init and _follows_signature(cls, False)
-        else field_names
-    )
-    # Where the field order and the signature differ, from this position on,
-    # positional arguments may follow the signature (see _positional_names),
-    # without the InitVars that __init__ does not take.
-    target_names = tuple(
-        name
-        for name in signature_names
-        if name in init_var_names
-        or name not in cls.__dataclass_fields__
-        or cls.__dataclass_fields__[name]._field_type is not dataclasses._FIELD_INITVAR
-    )
-    remap_from = (
-        None
-        if _custom_init or old_positional_names == target_names
-        else next(
-            (
-                i
-                for i, (old, new) in enumerate(zip(old_positional_names, target_names))
-                if old != new
-            ),
-            min(len(old_positional_names), len(target_names)),
-        )
-    )
-    # the dataclass __init__ of a custom __setattr__ rejects init=False fields
-    not_init_names = frozenset(
-        field.name for field in fields if _has_custom_setattr and not field.init
+    # Positional arguments follow the signature, as in dataclasses, without the
+    # InitVars that __init__ does not take.
+    positional_names = tuple(
+        p.name
+        for p in params[1:]
+        if p.kind is p.POSITIONAL_OR_KEYWORD
+        and (p.name in required_fields or p.name in init_var_names)
     )
     # Specialize only complete schemas without defaults or user initialization
     # hooks. All other constructors retain the general field-setting path.
@@ -2617,6 +2482,8 @@ def _init_wrapper(
                         value = field.default_factory()
                     elif field.default is not dataclasses.MISSING:
                         value = field.default
+                        if key in copied_defaults:
+                            value = _copy_default(value)
                     elif field.init:
                         raise TypeError(
                             f"{type(self).__name__}.__init__() did not set the "
@@ -2669,20 +2536,8 @@ def _init_wrapper(
                     for key in type(self).__dataclass_fields__
                     if key in self.__expected_keys__
                 ]
-            elif uses_init_vars:
-                expected_keys_list = positional_names
-            elif remap_from is None or len(args) <= remap_from:
-                expected_keys_list = old_positional_names
             else:
-                expected_keys_list = _positional_names(
-                    type(self),
-                    args,
-                    kwargs,
-                    old_positional_names,
-                    target_names,
-                    required_params,
-                    not_init_names,
-                )
+                expected_keys_list = positional_names
 
             # Check that we don't have too many positional arguments
             if len(args) > len(expected_keys_list):
@@ -2743,6 +2598,9 @@ def _init_wrapper(
                     non_tensordict[key] = value
                 for key, value in non_tensor_defaults.items():
                     non_tensordict.setdefault(key, value)
+                for key in copied_defaults:
+                    if key not in kwargs:
+                        non_tensordict[key] = _copy_default(non_tensordict[key])
                 td = TensorDict._new_unsafe(
                     {},
                     batch_size=torch.Size(batch_size),
@@ -2774,6 +2632,8 @@ def _init_wrapper(
                     default = field.default_factory()
                 else:
                     default = field.default
+                    if key in copied_defaults:
+                        default = _copy_default(default)
                 if default is not None and not isinstance(default, _missing_type):
                     kwargs.setdefault(key, default)
 
@@ -2847,12 +2707,8 @@ def _init_wrapper(
             for key in self.__expected_keys__:
                 kwargs.setdefault(key, None)
             if tensor_only:
-                if (
-                    len(kwargs) != len(self.__expected_keys__)
-                    and not is_dynamo_compiling()
-                ):
-                    # Dynamo cannot trace warnings.warn, so only eager calls warn.
-                    _warn_unknown_tensor_only_fields(type(self), kwargs)
+                if len(kwargs) != len(self.__expected_keys__):
+                    _check_field_keys(self, kwargs)
                 # Fast path: validate and assign directly to the
                 # underlying dict, skipping the set → _set_str →
                 # _tensordict._set_str chain entirely.
@@ -3761,11 +3617,9 @@ def _load_memmap(
     for name in getattr(cls, "_added_fields", ()):
         if name not in non_tensordict and name not in td.keys():
             # a file from before the class had the field
-            field = cls.__dataclass_fields__[name]
-            if field.default_factory is not dataclasses.MISSING:
-                non_tensordict[name] = field.default_factory()
-            elif field.default is not dataclasses.MISSING:
-                non_tensordict[name] = field.default
+            default = _field_default(cls.__dataclass_fields__[name])
+            if default is not dataclasses.MISSING:
+                non_tensordict[name] = default
     result = cls._from_tensordict(td, non_tensordict, rebuild=False)
     if tc_out is not None and (td is out or _holds_loaded(out, td)):
         tc_out._non_tensordict.clear()
@@ -4287,11 +4141,7 @@ def _setattr(self, key: str, value: Any) -> None:
         if key in ("batch_size", "names"):
             # a class with shadow=True, without a field of that name
             return object.__setattr__(self, key, value)
-        raise AttributeError(
-            f"Cannot set the attribute {key!r}: {type(self).__name__} has no such "
-            f"field. Its fields are {sorted(self.__expected_keys__)}."
-            f"{_did_you_mean(key, self.__expected_keys__)}"
-        )
+        raise _no_field_error(type(self), key)
     if type(value) is torch.Tensor:
         # The steps of _set and TensorDict.set for a plain tensor, inlined:
         # keep them in sync with _set (#3453)
@@ -4401,11 +4251,7 @@ def _setattr_tensor_only(self, key: str, value: Any) -> None:
         if key in ("batch_size", "names"):
             # a class with shadow=True, without a field of that name
             return object.__setattr__(self, key, value)
-        raise AttributeError(
-            f"Cannot set the attribute {key!r}: {type(self).__name__} has no such "
-            f"field. Its fields are {sorted(self.__expected_keys__)}."
-            f"{_did_you_mean(key, self.__expected_keys__)}"
-        )
+        raise _no_field_error(type(self), key)
     if value is None:
         # A None field is a key missing from the TensorDict, as in set(). A
         # TensorDict is checked with a dict lookup, which is much cheaper than
@@ -4456,7 +4302,7 @@ def _record_tensorclass(tc, result, last_op):
 
 def _exit(self, exc_type, exc_val, exc_tb):
     queue = getattr(self._tensordict, "_last_op_queue", None)
-    last_op = queue[-1] if queue else None
+    last_op = queue[-1][0] if queue else None
     result = TensorDict.__exit__(self, exc_type, exc_val, exc_tb)
     if exc_type is None and last_op is not None:
         dest = last_op[1][2]
@@ -4504,7 +4350,7 @@ def _tuple_like(result: tuple, items: list) -> tuple:
 
 
 # The fallback methods that write a key, with the position and the name of
-# its argument. See _warn_non_field_keys.
+# its argument, which must be a field.
 _FIELD_KEY_ARGUMENT = {
     "create_nested": (0, "key"),
     "rename_key_": (1, "new_key"),
@@ -4513,27 +4359,29 @@ _FIELD_KEY_ARGUMENT = {
 }
 
 
-def _non_field_keys(self, keys) -> set[str]:
-    # The first keys of the nested keys in keys that are not fields of
-    # type(self). Dynamo cannot trace warnings.warn, so only eager
-    # calls look for them and warn.
+def _check_field_keys(
+    self, keys: Iterable[NestedKey], keys_to_update=None, ignore_lock: bool = False
+) -> None:
+    """Raises, as ``set()`` does, if the first key of one of ``keys`` is not a field.
+
+    With ``keys_to_update``, only the keys that it selects count.
+    """
     expected_keys = type(self).__expected_keys__
-    if is_dynamo_compiling() or expected_keys.issuperset(keys):
-        return set()
-    return {_unravel_key_to_tuple(key)[0] for key in keys} - expected_keys
-
-
-def _warn_non_field_keys(self, keys: set[str], method: str) -> None:
-    # set() and attribute assignment reject keys that are not fields with
-    # AttributeError, and so will these methods once the deprecation ends.
-    cls = type(self)
-    warn_deprecated(
-        f"Writing keys that are not fields ({sorted(keys)}) with "
-        f"{cls.__name__}.{method}(), which set() rejects with AttributeError,",
-        removal="0.17",
-        replacement=f"only its fields ({sorted(cls.__expected_keys__)})",
-        stacklevel=3,
-    )
+    if expected_keys.issuperset(keys):
+        return
+    selected = None
+    if keys_to_update is not None:
+        selected = [_unravel_key_to_tuple(key) for key in keys_to_update]
+        if not all(selected):
+            # an invalid key unravels to (): the method raises its own error
+            return
+        selected = [key[0] for key in selected]
+    for key in keys:
+        key = _unravel_key_to_tuple(key)[0]
+        if key not in expected_keys and (selected is None or key in selected):
+            if self._tensordict.is_locked and not ignore_lock:
+                raise RuntimeError(_LOCK_ERROR)
+            raise _no_field_error(type(self), key)
 
 
 class _TensorClassFuture(TensorDictFuture):
@@ -4654,14 +4502,28 @@ def _wrap_td_method(
         unchecked_func = wrapped_func
 
         def wrapped_func(self, *args, **kwargs):
-            result = unchecked_func(self, *args, **kwargs)
-            # The call succeeded, so key is a string or a tuple of strings.
             key = args[position] if len(args) > position else kwargs.get(name)
-            if key is not None and key not in type(self).__expected_keys__:
-                unknown = _non_field_keys(self, (key,))
-                if unknown:
-                    _warn_non_field_keys(self, unknown, funcname)
-            return result
+            if type(key) is str and key in type(self).__expected_keys__:
+                # a field: nothing to check, as on the hot path of set()
+                return unchecked_func(self, *args, **kwargs)
+            key = _unravel_key_to_tuple(key)
+            if (
+                # an invalid key unravels to (): the method raises its own
+                # error, as it does first for a missing or invalid old key
+                key
+                and key[0] not in type(self).__expected_keys__
+                and (
+                    funcname != "rename_key_"
+                    or (
+                        old_key := _unravel_key_to_tuple(
+                            args[0] if args else kwargs.get("old_key")
+                        )
+                    )
+                    and old_key in self._tensordict.keys(True)
+                )
+            ):
+                _check_field_keys(self, (key,))
+            return unchecked_func(self, *args, **kwargs)
 
         wrapped_func.__doc__ = doc
         return wrapped_func
@@ -4757,14 +4619,6 @@ def _clear_none_entries(self, keys: list[str], keys_to_update=None) -> None:
         self.del_(key)
         # in a custom __init__, record that the field was set
         _set_none_field(self, key)
-
-
-def _update_non_field_keys(self, keys, keys_to_update) -> set[str]:
-    # The keys in keys that are not fields and that update() writes.
-    unknown = _non_field_keys(self, keys)
-    if unknown and keys_to_update is not None:
-        unknown &= {_unravel_key_to_tuple(key)[0] for key in keys_to_update}
-    return unknown
 
 
 def _update_scalar_fields(self, input_dict: dict, keys_to_update) -> dict:
@@ -4924,8 +4778,19 @@ def _update(
             for k, v in input_dict_or_td.__dict__["_non_tensordict"].items()
             if v is not None
         }
+        # The keys of the dict of a TensorDict are faster to read than its
+        # keys(), and valid calls only pay for issuperset.
+        source = input_dict_or_td.__dict__["_tensordict"]
+        source_keys = (
+            source._tensordict if type(source) is TensorDict else source.keys()
+        )
+        if not type(self).__expected_keys__.issuperset(source_keys):
+            _check_field_keys(self, source_keys, keys_to_update)
+        if non_tensordict:
+            # a locked instance takes them where it takes the other entries
+            _check_field_keys(self, non_tensordict, ignore_lock=source.is_empty())
         self._tensordict.update(
-            input_dict_or_td.__dict__["_tensordict"],
+            source,
             clone=clone,
             inplace=inplace,
             keys_to_update=keys_to_update,
@@ -4949,24 +4814,15 @@ def _update(
                     if key in keys:
                         del self_non_tensordict[key]
         self._non_tensordict.update(non_tensordict)
-        # The keys of the dict of a TensorDict are faster to read than its
-        # keys(), and valid calls only pay for the issuperset checks.
-        source = input_dict_or_td.__dict__["_tensordict"]
-        source_keys = (
-            source._tensordict if type(source) is TensorDict else source.keys()
-        )
-        expected_keys = type(self).__expected_keys__
-        if not (
-            expected_keys.issuperset(source_keys)
-            and expected_keys.issuperset(non_tensordict)
-        ):
-            unknown = _update_non_field_keys(
-                self, source_keys, keys_to_update
-            ) | _non_field_keys(self, non_tensordict)
-            if unknown:
-                _warn_non_field_keys(self, unknown, "update")
         return self
 
+    source_keys = (
+        input_dict_or_td._tensordict
+        if type(input_dict_or_td) is TensorDict
+        else input_dict_or_td.keys()
+    )
+    if not type(self).__expected_keys__.issuperset(source_keys):
+        _check_field_keys(self, source_keys, keys_to_update)
     self._tensordict.update(
         input_dict_or_td,
         clone=clone,
@@ -4982,40 +4838,7 @@ def _update(
         ntd = {k: val for k, val in self._non_tensordict.items() if k not in keys}
         self._non_tensordict.clear()
         self._non_tensordict.update(ntd)
-    source_keys = (
-        input_dict_or_td._tensordict
-        if type(input_dict_or_td) is TensorDict
-        else input_dict_or_td.keys()
-    )
-    if not type(self).__expected_keys__.issuperset(source_keys):
-        unknown = _update_non_field_keys(self, source_keys, keys_to_update)
-        if unknown:
-            _warn_non_field_keys(self, unknown, "update")
     return self
-
-
-def _update_ignores_keys_to_update(self, source, keys_to_update) -> bool:
-    # Whether update_() with the tensorclass source writes other entries than
-    # it would with keys_to_update, as for a TensorDict source: an entry of
-    # self that keys_to_update leaves out, or none for a selected entry that
-    # self does not have, which raises a KeyError.
-    keys_to_update = [_unravel_key_to_tuple(key) for key in keys_to_update]
-
-    def selected(key):
-        return any(key[: len(prefix)] == prefix for prefix in keys_to_update)
-
-    dest_keys = {
-        _unravel_key_to_tuple(key)
-        for key in self._tensordict.keys(True, True, is_leaf=_is_leaf_nontensor)
-    }
-    for key in source._tensordict.keys(True, True, is_leaf=_is_leaf_nontensor):
-        key = _unravel_key_to_tuple(key)
-        if selected(key) != (key in dest_keys):
-            return True
-    return any(
-        value is not None and not selected((key,))
-        for key, value in source._non_tensordict.items()
-    )
 
 
 def _update_(
@@ -5034,12 +4857,6 @@ def _update_(
     arguments: the existing tensors keep their storage. The fields can also
     be passed as keyword arguments, ``tc.update_(x=value)``. ``inplace`` has
     no effect.
-
-    A tensorclass or dict source ignores ``clone``, ``non_blocking`` and
-    ``keys_to_update``: the entries that ``keys_to_update`` leaves out are
-    written too, and the call warns. Starting with TensorDict 0.17, the default
-    will change to writing only the entries in ``keys_to_update``, as for a
-    TensorDict source.
 
     Examples:
         >>> import torch
@@ -5071,37 +4888,37 @@ def _update_(
         return self
     if isinstance(input_dict_or_td, dict):
         none_keys = _dict_none_keys(self, input_dict_or_td)
+        others = len(input_dict_or_td) > len(none_keys)
         input_dict_or_td = _from_dict_for_update(
             type(self), input_dict_or_td, batch_size=self._tensordict.batch_size
         )
+        if keys_to_update is not None and none_keys and others:
+            # None leaves a field that holds tensors as it is when the dict
+            # holds other entries too, as it does without keys_to_update. A
+            # dict of only None values raises in TensorDict.update_, as
+            # without keys_to_update
+            entries = {key: self._tensordict._get_str(key, None) for key in none_keys}
+            none_keys = [
+                key
+                for key, entry in entries.items()
+                if entry is None or is_non_tensor(entry)
+            ]
         # update_() raises for them, as it did before
         _add_none_entries(input_dict_or_td, none_keys)
 
+    non_tensordict = {}
     if is_tensorclass(input_dict_or_td):
+        selected = (
+            None
+            if keys_to_update is None
+            else [_unravel_key_to_tuple(key) for key in keys_to_update]
+        )
         non_tensordict = {
-            k: v for k, v in input_dict_or_td._non_tensordict.items() if v is not None
+            k: v
+            for k, v in input_dict_or_td._non_tensordict.items()
+            if v is not None and (selected is None or (k,) in selected)
         }
-        if (
-            keys_to_update is not None
-            and not is_dynamo_compiling()
-            and _update_ignores_keys_to_update(self, input_dict_or_td, keys_to_update)
-        ):
-            warnings.warn(
-                f"{type(self).__name__}.update_() with a tensorclass or dict "
-                "source ignores keys_to_update, and writes the entries that "
-                "it leaves out. Starting with TensorDict 0.17, the default will "
-                "change to writing only the entries in keys_to_update, as for "
-                "a TensorDict source, which raises a KeyError for a selected "
-                "entry that the tensorclass does not have.",
-                FutureWarning,
-                stacklevel=2,
-            )
-        self._tensordict.update_(input_dict_or_td._tensordict)
-        self._non_tensordict.update(non_tensordict)
-        # a TensorDict source warns in TensorDictBase.update_
-        if keys_to_update and () in map(_unravel_key_to_tuple, keys_to_update):
-            _warn_update_invalid_key()
-        return self
+        input_dict_or_td = input_dict_or_td._tensordict
 
     self._tensordict.update_(
         input_dict_or_td,
@@ -5109,6 +4926,8 @@ def _update_(
         keys_to_update=keys_to_update,
         non_blocking=non_blocking,
     )
+    if non_tensordict:
+        self._non_tensordict.update(non_tensordict)
     return self
 
 
@@ -5124,29 +4943,36 @@ def _update_at_(
     """Writes the entries of a dictionary, a tensordict or a tensorclass in place at an index, and returns ``self``.
 
     Works as :meth:`~tensordict.TensorDictBase.update_at_`, which describes
-    the arguments, with one difference. A tensorclass or dict source that
-    :meth:`~tensordict.TensorDictBase.update` accepts, such as one with the
-    batch size of the tensorclass, goes to
-    :meth:`~tensordict.TensorDictBase.update` instead: its entries replace
-    those of the tensorclass whatever the index, and the call warns. Starting
-    with TensorDict 0.17, the default will change to writing such a source in
-    place at the index, as :meth:`~tensordict.TensorDictBase.update_at_`
-    does.
+    the arguments: the existing tensors keep their storage, and the source has
+    the shape of ``tc[idx]``.
+
+    Examples:
+        >>> import torch
+        >>> from tensordict import TensorClass
+        >>> class Foo(TensorClass):
+        ...     x: torch.Tensor
+        >>> foo = Foo(x=torch.zeros(3), batch_size=[3])
+        >>> foo.update_at_(Foo(x=torch.ones(())), 0).x
+        tensor([1., 0., 0.])
     """
-    # A source that update() accepts still goes to update(), which replaces the
-    # entries whatever the index, as writing it at the index could raise.
-    # Sources that update() rejects for their batch size are written at the index.
-    none_keys = ()
+    if isinstance(input_dict_or_td, dict) and not input_dict_or_td:
+        return self
     if isinstance(input_dict_or_td, dict):
+        # A dict with the batch size of self is read as the tensorclass, as in
+        # update_(). Another dict is written as it is.
         try:
-            none_keys = _dict_none_keys(self, input_dict_or_td)
+            # None unsets a field: there is nothing to write for a field that
+            # is unset already
+            none_keys = [
+                key
+                for key in _dict_none_keys(self, input_dict_or_td)
+                if self._tensordict._get_str(key, None) is not None
+            ]
             input_dict_or_td = _from_dict_for_update(
                 type(self), input_dict_or_td, batch_size=self._tensordict.batch_size
             )
             _add_none_entries(input_dict_or_td, none_keys)
         except RuntimeError:
-            # write the dict at the index only if its values do not have the
-            # batch size of self
             batch_size = self._tensordict.batch_size
             if not any(
                 isinstance(value, torch.Tensor)
@@ -5154,63 +4980,8 @@ def _update_at_(
                 for value in input_dict_or_td.values()
             ):
                 raise
-
-    if is_tensorclass(input_dict_or_td):
-        non_tensordict = {
-            k: v for k, v in input_dict_or_td._non_tensordict.items() if v is not None
-        }
-        source = input_dict_or_td._tensordict
-        dest = self._tensordict
-        if (
-            source.batch_dims < dest.batch_dims
-            and isinstance(dest, TensorDict)
-            and not is_non_tensor(input_dict_or_td)
-            and any(
-                isinstance(value, torch.Tensor)
-                and not value.is_nested
-                and not _is_unbatched(value)
-                and value.shape[: dest.batch_dims] != dest.batch_size
-                for value in source.values()
-            )
-        ):
-            # update() would raise for this source, possibly after replacing
-            # some entries: write it at the index instead
-            input_dict_or_td = source
-        else:
-            try:
-                self._tensordict.update(source)
-            except RuntimeError:
-                # TensorDict.update checks the batch size before it changes anything
-                batch_size = self._tensordict.batch_size
-                if (
-                    not isinstance(self._tensordict, TensorDict)
-                    or is_non_tensor(input_dict_or_td)
-                    or batch_size[: source.batch_dims]
-                    == source.batch_size[: len(batch_size)]
-                ):
-                    raise
-                input_dict_or_td = source
-            else:
-                self._non_tensordict.update(non_tensordict)
-                _clear_none_entries(self, none_keys)
-                # Dynamo cannot trace warnings.warn, so only eager calls warn.
-                if not is_dynamo_compiling() and (
-                    non_tensordict or not source.is_empty()
-                ):
-                    warnings.warn(
-                        f"{type(self).__name__}.update_at_() with a source that "
-                        "update() accepts, such as one with the batch size of the "
-                        "tensorclass, replaces the entries of the tensorclass by "
-                        "those of the source, whatever the index. Starting with "
-                        "TensorDict 0.17, the default will change to writing the "
-                        "source in place at the index, as "
-                        "TensorDict.update_at_() does: the entries keep their "
-                        "storage, and a source that does not have the shape of "
-                        "the index raises.",
-                        FutureWarning,
-                        stacklevel=2,
-                    )
-                return self
+    if is_tensorclass(input_dict_or_td) and not is_non_tensor(input_dict_or_td):
+        input_dict_or_td = input_dict_or_td._tensordict
 
     self._tensordict.update_at_(
         input_dict_or_td,
@@ -5407,9 +5178,7 @@ def _setitem(self, item: NestedKey, value: Any) -> None:
             # to read than its keys(), and valid calls only pay for issuperset.
             keys = value._tensordict if type(value) is TensorDict else value.keys()
             if not type(self).__expected_keys__.issuperset(keys):
-                unknown = _non_field_keys(self, keys)
-                if unknown:
-                    _warn_non_field_keys(self, unknown, "__setitem__")
+                _check_field_keys(self, keys)
         # int, float etc.
         self._tensordict[item] = value
 
@@ -5494,6 +5263,21 @@ def _to_dict(self, *, retain_none: bool = True, convert_tensors: bool = False) -
     return td_dict
 
 
+def _set_defaults(cls, tensordict: TensorDict, names: list[str]) -> None:
+    """Sets the fields ``names`` in ``tensordict`` to their defaults, as ``__init__`` does."""
+    # set() casts and checks a value for an instance. from_dict() builds the
+    # one that it returns, and runs __post_init__, once every field is set.
+    tc = cls.__new__(cls)
+    object.__setattr__(tc, "_tensordict", tensordict)
+    object.__setattr__(tc, "_non_tensordict", {})
+    # A shadow field named set hides the method
+    set_value = _set if "set" in cls.__expected_keys__ else cls.set
+    for name in names:
+        value = _field_default(cls.__dataclass_fields__[name])
+        if value is not None:
+            set_value(tc, name, value)
+
+
 def _from_dict(
     cls,
     input_dict,
@@ -5502,7 +5286,7 @@ def _from_dict(
     batch_size=None,
     device=None,
     batch_dims=None,
-    non_tensor_scalars: bool = True,
+    for_update: bool = False,
 ):
     # we pass through a tensordict because keys could be passed as NestedKeys
     # We can't assume all keys are strings, otherwise calling cls(**kwargs)
@@ -5517,6 +5301,13 @@ def _from_dict(
             ),
             non_tensordict=input_dict,
         )
+    # The update methods pass for_update=True: the fields that their dict misses
+    # keep their values, and a Python scalar in it stays a 0-dim tensor and
+    # raises as before (#3266).
+    defaults = ()
+    if not for_update:
+        keys = {key[0] if isinstance(key, tuple) else key for key in input_dict}
+        defaults = [name for name in cls._from_dict_defaults if name not in keys]
     if not cls._is_non_tensor:
         # A None field is a missing key, not a NonTensorData(None) entry.
         input_dict = {
@@ -5524,19 +5315,17 @@ def _from_dict(
             for key, value in input_dict.items()
             if value is not None or key not in cls.__expected_keys__
         }
-    # The update methods pass non_tensor_scalars=False: a Python scalar in
-    # their dict stays a 0-dim tensor and raises as before (#3266).
     td = TensorDict._from_dict_impl(
         input_dict,
         batch_size=batch_size,
         device=device,
         batch_dims=batch_dims,
         auto_batch_size=auto_batch_size,
-        non_tensor_scalars=non_tensor_scalars,
+        non_tensor_scalars=not for_update,
     )
-    non_tensordict = {}
-
-    return cls.from_tensordict(tensordict=td, non_tensordict=non_tensordict)
+    if defaults and not _FROM_DICT_AS_GIVEN.value:
+        _set_defaults(cls, td, defaults)
+    return cls.from_tensordict(tensordict=td, non_tensordict={})
 
 
 def _from_dict_public(
@@ -5550,11 +5339,9 @@ def _from_dict_public(
 ):
     """Builds an instance of the tensorclass from a dictionary of its fields.
 
-    The fields that ``input_dict`` misses are set to ``None``, also those that
-    declare a default or a default factory. Starting with TensorDict 0.17, the
-    default will change to filling these fields with their defaults, as the
-    constructor does. Until then, a call that misses such a field warns with a
-    :class:`FutureWarning`.
+    Since TensorDict 0.17, the fields that ``input_dict`` misses get their
+    default or the value of their default factory, as in the constructor. Those
+    without a default are set to ``None``.
 
     Args:
         input_dict (dict): the values of the fields. Nested dictionaries become
@@ -5562,9 +5349,10 @@ def _from_dict_public(
 
     Keyword Args:
         auto_batch_size (bool, optional): if ``True``, sets the batch size to
-            the largest leading shape that all the entries share. Defaults to
-            ``None``, which behaves like ``False``, unless ``batch_dims`` is
-            passed: then it behaves like ``True``.
+            the largest leading shape that all the entries of ``input_dict``
+            share. A default that does not fit it raises, as in the
+            constructor. Defaults to ``None``, which behaves like ``False``,
+            unless ``batch_dims`` is passed: then it behaves like ``True``.
         batch_size (torch.Size or list of int, optional): the batch size of
             the result: the leading dimensions that all its entries share.
             Defaults to ``None``, which gives an empty batch size unless
@@ -5589,19 +5377,6 @@ def _from_dict_public(
         >>> foo.batch_size
         torch.Size([3])
     """
-    keys = {key[0] if isinstance(key, tuple) else key for key in input_dict}
-    missing_keys = [name for name in cls._from_dict_defaults if name not in keys]
-    # Dynamo cannot trace warnings.warn: a compiled call stays silent.
-    if missing_keys and not is_compiling():
-        warnings.warn(
-            f"{cls.__name__}.from_dict() sets the fields {missing_keys} that the input "
-            "misses to None, not to their declared defaults. Starting with "
-            "TensorDict 0.17, the default will change to filling these fields "
-            "with their defaults and default factories, as the constructor does. "
-            "Pass the fields to from_dict() to choose their values.",
-            FutureWarning,
-            stacklevel=2,
-        )
     return _from_dict(
         cls,
         input_dict,
@@ -5612,14 +5387,37 @@ def _from_dict_public(
     )
 
 
+class _FromDictAsGiven(threading.local):
+    # Set while an update method or a rebuild calls a class's own from_dict(),
+    # with the arguments that it took before 0.17: the result keeps to the
+    # dict, so a tensorclass fills no default and a TypedTensorDict checks no
+    # required field. Per thread: a from_dict() in another thread fills them.
+    # threading.local runs __init__ in each thread: Dynamo of torch 2.15 and
+    # 2.16 fails a guard on a threading.local class attribute.
+    def __init__(self):
+        self.value = False
+
+
+_FROM_DICT_AS_GIVEN = _FromDictAsGiven()
+
+
+def _from_dict_as_given(cls, *args, **kwargs):
+    """Calls ``cls.from_dict(*args, **kwargs)`` with :data:`_FROM_DICT_AS_GIVEN` set."""
+    previous = _FROM_DICT_AS_GIVEN.value
+    _FROM_DICT_AS_GIVEN.value = True
+    try:
+        return cls.from_dict(*args, **kwargs)
+    finally:
+        _FROM_DICT_AS_GIVEN.value = previous
+
+
 def _from_dict_for_update(cls, input_dict, **kwargs):
-    # The update methods keep the fields that input_dict misses, so the
-    # defaults that from_dict() fills in 0.17 do not concern them: skip its
-    # warning, unless the class defines its own from_dict(). Dynamo traces
+    # The update methods keep the fields that input_dict misses: do not fill
+    # their defaults, also through the class's own from_dict(). Dynamo traces
     # this attribute read, not an identity check on cls.from_dict.__func__.
     if getattr(cls.from_dict, "_tc_default_from_dict", False):
-        return _from_dict(cls, input_dict, non_tensor_scalars=False, **kwargs)
-    return cls.from_dict(input_dict, **kwargs)
+        return _from_dict(cls, input_dict, for_update=True, **kwargs)
+    return _from_dict_as_given(cls, input_dict, **kwargs)
 
 
 _from_dict_public._tc_default_from_dict = True
@@ -5866,11 +5664,7 @@ def _set(
             raise RuntimeError(_LOCK_ERROR)
         expected_keys = cls.__expected_keys__
         if key not in expected_keys:
-            raise AttributeError(
-                f"Cannot set the attribute {key!r}: {cls.__name__} has no such "
-                f"field. Its fields are {sorted(expected_keys)}."
-                f"{_did_you_mean(key, expected_keys)}"
-            )
+            raise _no_field_error(cls, key)
 
         self_is_non_tensor = self._is_non_tensor
         value_type = type(value)
@@ -6167,18 +5961,6 @@ def _set_at_(
     return self
 
 
-def _warn_get_through_tensor(self, key: tuple, entry: Tensor) -> None:
-    """Warns that ``get`` returned ``None`` for a key that runs through a tensor, which raises from 0.17."""
-    warnings.warn(
-        f"{_key_through_leaf_error(key, 1, entry)} {type(self).__name__}.get "
-        "returns None for this key. Starting with TensorDict 0.17, the "
-        "default will change to raising this ValueError, as TensorDict.get "
-        "does. Pass a default, as in get(key, None), to keep getting None.",
-        FutureWarning,
-        stacklevel=_user_stacklevel(),
-    )
-
-
 def _get(self, key: NestedKey, *args, **kwargs):
     """Returns the value of a field, or ``default`` if the key is missing.
 
@@ -6189,11 +5971,9 @@ def _get(self, key: NestedKey, *args, **kwargs):
     fields.
 
     A nested key that runs through a tensor field, such as
-    ``tc.get(("x", "y"))`` for a tensor ``x``, returns ``None`` and warns.
-    Starting with TensorDict 0.17, the default will change to raising the
-    ``ValueError`` that :meth:`~tensordict.TensorDictBase.get` raises. A
-    default passed explicitly, as in ``tc.get(("x", "y"), None)``, is
-    returned without a warning.
+    ``tc.get(("x", "y"))`` for a tensor ``x``, raises a ``ValueError``, as
+    :meth:`~tensordict.TensorDictBase.get` does. A default passed explicitly,
+    as in ``tc.get(("x", "y"), None)``, is returned.
 
     Args:
         key (NestedKey): the key to read. A tuple reads an entry of a nested
@@ -6242,11 +6022,7 @@ def _get(self, key: NestedKey, *args, **kwargs):
                 # for a key that runs through a leaf, as get does without one
                 return entry.get(key[1:], **kwargs)
             if not passed_default and isinstance(entry, Tensor):
-                # TensorDict.get raises here; a tensorclass will from 0.17.
-                # Dynamo cannot trace the warning's sys._getframe
-                if not is_dynamo_compiling():
-                    _warn_get_through_tensor(self, key, entry)
-                return default
+                raise _key_through_leaf_error(key, 1, entry)
             return entry.get(key[1:], default=default, **kwargs)
         if kwargs:
             result = _getattr(self, key[0], **kwargs)
@@ -6804,7 +6580,7 @@ def _ne(self, other: object) -> bool:
     return _from_tensordict_with_none(self, tensor)
 
 
-def _or(self, other: object) -> bool:
+def _or(self, other: object) -> TensorCollection:
     """Computes the element-wise logical OR of the tensorclass and another object.
 
     As for a tensordict, the result is not locked and, except with a tensor
@@ -6816,17 +6592,19 @@ def _or(self, other: object) -> bool:
             which case the equality check will be propagated to the leaves.
 
     Returns:
-        ``False`` if ``other`` is not a tensor collection, a dict, a number or
-        a tensor, with a ``FutureWarning``: starting with TensorDict 0.17, the
-        default will change to returning ``NotImplemented``, so that Python
-        raises a ``TypeError``. Otherwise a tensorclass of boolean tensors.
+        A tensorclass of boolean tensors, or ``NotImplemented`` if ``other`` is
+        not a tensor collection, a dict, a number or a tensor, so that Python
+        raises a ``TypeError`` (since TensorDict 0.17).
 
     """
     if not is_tensor_collection(other) and not isinstance(
         other, (dict, numbers.Number, Tensor)
     ):
-        _warn_unsupported_operand("__or__", other, False)
-        return False
+        if is_compiling():
+            # Dynamo can return NotImplemented to the caller instead of
+            # raising: raise as Python does
+            raise _unsupported_operand("|", self, other)
+        return NotImplemented
     if is_tensorclass(other):
         tensor = self._tensordict | other._tensordict
     else:
@@ -6841,7 +6619,7 @@ def _or(self, other: object) -> bool:
     return _from_tensordict_with_none(self, tensor)
 
 
-def _xor(self, other: object) -> bool:
+def _xor(self, other: object) -> TensorCollection:
     """Computes the element-wise exclusive OR of the tensorclass and another object.
 
     As for a tensordict, the result is not locked and, except with a tensor
@@ -6853,17 +6631,19 @@ def _xor(self, other: object) -> bool:
             which case the equality check will be propagated to the leaves.
 
     Returns:
-        ``False`` if ``other`` is not a tensor collection, a dict, a number or
-        a tensor, with a ``FutureWarning``: starting with TensorDict 0.17, the
-        default will change to returning ``NotImplemented``, so that Python
-        raises a ``TypeError``. Otherwise a tensorclass of boolean tensors.
+        A tensorclass of boolean tensors, or ``NotImplemented`` if ``other`` is
+        not a tensor collection, a dict, a number or a tensor, so that Python
+        raises a ``TypeError`` (since TensorDict 0.17).
 
     """
     if not is_tensor_collection(other) and not isinstance(
         other, (dict, numbers.Number, Tensor)
     ):
-        _warn_unsupported_operand("__xor__", other, False)
-        return False
+        if is_compiling():
+            # Dynamo can return NotImplemented to the caller instead of
+            # raising: raise as Python does
+            raise _unsupported_operand("^", self, other)
+        return NotImplemented
     if is_tensorclass(other):
         tensor = self._tensordict ^ other._tensordict
     else:
@@ -7203,14 +6983,14 @@ class TensorClass(TensorCollection, metaclass=_TensorClassMeta):
 
     A field declared with :func:`dataclasses.field` keeps its ``default``,
     ``default_factory`` and ``metadata``, and ``repr=False`` leaves it out of
-    the repr. The options ``init=False``, ``compare=False`` and
-    ``kw_only=True`` are ignored, and the class warns about each when it is
-    defined, unless a method of the class (``__init__``, ``__eq__`` and
-    ``__ne__``) replaces the one that ignores the option. Positional arguments
-    go to the fields in the order they are declared, and warn where the
-    signature of ``__init__`` maps them differently. The class keyword
-    ``kw_only=True`` makes the fields of the class keyword-only, as in a
-    dataclass. A :class:`dataclasses.InitVar` goes to ``__post_init__``, as
+    the repr. The options ``init=False`` and ``compare=False`` are ignored,
+    and the class warns about each when it is defined, unless a method of the
+    class (``__init__``, ``__eq__`` and ``__ne__``) replaces the one that
+    ignores the option. Positional arguments follow the signature of
+    ``__init__``, as in a dataclass, so they skip a field with ``kw_only=True``
+    or ``init=False``. The class keyword ``kw_only=True`` makes the fields of
+    the class keyword-only. Each instance gets its own copy of a tensor
+    default. A :class:`dataclasses.InitVar` goes to ``__post_init__``, as
     in a dataclass. See :ref:`tensorclass-field-options`.
 
     Keyword Args:
@@ -8536,10 +8316,8 @@ class NonTensorData(NonTensorDataBase):
         empty :class:`~tensordict.NonTensorData`.
         A shape that :meth:`torch.Tensor.expand` rejects (fewer sizes than
         batch dimensions, or a size that differs from a batch dimension that
-        is not 1) warns, and the batch size of the result can differ from the
-        shape. Starting with TensorDict 0.17, the default will change to
-        raising a RuntimeError for such shapes, as
-        :meth:`~tensordict.TensorDictBase.expand` does.
+        is not 1) raises a ``RuntimeError``, as
+        :meth:`~tensordict.TensorDictBase.expand` does, since TensorDict 0.17.
 
         Args:
             *shape (int or torch.Size): the new batch size. ``-1`` keeps the
@@ -8554,15 +8332,12 @@ class NonTensorData(NonTensorDataBase):
         shape = _get_shape_from_args(*args, **kwargs)
         if _has_minus_one(shape) if is_dynamo_compiling() else -1 in shape:
             shape = _resolve_expand_shape(shape, self.batch_size)
-        valid = _expands_to(self.batch_size, shape)
-        if not valid:
-            warnings.warn(
-                "Expanding a NonTensorData to a shape that torch.Tensor.expand "
-                "rejects does not raise today. Starting with "
-                "TensorDict 0.17, the default will change to raising a "
-                "RuntimeError, as TensorDict.expand does.",
-                FutureWarning,
-                stacklevel=2,
+        if not _expands_to(self.batch_size, shape):
+            raise RuntimeError(
+                f"Cannot expand a NonTensorData of batch size "
+                f"{list(self.batch_size)} to {list(shape)}: as in "
+                "torch.Tensor.expand, each batch dim needs a size, equal to it "
+                "unless the dim is 1."
             )
 
         # Replicate self until we have the appropriate batch size
@@ -8571,7 +8346,7 @@ class NonTensorData(NonTensorDataBase):
             j = -i - 1
             if i < self.ndim and self.batch_size[j] == s:
                 continue
-            if s == 0 and valid and min(shape) >= 0:
+            if s == 0 and min(shape) >= 0:
                 # torch.cat and torch.stack reject an empty list
                 return self.empty(batch_size=shape)
             if i < self.ndim and self.batch_size[j] == 1:

@@ -1269,9 +1269,8 @@ class TestJSON:
                 path.write_text(json.dumps(records))
             return TensorDict.from_json(path, lines=lines)
 
-        # "c" is a number field with missing values, which warns (#3069)
-        with pytest.warns(FutureWarning, match="TensorDict 0.17"):
-            td = read([{"a": "x"}, {"a": "y", "b": "z"}, {"c": 3.5, "a": "w"}])
+        # "c" is a number field with missing values: a float tensor (#3069)
+        td = read([{"a": "x"}, {"a": "y", "b": "z"}, {"c": 3.5, "a": "w"}])
         assert td.batch_size == torch.Size([3])
         assert list(td.keys()) == ["a", "b", "c"]
         assert td["a"] == ["x", "y", "w"]
@@ -1283,13 +1282,12 @@ class TestJSON:
         assert td["b"] == [None, "later"]
 
     @pytest.mark.parametrize("lines", [False, True])
-    def test_from_json_without_pandas_warns_for_missing_numbers(
+    def test_from_json_without_pandas_missing_numbers(
         self, tmp_path, monkeypatch, lines
     ):
         # https://github.com/pytorch/tensordict/issues/3069
-        # Without pandas, a number field with missing or null values is a
-        # non-tensor entry with None; from TensorDict 0.17 it is a float tensor
-        # with NaN, as with pandas.
+        # Without pandas, a number field with missing or null values is a float
+        # tensor with NaN, as with pandas.
         import tensordict._tabular
 
         monkeypatch.setattr(tensordict._tabular, "_has_pandas", lambda: False)
@@ -1303,14 +1301,12 @@ class TestJSON:
                 path.write_text(json.dumps(records))
             return TensorDict.from_json(path, lines=lines)
 
-        with pytest.warns(FutureWarning, match="TensorDict 0.17") as record:
-            td = read([{"a": 1, "b": 2, "c": "x"}, {"a": 3, "d": None}])
-        (warning,) = [w for w in record if "TensorDict 0.17" in str(w.message)]
-        assert "'b', 'd'" in str(warning.message)
-        assert warning.filename == __file__
-        assert td["b"] == [2, None]
         with warnings.catch_warnings():
             warnings.simplefilter("error", FutureWarning)
+            td = read([{"a": 1, "b": 2, "c": "x"}, {"a": 3, "d": None}])
+            assert td["b"].dtype == torch.float64
+            assert td["b"][0] == 2 and td["b"][1].isnan()
+            assert td["d"].dtype == torch.float64 and td["d"].isnan().all()
             read([{"a": 1}, {"a": 2.5}])
             read([{"s": "x"}, {"t": [1]}])
 
