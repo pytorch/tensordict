@@ -237,7 +237,6 @@ T = TypeVar("T", bound="TensorCollection")
 
 
 if TYPE_CHECKING:
-    from tensordict._lazy import LazyStackedTensorDict
     from typing_extensions import Self
 else:
     Self = Any
@@ -4365,7 +4364,7 @@ def _held_files(td: TensorDictBase) -> dict[tuple[str, ...], TensorDictBase]:
 
 def _update_held_files(
     td: TensorDictBase,
-    stack: LazyStackedTensorDict,
+    stack: TensorDictBase,
     keys_to_update: tuple | None,
     non_blocking: bool,
 ) -> bool:
