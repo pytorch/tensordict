@@ -4120,6 +4120,99 @@ def test_update_without_values_for_nested_file(tmp_path, closed, deep):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_update_select_missing_parent_h5_source(tmp_path):
+    # #3360: update() from a h5 file into an entry that the destination lacks
+    # writes only the listed keys, as from the same data in memory. The
+    # written entry is a TensorDict with only those keys.
+    data = TensorDict(
+        nested={"b": torch.ones(2, 3), "c": torch.ones(2), "s": {"t": torch.ones(2)}},
+        batch_size=[2],
+    )
+    file = data.to_h5(tmp_path / "file.h5")
+    for keys_to_update in (
+        [("nested", "b")],
+        [("nested", "s", "t")],
+        [("nested", "b"), ("nested", "s")],
+        [("nested", "b"), ("nested", "zz")],
+    ):
+        for source in (file, TensorDict(nested=file["nested"], batch_size=[2])):
+            dest = TensorDict(a=torch.zeros(2), batch_size=[2])
+            expected = dest.clone().update(data, keys_to_update=keys_to_update)
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                dest.update(source, keys_to_update=keys_to_update)
+            assert type(dest["nested"]) is TensorDict
+            assert dest["nested"].batch_size == (2,)
+            assert set(dest.keys(True, True)) == set(expected.keys(True, True))
+            assert (dest == expected).all()
+
+
+def _update_from_file_as_select(file, data, keys_to_update):
+    # the update from file and from a TensorDict holding its group, and the
+    # result that select gives for the same data in memory
+    expected = TensorDict(a=torch.zeros(2), batch_size=[2])
+    expected.update(data.select(*keys_to_update, strict=False))
+    for source in (file, TensorDict(n=file["n"], batch_size=[2])):
+        dest = TensorDict(a=torch.zeros(2), batch_size=[2])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            dest.update(source, keys_to_update=keys_to_update)
+        assert {
+            key: getattr(value, "batch_size", value.shape)
+            for key, value in dest.items(True)
+        } == {
+            key: getattr(value, "batch_size", value.shape)
+            for key, value in expected.items(True)
+        }
+        assert (dest == expected).all()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_update_select_group_and_key_under_it_h5_source(tmp_path):
+    # #3360: a sub-group listed with a key under it gives only that key, as select
+    data = TensorDict(
+        a=torch.ones(2),
+        n={"x": torch.ones(2), "g": {"z": torch.ones(2), "w": torch.ones(2)}},
+        batch_size=[2],
+    )
+    file = data.to_h5(tmp_path / "file.h5")
+    for keys_to_update in (
+        [("n", "g"), ("n", "g", "w")],
+        [("n", "g"), ("n", "g", "zz")],
+        [("n", "x"), ("n", "g"), ("n", "g", "z")],
+    ):
+        _update_from_file_as_select(file, data, keys_to_update)
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_update_select_group_batch_size_h5_source(tmp_path):
+    # #3360: the narrowed entries keep the batch size of their group
+    g = TensorDict(z=torch.ones(2, 3, 4), w=torch.ones(2, 3, 4), batch_size=[2, 3, 4])
+    data = TensorDict(
+        n=TensorDict(x=torch.ones(2, 3), g=g, batch_size=[2, 3]), batch_size=[2]
+    )
+    file = data.to_h5(tmp_path / "file.h5")
+    for keys_to_update in ([("n", "g", "z")], [("n", "x"), ("n", "g", "w")]):
+        _update_from_file_as_select(file, data, keys_to_update)
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_update_select_empty_group_h5_source(tmp_path):
+    # #3360: a group with none of the keys listed under it stays, empty, as select
+    data = TensorDict(
+        n={"x": torch.ones(2), "g": {"z": torch.ones(2)}, "e": {}}, batch_size=[2]
+    )
+    file = data.to_h5(tmp_path / "file.h5")
+    for keys_to_update in (
+        [("n", "x"), ("n", "g", "zz")],
+        [("n", "g", "zz")],
+        [("n", "x"), ("n", "e")],
+        [("n", "e", "zz")],
+    ):
+        _update_from_file_as_select(file, data, keys_to_update)
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 @pytest.mark.parametrize("row_files", [False, True])
 def test_update_nested_file_from_some_rows(tmp_path, row_files):
     # #4198: the file did not get "a", which only one row has
@@ -6609,11 +6702,11 @@ class TestH5Indexing:
         h5td.lock_()
         sub = h5td._get_sub_tensordict(0)
         assert sub.is_locked
-        with pytest.warns(FutureWarning, match="renames keys of a locked"):
-            assert sub.rename_key_("a", "z") is sub
-        assert "z" in h5td.keys()
-        assert "a" not in h5td.keys()
+        with pytest.raises(RuntimeError, match="locked"):
+            sub.rename_key_("a", "z")
+        assert "a" in h5td.keys()
         h5td.unlock_()
+        assert sub.rename_key_("a", "z") is sub
         with pytest.raises(KeyError, match="already present"):
             sub.rename_key_("z", "b", safe=True)
 

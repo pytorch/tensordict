@@ -66,6 +66,7 @@ from tensordict.base import (
     _load_metadata,
     _members_hold_leaf,
     _MetaDataTypeError,
+    _narrow_update_keys,
     _NESTED_TENSORS_AS_LISTS,
     _packed_above,
     _raise_if_not_a_tensordict,
@@ -80,13 +81,11 @@ from tensordict.base import (
     _SetMissingEntryError,
     _UNSET,
     _unwrap,
+    _update_selected_entry,
     _warn_empty_names,
     _warn_lazy_is_empty,
     _warn_scalar_over_non_tensor,
     _warn_set_at_cast,
-    _warn_set_creates_entry,
-    _warn_update_inserts_whole_entry,
-    _warn_update_keys_narrowed,
     _wrap_extra_state,
     _write_back_members,
     _Written,
@@ -1992,13 +1991,9 @@ class TensorDict(TensorDictBase):
         if td is None:
             if inplace is True:
                 # set_ writes into an existing entry
-                if self._is_locked:
-                    raise _SetMissingEntryError(
-                        _KEY_ERROR.format(
-                            key[0], type(self).__name__, sorted(self.keys())
-                        )
-                    )
-                _warn_set_creates_entry()
+                raise _SetMissingEntryError(
+                    _KEY_ERROR.format(key[0], type(self).__name__, sorted(self.keys()))
+                )
             td = self._create_nested_str(key[0])
             inplace = False
         elif not _is_tensor_collection(type(td)):
@@ -2229,6 +2224,10 @@ class TensorDict(TensorDictBase):
             if input_dict_or_td.is_empty():
                 return self
             return NotImplemented
+        # _items_list leaves the non-tensor entries out, which this path can't
+        # write: copy_at_ raises for them (#2951)
+        if input_dict_or_td._has_non_tensor:
+            return NotImplemented
         dest_values = []
         for key in source_keys:
             dest = self
@@ -2257,20 +2256,8 @@ class TensorDict(TensorDictBase):
             ):
                 return NotImplemented
             indexed_dest_values.append(dest_indexed)
-        compiling = is_compiling()
-        copy_fn = _foreach_copy_compiled if compiling else _foreach_copy_
+        copy_fn = _foreach_copy_compiled if is_compiling() else _foreach_copy_
         copy_fn(indexed_dest_values, source_values, non_blocking=non_blocking)
-        # _items_list leaves the non-tensor entries out: they were skipped
-        if not compiling and input_dict_or_td._has_non_tensor:
-            warn(
-                "copy_at_(..., fast=True) copied the tensors of the source and "
-                "skipped its non-tensor entries. Starting with TensorDict 0.17, "
-                "the default will change to raising a RuntimeError, as for a "
-                "source with only non-tensor entries. Use fast=False or "
-                "update_at_ to write the non-tensor entries.",
-                FutureWarning,
-                stacklevel=_user_stacklevel(),
-            )
         return self
 
     # Override: dense fast path: a top-level key is deleted without the call
@@ -4187,7 +4174,7 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
                 raise NotImplementedError(_NO_PACKED_MEMBERS)
         keys = set(self.keys(False))
         # whether keys_to_update has a deeper key, under which an entry that
-        # self lacks is written whole (#3360): set at the first such entry
+        # self lacks is narrowed (#3360): set at the first such entry
         nested_keys = selection = None
         for input_key, value in input_dict_or_td.items():
             key = _unravel_key_to_tuple(input_key)
@@ -4287,13 +4274,11 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
                 if keys_to_update is not None and type(value) is not Tensor:
                     # a tensor is written whole either way: skip the check
                     if nested_keys is None:
-                        nested_keys = tuple in map(type, keys_to_update) and (
-                            not is_dynamo_compiling()
-                        )
+                        nested_keys = tuple in map(type, keys_to_update)
                     if nested_keys:
                         if selection is None:
                             selection = _selection_trie(keys_to_update)
-                        _warn_update_inserts_whole_entry(key, value, selection, is_leaf)
+                        value = _update_selected_entry(key, value, selection, is_leaf)
                 self._set_tuple(
                     key,
                     value,
@@ -4319,7 +4304,7 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
         keys_to_update: list[tuple[str, ...]] | None,
     ) -> _SubTensorDict:
         if keys_to_update is not None and len(keys_to_update) > 1:
-            _warn_update_keys_narrowed("update_", input_dict_or_td, keys_to_update)
+            keys_to_update = _narrow_update_keys(input_dict_or_td, keys_to_update)
         return self._update_source_at_(
             input_dict_or_td,
             self.idx,

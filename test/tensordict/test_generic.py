@@ -17641,23 +17641,46 @@ print("done")
             assert out["zz"] is None
             # a scalar fits an empty batch size
             assert TensorDict().separates("zz", default=0)["zz"] == 0
-        # a default that does not fit the batch size gives a None entry until 0.17
+        # a default that does not fit the batch size raises the error of
+        # split_keys since TensorDict 0.17
         for default in (0, torch.ones(2)):
             td = TensorDict(a=torch.zeros(3), batch_size=[3])
-            with pytest.warns(FutureWarning, match="TensorDict 0.17"):
-                out = td.separates("a", "zz", default=default)
-            assert out["zz"] is None
-            assert (out["a"] == 0).all()
-            assert "a" not in td
+            with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+                td.separates("a", "zz", default=default)
+            assert "a" in td
         # the same for a lazy stack and a TensorDictParams
         td = lazy_stack([TensorDict(a=torch.zeros(2), batch_size=[2])] * 3)
-        with pytest.warns(FutureWarning, match="TensorDict 0.17"):
-            out = td.separates("zz", default=[1, 2])
-        assert out.get("zz").tolist() == [[None, None]] * 3
+        with pytest.raises(Exception) as split_error:
+            td.split_keys(["zz"], default=[1, 2], strict=False, inplace=True)
+        with pytest.raises(type(split_error.value)):
+            td.separates("zz", default=[1, 2])
         td = TensorDictParams(TensorDict(a=torch.zeros(3), batch_size=[3]))
-        with pytest.warns(FutureWarning, match="TensorDict 0.17"):
-            out = td.separates("zz", default=torch.ones(2))
-        assert out["zz"] is None
+        with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+            td.separates("zz", default=torch.ones(2))
+
+    def test_separates_default_misfit_keeps_entries(self):
+        # #2948: a default that does not fit the batch size raises the error of
+        # split_keys, and the tensordict keeps the entries removed before it
+        td = TensorDict(
+            a=torch.zeros(3),
+            n=TensorDict(b=torch.zeros(3, 2), batch_size=[3, 2]),
+            batch_size=[3],
+        )
+        with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+            td.split_keys(["a", "zz"], default=0, strict=False, inplace=True)
+        with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+            td.separates("a", ("n", "b"), "zz", default=0)
+        assert set(td.keys(True, True)) == {"a", ("n", "b")}
+        # an entry removed after a key under it gets that key back
+        a, b = td["a"], td["n", "b"]
+        with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+            td.separates(("n", "b"), "n", "a", "zz", default=0)
+        assert td["a"] is a
+        assert td["n", "b"] is b
+        stack = lazy_stack([TensorDict(a=torch.zeros(2), batch_size=[2])] * 3)
+        with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+            stack.separates("a", "zz", default=torch.ones(4))
+        assert "a" in stack.keys()
 
     @set_list_to_stack(True)
     def test_set_list_nontensor(self):
@@ -17731,16 +17754,14 @@ print("done")
                     f"torch.tensor(value) gives ({new})"
                 ) in str(w.message)
 
-    def test_set_unknown_kwargs_warn(self):
-        # set ignores unknown keywords with a FutureWarning, which raises a
-        # TypeError from 0.17, as set_ does (#2979)
+    def test_set_unknown_kwargs_raises(self):
+        # set raises a TypeError for unknown keywords, as set_ does (#2979)
         x = torch.ones(3)
         params = TensorDictParams(TensorDict(a=torch.zeros(3)))
         for td in (TensorDict(), lazy_stack([TensorDict(), TensorDict()]), params):
             value = x if td.batch_dims == 0 else torch.ones(2, 3)
-            with pytest.warns(FutureWarning, match="'inplcae'"):
-                assert td.set("a", value, inplcae=True) is td
-            assert (td["a"] == 1).all()
+            with pytest.raises(TypeError, match="'inplcae'"):
+                td.set("a", value, inplcae=True)
         td = TensorDict(a=torch.zeros(3))
         with warnings.catch_warnings():
             warnings.simplefilter("error", FutureWarning)
@@ -20895,35 +20916,32 @@ print("done")
         with pytest.raises(RuntimeError, match="keys_to_update"):
             td0.update(td1, update_batch_size=True, keys_to_update=[("a",)])
 
-    def test_update_batch_size_prefix_deprecated(self):
+    def test_update_batch_size_prefix(self):
         # #2957: a destination batch size that is a prefix of the source's is
-        # kept with a FutureWarning, until 0.17. More batch dims than the
-        # source stays silent: TorchRL's Minari loader relies on it.
+        # replaced, as for any other mismatch, since TensorDict 0.17. More
+        # batch dims than the source stays: TorchRL's Minari loader relies on
+        # it.
         def source():
             return TensorDict(x=torch.zeros(2, 3), batch_size=[2])
 
-        match = (
-            r"^update\(update_batch_size=True\) got a source with batch size "
-            r".*, a prefix of it, .*Starting with TensorDict "
-            r"0\.17, the default will change"
-        )
+        # the destination has keys that the source lacks
         td = TensorDict(x=torch.ones(2, 3), y=torch.ones(5))
-        with pytest.warns(FutureWarning, match=match) as record:
+        with pytest.raises(RuntimeError, match="not present in the source"):
             td.update(source(), update_batch_size=True)
-        assert record[0].filename == __file__
         assert td.batch_size == ()
-        assert (td["x"] == 0).all()
         assert set(td.keys()) == {"x", "y"}
+        td = TensorDict(x=torch.ones(2, 3))
+        td.update(source(), update_batch_size=True)
+        assert td.batch_size == (2,)
+        assert (td["x"] == 0).all()
         nested = TensorDict(n=TensorDict(x=torch.ones(2, 3)))
-        with pytest.warns(FutureWarning, match=match):
-            nested.update(TensorDict(n=source()), update_batch_size=True)
-        assert nested["n"].batch_size == ()
+        nested.update(TensorDict(n=source()), update_batch_size=True)
+        assert nested["n"].batch_size == (2,)
         out = TensorDict(x=torch.ones(2, 3))
-        with pytest.warns(FutureWarning, match=match):
-            source().where(
-                torch.tensor([True, False]), 0.0, out=out, update_batch_size=True
-            )
-        assert out.batch_size == ()
+        source().where(
+            torch.tensor([True, False]), 0.0, out=out, update_batch_size=True
+        )
+        assert out.batch_size == (2,)
         with warnings.catch_warnings(record=True) as record:
             warnings.simplefilter("always")
             td = TensorDict(x=torch.ones(2, 3))
@@ -21674,7 +21692,7 @@ print("done")
 
     # #3333
     @pytest.mark.parametrize(
-        "keys, checked, warns",
+        "keys, checked, narrows",
         [
             # every listed key names a leaf
             (["a", ("n", "x"), ("n", "y")], False, False),
@@ -21684,26 +21702,26 @@ print("done")
             # a sub-tensordict and some of its leaves
             (["n", ("n", "x")], True, True),
             # a listed key under a leaf, which the source lacks
-            (["n", ("n", "x"), ("n", "x", "z"), ("n", "y")], True, True),
+            (["n", ("n", "x"), ("n", "x", "z"), ("n", "y")], True, False),
             # a sub-tensordict alone
             (["a", "n"], True, False),
         ],
     )
     def test_update__keys_to_update_skip_narrowed_check(
-        self, keys, checked, warns, monkeypatch
+        self, keys, checked, narrows, monkeypatch
     ):
         # Between exact TensorDicts, update_ skips the narrowed-keys check
-        # where it cannot warn: every listed key names a leaf or a
+        # where it cannot narrow: every listed key names a leaf or a
         # sub-tensordict of the source, and every leaf it writes is listed.
         # Batched environments call update_ at every step.
         calls = []
-        check = tensordict_base._warn_update_keys_narrowed
+        check = tensordict_base._narrow_update_keys
 
         def counting(*args, **kwargs):
-            calls.append(args[2])
+            calls.append(args[1])
             return check(*args, **kwargs)
 
-        monkeypatch.setattr(tensordict_base, "_warn_update_keys_narrowed", counting)
+        monkeypatch.setattr(tensordict_base, "_narrow_update_keys", counting)
         td = TensorDict(
             a=torch.zeros(3),
             n=TensorDict(x=torch.zeros(3), y=torch.zeros(3), batch_size=[3]),
@@ -21715,11 +21733,12 @@ print("done")
         with warnings.catch_warnings(record=True) as record:
             warnings.simplefilter("always")
             td.update_(source, keys_to_update=keys)
-        warned = any("keep only the deeper keys" in str(w.message) for w in record)
+        assert not record
         assert bool(calls) == checked
-        assert warned == warns
-        # every list writes all of "n", and "a" only where it lists it
-        assert (td["n"] == 1).all()
+        # since TensorDict 0.17, a narrowed list writes only the deeper keys
+        # under "n" (#3217), and every other list all of "n"
+        assert (td["n", "x"] == 1).all()
+        assert bool((td["n", "y"] == 1).all()) != narrows
         assert bool((td["a"] == 1).all()) == ("a" in keys)
 
     @pytest.mark.parametrize("method", ["update_", "copy_"])
@@ -22646,9 +22665,9 @@ print("done")
                 data.apply(lambda x: seen.append(type(x).__name__), is_leaf=is_leaf)
             assert seen == expected
 
-    def test_apply_unknown_kwargs_warn(self):
-        # apply, named_apply and apply_ ignore unknown keywords with a
-        # FutureWarning, which raises a TypeError from 0.17 (#2979)
+    def test_apply_unknown_kwargs_raises(self):
+        # apply, named_apply and apply_ raise a TypeError for unknown
+        # keywords (#2979)
         td = TensorDict(a=torch.zeros(3), b={"c": torch.zeros(3)}, batch_size=[3])
         calls = [
             lambda: td.apply(lambda x: x + 1, batch_sise=[]),
@@ -22657,9 +22676,8 @@ print("done")
             lambda: lazy_stack([td, td]).apply(lambda x: x + 1, foo=1),
         ]
         for call in calls:
-            with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-                result = call()
-            assert result.batch_size[-1:] == torch.Size([3])
+            with pytest.raises(TypeError, match="unexpected keyword argument"):
+                call()
         # keywords that apply passes to its implementation stay silent
         with warnings.catch_warnings():
             warnings.simplefilter("error", FutureWarning)

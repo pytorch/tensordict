@@ -2993,19 +2993,13 @@ class TestZarrWriteOps:
         assert set(ztd.keys(True, True)) == {"b"}
         torch.testing.assert_close(ztd["b"], a2)
 
-    def test_rename_key_locked_warns(self, ztd):
-        # a locked PersistentTensorDict renamed its keys without a check:
-        # it still does, with a warning, until 0.17
+    def test_rename_key_locked_raises(self, ztd):
+        # a locked PersistentTensorDict raises, as TensorDict does (#2349)
         ztd.lock_()
-        with pytest.warns(
-            FutureWarning,
-            match=r"rename_key_ renames keys of a locked tensordict today\. "
-            r"Starting with TensorDict 0\.17",
-        ) as record:
-            assert ztd.rename_key_("a", "a2") is ztd
-        assert len(record) == 1
-        assert record[0].filename == __file__
-        assert "a2" in ztd.keys()
+        with pytest.raises(RuntimeError, match="locked"):
+            ztd.rename_key_("a", "a2")
+        assert "a" in ztd.keys()
+        assert "a2" not in ztd.keys()
 
     def test_rename_nested_group(self, ztd):
         ztd.rename_key_("b", "b2")
@@ -3977,6 +3971,99 @@ def test_nontensor_from_tensordict_keeps_entry_on_disk(tmp_path):
     assert (result.data == td["data"]).all()
     assert result.batch_size == td.batch_size
     assert (file["data"] == td["data"]).all()
+
+
+@pytest.mark.skipif(not _has_zarr, reason="zarr>=3.0 not found.")
+def test_update_select_missing_parent_zarr_source(tmp_path):
+    # #3360: update() from a zarr store into an entry that the destination lacks
+    # writes only the listed keys, as from the same data in memory. The
+    # written entry is a TensorDict with only those keys.
+    data = TensorDict(
+        nested={"b": torch.ones(2, 3), "c": torch.ones(2), "s": {"t": torch.ones(2)}},
+        batch_size=[2],
+    )
+    file = data.to_zarr(tmp_path / "file.zarr")
+    for keys_to_update in (
+        [("nested", "b")],
+        [("nested", "s", "t")],
+        [("nested", "b"), ("nested", "s")],
+        [("nested", "b"), ("nested", "zz")],
+    ):
+        for source in (file, TensorDict(nested=file["nested"], batch_size=[2])):
+            dest = TensorDict(a=torch.zeros(2), batch_size=[2])
+            expected = dest.clone().update(data, keys_to_update=keys_to_update)
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                dest.update(source, keys_to_update=keys_to_update)
+            assert type(dest["nested"]) is TensorDict
+            assert dest["nested"].batch_size == (2,)
+            assert set(dest.keys(True, True)) == set(expected.keys(True, True))
+            assert (dest == expected).all()
+
+
+def _update_from_file_as_select(file, data, keys_to_update):
+    # the update from file and from a TensorDict holding its group, and the
+    # result that select gives for the same data in memory
+    expected = TensorDict(a=torch.zeros(2), batch_size=[2])
+    expected.update(data.select(*keys_to_update, strict=False))
+    for source in (file, TensorDict(n=file["n"], batch_size=[2])):
+        dest = TensorDict(a=torch.zeros(2), batch_size=[2])
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            dest.update(source, keys_to_update=keys_to_update)
+        assert {
+            key: getattr(value, "batch_size", value.shape)
+            for key, value in dest.items(True)
+        } == {
+            key: getattr(value, "batch_size", value.shape)
+            for key, value in expected.items(True)
+        }
+        assert (dest == expected).all()
+
+
+@pytest.mark.skipif(not _has_zarr, reason="zarr>=3.0 not found.")
+def test_update_select_group_and_key_under_it_zarr_source(tmp_path):
+    # #3360: a sub-group listed with a key under it gives only that key, as select
+    data = TensorDict(
+        a=torch.ones(2),
+        n={"x": torch.ones(2), "g": {"z": torch.ones(2), "w": torch.ones(2)}},
+        batch_size=[2],
+    )
+    file = data.to_zarr(tmp_path / "file.zarr")
+    for keys_to_update in (
+        [("n", "g"), ("n", "g", "w")],
+        [("n", "g"), ("n", "g", "zz")],
+        [("n", "x"), ("n", "g"), ("n", "g", "z")],
+    ):
+        _update_from_file_as_select(file, data, keys_to_update)
+
+
+@pytest.mark.skipif(not _has_zarr, reason="zarr>=3.0 not found.")
+def test_update_select_group_batch_size_zarr_source(tmp_path):
+    # #3360: the narrowed entries keep the batch size of their group
+    g = TensorDict(z=torch.ones(2, 3, 4), w=torch.ones(2, 3, 4), batch_size=[2, 3, 4])
+    data = TensorDict(
+        n=TensorDict(x=torch.ones(2, 3), g=g, batch_size=[2, 3]), batch_size=[2]
+    )
+    file = data.to_zarr(tmp_path / "file.zarr")
+    for keys_to_update in ([("n", "g", "z")], [("n", "x"), ("n", "g", "w")]):
+        _update_from_file_as_select(file, data, keys_to_update)
+
+
+@pytest.mark.skipif(not _has_zarr, reason="zarr>=3.0 not found.")
+def test_update_select_empty_group_zarr_source(tmp_path):
+    # #3360: a group with none of the keys listed under it stays, empty, as select
+    data = TensorDict(
+        n={"x": torch.ones(2), "g": {"z": torch.ones(2)}, "e": {}}, batch_size=[2]
+    )
+    file = data.to_zarr(tmp_path / "file.zarr")
+    for keys_to_update in (
+        [("n", "x"), ("n", "g", "zz")],
+        [("n", "g", "zz")],
+        [("n", "x"), ("n", "e")],
+        [("n", "e", "zz")],
+    ):
+        _update_from_file_as_select(file, data, keys_to_update)
 
 
 if __name__ == "__main__":
