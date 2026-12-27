@@ -760,7 +760,14 @@ def _entry_shapes(td: TensorCollection) -> dict[tuple[str, ...], torch.Size | No
             if all(key in other for other in others)
         }
     shapes = {}
-    for key, value in td.items():
+    metadata = getattr(td, "_get_metadata", None)
+    for key in td.keys():
+        if metadata is not None and "array" in (meta := metadata(key)):
+            if meta["array"]:
+                # an array of a file, which is not read
+                shapes[(key,)] = meta["shape"]
+                continue
+        value = td._get_str(key, NO_DEFAULT)
         if _is_tensor_collection(type(value)) and not _is_non_tensor(type(value)):
             for subkey, shape in _entry_shapes(value).items():
                 shapes[(key, *subkey)] = shape

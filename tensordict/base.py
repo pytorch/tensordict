@@ -12,7 +12,6 @@ import enum
 import gc
 import importlib
 import importlib.util
-import inspect
 import json
 import operator
 import os.path
@@ -901,7 +900,11 @@ def _restack(td: TensorDictBase, others: tuple, default: Any) -> tuple:
     result = []
     for other in others:
         if _is_tensor_collection(type(other)):
+            whole = getattr(other, "_is_whole", False)
             other = _restack_like(td, other, drop)
+            if whole:
+                # a new tensordict: it keeps the mark (see _values_per_leaf)
+                object.__setattr__(other, "_is_whole", True)
             for key, val in zip(*other._items_list(True, True)):
                 if ndims.get(key, val.ndim) != val.ndim:
                     return others
@@ -1279,6 +1282,86 @@ def _apply_on_members(
 _READING_OPS = set()
 
 
+def _fits_batch(shape: torch.Size, batch_size: torch.Size) -> bool:
+    """Whether ``shape`` broadcasts to ``batch_size``. The Dynamo of torch 2.11 cannot catch the error of ``torch.broadcast_shapes``."""
+    return len(shape) <= len(batch_size) and all(
+        size in (1, other) for size, other in zip(shape[::-1], batch_size[::-1])
+    )
+
+
+def _line_up(
+    other: TensorDictBase, stack: TensorDictBase, inplace: bool, by_batch: bool = False
+) -> TensorDictBase | None:
+    """The tensordict ``other``, given by keyword, as the operand by position that gives the lazy stack ``stack`` the result of a dense tensordict.
+
+    Each entry of ``other`` broadcasts from the right with the entry of the
+    same key of the dense copy of ``stack``, and is expanded to that shape.
+    Returns ``None`` where this is not exact: a key that only one of them
+    has, a ragged entry, an entry with more dims than that of ``stack``, or
+    a broadcast that fails or changes the batch dims. With ``by_batch``, also
+    where an entry has fewer dims than that of ``stack``: then its batch dims
+    meet those of ``stack``, as by position.
+    """
+    from tensordict._lazy import _entry_shapes
+    from tensordict._td import TensorDict
+
+    other = _unwrap_tensorclass(other)
+    dense, shapes = _entry_shapes(stack), _entry_shapes(other)
+    if dense.keys() != shapes.keys():
+        return None
+    nbatch = stack.ndim
+    sizes = {}
+    for key, size in dense.items():
+        osize = shapes[key]
+        if size is None or osize is None or len(osize) > len(size):
+            return None
+        if by_batch and len(osize) != len(size):
+            return None
+        full = list(size)
+        for i in range(1, len(osize) + 1):
+            if osize[-i] == size[-i] or osize[-i] == 1:
+                continue
+            if size[-i] != 1 or len(size) - i < nbatch or inplace:
+                return None
+            full[-i] = osize[-i]
+        sizes[key] = full
+    result = TensorDict(batch_size=stack.batch_size)
+    for key, size in sizes.items():
+        value = other.get(key)
+        if not isinstance(value, Tensor):
+            return None
+        result._set_tuple(key, value.expand(size), inplace=False, validated=True)
+    return result
+
+
+def _zero_d_ok(td: TensorDictBase, operands: list, inplace: bool) -> bool:
+    """Whether a tensor without dims among ``operands`` of ``td.addcmul`` or ``addcdiv`` goes to each leaf next to the tensordict among them (#4197).
+
+    Only where the tensordict has the batch size of ``td``, holds no lazy
+    stack, and pairs each entry with that of ``td`` alike by batch dims and
+    from the right. Elsewhere the call raises the ``TypeError`` of
+    ``torch._foreach_addcmul``, as before.
+    """
+    for o in operands:
+        if _is_tensor_collection(type(o)) and (
+            getattr(o, "_is_whole", False)
+            or o.batch_size != td.batch_size
+            or _has_lazy_stack(o)
+            or _line_up(o, td, inplace, True) is None
+        ):
+            return False
+    return True
+
+
+def _as_whole(o: Any) -> Any:
+    """A copy of the tensordict ``o`` marked ``_is_whole``: a tensor without dims next to it, or to its parts, raises (see ``_values_per_leaf``)."""
+    if not _is_tensor_collection(type(o)) or getattr(o, "_is_whole", False):
+        return o
+    o = _unwrap_tensorclass(o).copy()
+    object.__setattr__(o, "_is_whole", True)
+    return o
+
+
 def _maybe_broadcast_other(
     op: str, n_other: int = 1, keywords: tuple = ()
 ) -> Callable[[Callable], Callable]:
@@ -1290,6 +1373,8 @@ def _maybe_broadcast_other(
     """
     # add_, mul_, ... are in-place; __eq__, __lt__, ... also end with "_".
     inplace = op.endswith("_") and not op.endswith("__")
+    # these keep the TypeError of a tensor without dims (see _zero_d_ok)
+    keeps_type_error = op.startswith("addc")
     # torch.Tensor has no rsub method: call torch.rsub on the leaves instead.
     torch_op = None if hasattr(torch.Tensor, op) else getattr(torch, op)
 
@@ -1308,7 +1393,13 @@ def _maybe_broadcast_other(
         )
 
     def wrap_func(func):
-        names = None
+        # the names of the operands (a user's lerp_ can be any callable)
+        code = getattr(func, "__code__", None)
+        names: tuple[str, ...] = (
+            () if code is None else code.co_varnames[1 : n_other + 1]
+        )
+        # lerp, addcmul, and addcdiv line up a tensordict given by keyword
+        lines_up = len(names) == 2 and op != "clamp"
         if not inplace:
             _READING_OPS.add(id(func.__code__))
 
@@ -1317,13 +1408,8 @@ def _maybe_broadcast_other(
             # n passed by position. A tensor with dims by keyword keeps its
             # broadcasting (#3042), and clamp its error for a tensordict next
             # to a number.
-            nonlocal names
             if not kwargs or n >= n_other:
                 return ()
-            if names is None:
-                # one assignment, so that threads never see a partial tuple
-                params = list(inspect.signature(func).parameters.values())
-                names = tuple(p.name for p in params[1 : n_other + 1])
             moved = []
             for name in names[n:]:
                 if not _is_tensor_collection(type(kwargs.get(name))):
@@ -1340,6 +1426,61 @@ def _maybe_broadcast_other(
         @wraps(func)
         def new_func(self, *others, **kwargs):
             others, args = others[:n_other], others[n_other:]
+            if keeps_type_error and len(names) == 2:
+                # A tensor without dims next to a tensordict: decided here,
+                # before self is expanded or split. Where it may not go to each
+                # leaf, the tensordict and its parts are marked _is_whole.
+                a = others[0] if others else kwargs.get(names[0])
+                b = others[1] if len(others) > 1 else kwargs.get(names[1])
+                if (
+                    (
+                        isinstance(a, Tensor)
+                        and not a.ndim
+                        and _is_tensor_collection(type(b))
+                    )
+                    or (
+                        isinstance(b, Tensor)
+                        and not b.ndim
+                        and _is_tensor_collection(type(a))
+                    )
+                ) and not _zero_d_ok(self, [a, b], inplace):
+                    others = tuple(_as_whole(o) for o in others)
+                    for name in names[len(others) :]:
+                        if name in kwargs:
+                            kwargs[name] = _as_whole(kwargs[name])
+            if (
+                lines_up
+                and len(others) == 1
+                and self._lazy
+                and isinstance(others[0], Tensor)
+                and _is_tensor_collection(type(kwargs.get(names[1])))
+            ):
+                name = names[1]
+                if not getattr(kwargs[name], "_is_whole", False):
+                    from tensordict._lazy import LazyStackedTensorDict
+
+                    if isinstance(self, LazyStackedTensorDict) and not is_non_tensor(
+                        self
+                    ):
+                        # A lazy stack gets the result of a dense tensordict
+                        # for a tensordict given by keyword next to a tensor,
+                        # if each of its entries lines up with the stack's
+                        # (#4197).
+                        operand = (
+                            _line_up(kwargs[name], self, inplace)
+                            if _fits_batch(others[0].shape, self.batch_size)
+                            else None
+                        )
+                        if operand is not None:
+                            # it goes by position here, and by its keyword to
+                            # each member (see the split below)
+                            object.__setattr__(operand, "_by_keyword", name)
+                            del kwargs[name]
+                            return new_func(self, *others, operand, **kwargs)
+                        # Else each member gets the whole of it, as before, and
+                        # its own members must not line it up.
+                        kwargs[name] = _unwrap_tensorclass(kwargs[name]).copy()
+                        object.__setattr__(kwargs[name], "_is_whole", True)
             need_broadcast = False
             for other in others:
                 if other is None:
@@ -1469,7 +1610,11 @@ def _maybe_broadcast_other(
                     continue
                 # broadcast dims
                 if shape != other.shape:
-                    other = other.expand(shape)
+                    expanded = other.expand(shape)
+                    if getattr(other, "_is_whole", False):
+                        # a new tensordict: it keeps the mark
+                        object.__setattr__(expanded, "_is_whole", True)
+                    other = expanded
                 others_map.append(other)
             if any(isinstance(other, torch.Tensor) for other in others_map):
                 from tensordict._lazy import LazyStackedTensorDict
@@ -1524,18 +1669,77 @@ def _maybe_broadcast_other(
                     # The leaves of each member lack the stack dim: give each
                     # member its slice of the operands.
                     stack_dim = self_expand.stack_dim
-                    others_split = [
-                        other.unbind(stack_dim)
-                        if flag
-                        else [other] * self_expand.shape[stack_dim]
-                        for other, flag in zip(others_map, is_operand)
-                    ]
-                    results = [
-                        _td_method(td, op)(*member_others, *args, **kwargs)
-                        for td, *member_others in zip(
-                            self_expand.tensordicts, *others_split
-                        )
-                    ]
+                    others_split = []
+                    # the keyword of an operand given by keyword
+                    keyword = None
+                    for other, other_map, flag in zip(others, others_map, is_operand):
+                        if not flag:
+                            others_split.append([other] * self_expand.shape[stack_dim])
+                            continue
+                        parts = other_map.unbind(stack_dim)
+                        if isinstance(other_map, Tensor):
+                            others_split.append(parts)
+                            continue
+                        if keyword is None:
+                            keyword = getattr(other, "_by_keyword", None)
+                            at = len(others_split)
+                        if getattr(other, "_is_whole", False) or (
+                            keeps_type_error
+                            and _line_up(other_map, self_expand, inplace, True) is None
+                        ):
+                            # A tensor without dims raises the TypeError of
+                            # torch._foreach_addcmul next to it, as before:
+                            # by position, only one that a dense tensordict
+                            # pairs alike returns (#4194).
+                            parts = [_unwrap_tensorclass(p).copy() for p in parts]
+                            for part in parts:
+                                object.__setattr__(part, "_is_whole", True)
+                            others_split.append(parts)
+                        else:
+                            others_split.append(parts)
+                    if keyword is not None:
+                        # an operand given by keyword goes to each member by its
+                        # keyword, as before, unless the member's method is
+                        # that of tensordict, which takes it by position
+                        from tensordict.tensorclass import _wrap_td_method
+
+                        # the methods of tensordict, and those that a
+                        # tensorclass forwards to them
+                        own = getattr(TensorDictBase, op)
+                        own_code = _wrap_td_method(op).__code__
+                        results = []
+                        for j, td in enumerate(self_expand.tensordicts):
+                            member_others = [parts[j] for parts in others_split]
+                            method = getattr(type(td), op, None)
+                            if method is own or (
+                                getattr(method, "__code__", None) is own_code
+                            ):
+                                if isinstance(td, LazyStackedTensorDict):
+                                    # its own members get the part by keyword
+                                    object.__setattr__(
+                                        member_others[at], "_by_keyword", keyword
+                                    )
+                                results.append(
+                                    _td_method(td, op)(*member_others, *args, **kwargs)
+                                )
+                            else:
+                                part = member_others[at]
+                                del member_others[at]
+                                results.append(
+                                    _td_method(td, op)(
+                                        *member_others,
+                                        *args,
+                                        **kwargs,
+                                        **{keyword: part},
+                                    )
+                                )
+                    else:
+                        results = [
+                            _td_method(td, op)(*member_others, *args, **kwargs)
+                            for td, *member_others in zip(
+                                self_expand.tensordicts, *others_split
+                            )
+                        ]
                     if inplace and self_expand is self:
                         return self
                     return self_expand._new_lazy_unsafe(
@@ -1562,13 +1766,18 @@ def _maybe_broadcast_other(
                     is_tensor = [
                         isinstance(other, torch.Tensor) for other in others_map
                     ]
+                    whole = [getattr(o, "_is_whole", False) for o in others_map]
                     return _apply_pointwise(
                         self_expand,
                         lambda x, *xs: leaf_op(
                             x,
                             *[
-                                expand_as_right(other, x) if flag else other
-                                for other, flag in zip(xs, is_tensor)
+                                expand_as_right(other, x)
+                                if flag
+                                else _as_whole(other)
+                                if mark and not isinstance(x, Tensor)
+                                else other
+                                for other, flag, mark in zip(xs, is_tensor, whole)
                             ],
                             *args,
                             **kwargs,
