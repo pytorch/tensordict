@@ -34,8 +34,8 @@ from tensordict.base import (
     _is_leaf_nontensor,
     _is_tensor_collection,
     _KeyThroughLeafError,
+    _narrow_update_keys,
     _register_tensor_class,
-    _warn_update_keys_narrowed,
     BEST_ATTEMPT_INPLACE,
     is_tensor_collection,
     TensorDictBase,
@@ -74,7 +74,6 @@ from tensordict.store._utils import (
 from tensordict.utils import (
     _as_context_manager,
     _LOCK_ERROR,
-    _warn_nested_key_in_flat_keys,
     _zip_strict,
     is_non_tensor,
     KEY_SEPARATOR,
@@ -628,6 +627,9 @@ class _LazyStackedStoreKeysView(_TensorDictKeysView):
 
     def __contains__(self, key):
         key = unravel_key(key)
+        if not self.include_nested and not isinstance(key, str):
+            # keys(include_nested=False) has no nested key, as in TensorDict
+            return False
         td = self.tensordict
         if isinstance(key, str):
             full_key = key
@@ -638,8 +640,6 @@ class _LazyStackedStoreKeysView(_TensorDictKeysView):
         found = full_key in all_keys or any(
             k.startswith(prefix_check) for k in all_keys
         )
-        if found and not isinstance(key, str) and not self.include_nested:
-            _warn_nested_key_in_flat_keys(key, td)
         return found
 
     def __len__(self):
@@ -2445,8 +2445,8 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
             except _HeterogeneousKeyError:
                 pass
         elif keys_to_update is not None and len(keys_to_update) > 1:
-            # the base warns on the route above
-            _warn_update_keys_narrowed("update_", input_dict_or_td, keys_to_update)
+            # the base narrows them on the route above
+            keys_to_update = _narrow_update_keys(input_dict_or_td, keys_to_update)
         all_keys = self._get_all_keys()
         missing = None
         written = False

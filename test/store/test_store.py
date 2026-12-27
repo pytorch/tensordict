@@ -714,8 +714,8 @@ class TestTensorDictStore:
         assert "nonexistent" not in store_td.keys()
 
     def test_contains_nested_key_without_include_nested(self, store_td):
-        # The store finds a nested key in a view without nesting, with a
-        # FutureWarning: it returns False in 0.17, as TensorDict does (#2060).
+        # A nested key is not among the keys of a view without nesting, as on
+        # TensorDict, since TensorDict 0.17 (#2060).
         store_td["nested", "val"] = torch.randn(10, 2)
         with warnings.catch_warnings():
             warnings.simplefilter("error", FutureWarning)
@@ -723,9 +723,8 @@ class TestTensorDictStore:
             assert ("nested",) in store_td.keys()
             assert ("nested", "val") in store_td.keys(include_nested=True)
             assert ("nested", "x") not in store_td.keys()
-        for keys in (store_td.keys(), store_td.keys(leaves_only=True)):
-            with pytest.warns(FutureWarning, match="returns False"):
-                assert ("nested", "val") in keys
+            for keys in (store_td.keys(), store_td.keys(leaves_only=True)):
+                assert ("nested", "val") not in keys
 
     def test_del(self, store_td):
         """Test key deletion."""
@@ -1563,23 +1562,13 @@ class TestTensorDictStore:
         assert "new_name" in store_td.keys()
         assert torch.allclose(store_td["new_name"], tensor)
 
-    def test_rename_key_locked_warns(self, store_td):
-        # a locked store renamed its keys without a check: it still does, with
-        # a warning, until 0.17
+    def test_rename_key_locked_raises(self, store_td):
+        # a locked store raises, as TensorDict does (#2349)
         store_td["obs"] = torch.randn(10, 3)
         store_td.lock_()
-        with pytest.warns(
-            FutureWarning,
-            match=r"^TensorDictStore\.rename_key_ renames keys of a locked "
-            r"tensordict today\. Starting with TensorDict 0\.17",
-        ) as record:
-            assert store_td.rename_key_("obs", "renamed") is store_td
-        # count only FutureWarnings: under xdist on free-threaded Python, the
-        # record once held 12 other warnings from code outside the call
-        warned = [w for w in record if issubclass(w.category, FutureWarning)]
-        assert len(warned) == 1, [str(w.message) for w in record]
-        assert warned[0].filename == __file__
-        assert set(store_td.keys()) == {"renamed"}
+        with pytest.raises(RuntimeError, match="locked"):
+            store_td.rename_key_("obs", "renamed")
+        assert set(store_td.keys()) == {"obs"}
 
     def test_rename_key_bad_new_key(self, store_td):
         # the store moved "obs" to the empty key ""
@@ -2866,8 +2855,8 @@ class TestLazyStackedTensorDictStore:
             store_td.close()
 
     def test_contains_nested_key_without_include_nested(self, store_stack):
-        # As on a lazy stack, a nested key in a view without nesting is found,
-        # with a FutureWarning: it returns False in 0.17 (#2060).
+        # As on a lazy stack, a nested key is not among the keys of a view
+        # without nesting since TensorDict 0.17 (#2060).
         store_td, _, _ = store_stack
         store_td["nested", "val"] = torch.zeros(5, 4)
         # the store and the view of one of its elements
@@ -2877,8 +2866,7 @@ class TestLazyStackedTensorDictStore:
                 assert "nested" in store.keys()
                 assert ("nested", "val") in store.keys(include_nested=True)
                 assert ("nested", "x") not in store.keys()
-            with pytest.warns(FutureWarning, match="returns False"):
-                assert ("nested", "val") in store.keys()
+                assert ("nested", "val") not in store.keys()
 
     def test_repr(self, store_stack):
         store_td, _, _ = store_stack
@@ -3776,23 +3764,13 @@ class TestLazyStackedTensorDictStore:
         assert set(store_td.keys()) == {"b"}
         torch.testing.assert_close(store_td["b"], lazy_td["a"])
 
-    def test_rename_key_locked_warns(self, store_stack):
-        # a locked store renamed its keys without a check: it still does, with
-        # a warning, until 0.17
+    def test_rename_key_locked_raises(self, store_stack):
+        # a locked store raises, as TensorDict does (#2349)
         store_td, tds, lazy_td = store_stack
         store_td.lock_()
-        with pytest.warns(
-            FutureWarning,
-            match=r"^LazyStackedTensorDictStore\.rename_key_ renames keys of a "
-            r"locked tensordict today\. Starting with TensorDict 0\.17",
-        ) as record:
-            assert store_td.rename_key_("a", "c") is store_td
-        # count only FutureWarnings: under xdist on free-threaded Python, the
-        # record once held 12 other warnings from code outside the call
-        warned = [w for w in record if issubclass(w.category, FutureWarning)]
-        assert len(warned) == 1, [str(w.message) for w in record]
-        assert warned[0].filename == __file__
-        assert set(store_td.keys()) == {"b", "c"}
+        with pytest.raises(RuntimeError, match="locked"):
+            store_td.rename_key_("a", "c")
+        assert set(store_td.keys()) == {"a", "b"}
 
     def test_rename_key_leaf_kinds(self, store_kwargs):
         tds = [

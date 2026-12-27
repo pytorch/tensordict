@@ -91,10 +91,8 @@ from tensordict.base import (
     _SET_AT_CAST_TYPES,
     _set_at_each_key,
     _set_lazy_stack_type,
-    _SET_MEMBERS_CALL,
     _SetMissingEntryError,
     _unwrap,
-    _UPDATE_MEMBERS_CALL,
     _UPDATE_ROOT,
     _warn_names_length,
     _warn_read_only,
@@ -145,7 +143,6 @@ from tensordict.utils import (
     _user_stacklevel,
     _warn_dim_past_batch_dims,
     _warn_lazy_shape_args,
-    _warn_nested_key_in_flat_keys,
     _zip_strict,
     DeviceType,
     expand_right,
@@ -261,6 +258,9 @@ class _LazyStackedTensorDictKeysView(_TensorDictKeysView):
             has_first_key = False
         if not has_first_key or len(item) == 1:
             return has_first_key
+        # keys(include_nested=False) has no nested key, as in TensorDict
+        if not self.include_nested:
+            return False
         # otherwise take the long way
         for tensordict in self.tensordict.tensordicts:
             sub = tensordict._get_str(item[0], None)
@@ -269,8 +269,6 @@ class _LazyStackedTensorDictKeysView(_TensorDictKeysView):
                 return False
             if item[1:] not in sub.keys(self.include_nested, self.leaves_only):
                 return False
-        if not self.include_nested:
-            _warn_nested_key_in_flat_keys(item, self.tensordict)
         return True
 
     def __repr__(self):
@@ -603,24 +601,9 @@ def _raise_if_missing(name, source, dest) -> None:
 
 
 def _update_members(pairs, kwargs: dict) -> None:
-    """Updates each member ``dest`` of a lazy stack with its ``source``, for each ``(dest, source)`` of ``pairs``.
-
-    The members warn once in all that update writes an entry whole (#3360).
-    """
-    if kwargs["keys_to_update"] is None or is_dynamo_compiling():
-        for dest, source in pairs:
-            dest.update(source, **kwargs)
-        return
-    # a nested stack keeps the state of the outer one
-    warned = getattr(_UPDATE_MEMBERS_CALL, "warned", None)
-    if warned is None:
-        _UPDATE_MEMBERS_CALL.warned = False
-    try:
-        for dest, source in pairs:
-            dest.update(source, **kwargs)
-    finally:
-        if warned is None:
-            _UPDATE_MEMBERS_CALL.warned = None
+    """Updates each member ``dest`` of a lazy stack with its ``source``, for each ``(dest, source)`` of ``pairs``."""
+    for dest, source in pairs:
+        dest.update(source, **kwargs)
 
 
 def _raise_if_update_fails(
@@ -2681,27 +2664,14 @@ class LazyStackedTensorDict(TensorDictBase):
             values = self._unbatched_member_values(value)
         else:
             values = value.unbind(self.stack_dim)
-        # set_ warns once, not once per member, if the members lack the first
-        # entry of the key and create it
-        outermost = (
-            inplace is True
-            and not is_dynamo_compiling()
-            and getattr(_SET_MEMBERS_CALL, "warned", None) is None
-        )
-        if outermost:
-            _SET_MEMBERS_CALL.warned = False
-        try:
-            for tensordict, item in _zip_strict(self.tensordicts, values):
-                tensordict._set_tuple(
-                    key,
-                    item,
-                    inplace=inplace,
-                    validated=validated,
-                    non_blocking=non_blocking,
-                )
-        finally:
-            if outermost:
-                _SET_MEMBERS_CALL.warned = None
+        for tensordict, item in _zip_strict(self.tensordicts, values):
+            tensordict._set_tuple(
+                key,
+                item,
+                inplace=inplace,
+                validated=validated,
+                non_blocking=non_blocking,
+            )
         return self
 
     # Override: each member keeps or replaces its own entry on the path.

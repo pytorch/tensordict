@@ -1801,8 +1801,8 @@ class TestTensorDicts(TestTensorDictsBase):
         assert not td.isneginf().any()
 
     def test_keys_contains_nested_key_without_include_nested(self, td_name, device):
-        # A nested key is not among the keys of a view without nesting. A lazy
-        # stack still finds it, with a FutureWarning, until 0.17 (#2060).
+        # A nested key is not among the keys of a view without nesting, on a
+        # lazy stack too since TensorDict 0.17 (#2060).
         td = getattr(self, td_name)(device)
         td.unlock_()
         td["nested", "leaf"] = torch.zeros(td.shape, device=device)
@@ -1813,11 +1813,7 @@ class TestTensorDicts(TestTensorDictsBase):
                 assert key not in td.keys()
             assert ("nested", "leaf") not in td.keys(leaves_only=True)
             assert ("nested", "leaf") in td.keys(include_nested=True)
-            if not isinstance(td, LazyStackedTensorDict):
-                assert ("nested", "leaf") not in td.keys()
-                return
-        with pytest.warns(FutureWarning, match="returns False"):
-            assert ("nested", "leaf") in td.keys()
+            assert ("nested", "leaf") not in td.keys()
 
     def test_items_values_keys(self, td_name, device):
         torch.manual_seed(1)
@@ -3750,42 +3746,14 @@ class TestTensorDicts(TestTensorDictsBase):
 
     def test_set__unexisting_nested(self, td_name, device):
         # set_ raises a KeyError for a missing key. For a nested key whose
-        # first entry is missing, a tensordict, a lazy stack and a typed
-        # tensordict create the entry, as they always did, and warn until
-        # TensorDict 0.17 raises (#3391). A locked tensordict (memmap_td), a
-        # TensorDictParams, a file and the views raise now, and create
-        # nothing: a TensorDictParams wrote the value into a copy that it
-        # dropped, and a sub-tensordict left an empty entry in its source.
+        # first entry is missing, every tensordict raises it, and creates
+        # nothing, since TensorDict 0.17 (#3391).
         td = getattr(self, td_name)(device)
         keys = set(td.keys(True))
         value = torch.ones_like(td.get("a"))
-        if td_name in (
-            "td",
-            "nested_td",
-            "nested_tensorclass",
-            "nested_stacked_td",
-            "stacked_td",
-            "idx_td",
-            "td_reset_bs",
-            "td_with_non_tensor",
-            "td_with_non_tensor_and_metadata",
-            "td_with_unbatched",
-            "typed_td",
-            "nested_typed_td",
-        ):
-            with pytest.warns(
-                FutureWarning,
-                match=r"set_\(\) got a nested key whose parent entry is missing",
-            ) as record:
-                td.set_(("z", "a"), value)
-            # one warning, even from the members of a lazy stack
-            assert len(record) == 1
-            assert record[0].filename == __file__
-            assert (td.get(("z", "a")) == 1).all()
-        else:
-            with pytest.raises(KeyError, match='key "z'):
-                td.set_(("z", "a"), value)
-            assert set(td.keys(True)) == keys
+        with pytest.raises(KeyError, match='key "z'):
+            td.set_(("z", "a"), value)
+        assert set(td.keys(True)) == keys
 
     def test_setdefault_existing_key(self, td_name, device):
         td = getattr(self, td_name)(device)
@@ -5496,9 +5464,10 @@ class TestTensorDicts(TestTensorDictsBase):
             td.copy_at_(newdata, slice(1, None, 2), fast=None)
         assert td.get("val").tolist() == [0] * 10
 
-    def test_copy_at_fast_non_tensor_warns(self, td_name, device):
-        # #2951: fast=True skips the non-tensor entries of a source that also
-        # holds tensors, and warns that this raises from TensorDict 0.17.
+    def test_copy_at_fast_non_tensor_raises(self, td_name, device):
+        # #2951: fast=True raises for a source that holds non-tensor entries
+        # next to tensors, as for one with only non-tensor entries, since
+        # TensorDict 0.17, and writes nothing.
         td = TensorDict(
             x=torch.zeros(3), a=TensorDict(y=torch.zeros(3)), batch_size=[3]
         )
@@ -5508,15 +5477,14 @@ class TestTensorDicts(TestTensorDictsBase):
         source.set_non_tensor("z", "b")
         nested.set_non_tensor(("a", "z"), "b")
         for src in (source, nested):
-            with pytest.warns(FutureWarning, match="TensorDict 0.17"):
+            with pytest.raises(RuntimeError, match="fast=True"):
                 td.copy_at_(src, 0)
-            assert td["x"].tolist() == [1, 0, 0]
-            assert td["a", "y"].tolist() == [1, 0, 0]
+            assert td["x"].tolist() == [0, 0, 0]
+            assert td["a", "y"].tolist() == [0, 0, 0]
             assert td.get_non_tensor("z") == "a"
             assert ("a", "z") not in td.keys(True)
-            td.zero_()
 
-        # the calls whose result stays the same in 0.17 do not warn
+        # the other calls do not warn
         with warnings.catch_warnings(record=True) as record:
             warnings.simplefilter("always")
             td.copy_at_(source.filter_non_tensor_data(), 1)
@@ -5542,15 +5510,16 @@ class TestTensorDicts(TestTensorDictsBase):
             },
             batch_size=(4, 3, 2, 1),
         )
-        with pytest.warns(FutureWarning, match="deeper keys under an entry"):
-            td.update(
-                other_td,
-                keys_to_update=(("My", ("father",), "was"), ("My", "relentlessly")),
-            )
+        # an entry that td lacks gets only the listed keys, as select keeps,
+        # since TensorDict 0.17 (#3360)
+        td.update(
+            other_td,
+            keys_to_update=(("My", ("father",), "was"), ("My", "relentlessly")),
+        )
         assert ("My", "father", "was") in td.keys(True)
         assert ("My", ("father",), "was") in td.keys(True)
         assert ("My", "relentlessly") in td.keys(True)
-        assert ("My", "father", "a") in td.keys(True)
+        assert ("My", "father", "a") not in td.keys(True)
         assert ("self-improving",) not in td.keys(True)
         t = lambda: torch.ones(()).expand((4, 3, 2, 1))
         other_td = TensorDict(
@@ -5567,10 +5536,10 @@ class TestTensorDicts(TestTensorDictsBase):
         assert (td["My", "father", "was"] == 1).all()
 
     @pytest.mark.parametrize("method", ["update_", "update_at_"])
-    def test_update__keys_to_update_narrowed_warns(self, td_name, device, method):
+    def test_update__keys_to_update_narrowed(self, td_name, device, method):
         # #3217: with a sub-tensordict key and a key under it, update_ and
-        # update_at_ write the whole sub-tensordict, while select and update
-        # keep only the deeper key. They warn where the result changes in 0.17.
+        # update_at_ write only the deeper key, as select and update keep,
+        # since TensorDict 0.17, and do not warn.
         td = getattr(self, td_name)(device)
         td.unlock_()
         td.set(("n", "x"), torch.zeros(td.shape, device=device))
@@ -5596,28 +5565,21 @@ class TestTensorDicts(TestTensorDictsBase):
                 for w in record
             )
 
-        # the deeper key leaves ("n", "x") out: written today, not from 0.17
-        warned = call(["n", ("n", "y")])
+        # the deeper key leaves ("n", "x") out
+        assert not call(["n", ("n", "y")])
         assert (td["n", "y"][written] == 1).all()
-        x = td["n", "x"][written]
-        # a file or a store writes only the deeper key already, and is silent
-        assert warned == bool((x == 1).all())
-        assert warned or (x == 0).all()
-        if td_name == "td":
-            assert warned
-            if method == "update_":
-                # a lazy stack source in which only member 0 holds ("n", "x")
-                td.set(("n", "x"), torch.zeros(td.shape, device=device))
-                members = [
-                    TensorDict({"n": {"y": ones[0]}}, td.shape[1:])
-                    for _ in range(td.shape[0])
-                ]
-                members[0]["n", "x"] = ones[0]
-                lazy = LazyStackedTensorDict(*members, stack_dim=0)
-                assert call(["n", ("n", "y")], lazy)
-                assert (td["n", "x"][0] == 1).all()
-                assert (td["n", "x"][1:] == 0).all()
-        # the results that stay the same
+        assert (td["n", "x"][written] == 0).all()
+        if td_name == "td" and method == "update_":
+            # a lazy stack source in which only member 0 holds ("n", "x")
+            members = [
+                TensorDict({"n": {"y": ones[0]}}, td.shape[1:])
+                for _ in range(td.shape[0])
+            ]
+            members[0]["n", "x"] = ones[0]
+            lazy = LazyStackedTensorDict(*members, stack_dim=0)
+            assert not call(["n", ("n", "y")], lazy)
+            assert (td["n", "x"] == 0).all()
+        # the lists that wrote the same before 0.17
         assert not call(["n"])
         assert not call([("n", "x"), ("n", "y")])
         assert not call(["n", ("n", "x"), ("n", "y")])
@@ -5679,17 +5641,16 @@ class TestTensorDicts(TestTensorDictsBase):
             assert (td["w"] == 0).all(), keys
 
     @pytest.mark.parametrize("method", ["update_", "update_at_"])
-    def test_update__keys_to_update_narrowed_warns_repeated(
-        self, td_name, device, method
-    ):
+    def test_update__keys_to_update_narrowed_repeated(self, td_name, device, method):
         # #3333: update_ and update_at_ scan each keys_to_update list once for
-        # a key under another one, and still warn at every call that needs it.
+        # a key under another one, and still narrow at every call that needs
+        # it (#3217).
         td = getattr(self, td_name)(device)
         td.unlock_()
         zeros = torch.zeros(td.shape, device=device)
-        td.set("z", zeros)
-        td.set(("n", "x"), zeros)
-        td.set(("n", "y"), zeros)
+        td.set("z", zeros.clone())
+        td.set(("n", "x"), zeros.clone())
+        td.set(("n", "y"), zeros.clone())
         if method == "update_":
             ones = torch.ones(td.shape, device=device)
             written = slice(None)
@@ -5715,13 +5676,9 @@ class TestTensorDicts(TestTensorDictsBase):
         for _ in range(3):
             td.set_(("n", "x"), zeros)
             td.set_(("n", "y"), zeros)
-            warned = call(["n", ("n", "y")])
-            x = td["n", "x"][written]
-            # a file or a store writes only the deeper key already, and is silent
-            assert warned == bool((x == 1).all())
-            assert warned or (x == 0).all()
-            if td_name == "td":
-                assert warned
+            assert not call(["n", ("n", "y")])
+            assert (td["n", "x"][written] == 0).all()
+            assert (td["n", "y"][written] == 1).all()
             # keys of several depths, none under another
             assert not call([("n", "x"), ("n", "y"), "z"])
             assert (td["z"][written] == 1).all()
@@ -6221,21 +6178,11 @@ def test_update_select_flat_dict_source():
                 assert (dest[key] == expected[key]).all(), (keys_to_update, key)
 
 
-_MISSING_PARENT_WARNING = "deeper keys under an entry that the tensordict lacks"
-
-
-def _update_missing_parent_warnings(dest, source, keys_to_update, **kwargs):
-    with warnings.catch_warnings(record=True) as record:
-        warnings.simplefilter("always")
-        dest.update(source, keys_to_update=keys_to_update, **kwargs)
-    return [w for w in record if _MISSING_PARENT_WARNING in str(w.message)]
-
-
-def test_update_select_missing_parent_warns():
+def test_update_select_missing_parent():
     # #3360: a deeper key of keys_to_update under an entry that the destination
-    # lacks writes that entry whole, where select() and an update into an
-    # existing entry keep only the listed keys. It warns once, for every kind
-    # of source and destination, and keeps main's result until 0.17.
+    # lacks writes only the listed keys of that entry, as select() and an
+    # update into an existing entry keep, since TensorDict 0.17. This holds
+    # for every kind of source and destination, without a warning.
     class Inner(TensorClass):
         x: torch.Tensor
         y: torch.Tensor
@@ -6252,28 +6199,27 @@ def test_update_select_missing_parent_warns():
         nested={"b": ones(), "c": ones(), "sb": {"x": ones(), "y": ones()}},
         batch_size=[2],
     )
-    whole = {("nested", "b"), ("nested", "c"), ("nested", "sb", "x")}
-    whole |= {("nested", "sb", "y")}
-    # (source, keys_to_update, the keys that main writes)
+    b = {("nested", "b")}
+    # (source, keys_to_update, the leaves written)
     cases = [
-        (source.to_dict(), [("nested", "b")], whole),
+        (source.to_dict(), [("nested", "b")], b),
         (
             {("nested", "b"): ones(), ("nested", "sb"): {"x": ones(), "y": ones()}},
             [("nested", "b"), ("nested", "sb", "x")],
-            {("nested", "b"), ("nested", "sb", "x"), ("nested", "sb", "y")},
+            {("nested", "b"), ("nested", "sb", "x")},
         ),
-        (source, [("nested", "b")], whole),
-        (source, ["nested", ("nested", "b")], whole),
-        (source, [("nested", "sb"), ("nested", "sb", "x")], whole),
-        (source, [("nested", "z")], whole),
-        (lazy_stack(list(source.unbind(0))), [("nested", "b")], whole),
-        (Source(nested=source["nested"], batch_size=[2]), [("nested", "b")], whole),
+        (source, [("nested", "b")], b),
+        (source, ["nested", ("nested", "b")], b),
+        (source, [("nested", "sb"), ("nested", "sb", "x")], {("nested", "sb", "x")}),
+        (source, [("nested", "z")], set()),
+        (lazy_stack(list(source.unbind(0))), [("nested", "b")], b),
+        (Source(nested=source["nested"], batch_size=[2]), [("nested", "b")], b),
         (
             TensorDict(
                 nested=Inner(x=ones(), y=ones(), batch_size=[2]), batch_size=[2]
             ),
             [("nested", "x")],
-            {("nested", "x"), ("nested", "y")},
+            {("nested", "x")},
         ),
     ]
     dests = {
@@ -6289,10 +6235,9 @@ def test_update_select_missing_parent_warns():
     for src, keys_to_update, written in cases:
         for dest_name, make_dest in dests.items():
             dest = make_dest()
-            warned = _update_missing_parent_warnings(dest, src, keys_to_update)
-            assert len(warned) == 1, (dest_name, keys_to_update, warned)
-            assert warned[0].filename == __file__
-            assert issubclass(warned[0].category, FutureWarning)
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                dest.update(src, keys_to_update=keys_to_update)
             assert set(dest.keys(True, True)) == {"a", *written}, (
                 dest_name,
                 keys_to_update,
@@ -6304,63 +6249,52 @@ def test_update_select_missing_parent_warns():
                 assert isinstance(dest.get("nested"), Inner), dest_name
 
 
-def test_update_select_missing_parent_no_warning():
-    # #3360: update() warns only where the result changes in 0.17.
-    ones = lambda: torch.ones(2)
-    source = TensorDict(
-        nested={"b": ones(), "c": ones(), "sb": {"x": ones(), "y": ones()}},
-        batch_size=[2],
-    )
-    dest = lambda: TensorDict(a=torch.zeros(2), batch_size=[2])
-    flat = dict(source.items(True, True))
-    cases = [
-        # the destination has the entry: only the listed keys are written
-        (
-            TensorDict(nested={"b": torch.zeros(2)}, batch_size=[2]),
-            source,
-            [("nested", "b")],
-            {},
-        ),
-        # the key of the entry itself, alone
-        (dest(), source, ["nested"], {}),
-        (dest(), source.to_dict(), ["nested"], {}),
-        # a flat dict with tuple keys writes only the listed keys already
-        (dest(), flat, [("nested", "b")], {}),
-        (dest(), flat, [("nested", "sb", "x"), ("nested", "c")], {}),
-        # leaf values are written whole either way
-        (dest(), {"nested": ones()}, [("nested", "b")], {}),
-        (dest(), {"nested": "hello"}, [("nested", "b")], {}),
-        (dest(), source, [("nested", "b")], {"is_leaf": lambda cls: True}),
-        # the deeper keys cover every entry
-        (dest(), source, [("nested", "b"), ("nested", "c"), ("nested", "sb")], {}),
-        (
-            dest(),
-            source.to_dict(),
-            [("nested", "b"), ("nested", "c"), ("nested", "sb", "x")]
-            + [("nested", "sb", "y")],
-            {},
-        ),
-        # string keys only
-        (dest(), source, ["a", "nested"], {}),
-    ]
-    for dest_td, src, keys_to_update, kwargs in cases:
-        assert not _update_missing_parent_warnings(
-            dest_td, src, keys_to_update, **kwargs
-        ), (keys_to_update, kwargs)
-
-
 def test_update_select_missing_parent_compile():
-    # #3360: the check adds no graph break to update with keys_to_update.
+    # #3360: update with keys_to_update writes only the listed keys in
+    # compiled code too, without a graph break.
     @torch.compile(fullgraph=True, backend="eager")
     def update(td, b, c):
         return td.update({"nested": {"b": b, "c": c}}, keys_to_update=[("nested", "b")])
 
     td = update(TensorDict(a=torch.zeros(3)), torch.ones(3), torch.ones(3))
-    assert set(td.keys(True, True)) == {"a", ("nested", "b"), ("nested", "c")}
+    assert set(td.keys(True, True)) == {"a", ("nested", "b")}
     td = TensorDict(a=torch.zeros(3), nested={"b": torch.zeros(3)})
     td = update(td, torch.ones(3), torch.ones(3))
     assert set(td.keys(True, True)) == {"a", ("nested", "b")}
     assert (td["nested", "b"] == 1).all()
+
+
+def test_update__keys_to_update_covered_keeps_empty_entries():
+    # #3217: where the deeper keys list every leaf under a sub-tensordict key,
+    # update_ and update_at_ keep the key and write its empty sub-tensordicts,
+    # as in 0.16, which did not warn there.
+    def source():
+        return TensorDict(
+            n=TensorDict(x=torch.ones(3), e=TensorDict(batch_size=[3]), batch_size=[3]),
+            batch_size=[3],
+        )
+
+    def dest():
+        return TensorDict(
+            n=TensorDict(x=torch.zeros(3), batch_size=[3]), batch_size=[3]
+        )
+
+    keys = ["n", ("n", "x")]
+    td = dest()
+    td.update_at_(source()[0], 0, keys_to_update=keys)
+    assert set(td.keys(True)) == {"n", ("n", "x"), ("n", "e")}
+    assert td["n", "x"].tolist() == [1, 0, 0]
+    parent = torch.stack([dest(), dest()])
+    sub = _SubTensorDict(parent, 0)
+    sub.update_(source(), keys_to_update=keys)
+    assert set(sub.keys(True)) == {"n", ("n", "x"), ("n", "e")}
+    assert (parent[0]["n", "x"] == 1).all()
+    # a leaf that no deeper key lists: only the deeper keys are written
+    src = source()
+    src["n", "y"] = torch.ones(3)
+    td = dest()
+    td.update_at_(src[0], 0, keys_to_update=keys)
+    assert set(td.keys(True)) == {"n", ("n", "x")}
 
 
 def test_update__keys_to_update_invalid_key_lazy_stack_warns():
@@ -6451,23 +6385,15 @@ def _set_nested_td():
     )
 
 
-def test_set__unexisting_nested_warns():
-    # #3391: set_ creates the missing entry of a nested key and warns, at any
-    # depth, until TensorDict 0.17 raises.
+def test_set__unexisting_nested_raises():
+    # #3391: set_ raises the KeyError for the missing entry of a nested key,
+    # at any depth, since TensorDict 0.17, and creates nothing.
     for key in (("x", "y"), ("x", "y", "z"), ("n", "x", "y")):
         td = _set_nested_td()
-        with pytest.warns(
-            FutureWarning,
-            match=r"set_\(\) got a nested key whose parent entry is missing",
-        ) as record:
+        keys = set(td.keys(True))
+        with pytest.raises(KeyError, match='key "x" not found'):
             td.set_(key, torch.ones(3))
-        assert len(record) == 1
-        assert record[0].filename == __file__
-        assert (td.get(key) == 1).all()
-    # the message is fixed text (#3232): it announces the switch
-    assert "Starting with TensorDict 0.17, the default will change" in str(
-        record[0].message
-    )
+        assert set(td.keys(True)) == keys
 
 
 def test_set__unexisting_nested_silent_calls():
@@ -6510,9 +6436,9 @@ def test_set__unexisting_nested_locked_raises(lock, tmp_path):
     assert (td["n", "b"] == 1).all()
 
 
-def test_set__unexisting_nested_lazy_stack_warns_once():
-    # #3391: the members of a lazy stack, at any depth of lazy stacks, warn
-    # once in all, for each call, also after a call that raised the warning.
+def test_set__unexisting_nested_lazy_stack_raises():
+    # #3391: a lazy stack, at any depth of lazy stacks, raises the KeyError of
+    # its members, and creates nothing.
     stacks = (
         lazy_stack([_set_nested_td() for _ in range(3)]),
         lazy_stack(
@@ -6522,29 +6448,22 @@ def test_set__unexisting_nested_lazy_stack_warns_once():
     )
     for stack in stacks:
         value = torch.ones(stack.batch_size)
-        # the warning raised as an error creates nothing, and leaves no state
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            with pytest.raises(FutureWarning, match="parent entry is missing"):
-                stack.set_(("x", "y"), value)
-        assert "x" not in stack.keys(True)
+        keys = set(stack.keys(True))
         for key in (("x", "y"), ("n", "x", "y")):
-            with warnings.catch_warnings(record=True) as record:
-                warnings.simplefilter("always")
+            with pytest.raises(KeyError, match='key "x" not found'):
                 stack.set_(key, value)
-            assert len(record) == 1, (key, [str(w.message) for w in record])
-            assert (stack.get(key) == 1).all()
+            assert set(stack.keys(True)) == keys
 
 
 def test_set__unexisting_nested_lazy_stack_some_members():
-    # #3391: members that hold the entry are written, the others create it.
+    # #3391: a member that lacks the entry raises the KeyError, and creates
+    # nothing.
     members = [_set_nested_td(), _set_nested_td()]
     members[0].set(("x", "y"), torch.zeros(3))
     stack = lazy_stack(members)
-    with pytest.warns(FutureWarning, match="parent entry is missing") as record:
+    with pytest.raises(KeyError, match='key "x" not found'):
         stack.set_(("x", "y"), torch.ones(2, 3))
-    assert len(record) == 1
-    assert all((member["x", "y"] == 1).all() for member in members)
+    assert "x" not in members[1].keys()
 
 
 @legacy_lazy_mode()

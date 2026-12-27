@@ -37,7 +37,6 @@ from tensordict.utils import (
     _as_context_manager,
     _is_tensorclass,
     _LOCK_ERROR,
-    _warn_nested_key_in_flat_keys,
     is_non_tensor,
     KEY_SEPARATOR,
     NestedKey,
@@ -240,6 +239,9 @@ class _StoreTDKeysView(_TensorDictKeysView):
 
     def __contains__(self, key):
         key = unravel_key(key)
+        if not self.include_nested and not isinstance(key, str):
+            # keys(include_nested=False) has no nested key, as in TensorDict
+            return False
         td = self.tensordict
         prefix = td._prefix
         if isinstance(key, str):
@@ -257,8 +259,6 @@ class _StoreTDKeysView(_TensorDictKeysView):
         found = full_key in all_keys or any(
             k.startswith(prefix_check) for k in all_keys
         )
-        if found and not isinstance(key, str) and not self.include_nested:
-            _warn_nested_key_in_flat_keys(key, td)
         return found
 
     def __len__(self):

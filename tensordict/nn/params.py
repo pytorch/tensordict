@@ -1036,7 +1036,6 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         inplace: bool = False,
         *,
         non_blocking: bool = False,
-        **kwargs: Any,
     ) -> TensorDictBase: ...
 
     # Override: the base runs with _param_td unlocked, so that a lock=True

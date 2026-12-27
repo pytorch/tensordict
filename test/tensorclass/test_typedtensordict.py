@@ -3022,14 +3022,14 @@ class TestBackends:
 
     @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
     def test_rename_key_locked_h5_source(self, tmp_path):
-        # a locked file renames, with a FutureWarning, as the file does
+        # a locked file raises, as the file does (#2349)
         td = _h5_source(tmp_path)
         td.lock_()
         state = _BackendState.from_tensordict(td, check=False)
-        with pytest.warns(FutureWarning, match="renames keys of a locked"):
-            assert state.rename_key_("a", "z") is state
-        assert "z" in td.keys()
-        assert "a" not in td.keys()
+        with pytest.raises(RuntimeError, match="locked"):
+            state.rename_key_("a", "z")
+        assert "a" in td.keys()
+        assert "z" not in td.keys()
         dense = _BackendState.from_tensordict(_dense_source().lock_())
         with pytest.raises(RuntimeError, match="locked"):
             dense.rename_key_("a", "z")

@@ -6563,9 +6563,9 @@ class TestTensorClass:
         assert set(td_sel.keys()) == {"a"}
 
     def test_set__unexisting_nested(self):
-        # #3391: set_ creates the missing entry of a nested key and warns until
-        # TensorDict 0.17 raises, as it does on a TensorDict. A locked
-        # tensorclass raises now, and a missing leaf always did.
+        # #3391: set_ raises the KeyError for the missing entry of a nested
+        # key since TensorDict 0.17, as it does on a TensorDict, locked or
+        # not, and as for a missing leaf.
         class Foo(TensorClass):
             a: torch.Tensor
             n: TensorDict
@@ -6578,11 +6578,9 @@ class TestTensorClass:
             )
 
         foo = make()
-        with pytest.warns(FutureWarning, match="parent entry is missing") as record:
+        with pytest.raises(KeyError, match='key "x" not found'):
             foo.set_(("x", "y"), torch.ones(3))
-        assert len(record) == 1
-        assert record[0].filename == __file__
-        assert (foo.to_tensordict()["x", "y"] == 1).all()
+        assert "x" not in foo.to_tensordict().keys()
         with pytest.raises(KeyError, match='key "x" not found'):
             foo.set_(("n", "x"), torch.ones(3))
         foo = make().lock_()
