@@ -6,6 +6,7 @@ import argparse
 import enum
 import itertools
 import json
+import math
 import operator
 import os
 import pickle
@@ -927,6 +928,113 @@ class TestH5Serialization:
             assert h5td["s"] == b"dog"
             assert h5td.to_tensordict()["s"] == b"dog"
         h5td.close()
+
+    @pytest.mark.parametrize("batch_size", [[], [3]])
+    def test_h5_scalar_non_tensor_reads_as_python_value(self, tmp_path, batch_size):
+        # #4246: scalar numbers and bools stored as opaque datasets read back as
+        # Python values, matching from_zarr, load_memmap, and NonTensorStack
+        td = TensorDict(batch_size=batch_size)
+        td.set_non_tensor("i", 7)
+        td.set_non_tensor("f", 1.5)
+        td.set_non_tensor(("nested", "b"), True)
+        td.set_non_tensor("bf", False)
+        td.set_non_tensor("c", 1 + 2j)
+        td.set_non_tensor("neg0", -0.0)
+        td.set_non_tensor("nan", float("nan"))
+        td.set_non_tensor("inf", float("inf"))
+        td.set_non_tensor("imin", -(2**63))
+        td.set_non_tensor("imax", 2**63 - 1)
+        td.set_non_tensor("umax", 2**64 - 1)
+        td.set_non_tensor("cnan", complex(float("nan"), 1.0))
+        td.set_non_tensor("i32", np.int32(3))
+        td.set_non_tensor("f32", np.float32(1.5))
+        td.set_non_tensor("by", b"abc")
+        td.set_non_tensor("by_nul", b"abc\x00")
+        td.set_non_tensor("arr", np.array([1, 2]))
+        if batch_size:
+            td.set("s_int", NonTensorStack(1, 2, 3))
+            td.set("s_float", NonTensorStack(1.0, 2.5, 3.0))
+            td.set("s_bool", NonTensorStack(True, False, True))
+
+        path = tmp_path / "scalars.h5"
+        written = td.to_h5(path)
+        readers = [
+            written,
+            TensorDict.from_h5(path),
+            PersistentTensorDict(filename=path, mode="r"),
+            PersistentTensorDict.from_h5(path),
+            written.to_tensordict(),
+            written.memmap(),
+            written.clone(newfile=tmp_path / "clone.h5"),
+        ]
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                for out in readers:
+                    i = out.get_non_tensor("i")
+                    f = out.get_non_tensor("f")
+                    b_true = out.get_non_tensor(("nested", "b"))
+                    b_false = out.get_non_tensor("bf")
+                    c = out.get_non_tensor("c")
+                    neg0 = out.get_non_tensor("neg0")
+                    nan = out.get_non_tensor("nan")
+                    inf = out.get_non_tensor("inf")
+                    imin = out.get_non_tensor("imin")
+                    imax = out.get_non_tensor("imax")
+                    umax = out.get_non_tensor("umax")
+                    cnan = out.get_non_tensor("cnan")
+                    i32 = out.get_non_tensor("i32")
+                    f32 = out.get_non_tensor("f32")
+                    by = out.get_non_tensor("by")
+                    by_nul = out.get_non_tensor("by_nul")
+                    arr = out.get_non_tensor("arr")
+
+                    assert type(i) is int and i == 7
+                    assert isinstance(i, int)
+                    assert json.dumps(i) == "7"
+                    assert type(f) is float and f == 1.5
+                    assert type(b_true) is bool and b_true is True
+                    assert type(b_false) is bool and b_false is False
+                    assert type(c) is complex and c == 1 + 2j
+                    assert type(neg0) is float and math.copysign(1.0, neg0) == -1.0
+                    assert type(nan) is float and math.isnan(nan)
+                    assert type(inf) is float and math.isinf(inf) and inf > 0
+                    assert type(imin) is int and imin == -(2**63)
+                    assert type(imax) is int and imax == 2**63 - 1
+                    assert type(umax) is int and umax == 2**64 - 1
+                    assert type(cnan) is complex and math.isnan(cnan.real)
+                    assert cnan.imag == 1.0
+                    assert type(i32) is int and i32 == 3
+                    assert type(f32) is float and f32 == 1.5
+                    assert type(by) is np.bytes_ and by == b"abc"
+                    assert type(by_nul) is bytes and by_nul == b"abc\x00"
+                    assert type(arr) is np.ndarray
+                    assert np.array_equal(arr, np.array([1, 2]))
+                    if batch_size:
+                        assert [type(v) for v in out["s_int"].tolist()] == [int] * 3
+                        assert [type(v) for v in out["s_float"].tolist()] == [float] * 3
+                        assert [type(v) for v in out["s_bool"].tolist()] == [bool] * 3
+        finally:
+            for out in readers:
+                if isinstance(out, PersistentTensorDict):
+                    out.close()
+
+        with PersistentTensorDict(filename=path, mode="r+") as rw:
+            rw.set_("i", NonTensorData(9, batch_size=rw.batch_size))
+            rw.set_(("nested", "b"), NonTensorData(False, batch_size=rw.batch_size))
+            updated_i = rw.get_non_tensor("i")
+            updated_b = rw.get_non_tensor(("nested", "b"))
+            assert type(updated_i) is int and updated_i == 9
+            assert type(updated_b) is bool and updated_b is False
+
+        # external enum scalar datasets are not opaque and keep their NumPy dtype
+        enum_path = tmp_path / "enum.h5"
+        with h5py.File(enum_path, "w") as f:
+            enum_dtype = h5py.enum_dtype({"A": 0, "B": 1}, basetype=np.int8)
+            f.create_dataset("e", data=np.int8(1), dtype=enum_dtype)
+        with PersistentTensorDict.from_h5(enum_path) as h5td:
+            val = h5td.get_non_tensor("e")
+            assert type(val) is np.int8 and val == 1
 
     def test_h5_nontensor_stack(self, tmp_path):
         # one value per row is written as a dataset of the stack's shape and

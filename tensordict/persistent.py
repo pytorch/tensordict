@@ -601,6 +601,11 @@ class _H5Backend(_PersistentBackend):
         ):
             # as bytes: a pickle of an np.bytes_ drops these characters again
             return value.ljust(node.attrs[_H5_LENGTHS_ATTR], b"\0")
+        if isinstance(value, (np.number, np.bool_)):
+            import h5py
+
+            if h5py.check_opaque_dtype(node.dtype):
+                return value.item()
         return value
 
     @staticmethod
