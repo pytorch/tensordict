@@ -152,12 +152,10 @@ fields: it returns ``False`` for a field that is set, and raises a
   True
 
 Assigning a name that is not a field, as an attribute or with ``set()``,
-raises ``AttributeError``. ``set_non_tensor()``, ``setdefault()``,
-``create_nested()``, ``rename_key_()``, ``update()`` with a ``TensorDict``
-or another tensorclass, and an indexed assignment of a ``TensorDict``
-(``data[idx] = td``) still store such a key, and warn with a
-``DeprecationWarning``. Storing such a key with them is deprecated and will be
-removed in TensorDict 0.17: they will then raise ``AttributeError`` too.
+raises ``AttributeError``. Since TensorDict 0.17, so do ``set_non_tensor()``,
+``setdefault()``, ``create_nested()``, ``rename_key_()``, ``update()`` with a
+``TensorDict`` or another tensorclass, and an indexed assignment of a
+``TensorDict`` (``data[idx] = td``).
 
 To test whether an object is a tensordict or a tensorclass, use
 :func:`~tensordict.is_tensor_collection`. ``to_tensordict()`` returns a copy
@@ -216,29 +214,33 @@ either:
 Field defaults
 ~~~~~~~~~~~~~~
 
-A field can have a default, as in a dataclass. A tensor default, such as
-``step: torch.Tensor = torch.tensor(0)``, is one tensor that every instance
-shares, and the class too: an in-place change on one instance, such as
-``obj.step.add_(1)``, changes the others and the default. The same holds for
-a ``TensorDict`` or tensorclass default. Python 3.11 and later refuse most of
-these, as they refuse a ``list`` default (a ``TensorDict``, a tensorclass that
-is not frozen), but accept a frozen tensorclass or a ``TensorDictParams``
-default; Python 3.10 accepts them all. Creating a class
-with such a default emits a ``FutureWarning`` for each such field. Starting
-with TensorDict 0.17, the default will change to giving each instance its own
-copy (a clone) of the default. To get a copy for each instance now, use a
-default factory:
+A field can have a default, as in a dataclass. Since TensorDict 0.17, each
+instance gets its own copy of a tensor default (a clone, or a new parameter for
+an ``nn.Parameter``), so an in-place change on one instance leaves the others
+as they are:
 
-  >>> import dataclasses
   >>> class State(TensorClass):
-  ...     step: torch.Tensor = dataclasses.field(
-  ...         default_factory=lambda: torch.tensor(0)
-  ...     )
+  ...     step: torch.Tensor = torch.tensor(0)
   >>> a, b = State(), State()
   >>> a.step.add_(1)
   tensor(1)
   >>> b.step
   tensor(0)
+
+The same holds for a ``TensorDict`` or tensorclass default, but Python 3.11
+and later refuse most of these, as they refuse a ``list`` default. Use a
+default factory for them, and for a default to compute for each instance:
+
+  >>> import dataclasses
+  >>> from tensordict import TensorDict
+  >>> class Buffer(TensorClass):
+  ...     data: TensorDict = dataclasses.field(default_factory=TensorDict)
+  ...     noise: torch.Tensor = dataclasses.field(
+  ...         default_factory=lambda: torch.randn(3)
+  ...     )
+  >>> a, b = Buffer(), Buffer()
+  >>> a.data is b.data, torch.equal(a.noise, b.noise)
+  (False, False)
 
 .. _tensorclass-post-init:
 
@@ -340,29 +342,21 @@ the subclass sets the option too:
     ...
   TypeError: Config.__init__() takes 1 positional arguments but 2 were given
 
-The other options are ignored, and the class warns about each when it is
-defined: ``init=False`` and ``kw_only=True`` on a field (``__init__`` still
-takes the field, by name or in order), and ``compare=False`` (``==`` compares
-the fields elementwise and returns a tensorclass).
+Two options are ignored, and the class warns about each when it is defined:
+``init=False`` (``__init__`` still takes the field, by name), and
+``compare=False`` (``==`` compares the fields elementwise and returns a
+tensorclass).
 
-Positional arguments go to the fields in the order they are declared, as in
-earlier releases, whereas the signature of ``__init__``, which :func:`help`
-and IDEs show, leaves out the ``init=False`` and keyword-only fields, as in a
-dataclass. A call that the field order makes raise and that the signature
-allows follows the signature. A call that the signature maps differently
-emits a ``FutureWarning``: starting with TensorDict 0.17, the default will
-change to positional arguments that follow the signature. Pass those fields by
-keyword to get the same result in every release:
+Since TensorDict 0.17, positional arguments follow the signature of
+``__init__``, as in a dataclass. It leaves out the ``init=False`` and
+keyword-only fields:
 
   >>> class Sample(TensorClass):
   ...     label: torch.Tensor = dataclasses.field(default=None, kw_only=True)
   ...     x: torch.Tensor = None
-  >>> Sample(torch.ones(2), label=torch.zeros(2), batch_size=[2]).x
-  tensor([1., 1.])
-  >>> Sample(torch.ones(2), batch_size=[2]).label  # FutureWarning
-  tensor([1., 1.])
-  >>> Sample(x=torch.ones(2), batch_size=[2]).label is None
-  True
+  >>> sample = Sample(torch.ones(2), batch_size=[2])
+  >>> sample.x, sample.label
+  (tensor([1., 1.]), None)
 
 A :class:`dataclasses.InitVar` is an argument of the generated ``__init__``
 that is not a field: ``__init__`` passes it to ``__post_init__``, as in a
@@ -387,9 +381,8 @@ run again with the defaults:
 This holds for a class whose ``__post_init__`` cannot be called without its
 InitVars. If ``__post_init__`` gives them defaults of its own, it gets the
 InitVars only when they are given, and the other calls pass none. Without
-``__post_init__``, the InitVars are taken by name and dropped. In both
-cases, positional arguments go to the fields in order, as above, and warn
-where the signature, which takes the InitVars, maps them differently. A class
+``__post_init__``, the InitVars are taken and dropped. In both cases,
+positional arguments follow the signature, which takes the InitVars. A class
 whose ``__post_init__`` does not take its InitVars does not accept them as
 arguments.
 
@@ -778,11 +771,8 @@ Without ``autocast`` or ``nocast``, ``from_dataclass(X(a=0, ...))`` casts
 ``a`` to a 0-d tensor and emits the ``FutureWarning`` of ``nocast`` above.
 
 It accepts the flags of a tensorclass (``autocast``, ``nocast``, ``frozen``,
-``tensor_only``, ``shadow``). When it applies them (not with ``dest_cls``,
-and not to a type that is already a tensorclass), ``autocast`` with
-``nocast``, or ``tensor_only`` with either of them on a type, emits a
-``FutureWarning``. Starting with TensorDict 0.17, the default will change to
-raising the ``TypeError`` of the decorator.
+``tensor_only``, ``shadow``), and raises the ``TypeError`` of the decorator if
+two of ``autocast``, ``nocast``, and ``tensor_only`` are combined.
 
 Saving and loading
 ------------------
