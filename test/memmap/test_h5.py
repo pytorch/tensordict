@@ -37,7 +37,13 @@ from tensordict import (
 )
 from tensordict._td import _SubTensorDict
 from tensordict.base import _is_leaf_nontensor, is_tensor_collection
-from tensordict.nn import TensorDictParams
+from tensordict.nn import (
+    ProbabilisticTensorDictModule,
+    ProbabilisticTensorDictSequential,
+    TensorDictModule,
+    TensorDictParams,
+    TensorDictSequential,
+)
 from tensordict.utils import is_non_tensor
 from torch import multiprocessing as mp
 from torch.autograd import forward_ad
@@ -7018,6 +7024,30 @@ def test_nontensor_from_tensordict_keeps_entry_on_disk(tmp_path):
     assert (result.data == td["data"]).all()
     assert result.batch_size == td.batch_size
     assert (file["data"] == td["data"]).all()
+
+
+@pytest.mark.parametrize("inplace", [False, "empty"])
+@pytest.mark.parametrize("probabilistic", [False, True])
+def test_sequence_keeps_outputs_out_of_file(tmp_path, inplace, probabilistic):
+    path = tmp_path / "input.h5"
+    source = TensorDict(x=torch.ones(2), batch_size=[2])
+    module = TensorDictModule(lambda x: x + 1, ["x"], [("next", "loc")])
+    if probabilistic:
+        sample = ProbabilisticTensorDictModule(
+            in_keys={"param": ("next", "loc")}, out_keys=["sample"]
+        )
+        seq = ProbabilisticTensorDictSequential(module, sample, inplace=inplace)
+    else:
+        seq = TensorDictSequential(module, inplace=inplace)
+    file = PersistentTensorDict.from_dict(source, filename=path)
+    try:
+        result = seq(file)
+        torch.testing.assert_close(result["next", "loc"], source["x"] + 1)
+        if probabilistic:
+            torch.testing.assert_close(result["sample"], source["x"] + 1)
+        assert set(file.keys()) == {"x"}
+    finally:
+        file.close()
 
 
 if __name__ == "__main__":

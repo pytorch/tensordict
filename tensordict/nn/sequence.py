@@ -36,6 +36,14 @@ else:
 __all__ = ["TensorDictSequential"]
 
 
+def _copy_for_execution(td: TensorDictBase) -> TensorDictBase:
+    # A shallow copy of a file or store still writes to the same storage.
+    # Modules can add intermediate keys beyond the selected outputs.
+    if td._copy_shares_storage:
+        return td.to_tensordict()
+    return td.copy()
+
+
 class TensorDictSequential(TensorDictModule):
     """Runs TensorDictModules one after the other on the same tensordict.
 
@@ -604,7 +612,7 @@ class TensorDictSequential(TensorDictModule):
             or self.inplace == "empty"
         ):
             # With inplace=False or "empty", the modules must not write into the input.
-            tensordict_exec = tensordict.copy()
+            tensordict_exec = _copy_for_execution(tensordict)
         else:
             tensordict_exec = tensordict
         if tensordict_out is None:

@@ -35,7 +35,7 @@ from tensordict.nn.distributions.truncated_normal import (
     TruncatedNormal,
     TruncatedStandardNormal,
 )
-from tensordict.nn.sequence import TensorDictSequential
+from tensordict.nn.sequence import _copy_for_execution, TensorDictSequential
 from tensordict.nn.utils import (
     _composite_lp_aggregate,
     _set_skip_existing_None,
@@ -2344,7 +2344,7 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
             or self.inplace == "empty"
         ):
             # With inplace=False or "empty", the modules must not write into the input.
-            tensordict_exec = tensordict.copy()
+            tensordict_exec = _copy_for_execution(tensordict)
         else:
             tensordict_exec = tensordict
         if self.return_composite:
