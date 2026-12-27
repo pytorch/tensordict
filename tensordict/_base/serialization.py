@@ -87,7 +87,6 @@ from torch._utils import _get_available_device_type, _get_device_module
 
 if TYPE_CHECKING:
     from tensordict.base import TensorDictBase
-    from tensordict.tensorclass import NonTensorStack
 
 
 def _is_saved_tensorclass(prefix: Path) -> bool:
@@ -483,7 +482,7 @@ def _check_flat_state_dict_keys(td, prefix: str) -> None:
 
 def _build_non_tensor_stack(
     values: list, ndim: int, device: torch.device | None
-) -> NonTensorStack:
+) -> TensorDictBase:
     """The ``NonTensorStack`` with ``ndim`` batch dims whose ``tolist()`` is ``values``."""
     from tensordict.tensorclass import NonTensorData, NonTensorStack
 
