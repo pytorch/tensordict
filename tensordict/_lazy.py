@@ -1082,8 +1082,29 @@ def _is_plain_tensor(tensor) -> bool:
     )
 
 
-def _reorders_members(sources, dests) -> bool:
-    """Whether a source of ``sources`` is a member of ``dests`` at another position."""
+def _reorders_members(sources, dests, *, traced_by_is: bool = False) -> bool:
+    """Whether a source of ``sources`` is a member of ``dests`` at another position.
+
+    With ``traced_by_is``, code that Dynamo compiles compares each pair with
+    ``is``: id() would guard on the identity of each member, and compile again
+    for each new stack, while Dynamo guards only the aliases that ``is``
+    finds. Its trace grows with the square of the number of members. There,
+    the answer is only whether a member that is written from another one is
+    read at another position: a source that repeats members without that,
+    such as ``td[[0, 0, 2]]``, is written as it comes.
+    """
+    if traced_by_is and is_dynamo_compiling():
+        # Any other position counts, before or after: update_ does not write
+        # the members in their order, as those on the update_ route come first
+        # and the finishes of #4198 last. Loops, not generators: Dynamo traces
+        # them about twice as fast. A source that is dest sits at another
+        # position, as the source at the position of dest is not dest.
+        for source, dest in zip(sources, dests):
+            if source is not dest:
+                for other in sources:
+                    if other is dest:
+                        return True
+        return False
     if len(sources) == len(dests) and all(map(operator.is_, sources, dests)):
         return False
     members = set(map(id, dests))
@@ -5996,6 +6017,7 @@ class LazyStackedTensorDict(TensorDictBase):
         non_blocking: bool,
         keys_to_update: list[tuple[str, ...]] | None,
     ) -> Self:
+        unwrapped = False
         if not is_tensor_collection(input_dict_or_td):
             input_dict_or_td = TensorDict.from_dict(
                 input_dict_or_td, batch_dims=self.batch_dims
@@ -6007,16 +6029,13 @@ class LazyStackedTensorDict(TensorDictBase):
             and getattr(type(input_dict_or_td), "_is_tensorclass", False)
         ):
             # a read of a lazy stack of tensorclasses holds the members in its
-            # tensordict: write it as update_ on the tensorclass does (#3822).
-            # Code that Dynamo compiles is left as is: the check of the
-            # members would guard on their identity.
+            # tensordict: write it as update_ on the tensorclass does (#3822)
             inner = input_dict_or_td._tensordict
-            if (
-                isinstance(inner, LazyStackedTensorDict)
-                and not is_dynamo_compiling()
-                and _reorders_members(inner.tensordicts, self.tensordicts)
+            if isinstance(inner, LazyStackedTensorDict) and _reorders_members(
+                inner.tensordicts, self.tensordicts, traced_by_is=True
             ):
                 input_dict_or_td = inner
+                unwrapped = True
         keys = keys_to_update
         if _td_base._PACKED is not None and keys is not None and len(keys) > 1:
             # only the keys that the members write: see _narrow_update_keys
@@ -6026,9 +6045,12 @@ class LazyStackedTensorDict(TensorDictBase):
             _td_base._PACKED._check_write(
                 self, input_dict_or_td, keys_to_update=keys, broadcasts=True
             )
-        reorders = isinstance(
-            input_dict_or_td, LazyStackedTensorDict
-        ) and _reorders_members(input_dict_or_td.tensordicts, self.tensordicts)
+        # an unwrapped source reorders the members: the id() check of them
+        # would guard on each member in compiled code
+        reorders = unwrapped or (
+            isinstance(input_dict_or_td, LazyStackedTensorDict)
+            and _reorders_members(input_dict_or_td.tensordicts, self.tensordicts)
+        )
         pieces = self._update_pieces(input_dict_or_td)
         stacked = None
         if reorders and is_compiling():

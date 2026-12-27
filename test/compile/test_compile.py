@@ -1290,6 +1290,114 @@ def test_compiled_lazy_stack_write_read_of_itself(write, stack_dim, backend):
     assert (result.to_tensordict() == expected.to_tensordict()).all()
 
 
+@pytest.mark.parametrize("fullgraph", [True, False])
+def test_compiled_tensorclass_copy_of_itself_reordered(fullgraph):
+    # #3822: a compiled copy_ into a lazy stack of tensorclasses from a read
+    # of the same stack in another order read members it had overwritten
+    @tensorclass
+    class Data:
+        a: torch.Tensor
+
+    def make(offset=0.0):
+        return lazy_stack(
+            [Data(a=torch.full((2,), i + offset), batch_size=[]) for i in range(3)]
+        )
+
+    def copy_into(data, source):
+        data.copy_(source)
+
+    torch._dynamo.reset()
+    data = make()
+    torch.compile(copy_into, fullgraph=fullgraph, backend="eager")(
+        data, data[[2, 1, 0]]
+    )
+    assert data.a[:, 0].tolist() == [2.0, 1.0, 0.0]
+
+    # a copy from another stack compiles once, not once per stack
+    torch._dynamo.reset()
+    counter = CompileCounterWithBackend("eager")
+    compiled = torch.compile(copy_into, fullgraph=fullgraph, backend=counter)
+    for _ in range(4):
+        data = make()
+        for _ in range(2):
+            compiled(data, make(10.0))
+        assert data.a[:, 0].tolist() == [10.0, 11.0, 12.0]
+    assert counter.frame_count == 1
+
+
+@pytest.mark.parametrize("source", ["repeat", "shift", "reverse"])
+def test_compiled_tensorclass_copy_of_itself_new_stacks(source):
+    # #3822: a compiled copy_ into new lazy stacks of tensorclasses from their
+    # own members at other positions compiles once, and writes the right rows
+    @tensorclass
+    class Data:
+        a: torch.Tensor
+
+    def member(value):
+        return Data(a=torch.full((2,), value), batch_size=[])
+
+    def read(data):
+        if source == "repeat":
+            return data[[1, 1, 2, 3]]
+        if source == "shift":
+            return lazy_stack([data[1], data[2], data[3], member(9.0)])
+        return data[[3, 2, 1, 0]]
+
+    def copy_into(data, source):
+        data.copy_(source)
+
+    expected = {"repeat": [1, 1, 2, 3], "shift": [1, 2, 3, 9], "reverse": [3, 2, 1, 0]}
+    torch._dynamo.reset()
+    counter = CompileCounterWithBackend("eager")
+    compiled = torch.compile(copy_into, fullgraph=True, backend=counter)
+    for _ in range(10):
+        data = lazy_stack([member(float(i)) for i in range(4)])
+        compiled(data, read(data))
+        assert data.a[:, 0].tolist() == expected[source]
+    assert counter.frame_count == 1
+
+
+@pytest.mark.parametrize(
+    "index",
+    [[0, 0, 2, 3], [1, 2, 3, 3], [1, 0, 2, 3], "routes"],
+    ids=["0023", "1233", "1023", "routes"],
+)
+def test_compiled_tensorclass_copy_of_itself_rows(index):
+    # #3822: a compiled copy_ into a lazy stack of tensorclasses from its own
+    # members writes the rows of eager code, also when a member takes the
+    # update_ route, which writes it before the others
+    @tensorclass
+    class Data:
+        a: torch.Tensor
+
+    def make():
+        members = [Data(a=torch.full((2,), float(i)), batch_size=[]) for i in range(4)]
+        if index == "routes":
+            params = TensorDictParams(
+                TensorDict(a=torch.full((2,), 2.0)), no_convert=True
+            )
+            members[2] = Data._from_tensordict(params)
+        return lazy_stack(members)
+
+    def read(data):
+        if index == "routes":
+            other = Data(a=torch.full((2,), 9.0), batch_size=[])
+            return lazy_stack([data[2], data[1], other, data[3]])
+        return data[index]
+
+    def copy_into(data, source):
+        data.copy_(source)
+
+    expected = make()
+    with torch.no_grad():
+        copy_into(expected, read(expected))
+    torch._dynamo.reset()
+    data = make()
+    with torch.no_grad():
+        torch.compile(copy_into, fullgraph=True, backend="eager")(data, read(data))
+    assert data.a[:, 0].tolist() == expected.a[:, 0].tolist()
+
+
 class _RowTyped(TypedTensorDict):
     a: torch.Tensor
 
