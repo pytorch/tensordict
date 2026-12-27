@@ -2769,6 +2769,109 @@ class TestGeneric:
             assert len(result["ls"].tensordicts) == 3
             result.apply(lambda x: x + 1)
 
+    @pytest.mark.parametrize("kind", ["dense", "dense_inplace", "lazy", "tensorclass"])
+    @pytest.mark.parametrize("op", ["clear_device_", "auto_device_", "clear_to", "to"])
+    def test_consolidated_device_serialized(self, kind, op):
+        # #3860: clear_device_, auto_device_ and to(device) left the device in
+        # the metadata of consolidate() as it was, so pickle and torch.save
+        # gave back the old device
+        if kind == "lazy":
+            td = LazyStackedTensorDict(
+                *[
+                    TensorDict(
+                        a=torch.zeros(3),
+                        b={"c": torch.zeros(3, 4)},
+                        d="a string",
+                        batch_size=[3],
+                        device="cpu",
+                    )
+                    for _ in range(2)
+                ],
+                stack_dim=0,
+            )
+        elif kind == "tensorclass":
+            td = _LazyStackPoint(x=torch.zeros(2, 3), batch_size=[2], device="cpu")
+        else:
+            td = TensorDict(
+                a=torch.zeros(2, 3),
+                b={"c": torch.zeros(2, 3, 4)},
+                d="a string",
+                batch_size=[2],
+                device="cpu",
+            )
+        td = td.consolidate(inplace=kind == "dense_inplace")
+        if op == "clear_device_":
+            td.clear_device_()
+        elif op == "auto_device_":
+            td.clear_device_().auto_device_()
+        elif op == "clear_to":
+            td = td.clear_device_().to("cpu")
+        else:
+            td = td.to("meta")
+        buffer = io.BytesIO()
+        torch.save(td, buffer)
+        buffer.seek(0)
+        for result in (
+            pickle.loads(pickle.dumps(td)),
+            torch.load(buffer, weights_only=False),
+        ):
+            assert type(result) is type(td)
+            assert result.device == td.device
+            if kind != "tensorclass":
+                assert result["b"].device == td["b"].device
+                assert result.get("d").device == td.get("d").device
+
+    @pytest.mark.parametrize("order", ["consolidate_to", "to_consolidate"])
+    def test_consolidated_device_from_storage(self, order):
+        # #3860: torch.load(map_location=...) rebuilds a consolidated
+        # tensordict over a storage of another device. Its device comes from
+        # the storage, not from the metadata. meta stands for an accelerator.
+        src = TensorDict(
+            a=torch.zeros(3), b={"c": torch.zeros(3)}, d="a string", batch_size=[3]
+        ).to("cpu")
+        if order == "consolidate_to":
+            src = src.consolidate()
+            moved = src.to("meta")
+            moved._consolidated["storage"] = src._consolidated["storage"]
+        else:
+            moved = src.to("meta").consolidate()
+            moved._consolidated["storage"] = torch.zeros(
+                moved._consolidated["storage"].shape, dtype=torch.uint8
+            )
+        buffer = io.BytesIO()
+        torch.save(moved, buffer)
+        buffer.seek(0)
+        result = torch.load(buffer, weights_only=False)
+        assert result.device == torch.device("cpu")
+        assert result["a"].device == torch.device("cpu")
+        assert result["b"].device == torch.device("cpu")
+        assert result.get("d").device == torch.device("cpu")
+        assert result.to("meta")["a"].device == torch.device("meta")
+
+    @pytest.mark.parametrize("where", ["root", "sub"])
+    def test_consolidated_device_non_tensor_elsewhere(self, where):
+        # #3860: a non-tensor entry of a tensordict with no device may sit on
+        # another device than the storage, which does not hold its data: a
+        # rebuild keeps its device. meta stands for an accelerator.
+        td = TensorDict(a=torch.zeros(2), batch_size=[2])
+        if where == "root":
+            td["s"] = NonTensorData("x", batch_size=[2], device="meta")
+            key = "s"
+        else:
+            td["sub"] = TensorDict(s=NonTensorData("x"), batch_size=[2], device="meta")
+            key = ("sub", "s")
+        td = td.consolidate()
+        assert td.get(key).device == torch.device("meta")
+        buffer = io.BytesIO()
+        torch.save(td, buffer)
+        buffer.seek(0)
+        for result in (
+            pickle.loads(pickle.dumps(td)),
+            torch.load(buffer, weights_only=False),
+        ):
+            assert result.get(key).device == torch.device("meta")
+            assert result["a"].device == torch.device("cpu")
+
     def test_consolidated_nested_batch_size_consolidate_again(self):
         td = TensorDict(
             a=torch.zeros(2, 3), b={"c": torch.ones(2, 3, 4)}, batch_size=[2]

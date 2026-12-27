@@ -45,6 +45,35 @@ def _rebuild_tensordict_files_consolidated(
     metadata,
     storage,
 ):
+    # The leaves are views of the storage, which consolidate() and to(device)
+    # put on the device recorded for the tensordict (for a lazy stack, for its
+    # members). A storage on another device, from torch.load(map_location=...)
+    # or a receive into another device, holds the leaves there: each recorded
+    # device equal to that one becomes the storage's. Other devices, such as
+    # that of a non-tensor entry of a tensordict with no device, stay.
+    def top_devices(metadata):
+        cls_metadata = metadata["cls_metadata"]
+        if "device" in cls_metadata:
+            return {cls_metadata["device"]}
+        # a lazy stack records no device: its members do
+        return set().union(
+            *(
+                top_devices(value)
+                for key, value in metadata.items()
+                if key not in ("cls_metadata", "non_tensors", "leaves")
+                and isinstance(value, dict)
+            )
+        )
+
+    remap = {}
+    devices = top_devices(metadata)
+    if len(devices) == 1 and (old_device := devices.pop()) is not None:
+        parsed = torch.device(old_device)
+        if parsed.type != storage.device.type or (
+            parsed.index is not None and parsed.index != storage.device.index
+        ):
+            remap[old_device] = str(storage.device)
+
     def from_metadata(metadata=metadata, prefix=None, parent=None):
         consolidated = {"storage": storage, "metadata": metadata}
         if parent is not None:
@@ -56,12 +85,17 @@ def _rebuild_tensordict_files_consolidated(
         cls = metadata.pop("cls")
         cls_metadata = dict(metadata.pop("cls_metadata"))
         is_locked = cls_metadata.pop("is_locked", False)
+        if "device" in cls_metadata:
+            device = cls_metadata["device"]
+            cls_metadata["device"] = remap.get(device, device)
 
         d = {
             key: NonTensorData(
                 data,
                 batch_size=batch_size,
-                device=torch.device(device) if device is not None else None,
+                device=torch.device(remap.get(device, device))
+                if device is not None
+                else None,
             )
             for (key, (data, batch_size, device)) in non_tensor.items()
         }
