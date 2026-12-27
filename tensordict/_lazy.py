@@ -38,6 +38,7 @@ from typing import (
 )
 
 import numpy as np
+import tensordict.base as _td_base
 import torch
 from tensordict._archive import _td_method
 from tensordict._deprecation import warn_deprecated
@@ -58,6 +59,7 @@ from tensordict._indexing import (
 )
 from tensordict._td import (
     _nested_copies,
+    _NO_PACKED_MEMBERS,
     _SubTensorDict,
     _TensorDictKeysView,
     TensorDict,
@@ -74,16 +76,20 @@ from tensordict.base import (
     _default_is_leaf,
     _empty_misfit,
     _has_lazy_stack,
+    _has_packed,
     _is_leaf_nontensor,
     _is_leaf_written,
     _is_nested_td,
+    _is_packed,
     _is_tensor_collection,
     _keep,
     _KeyThroughLeafError,
+    _load_metadata,
     _NESTED_TENSORS_AS_LISTS,
     _NESTED_TENSORS_AS_LISTS_NONTENSOR,
     _NestedReadsCopies,
     _on_copies,
+    _packed_above,
     _READ_ONLY_CALL,
     _register_tensor_class,
     _rename_entries,
@@ -207,7 +213,9 @@ class _LazyStackedTensorDictKeysView(_TensorDictKeysView):
                 return data_type
             return self.tensordict.entry_class(key)
         except RuntimeError as err:
-            if not str(err).startswith(_STACK_ERROR):
+            # a stack in the first member does not read its Packed entries
+            packed = str(err) == _NO_PACKED_MEMBERS
+            if not packed and not str(err).startswith(_STACK_ERROR):
                 raise
             # Both read the class with get(), which cannot stack the leaves of
             # a lazy stack on the path of the key when their shapes differ.
@@ -222,7 +230,7 @@ class _LazyStackedTensorDictKeysView(_TensorDictKeysView):
                     # the key goes through a leaf
                     raise
                 td = td._get_str(subkey, None)
-            if td is None or _is_tensor_collection(type(td)):
+            if td is None or not packed and _is_tensor_collection(type(td)):
                 # not a leaf
                 raise
             return type(td)
@@ -246,12 +254,20 @@ class _LazyStackedTensorDictKeysView(_TensorDictKeysView):
                 # class of the full key
                 for tensordict in self.tensordict.tensordicts:
                     sub = tensordict
-                    for key in item[:-1]:
-                        sub = sub._get_str(key, None)
+                    for i, key in enumerate(item[:-1]):
+                        try:
+                            sub = sub._get_str(key, None)
+                        except NotImplementedError:
+                            # a stack does not read the Packed entries of its
+                            # members, but lists their keys
+                            if item[i:] not in sub.keys(True, True, self.is_leaf):
+                                return False
+                            break
                         if not _is_tensor_collection(type(sub)) or is_non_tensor(sub):
                             return False
-                    if item[-1] not in sub.keys():
-                        return False
+                    else:
+                        if item[-1] not in sub.keys():
+                            return False
                 return self.is_leaf(self._entry_class(item))
             has_first_key = True
         else:
@@ -263,11 +279,15 @@ class _LazyStackedTensorDictKeysView(_TensorDictKeysView):
             return False
         # otherwise take the long way
         for tensordict in self.tensordict.tensordicts:
-            sub = tensordict._get_str(item[0], None)
+            try:
+                sub, subitem = tensordict._get_str(item[0], None), item[1:]
+            except NotImplementedError:
+                # a member that is a stack: see above
+                sub, subitem = tensordict, item
             # As in TensorDict, a nested key that goes through a tensor is absent
             if not _is_tensor_collection(type(sub)):
                 return False
-            if item[1:] not in sub.keys(self.include_nested, self.leaves_only):
+            if subitem not in sub.keys(self.include_nested, self.leaves_only):
                 return False
         return True
 
@@ -384,6 +404,9 @@ class _LazyStackedTensorDictKeysView(_TensorDictKeysView):
                 yield from self._iter_members(root, chain + (values,), values, full_key)
                 if not leaves_only or is_leaf(LazyStackedTensorDict):
                     yield key if prefix is None else full_key
+            elif _is_packed(type(td0)):
+                # the stack does not read it: the first member gives the keys
+                yield from self._iter_entry(key, td0, prefix)
             else:
                 value = _stack_chain(root, chain)._get_str(key, NO_DEFAULT)
                 yield from self._iter_entry(key, value, prefix)
@@ -843,6 +866,8 @@ def _collect_memory(data, memory: set, exporting: bool = False) -> None:
             _collect_memory(td, memory, exporting)
     elif is_tensorclass(data) and not is_non_tensor(data):
         _collect_memory(data._tensordict, memory, exporting)
+    elif _is_packed(type(data)):
+        _collect_memory(data.rows, memory, exporting)
     else:
         memory.add(id(data))
 
@@ -1117,6 +1142,9 @@ def _adds_entry(dest, source) -> bool:
             if s is not d
         )
     if type(source) is not TensorDict or type(dest) is not TensorDict:
+        if _is_packed(type(source)) and _is_packed(type(dest)):
+            # the rows of a Packed entry can lack a field
+            return _adds_entry(dest.rows, source.rows)
         return False
     for key, value in source._tensordict.items():
         old = dest._tensordict.get(key)
@@ -1166,12 +1194,48 @@ def _shares_new_entry(sources, dests) -> bool:
     )
 
 
+def _whole_rows(td, value, index) -> list[tuple[TensorDictBase, TensorDictBase]] | None:
+    """The ``(member, row)`` pairs of a write of ``value`` at ``index`` of the lazy stack ``td`` if it writes whole rows, else ``None``.
+
+    A member that is a lazy stack too gives the pairs of its own rows.
+    """
+    if not (isinstance(td, LazyStackedTensorDict) and is_tensor_collection(value)):
+        return None
+    items = index if type(index) is tuple else (index,)
+    # on torch 2.11, "if items" and "is Ellipsis" make constants of the bounds of a slice
+    if len(items) and type(items[-1]) is type(Ellipsis):
+        items = items[:-1]
+    if len(items) > len(td.batch_size) or not all(
+        [
+            type(item) is slice or type(item) is int and -size <= item < size
+            for item, size in zip(items, td.batch_size)
+        ]
+    ):
+        return None  # a write at another index can take another route, or raises
+    split, value = td._split_index(index), _unwrap(value)
+    pieces = []
+    if split.kind == _MEMBER:
+        pieces = [value]
+    elif isinstance(value, LazyStackedTensorDict) and value.stack_dim == split.dim:
+        pieces = value.tensordicts
+    if len(pieces) != len(split.parts):  # one row can be written into them all
+        return None
+    rows = []
+    for (i, part, _), piece in zip(split.parts, pieces):
+        member, piece = _unwrap(td.tensordicts[i]), _unwrap(piece)
+        below = _whole_rows(member, piece, () if part is None else part)
+        if below is None and part is not None:
+            return None
+        rows.extend([(member, piece)] if below is None else below)
+    return rows
+
+
 def _holds_plain_tensors(td) -> bool:
     """Whether Dynamo can clone the tensors of ``td`` and keep the types of all entries."""
     td = _unwrap(td)
     if isinstance(td, LazyStackedTensorDict):
         return all(_holds_plain_tensors(member) for member in td.tensordicts)
-    return type(td) is TensorDict and all(
+    return (type(td) is TensorDict or _is_packed(type(td))) and all(
         # the type of a Buffer is Tensor too
         not isinstance(value, torch.nn.Buffer)
         if type(value) is Tensor
@@ -1300,6 +1364,8 @@ def _copy_compiled(td, recurse, uncopied):
     if getattr(type(td), "_wrapped_attr", None) is not None:
         # a TypedTensorDict
         return type(td)._wrap_td(_copy_compiled(_unwrap(td), recurse, uncopied))
+    if _is_packed(type(td)):
+        return td._with_rows(_copy_compiled(td.rows, recurse, uncopied))
     uncopied.append(td)
     return td
 
@@ -1565,11 +1631,44 @@ def _find_written_tensors(
         _find_written_tensors(td._tensordict, f"{folder}_tensordict{os.sep}", *args)
     elif type(td)._wrapped_attr is not None:  # a TypedTensorDict
         _find_written_tensors(getattr(td, type(td)._wrapped_attr), folder, *args)
+    elif _is_packed(type(td)):
+        _find_written_tensors(td.rows, f"{folder}rows{os.sep}", *args)
+        tensors.append((folder, "counts", td._segments.counts))
     elif isinstance(td, LazyStackedTensorDict):
         for i, member in enumerate(td.tensordicts):
             _find_written_tensors(member, f"{folder}{i}{os.sep}", *args)
     elif isinstance(td, (_SubTensorDict, _CustomOpTensorDict)):  # a view
         _find_written_tensors(td._source, f"{folder}_source{os.sep}", *args)
+
+
+def _raise_if_loaded_from_dense(td, root: Path) -> None:
+    """Raises if a lazy stack in ``td`` took its Packed entries from a dense save in ``root``.
+
+    ``load_memmap_()`` would put a lazy stack in the place of that save: the
+    members can hold copies of the rows, which are mapped to no file elsewhere.
+    """
+    td = _unwrap(td)
+    if not _has_packed(td):
+        return
+    if isinstance(td, LazyStackedTensorDict):
+        folder, values = td._memmap_prefix, td.tensordicts
+        if (
+            folder is not None
+            and folder.is_relative_to(root)
+            and (folder / "meta.json").exists()
+            and _load_metadata(folder)["_type"] != str(type(td))
+        ):
+            raise RuntimeError(
+                f"The dense save in {str(folder)!r} is loaded, but a lazy stack can't be "
+                "memory-mapped to its files. Call unlock_() before load_memmap_()."
+            )
+    elif isinstance(td, TensorDict):
+        values = td._tensordict.values()
+    else:
+        return  # rows, which hold no lazy stack
+    for value in values:
+        if _is_tensor_collection(type(value)):
+            _raise_if_loaded_from_dense(value, root)
 
 
 class LazyStackedTensorDict(TensorDictBase):
@@ -1765,6 +1864,11 @@ class LazyStackedTensorDict(TensorDictBase):
             self._empty_stack_names = td0._maybe_names()
         else:
             td0 = tensordicts[0]
+            # a lazy stack cannot hold a Packed entry as a member: see _NO_PACKED_MEMBERS
+            if _td_base._PACKED is not None and _td_base._PACKED in set(
+                map(type, tensordicts)
+            ):
+                raise NotImplementedError(_NO_PACKED_MEMBERS)
             device = td0.device
             if names is not None:
                 warnings.warn(
@@ -2584,6 +2688,9 @@ class LazyStackedTensorDict(TensorDictBase):
                 "permitted if all members of the stack have this key in "
                 "their register."
             ) from e
+        if inplace and _td_base._PACKED is not None:
+            # before a member is written
+            _td_base._check_packed_write(self, {key: value})
         assign_list = isinstance(value, list) and list_to_stack()
         if not validated:
             if assign_list:
@@ -2640,6 +2747,10 @@ class LazyStackedTensorDict(TensorDictBase):
                 validated=validated,
                 non_blocking=non_blocking,
             )
+        if "rows" in key and _packed_above(self, key):
+            raise NotImplementedError(_NO_PACKED_MEMBERS)
+        if inplace is not False and (_td_base._PACKED is not None):
+            _td_base._check_packed_write(self, {key: value})
         # if inplace is not False:  # inplace could be None
         #     # we don't want to end up in the situation where one tensordict has
         #     # inplace=True and another one inplace=False because inplace was loose.
@@ -3147,6 +3258,8 @@ class LazyStackedTensorDict(TensorDictBase):
                 ):
                     raise ragged_error
                 value = value.expand(batch_size)
+            if _td_base._PACKED is not None:
+                _td_base._check_packed_write(self, {key: value}, index)
         else:
             entry, entry_batch_dims = self._member_entry(key)
             if entry is None:
@@ -3266,6 +3379,8 @@ class LazyStackedTensorDict(TensorDictBase):
             return self._set_at_str(
                 key[0], value, idx, validated=validated, non_blocking=non_blocking
             )
+        if "rows" in key and _packed_above(self, key):
+            raise NotImplementedError(_NO_PACKED_MEMBERS)
         # write through a lazy stack of the tensordicts that hold the entry
         tds = []
         for td in self.tensordicts:
@@ -3370,6 +3485,12 @@ class LazyStackedTensorDict(TensorDictBase):
         dim: int,
     ) -> Self:
         if dim == self.stack_dim:
+            if _has_packed(self):
+                # before a member is written: the next one may not fit
+                for source, tensordict_dest in _zip_strict(list_item, self.tensordicts):
+                    _td_base._check_packed_write(
+                        tensordict_dest, source, broadcasts=True
+                    )
             for source, tensordict_dest in _zip_strict(list_item, self.tensordicts):
                 tensordict_dest.update_(source)
         else:
@@ -3385,7 +3506,7 @@ class LazyStackedTensorDict(TensorDictBase):
                 val = td._maybe_get_list(key)
             else:
                 val = td._get_str(key, None)
-                if _is_tensor_collection(type(val)):
+                if _is_tensor_collection(type(val)) and not _is_packed(type(val)):
                     return self._get_str(key, NO_DEFAULT)
                 elif val is None:
                     return None
@@ -3401,7 +3522,44 @@ class LazyStackedTensorDict(TensorDictBase):
             # batch size that its members and stack dim do not give
             if out is not None and out._batch_size == self._batch_size:
                 return out
+        out = self._dense_if_packed(
+            lambda td: td.to_tensordict(retain_none=retain_none),
+            self.tensordicts and self.tensordicts[0],
+        )
+        if out is not None:
+            return out
         return TensorDictBase._to_tensordict(self, retain_none=retain_none)
+
+    def _dense_if_packed(
+        self, dense: Callable, like: Any, names: Sequence[str] | None = None
+    ) -> Any:
+        """The dense stack of the ``dense`` members if ``like`` holds ``Packed`` entries, which the stack does not join when it reads them, else ``None``.
+
+        ``like`` is the first member for a result with the keys that all the
+        members share, and else the stack. Without ``names``, the result has those
+        of the stack if its members have names. Raises if the members have
+        different keys.
+        """
+        if not _has_packed(like):
+            return None
+        # where() can give members of a tensorclass and plain ones
+        members = [_unwrap(dense(td)) for td in self.tensordicts]
+        _td_base._check_same_keys(members)
+        out = torch.stack(members, self.stack_dim)
+        names = names or self._maybe_names()
+        if names != out._maybe_names():
+            out._set_names(names)
+        return out
+
+    # Override: see _dense_if_packed.
+    def _contiguous_outplace(self, canonical: bool) -> Self:
+        if _td_base._PACKED is not None:
+            out = self._dense_if_packed(
+                lambda td: td.contiguous(), self.tensordicts and self.tensordicts[0]
+            )
+            if out is not None:
+                return out
+        return TensorDictBase._contiguous_outplace(self, canonical)
 
     @_cache_while_locked
     def _get_str(
@@ -4014,6 +4172,9 @@ class LazyStackedTensorDict(TensorDictBase):
             if self._td_dim_name is not None:
                 names = [None] * self.batch_dims
                 names[self.stack_dim] = self._td_dim_name
+        out = self._dense_if_packed(lambda td: td.densify(layout=layout), self, names)
+        if out is not None:
+            return out
         result = TensorDict._new_unsafe(
             batch_size=self.batch_size, device=self.device, names=names
         )
@@ -4448,6 +4609,7 @@ class LazyStackedTensorDict(TensorDictBase):
     # apply(inplace=True) and accepts the keyword arguments of TensorDict.apply.
     def _apply_(self, fn: Callable, *others, **kwargs) -> None:
         kwargs.pop("propagate_lock", None)
+        _td_base._check_packed_operands(self, others)
         others = (other.unbind(self.stack_dim) for other in others)
         for td, *_others in _zip_strict(self.tensordicts, *others):
             td._fast_apply(fn, *_others, inplace=True, propagate_lock=True, **kwargs)
@@ -4888,6 +5050,8 @@ class LazyStackedTensorDict(TensorDictBase):
                         f"(batch_size = {self.batch_size}, index={index}), "
                         f"which differs from the source batch size {value.batch_size}"
                     ) from err
+            if _td_base._PACKED is not None:
+                _td_base._check_packed_write(self, value, index, own_keys=False)
             for member, member_index, piece in self._split_value(
                 index, value, own_keys=False
             ):
@@ -5857,6 +6021,15 @@ class LazyStackedTensorDict(TensorDictBase):
                 and _reorders_members(inner.tensordicts, self.tensordicts)
             ):
                 input_dict_or_td = inner
+        keys = keys_to_update
+        if _td_base._PACKED is not None and keys is not None and len(keys) > 1:
+            # only the keys that the members write: see _narrow_update_keys
+            keys = _td_base._narrow_update_keys(input_dict_or_td, keys)
+        if _td_base._PACKED is not None and _td_base._holds_packed(self, keys):
+            # before a member is written, and also for a value without such an entry
+            _td_base._PACKED._check_write(
+                self, input_dict_or_td, keys_to_update=keys, broadcasts=True
+            )
         reorders = isinstance(
             input_dict_or_td, LazyStackedTensorDict
         ) and _reorders_members(input_dict_or_td.tensordicts, self.tensordicts)
@@ -6091,6 +6264,8 @@ class LazyStackedTensorDict(TensorDictBase):
     ) -> Self:
         if isinstance(idx, tuple) and any(element is Ellipsis for element in idx[:-1]):
             # each entry reads the Ellipsis on its own dims, as in set_at_
+            if _td_base._PACKED is not None:
+                input_dict_or_td = _td_base._join_packed(input_dict_or_td)
             return TensorDictBase._update_at_(
                 self,
                 input_dict_or_td,
@@ -6543,6 +6718,8 @@ class LazyStackedTensorDict(TensorDictBase):
                 "Expected new value to be TensorDictBase instance but got "
                 f"{type(tensordict)} instead."
             )
+        if _td_base._PACKED is not None and type(tensordict) is _td_base._PACKED:
+            raise NotImplementedError(_NO_PACKED_MEMBERS)
         if self.tensordicts:
             batch_size = self.tensordicts[0].batch_size
             device = self.tensordicts[0].device
@@ -6617,6 +6794,10 @@ class LazyStackedTensorDict(TensorDictBase):
                 "Expected new value to be TensorDictBase instance but got "
                 f"{[type(tensordict) for tensordict in tensordict]} instead."
             )
+        if _td_base._PACKED is not None and _td_base._PACKED in set(
+            map(type, tensordict)
+        ):
+            raise NotImplementedError(_NO_PACKED_MEMBERS)
         # an empty stack checks the new members against the first one
         td0 = self.tensordicts[0] if self.tensordicts else tensordict[0]
         batch_size = td0.batch_size

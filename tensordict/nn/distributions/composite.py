@@ -9,9 +9,8 @@ from collections.abc import Mapping
 from typing import Any, Dict, TYPE_CHECKING
 
 import torch
-from tensordict._deprecation import warn_deprecated
 from tensordict._td import TensorDict
-from tensordict.base import TensorDictBase
+from tensordict.base import _refuse_rows, TensorDictBase
 from tensordict.nn.utils import composite_lp_aggregate
 from tensordict.tensorclass import NonTensorData, NonTensorStack
 from tensordict.utils import IndexType, NestedKey, unravel_key
@@ -24,6 +23,11 @@ else:
     Self = Any
 
 __all__ = ["CompositeDistribution"]
+
+_ROWS = (
+    "Build the distribution of the rows on its own, and add up its log-probabilities "
+    "with segment_reduce()."
+)
 
 
 def _resolve_name_map(name_map: dict | None, names) -> dict[NestedKey, NestedKey]:
@@ -129,6 +133,9 @@ class CompositeDistribution(d.Distribution, Mapping):
         log_prob_key: NestedKey | None = None,
         entropy_key: NestedKey | None = None,
     ):
+        _refuse_rows(
+            params, map(unravel_key, distribution_map), "CompositeDistribution", _ROWS
+        )
         self._batch_shape = params.shape
         self._event_shape = torch.Size(())
         if extra_kwargs is None:
@@ -241,6 +248,9 @@ class CompositeDistribution(d.Distribution, Mapping):
             >>> sample.batch_size, sorted(sample.keys())
             (torch.Size([3]), ['a', 'b'])
         """
+        _refuse_rows(
+            params, map(unravel_key, distributions), "CompositeDistribution", _ROWS
+        )
         self = cls.__new__(cls)
         self._batch_shape = params.shape
         self._event_shape = torch.Size(())
@@ -630,7 +640,6 @@ class CompositeDistribution(d.Distribution, Mapping):
         self,
         samples_mc: int = 1,
         *,
-        aggregate_probabilities: bool | None = None,
         include_sum: bool | None = None,
     ) -> torch.Tensor | TensorDictBase:
         """Computes the entropy of each component, or their sum.
@@ -644,10 +653,6 @@ class CompositeDistribution(d.Distribution, Mapping):
                 estimate. Defaults to ``1``.
 
         Keyword Args:
-            aggregate_probabilities (bool, optional): deprecated and ignored,
-                will be removed in TensorDict 0.17. A value other than
-                ``None`` emits a ``DeprecationWarning``. Use
-                :func:`~tensordict.nn.set_composite_lp_aggregate` instead.
             include_sum (bool, optional): used while
                 :func:`~tensordict.nn.composite_lp_aggregate` is ``False``: if
                 ``True``, the tensordict also holds the summed entropy at
@@ -678,12 +683,6 @@ class CompositeDistribution(d.Distribution, Mapping):
             ...     dist.entropy()
             tensor([7.9783, 7.9783, 7.9783])
         """
-        if aggregate_probabilities is not None:
-            warn_deprecated(
-                "CompositeDistribution.entropy(aggregate_probabilities=...), which has no effect,",
-                removal="0.17",
-                replacement="set_composite_lp_aggregate",
-            )
         aggregate_probabilities = composite_lp_aggregate()
         if include_sum is None:
             include_sum = composite_lp_aggregate()

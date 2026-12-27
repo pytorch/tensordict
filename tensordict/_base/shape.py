@@ -27,8 +27,11 @@ from tensordict._nestedkey import NestedKey
 from tensordict._tensorcollection import TensorCollection
 from tensordict._unbatched import _unbatched_with_batch_size
 from tensordict.base import (
+    _has_packed,
     _is_leaf_nontensor,
+    _is_packed,
     _is_tensor_collection,
+    _refuse_packed,
     is_tensor_collection,
     NO_DEFAULT,
     Self,
@@ -1339,6 +1342,7 @@ class _ShapeOps:
                     [1., 1., 0.]])
 
         """
+        _refuse_packed(self, "cat_from_tensordict")
         tensors = _leaves_in_order(self, sorted)
         return torch.cat(tensors, dim, out=out)
 
@@ -1346,6 +1350,9 @@ class _ShapeOps:
         self, dim: int = -1, *, layout: PackLayout | None = None
     ) -> tuple[torch.Tensor, PackLayout]:
         """Packs all the leaves of a tensordict into one tensor of features.
+
+        This joins the fields of each element. To join the rows of samples with
+        different numbers of rows, see :class:`~tensordict.Packed`.
 
         Each leaf is flattened after the batch dimensions, and the leaves are
         concatenated in the order of ``keys(True, True, sort=True)``, so the
@@ -1403,6 +1410,7 @@ class _ShapeOps:
             >>> assert (flat2 == flat).all()
 
         """
+        _refuse_packed(self, "pack")
         batch_size = self.batch_size
         batch_dims = len(batch_size)
         if not -batch_dims - 1 <= dim <= batch_dims:
@@ -1542,6 +1550,7 @@ class _ShapeOps:
                     [0., 1.]])
 
         """
+        _refuse_packed(self, "stack_from_tensordict")
         tensors = _leaves_in_order(self, sorted)
         return torch.stack(tensors, dim, out=out)
 
@@ -3123,7 +3132,7 @@ class _ShapeOps:
                 None if past_batch_dims else (start_dim, sizes)
             )
             return self
-        if not past_batch_dims and start_dim != end_dim:
+        if _is_packed(type(self)) or not past_batch_dims and start_dim != end_dim:
             return self._reshape(torch.Size(batch_size), names, flatten)
         out = self._fast_apply(
             flatten,
@@ -3357,6 +3366,11 @@ class _ShapeOps:
                     [ True,  True,  True,  True]])
 
         """
+        _refuse_packed(
+            self,
+            "to_padded_tensor()",
+            "Pad the rows of the samples with pad_sequence().",
+        )
         batch_size = self.batch_size
         if any(shape == -1 for shape in batch_size):
             new_batch_size = []
@@ -3447,6 +3461,8 @@ class _ShapeOps:
             )
         if not inplace and self._masked_select_on_dense_copy:
             return self.to_tensordict().masked_select(mask)
+        if mask.dtype is not torch.bool and _has_packed(self):
+            raise TypeError(f"Expected a boolean mask, got {mask.dtype}.")
 
         d = {}
         mask_expand = mask
@@ -3476,6 +3492,8 @@ class _ShapeOps:
                 # the masked dims become one dim, which has no name
                 self._erase_names()
             return self
+        if _is_packed(type(self)):
+            return self._index_tensordict(mask_expand)
         for key, value in self.items():
             if _is_unbatched(value):
                 d[key] = _unbatched_with_batch_size(value, batch_size)

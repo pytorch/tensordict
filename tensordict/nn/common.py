@@ -26,13 +26,10 @@ from typing import (
 
 import torch
 from cloudpickle import dumps as cloudpickle_dumps, loads as cloudpickle_loads
-from functorch import (
-    FunctionalModule as _FunctionalModule,
-    FunctionalModuleWithBuffers as _FunctionalModuleWithBuffers,
-)
-from tensordict._deprecation import deprecated, deprecated_attributes
 from tensordict._td import TensorDict
 from tensordict.base import (
+    _add_packed_above,
+    _check_packed_above,
     _is_leaf_nontensor,
     is_tensor_collection,
     NO_DEFAULT,
@@ -356,22 +353,6 @@ class dispatch:
         wrapper.__signature__ = inspect.Signature(params)
 
         return wrapper
-
-    @deprecated("dispatch.get_source()", removal="0.17")
-    def get_source(self, func, self_func):
-        """Returns the input keys that ``source`` points to.
-
-        A string ``source`` is read as an attribute of ``self_func``. ``func``
-        is not used.
-
-        .. deprecated:: 0.15
-            This method will be removed in TensorDict 0.17. It has no
-            replacement.
-        """
-        source = self.source
-        if isinstance(source, str):
-            return getattr(self_func, source)
-        return source
 
 
 class _OutKeyNotFoundError(ValueError, RuntimeError):
@@ -1171,21 +1152,6 @@ class TensorDictModule(TensorDictModuleBase):
         self.method_kwargs = method_kwargs if method_kwargs is not None else {}
         self._get_kwargs = get_kwargs if get_kwargs is not None else {}
 
-    @property
-    @deprecated("TensorDictModule.is_functional", removal="0.17")
-    def is_functional(self) -> bool:
-        """Whether the wrapped module is a legacy functorch functional module.
-
-        .. deprecated:: 0.15
-            This property will be removed in TensorDict 0.17. It only checks
-            for the ``FunctionalModule`` classes of the legacy
-            ``functorch.make_functional`` API and has no replacement.
-        """
-        return isinstance(
-            self.module,
-            (_FunctionalModule, _FunctionalModuleWithBuffers),
-        )
-
     def _write_to_tensordict(
         self,
         tensordict: TensorDictBase,
@@ -1209,10 +1175,15 @@ class TensorDictModule(TensorDictModuleBase):
             )
         elif len(out_keys) > len(tensors):
             raise RuntimeError("There are more out_keys than tensors.")
+        below_packed = tensordict_out is not tensordict and _check_packed_above(
+            tensordict_out, tensordict, out_keys
+        )
         for _out_key, _tensor in zip(out_keys, tensors):
             if _out_key != "_":
                 if type(_tensor) is not Tensor:
                     _tensor = TensorDict.from_any(_tensor)
+                if below_packed:
+                    _add_packed_above(tensordict_out, tensordict, _out_key)
                 tensordict_out.set(_out_key, _tensor)
         return tensordict_out
 
@@ -1340,25 +1311,6 @@ class TensorDictModule(TensorDictModuleBase):
             raise err from RuntimeError(
                 f"TensorDictModule failed with operation\n{module}\n{in_keys}\n{out_keys}."
             )
-
-    @property
-    def device(self) -> torch.device:
-        """The device of the first parameter of the module, or ``cpu`` if it has no parameter.
-
-        .. deprecated:: 0.15
-            This property will be removed in TensorDict 0.17 because modules may
-            contain parameters and buffers on multiple devices.
-        """
-        warnings.warn(
-            "TensorDictModule.device is deprecated and will be removed in "
-            "TensorDict 0.17. Modules may contain parameters and buffers on "
-            "multiple devices; inspect the relevant module state explicitly instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        for p in self.parameters():
-            return p.device
-        return torch.device("cpu")
 
     def __getattr__(self, name: str) -> Any:
         if not is_compiling():
@@ -1674,16 +1626,3 @@ class as_tensordict_module:
                 return tdmodule(*args, **kwargs)
 
         return wrapped
-
-
-__getattr__ = deprecated_attributes(
-    __name__,
-    {
-        "FunctionalModule": (_FunctionalModule, "functorch.FunctionalModule"),
-        "FunctionalModuleWithBuffers": (
-            _FunctionalModuleWithBuffers,
-            "functorch.FunctionalModuleWithBuffers",
-        ),
-    },
-    removal="0.17",
-)

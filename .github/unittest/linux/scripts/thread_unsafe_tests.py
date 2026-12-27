@@ -46,6 +46,8 @@ THREAD_UNSAFE_TESTS = (
         "torch.compile and torch.export keep process-wide state (dynamo guards and caches, the proxy mode stack)",
         (
             "test/compile/test_compile.py::*",
+            "test/tensordict/test_packed.py::TestCompile::*",
+            "test/tensordict/test_packed.py::TestGrad::test_after_fake_mode",
             "test/tensordict/test_nontensor.py::TestNonTensorData::test_export_load_list_input",
         ),
     ),
@@ -66,6 +68,13 @@ THREAD_UNSAFE_TESTS = (
         "the FakeTensor dispatch cache under symbolic shapes is process-wide",
         (
             "test/tensordict/test_generic.py::TestGeneric::test_shared_expansion_symbolic_shapes",
+        ),
+    ),
+    (
+        "without the GIL, PyTorch 2.16.0 can crash if threads use an operator for the first time in a TorchDispatchMode (pytorch/pytorch#203561)",
+        (
+            # torch.promote_types is not used while torch is imported
+            "test/tensordict/test_packed.py::TestSegmentReduce::test_reads_of_the_longest_element",
         ),
     ),
     (
@@ -226,6 +235,12 @@ THREAD_UNSAFE_TESTS = (
             "test/memmap/test_h5.py::TestH5Serialization::test_nested_out_key_returns_root",
             "test/memmap/test_h5.py::TestH5Serialization::test_nested_set_params",
             "test/memmap/test_h5.py::TestH5Serialization::test_nested_set_tensorclass",
+            "test/memmap/test_h5.py::TestH5Serialization::test_set_at_missing_key_raises_before_group",
+            "test/memmap/test_h5.py::TestH5Serialization::test_set_at_value_with_new_key",
+            "test/memmap/test_h5.py::TestH5Serialization::test_set_at_new_key_tensor_index_unchanged",
+            "test/memmap/test_h5.py::TestH5Serialization::test_set_at_empty_slice_unchanged",
+            "test/memmap/test_h5.py::TestH5Serialization::test_set_at_new_key_nested_empty_batch_size",
+            "test/memmap/test_h5.py::TestH5Serialization::test_set_at_empty_or_string_value_unchanged",
             "test/nn/test_nn.py::TestEnsembleModule::test_chained_ensembles",
             "test/nn/test_nn.py::TestEnsembleModule::test_siso_forward",
             "test/nn/test_nn.py::TestFunctionalVmap::test_errors",

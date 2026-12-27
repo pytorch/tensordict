@@ -13,6 +13,7 @@ mixin imports in ``tensordict/base.py`` gives the other rules.
 
 from __future__ import annotations
 
+import bisect
 import collections
 import concurrent.futures
 import itertools
@@ -22,6 +23,7 @@ import shutil
 import sys
 import tempfile
 import warnings
+import weakref
 from concurrent.futures import wait
 from copy import copy
 from pathlib import Path
@@ -47,10 +49,12 @@ from tensordict._td_memmap import (
 from tensordict.base import (
     _default_is_leaf,
     _is_leaf_nontensor,
+    _is_packed,
     _is_tensor_collection,
     _load_metadata,
     _NESTED_TENSORS_AS_LISTS_NONTENSOR,
     _raise_on_exclusive_keys,
+    _refuse_packed,
     _sync_cuda_transfer,
     _unflatten_state_dict,
     is_compiling,
@@ -190,7 +194,7 @@ def _rebase_memmap_paths(data, old: Path, new: Path) -> None:
         node = _unwrap(node)
         if isinstance(node, LazyStackedTensorDict):
             nodes.extend(node.tensordicts)
-        elif isinstance(node, TensorDict):
+        elif isinstance(node, TensorDict) or _is_packed(type(node)):
             node._memmap_prefix = rebase(node._memmap_prefix)
             nodes.extend(node._tensordict.values())
 
@@ -238,6 +242,8 @@ def _memmap_walk_kind(cls: type) -> int:
     elif issubclass(cls, TensorDictParams) and cls._memmap_ is TensorDict._memmap_:
         kind = _WALK_REFUSED
     elif issubclass(cls, TensorDict) and cls._memmap_ is TensorDict._memmap_:
+        kind = _WALK_ENTRIES
+    elif _is_packed(cls):
         kind = _WALK_ENTRIES
     elif (
         issubclass(cls, LazyStackedTensorDict)
@@ -474,6 +480,113 @@ def _check_flat_state_dict_keys(td, prefix: str) -> None:
         )
 
 
+class _SavedFolder(weakref.ref):
+    """A weakref to the tensordict of a tensorclass loaded from ``folder``."""
+
+    __slots__ = ("folder", "key")
+
+
+def _forget_saved_folder(ref: _SavedFolder) -> None:
+    if _SAVED_FOLDERS.get(ref.key) is ref:
+        _SAVED_FOLDERS.pop(ref.key, None)
+
+
+# The folder that a tensorclass was loaded from, by the id() of its tensordict:
+# kept out of both objects, so that no call of either sees it (#4174)
+_SAVED_FOLDERS: dict[int, _SavedFolder] = {}
+
+
+def _record_saved_folder(td, folder) -> None:
+    ref = _SavedFolder(td, _forget_saved_folder)
+    ref.folder, ref.key = folder, id(td)
+    _SAVED_FOLDERS[ref.key] = ref
+
+
+# The data of a non-tensor entry that memmap_() without a path saves into the
+# folder: plain values, by exact type, which map no file
+_PLAIN_DATA_TYPES = frozenset({str, bytes, int, float, bool, complex, type(None)})
+
+
+def _maps_files(kept: list) -> bool:
+    """Whether each ``(filename, address)`` of ``kept`` maps the file that is at ``filename`` now (Linux only)."""
+    try:
+        with open("/proc/self/maps") as maps:
+            lines = [line.split(maxsplit=5) for line in maps]
+        starts = [int(fields[0].split("-")[0], 16) for fields in lines]
+        for filename, address in kept:
+            fields = lines[bisect.bisect_right(starts, address) - 1]
+            start, end = (int(x, 16) for x in fields[0].split("-"))
+            major, minor = (int(x, 16) for x in fields[3].split(":"))
+            st = os.stat(filename)
+            if not start <= address < end or (
+                os.makedev(major, minor),
+                int(fields[4]),
+            ) != (st.st_dev, st.st_ino):
+                return False
+    except Exception:  # no /proc (macOS, Windows), or a file is gone
+        return False
+    return True
+
+
+def _saved_folder(td, copy_existing: bool, return_early: bool):
+    """The directory that memmap_() writes to without a path."""
+    prefix = td._memmap_prefix
+    if copy_existing or return_early or not _is_tensorclass(type(td)):
+        return prefix
+    # #4174: a tensorclass loaded from a folder keeps its tensors in
+    # folder/_tensordict, its _memmap_prefix. A save there raises if a tensor
+    # is mapped to a file of the folder: save into the folder, as
+    # memmap_(folder) does, if each such tensor maps the file at its path
+    inner = td._tensordict
+    ref = _SAVED_FOLDERS.get(id(inner))
+    if ref is None or ref() is not inner:
+        return prefix
+    folder = ref.folder
+    if prefix != folder / "_tensordict":
+        return prefix
+    files = os.path.join(os.path.abspath(prefix), "")
+    # main's route writes into this folder: a tensor mapped there may be in
+    # its place already
+    second = os.path.join(files, "_tensordict", "")
+    # Imported here: these modules import this one.
+    from tensordict._td import TensorDict
+    from tensordict.tensorclass import NonTensorStack
+
+    # Only TensorDicts, tensorclasses over one, and non-tensor entries of
+    # plain values, opened leaf by leaf; any other container (a lazy stack,
+    # a view, a subclass) takes main's route
+    kept = []
+    nodes = [td]
+    for value in nodes:
+        cls = type(value)
+        if isinstance(value, torch.Tensor):
+            if (
+                isinstance(value, MemoryMappedTensor)
+                and value._filename is not None
+                and not value.requires_grad
+            ):
+                filename = os.path.abspath(value._filename)
+                if filename.startswith(files) and not filename.startswith(second):
+                    kept.append((filename, value.untyped_storage().data_ptr()))
+        elif cls is TensorDict:
+            nodes += value._tensordict.values()
+        elif cls is NonTensorStack:
+            nodes += value.tensordicts
+        elif not _is_tensorclass(cls) or type(value._tensordict) is not TensorDict:
+            return prefix
+        elif not cls._is_non_tensor:
+            nodes.append(value._tensordict)
+        elif value._tensordict._tensordict or any(
+            type(data) not in _PLAIN_DATA_TYPES
+            for key, data in value._non_tensordict.items()
+            if key != "_metadata"
+        ):  # a non-tensor entry whose data can map a file
+            return prefix
+    if kept and _maps_files(kept):
+        return folder
+    return prefix
+
+
 class _Serialization:
     """TensorDict's own storage formats: memory-mapping, saving, loading, consolidation and state dicts."""
 
@@ -544,7 +657,7 @@ class _Serialization:
 
         """
         if self._has_exclusive_keys:
-            _raise_on_exclusive_keys("state_dict")
+            _raise_on_exclusive_keys(self, "state_dict")
         if destination is None:
             destination = collections.OrderedDict()
             destination._metadata = collections.OrderedDict()
@@ -662,6 +775,7 @@ class _Serialization:
             tensor(3)
 
         """
+        _refuse_packed(self, "load_state_dict")
         if from_flatten is None:
             _metadata = getattr(state_dict, "_metadata", None)
             if _metadata is not None:
@@ -1999,7 +2113,11 @@ class _Serialization:
             raise RuntimeError(
                 "Converting a sub-tensordict values to memmap cannot be done."
             )
-        prefix = Path(prefix) if prefix is not None else self._memmap_prefix
+        prefix = (
+            Path(prefix)
+            if prefix is not None
+            else _saved_folder(self, copy_existing, return_early and num_threads > 1)
+        )
         if atomic:
             if return_early:
                 raise NotImplementedError(
@@ -3106,6 +3224,9 @@ class _Serialization:
         # Without a directory (archive, lazy stack, mode="r"), memmap_() would
         # copy every leaf into memory: leave the tensordict unlocked instead.
         if is_memmap and self._memmap_prefix is not None:
+            from tensordict._lazy import _raise_if_loaded_from_dense
+
+            _raise_if_loaded_from_dense(self, self._memmap_prefix)
             self.memmap_()
         return self
 
@@ -3270,6 +3391,10 @@ class _Serialization:
                 if device_type == "cuda" and hasattr(device_module, "current_stream"):
                     stream = device_module.current_stream(non_cpu_device)
                     _sync_cuda_transfer(stream)
+                elif device_type == "tpu":
+                    # torch.tpu.current_stream raises if it is called from outside
+                    # of torch
+                    torch.accelerator.current_stream(non_cpu_device).synchronize()
                 elif hasattr(device_module, "current_stream"):
                     device_module.current_stream(non_cpu_device).synchronize()
                 else:
@@ -3307,7 +3432,7 @@ def _tensorclass_names_in_metadata(metadata: dict) -> dict:
     """Returns a copy of consolidated ``metadata`` that records each tensorclass type as ``str(cls)``, as ``meta.json`` does."""
     result = dict(metadata)
     cls = result["cls"]
-    if isinstance(cls, type) and _is_tensorclass(cls):
+    if isinstance(cls, type) and (_is_tensorclass(cls) or _is_packed(cls)):
         result["cls"] = str(cls)
     for key, value in metadata.items():
         if key not in ("cls_metadata", "non_tensors", "leaves") and isinstance(

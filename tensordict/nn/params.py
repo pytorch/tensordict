@@ -31,7 +31,6 @@ from typing import (
 
 import torch
 from tensordict._archive import _td_method
-from tensordict._deprecation import deprecated_attributes
 from tensordict._lazy import _CustomOpTensorDict, LazyStackedTensorDict
 from tensordict._nestedkey import NestedKey
 from tensordict._td import _SubTensorDict, TensorDict
@@ -44,6 +43,7 @@ from tensordict.base import (
     _NESTED_TENSORS_AS_LISTS,
     _NESTED_TENSORS_AS_LISTS_NONTENSOR,
     _new_parameter,
+    _refuse_packed,
     _register_tensor_class,
     _SELF_NESTING_ERROR,
     _SetMissingEntryError,
@@ -242,6 +242,8 @@ class _unlock_and_set:
                         meth = getattr(_self._param_td, name)
                         out = meth(*args, **kwargs)
                         return out
+            for value in (*args, *kwargs.values()):
+                _refuse_packed(value, "TensorDictParams")
             locked = _self.is_locked
             if check_self:
                 if check_self == "set" and locked:
@@ -382,6 +384,31 @@ def _write_back_data(param_td, data, name):
         and not param_td._storage_is_read_only()
     ):
         param_td._write_back(*data._items_list(True, True), name)
+
+
+def _write_back_files(param_td, data, name):
+    # As _write_back_data, also for the files and stores that param_td holds
+    # in nested TensorDicts or TensorDictParams, whose copies data holds under
+    # the same keys (#4234). Only the tensordicts are visited.
+    if type(param_td) is TensorDict:
+        # data is a TensorDict too
+        for key, value in param_td._tensordict.items():
+            cls = type(value)
+            if cls is TensorDict:
+                _write_back_files(value, data._tensordict[key], name)
+            elif (
+                cls is not Parameter
+                and cls is not Tensor
+                and _is_tensor_collection(cls)
+            ):
+                if isinstance(value, TensorDictParams):
+                    value = value._param_td
+                _write_back_files(value, data._tensordict[key], name)
+    elif param_td._reads_return_copies:
+        # With strict=False, data may hold keys that the file lacks: they
+        # are left out, as in memory.
+        data = data.select(*param_td.keys(True, True), strict=False)
+        _write_back_data(param_td, data, name)
 
 
 def _data_and_non_tensor(value):
@@ -753,6 +780,7 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
                 f"parameters cannot be passed along with extra keyword arguments, but got {kwargs.keys()} extra args."
             )
 
+        _refuse_packed(parameters, "TensorDictParams")
         params = None
         buffers = None
         copied = None
@@ -1899,9 +1927,11 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         if assign:
             self._assign_state_dict(state_dict, strict, from_flatten)
             return self
-        self.data.load_state_dict(
+        # load_state_dict returns the copy of the parameters that it loads.
+        data = self.data.load_state_dict(
             state_dict, strict=strict, assign=assign, from_flatten=from_flatten
         )
+        _write_back_files(self._param_td, data, "load_state_dict")
         return self
 
     def _assign_state_dict(self, state_dict, strict, from_flatten):
@@ -2558,13 +2588,3 @@ def _empty_like(td: TensorDictBase, *args, **kwargs) -> TensorDictBase:
 
 
 _register_tensor_class(TensorDictParams)
-
-
-__getattr__ = deprecated_attributes(
-    __name__,
-    {
-        "TDPARAM_HANDLED_FUNCTIONS": (_TDPARAM_HANDLED_FUNCTIONS, None),
-        "implements_for_tdparam": (_implements_for_tdparam, None),
-    },
-    removal="0.17",
-)

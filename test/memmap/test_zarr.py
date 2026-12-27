@@ -27,7 +27,7 @@ from tensordict import (
 )
 from tensordict._td import _SubTensorDict
 from tensordict.base import _is_leaf_nontensor, is_tensor_collection
-from tensordict.nn import TensorDictParams
+from tensordict.nn import TensorDictModule, TensorDictParams, TensorDictSequential
 from tensordict.utils import _NUMPY_TO_TORCH_DTYPE_DICT, is_non_tensor
 from torch import multiprocessing as mp
 from torch.utils.data import BatchSampler, DataLoader, SequentialSampler
@@ -2667,13 +2667,141 @@ class TestZarrWriteOps:
         assert (nested_td.to_tensordict() == twin).all()
         assert not (twin == 9).any()
 
-    @pytest.mark.xfail(strict=True, reason="#3741")
     def test_nested_set_at_missing_key_creates_no_group(self, nested_td):
         # as td["n"].set_at_("zz", value, 0) does, the call creates the group
         # n/zz before its KeyError; a TensorDict raises and writes nothing
         with pytest.raises(KeyError):
             nested_td.set_at_(("n", "zz"), TensorDict(y=torch.ones(2)), 0)
         assert "zz" not in nested_td["n"].keys()
+
+    @pytest.mark.parametrize("key", ["zz", ("n", "zz")])
+    @pytest.mark.parametrize("method", ["set_at_", "update_at_"])
+    def test_set_at_missing_key_raises_before_group(self, nested_td, key, method):
+        # #3741: the group of a missing key was created before the KeyError;
+        # a TensorDict raises and writes nothing
+        value = TensorDict(w=TensorDict(), y=torch.ones(2))
+        with pytest.raises(KeyError):
+            if method == "set_at_":
+                nested_td.set_at_(key, value, 0)
+            else:
+                nested_td.update_at_({key: value}, 0)
+        assert set(nested_td.keys(True)) == set(_nested_source().keys(True))
+
+    @pytest.mark.parametrize(
+        "index",
+        [0, -1, (1,)],
+        ids=["int", "negative", "tuple"],
+    )
+    @pytest.mark.parametrize("key", ["n", ("n", "m")])
+    @pytest.mark.parametrize("method", ["set_at_", "update_at_"])
+    def test_set_at_value_with_new_key(self, nested_td, key, method, index):
+        # #3741: a key of the value that td[key] lacks raised KeyError after
+        # the other entries were written; a TensorDict adds it
+        size = torch.zeros(3)[index].shape
+        value = TensorDict(
+            z=torch.ones(*size, 4),
+            y=torch.full((*size, 2), 7.0),
+            w=TensorDict(q=torch.ones(*size, 1), batch_size=size),
+            batch_size=size,
+        )
+        twin = _nested_source()
+        for td in (nested_td, twin):
+            if method == "set_at_":
+                assert td.set_at_(key, value, index) is td
+            else:
+                assert td.update_at_({key: value}, index) is td
+        assert set(nested_td.keys(True)) == set(twin.keys(True))
+        assert nested_td[key, "w"].batch_size == twin[key, "w"].batch_size
+        assert (nested_td.to_tensordict() == twin).all()
+
+    def test_set_at_read_only_file_unchanged(self, tmp_path):
+        # #3741 left a read-only file on the old path: a missing key raises
+        # the file's ValueError and a new key in a group raises KeyError
+        path = tmp_path / "ro.zarr"
+        PersistentTensorDict.from_dict(
+            _nested_source(), filename=path, backend="zarr"
+        ).close()
+        td = PersistentTensorDict(
+            filename=path, mode="r", backend="zarr", batch_size=[3]
+        )
+        try:
+            with pytest.raises(ValueError):
+                td.set_at_("zz", TensorDict(y=torch.ones(2)), 0)
+            with pytest.raises(KeyError):
+                td.set_at_("n", TensorDict(z=torch.ones(2)), 0)
+        finally:
+            td.close()
+
+    @pytest.mark.parametrize(
+        "index,size",
+        [
+            (torch.tensor([2, 0]), [2]),
+            (torch.tensor([0, 0]), [2]),
+            (torch.tensor([0, 5]), [2]),
+            (torch.tensor([True, False, True]), [2]),
+            ((0, None), [1]),
+            (slice(0, 2), [2]),
+            ((..., 0), []),
+            ((0, 0), []),
+        ],
+        ids=[
+            "unsorted",
+            "repeated",
+            "out-of-range",
+            "mask",
+            "none",
+            "slice",
+            "ellipsis",
+            "too-many",
+        ],
+    )
+    def test_set_at_new_key_tensor_index_unchanged(self, nested_td, index, size):
+        # #3741 left an index other than ints on the old path: the file may
+        # refuse it after the new entry is made, so the call raises KeyError
+        # and writes nothing, as before
+        value = TensorDict(z=torch.ones(*size, 2), batch_size=size)
+        with pytest.raises(KeyError):
+            nested_td.set_at_("n", value, index)
+        assert set(nested_td.keys(True)) == set(_nested_source().keys(True))
+
+    @pytest.mark.parametrize("key", ["zz", ("n", "zz")])
+    def test_set_at_empty_slice_unchanged(self, nested_td, key):
+        # #3741 left an empty slice on the old path: a missing key with an
+        # empty NonTensorStack raises the IndexError that it raised before
+        value = TensorDict(u=NonTensorStack(), batch_size=[0])
+        with pytest.raises(IndexError):
+            nested_td.set_at_(key, value, slice(2, 1))
+
+    def test_set_at_new_key_nested_empty_batch_size(self, nested_td):
+        # #3741: an empty sub-tensordict two levels under a new key got the
+        # batch size of the value, where a TensorDict gives it its own
+        value = TensorDict(zz=TensorDict(w=TensorDict(q=torch.ones(2), e=TensorDict())))
+        twin = _nested_source()
+        for td in (nested_td, twin):
+            assert td.update_at_({"n": value}, 0) is td
+        assert nested_td["n", "zz", "w", "e"].batch_size == torch.Size([3])
+        assert set(nested_td.keys(True)) == set(twin.keys(True))
+        assert (nested_td.to_tensordict() == twin).all()
+
+    @pytest.mark.parametrize("method", ["set_at_", "update_at_"])
+    def test_set_at_empty_or_string_value_unchanged(self, nested_td, method):
+        # #3741 left these alone: an empty value returns, at a missing key
+        # (which gets a group) or an index out of range, and a new string
+        # entry still raises KeyError
+        def write(key, value, index):
+            if method == "set_at_":
+                return nested_td.set_at_(key, value, index)
+            return nested_td.update_at_({key: value}, index)
+
+        assert write("zz", TensorDict(), 0) is nested_td
+        assert "zz" in nested_td.keys()
+        assert write("n", TensorDict(), 5) is nested_td
+        assert write("n", TensorDict(w=TensorDict()), 0) is nested_td
+        assert ("n", "w") in nested_td.keys(True)
+        with pytest.raises(KeyError):
+            write("n", TensorDict(u="x"), 0)
+        assert "u" not in nested_td["n"].keys()
+        torch.testing.assert_close(nested_td["n", "y"], _nested_source()["n", "y"])
 
     def test_fill_zero(self, ztd):
         ztd.fill_("a", 1.0)
@@ -2799,6 +2927,48 @@ class TestZarrWriteOps:
         assert (runs["1", "x"] == 2).all()
         torch.testing.assert_close(ztd.to_tensordict(), expected)
 
+    @pytest.mark.parametrize("dim", [0, 1])
+    def test_update_inplace_lazy_source_into_held_store(self, ztd, tmp_path, dim):
+        # #4182: update(inplace=True) from a lazy stack replaced a store that
+        # the tensordict holds by copies of its rows, and did not write it
+        expected = ztd.to_tensordict()
+        rows = list((expected + 1).unbind(dim))
+        # an entry that only some rows have
+        del rows[0]["a"]
+        source = {"n": lazy_stack(rows, dim)}
+        td = TensorDict(n=ztd, batch_size=[3, 4])
+        td.update(source, inplace=True)
+        assert td["n"] is ztd
+        TensorDict(n=expected, batch_size=[3, 4]).update(source, inplace=True)
+        reopened = PersistentTensorDict.from_zarr(tmp_path / "s.zarr")
+        torch.testing.assert_close(reopened.to_tensordict(), expected)
+
+    @pytest.mark.parametrize("same", [True, False, "mixed"])
+    def test_update_inplace_lazy_source_tensor_for_string(self, tmp_path, same):
+        # #4182: a tensor for a string of the store raises the error of main,
+        # and nothing is written. A string that all rows share is written
+        store = TensorDict(x=torch.zeros(3), s="old", batch_size=[3])
+        store = store.to_zarr(tmp_path / "t.zarr")
+        td = TensorDict(n=store, batch_size=[3]).lock_()
+        rows = [
+            TensorDict(x=torch.ones(()), s=torch.tensor(5 if same else i))
+            for i in range(3)
+        ]
+        if same == "mixed":
+            # a tensor first, then a string
+            rows[1]["s"] = "new"
+        with pytest.raises(RuntimeError, match="Failed to update 's'") as info:
+            td.update({"n": lazy_stack(rows)}, inplace=True)
+        assert type(info.value).__name__ == "_InplaceWriteError"
+        assert not store["x"].any() and store["s"] == "old"
+        for row in rows:
+            row["s"] = "new"
+        td.update({"n": lazy_stack(rows)}, inplace=True)
+        assert td["n"] is store
+        assert store["x"].all() and td["n", "s"] == "new"
+        reopened = PersistentTensorDict.from_zarr(tmp_path / "t.zarr")
+        assert reopened["s"] == "new"
+
     def test_inplace_methods_tensor_write_nested_store(self, ztd, tmp_path):
         # #4106: the in-place math with a tensor operand writes to the zarr
         # store that a tensordict holds and returns the tensordict
@@ -2843,6 +3013,68 @@ class TestZarrWriteOps:
             assert data.add_(other) is data
             read = (data * 1)["n", "s"] if nested else (data * 1)["s"]
             torch.testing.assert_close(read, expected + i)
+
+    @pytest.mark.parametrize("write", ["set_", "set_at_"])
+    @pytest.mark.parametrize("lock", ["store", "holder", "group"])
+    def test_set_locked_store_read_again(self, ztd, write, lock):
+        # #3989: a locked tensordict caches the leaves that it has read from a
+        # store. After set_ or set_at_ has written it, it reads them again.
+        group = ztd["b"]
+        reads = [(ztd, ("b", "c")), (group, ("c",))]
+        if lock == "store":
+            ztd.lock_()
+        elif lock == "holder":
+            reads.append(
+                (TensorDict(s=ztd, batch_size=[3, 4]).lock_(), ("s", "b", "c"))
+            )
+        else:
+            # a locked tensordict holds a group of the unlocked store
+            reads.append((TensorDict(g=group, batch_size=[3, 4]).lock_(), ("g", "c")))
+        for i in range(1, 3):
+            for td, _ in reads:
+                td.detach(), td.flatten_keys()
+            if write == "set_":
+                ztd.set_(("b", "c"), torch.full((3, 4, 5), float(i)))
+            else:
+                ztd.set_at_(("b", "c"), torch.tensor(float(i)), (1, 2))
+            expected = ztd.to_tensordict()["b", "c"]
+            for td, k in reads:
+                torch.testing.assert_close(td.detach()[k], expected)
+                torch.testing.assert_close(td.flatten_keys()[".".join(k)], expected)
+
+    def test_locked_store_get_string_after_set_(self, tmp_path):
+        # #3989: a locked store read the old string with get() after set_
+        # wrote a new one
+        data = TensorDict(x=torch.zeros(3, 2), s="old", batch_size=[3])
+        store = data.to_zarr(tmp_path / "s.zarr").lock_()
+        store.get("s")
+        store.set_("s", NonTensorData("new", batch_size=[3]))
+        assert store.get("s").data == "new"
+
+    def test_locked_store_gives_its_groups_after_write(self, ztd, tmp_path):
+        # #3989: a locked store gives the groups that it gives unlocked, also
+        # after a write has erased its lock cache, a change of its groups, and
+        # a reopen
+        def check(td):
+            td.lock_().set_("a", torch.full((3, 4), 2.0))
+            groups = {k: td.get(k) for k in ("b", "d") if k in td.keys()}
+            keys = {k: sorted(g.keys(True, True), key=str) for k, g in groups.items()}
+            td.unlock_()
+            for k, g in groups.items():
+                assert td.get(k) is g
+                assert sorted(g.keys(True, True), key=str) == keys[k]
+            return groups
+
+        assert set(check(ztd)) == {"b"}
+        ztd.set("e", TensorDict(x=torch.ones(3, 4), batch_size=[3, 4]))
+        del ztd["b"]
+        ztd.set("b", TensorDict(w=torch.ones(3, 4), batch_size=[3, 4]))
+        ztd.rename_key_("e", "d")
+        assert sorted(check(ztd)) == ["b", "d"]
+        assert (ztd.lock_()["b", "w"] == 1).all()
+        ztd.unlock_()
+        reopened = PersistentTensorDict.from_zarr(tmp_path / "s.zarr", mode="r+")
+        assert sorted(check(reopened)) == ["b", "d"]
 
     def test_inplace_read_only_warns(self, ztd, tmp_path):
         # The in-place methods leave a read-only store unchanged, as before
@@ -3974,6 +4206,21 @@ def test_nontensor_from_tensordict_keeps_entry_on_disk(tmp_path):
 
 
 @pytest.mark.skipif(not _has_zarr, reason="zarr>=3.0 not found.")
+@pytest.mark.parametrize("inplace", [False, "empty"])
+def test_sequence_copy_does_not_write_into_file(tmp_path, inplace):
+    # #4244: the sequence ran its modules on a copy of the file, which
+    # wrote their outputs into the file
+    td = TensorDict(x=torch.arange(2.0), batch_size=[2])
+    file = td.to_zarr(tmp_path / "file.zarr")
+    seq = TensorDictSequential(
+        TensorDictModule(lambda x: x + 1, ["x"], ["y"]), inplace=inplace
+    )
+    out = seq(file)
+    assert (out["y"] == td["x"] + 1).all()
+    assert set(file.keys()) == {"x"}
+
+
+@pytest.mark.skipif(not _has_zarr, reason="zarr>=3.0 not found.")
 def test_update_select_missing_parent_zarr_source(tmp_path):
     # #3360: update() from a zarr store into an entry that the destination lacks
     # writes only the listed keys, as from the same data in memory. The
@@ -4064,6 +4311,31 @@ def test_update_select_empty_group_zarr_source(tmp_path):
         [("n", "e", "zz")],
     ):
         _update_from_file_as_select(file, data, keys_to_update)
+
+
+@pytest.mark.skipif(not _has_zarr, reason="zarr>=3.0 not found.")
+@pytest.mark.parametrize("batch_size", [[4], [3, 5]])
+def test_update_batch_size_zarr_unchanged(tmp_path, batch_size):
+    # #4236: a new batch size raises before the file changes, which kept
+    # batch size [] after the error
+    file = TensorDict(
+        a=torch.zeros(3, 2),
+        n=TensorDict(b=torch.zeros(3), batch_size=[3]),
+        batch_size=[3],
+        names=["t"],
+    ).to_zarr(tmp_path / "file.zarr")
+    new = TensorDict(
+        a=torch.ones(*batch_size, 2),
+        n=TensorDict(b=torch.ones(*batch_size), batch_size=batch_size),
+        batch_size=batch_size,
+    )
+    with pytest.raises(NotImplementedError, match="Cannot call exclude"):
+        file.update(new, update_batch_size=True)
+    assert file.batch_size == (3,)
+    assert file.names == ["t"]
+    assert file["n"].batch_size == (3,)
+    assert (file[1]["a"] == 0).all()
+    assert (file["n", "b"] == 0).all()
 
 
 if __name__ == "__main__":

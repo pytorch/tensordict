@@ -15,6 +15,7 @@ import pickle
 import tempfile
 import warnings
 import weakref
+from collections import defaultdict
 from functools import cache
 from itertools import chain
 from numbers import Number
@@ -22,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, overload, Type, TYPE_CHECKING
 
 import numpy as np
+import tensordict.base as _td_base
 import torch
 from tensordict._base.unsupported import (
     _NoSelectExclude,
@@ -47,6 +49,7 @@ from tensordict.base import (
     _InplaceWriteError,
     _is_leaf_nontensor,
     _normalize_from_dict_args,
+    _refuse_packed,
     _register_tensor_class,
     _unwrap,
     BEST_ATTEMPT_INPLACE,
@@ -2039,6 +2042,13 @@ _BACKENDS: dict[str, Type[_PersistentBackend]] = {
 }
 
 
+def _leaves(value) -> list:
+    """The tensors and non-tensor data in ``value``, or ``[value]`` for a leaf."""
+    if is_tensor_collection(value) and not is_non_tensor(value):
+        return list(value.values(True, True, is_leaf=_is_leaf_nontensor))
+    return [value]
+
+
 def _holds_mask_tensor(element) -> bool:
     """Whether a tuple or list in an index holds a bool or uint8 tensor or NumPy array, at any depth."""
     for e in element:
@@ -2253,6 +2263,7 @@ class PersistentTensorDict(
             raise TypeError("allow_pickle must be a bool or None.")
         if batch_size is None:
             batch_size = torch.Size(())
+        _td_base._FILES_OPENED = True
         self._lock_id = set()
         backend_cls = _BACKENDS.get(backend)
         if backend_cls is None:
@@ -2448,6 +2459,7 @@ class PersistentTensorDict(
         allow_pickle: bool | None = None,
         **kwargs,
     ):
+        _refuse_packed(input_dict, f"Writing a {backend} file")
         if allow_pickle is not None and not isinstance(allow_pickle, bool):
             raise TypeError("allow_pickle must be a bool or None.")
         # Only this writer truncates the store and knows all its values.
@@ -3643,6 +3655,7 @@ class PersistentTensorDict(
         ignore_lock: bool = False,
         non_blocking: bool = False,
     ) -> PersistentTensorDict:
+        _refuse_packed(value, "A PersistentTensorDict")
         if not validated:
             value = self._validate_value(value, check_shape=idx is None, key=key)
         non_tensor = is_non_tensor(value)
@@ -3660,6 +3673,7 @@ class PersistentTensorDict(
                 )
             ):
                 raise
+            self._erase_owner_cache(_unravel_key_to_tuple(key), keep_groups=True)
             return self
         if not inplace:
             if idx is not None:
@@ -3672,8 +3686,24 @@ class PersistentTensorDict(
         if is_tensor_collection(value):
             # raises before a group of the path is created (#4090)
             self._process_key(key, new=not inplace)
+            # #3741: set_at_ checks and adds keys as a TensorDict does at an
+            # int index, or a tuple of ints within the batch dims. A read-only
+            # file and any other index (the file may refuse it after a new
+            # entry is made) keep the old path.
+            items = idx if type(idx) is tuple else (idx,)
+            add_keys = (
+                not self._storage_is_read_only()
+                and len(items) <= self.batch_dims
+                and all(type(i) is int for i in items)
+            )
             target_td = self._get_str(first_key, default=None)
             if target_td is None:
+                if add_keys and any(
+                    True for _ in value.keys(True, True, is_leaf=_is_leaf_nontensor)
+                ):
+                    # #3741: the write needs the key, as on a TensorDict:
+                    # raise before the group is created
+                    self._get_str(first_key, default=NO_DEFAULT)
                 metadata = None
                 if self._backend.metadata_on_create:
                     metadata = _attrs_metadata(value.batch_size, _source_names(value))
@@ -3701,14 +3731,44 @@ class PersistentTensorDict(
                     ):
                         # Resolve batch axes before writing individual leaves.
                         idx = convert_ellipsis_to_idx(idx, target_td.batch_size)
-                    target_td.update_at_(value, idx=idx)
+                    # #3741: a key that target_td lacks is added, as
+                    # target_td[idx] = value does, if the new entries hold
+                    # tensors. A string is not written at an index yet, and
+                    # update_at_ sends an empty index to update_.
+                    new = {}
+                    if add_keys:
+                        keys = target_td.keys()
+                        new = {
+                            k: _leaves(value.get(k))
+                            for k in value.keys()
+                            if k not in keys
+                        }
+                    if (
+                        any(new.values())
+                        and not (isinstance(idx, tuple) and not idx)
+                        and not any(map(is_non_tensor, chain(*new.values())))
+                    ):
+                        subtd = target_td._get_sub_tensordict(idx)
+                        for k in value.keys():
+                            if k in new:
+                                # an empty sub-tensordict too, with the batch
+                                # size that a TensorDict gives it
+                                subtd.set(k, value.get(k), inplace=True)
+                            else:
+                                target_td.update_at_({k: value.get(k)}, idx)
+                    else:
+                        target_td.update_at_(value, idx=idx)
 
             return self
 
         if inplace:
+            # a group in the path may be locked without self (#3989)
+            written = key if self._is_locked or len(key) > 1 else None
             # could be called before but will go under further refactoring of set
             key = self._process_key(key)
             array = self.file[key]
+            # a write into a dataset leaves the groups as they are
+            keep_groups = written is not None and self._backend.is_array(array)
             stack = non_tensor and (
                 isinstance(value, _NonTensorStackArray)
                 or self._backend.non_tensor_stack_shape(array) is not None
@@ -3747,6 +3807,8 @@ class PersistentTensorDict(
             else:
                 idx = self._process_index(idx, array)
                 self._backend.write_at(array, idx, value)
+            if written is not None:
+                self._erase_owner_cache(written, keep_groups)
         else:
             key = self._process_key(key, new=True)
             self._backend.check_storable(value, self._dataset_kwargs)
@@ -3765,6 +3827,34 @@ class PersistentTensorDict(
             if subkey:
                 self._get_tuple((first_key, *subkey[:-1]), default=NO_DEFAULT)
         return self
+
+    def _erase_owner_cache(self, key: tuple, keep_groups: bool) -> None:
+        """Erases the lock caches that hold copies of the leaf at ``key``, after a write into it.
+
+        The group that holds the leaf, and the locked tensordicts that hold
+        the group, cache copies of what the file held (#3989). With
+        ``keep_groups``, the groups that the files among them looked up while
+        locked stay cached: the next nested write needs them.
+        """
+        owner = self._nested_owner(key)
+        if not owner._is_locked:
+            return
+        kept = []
+        if keep_groups:
+            parents = owner.__dict__.get("__lock_parents_weakrefs") or ()
+            for td in (owner, *(ref() for ref in parents)):
+                cache = td._cache if isinstance(td, PersistentTensorDict) else None
+                if cache and (found := cache.get("_get_str")):
+                    groups = {
+                        k: v
+                        for k, v in found.items()
+                        if isinstance(v, PersistentTensorDict)
+                    }
+                    if groups:
+                        kept.append((td, groups))
+        owner._erase_cache_and_parents()
+        for td, groups in kept:
+            td._cache = defaultdict(dict, _get_str=groups)
 
     # Override: asks the file, without listing the keys.
     def _contains_str(self, key):
@@ -3948,6 +4038,7 @@ class PersistentTensorDict(
 
     # Override: reopens the file, and reads the pickles of TensorDict 0.14.
     def __setstate__(self, state):
+        _td_base._FILES_OPENED = True
         backend = state["_backend"]
         try:
             state["file"] = backend.setstate(state)

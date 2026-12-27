@@ -54,9 +54,17 @@ from typing import (
 import numpy as np
 import torch
 from tensordict import base as _td_base
-from tensordict._base.serialization import _check_flat_state_dict_keys
+from tensordict._base.serialization import (
+    _check_flat_state_dict_keys,
+    _record_saved_folder,
+)
 from tensordict._deprecation import warn_deprecated
-from tensordict._lazy import _GATHER, _where_selects_whole, LazyStackedTensorDict
+from tensordict._lazy import (
+    _GATHER,
+    _raise_if_loaded_from_dense,
+    _where_selects_whole,
+    LazyStackedTensorDict,
+)
 from tensordict._nestedkey import NestedKey
 from tensordict._pytree import _register_td_node
 from tensordict._td import is_tensor_collection, NO_DEFAULT, TensorDict, TensorDictBase
@@ -71,9 +79,11 @@ from tensordict.base import (
     _current_definition,
     _is_accepted_class,
     _is_leaf_nontensor,
+    _is_packed,
     _is_tensor_collection,
     _key_through_leaf_error,
     _MetaDataTypeError,
+    _refuse_packed,
     _register_tensor_class,
     _rename_keys_pairs,
     _SELF_NESTING_ERROR,
@@ -1338,6 +1348,7 @@ _TENSORCLASS_MEMBER_NAMES = frozenset(dir(TensorDict)).union(
         "_frozen",
         "_is_tensorclass",
         "_nocast",
+        "_packed_fields",
         "_scalar_fields",
         "_set_dict_warn_msg",
         "_shadow",
@@ -2983,6 +2994,7 @@ def _get_type_hints(cls, with_locals=False, tensor_only=False):
 
     cls._tensordict_fields = frozenset()
     cls._tensorclass_fields = {}
+    cls._packed_fields = {}
     cls._scalar_fields = {}
     try:
         type_hints = get_type_hints(
@@ -3115,6 +3127,16 @@ def _tensorclass_annotation(type_hint: Any) -> type | None:
     return None
 
 
+def _rows_annotation(type_hint: Any) -> type | None:
+    """Return the tensorclass ``T`` of a ``Packed[T]`` or ``Optional[Packed[T]]`` annotation, else ``None``."""
+    args = [type_hint]
+    if get_origin(type_hint) in (Union, UnionType):
+        args = [arg for arg in get_args(type_hint) if arg is not NoneType]
+    if len(args) == 1 and _is_packed(get_origin(args[0])):
+        return _tensorclass_annotation(get_args(args[0])[0])
+    return None
+
+
 def _fits_tensorclass(tensorclass_type: type, entry: Any) -> bool:
     """Return whether ``entry`` is a tensordict whose keys are all fields of ``tensorclass_type``."""
     if not isinstance(entry, TensorDictBase) or is_non_tensor(entry):
@@ -3158,13 +3180,14 @@ def _warn_scalar_field(cls: type, key: str, value: Any) -> None:
 
 
 def _set_tensorclass_type_hints(cls: type, type_hints: dict[str, Any]) -> None:
-    """Store resolved hints and cache the TensorDict-, tensorclass- and scalar-annotated fields."""
+    """Store resolved hints and cache the TensorDict-, tensorclass-, Packed- and scalar-annotated fields."""
     cls._tensordict_fields = frozenset(
         key
         for key, val in type_hints.items()
         if key in cls.__expected_keys__ and _is_tensordict_annotation(val)
     )
     tensorclass_fields = {}
+    packed_fields = {}
     scalar_fields = {}
     for key, val in type_hints.items():
         if key not in cls.__expected_keys__:
@@ -3172,10 +3195,14 @@ def _set_tensorclass_type_hints(cls: type, type_hints: dict[str, Any]) -> None:
         tensorclass_type = _tensorclass_annotation(val)
         if tensorclass_type is not None:
             tensorclass_fields[key] = tensorclass_type
+        rows_type = _rows_annotation(val)
+        if rows_type is not None:
+            packed_fields[key] = rows_type
         scalar_types = _scalar_annotation_types(val)
         if scalar_types is not None:
             scalar_fields[key] = scalar_types
     cls._tensorclass_fields = tensorclass_fields
+    cls._packed_fields = packed_fields
     cls._scalar_fields = scalar_fields
     cls._type_hints = {
         key: _unwrap_array_annotation(val) for key, val in type_hints.items()
@@ -3341,27 +3368,38 @@ def _post_init_members(cls, tensordict: LazyStackedTensorDict, non_tensordict: d
 
 
 def _tensorclass_keys(cls, tensordict: TensorDict) -> list[str]:
-    """Return the tensorclass fields of ``cls`` whose entry in ``tensordict`` fits their class."""
-    return [
+    """Return the tensorclass fields of ``cls`` whose entry in ``tensordict`` fits their class, and the ``Packed[T]`` fields whose rows fit ``T``."""
+    keys = [
         key
         for key, tensorclass_type in cls._tensorclass_fields.items()
         if _fits_tensorclass(tensorclass_type, tensordict._get_str(key, None))
     ]
+    for key, rows_type in cls._packed_fields.items():
+        entry = tensordict._get_str(key, None)
+        if _is_packed(type(entry)) and _fits_tensorclass(rows_type, entry.rows):
+            keys.append(key)
+    return keys
 
 
 def _set_tensorclass_entries(cls, tensordict: TensorDict, keys: list[str]) -> None:
-    """Replace the entries ``keys`` of ``tensordict`` with the tensorclasses of these fields of ``cls``.
+    """Replace the entries ``keys`` of ``tensordict``, or their rows, with the tensorclasses of these fields of ``cls``.
 
     ``tensordict`` must own its nested TensorDicts (a ``copy()``): they are modified in place.
     """
     for key in keys:
-        tensorclass_type = cls._tensorclass_fields[key]
-        entry = tensordict._get_str(key, None)
-        if tensorclass_type._tensorclass_fields and isinstance(entry, TensorDict):
+        parent = tensordict
+        tensorclass_type = cls._tensorclass_fields.get(key)
+        if tensorclass_type is None:
+            tensorclass_type = cls._packed_fields[key]
+            parent, key = tensordict._get_str(key, None), "rows"
+        entry = parent._get_str(key, None)
+        if (
+            tensorclass_type._tensorclass_fields or tensorclass_type._packed_fields
+        ) and isinstance(entry, TensorDict):
             nested_keys = _tensorclass_keys(tensorclass_type, entry)
             if nested_keys:
                 _set_tensorclass_entries(tensorclass_type, entry, nested_keys)
-        tensordict._set_str(
+        parent._set_str(
             key,
             tensorclass_type._from_tensordict(entry, rebuild=False),
             validated=True,
@@ -3379,7 +3417,8 @@ def _from_tensordict_public(
 
     If ``tensordict`` is a :class:`~tensordict.TensorDict`, the entries of the fields
     annotated with a tensorclass (or ``Optional`` of one) that are tensordicts become
-    instances of that tensorclass, recursively. They are set in a shallow copy of
+    instances of that tensorclass, recursively, and so do the rows of a field annotated
+    ``Packed[T]`` (see :class:`~tensordict.Packed`). They are set in a shallow copy of
     ``tensordict``, which keeps its own entries. An entry with keys that the annotated
     class does not declare stays a tensordict. Other backends are wrapped as they are:
     setting a tensorclass in them would write to their storage (e.g. an H5 file).
@@ -3407,7 +3446,9 @@ def _from_tensordict_public(
     """
     # The tensorclass ops rebuild their results with _from_tensordict: their
     # nested entries are already tensorclasses.
-    if cls._tensorclass_fields and isinstance(tensordict, TensorDict):
+    if (cls._tensorclass_fields or cls._packed_fields) and isinstance(
+        tensordict, TensorDict
+    ):
         keys = _tensorclass_keys(cls, tensordict)
         if keys:
             # The copy owns its nested TensorDicts, so the tensorclasses can be
@@ -3616,6 +3657,11 @@ def _holds_loaded(td, loaded) -> bool:
         td, loaded = _td_base._unwrap(td), _td_base._unwrap(loaded)
     if td is loaded:
         return True
+    is_packed = _td_base._is_packed(type(td))
+    if is_packed is not _td_base._is_packed(type(loaded)):
+        return False
+    if is_packed and td.counts.tolist() != loaded.counts.tolist():
+        return False
     if not is_tensor_collection(td) or not is_tensor_collection(loaded):
         # Tensors without elements hold the same data
         return (
@@ -3631,9 +3677,11 @@ def _holds_loaded(td, loaded) -> bool:
             map(_holds_loaded, td.unbind(dim), rows)
         )
     if any(non_tensor):
+        if not all(non_tensor):
+            return False
         old, new = td.tolist(), loaded.tolist()
         has_json = _is_json_serializable(old), _is_json_serializable(new)
-        return all(non_tensor) and (
+        return (
             _check_equal(old, new)
             # a tuple is saved as a list, and NaN does not equal itself: compare
             # the JSON forms. Two values without one can't be told apart.
@@ -3722,7 +3770,10 @@ def _load_memmap(
     if tc_out is not None and (td is out or _holds_loaded(out, td)):
         tc_out._non_tensordict.clear()
         tc_out._non_tensordict.update(result._non_tensordict)
-        return tc_out
+        result = tc_out
+    if not cls._is_non_tensor:
+        # #4174: memmap_() without a path saves into prefix (_saved_folder())
+        _record_saved_folder(result._tensordict, prefix)
     return result
 
 
@@ -3786,6 +3837,7 @@ def _load_memmap_(
             f"instance of {type(self).__name__}. load_memmap() returns it."
         )
     if is_memmap and td._memmap_prefix is not None:
+        _raise_if_loaded_from_dense(td, td._memmap_prefix)
         td.memmap_()
     return self
 
@@ -6326,8 +6378,8 @@ def _get_at_whole_value(self, key, index):
     # _UNSET to keep the value indexed. Only for a top-level field stored in
     # the dense tensordict as an entry of type NonTensorData or MetaData (a
     # NonTensorStack gives a list) that holds a value of a type in
-    # _WHOLE_VALUE_TYPES, read with an int, a slice, a tuple of these or a
-    # list of ints, each int within the batch (#3955). The value comes from the entry, not from
+    # _WHOLE_VALUE_TYPES, read with an int, a slice, None, Ellipsis, a tuple
+    # of these or a list of ints, each int within the batch (#3955). The value comes from the entry, not from
     # getattr: an entry of the instance __dict__ can shadow the field, and
     # obj[index] does not copy it. No compile check here, so that compiled
     # code gives the eager result.
@@ -6355,8 +6407,6 @@ def _get_at_whole_value(self, key, index):
     if entry._tensordict.batch_size[: len(batch_size)] != batch_size:
         return _UNSET
     if type(index) is list:
-        if not index:
-            return _UNSET
         n = batch_size[0]
         for i in index:
             if type(i) is not int or not -n <= i < n:
@@ -6364,9 +6414,13 @@ def _get_at_whole_value(self, key, index):
         return value
     if type(index) is not tuple:
         index = (index,)
-    if not index or len(index) > len(batch_size):
+    if not index:
         # obj[()] raises
         return _UNSET
+    if len(index) > len(batch_size):
+        return _get_at_whole_value(
+            self, key, _index_without_none(index, len(batch_size))
+        )
     for i, n in zip(index, batch_size):
         if type(i) is int:
             if not -n <= i < n:
@@ -6378,9 +6432,27 @@ def _get_at_whole_value(self, key, index):
                 and (i.step is None or (type(i.step) is int and i.step > 0))
             ):
                 return _UNSET
+        elif i is None or i is Ellipsis:
+            return _get_at_whole_value(
+                self, key, _index_without_none(index, len(batch_size))
+            )
         else:
             return _UNSET
     return value
+
+
+def _index_without_none(index, ndim):
+    # The tuple index with None dropped and Ellipsis spelled out as slices,
+    # which read the same batch dims (#3918), or () where obj[index] raises:
+    # for two Ellipsis, or more items than batch dims.
+    items = [i for i in index if i is not None]
+    dots = [k for k, i in enumerate(items) if i is Ellipsis]
+    if len(dots) > 1 or len(items) - len(dots) > ndim:
+        return ()
+    if dots:
+        k = dots[0]
+        items[k : k + 1] = [slice(None)] * (ndim - len(items) + 1)
+    return tuple(items) or (slice(None),)
 
 
 def _data(self):
@@ -6510,6 +6582,7 @@ def _load_state_dict(
         >>> foo.x, foo.name
         (tensor([0., 0., 0.]), 'a')
     """
+    _refuse_packed(self._tensordict, "load_state_dict")
     # Legacy format detection
     if "_tensordict" in state_dict and "_non_tensordict" in state_dict:
         return _load_state_dict_legacy(

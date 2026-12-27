@@ -52,7 +52,7 @@ from tensordict._contextlib import LAST_OP_MAPS
 
 # isort: split
 from tensordict._archive import _td_method
-from tensordict._base.unsupported import _unsupported
+from tensordict._base.unsupported import _NoSelectExclude, _unsupported
 from tensordict._deprecation import (
     deprecated,
     deprecation_message,
@@ -103,6 +103,7 @@ from tensordict.utils import (
     _lock_blocked,
     _LOCK_ERROR,
     _lock_warn,
+    _make_cache_key,
     _maybe_correct_neg_dim,
     _mismatch_keys,
     _pass_modes_to_pool,
@@ -546,6 +547,10 @@ def _rename_entries(
     every tensordict of ``tds``, and never when it is a field of a
     tensorclass (``prune_root=False`` for the fields of the root).
     """
+    for src, dst in pairs:
+        if "rows" in src or "rows" in dst:
+            for td in tds:
+                _check_packed_rename(td, src, dst)
     moves = []
     for td in tds:
         keys = td.keys(include_nested=True)
@@ -697,6 +702,33 @@ def _leaves_on(td: TensorDictBase, device: torch.device) -> bool:
         elif not is_non_tensor(item):
             return False
     return True
+
+
+def _may_misfit(
+    rows: list[tuple[TensorDictBase, TensorDictBase]], own_keys: bool
+) -> bool:
+    """Whether a write of whole rows, as ``(member, row)`` pairs, needs the check of ``_check_packed_write``.
+
+    Traced code reads here only what the write reads: no row that is written into
+    itself, and of the others the keys that the write goes through, in their order.
+    For ``own_keys``, see ``_overwrites_rows`` in ``_lazy.py``.
+    """
+    moved = [(old, new) for old, new in rows if old is not new]
+    for old, new in moved:
+        if (
+            own_keys
+            and type(old) is type(new) is _TENSORDICT_TYPE
+            and _pair_dense_leaves(old._tensordict, new._tensordict, [], [])
+        ):
+            continue  # the same keys, with plain tensors
+        if _holds_packed(new):
+            return True
+        # An entry in a row that stays is one of the value, whose other rows need one too
+        if len(moved) < len(rows) and (
+            _holds_packed(old) if own_keys else list(_PACKED._pairs(old, new, None, ()))
+        ):
+            return True
+    return False
 
 
 def _pair_dense_leaves(
@@ -1018,6 +1050,8 @@ def _restack_like(
             if _is_nested_td(td_value):
                 value = _restack_like(td_value, value, drop)
         entries[key] = value
+    if entries and _is_packed(type(other)):
+        return other._with_rows(entries["rows"])
     return TensorDictBase._new_unsafe(entries, batch_size=other.batch_size)
 
 
@@ -1306,6 +1340,12 @@ def _line_up(
     from tensordict._td import TensorDict
 
     other = _unwrap_tensorclass(other)
+    if _PACKED is not None and (
+        (stack._lazy and _holds_packed(stack)) or (other._lazy and _holds_packed(other))
+    ):
+        # a lazy stack does not read the Packed entries of its members, and a
+        # TensorDict of its leaves would not be one: each member gets its part
+        return None
     dense, shapes = _entry_shapes(stack), _entry_shapes(other)
     if dense.keys() != shapes.keys():
         return None
@@ -1426,6 +1466,20 @@ def _maybe_broadcast_other(
         @wraps(func)
         def new_func(self, *others, **kwargs):
             others, args = others[:n_other], others[n_other:]
+            if (
+                _PACKED is not None
+                # a tensor or a number has no counts
+                and (kwargs or not all([type(x) in _UNCOUNTED for x in others]))
+                and (
+                    _holds_packed(self)
+                    # default stands in for the entry that self lacks
+                    or (
+                        kwargs.get("default") is not None
+                        and any(map(_holds_packed, (*others, *kwargs.values())))
+                    )
+                )
+            ):
+                others, kwargs = _packed_operands(self, op, others, kwargs)
             if keeps_type_error and len(names) == 2:
                 # A tensor without dims next to a tensordict: decided here,
                 # before self is expanded or split. Where it may not go to each
@@ -1603,6 +1657,11 @@ def _maybe_broadcast_other(
             shapes = [shape, *[o.shape for o, f in zip(others, is_operand) if f]]
             shape = torch.broadcast_shapes(*shapes)
             if shape != self_expand.shape:
+                if inplace and shape.numel() != self.numel() and _has_packed(self):
+                    raise RuntimeError(
+                        f"{op}() cannot broadcast a tensordict with a Packed entry from "
+                        f"batch size {list(self.shape)} to {list(shape)} in place."
+                    )
                 self_expand = self_expand.expand(shape)
             for other, flag in zip(others, is_operand):
                 if not flag:
@@ -1747,11 +1806,18 @@ def _maybe_broadcast_other(
                         stack_dim=stack_dim,
                         stack_dim_name=self_expand._td_dim_name,
                     )
+                if wrapped_attr is None and _is_packed(type(self_expand)):
+                    return self_expand._with_batch_tensors(
+                        op, others_map, *args, **kwargs
+                    )
                 # A lazy stack below the root would run the op on the leaves of
                 # its members, which lack the stack dim: call the op on the
                 # stack, or on the tensorclass or TypedTensorDict that wraps it.
+                # So does an entry whose rows lack the batch dims.
                 is_leaf = (
-                    _is_leaf_or_lazy_stack if _has_lazy_stack(self_expand) else None
+                    _is_leaf_or_lazy_stack
+                    if _has_lazy_stack(self_expand)
+                    else _leaf_with_packed()
                 )
                 if (
                     n_other > 1
@@ -1842,6 +1908,583 @@ def _maybe_broadcast_other(
         return new_func
 
     return wrap_func
+
+
+# The class Packed once the process has made such an entry, and None before: the
+# code that every tensordict runs pays one test, and compiled code one guard, for
+# the checks that only concern these entries. It does not say what a class is:
+# see _is_packed.
+_PACKED: Any = None
+# True once the process has made a PersistentTensorDict (an h5 or zarr file):
+# update() looks for files to write only then (#4182)
+_FILES_OPENED: bool = False
+_NUMBERS = frozenset({bool, int, float, complex})
+_UNCOUNTED = _NUMBERS | {Tensor}
+# What the methods that write a file say about a Packed entry
+_SAVE_PACKED = "Store the batch with td.save(path) or torch.save."
+
+
+def _is_packed(cls: type) -> bool:
+    """Whether ``cls`` is :class:`~tensordict.Packed`, whose leaves are rows and do not start with the batch dims."""
+    # the first two tests save compiled code a guard
+    if cls is _TENSORDICT_TYPE or is_dynamo_compiling() and _is_tensorclass(cls):
+        return False
+    return getattr(cls, "_leaves_are_rows", False)
+
+
+def _holds_packed(td: Any, keys: Sequence[NestedKey] | None = None) -> bool:
+    """Whether the tensordict or dict ``td`` is or holds a :class:`~tensordict.Packed` entry; ``False`` for any other value.
+
+    Only called once such an entry exists, and before each pointwise method and
+    write, so it is a tight loop. With ``keys``, only an entry of which one of them
+    selects a part counts, and no other is looked at: compiled code would guard on
+    entries that a write leaves alone.
+    """
+    if keys is not None:
+        return any([_selects_packed(td, _unravel_key_to_tuple(key)) for key in keys])
+    cls = type(td)
+    if cls is _TENSORDICT_TYPE or cls is dict:
+        if cls is dict:
+            values = td.values()
+        elif not is_dynamo_compiling() and td._is_locked:
+            # the answer in the lock cache, without a walk over the leaves
+            return _holds_packed_locked(td)
+        else:
+            values = td._tensordict.values()
+        # tensors only, the most common case, without another call
+        for value in values:
+            if type(value) is not Tensor:
+                break
+        else:
+            return False
+        return _values_hold_packed(values, cls is dict)
+    if cls is _LAZY_STACK_TYPE:
+        if not is_dynamo_compiling() and td._is_locked:
+            return _holds_packed_locked(td)
+        return _values_hold_packed(td.tensordicts, False)
+    if isinstance(td, dict):
+        return _values_hold_packed(td.values(), True)
+    if is_dynamo_compiling():
+        wrapped = _wrapped_entries(cls)
+    else:
+        wrapped = _WRAPPED_ENTRIES.get(cls, False)
+        if wrapped is False:
+            wrapped = _WRAPPED_ENTRIES[cls] = _wrapped_entries(cls)
+    if wrapped is None:
+        # hasattr first, as isinstance() with an abstract class is slow
+        if not hasattr(cls, "items") or not isinstance(td, Mapping):
+            return False
+        return _values_hold_packed(td.values(), True)
+    if wrapped:
+        return _holds_packed(getattr(td, wrapped))
+    if _is_packed(cls):
+        return True
+    if td._is_non_tensor:
+        return False
+    values = td._members_as_lists()
+    if values is None:
+        if td._reads_return_copies:
+            return False
+        values = td.values()
+    return _values_hold_packed(values, False)
+
+
+def _wrapped_entries(cls: type) -> str | None:
+    """Where :func:`_holds_packed` finds the entries of an instance of ``cls``.
+
+    It is the attribute that holds the tensordict that the instance wraps, as for
+    :func:`_unwrap_params`, or the dict of a ``TensorDict`` subclass that reads its
+    entries as a ``TensorDict`` does; ``""`` if the instance reads its own entries
+    in another way, and ``None`` if it is not a tensor collection.
+    """
+    if not _is_tensor_collection(cls):
+        return None
+    if _is_tensorclass(cls):
+        return "_tensordict"
+    if issubclass(cls, torch.nn.Module):
+        return "_param_td"
+    wrapped = getattr(cls, "_wrapped_attr", None)
+    if wrapped:
+        return wrapped
+    td = _TENSORDICT_TYPE
+    if issubclass(cls, td) and all(
+        [
+            getattr(cls, name) is getattr(td, name)
+            for name in (
+                "values",
+                "_members_as_lists",
+                "_reads_return_copies",
+                "_is_non_tensor",
+            )
+        ]
+    ):
+        return "_tensordict"
+    return ""
+
+
+# _wrapped_entries() of each class that _holds_packed meets, out of compile. As for
+# _TENSOR_COLLECTION_MEMO, a class that changes after the first look keeps its answer
+_WRAPPED_ENTRIES: dict[type, str | None] = {}
+
+
+def _holds_packed_locked(td: TensorDictBase) -> bool:
+    """``td._holds_packed_while_locked()``, read straight from the lock cache of ``td`` once it holds the answer."""
+    cache = td._cache
+    if cache is not None:
+        held = cache.get("_holds_packed_while_locked")
+        if held is not None:
+            out = held.get(_NO_ARGUMENTS)
+            if out is not None:
+                return out
+    return td._holds_packed_while_locked()
+
+
+# the key of a call without arguments in a lock cache
+_NO_ARGUMENTS = _make_cache_key((), {})
+
+
+def _values_hold_packed(values: Iterable[Any], is_dict: bool) -> bool:
+    """Whether one of ``values``, the entries of a tensordict or a dict, is or holds a :class:`~tensordict.Packed` entry.
+
+    The loop of :func:`_holds_packed`. It makes no call for a tensor, nor for a
+    TensorDict, a dict or a tensorclass that holds only tensors, and no call of
+    :func:`_holds_packed` for these or a lazy stack: in a process with an entry,
+    each pointwise method on an ordinary tensordict walks its whole tree.
+    """
+    for value in values:
+        cls = type(value)
+        if cls is Tensor:
+            continue
+        if cls is _TENSORDICT_TYPE:
+            entries, in_dict = value._tensordict.values(), False
+        elif cls is dict:
+            entries, in_dict = value.values(), True
+        elif cls is _LAZY_STACK_TYPE:
+            if _values_hold_packed(value.tensordicts, False):
+                return True
+            continue
+        elif isinstance(value, Tensor):
+            continue
+        else:
+            # what a tensorclass holds, without the calls of _unwrap
+            inner = None if is_dict else getattr(value, "_tensordict", None)
+            if inner is None or type(inner) is not _TENSORDICT_TYPE:
+                if _holds_packed(value):
+                    return True
+                continue
+            entries, in_dict = inner._tensordict.values(), False
+        for entry in entries:
+            if type(entry) is not Tensor:
+                break
+        else:
+            continue
+        if _values_hold_packed(entries, in_dict):
+            return True
+    return False
+
+
+def _selects_packed(td: Any, key: tuple[str, ...]) -> bool:
+    """Whether ``key`` selects a part of a :class:`~tensordict.Packed` entry of the tensordict or dict ``td``; ``()`` selects all of ``td``."""
+    cls = type(td)
+    if cls is Tensor or td is None:  # an ordinary entry, or none
+        return False
+    if not key:
+        return _holds_packed(td)
+    if cls is _TENSORDICT_TYPE:
+        return _selects_packed(td._tensordict.get(key[0]), key[1:])
+    if not _is_tensor_collection(cls):
+        if not hasattr(cls, "items") or not isinstance(td, Mapping):
+            return False
+        for name, value in td.items():
+            name = _unravel_key_to_tuple(name)
+            if name[: len(key)] == key[: len(name)] and _selects_packed(
+                value, key[len(name) :]
+            ):
+                return True
+        return False
+    td = _unwrap(td)
+    if _is_packed(type(td)):
+        return key[0] == "rows"  # its one key
+    if td._is_non_tensor:
+        return False
+    members = td._members_as_lists()
+    if members is not None:
+        # reading an entry would stack it
+        return any([_selects_packed(member, key) for member in members])
+    if td._reads_return_copies:
+        return False
+    return _selects_packed(td._get_str(key[0], None), key[1:])
+
+
+def _without_unselected(td: Any, keys: list[tuple[str, ...]]) -> Any:
+    """The entry ``td`` without the :class:`~tensordict.Packed` entries of which no key of ``keys`` selects a part.
+
+    ``td`` itself if there is none. For a walk that only reads the entries: a
+    tensorclass that loses one becomes a ``TensorDict``.
+    """
+    if () in keys or not _holds_packed(td):
+        return td
+    from tensordict import LazyStackedTensorDict, TensorDict
+
+    td = _unwrap(td)
+    members = td._members_as_lists()
+    if members is not None:
+        members = [_unwrap(_without_unselected(member, keys)) for member in members]
+        return LazyStackedTensorDict(*members, stack_dim=td.stack_dim)
+    entries = {}
+    for name, value in td.items():
+        below = [key[1:] for key in keys if key[0] == name]
+        if _is_packed(type(value)):  # with the one key "rows"
+            below = [key for key in below if key[:1] in ((), ("rows",))]
+        if below:
+            entries[name] = _without_unselected(value, below)
+        elif not _holds_packed(value):
+            entries[name] = value
+    if _is_packed(type(td)):
+        return td._with_rows(entries["rows"])
+    return TensorDict._new_unsafe(entries, batch_size=td.batch_size, device=td.device)
+
+
+def _packed_to_update(td: TensorDictBase, value: Any, keys: list[tuple]) -> Any:
+    """The ``value`` of ``td.update_(value, keys_to_update=keys)``, which holds a :class:`~tensordict.Packed` entry, for the walk of ``_update_``.
+
+    Raises if an entry that a key selects has other counts than that of ``td``.
+    The walk visits every entry, and a Packed one only pairs up with one of the
+    same counts, so those of which no key selects a part are left out.
+    """
+    from tensordict import TensorDict
+
+    if _holds_packed(value, keys):
+        value = _check_packed_write(td, value, keys_to_update=keys, broadcasts=True)
+    td = _unwrap(td)
+    members = td._members_as_lists()
+    if members is None and type(td)._update_ is not TensorDictBase._update_:
+        return value  # a view writes key by key
+    if not _is_tensor_collection(type(value)):
+        value = TensorDict.from_dict(dict(value), batch_dims=td.batch_dims)
+    if members is not None:
+        dim = td.stack_dim  # ty: ignore[unresolved-attribute]
+        if value.batch_size[dim : dim + 1] == (len(members),):
+            # update_ of each member leaves them out of its part. A new stack would
+            # hide that this one holds members of td in another order (#3444).
+            return value
+    return _without_unselected(value, keys)
+
+
+def _deepest_keys(keys: Sequence[NestedKey]) -> list[tuple[str, ...]]:
+    """``keys`` as tuples, without those that another of them lies under: the entries that ``update`` writes (``_prune_selected_keys``)."""
+    keys = [_unravel_key_to_tuple(key) for key in keys]
+    under = {key[:i] for key in keys for i in range(1, len(key))}
+    return [key for key in keys if key not in under] if under else keys
+
+
+def _has_packed(td: Any) -> bool:
+    """``_holds_packed``, behind the test that a process without such an entry pays."""
+    return _PACKED is not None and _holds_packed(td)
+
+
+def _check_packed_write(
+    td: TensorDictBase,
+    value: Any,
+    index: Any = NO_DEFAULT,
+    *,
+    keys_to_update: Sequence[NestedKey] | None = None,
+    resizes: bool = False,
+    broadcasts: bool = False,
+    own_keys: bool | None = None,
+    deepest: bool = False,
+) -> Any:
+    """Raises if a :class:`~tensordict.Packed` entry of ``value`` does not fit the entry of ``td`` that it would be written into, and returns ``value``.
+
+    Called before anything is written, and only once such an entry exists. A
+    lazy stack does not join the rows of its members, so a dense ``td`` takes a
+    dense copy of it. One nested in ``value`` raises. For ``own_keys``, see
+    ``_overwrites_rows`` in ``_lazy.py``. With ``deepest``, the write takes only
+    the deeper of a key of ``keys_to_update`` and a key below it, as ``update``
+    does: see :func:`_deepest_keys`.
+    """
+    if is_dynamo_compiling():
+        # it would guard on the entries that the write leaves alone
+        if deepest and keys_to_update:
+            keys_to_update = _deepest_keys(keys_to_update)
+            deepest = False
+        keys = keys_to_update
+        value = _join_packed(value, td)
+        # not "index is not NO_DEFAULT", which guards on the bounds of a slice
+        if own_keys is not None and keys is None:
+            from tensordict._lazy import _whole_rows
+
+            rows = _whole_rows(_unwrap(td), value, index)
+            if rows is not None and not _may_misfit(rows, own_keys):
+                return value
+        holds = _holds_packed(value, keys)
+    elif (cls := type(value)) is _TENSORDICT_TYPE and value._is_locked:
+        # the most common values: what _holds_packed does, without its calls
+        holds = _holds_packed_locked(value)
+    elif cls is _TENSORDICT_TYPE or cls is dict:
+        values = value.values() if cls is dict else value._tensordict.values()
+        for entry in values:
+            if type(entry) is not Tensor:
+                break
+        else:
+            return value
+        holds = _values_hold_packed(values, cls is dict)
+    else:
+        holds = _holds_packed(value)
+    if holds:
+        if deepest and keys_to_update:
+            keys_to_update = _deepest_keys(keys_to_update)
+        if not (isinstance(value, dict) or _is_tensor_collection(type(value))):
+            value = dict(value)  # another mapping
+        value = _join_packed(value, td, _holds_packed)
+        _PACKED._check_write(
+            td,
+            value,
+            index,
+            keys_to_update=keys_to_update,
+            resizes=resizes,
+            broadcasts=broadcasts,
+        )
+    return value
+
+
+def _check_packed_operands(td: TensorDictBase, others: Sequence[Any]) -> None:
+    """Raises if ``td`` and one of ``others`` hold a :class:`~tensordict.Packed` entry with other numbers of rows, or if one of ``others`` is a lazy stack whose entry a dense ``td`` cannot read."""
+    if _PACKED is not None and _holds_packed(td):
+        _PACKED._check_operands(td, others)
+
+
+def _stacks_packed(td: Any, keys: Sequence[NestedKey] | None = None) -> bool:
+    """Whether a lazy stack in the tensordict or mapping ``td`` holds a :class:`~tensordict.Packed` entry, which the stack does not read.
+
+    With ``keys``, only an entry of which one of them selects a part counts.
+    """
+    if _is_tensor_collection(type(td)):
+        td = _unwrap(td)
+        if td._members_as_lists() is not None:
+            return _holds_packed(td, keys)
+        if td._reads_return_copies:
+            return False
+    if keys is not None:
+        keys = [_unravel_key_to_tuple(key) for key in keys]
+    for name, value in td.items():
+        name, below = _unravel_key_to_tuple(name), None
+        if keys is not None:
+            below = [k[len(name) :] for k in keys if k[: len(name)] == name[: len(k)]]
+        if (isinstance(value, dict) or _is_nested_td(value)) and below != []:
+            if _stacks_packed(value, below):
+                return True
+    return False
+
+
+def _check_same_keys(samples: list[TensorDictBase]) -> None:
+    """Raises if only some of the ``samples`` of a lazy stack that holds a :class:`~tensordict.Packed` entry have a key."""
+    keys = [set(_unwrap(sample).keys(True)) for sample in samples]
+    if any([k != keys[0] for k in keys]):
+        key = min(set.union(*keys) - set.intersection(*keys), key=str)
+        raise RuntimeError(
+            "Cannot join the samples of a lazy stack with a Packed entry: only some of "
+            f"them have the key {key!r}."
+        )
+
+
+def _check_shared_keys(td: TensorDictBase) -> None:
+    """``_check_same_keys`` for each lazy stack in ``td``, whose ``contiguous()`` would leave out what only some samples have."""
+    td = _unwrap(td)
+    nodes = td._members_as_lists()
+    if nodes is None:
+        nodes = [value for value in td.values() if _is_nested_td(value)]
+    else:
+        _check_same_keys(nodes)
+    for node in nodes:
+        _check_shared_keys(node)
+
+
+def _reads_packed(stack: TensorDictBase) -> bool:
+    """Whether one of the entries that the lazy ``stack`` has at the top is a :class:`~tensordict.Packed` one: a loop over its items would read it."""
+    members = _unwrap(stack)._members_as_lists()
+    if members is None:
+        return any([_is_packed(type(value)) for value in _unwrap(stack).values()])
+    return any([_reads_packed(member) for member in members])
+
+
+def _join_packed(
+    value: Any,
+    td: TensorDictBase | None = None,
+    holds: Callable[[Any], bool] | None = None,
+) -> Any:
+    """The dense copy of a lazy stack that holds a :class:`~tensordict.Packed` entry, as the stack does not join the rows of its members, or ``value`` itself.
+
+    Also ``value`` itself if ``td``, which takes it, is a lazy stack too. Raises
+    if the members have different keys, rather than leave an entry out.
+    Compiled code would guard on all that it looks at, so it only looks for the
+    entries that a write of the stack reads, and leaves those below for the write
+    of the nested tensordict. ``holds`` replaces this look.
+    """
+    if holds is None:
+        holds = _reads_packed if is_dynamo_compiling() else _holds_packed
+    if (
+        _is_tensor_collection(type(value))
+        and _unwrap(value)._members_as_lists() is not None
+        and (td is None or _unwrap(td)._members_as_lists() is None)
+        and holds(value)
+    ):
+        _check_shared_keys(value)
+        return _unwrap(value).contiguous()
+    return value
+
+
+def _packed_operand(td: TensorDictBase, value: Any) -> Any:
+    """``value`` as an operand of ``td``, which holds a :class:`~tensordict.Packed` entry."""
+    if type(value) is np.ndarray:
+        # one value per element, as a tensor has
+        return torch.as_tensor(value)
+    if not _is_tensor_collection(type(value)) or not _holds_packed(value):
+        return value
+    stack, shape = _unwrap(td), td.batch_size
+    value = _join_packed(value, td, _holds_packed)
+    if value.batch_size != shape:
+        # rows do not broadcast as tensors do
+        value = value.expand(torch.broadcast_shapes(shape, value.batch_size))
+    if stack._members_as_lists() is not None and value.batch_size == shape:
+        # so that each member meets its own part
+        value = value.to_lazystack(stack.stack_dim)
+    return value
+
+
+def _packed_operands(
+    td: TensorDictBase, op: str, others: tuple, kwargs: dict
+) -> tuple[tuple, dict]:
+    """The operands of the pointwise ``op`` on ``td``, which holds a :class:`~tensordict.Packed` entry, in the form that the entry takes.
+
+    Raises if they do not fit the entry.
+    """
+    if (
+        kwargs.get("default") is not None
+        and _unwrap(td)._members_as_lists() is None
+        and _has_lazy_stack(td)
+        and any(_unwrap(x)._members_as_lists() is not None for x in others)
+    ):
+        # joined for td, its entries would not pair with the lazy stacks in td, and
+        # "intersection" would leave them out
+        raise NotImplementedError(
+            "With default=, a lazy stack does not pair with a batch that holds Packed "
+            "entries and lazy stacks. Call contiguous() on both first."
+        )
+    others = tuple(_packed_operand(td, other) for other in others)
+    kwargs = {key: _packed_operand(td, value) for key, value in kwargs.items()}
+    operands = [x for x in (*others, *kwargs.values()) if x is not None]
+    # new_func expands td to the others, and then calls op again
+    fitting = [x for x in operands if getattr(x, "shape", None) == td.batch_size]
+    _PACKED._check_operands(td, fitting)
+    if (
+        any(isinstance(x, Tensor) and x.ndim for x in kwargs.values())
+        # these pass it on by position
+        and op != "lerp"
+        and (op != "clamp" or len(operands) > 1)
+    ):
+        raise NotImplementedError(
+            f"{op.strip('_')}() lines up a tensor given by keyword with the last dims of "
+            "each field, which are not those of the batch in the rows of a Packed "
+            "entry. Pass "
+            + ("a tensor without dims." if "default" in kwargs else "it by position.")
+        )
+    return others, kwargs
+
+
+def _packed_above(td: TensorDictBase, key: tuple[str, ...]) -> list[tuple[str, ...]]:
+    """The keys of the :class:`~tensordict.Packed` entries of ``td`` that ``key`` passes through, the outermost first."""
+    td = _unwrap(td)
+    members = td._members_as_lists()
+    if members is not None:
+        # a member can have an entry that another one lacks
+        return sorted({k for td in members for k in _packed_above(td, key)}, key=len)
+    if len(key) < 2 or type(td)._reads_return_copies is True:  # a file holds none
+        return []
+    entry = td._get_str(key[0], None)
+    if not _is_tensor_collection(type(entry)):
+        return []
+    found = [key[:1]] if _is_packed(type(entry)) else []
+    return found + [(key[0], *k) for k in _packed_above(entry, key[1:])]
+
+
+def _check_packed_above(
+    out: TensorDictBase, source: TensorDictBase, keys: Sequence[NestedKey]
+) -> bool:
+    """Whether one of ``keys`` passes through a :class:`~tensordict.Packed` entry of ``source``, so that each write of a value for its rows into ``out`` needs ``_add_packed_above``.
+
+    Called before the first of ``keys`` is written, in their order. Raises if
+    ``out`` has an entry with other counts there.
+    """
+    found = False
+    if _PACKED is None:
+        return found
+    for i, key in enumerate(keys):
+        if type(key) is not tuple or "rows" not in key:
+            continue
+        for above in _packed_above(source, key):
+            found = True
+            if any(above[: len(k)] == k for k in map(_unravel_key_to_tuple, keys[:i])):
+                continue  # an earlier key replaces the entry
+            present = out._get_tuple(above, None)
+            if present is not None:
+                source._get_tuple(above, NO_DEFAULT)._check_same_counts(present)
+    return found
+
+
+def _add_packed_above(
+    out: TensorDictBase, source: TensorDictBase, key: NestedKey
+) -> None:
+    """Gives ``out`` the :class:`~tensordict.Packed` entries of ``source`` that ``key`` passes through, without fields, where it lacks them.
+
+    Writing a value for the rows of ``source`` into ``out`` at ``key`` would
+    otherwise create plain tensordicts, which have no counts.
+    """
+    for above in _packed_above(source, key) if type(key) is tuple else ():
+        if out._get_tuple(above, None) is None:
+            entry = source._get_tuple(above, NO_DEFAULT).empty()
+            entry.names = None  # it takes those of out
+            out._set_tuple(
+                above, entry, inplace=False, validated=False, non_blocking=False
+            )
+
+
+def _refuse_rows(td: Any, keys: Iterable[NestedKey], what: str, advice: str) -> None:
+    """Raises if one of ``keys`` lies in the rows of a :class:`~tensordict.Packed` entry of ``td``, which ``what`` does not line up with the batch."""
+    for key in keys:
+        if type(key) is tuple and "rows" in key and _packed_above(td, key):
+            raise NotImplementedError(
+                f"{what} does not support {key}, in the rows of a Packed entry. {advice}"
+            )
+
+
+def _check_packed_rename(
+    td: TensorDictBase, old_key: NestedKey, new_key: NestedKey
+) -> None:
+    """Raises if the entry at ``old_key`` would enter or leave the rows of a :class:`~tensordict.Packed` entry.
+
+    Only a tuple with ``"rows"`` passes through an entry: the callers test for it first.
+    """
+    old, new = (
+        _packed_above(td, key)[-1:] if type(key) is tuple else []
+        for key in (old_key, new_key)
+    )
+    if old != new:
+        raise RuntimeError(
+            f"Cannot rename {old_key!r} to {new_key!r}: the rows of the Packed entry "
+            f"{(old or new)[0]} do not have the batch size of other entries."
+        )
+
+
+def _refuse_packed(
+    td: Any, method: str, advice: str = "Exclude them, or work on their rows."
+) -> None:
+    """Raises if ``td`` is or holds a :class:`~tensordict.Packed` entry, whose counts ``method`` would lose."""
+    if _PACKED is not None and _holds_packed(td):
+        raise NotImplementedError(
+            f"{method} does not support Packed entries: the number of rows of each "
+            f"element would be lost. {advice}"
+        )
 
 
 __base__setattr__ = torch.nn.Module.__setattr__
@@ -2414,7 +3057,24 @@ def _is_leaf_or_lazy_stack(cls: Type) -> bool:
         issubclass(cls, LazyStackedTensorDict)
         or _is_tensorclass(cls)
         or getattr(cls, "_wrapped_attr", None) is not None
+        or _is_packed(cls)
     )
+
+
+def _is_leaf_or_packed(cls: Type) -> bool:
+    """Returns ``True`` for a leaf of ``_default_is_leaf`` and a :class:`~tensordict.Packed` entry."""
+    return _default_is_leaf(cls) or _is_packed(cls)
+
+
+def _leaf_with_packed() -> Callable[[Type], bool] | None:
+    """The ``is_leaf`` of an operation that hands a batch-shaped tensor to each leaf.
+
+    It calls itself on a :class:`~tensordict.Packed` entry, whose leaves do not
+    start with the batch dims. ``None``, the default, until such an entry exists.
+    """
+    if _PACKED is not None:
+        return _is_leaf_or_packed
+    return None
 
 
 def _is_leaf_or_sub_tensordict(cls: Type) -> bool:
@@ -2522,6 +3182,22 @@ def _nested_nodes(td: TensorDictBase) -> Iterator[TensorCollection]:
         node = value._tensordict if is_tensorclass(value) else value
         if not node._lazy:
             yield from _nested_nodes(node)
+
+
+def _stand_in(
+    td: TensorDictBase, item: TensorDictBase, is_update: bool
+) -> TensorDictBase:
+    """What ``_apply_nest`` pairs the nested tensordict ``item`` of ``td`` with if the other tensordict lacks it.
+
+    A stand-in with no entries pairs every leaf below with the default (#3630).
+    ``update_`` keeps the entries of the parent ``td`` that are no tensors, of
+    which ``_skip_non_tensor_dest`` skips the non-tensor ones (#3605). A Packed
+    entry only pairs up with one of the same counts: it gets one, and no entry of
+    the parent that has its name.
+    """
+    if _PACKED is not None and _is_packed(type(item)):
+        return item.empty()
+    return td.empty(recurse=is_update and not _has_packed(item))
 
 
 def _skip_non_tensor_dest(fn: Callable) -> Callable:
@@ -2656,8 +3332,9 @@ def _tell_of_copies(td: TensorDictBase, leaves: Iterator, items: bool) -> Iterat
     yield from leaves
 
 
-def _raise_on_exclusive_keys(method: str) -> None:
-    """Raises because ``method`` would drop the keys that some members of a lazy stack lack."""
+def _raise_on_exclusive_keys(td: TensorDictBase, method: str) -> None:
+    """Raises because ``method`` would drop the keys that some members of the lazy stack ``td`` lack."""
+    _refuse_packed(td, method)
     raise RuntimeError(
         f"the method {method} cannot complete when there are exclusive keys."
     )
@@ -2666,8 +3343,11 @@ def _raise_on_exclusive_keys(method: str) -> None:
 def _has_top_level_exclusive_keys(td: TensorDictBase) -> bool:
     """Whether the members of the lazy stack ``td`` differ in their top-level keys.
 
-    Call it only when ``td._has_exclusive_keys`` is set, that is on a lazy stack.
+    Call it only when ``td._has_exclusive_keys`` is set, that is on a lazy stack
+    or a Packed entry.
     """
+    if _is_packed(type(td)):
+        return True
     keys = set(td.keys())
     return any(set(member.keys()) != keys for member in td.tensordicts)
 
@@ -2954,6 +3634,11 @@ def _filter_empty(td: TensorDictBase) -> bool:
     for key, val in list(td.items()):
         cls = type(val)
         if not _is_tensor_collection(cls):
+            continue
+        if _is_packed(type(td)) or _is_packed(cls):
+            # its counts stay, also without fields
+            _filter_empty(val._tensordict if _is_tensorclass(cls) else val)
+            kept = True
             continue
         if _pass_through(val):
             if val.is_empty():
@@ -3521,13 +4206,6 @@ def _trie_keys(trie: dict, prefix: tuple[str, ...] = ()) -> Iterator[tuple[str, 
             yield from _trie_keys(child, (*prefix, part))
 
 
-def _update_keeping_whole_entries(
-    dest: TensorCollection, source: Any, **kwargs: Any
-) -> TensorCollection:
-    """``dest.update(source, **kwargs)``, with which the ``tensordict.nn`` modules write their outputs (#3360, #3367)."""
-    return dest.update(source, **kwargs)
-
-
 def _warn_unsupported_operand(op: str, other: Any, result: bool) -> None:
     """Warns that ``op`` (``"__xor__"``, ``"__lt__"``, ...) returns ``result`` for ``other``, which is not a tensor collection, a tensor or a number, until 0.17 (#2979)."""
     if is_compiling():
@@ -3573,14 +4251,15 @@ def _warn_get_kwargs(
 
 def _unwrap(td: TensorDictBase) -> TensorDictBase:
     """The tensordict that ``td`` holds its entries in: the one that a tensorclass or a TypedTensorDict wraps, else ``td``."""
-    while True:
+    while type(td) is not _TENSORDICT_TYPE:
         if _is_tensorclass(type(td)):
             td = td._tensordict
         elif getattr(type(td), "_wrapped_attr", None) is not None:
             # a TypedTensorDict
             td = getattr(td, type(td)._wrapped_attr)
         else:
-            return td
+            break
+    return td
 
 
 def _has_lazy_stack(td: TensorDictBase) -> bool:
@@ -3662,6 +4341,146 @@ def _copy_of_entries(
                 value = _copy_of_entries(value, nested, None if copied else set())
         copies[name] = value
     return TensorDict._new_unsafe(copies, batch_size=td.batch_size, device=td.device)
+
+
+def _held_files(td: TensorDictBase) -> dict[tuple[str, ...], TensorDictBase]:
+    """The h5 and zarr files in ``td``, by their key as a tuple: ``()`` if it is one, or wraps one.
+
+    The members of a lazy stack are left out: ``update`` writes these files.
+    """
+    if type(td) is not _TENSORDICT_TYPE:
+        from tensordict._td import TensorDict
+        from tensordict.persistent import PersistentTensorDict
+
+        td = _unwrap(td)
+        if not isinstance(td, TensorDict):
+            return {(): td} if isinstance(td, PersistentTensorDict) else {}
+    return {
+        (name, *path): file
+        for name, value in td._tensordict.items()
+        # the first two tests only save time
+        if type(value) is not Tensor
+        and (type(value) is _TENSORDICT_TYPE or _is_tensor_collection(type(value)))
+        for path, file in _held_files(value).items()
+    }
+
+
+def _update_held_files(
+    td: TensorDictBase,
+    stack: TensorDictBase,
+    keys_to_update: tuple | None,
+    non_blocking: bool,
+) -> bool:
+    """Calls ``td.update_(stack)`` if it writes into an h5 or zarr file that ``td`` is or holds, else returns ``False``.
+
+    ``update`` would write into the rows of the file, which are copies. What
+    ``update_`` cannot write raises before anything is written.
+    """
+    files = _held_files(td)
+    if not files:
+        return False
+    from tensordict.tensorclass import NonTensorData, NonTensorDataBase
+
+    dim = slice(stack.stack_dim, stack.stack_dim + 1)
+    if td.shape[dim] != stack.shape[dim]:
+        return False
+    keys = set(_all_leaf_keys(stack))
+    if keys_to_update is not None:
+        selection = _selection_trie(keys_to_update)
+        keys = {key for key in keys if _is_key_selected(key, selection)}
+    in_files = {
+        key: (file, key[len(path) :])
+        for path, file in files.items()
+        for key in keys
+        if key[: len(path)] == path != key
+    }
+    if not in_files:
+        # nothing for the file: if it is td, it stays as it is
+        return () in files
+    held = td.keys(True, True, is_leaf=_is_leaf_nontensor)
+    # next to a lazy stack, update_() skips the entries that only some rows have,
+    # and broadcasts the rows from the wrong end
+    held = () if _has_lazy_stack(td) else map(_unravel_key_to_tuple, held)
+    refused = keys.difference(held)
+    # the non-tensor data in the files: one value for all rows, written as by a
+    # dense source
+    shared = {}
+    for key, (file, subkey) in in_files.items():
+        if key in refused or not _is_non_tensor(file.entry_class(subkey)):
+            continue
+        # a tensor for non-tensor data of the file: update() raises as it did,
+        # before it writes the file
+        try:
+            value = stack.get(key, None)
+        except (TypeError, AttributeError):
+            # the rows mix tensors and non-tensor data: a TypeError if a row with
+            # non-tensor data comes first, an AttributeError if a tensor does
+            return False
+        if isinstance(value, Tensor):
+            return False
+        # one value if all rows hold it
+        value = getattr(value, "data", NO_DEFAULT)
+        if value is NO_DEFAULT:
+            refused.add(key)
+        else:
+            shared[key] = value
+    for key, (file, subkey) in in_files.items():
+        if key not in refused and file._storage_is_read_only():
+            # raises the error of the file
+            file.set_(subkey, file.get(subkey))
+    if refused:
+        raise KeyError(
+            "update() cannot write the entries "
+            f"{[unravel_key(key) for key in sorted(refused)]} of a lazy stack into, or "
+            "next to, an h5 or zarr file: the destination lacks them, the file "
+            "holds non-tensor data there that the rows do not share, or the "
+            "destination holds a lazy stack too. "
+            "Call to_tensordict() on the lazy stack first: this leaves out the "
+            "entries that only some rows have."
+        )
+    converted = []
+    for key in keys.difference(in_files):
+        value = td._get_tuple(key, None)
+        if isinstance(value, NonTensorDataBase):
+            # update_() does not write into a value that all rows share
+            converted.append((key, value))
+            td._set_tuple(
+                key,
+                value.maybe_to_stack(),
+                inplace=False,
+                validated=True,
+                non_blocking=non_blocking,
+            )
+    source = stack
+    if keys_to_update is not None or shared:
+        # update_(keys_to_update=...) makes a lazy stack of files dense
+        keys -= shared.keys()
+        source = stack._fast_apply(
+            lambda key, value: value if _unravel_key_to_tuple(key) in keys else None,
+            named=True,
+            nested_keys=True,
+            filter_empty=True,
+            is_leaf=_is_leaf_nontensor,
+        )
+    try:
+        td.update_(source, non_blocking=non_blocking)
+    except BaseException:
+        # leave what the call found
+        for key, value in converted:
+            td._set_tuple(
+                key, value, inplace=False, validated=True, non_blocking=non_blocking
+            )
+        raise
+    for key, value in shared.items():
+        file, subkey = in_files[key]
+        old = file.get(subkey)
+        same = getattr(old, "data", NO_DEFAULT) == value
+        if not (isinstance(same, bool) and same):
+            file.set_(subkey, NonTensorData(value, batch_size=old.batch_size))
+            # a locked file would read the old value (#3589)
+            holder = file._get_tuple(subkey[:-1], NO_DEFAULT) if subkey[1:] else file
+            holder._erase_cache_and_parents()
+    return True
 
 
 def _has_nested_copies(td: TensorDictBase) -> bool:
@@ -3922,8 +4741,18 @@ def _read_at_members(td: TensorDictBase, source: TensorDictBase, key: tuple) -> 
         if not _is_tensor_collection(type(source)):
             return None
         td, source = td._get_str(part, None), source._get_str(part, None)
-        if td is None:
+        if td is None or source is None:
             return None
+        if members and type(td) is not Tensor and _is_packed(type(td)):
+            # its rows lack the stack dims: read those of the element
+            if not _is_packed(type(source)):
+                raise RuntimeError(
+                    "A Packed entry in a lazy stack takes the rows of another Packed "
+                    f"entry, got a {type(source).__name__}."
+                )
+            for dim, _, index in members:
+                source = source[(slice(None),) * dim + (index,)]
+            members = []
     if not isinstance(source, Tensor):
         return None
     for i, (dim, size, index) in enumerate(members):
@@ -4039,11 +4868,18 @@ def _skipped_rows(
             lazy[name] = skip
         if skip:
             continue
+        if not _held_by_member(input_td, path) or _lazy_on_path(td, path):
+            continue
+        if _PACKED is not None and _packed_above(td, path):
+            # the rows of a Packed entry are not the elements of the batch, and
+            # what only some members hold does not say which rows it is for
+            raise RuntimeError(
+                "Cannot write into the rows of a Packed entry from a lazy stack of "
+                f"which only some members have the key {key!r}."
+            )
         if (
-            _held_by_member(input_td, path)
-            and not _lazy_on_path(td, path)
             # a row of these cannot be written, or shares its memory (expanded)
-            and not _is_unbatched(leaf)
+            not _is_unbatched(leaf)
             and not leaf.is_nested
             and leaf.layout is torch.strided
             and 0 not in leaf.stride()
@@ -5049,7 +5885,11 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
     _map_on_dense_copies: bool = False
     # Whether the members of a lazy stack have different keys, which to_dict
     # and state_dict would silently drop (a property on LazyStackedTensorDict).
+    # Packed sets it too: these methods would drop its counts.
     _has_exclusive_keys: bool = False
+    # Whether the leaves are rows, which do not start with the batch dims
+    # (Packed): see _is_packed.
+    _leaves_are_rows: bool = False
     # Set by TypedTensorDict to the name of the attribute that holds the
     # tensordict it wraps, "_source": the pointwise ops see that a typed
     # operand over a lazy stack mixes with a dense receiver (#2759).
@@ -5529,6 +6369,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                             ) from err
                         value = broadcast
 
+            if _PACKED is not None:
+                value = _check_packed_write(self, value, index)
             keys = set(self.keys())
             subtd = None
             for value_key, item in value.items():
@@ -6620,6 +7462,18 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
     # A set of weakrefs to the views over self that hold a lock cache, once one did
     _cache_views: Any = None
 
+    @_cache_while_locked
+    def _holds_packed_while_locked(self) -> bool:
+        """Whether this locked TensorDict or lazy stack holds a :class:`~tensordict.Packed` entry, which its lock cache keeps.
+
+        ``_holds_packed`` asks it: otherwise, once the process has an entry, each
+        pointwise method on a locked tree, as in a training loop, walks the whole
+        tree. The lock keeps the tree as it is, and ``unlock_()`` erases the cache.
+        """
+        if type(self) is _TENSORDICT_TYPE:
+            return _values_hold_packed(self._tensordict.values(), False)
+        return _values_hold_packed(self.tensordicts, False)
+
     def _erase_cache(self):
         self._cache = None
         # The views over self keep a cache of their own: erase it too, also
@@ -6653,8 +7507,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         through and that adds or replaces a leaf, such as ``make_memmap``:
         the cached leaf lists, ``detach()`` and ``flatten_keys()`` of the
         tensordict and of its lock parents would keep the old leaf (#3589).
-        A write into the storage of a leaf needs no call. Eager only: compiled
-        code would guard on the cache.
+        A write into the storage of a tensor leaf needs no call, but a write
+        into a file does: the cache holds copies of what the file held (#3989).
+        Eager only: compiled code would guard on the cache.
         """
         # Skip what holds no cache: the setattr of a TensorDictParams parent
         # (nn.Module.__setattr__) costs more than the check
@@ -6741,8 +7596,14 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             return False
         if self._has_names() and name in self.names:
             return True
+        members = self._members_as_lists()
+        if members is not None and _has_packed(self):
+            # a lazy stack cannot read its Packed entries
+            return any(td._check_dim_name(name) for td in members)
         for key in self.keys():
-            if _is_tensor_collection(self.entry_class(key)):
+            cls = self.entry_class(key)
+            # the rows of a Packed entry have the names of their own dims
+            if _is_tensor_collection(cls) and not _is_packed(cls):
                 if self._get_str(key, NO_DEFAULT)._check_dim_name(name):
                     return True
         else:
@@ -8310,6 +9171,20 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             if len(keys_to_update) == 0:
                 return self
             keys_to_update = unravel_key_list(keys_to_update)
+        if _PACKED is not None:
+            if is_dynamo_compiling() and not _is_packed(type(self)):
+                # compiled code checks each entry when update() merges it: to look
+                # for them here would guard on values that update() moves without
+                # reading. It reads those of a lazy stack.
+                input_dict_or_td = _join_packed(input_dict_or_td, self)
+            else:
+                input_dict_or_td = _check_packed_write(
+                    self,
+                    input_dict_or_td,
+                    resizes=update_batch_size,
+                    keys_to_update=keys_to_update,
+                    deepest=True,
+                )
         return self._update_entries(
             input_dict_or_td,
             clone=clone,
@@ -8393,6 +9268,10 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     f"batch_size of source={input_dict_or_td.batch_size}, batch_size of dest={self.batch_size}, "
                     f"keys in dest but not in source: {{{keys_dest - keys_source}}}."
                 )
+            if isinstance(self, _NoSelectExclude):
+                # an h5 or zarr file (or a store) cannot exclude: raise
+                # before the batch size changes (#4236)
+                self.exclude(inplace=True)
             # We can swap target with value if the batch sizes are incongruent. We must make sure the id of target
             # stays the same though
             self.batch_size = ()
@@ -8454,7 +9333,19 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 raise ValueError(_SELF_NESTING_ERROR.format(input_key))
             # the key must be a string by now. Let's check if it is present
             if target is not None:
-                if not is_leaf(type(target)) and not is_leaf(type(value)):
+                if (
+                    not is_leaf(type(target))
+                    and not is_leaf(type(value))
+                    # a Packed entry replaces an entry of another kind
+                    and not (
+                        not subkey
+                        and _is_packed(type(value))
+                        and (
+                            not _is_packed(type(target))
+                            or (update_batch_size and target.shape != value.shape)
+                        )
+                    )
+                ):
                     if subkey:
                         sub_keys_to_update = _prune_selected_keys(
                             keys_to_update, firstkey
@@ -8486,10 +9377,37 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
                         value_is_lazy_stack = isinstance(value, LazyStackedTensorDict)
                         target_is_lazy_stack = isinstance(target, LazyStackedTensorDict)
+                        if (
+                            inplace
+                            and value_is_lazy_stack
+                            # is_compiling() first: compiled code never reads the flag
+                            and not is_compiling()
+                            and _FILES_OPENED
+                            and not self._reads_return_copies
+                            and _update_held_files(
+                                target,
+                                value,
+                                _prune_selected_keys(keys_to_update, firstkey),
+                                non_blocking,
+                            )
+                        ):
+                            # the rows of a file are copies (#4182)
+                            continue
                         if value_is_lazy_stack and not target_is_lazy_stack:
                             sub_keys_to_update = _prune_selected_keys(
                                 keys_to_update, firstkey
                             )
+                            if _PACKED is not None and (
+                                _is_packed(type(self))
+                                or _holds_packed(target)
+                                or _holds_packed(value, sub_keys_to_update)
+                            ):
+                                raise NotImplementedError(
+                                    f"update() would make a lazy stack of the entry {firstkey!r}, "
+                                    "as the new value is one, and a lazy stack does not join "
+                                    "the rows of Packed entries. Call contiguous() on the "
+                                    "value first."
+                                )
                             self._set_tuple(
                                 key,
                                 LazyStackedTensorDict(
@@ -8537,6 +9455,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     update_batch_size
                     and _is_tensor_collection(type(target))
                     and type(target) is type(value)
+                    and not _is_packed(type(target))  # replaced below
                     and target.shape != value.shape
                 ):
                     batch_size_changed = True
@@ -8734,6 +9653,12 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             if len(keys_to_update) == 0:
                 return self
             keys_to_update = [_unravel_key_to_tuple(key) for key in keys_to_update]
+            if _PACKED is not None and _holds_packed(input_dict_or_td):
+                # only the keys that _update_ writes: see _narrow_update_keys
+                keys = keys_to_update
+                if len(keys) > 1:
+                    keys = _narrow_update_keys(input_dict_or_td, keys)
+                input_dict_or_td = _packed_to_update(self, input_dict_or_td, keys)
         try:
             result = self._update_(
                 input_dict_or_td,
@@ -9070,6 +9995,10 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 else:
                     if vals:
                         return vals, other_val, None
+        if _PACKED is not None:
+            input_dict_or_td = _check_packed_write(
+                self, input_dict_or_td, broadcasts=True
+            )
         keys, vals = self._items_list(True, True)
         source = dict(zip(*input_dict_or_td._items_list(True, True)))
         new_keys = [key for key in keys if key in source]
@@ -9179,6 +10108,10 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         has_non_tensor = input_dict_or_td._has_non_tensor
         if not self._reads_return_copies and not has_non_tensor and not new_rows:
             return vals, other_val, None
+        if has_non_tensor and _PACKED is not None and _stacks_packed(self):
+            # finish() cannot read a Packed entry from a lazy stack: pair the
+            # members, which can raise, before anything is written
+            input_dict_or_td = _restack_like(self, input_dict_or_td, drop=True)
 
         def finish():
             rows = new_rows and _write_skipped_rows(new_rows, leaves, non_blocking)
@@ -9293,9 +10226,18 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             keys_to_update = [
                 _unravel_key_to_tuple(key) for key in unravel_key_list(keys_to_update)
             ]
+        idx = _entry_index(idx)
+        if _PACKED is not None:
+            # only the keys that _update_at_ writes: see _narrow_update_keys
+            keys = keys_to_update
+            if keys is not None and len(keys) > 1:
+                keys = _narrow_update_keys(input_dict_or_td, keys)
+            input_dict_or_td = _check_packed_write(
+                self, input_dict_or_td, idx, keys_to_update=keys, own_keys=True
+            )
         return self._update_at_(
             input_dict_or_td,
-            _entry_index(idx),
+            idx,
             clone=clone,
             non_blocking=non_blocking,
             keys_to_update=keys_to_update,
@@ -9362,7 +10304,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
         The copy is made with :meth:`~.copy`, and the new entries are written
         into it with :meth:`~.update`: nested tensordicts are merged, and the
-        tensordict does not change. With no entry to write, ``replace``
+        tensordict does not change. A :class:`~tensordict.Packed` value replaces
+        the entry at its key instead, whatever its counts; one inside a nested
+        tensordict or dict is merged. With no entry to write, ``replace``
         returns ``self``.
 
         When both a positional argument and ``**kwargs`` are given, the
@@ -9445,9 +10389,26 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 raise RuntimeError(
                     f"Cannot use object type {type(dict_to_replace)} to update values in tensordict."
                 )
-            if dict_to_replace.is_empty():
+            if dict_to_replace.is_empty() and not _has_packed(dict_to_replace):
                 return self
         result = self.copy()
+        if _PACKED is not None and (
+            is_dynamo_compiling() or _holds_packed(dict_to_replace)
+        ):
+            # update would merge the rows of two Packed entries. Look at the entry
+            # of result first: compiled code would guard on a value that update moves
+            present = []
+            for key in dict_to_replace.keys():
+                key = _unravel_key_to_tuple(key)
+                if key in _packed_above(result, (*key, "rows")):
+                    present.append(key)
+            if present:
+                dict_to_replace = _join_packed(dict_to_replace)
+                for key, value in dict_to_replace.items():
+                    if _unravel_key_to_tuple(key) in present and _is_packed(
+                        type(value)
+                    ):
+                        result.set(key, value)
         # using update makes sure that any optimization (e.g. for lazy stacks) is done properly
         result.update(dict_to_replace)
         return result
@@ -9525,9 +10486,11 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         if len(key) > 1:
             # Only a plain TensorDict keeps a plain, unlocked TensorDict on
             # the path. Anything else is replaced, level by level.
+            # A Packed entry stays too: it creates the tensordict in its rows.
             td = self._get_str(key[0], None) if type(self) is TensorDict else None
             if type(td) is not TensorDict or td.is_locked:
-                td = self._create_nested_str(key[0])
+                if td is None or not _is_packed(type(td)):
+                    td = self._create_nested_str(key[0])
             td._create_nested_tuple(key[1:])
         else:
             self._create_nested_str(key[0])
@@ -10271,6 +11234,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # a TypedTensorDict over a lazy stack lists the leaves of each
             # member (#2772): read them stacked, as self lists them
             value = value.to_tensordict()
+        _check_packed_operands(self, (value,))
         keys_self, vals_self = self._items_list(True, True)
         # keep the keys that self lacks: they raise below
         (value,) = _match_stack_dims(self, keys_self, value, default=True)
@@ -10548,6 +11512,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             if old_key not in self.keys(include_nested=isinstance(old_key, tuple)):
                 raise KeyError(f"Key {old_key} not found in tensordict.")
             return
+        if "rows" in old_key or "rows" in new_key:
+            _check_packed_rename(self, old_key, new_key)
         value = self.get(old_key, default=NO_DEFAULT)
         # only a tuple can lie inside another key; skipping the check for a
         # str keeps the common renames as fast as before
@@ -10931,6 +11897,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             if propagate_lock and self.is_locked and result is not None:
                 result.lock_()
             return result
+        if out is not None or others and inplace:
+            # before anything is written
+            _check_packed_operands(self, (*others, out))
         result = self._apply_nest(
             fn,
             *others,
@@ -11083,6 +12052,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 raise TypeError(
                     f"named_apply() got an unexpected keyword argument {ignored[0]!r}"
                 )
+        if out is not None or others and inplace:
+            # before anything is written
+            _check_packed_operands(self, (*others, out))
         result = self._apply_nest(
             fn,
             *others,
@@ -11459,12 +12431,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     if is_leaf is _is_leaf_written and _others[0] is None:
                         # a walk of update_, which has one other tensordict
                         nested_fn = _skip_non_tensor_dest(fn)
-                    # A stand-in with no entries pairs every leaf below with
-                    # the default (#3630). update_ keeps the non-tensor entries
-                    # of the parent, which _skip_non_tensor_dest skips (#3605).
                     _others = [
                         (
-                            self.empty(recurse=is_leaf is _is_leaf_written)
+                            _stand_in(self, item, is_leaf is _is_leaf_written)
                             if _other is None
                             else _other
                         )
@@ -11616,6 +12585,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 or is_leaf is _default_is_leaf
                 or is_leaf is _NESTED_TENSORS_AS_LISTS
                 or is_leaf is _is_leaf_or_lazy_stack
+                or is_leaf is _is_leaf_or_packed
             )
             and self._is_dense_node()
         ):
@@ -11711,6 +12681,12 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 "An in-place shape operation that changes the batch size is not "
                 f"supported on {type(self).__name__}: call to_tensordict() first, "
                 "or use inplace=False."
+            )
+        if _PACKED is not None and _holds_packed(self) and _has_lazy_stack(self):
+            # before anything is written: it would raise at the entry
+            raise NotImplementedError(
+                "An in-place shape operation is not supported on a lazy stack that "
+                "holds a Packed entry: use inplace=False, or call contiguous() first."
             )
         keys = list(self.keys())
         for key in keys:
@@ -12187,6 +13163,12 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
     ):
         num_workers = pool._processes
         dim = _maybe_correct_neg_dim(dim, self.batch_size)
+        if out is not None and dim != 0 and _has_packed(out):
+            raise NotImplementedError(
+                f"map() writes each result into a piece of out, and a piece along dim "
+                f"{dim} has a copy of the rows of a Packed entry. Call map() without "
+                "out, or over the first dim."
+            )
 
         self_split = _split_tensordict(
             self,
@@ -12249,13 +13231,13 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 if item is not None:
                     if out is not None:
                         if chunksize == 0:
-                            out[base_index + (start,)].update_(item)
+                            index = base_index + (start,)
                             start += 1
                         else:
                             end = start + item.shape[dim]
-                            chunk = base_index + (slice(start, end),)
-                            out[chunk].update_(item)
+                            index = base_index + (slice(start, end),)
                             start = end
+                        out[index].update_(item)
                     else:
                         imaplist.append(item)
             del imap
@@ -13357,6 +14339,15 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         if self._contiguous_via_to_tensordict:
             result = self.to_tensordict()
             return result.contiguous(canonical=True) if canonical else result
+        return self._contiguous_outplace(canonical)
+
+    def _contiguous_outplace(self, canonical: bool) -> Self:
+        """Returns a tensordict of contiguous leaves: ``contiguous`` without ``inplace``.
+
+        Called without ``_contiguous_via_to_tensordict``. With ``canonical``,
+        each leaf also gets a storage of its own size. The default calls
+        ``contiguous`` on each entry.
+        """
         if canonical:
             source = {
                 key: (
@@ -13447,8 +14438,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             [('0', 'bias'), ('0', 'weight')]
             >>> _ = model.load_state_dict(params.flatten_keys(".").to_dict())
         """
+        _refuse_packed(self, "flatten_keys")
         if self._has_exclusive_keys:
-            _raise_on_exclusive_keys("flatten_keys")
+            _raise_on_exclusive_keys(self, "flatten_keys")
         if inplace:
             return self._flatten_keys_inplace(separator=separator, is_leaf=is_leaf)
         return self._flatten_keys_outplace(separator=separator, is_leaf=is_leaf)
@@ -13603,7 +14595,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             >>> _ = model.load_state_dict(params.flatten_keys(".").to_dict())
         """
         if self._has_exclusive_keys:
-            _raise_on_exclusive_keys("unflatten_keys")
+            _raise_on_exclusive_keys(self, "unflatten_keys")
         if not inplace:
             result = self._clone(recurse=False)
             if not result._unflatten_keys_fast(separator):
@@ -13762,6 +14754,13 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # a key set may be an iterator, read once
             dict_sets.append(key_set)
             for key in key_set:
+                if type(key) is tuple and _PACKED is not None:
+                    flat = _unravel_key_to_tuple(key)
+                    if "rows" in flat and _packed_above(self, flat):
+                        raise NotImplementedError(
+                            f"split_keys() cannot split the Packed entry that {key} is a "
+                            "field of. Use select() and exclude(), which keep its counts."
+                        )
                 try:
                     val = last_out.pop(key, default)
                 except KeyError:

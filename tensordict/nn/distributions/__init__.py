@@ -3,7 +3,6 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
-from tensordict._deprecation import deprecated_attributes
 from tensordict.nn.distributions import continuous, discrete
 from tensordict.nn.distributions.composite import CompositeDistribution
 from tensordict.nn.distributions.continuous import (
@@ -40,7 +39,3 @@ __all__ = [
     "add_custom_mapping",
     "mappings",
 ]
-
-__getattr__ = deprecated_attributes(
-    __name__, {"distributions_maps": (_distributions_maps, None)}, removal="0.17"
-)

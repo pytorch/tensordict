@@ -24,6 +24,7 @@ from tensordict.base import (
     _check_p2p_peer,
     _is_tensor_collection,
     _NESTED_TENSORS_AS_LISTS,
+    _refuse_packed,
     _resolve_tensorclass_type,
     NO_DEFAULT,
     Self,
@@ -127,6 +128,7 @@ class _Distributed:
                         td = TensorDict(a=torch.full((3,), float(rank)), batch_size=[3])
                         td.gather_and_stack(dst=0)
         """
+        _refuse_packed(self, "gather_and_stack")
         from tensordict._reductions import _rebuild_tensordict_files_consolidated
         from torch import distributed as dist
 
@@ -288,6 +290,7 @@ class _Distributed:
                         td.recv(src=0)
                         print(td["b"].sum())  # tensor(12.)
         """
+        _refuse_packed(self, "send")
         from tensordict._ucxx import TensorDictPipe
 
         if isinstance(dst, TensorDictPipe):
@@ -408,6 +411,7 @@ class _Distributed:
             ValueError: if both or none of ``src`` and ``group_src`` are given, or
                 if ``group_src`` is given without ``group``.
         """
+        _refuse_packed(self, "recv")
         from tensordict._ucxx import TensorDictPipe
 
         if isinstance(src, TensorDictPipe):
@@ -456,6 +460,7 @@ class _Distributed:
                     for _ in range(10):
                         await TensorDict(obs=torch.randn(64, 84)).asend(pipe)
         """
+        _refuse_packed(self, "asend")
         await dst.asend(self)
 
     async def arecv(
@@ -497,6 +502,7 @@ class _Distributed:
                     for _ in range(9):
                         td = await td.arecv(pipe)  # same structure: writes into td
         """
+        _refuse_packed(self, "arecv")
         return await src.arecv(self, device=device)
 
     def _recv(
@@ -752,6 +758,7 @@ class _Distributed:
                             work.wait()
                         print(td["b"].sum())  # tensor(12.)
         """
+        _refuse_packed(self, "isend")
         _check_p2p_peer(dst, group_dst, group, "dst", "group_dst")
         if consolidated:
             from torch import distributed as dist
@@ -879,6 +886,7 @@ class _Distributed:
             ValueError: if both or none of ``src`` and ``group_src`` are given, or
                 if ``group_src`` is given without ``group``.
         """
+        _refuse_packed(self, "irecv")
         _check_p2p_peer(src, group_src, group, "src", "group_src")
         if consolidated:
             from torch import distributed as dist
@@ -1038,6 +1046,7 @@ class _Distributed:
                     if rank == 0:
                         print(td["a"])  # with 2 ranks: tensor([3., 3., 3.])
         """
+        _refuse_packed(self, "reduce")
         from torch import distributed as dist
 
         if op is None:
@@ -1193,6 +1202,7 @@ class _Distributed:
                     td = td.broadcast(src=0)
                     print(rank, td["a"])  # tensor([0., 1., 2.]) on every rank
         """
+        _refuse_packed(self, "broadcast")
         from tensordict._reductions import _rebuild_tensordict_files_consolidated
         from torch import distributed as dist
 
@@ -1289,6 +1299,7 @@ class _Distributed:
                     td.all_reduce(op=dist.ReduceOp.SUM)
                     print(rank, td["a"])  # with 2 ranks: tensor([1., 1., 1.]) on every rank
         """
+        _refuse_packed(self, "all_reduce")
         from torch import distributed as dist
 
         if op is None:
@@ -1364,6 +1375,7 @@ class _Distributed:
                     tds = local.all_gather()
                     print(rank, [td["a"][0].item() for td in tds])  # [0.0, 1.0] on every rank
         """
+        _refuse_packed(self, "all_gather")
         from tensordict._reductions import _rebuild_tensordict_files_consolidated
         from torch import distributed as dist
 

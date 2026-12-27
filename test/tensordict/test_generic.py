@@ -56,6 +56,7 @@ from tensordict import (
     TensorDict,
     TypedTensorDict,
 )
+from tensordict._base import device as td_device, serialization as td_serialization
 from tensordict._indexing import convert_ellipsis_to_idx
 from tensordict._lazy import _CustomOpTensorDict
 from tensordict._td import _SubTensorDict, _TensorDictKeysView, is_tensor_collection
@@ -2769,6 +2770,126 @@ class TestGeneric:
             assert len(result["ls"].tensordicts) == 3
             result.apply(lambda x: x + 1)
 
+    @pytest.mark.parametrize("kind", ["dense", "dense_inplace", "lazy", "tensorclass"])
+    @pytest.mark.parametrize("op", ["clear_to", "to"])
+    def test_consolidated_device_serialized(self, kind, op):
+        # #3860: after to(device), pickle and torch.save rebuilt a
+        # consolidated tensordict with the device of consolidate(), not the
+        # device of its storage. clear_device_() and auto_device_() still give
+        # copies with the old device: that part stays open.
+        if kind == "lazy":
+            td = LazyStackedTensorDict(
+                *[
+                    TensorDict(
+                        a=torch.zeros(3),
+                        b={"c": torch.zeros(3, 4)},
+                        d="a string",
+                        batch_size=[3],
+                        device="cpu",
+                    )
+                    for _ in range(2)
+                ],
+                stack_dim=0,
+            )
+        elif kind == "tensorclass":
+            td = _LazyStackPoint(x=torch.zeros(2, 3), batch_size=[2], device="cpu")
+        else:
+            td = TensorDict(
+                a=torch.zeros(2, 3),
+                b={"c": torch.zeros(2, 3, 4)},
+                d="a string",
+                batch_size=[2],
+                device="cpu",
+            )
+        td = td.consolidate(inplace=kind == "dense_inplace")
+        if op == "clear_to":
+            td = td.clear_device_().to("cpu")
+        else:
+            td = td.to("meta")
+        buffer = io.BytesIO()
+        torch.save(td, buffer)
+        buffer.seek(0)
+        for result in (
+            pickle.loads(pickle.dumps(td)),
+            torch.load(buffer, weights_only=False),
+        ):
+            assert type(result) is type(td)
+            assert result.device == td.device
+            if kind != "tensorclass":
+                assert result["b"].device == td["b"].device
+                assert result.get("d").device == td.get("d").device
+
+    @pytest.mark.parametrize("order", ["consolidate_to", "to_consolidate"])
+    def test_consolidated_device_from_storage(self, order):
+        # #3860: torch.load(map_location=...) rebuilds a consolidated
+        # tensordict over a storage of another device. Its device comes from
+        # the storage, not from the metadata. meta stands for an accelerator.
+        src = TensorDict(
+            a=torch.zeros(3), b={"c": torch.zeros(3)}, d="a string", batch_size=[3]
+        ).to("cpu")
+        if order == "consolidate_to":
+            src = src.consolidate()
+            moved = src.to("meta")
+            moved._consolidated["storage"] = src._consolidated["storage"]
+        else:
+            moved = src.to("meta").consolidate()
+            moved._consolidated["storage"] = torch.zeros(
+                moved._consolidated["storage"].shape, dtype=torch.uint8
+            )
+        buffer = io.BytesIO()
+        torch.save(moved, buffer)
+        buffer.seek(0)
+        result = torch.load(buffer, weights_only=False)
+        assert result.device == torch.device("cpu")
+        assert result["a"].device == torch.device("cpu")
+        assert result["b"].device == torch.device("cpu")
+        assert result.get("d").device == torch.device("cpu")
+        assert result.to("meta")["a"].device == torch.device("meta")
+
+    @pytest.mark.parametrize("how", ["pickle", "torch.load", "ForkingPickler"])
+    def test_consolidated_device_index_kept(self, how):
+        # #3860: a CPU storage reports no device index, so a rebuild keeps the
+        # cpu:0 that the record names
+        td = TensorDict(a=torch.zeros(3), s="x", batch_size=[3], device="cpu:0")
+        td = td.consolidate()
+        if how == "pickle":
+            result = pickle.loads(pickle.dumps(td))
+        elif how == "torch.load":
+            buffer = io.BytesIO()
+            torch.save(td, buffer)
+            buffer.seek(0)
+            result = torch.load(buffer, weights_only=False)
+        else:
+            buffer = io.BytesIO()
+            ForkingPickler(buffer, pickle.HIGHEST_PROTOCOL).dump(td)
+            result = pickle.loads(buffer.getvalue())
+        assert result.device == td.device == torch.device("cpu:0")
+        assert result.get("s").device == torch.device("cpu:0")
+
+    @pytest.mark.parametrize("where", ["root", "sub"])
+    def test_consolidated_device_non_tensor_elsewhere(self, where):
+        # #3860: a non-tensor entry of a tensordict with no device may sit on
+        # another device than the storage, which does not hold its data: a
+        # rebuild keeps its device. meta stands for an accelerator.
+        td = TensorDict(a=torch.zeros(2), batch_size=[2])
+        if where == "root":
+            td["s"] = NonTensorData("x", batch_size=[2], device="meta")
+            key = "s"
+        else:
+            td["sub"] = TensorDict(s=NonTensorData("x"), batch_size=[2], device="meta")
+            key = ("sub", "s")
+        td = td.consolidate()
+        assert td.get(key).device == torch.device("meta")
+        buffer = io.BytesIO()
+        torch.save(td, buffer)
+        buffer.seek(0)
+        for result in (
+            pickle.loads(pickle.dumps(td)),
+            torch.load(buffer, weights_only=False),
+        ):
+            assert result.get(key).device == torch.device("meta")
+            assert result["a"].device == torch.device("cpu")
+
     def test_consolidated_nested_batch_size_consolidate_again(self):
         td = TensorDict(
             a=torch.zeros(2, 3), b={"c": torch.ones(2, 3, 4)}, batch_size=[2]
@@ -4658,6 +4779,48 @@ print("done")
         assert bool(syncs) is synced
         assert result["a"].dtype == torch.float64
         assert result["nested", "c"].dtype == torch.float64
+
+    @pytest.mark.parametrize("non_blocking", [None, False, True])
+    @pytest.mark.parametrize("transfer", ["h2d", "d2h"])
+    @pytest.mark.parametrize("consolidated", [True, False])
+    def test_tpu_sync(self, monkeypatch, consolidated, transfer, non_blocking):
+        # torch.tpu.synchronize and torch.tpu.current_stream raise if they are
+        # called from outside of torch. Fake xpu tensors stand in for tpu ones,
+        # which need torch_tpu.
+        def not_allowed(*args, **kwargs):
+            raise RuntimeError("internal to TorchTPU")
+
+        tpu = mock.Mock(synchronize=not_allowed, current_stream=not_allowed)
+        syncs = []
+        for module in (td_device, td_serialization):
+            monkeypatch.setattr(module, "_get_available_device_type", lambda: "tpu")
+            monkeypatch.setattr(module, "_get_device_module", lambda device_type: tpu)
+        monkeypatch.setattr(
+            torch.accelerator, "synchronize", lambda: syncs.append("device")
+        )
+        monkeypatch.setattr(
+            torch.accelerator,
+            "current_stream",
+            lambda device: mock.Mock(
+                synchronize=lambda: syncs.append(("stream", device))
+            ),
+        )
+        with FakeTensorMode():
+            td = TensorDict(a=torch.zeros(3), b=torch.zeros(3, 2), batch_size=[3])
+            if consolidated:
+                td = td.consolidate()
+            if transfer == "d2h":
+                td = td.to("xpu:0", non_blocking=True)
+            td.to("xpu:0" if transfer == "h2d" else "cpu", non_blocking=non_blocking)
+        if consolidated:
+            synced = non_blocking is False or (
+                non_blocking is None and transfer == "d2h"
+            )
+            expected_device = torch.device("xpu", 0) if transfer == "h2d" else "xpu"
+            assert syncs == [("stream", expected_device)] * synced
+        else:
+            # non_blocking=False copies each leaf with a blocking call
+            assert syncs == ["device"] * (non_blocking is None)
 
     @pytest.mark.parametrize(
         "kind",
@@ -12854,6 +13017,102 @@ print("done")
         with pytest.raises(RuntimeError, match="Failed to stack tensors"):
             stack["x"]
 
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    @pytest.mark.parametrize(
+        "stack_pad", [[-1, 0], [0, -1], [-1, -1], [1, -1], [-2, 1], [2, -2]]
+    )
+    @pytest.mark.parametrize("other_pad", [[0, 1], [1, -1], [0, -2]])
+    @pytest.mark.parametrize("repeated", [False, True])
+    @pytest.mark.parametrize("form", ["function", "method"])
+    def test_pad_inplace_lazy_stack_mixed_crop(
+        self, stack_dim, stack_pad, other_pad, repeated, form
+    ):
+        # #3862: a negative side along the stack dim, with a pad of another
+        # dim, changed the batch size but kept the members it should crop.
+        # #3880: a repeated member was padded once per place
+        members = [
+            TensorDict(
+                x=torch.arange(3.0) + 10 * i, z=torch.ones(3, 2) * i, batch_size=[3]
+            )
+            for i in range(3)
+        ]
+        if repeated:
+            members = [members[0], members[1], members[1], members[2]]
+        twin = lazy_stack([m.clone() for m in members], dim=stack_dim)
+        stack = lazy_stack(members, dim=stack_dim)
+        if stack_dim == 0:
+            pad_size = stack_pad + other_pad
+        else:
+            pad_size = other_pad + stack_pad
+        ref = pad(twin, pad_size, value=-1.0)
+        start = max(-stack_pad[0], 0)
+        stop = len(members) + min(stack_pad[1], 0)
+        kept = members[start:stop]
+        dropped = [
+            m for m in members[:start] + members[stop:] if all(m is not k for k in kept)
+        ]
+        if form == "function":
+            out = pad(stack, pad_size, value=-1.0, inplace=True)
+        else:
+            out = stack.pad(pad_size, value=-1.0, inplace=True)
+        assert out is stack
+        assert stack.batch_size == ref.batch_size
+        assert len(stack.tensordicts) == ref.batch_size[stack_dim]
+        left = max(stack_pad[0], 0)
+        assert all(
+            a is b for a, b in zip(stack.tensordicts[left : left + len(kept)], kept)
+        )
+        # The members that the crop drops are left as they were
+        assert all(m.batch_size == torch.Size([3]) for m in dropped)
+        assert all(m["x"].shape == torch.Size([3]) for m in dropped)
+        dense = stack.to_tensordict()
+        assert set(dense.keys(True, True)) == set(ref.keys(True, True))
+        for key in ref.keys(True, True):
+            assert torch.equal(dense[key], ref[key]), key
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "locked",
+            "safe_false",
+            "all_original",
+            "nested",
+            "repeated_nested",
+            "non_tensor",
+        ],
+    )
+    def test_pad_inplace_lazy_stack_mixed_crop_kept_members(self, case):
+        # #3862: a mixed pad crops only an unlocked stack of TensorDicts that
+        # hold only tensors, with safe=True, that keeps one of its members.
+        # Every other call keeps the result of the pad without the crop: the
+        # cases below check only which objects the stack holds, not the
+        # values of the members it should have dropped.
+        members = [
+            TensorDict(x=torch.arange(3.0) + 10 * i, batch_size=[3]) for i in range(3)
+        ]
+        if case in ("nested", "repeated_nested"):
+            for i, m in enumerate(members):
+                m["y"] = TensorDict(w=torch.ones(3) * i, batch_size=[3])
+            if case == "repeated_nested":
+                members = [members[0], members[1], members[1]]
+        elif case == "non_tensor":
+            for m in members:
+                m["s"] = NonTensorData("a", batch_size=[3])
+        stack = lazy_stack(members)
+        pad_size = [-3, 1, 0, 1] if case == "all_original" else [-1, 0, 0, 1]
+        if case == "locked":
+            stack.lock_()
+            with pytest.raises(RuntimeError, match="locked"):
+                pad(stack, pad_size, value=-1.0, inplace=True)
+            assert all(a is b for a, b in zip(stack.tensordicts, members, strict=True))
+            return
+        out = pad(stack, pad_size, value=-1.0, inplace=True, safe=case != "safe_false")
+        assert out is stack
+        assert all(a is b for a, b in zip(stack.tensordicts[:3], members, strict=True))
+        if case == "safe_false":
+            # safe=False pads every member once per place, as documented
+            assert all(m["x"].shape == torch.Size([4]) for m in members)
+
     def test_pad_safe_catches_bad_pad_before_mutation(self):
         td = TensorDict(
             {"a": torch.ones(3, 4), "b": torch.zeros(3, 4, 2)},
@@ -20962,6 +21221,25 @@ print("done")
         td1 = TensorDict(a=torch.zeros((4,)), batch_size=(4,))
         with pytest.raises(RuntimeError, match="keys_to_update"):
             td0.update(td1, update_batch_size=True, keys_to_update=[("a",)])
+
+    def test_update_batch_size_names(self):
+        # #4236: the fix for h5 and zarr files leaves this as it was: a new
+        # batch size drops the old names, and takes those of a named
+        # sub-tensordict of the source
+        td = TensorDict(a=torch.zeros(3, 2), batch_size=[3], names=["time"])
+        td.update(
+            TensorDict(a=torch.ones(4, 2), batch_size=[4]), update_batch_size=True
+        )
+        assert td.names == [None]
+        td = TensorDict(a=torch.zeros(3, 2), batch_size=[3], names=["time"])
+        src = TensorDict(
+            a=torch.ones(4, 2),
+            sub=TensorDict(b=torch.ones(4), batch_size=[4], names=["env"]),
+            batch_size=[4],
+        )
+        td.update(src, update_batch_size=True)
+        assert td.names == ["env"]
+        assert (td["a"] == 1).all()
 
     def test_update_batch_size_prefix(self):
         # #2957: a destination batch size that is a prefix of the source's is

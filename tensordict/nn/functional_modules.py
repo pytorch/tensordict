@@ -11,76 +11,17 @@ from typing import Any, Callable
 import torch
 import torch.utils._pytree
 from tensordict._archive import _td_method
-from tensordict._deprecation import deprecated, warn_deprecated_env_var
 from tensordict._lazy import LazyStackedTensorDict
 from tensordict._pytree import PYTREE_REGISTERED_LAZY_TDS, PYTREE_REGISTERED_TDS
 from tensordict.base import is_tensor_collection
 from tensordict.utils import _is_unbatched, _strtobool
 from torch import nn
 from torch.compiler import is_compiling
-from torch.nn.modules.module import _global_parameter_registration_hooks
 from torch.utils._pytree import SUPPORTED_NODES
 
 __all__ = []
 
 __base__setattr__ = nn.Module.__setattr__
-
-
-def _register_params(self, name, param):
-    """A simplified version of register_param where checks are skipped."""
-    for hook in _global_parameter_registration_hooks.values():
-        output = hook(self, name, param)
-        if output is not None:
-            param = output
-    self._parameters[name] = param
-
-
-@deprecated("tensordict.nn.functional_modules.set_tensor()", removal="0.17")
-def set_tensor(module: "torch.nn.Module", name: str, tensor: torch.Tensor) -> None:
-    """Sets ``tensor`` as the attribute ``name`` of ``module``: a parameter, a buffer, or a plain attribute.
-
-    .. deprecated:: 0.15
-        This function will be removed in TensorDict 0.17. It has no replacement.
-    """
-    if name in module._parameters:
-        del module._parameters[name]  # type: ignore[assignment]
-    was_buffer = name in module._buffers
-    if was_buffer:
-        del module._buffers[name]
-    if isinstance(tensor, nn.Parameter):
-        module.__dict__.pop(name, None)
-        # module.register_parameter(name, tensor)
-        _register_params(module, name, tensor)
-    elif was_buffer and isinstance(tensor, Tensor):
-        module._buffers[name] = tensor
-    else:
-        module.__dict__[name] = tensor
-
-
-@deprecated("tensordict.nn.functional_modules.set_tensor_dict()", removal="0.17")
-def set_tensor_dict(module_dict, module, name: str, tensor: torch.Tensor) -> None:
-    """Sets ``tensor`` as the attribute ``name`` of a module, given the ``__dict__`` of the module.
-
-    .. deprecated:: 0.15
-        This function will be removed in TensorDict 0.17. It has no replacement.
-    """
-    if name in module_dict["_parameters"]:
-        del module_dict["_parameters"][name]  # type: ignore[assignment]
-    was_buffer = name in module_dict["_buffers"]
-    if was_buffer:
-        del module_dict["_buffers"][name]
-    if isinstance(tensor, nn.Parameter):
-        module_dict.pop(name, None)
-        # module.register_parameter(name, tensor)
-        for hook in _global_parameter_registration_hooks.values():
-            output = hook(module, name, tensor)
-            if output is not None:
-                tensor = output
-        module_dict["_parameters"][name] = tensor
-    elif was_buffer and isinstance(tensor, Tensor):
-        module_dict["_buffers"][name] = tensor
-    else:
-        module_dict[name] = tensor
 
 
 import torch._functorch.vmap as vmap_src  # @manual=fbcode//caffe2:torch
@@ -387,15 +328,3 @@ of dimensionality {_vmap_dim(arg)} so expected in_dim to satisfy
         return tree_unflatten(flat_outputs, output_spec)
 
     vmap_src._unwrap_batched = _unwrap_batched
-
-
-if _strtobool(os.environ.get("EXCLUDE_TD_FROM_PYTREE", "0")):
-    # Removing tensordicts from the pytree registry breaks torch.export,
-    # torch.func and tree_map on them (pytorch/tensordict#2076), and
-    # CudaGraphModule no longer needs it (pytorch/tensordict#2312).
-    warn_deprecated_env_var(
-        "EXCLUDE_TD_FROM_PYTREE",
-        os.environ["EXCLUDE_TD_FROM_PYTREE"],
-        removal="0.17",
-    )
-    _exclude_td_from_pytree().set()

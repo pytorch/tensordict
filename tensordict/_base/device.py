@@ -1176,6 +1176,9 @@ class _DeviceOps:
             # TODO: dynamo doesn't like torch.cuda.is_initialized
             if not is_compiling() and torch.cuda.is_initialized():
                 _sync_cuda_transfer()
+        elif device_type == "tpu":
+            # torch.tpu.synchronize raises if it is called from outside of torch
+            torch.accelerator.synchronize()
         else:
             device_module = _get_device_module(device_type)
             device_module.synchronize()

@@ -1,14 +1,13 @@
 from __future__ import annotations
 
 import dataclasses
-import warnings
 from abc import ABC, abstractmethod
 from typing import cast, Generic, get_args, get_origin, TypeVar, Union
 
 from tensordict._td import TensorDict
+from tensordict.base import TensorDictBase
 from tensordict.nn.common import dispatch, TensorDictModuleBase
 from tensordict.tensorclass import TensorClass
-from tensordict.utils import _user_stacklevel
 from torch import nn, Tensor
 
 __all__ = ["TensorClassModuleBase", "TensorClassModuleWrapper"]
@@ -53,8 +52,8 @@ class TensorClassModuleWrapper(TensorDictModuleBase):
     and output classes, with nested keys for nested tensorclasses.
     :meth:`TensorClassModuleBase.as_td_module` returns one.
 
-    The wrapper returns a new TensorDict that holds only the output fields. It
-    does not write into the input. In a
+    The wrapper returns a new TensorDict that holds only the output fields, or
+    writes them into ``tensordict_out``. It does not write into the input. In a
     :class:`~tensordict.nn.TensorDictSequential`, the modules after it cannot
     read the input keys, and by default the sequence returns only the
     outputs.
@@ -102,36 +101,38 @@ class TensorClassModuleWrapper(TensorDictModuleBase):
         self.out_keys = _tensor_class_keys(cast(type[TensorClass], module.output_type))
 
     @dispatch(auto_batch_size=False)
-    def forward(self, tensordict: TensorDict, *args, **kwargs) -> TensorDict:
+    def forward(
+        self,
+        tensordict: TensorDict,
+        *args,
+        tensordict_out: TensorDictBase | None = None,
+        **kwargs,
+    ) -> TensorDictBase:
         """Converts ``tensordict`` to the input class, calls the module, and returns its output as a TensorDict.
 
         Args:
             tensordict (TensorDictBase): the input tensordict. Its entries that
                 are not fields of the input class are ignored.
-            *args: ignored, with a :class:`FutureWarning`.
-            **kwargs: ignored, ``tensordict_out`` included, with a
-                :class:`FutureWarning`. Starting with TensorDict 0.17, the
-                default will change to writing the outputs into
-                ``tensordict_out`` and returning it, as
-                :class:`~tensordict.nn.TensorDictModule` does, and to raising
-                a ``TypeError`` for the other arguments.
+
+        Keyword Args:
+            tensordict_out (TensorDictBase, optional): if given, the outputs
+                are written into it and it is returned (since TensorDict
+                0.17). Defaults to ``None``.
 
         Returns:
-            A new TensorDict with the fields of the output tensorclass.
+            ``tensordict_out``, or a new TensorDict, with the fields of the
+            output tensorclass.
 
+        Raises:
+            TypeError: for other arguments (since TensorDict 0.17).
         """
         if args or kwargs:
-            kwarg_names = list(kwargs)
-            ignored = ["positional arguments"] if args else []
-            ignored += [repr(name) for name in kwarg_names]
-            warnings.warn(
-                f"TensorClassModuleWrapper ignores {', '.join(ignored)}. "
-                "Starting with TensorDict 0.17, the default will change to "
-                "writing the outputs into tensordict_out and returning it, as "
-                "TensorDictModule does, and to raising a TypeError for the "
-                "other arguments.",
-                FutureWarning,
-                stacklevel=_user_stacklevel(),
+            # *args and **kwargs keep the signature open to the keyword calls
+            # of dispatch, which torch.export binds to it
+            raise TypeError(
+                f"{type(self).__name__}.forward() takes only tensordict and "
+                f"tensordict_out, got {len(args)} more positional arguments "
+                f"and the keyword arguments {list(kwargs)}."
             )
         input_type = self.tc_module.input_type
         # from_tensordict rejects the keys that are not fields of the input class
@@ -140,7 +141,8 @@ class TensorClassModuleWrapper(TensorDictModuleBase):
         ]
         if extra_keys:
             tensordict = tensordict.exclude(*extra_keys)
-        return self.tc_module(input_type.from_tensordict(tensordict)).to_tensordict()
+        out = self.tc_module(input_type.from_tensordict(tensordict)).to_tensordict()
+        return out if tensordict_out is None else tensordict_out.update(out)
 
 
 InputClass = TypeVar("InputClass", bound=Union[TensorClass, Tensor])
