@@ -6653,8 +6653,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         through and that adds or replaces a leaf, such as ``make_memmap``:
         the cached leaf lists, ``detach()`` and ``flatten_keys()`` of the
         tensordict and of its lock parents would keep the old leaf (#3589).
-        A write into the storage of a leaf needs no call. Eager only: compiled
-        code would guard on the cache.
+        A write into the storage of a tensor leaf needs no call, but a write
+        into a file does: the cache holds copies of what the file held (#3989).
+        Eager only: compiled code would guard on the cache.
         """
         # Skip what holds no cache: the setattr of a TensorDictParams parent
         # (nn.Module.__setattr__) costs more than the check
