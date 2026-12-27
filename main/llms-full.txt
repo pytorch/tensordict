@@ -4723,7 +4723,6 @@ if __name__ == "__main__":
  num_workers=2,
  chunksize=100,
  out=out,
- generator=torch.default_generator,
  )
  print(out["image"][0].mean().abs() < 1e-5) # tensor(True)
 ```
@@ -5169,16 +5168,14 @@ if __name__ == "__main__":
  num_workers=2,
  chunksize=2,
  out=out,
- generator=torch.default_generator,
  )
  # MemoryMappedTensor([ 0.0000, 1.5000, 6.0000, 13.5000])
  print(out["energy"][:4])
 ```
 
 `map` also takes `num_chunks`, a `pool` that you create, and a
-`generator` that seeds each worker. Starting with TensorDict 0.17, the
-default will change to drawing the seed from the global RNG;
-`generator=torch.default_generator` does that now.
+`generator` that seeds each worker. By default, the seed comes from the
+global RNG (since TensorDict 0.17).
 [`map_iter()`](reference/generated/tensordict.TensorDictBase.map_iter.html#tensordict.TensorDictBase.map_iter) returns the results one chunk at
 a time.
 
@@ -13272,12 +13269,10 @@ with the tensordict key by key (a `KeyError` is raised if the keys
 differ); a tensor, which is aligned with the batch dimensions of each
 leaf; or a number. A batch size that differs from the tensordict's is
 broadcast with it. An `other` of another type, such as `None`,
-gives `False`. The other comparisons (`!=`, `<`, `<=`, `>`,
-`>=`) work the same way, except for such an `other`: `!=` gives
-`True`, and `<`, `<=`, `>` and `>=` give `False` and a
-`FutureWarning`. Starting with TensorDict 0.17, the default will
-change to returning `NotImplemented`, so that Python raises a
-`TypeError`, as it does for tensors and for `&`.
+gives `False`, as for tensors. The other comparisons (`!=`,
+`<`, `<=`, `>`, `>=`) work the same way, except for such an
+`other`: `!=` gives `True`, and `<`, `<=`, `>` and `>=`
+raise a `TypeError`, as for tensors (since TensorDict 0.17).
 
 The result is a new tensordict that is not locked and, except with
 a tensor `other` of one or more dims, has no dim names. `&`, `~`
@@ -13315,15 +13310,13 @@ other methods, see [Methods by task](../td.html#api-tensordict-methods).
 
 # TensorDictBase.__ge__
 
-TensorDictBase.__ge__(*other: [Any](https://docs.python.org/3/library/typing.html#typing.Any)*) → Self | [bool](https://docs.python.org/3/builtins/functions.html#bool)
+TensorDictBase.__ge__(*other: [Any](https://docs.python.org/3/library/typing.html#typing.Any)*) → Self
 
 Compares the tensordict with `other` leaf by leaf with `>=`.
 
 Works as [`__eq__()`](tensordict.TensorDictBase.__eq__.html#tensordict.TensorDictBase.__eq__), except that an `other` of another type,
-such as `None`, gives `False` and a `FutureWarning`. Starting
-with TensorDict 0.17, the default will change to returning
-`NotImplemented`, so that Python raises a `TypeError`, as it does
-for tensors and for `&`.
+such as `None`, raises a `TypeError`, as for tensors (since
+TensorDict 0.17).
 
 Parameters:
 
@@ -13332,7 +13325,7 @@ compare with.
 
 Returns:
 
-A new tensordict of boolean leaves, or `False`.
+A new tensordict of boolean leaves.
 
 Every tensordict class and every tensorclass has this method. For the
 other methods, see [Methods by task](../td.html#api-tensordict-methods).
@@ -13391,15 +13384,13 @@ other methods, see [Methods by task](../td.html#api-tensordict-methods).
 
 # TensorDictBase.__gt__
 
-TensorDictBase.__gt__(*other: [Any](https://docs.python.org/3/library/typing.html#typing.Any)*) → Self | [bool](https://docs.python.org/3/builtins/functions.html#bool)
+TensorDictBase.__gt__(*other: [Any](https://docs.python.org/3/library/typing.html#typing.Any)*) → Self
 
 Compares the tensordict with `other` leaf by leaf with `>`.
 
 Works as [`__eq__()`](tensordict.TensorDictBase.__eq__.html#tensordict.TensorDictBase.__eq__), except that an `other` of another type,
-such as `None`, gives `False` and a `FutureWarning`. Starting
-with TensorDict 0.17, the default will change to returning
-`NotImplemented`, so that Python raises a `TypeError`, as it does
-for tensors and for `&`.
+such as `None`, raises a `TypeError`, as for tensors (since
+TensorDict 0.17).
 
 Parameters:
 
@@ -13408,7 +13399,7 @@ compare with.
 
 Returns:
 
-A new tensordict of boolean leaves, or `False`.
+A new tensordict of boolean leaves.
 
 Every tensordict class and every tensorclass has this method. For the
 other methods, see [Methods by task](../td.html#api-tensordict-methods).
@@ -13451,15 +13442,13 @@ other methods, see [Methods by task](../td.html#api-tensordict-methods).
 
 # TensorDictBase.__le__
 
-TensorDictBase.__le__(*other: [Any](https://docs.python.org/3/library/typing.html#typing.Any)*) → Self | [bool](https://docs.python.org/3/builtins/functions.html#bool)
+TensorDictBase.__le__(*other: [Any](https://docs.python.org/3/library/typing.html#typing.Any)*) → Self
 
 Compares the tensordict with `other` leaf by leaf with `<=`.
 
 Works as [`__eq__()`](tensordict.TensorDictBase.__eq__.html#tensordict.TensorDictBase.__eq__), except that an `other` of another type,
-such as `None`, gives `False` and a `FutureWarning`. Starting
-with TensorDict 0.17, the default will change to returning
-`NotImplemented`, so that Python raises a `TypeError`, as it does
-for tensors and for `&`.
+such as `None`, raises a `TypeError`, as for tensors (since
+TensorDict 0.17).
 
 Parameters:
 
@@ -13468,7 +13457,7 @@ compare with.
 
 Returns:
 
-A new tensordict of boolean leaves, or `False`.
+A new tensordict of boolean leaves.
 
 Every tensordict class and every tensorclass has this method. For the
 other methods, see [Methods by task](../td.html#api-tensordict-methods).
@@ -13488,15 +13477,13 @@ other methods, see [Methods by task](../td.html#api-tensordict-methods).
 
 # TensorDictBase.__lt__
 
-TensorDictBase.__lt__(*other: [Any](https://docs.python.org/3/library/typing.html#typing.Any)*) → Self | [bool](https://docs.python.org/3/builtins/functions.html#bool)
+TensorDictBase.__lt__(*other: [Any](https://docs.python.org/3/library/typing.html#typing.Any)*) → Self
 
 Compares the tensordict with `other` leaf by leaf with `<`.
 
 Works as [`__eq__()`](tensordict.TensorDictBase.__eq__.html#tensordict.TensorDictBase.__eq__), except that an `other` of another type,
-such as `None`, gives `False` and a `FutureWarning`. Starting
-with TensorDict 0.17, the default will change to returning
-`NotImplemented`, so that Python raises a `TypeError`, as it does
-for tensors and for `&`.
+such as `None`, raises a `TypeError`, as for tensors (since
+TensorDict 0.17).
 
 Parameters:
 
@@ -13505,7 +13492,7 @@ compare with.
 
 Returns:
 
-A new tensordict of boolean leaves, or `False`.
+A new tensordict of boolean leaves.
 
 Every tensordict class and every tensorclass has this method. For the
 other methods, see [Methods by task](../td.html#api-tensordict-methods).
@@ -13541,7 +13528,7 @@ other methods, see [Methods by task](../td.html#api-tensordict-methods).
 
 # TensorDictBase.__or__
 
-TensorDictBase.__or__(*other: [Any](https://docs.python.org/3/library/typing.html#typing.Any)*) → Self | [bool](https://docs.python.org/3/builtins/functions.html#bool)
+TensorDictBase.__or__(*other: [Any](https://docs.python.org/3/library/typing.html#typing.Any)*) → Self
 
 Computes `self | other` leaf by leaf and returns a new tensordict.
 
@@ -13549,9 +13536,8 @@ The operation is a logical OR for boolean leaves and a bitwise OR for
 integer leaves. `other` is paired as in [`__eq__()`](tensordict.TensorDictBase.__eq__.html#tensordict.TensorDictBase.__eq__): a
 tensordict or `dict` must have the same keys, or a `KeyError` is
 raised. An `other` of another type, such as `None` or a string,
-gives `False` and a `FutureWarning`. Starting with TensorDict 0.17,
-the default will change to returning `NotImplemented`, so that
-Python raises a `TypeError`, as it does for tensors and for `&`.
+raises a `TypeError`, as for tensors and for `&` (since TensorDict
+0.17).
 
 The result is a new tensordict that is not locked and, except with
 a tensor `other` of one or more dims, has no dim names. `&`, `~`
@@ -13569,7 +13555,7 @@ other methods, see [Methods by task](../td.html#api-tensordict-methods).
 
 # TensorDictBase.__xor__
 
-TensorDictBase.__xor__(*other: [Any](https://docs.python.org/3/library/typing.html#typing.Any)*) → Self | [bool](https://docs.python.org/3/builtins/functions.html#bool)
+TensorDictBase.__xor__(*other: [Any](https://docs.python.org/3/library/typing.html#typing.Any)*) → Self
 
 Computes `self ^ other` leaf by leaf and returns a new tensordict.
 
@@ -13577,9 +13563,8 @@ The operation is a logical XOR for boolean leaves and a bitwise XOR for
 integer leaves. `other` is paired as in [`__eq__()`](tensordict.TensorDictBase.__eq__.html#tensordict.TensorDictBase.__eq__): a
 tensordict or `dict` must have the same keys, or a `KeyError` is
 raised. An `other` of another type, such as `None` or a string,
-gives `True` and a `FutureWarning`. Starting with TensorDict 0.17,
-the default will change to returning `NotImplemented`, so that
-Python raises a `TypeError`, as it does for tensors and for `&`.
+raises a `TypeError`, as for tensors and for `&` (since TensorDict
+0.17).
 
 The result is a new tensordict that is not locked and, except with
 a tensor `other` of one or more dims, has no dim names. `&`, `~`
@@ -17499,19 +17484,17 @@ some overhead and of opinionated choices about how each type maps to
 entries:
 
 - a dict or [`collections.UserDict`](https://docs.python.org/3/library/collections.html#collections.UserDict): [`from_dict()`](tensordict.TensorDictBase.from_dict.html#tensordict.TensorDictBase.from_dict);
-- a named tuple: [`from_namedtuple()`](tensordict.TensorDictBase.from_namedtuple.html#tensordict.TensorDictBase.from_namedtuple);
+- a named tuple: [`from_namedtuple()`](tensordict.TensorDictBase.from_namedtuple.html#tensordict.TensorDictBase.from_namedtuple). This includes a
+structseq such as the results of `torch.return_types` (`max`,
+`sort`, `topk`, ...), keyed by their field names
+(`"values"`, `"indices"`, ...) since TensorDict 0.17;
 - a tuple: [`from_tuple()`](tensordict.TensorDictBase.from_tuple.html#tensordict.TensorDictBase.from_tuple), with the keys `"0"`, `"1"`, ...
-This includes the results of `torch.return_types` (`max`,
-`sort`, `topk`, ...), which also emit a [`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning).
-Starting with TensorDict 0.17, the default will change to their
-field names (`"values"`, `"indices"`, ...), as
-[`from_namedtuple()`](tensordict.TensorDictBase.from_namedtuple.html#tensordict.TensorDictBase.from_namedtuple) gives;
+This includes a structseq with unnamed fields, such as
+`os.stat_result`, so that no value is lost;
 - a dataclass instance: [`from_dataclass()`](tensordict.TensorDictBase.from_dataclass.html#tensordict.TensorDictBase.from_dataclass) (the result is a
 tensordict, not a tensorclass). A dataclass type whose fields all
-have defaults gives a tensordict of the defaults too, with a
-[`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning). Starting with TensorDict 0.17, the default
-will change to returning the type unchanged, as for any other
-class;
+have defaults is returned unchanged, as any other class (since
+TensorDict 0.17);
 - a NumPy structured array: [`from_struct_array()`](tensordict.TensorDictBase.from_struct_array.html#tensordict.TensorDictBase.from_struct_array);
 - a pandas DataFrame: [`from_pandas()`](tensordict.TensorDictBase.from_pandas.html#tensordict.TensorDictBase.from_pandas);
 - an open `h5py.File`: a
@@ -17533,13 +17516,9 @@ to the largest leading shape that all the entries share.
 Exclusive with `batch_size`, except for a dict, where
 `batch_size` wins, and for an `h5py.File`, where
 `auto_batch_size` wins. Defaults to `False`.
-- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - with `auto_batch_size`, the maximum
-number of batch dimensions. Ignored without
-`auto_batch_size`, with a `FutureWarning` when it would
-change the result. Starting with TensorDict 0.17, the default
-will change to turning on `auto_batch_size` when
-`batch_dims` is given, as `from_dict` does. Defaults to
-`None`.
+- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the maximum number of batch dimensions.
+Turns on `auto_batch_size` (since TensorDict 0.17). Defaults
+to `None`.
 - **device** ([*device*](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device)*,*[*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*or*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the device of the
 result. Leaves on another device are moved to it. `None`
 leaves each leaf where it is, and the result has no device.
@@ -17648,13 +17627,9 @@ Keyword Arguments:
 - **auto_batch_size** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, sets the batch size
 to the largest leading shape that all the entries share.
 Exclusive with `batch_size`. Defaults to `False`.
-- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - with `auto_batch_size`, the maximum
-number of batch dimensions. Ignored without
-`auto_batch_size`, with a `FutureWarning` when it would
-change the result. Starting with TensorDict 0.17, the default
-will change to turning on `auto_batch_size` when
-`batch_dims` is given, as `from_dict` does. Defaults to
-`None`.
+- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the maximum number of batch dimensions.
+Turns on `auto_batch_size` (since TensorDict 0.17). Defaults
+to `None`.
 - **device** ([*device*](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device)*,*[*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*or*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the device of the
 result. Leaves on another device are moved to it. `None`
 leaves each leaf where it is, and the result has no device.
@@ -17715,10 +17690,6 @@ Parameters:
 
 **dataclass** - the dataclass instance to convert. With
 `as_tensorclass=True`, it can also be a dataclass type.
-Without it, a dataclass type whose fields all have defaults
-gives a tensordict of the defaults, with a
-[`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning). Starting with TensorDict 0.17, the
-default will change to raising a [`TypeError`](https://docs.python.org/3/builtins/exceptions.html#TypeError) for it.
 
 Keyword Arguments:
 
@@ -17729,13 +17700,9 @@ the dataclass.
 - **auto_batch_size** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, sets the batch size
 to the largest leading shape that all the entries share.
 Exclusive with `batch_size`. Defaults to `False`.
-- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - with `auto_batch_size`, the maximum
-number of batch dimensions. Ignored without
-`auto_batch_size`, with a `FutureWarning` when it would
-change the result. Starting with TensorDict 0.17, the default
-will change to turning on `auto_batch_size` when
-`batch_dims` is given, as `from_dict` does. Defaults to
-`None`.
+- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the maximum number of batch dimensions.
+Turns on `auto_batch_size` (since TensorDict 0.17). Defaults
+to `None`.
 - **as_tensorclass** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, returns a
 tensorclass instance (or a tensorclass type, for a dataclass
 type) through [`from_dataclass()`](tensordict.from_dataclass.html#tensordict.from_dataclass). Defaults to
@@ -17756,12 +17723,10 @@ type if `as_tensorclass=True`.
 
 Raises:
 
-[**TypeError**](https://docs.python.org/3/builtins/exceptions.html#TypeError) - if `dataclass` is not a dataclass and
- `as_tensorclass=False`, if it is a dataclass type with a
- field that cannot be read from the class (a field without a
- default, or a field of a tensorclass type) and
- `as_tensorclass=False`, or if both `auto_batch_size=True`
- and `batch_size` are given.
+[**TypeError**](https://docs.python.org/3/builtins/exceptions.html#TypeError) - if `dataclass` is not a dataclass instance and
+ `as_tensorclass=False` (a dataclass type too, since
+ TensorDict 0.17), or if both `auto_batch_size=True` and
+ `batch_size` are given.
 
 Examples
 
@@ -17948,13 +17913,9 @@ write), and so on. Defaults to `"r"`.
 - **auto_batch_size** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, sets the batch size
 to the largest leading shape that all the entries share.
 Exclusive with `batch_size`. Defaults to `False`.
-- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - with `auto_batch_size`, the maximum
-number of batch dimensions. Ignored without
-`auto_batch_size`, with a `FutureWarning` when it would
-change the result. Starting with TensorDict 0.17, the default
-will change to turning on `auto_batch_size` when
-`batch_dims` is given, as `from_dict` does. Defaults to
-`None`.
+- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the maximum number of batch dimensions.
+Turns on `auto_batch_size` (since TensorDict 0.17). Defaults
+to `None`.
 - **batch_size** ([*Size*](https://docs.pytorch.org/docs/stable/size.html#torch.Size)*or*[*list*](https://docs.python.org/3/builtins/stdtypes.html#list)*of*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the batch size of
 the result: the leading dimensions that all its entries share.
 Exclusive with `auto_batch_size`. Defaults to `None`, which
@@ -18034,13 +17995,9 @@ Keyword Arguments:
 - **auto_batch_size** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, sets the batch size
 to the largest leading shape that all the entries share.
 Exclusive with `batch_size`. Defaults to `False`.
-- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - with `auto_batch_size`, the maximum
-number of batch dimensions. Ignored without
-`auto_batch_size`, with a `FutureWarning` when it would
-change the result. Starting with TensorDict 0.17, the default
-will change to turning on `auto_batch_size` when
-`batch_dims` is given, as `from_dict` does. Defaults to
-`None`.
+- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the maximum number of batch dimensions.
+Turns on `auto_batch_size` (since TensorDict 0.17). Defaults
+to `None`.
 - **device** ([*device*](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device)*,*[*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*or*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the device of the
 result. Leaves on another device are moved to it. `None`
 leaves each leaf where it is, and the result has no device.
@@ -18098,11 +18055,9 @@ Builds a tensordict by stacking a list of dicts or tensor collections.
 
 Each dict is converted with [`from_dict()`](tensordict.from_dict.html#tensordict.from_dict) and the results are
 stacked along a new leading dimension. A tensordict or tensorclass in
-the list is stacked as it is: the keyword arguments do not apply to
-it. When the result does not get the `batch_size` or `device`
-asked for, a `FutureWarning` is emitted: starting with TensorDict
-0.17, the default will change to applying them to the result, which
-raises if the batch size does not fit, as for a list of dicts.
+the list gets the `batch_size` and `device` of a dict, which
+raises if the batch size does not fit (since TensorDict 0.17). The
+other keyword arguments do not apply to it.
 
 Parameters:
 
@@ -18135,7 +18090,9 @@ stack otherwise. See [Stacking and variable-size data](../../concepts/stacking.h
 
 Raises:
 
-[**ValueError**](https://docs.python.org/3/builtins/exceptions.html#ValueError) - if `batch_size[0]` is not the length of the list.
+[**ValueError**](https://docs.python.org/3/builtins/exceptions.html#ValueError) - if `batch_size[0]` is not the length of the list, or
+ if `names` does not have one name per batch dimension of the
+ result.
 
 Examples
 
@@ -18367,13 +18324,9 @@ Keyword Arguments:
 - **auto_batch_size** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, sets the batch size
 to the largest leading shape that all the entries share.
 Exclusive with `batch_size`. Defaults to `False`.
-- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - with `auto_batch_size`, the maximum
-number of batch dimensions. Ignored without
-`auto_batch_size`, with a `FutureWarning` when it would
-change the result. Starting with TensorDict 0.17, the default
-will change to turning on `auto_batch_size` when
-`batch_dims` is given, as `from_dict` does. Defaults to
-`None`.
+- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the maximum number of batch dimensions.
+Turns on `auto_batch_size` (since TensorDict 0.17). Defaults
+to `None`.
 - **device** ([*device*](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device)*,*[*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*or*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the device of the
 result. Leaves on another device are moved to it. `None`
 leaves each leaf where it is, and the result has no device.
@@ -18448,13 +18401,9 @@ Keyword Arguments:
 - **auto_batch_size** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, sets the batch size
 to the largest leading shape that all the entries share.
 Exclusive with `batch_size`. Defaults to `False`.
-- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - with `auto_batch_size`, the maximum
-number of batch dimensions. Ignored without
-`auto_batch_size`, with a `FutureWarning` when it would
-change the result. Starting with TensorDict 0.17, the default
-will change to turning on `auto_batch_size` when
-`batch_dims` is given, as `from_dict` does. Defaults to
-`None`.
+- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the maximum number of batch dimensions.
+Turns on `auto_batch_size` (since TensorDict 0.17). Defaults
+to `None`.
 - **device** ([*device*](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device)*,*[*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*or*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the device of the
 result. Leaves on another device are moved to it. `None`
 leaves each leaf where it is, and the result has no device.
@@ -18515,13 +18464,9 @@ Keyword Arguments:
 - **auto_batch_size** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, sets the batch size
 to the largest leading shape that all the entries share.
 Exclusive with `batch_size`. Defaults to `False`.
-- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - with `auto_batch_size`, the maximum
-number of batch dimensions. Ignored without
-`auto_batch_size`, with a `FutureWarning` when it would
-change the result. Starting with TensorDict 0.17, the default
-will change to turning on `auto_batch_size` when
-`batch_dims` is given, as `from_dict` does. Defaults to
-`None`.
+- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the maximum number of batch dimensions.
+Turns on `auto_batch_size` (since TensorDict 0.17). Defaults
+to `None`.
 - **device** ([*device*](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device)*,*[*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*or*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the device of the
 result. Leaves on another device are moved to it. `None`
 leaves each leaf where it is, and the result has no device.
@@ -18604,13 +18549,9 @@ Defaults to `None`, which gives an empty batch size unless
 - **auto_batch_size** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, sets the batch size
 to the largest leading shape that all the entries share.
 Defaults to `False`.
-- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - with `auto_batch_size`, the maximum
-number of batch dimensions. Ignored without
-`auto_batch_size`, with a `FutureWarning` when it would
-change the result. Starting with TensorDict 0.17, the default
-will change to turning on `auto_batch_size` when
-`batch_dims` is given, as `from_dict` does. Defaults to
-`None`.
+- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the maximum number of batch dimensions.
+Turns on `auto_batch_size` (since TensorDict 0.17). Defaults
+to `None`.
 
 Note
 
@@ -18847,13 +18788,9 @@ Keyword Arguments:
 to the largest leading shape that all the entries share,
 which can add the dimensions of array fields. Exclusive with
 `batch_size`. Defaults to `False`.
-- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - with `auto_batch_size`, the maximum
-number of batch dimensions. Ignored without
-`auto_batch_size`, with a `FutureWarning` when it would
-change the result. Starting with TensorDict 0.17, the default
-will change to turning on `auto_batch_size` when
-`batch_dims` is given, as `from_dict` does. Defaults to
-`None`.
+- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the maximum number of batch dimensions.
+Turns on `auto_batch_size` (since TensorDict 0.17). Defaults
+to `None`.
 - **device** ([*device*](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device)*,*[*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*or*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the device of the
 result. Leaves on another device are moved to it. `None`
 leaves each leaf where it is, and the result has no device.
@@ -18915,13 +18852,9 @@ Keyword Arguments:
 - **auto_batch_size** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, sets the batch size
 to the largest leading shape that all the entries share.
 Exclusive with `batch_size`. Defaults to `False`.
-- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - with `auto_batch_size`, the maximum
-number of batch dimensions. Ignored without
-`auto_batch_size`, with a `FutureWarning` when it would
-change the result. Starting with TensorDict 0.17, the default
-will change to turning on `auto_batch_size` when
-`batch_dims` is given, as `from_dict` does. Defaults to
-`None`.
+- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the maximum number of batch dimensions.
+Turns on `auto_batch_size` (since TensorDict 0.17). Defaults
+to `None`.
 - **device** ([*device*](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device)*,*[*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*or*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the device of the
 result. Leaves on another device are moved to it. `None`
 leaves each leaf where it is, and the result has no device.
@@ -18982,13 +18915,9 @@ only), `"r+"` (read and write), and so on, as in
 - **auto_batch_size** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, sets the batch size
 to the largest leading shape that all the entries share.
 Exclusive with `batch_size`. Defaults to `False`.
-- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - with `auto_batch_size`, the maximum
-number of batch dimensions. Ignored without
-`auto_batch_size`, with a `FutureWarning` when it would
-change the result. Starting with TensorDict 0.17, the default
-will change to turning on `auto_batch_size` when
-`batch_dims` is given, as `from_dict` does. Defaults to
-`None`.
+- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the maximum number of batch dimensions.
+Turns on `auto_batch_size` (since TensorDict 0.17). Defaults
+to `None`.
 - **batch_size** ([*Size*](https://docs.pytorch.org/docs/stable/size.html#torch.Size)*or*[*list*](https://docs.python.org/3/builtins/stdtypes.html#list)*of*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the batch size of
 the result: the leading dimensions that all its entries share.
 Exclusive with `auto_batch_size`. Defaults to `None`, which
@@ -21185,16 +21114,12 @@ base seed of the workers. Worker `i` seeds torch with the
 base seed plus `i`, and NumPy with a seed derived from both,
 so that the workers draw different random numbers. This makes the workers independent,
 not the results reproducible: which worker gets which chunk
-changes from call to call. Defaults to `None`, which uses a
-new [`torch.Generator`](https://docs.pytorch.org/docs/stable/generated/torch.Generator.html#torch.Generator), so the base seed is the same on
-every call, and emits a [`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning). Starting with
-TensorDict 0.17, the default will change to drawing the base
-seed from the global torch RNG, as
-[`DataLoader`](https://docs.pytorch.org/docs/stable/utils/data.html#torch.utils.data.DataLoader) does, which also advances
-it by one draw. Pass `generator=torch.default_generator` for
-that behaviour now, or `generator=torch.Generator()` to keep
-the current seeds. To leave the workers unseeded, pass a
-`pool`.
+changes from call to call. Defaults to `None`, which draws
+the base seed from the global torch RNG, as
+[`DataLoader`](https://docs.pytorch.org/docs/stable/utils/data.html#torch.utils.data.DataLoader) does, and advances it by
+one draw (since TensorDict 0.17). Pass
+`generator=torch.Generator()` to get the same base seed on
+every call. To leave the workers unseeded, pass a `pool`.
 - **max_tasks_per_child** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the number of chunks a worker
 process handles before it is replaced by a new one. Defaults to
 `None`, which keeps the workers for the whole call.
@@ -21236,11 +21161,7 @@ def process_data(data):
 
 if __name__ == "__main__":
  data = TensorDict({"x": torch.zeros(1, 1_000)}, [1, 1_000]).memmap_()
- # generator=torch.default_generator seeds the workers from
- # the global RNG, the default from TensorDict 0.17.
- data = data.map(
- process_data, dim=1, num_workers=2, generator=torch.default_generator
- )
+ data = data.map(process_data, dim=1, num_workers=2)
  print(data["y"][:, :10])
  # tensor([[1., 1., 1., 1., 1., 1., 1., 1., 1., 1.]])
 ```
@@ -21304,16 +21225,12 @@ base seed of the workers. Worker `i` seeds torch with the
 base seed plus `i`, and NumPy with a seed derived from both,
 so that the workers draw different random numbers. This makes the workers independent,
 not the results reproducible: which worker gets which chunk
-changes from call to call. Defaults to `None`, which uses a
-new [`torch.Generator`](https://docs.pytorch.org/docs/stable/generated/torch.Generator.html#torch.Generator), so the base seed is the same on
-every call, and emits a [`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning). Starting with
-TensorDict 0.17, the default will change to drawing the base
-seed from the global torch RNG, as
-[`DataLoader`](https://docs.pytorch.org/docs/stable/utils/data.html#torch.utils.data.DataLoader) does, which also advances
-it by one draw. Pass `generator=torch.default_generator` for
-that behaviour now, or `generator=torch.Generator()` to keep
-the current seeds. To leave the workers unseeded, pass a
-`pool`.
+changes from call to call. Defaults to `None`, which draws
+the base seed from the global torch RNG, as
+[`DataLoader`](https://docs.pytorch.org/docs/stable/utils/data.html#torch.utils.data.DataLoader) does, and advances it by
+one draw (since TensorDict 0.17). Pass
+`generator=torch.Generator()` to get the same base seed on
+every call. To leave the workers unseeded, pass a `pool`.
 - **max_tasks_per_child** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the number of chunks a worker
 process handles before it is replaced by a new one. Defaults to
 `None`, which keeps the workers for the whole call.
@@ -21354,14 +21271,8 @@ def process_data(data):
 
 if __name__ == "__main__":
  data = TensorDict({"x": torch.zeros(1, 1_000)}, [1, 1_000]).memmap_()
- # generator=torch.default_generator seeds the workers from
- # the global RNG, the default from TensorDict 0.17.
  for sample in data.map_iter(
- process_data,
- dim=1,
- num_workers=2,
- chunksize=5,
- generator=torch.default_generator,
+ process_data, dim=1, num_workers=2, chunksize=5
  ):
  print(sample["y"])
  # tensor([[1., 1., 1., 1., 1.]])
@@ -26983,7 +26894,7 @@ other methods, see [Methods by task](../td.html#api-tensordict-methods).
 
 # TensorDictBase.to_mds
 
-TensorDictBase.to_mds(***, *columns: [dict](https://docs.python.org/3/builtins/stdtypes.html#dict)[[str](https://docs.python.org/3/builtins/stdtypes.html#str), [str](https://docs.python.org/3/builtins/stdtypes.html#str)] | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *out: [str](https://docs.python.org/3/builtins/stdtypes.html#str) | [tuple](https://docs.python.org/3/builtins/stdtypes.html#tuple)[[str](https://docs.python.org/3/builtins/stdtypes.html#str), [str](https://docs.python.org/3/builtins/stdtypes.html#str)]*, *keep_local: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*, *compression: [str](https://docs.python.org/3/builtins/stdtypes.html#str) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *hashes: [list](https://docs.python.org/3/builtins/stdtypes.html#list)[[str](https://docs.python.org/3/builtins/stdtypes.html#str)] | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *size_limit: [int](https://docs.python.org/3/builtins/functions.html#int) | [str](https://docs.python.org/3/builtins/stdtypes.html#str) | [None](https://docs.python.org/3/builtins/constants.html#None) = 67108864*, *writer: 'streaming.MDSWriter' | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *finish_writer: [bool](https://docs.python.org/3/builtins/functions.html#bool) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, ***kwargs*) → [None](https://docs.python.org/3/builtins/constants.html#None)
+TensorDictBase.to_mds(***, *columns: [dict](https://docs.python.org/3/builtins/stdtypes.html#dict)[[str](https://docs.python.org/3/builtins/stdtypes.html#str), [str](https://docs.python.org/3/builtins/stdtypes.html#str)] | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *out: [str](https://docs.python.org/3/builtins/stdtypes.html#str) | [tuple](https://docs.python.org/3/builtins/stdtypes.html#tuple)[[str](https://docs.python.org/3/builtins/stdtypes.html#str), [str](https://docs.python.org/3/builtins/stdtypes.html#str)]*, *keep_local: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*, *compression: [str](https://docs.python.org/3/builtins/stdtypes.html#str) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *hashes: [list](https://docs.python.org/3/builtins/stdtypes.html#list)[[str](https://docs.python.org/3/builtins/stdtypes.html#str)] | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *size_limit: [int](https://docs.python.org/3/builtins/functions.html#int) | [str](https://docs.python.org/3/builtins/stdtypes.html#str) | [None](https://docs.python.org/3/builtins/constants.html#None) = 67108864*, *writer: 'streaming.MDSWriter' | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *finish_writer: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*, ***kwargs*) → [None](https://docs.python.org/3/builtins/constants.html#None)
 
 Writes the tensordict to a MosaicML Streaming (MDS) dataset.
 
@@ -27032,11 +26943,9 @@ arguments, and finishes it after writing.
 `writer` after writing, which writes the dataset index. Pass
 `False` to write more samples through it, and finish it
 yourself afterwards, once. A writer that `to_mds` creates is
-always finished. Defaults to `None`, which leaves the writer
-open for a tensordict without batch dimensions, and finishes it,
-with a `FutureWarning`, for a tensordict with batch dimensions.
-Starting with TensorDict 0.17, the default will change to leaving
-the writer open in both cases.
+always finished. Defaults to `False`, which leaves the writer
+open, also for a tensordict with batch dimensions (since
+TensorDict 0.17).
 - ****kwargs** - passed to `streaming.MDSWriter`.
 
 Raises:
@@ -30299,12 +30208,8 @@ the largest leading shape that all the entries share. Exclusive
 with `batch_size`, except for a dict, where `batch_size`
 wins, and for an `h5py.File`, where `auto_batch_size`
 wins. Defaults to `False`.
-- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - with `auto_batch_size`, the maximum
-number of batch dimensions. Ignored without
-`auto_batch_size`, with a `FutureWarning` when it would
-change the result. Starting with TensorDict 0.17, the default
-will change to turning on `auto_batch_size` when
-`batch_dims` is given, as `from_dict` does. Defaults to
+- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the maximum number of batch dimensions.
+Turns on `auto_batch_size` (since TensorDict 0.17). Defaults to
 `None`.
 - **device** ([*device*](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device)*,*[*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*or*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the device of the
 result. Leaves on another device are moved to it. `None` leaves
@@ -30496,12 +30401,8 @@ Keyword Arguments:
 - **auto_batch_size** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, sets the batch size to
 the largest leading shape that all the entries share. Exclusive
 with `batch_size`. Defaults to `False`.
-- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - with `auto_batch_size`, the maximum
-number of batch dimensions. Ignored without
-`auto_batch_size`, with a `FutureWarning` when it would
-change the result. Starting with TensorDict 0.17, the default
-will change to turning on `auto_batch_size` when
-`batch_dims` is given, as `from_dict` does. Defaults to
+- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the maximum number of batch dimensions.
+Turns on `auto_batch_size` (since TensorDict 0.17). Defaults to
 `None`.
 - **device** ([*device*](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device)*,*[*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*or*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the device of the
 result. Leaves on another device are moved to it. `None` leaves
@@ -30559,13 +30460,10 @@ for a type. Defaults to `None`, which creates a new tensorclass.
 - **auto_batch_size** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - for an instance, if `True`, sets
 the batch size to the largest leading shape that all the entries
 share. Exclusive with `batch_size`. Defaults to `False`.
-- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - with `auto_batch_size`, the maximum
-number of batch dimensions. Ignored without `auto_batch_size`,
-with a `FutureWarning` when it would change the result.
-Starting with TensorDict 0.17, the default will change to
-turning on `auto_batch_size` when `batch_dims` is given, as
-`from_dict` does. Defaults to `None`, which allows as many as
-the entries share.
+- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - for an instance, the maximum number of
+batch dimensions. Turns on `auto_batch_size` (since TensorDict
+0.17). Defaults to `None`, which allows as many as the entries
+share.
 - **batch_size** ([*Size*](https://docs.pytorch.org/docs/stable/size.html#torch.Size)*or*[*list*](https://docs.python.org/3/builtins/stdtypes.html#list)*of*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - for an instance, the
 batch size of the result: the leading dimensions that all its
 entries share. Defaults to `None`, which gives an empty batch
@@ -30715,12 +30613,8 @@ write), and so on. Defaults to `"r"`.
 - **auto_batch_size** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, sets the batch size to
 the largest leading shape that all the entries share. Exclusive
 with `batch_size`. Defaults to `False`.
-- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - with `auto_batch_size`, the maximum
-number of batch dimensions. Ignored without
-`auto_batch_size`, with a `FutureWarning` when it would
-change the result. Starting with TensorDict 0.17, the default
-will change to turning on `auto_batch_size` when
-`batch_dims` is given, as `from_dict` does. Defaults to
+- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the maximum number of batch dimensions.
+Turns on `auto_batch_size` (since TensorDict 0.17). Defaults to
 `None`.
 - **batch_size** ([*Size*](https://docs.pytorch.org/docs/stable/size.html#torch.Size)*or*[*list*](https://docs.python.org/3/builtins/stdtypes.html#list)*of*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the batch size of
 the result: the leading dimensions that all its entries share.
@@ -30756,12 +30650,8 @@ Keyword Arguments:
 - **auto_batch_size** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, sets the batch size to
 the largest leading shape that all the entries share. Exclusive
 with `batch_size`. Defaults to `False`.
-- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - with `auto_batch_size`, the maximum
-number of batch dimensions. Ignored without
-`auto_batch_size`, with a `FutureWarning` when it would
-change the result. Starting with TensorDict 0.17, the default
-will change to turning on `auto_batch_size` when
-`batch_dims` is given, as `from_dict` does. Defaults to
+- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the maximum number of batch dimensions.
+Turns on `auto_batch_size` (since TensorDict 0.17). Defaults to
 `None`.
 - **device** ([*device*](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device)*,*[*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*or*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the device of the
 result. Leaves on another device are moved to it. `None` leaves
@@ -30910,12 +30800,8 @@ Keyword Arguments:
 - **auto_batch_size** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, sets the batch size to
 the largest leading shape that all the entries share. Exclusive
 with `batch_size`. Defaults to `False`.
-- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - with `auto_batch_size`, the maximum
-number of batch dimensions. Ignored without
-`auto_batch_size`, with a `FutureWarning` when it would
-change the result. Starting with TensorDict 0.17, the default
-will change to turning on `auto_batch_size` when
-`batch_dims` is given, as `from_dict` does. Defaults to
+- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the maximum number of batch dimensions.
+Turns on `auto_batch_size` (since TensorDict 0.17). Defaults to
 `None`.
 - **device** ([*device*](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device)*,*[*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*or*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the device of the
 result. Leaves on another device are moved to it. `None` leaves
@@ -30960,12 +30846,8 @@ Keyword Arguments:
 - **auto_batch_size** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, sets the batch size to
 the largest leading shape that all the entries share. Exclusive
 with `batch_size`. Defaults to `False`.
-- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - with `auto_batch_size`, the maximum
-number of batch dimensions. Ignored without
-`auto_batch_size`, with a `FutureWarning` when it would
-change the result. Starting with TensorDict 0.17, the default
-will change to turning on `auto_batch_size` when
-`batch_dims` is given, as `from_dict` does. Defaults to
+- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the maximum number of batch dimensions.
+Turns on `auto_batch_size` (since TensorDict 0.17). Defaults to
 `None`.
 - **device** ([*device*](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device)*,*[*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*or*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the device of the
 result. Leaves on another device are moved to it. `None` leaves
@@ -31016,12 +30898,8 @@ Keyword Arguments:
 - **auto_batch_size** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, sets the batch size to
 the largest leading shape that all the entries share. Exclusive
 with `batch_size`. Defaults to `False`.
-- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - with `auto_batch_size`, the maximum
-number of batch dimensions. Ignored without
-`auto_batch_size`, with a `FutureWarning` when it would
-change the result. Starting with TensorDict 0.17, the default
-will change to turning on `auto_batch_size` when
-`batch_dims` is given, as `from_dict` does. Defaults to
+- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the maximum number of batch dimensions.
+Turns on `auto_batch_size` (since TensorDict 0.17). Defaults to
 `None`.
 - **device** ([*device*](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device)*,*[*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*or*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the device of the
 result. Leaves on another device are moved to it. `None` leaves
@@ -31071,12 +30949,8 @@ the result. Defaults to `None`, which gives `[]` unless
 - **auto_batch_size** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, sets the batch size to
 the largest leading shape that all the leaves share. Defaults to
 `False`.
-- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - with `auto_batch_size`, the maximum
-number of batch dimensions. Ignored without
-`auto_batch_size`, with a `FutureWarning` when it would
-change the result. Starting with TensorDict 0.17, the default
-will change to turning on `auto_batch_size` when
-`batch_dims` is given, as `from_dict` does. Defaults to
+- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the maximum number of batch dimensions.
+Turns on `auto_batch_size` (since TensorDict 0.17). Defaults to
 `None`.
 
 Returns:
@@ -31178,12 +31052,8 @@ Keyword Arguments:
 - **auto_batch_size** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, sets the batch size to
 the largest leading shape that all the entries share. Exclusive
 with `batch_size`. Defaults to `False`.
-- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - with `auto_batch_size`, the maximum
-number of batch dimensions. Ignored without
-`auto_batch_size`, with a `FutureWarning` when it would
-change the result. Starting with TensorDict 0.17, the default
-will change to turning on `auto_batch_size` when
-`batch_dims` is given, as `from_dict` does. Defaults to
+- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the maximum number of batch dimensions.
+Turns on `auto_batch_size` (since TensorDict 0.17). Defaults to
 `None`.
 - **device** ([*device*](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device)*,*[*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*or*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the device of the
 result. Leaves on another device are moved to it. `None` leaves
@@ -31237,12 +31107,8 @@ Keyword Arguments:
 - **auto_batch_size** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, sets the batch size to
 the largest leading shape that all the entries share. Exclusive
 with `batch_size`. Defaults to `False`.
-- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - with `auto_batch_size`, the maximum
-number of batch dimensions. Ignored without
-`auto_batch_size`, with a `FutureWarning` when it would
-change the result. Starting with TensorDict 0.17, the default
-will change to turning on `auto_batch_size` when
-`batch_dims` is given, as `from_dict` does. Defaults to
+- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the maximum number of batch dimensions.
+Turns on `auto_batch_size` (since TensorDict 0.17). Defaults to
 `None`.
 - **device** ([*device*](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device)*,*[*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*or*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the device of the
 result. Leaves on another device are moved to it. `None` leaves
@@ -31290,12 +31156,8 @@ Keyword Arguments:
 - **auto_batch_size** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, sets the batch size to
 the largest leading shape that all the entries share. Exclusive
 with `batch_size`. Defaults to `False`.
-- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - with `auto_batch_size`, the maximum
-number of batch dimensions. Ignored without
-`auto_batch_size`, with a `FutureWarning` when it would
-change the result. Starting with TensorDict 0.17, the default
-will change to turning on `auto_batch_size` when
-`batch_dims` is given, as `from_dict` does. Defaults to
+- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the maximum number of batch dimensions.
+Turns on `auto_batch_size` (since TensorDict 0.17). Defaults to
 `None`.
 - **batch_size** ([*Size*](https://docs.pytorch.org/docs/stable/size.html#torch.Size)*or*[*list*](https://docs.python.org/3/builtins/stdtypes.html#list)*of*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the batch size of
 the result: the leading dimensions that all its entries share.
@@ -42461,24 +42323,24 @@ have a different layout that this page does not specify.
 
 # Computation times
 
-**01:25.103** total execution time for 16 files **from all galleries**:
+**01:26.312** total execution time for 16 files **from all galleries**:
 
 | Example | Time | Mem (MB) |
 | --- | --- | --- |
-| [Benchmarking TensorDict serialization speed](tutorials/serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`reference/generated/tutorials/serialization_speed.py`) | 00:33.420 | 0.0 |
-| [Building models with TensorDictModule](tutorials/tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`reference/generated/tutorials/tensordict_module.py`) | 00:17.910 | 0.0 |
-| [Using TensorDict for datasets](tutorials/data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`reference/generated/tutorials/data_fashion.py`) | 00:14.802 | 0.0 |
-| [Building tensordicts from streams](tutorials/streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`reference/generated/tutorials/streamed_tensordict.py`) | 00:06.352 | 0.0 |
-| [Training on crystals of different sizes](tutorials/packed_crystals.html#sphx-glr-tutorials-packed-crystals-py) (`reference/generated/tutorials/packed_crystals.py`) | 00:05.051 | 0.0 |
-| [Using tensorclasses for datasets](tutorials/tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`reference/generated/tutorials/tensorclass_fashion.py`) | 00:04.520 | 0.0 |
-| [Batched data loading with tensorclasses](tutorials/tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`reference/generated/tutorials/tensorclass_imagenet.py`) | 00:01.509 | 0.0 |
-| [Simulating particles with a tensorclass](tutorials/tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`reference/generated/tutorials/tensorclass_particles.py`) | 00:00.847 | 0.0 |
-| [Changing the shape of a TensorDict](tutorials/tensordict_shapes.html#sphx-glr-tutorials-tensordict-shapes-py) (`reference/generated/tutorials/tensordict_shapes.py`) | 00:00.406 | 0.0 |
-| [Storing TensorDicts in zarr](tutorials/zarr_storage.html#sphx-glr-tutorials-zarr-storage-py) (`reference/generated/tutorials/zarr_storage.py`) | 00:00.133 | 0.0 |
-| [Exporting tensordict modules](tutorials/export.html#sphx-glr-tutorials-export-py) (`reference/generated/tutorials/export.py`) | 00:00.124 | 0.0 |
+| [Benchmarking TensorDict serialization speed](tutorials/serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`reference/generated/tutorials/serialization_speed.py`) | 00:36.157 | 0.0 |
+| [Building models with TensorDictModule](tutorials/tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`reference/generated/tutorials/tensordict_module.py`) | 00:17.336 | 0.0 |
+| [Using TensorDict for datasets](tutorials/data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`reference/generated/tutorials/data_fashion.py`) | 00:14.180 | 0.0 |
+| [Building tensordicts from streams](tutorials/streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`reference/generated/tutorials/streamed_tensordict.py`) | 00:06.362 | 0.0 |
+| [Training on crystals of different sizes](tutorials/packed_crystals.html#sphx-glr-tutorials-packed-crystals-py) (`reference/generated/tutorials/packed_crystals.py`) | 00:05.089 | 0.0 |
+| [Using tensorclasses for datasets](tutorials/tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`reference/generated/tutorials/tensorclass_fashion.py`) | 00:04.001 | 0.0 |
+| [Batched data loading with tensorclasses](tutorials/tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`reference/generated/tutorials/tensorclass_imagenet.py`) | 00:01.594 | 0.0 |
+| [Simulating particles with a tensorclass](tutorials/tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`reference/generated/tutorials/tensorclass_particles.py`) | 00:00.895 | 0.0 |
+| [Changing the shape of a TensorDict](tutorials/tensordict_shapes.html#sphx-glr-tutorials-tensordict-shapes-py) (`reference/generated/tutorials/tensordict_shapes.py`) | 00:00.410 | 0.0 |
+| [Exporting tensordict modules](tutorials/export.html#sphx-glr-tutorials-export-py) (`reference/generated/tutorials/export.py`) | 00:00.129 | 0.0 |
+| [Storing TensorDicts in zarr](tutorials/zarr_storage.html#sphx-glr-tutorials-zarr-storage-py) (`reference/generated/tutorials/zarr_storage.py`) | 00:00.127 | 0.0 |
 | [Functional calls and ensembles with TensorDict](tutorials/functional.html#sphx-glr-tutorials-functional-py) (`reference/generated/tutorials/functional.py`) | 00:00.009 | 0.0 |
 | [Getting, setting, and nesting keys](tutorials/tensordict_keys.html#sphx-glr-tutorials-tensordict-keys-py) (`reference/generated/tutorials/tensordict_keys.py`) | 00:00.008 | 0.0 |
-| [Devices and memory-mapped tensors](tutorials/tensordict_memory.html#sphx-glr-tutorials-tensordict-memory-py) (`reference/generated/tutorials/tensordict_memory.py`) | 00:00.006 | 0.0 |
+| [Devices and memory-mapped tensors](tutorials/tensordict_memory.html#sphx-glr-tutorials-tensordict-memory-py) (`reference/generated/tutorials/tensordict_memory.py`) | 00:00.007 | 0.0 |
 | [Slicing, indexing, and masking](tutorials/tensordict_slicing.html#sphx-glr-tutorials-tensordict-slicing-py) (`reference/generated/tutorials/tensordict_slicing.py`) | 00:00.005 | 0.0 |
 | [Filling a TensorDict row by row](tutorials/tensordict_preallocation.html#sphx-glr-tutorials-tensordict-preallocation-py) (`reference/generated/tutorials/tensordict_preallocation.py`) | 00:00.003 | 0.0 |
 
@@ -44757,30 +44619,30 @@ test_data = datasets.FashionMNIST(
 
 ```
 0%| | 0.00/26.4M [00:00<?, ?B/s]
- 0%| | 65.5k/26.4M [00:00<01:16, 342kB/s]
- 1%| | 197k/26.4M [00:00<00:48, 543kB/s]
- 3%|▎ | 688k/26.4M [00:00<00:17, 1.46MB/s]
- 10%|█ | 2.75M/26.4M [00:00<00:04, 5.13MB/s]
- 25%|██▌ | 6.62M/26.4M [00:00<00:01, 12.7MB/s]
- 40%|████ | 10.6M/26.4M [00:00<00:00, 19.4MB/s]
- 54%|█████▎ | 14.2M/26.4M [00:01<00:00, 23.6MB/s]
- 66%|██████▌ | 17.3M/26.4M [00:01<00:00, 25.7MB/s]
- 79%|███████▉ | 21.0M/26.4M [00:01<00:00, 28.7MB/s]
- 94%|█████████▍| 24.8M/26.4M [00:01<00:00, 30.9MB/s]
-100%|██████████| 26.4M/26.4M [00:01<00:00, 19.2MB/s]
+ 0%| | 65.5k/26.4M [00:00<01:11, 370kB/s]
+ 1%| | 197k/26.4M [00:00<00:44, 588kB/s]
+ 2%|▏ | 492k/26.4M [00:00<00:24, 1.08MB/s]
+ 7%|▋ | 1.77M/26.4M [00:00<00:07, 3.50MB/s]
+ 26%|██▌ | 6.85M/26.4M [00:00<00:01, 13.8MB/s]
+ 41%|████ | 10.9M/26.4M [00:00<00:00, 18.8MB/s]
+ 59%|█████▊ | 15.5M/26.4M [00:01<00:00, 25.4MB/s]
+ 83%|████████▎ | 22.0M/26.4M [00:01<00:00, 34.8MB/s]
+ 99%|█████████▉| 26.2M/26.4M [00:01<00:00, 36.6MB/s]
+100%|██████████| 26.4M/26.4M [00:01<00:00, 19.6MB/s]
 
  0%| | 0.00/29.5k [00:00<?, ?B/s]
-100%|██████████| 29.5k/29.5k [00:00<00:00, 314kB/s]
+100%|██████████| 29.5k/29.5k [00:00<00:00, 331kB/s]
 
  0%| | 0.00/4.42M [00:00<?, ?B/s]
- 1%|▏ | 65.5k/4.42M [00:00<00:12, 342kB/s]
- 4%|▍ | 197k/4.42M [00:00<00:07, 543kB/s]
- 16%|█▋ | 721k/4.42M [00:00<00:02, 1.54MB/s]
- 63%|██████▎ | 2.79M/4.42M [00:00<00:00, 5.18MB/s]
-100%|██████████| 4.42M/4.42M [00:00<00:00, 5.73MB/s]
+ 1%|▏ | 65.5k/4.42M [00:00<00:11, 370kB/s]
+ 4%|▍ | 197k/4.42M [00:00<00:07, 587kB/s]
+ 10%|█ | 459k/4.42M [00:00<00:03, 994kB/s]
+ 39%|███▊ | 1.70M/4.42M [00:00<00:00, 3.65MB/s]
+ 77%|███████▋ | 3.41M/4.42M [00:00<00:00, 6.69MB/s]
+100%|██████████| 4.42M/4.42M [00:00<00:00, 5.52MB/s]
 
  0%| | 0.00/5.15k [00:00<?, ?B/s]
-100%|██████████| 5.15k/5.15k [00:00<00:00, 44.7MB/s]
+100%|██████████| 5.15k/5.15k [00:00<00:00, 43.7MB/s]
 ```
 
 Create two tensordicts, one for the training data and one for the test
@@ -44888,8 +44750,8 @@ print(f"TensorDict DataLoader: {time_one_pass(train_dataloader_td):.2f} s")
 ```
 
 ```
-torchvision DataLoader: 1.98 s
-TensorDict DataLoader: 0.05 s
+torchvision DataLoader: 1.95 s
+TensorDict DataLoader: 0.06 s
 ```
 
 ## Model
@@ -45051,7 +44913,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-TensorDict training done! time: 1.7732 s
+TensorDict training done! time: 1.5336 s
 Epoch 1
 -------------------------
 loss: 2.305311 [ 0/60000]
@@ -45061,7 +44923,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-Training done! time: 4.1896 s
+Training done! time: 3.9744 s
 ```
 
 ## Conclusion
@@ -45090,7 +44952,7 @@ transforms to whole batches, for a larger image dataset.
 - [Save and load tensordicts](../saving.html#saving) explains how to save the memory-mapped tensordict to disk
 and load it again.
 
-**Total running time of the script:** (0 minutes 14.802 seconds)
+**Total running time of the script:** (0 minutes 14.180 seconds)
 
 [`Download Jupyter notebook: data_fashion.ipynb`](../_downloads/e330622d5b746a093c669dc804b45baf/data_fashion.ipynb)
 
@@ -45449,7 +45311,7 @@ built on `torch.export`.
 [AOTInductor](https://pytorch.org/docs/main/torch.compiler_aot_inductor.html)
 documentation.
 
-**Total running time of the script:** (0 minutes 0.124 seconds)
+**Total running time of the script:** (0 minutes 0.129 seconds)
 
 [`Download Jupyter notebook: export.ipynb`](../_downloads/4e8ac58ef63f1e596d49d1b7366ef9bc/export.ipynb)
 
@@ -45847,7 +45709,7 @@ torch.manual_seed(0)
 ```
 
 ```
-<torch._C.Generator object at 0x7fd0d4ef66d0>
+<torch._C.Generator object at 0x7f3171fa26d0>
 ```
 
 ## One crystal
@@ -46061,7 +45923,7 @@ stacks, and padding.
 simulation, with the same number of particles in each system.
 - [TensorClass: a dataclass of tensors](../tensorclass.html#tensorclass-guide) describes tensorclasses.
 
-**Total running time of the script:** (0 minutes 5.051 seconds)
+**Total running time of the script:** (0 minutes 5.089 seconds)
 
 [`Download Jupyter notebook: packed_crystals.ipynb`](../_downloads/f4a259015e6395c2cd4d1df34ad98d04/packed_crystals.ipynb)
 
@@ -46564,7 +46426,7 @@ tracks these operations with `pytest-benchmark`.
 offline version of the format comparison, with larger payloads, more
 layouts, and read timings.
 
-**Total running time of the script:** (0 minutes 33.420 seconds)
+**Total running time of the script:** (0 minutes 36.157 seconds)
 
 [`Download Jupyter notebook: serialization_speed.ipynb`](../_downloads/7587cc1b855a09e68c4f61c6c20f4220/serialization_speed.ipynb)
 
@@ -46578,24 +46440,24 @@ layouts, and read timings.
 
 # Computation times
 
-**01:25.103** total execution time for 16 files **from tutorials**:
+**01:26.312** total execution time for 16 files **from tutorials**:
 
 | Example | Time | Mem (MB) |
 | --- | --- | --- |
-| [Benchmarking TensorDict serialization speed](serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`serialization_speed.py`) | 00:33.420 | 0.0 |
-| [Building models with TensorDictModule](tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`tensordict_module.py`) | 00:17.910 | 0.0 |
-| [Using TensorDict for datasets](data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`data_fashion.py`) | 00:14.802 | 0.0 |
-| [Building tensordicts from streams](streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`streamed_tensordict.py`) | 00:06.352 | 0.0 |
-| [Training on crystals of different sizes](packed_crystals.html#sphx-glr-tutorials-packed-crystals-py) (`packed_crystals.py`) | 00:05.051 | 0.0 |
-| [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`tensorclass_fashion.py`) | 00:04.520 | 0.0 |
-| [Batched data loading with tensorclasses](tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`tensorclass_imagenet.py`) | 00:01.509 | 0.0 |
-| [Simulating particles with a tensorclass](tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`tensorclass_particles.py`) | 00:00.847 | 0.0 |
-| [Changing the shape of a TensorDict](tensordict_shapes.html#sphx-glr-tutorials-tensordict-shapes-py) (`tensordict_shapes.py`) | 00:00.406 | 0.0 |
-| [Storing TensorDicts in zarr](zarr_storage.html#sphx-glr-tutorials-zarr-storage-py) (`zarr_storage.py`) | 00:00.133 | 0.0 |
-| [Exporting tensordict modules](export.html#sphx-glr-tutorials-export-py) (`export.py`) | 00:00.124 | 0.0 |
+| [Benchmarking TensorDict serialization speed](serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`serialization_speed.py`) | 00:36.157 | 0.0 |
+| [Building models with TensorDictModule](tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`tensordict_module.py`) | 00:17.336 | 0.0 |
+| [Using TensorDict for datasets](data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`data_fashion.py`) | 00:14.180 | 0.0 |
+| [Building tensordicts from streams](streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`streamed_tensordict.py`) | 00:06.362 | 0.0 |
+| [Training on crystals of different sizes](packed_crystals.html#sphx-glr-tutorials-packed-crystals-py) (`packed_crystals.py`) | 00:05.089 | 0.0 |
+| [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`tensorclass_fashion.py`) | 00:04.001 | 0.0 |
+| [Batched data loading with tensorclasses](tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`tensorclass_imagenet.py`) | 00:01.594 | 0.0 |
+| [Simulating particles with a tensorclass](tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`tensorclass_particles.py`) | 00:00.895 | 0.0 |
+| [Changing the shape of a TensorDict](tensordict_shapes.html#sphx-glr-tutorials-tensordict-shapes-py) (`tensordict_shapes.py`) | 00:00.410 | 0.0 |
+| [Exporting tensordict modules](export.html#sphx-glr-tutorials-export-py) (`export.py`) | 00:00.129 | 0.0 |
+| [Storing TensorDicts in zarr](zarr_storage.html#sphx-glr-tutorials-zarr-storage-py) (`zarr_storage.py`) | 00:00.127 | 0.0 |
 | [Functional calls and ensembles with TensorDict](functional.html#sphx-glr-tutorials-functional-py) (`functional.py`) | 00:00.009 | 0.0 |
 | [Getting, setting, and nesting keys](tensordict_keys.html#sphx-glr-tutorials-tensordict-keys-py) (`tensordict_keys.py`) | 00:00.008 | 0.0 |
-| [Devices and memory-mapped tensors](tensordict_memory.html#sphx-glr-tutorials-tensordict-memory-py) (`tensordict_memory.py`) | 00:00.006 | 0.0 |
+| [Devices and memory-mapped tensors](tensordict_memory.html#sphx-glr-tutorials-tensordict-memory-py) (`tensordict_memory.py`) | 00:00.007 | 0.0 |
 | [Slicing, indexing, and masking](tensordict_slicing.html#sphx-glr-tutorials-tensordict-slicing-py) (`tensordict_slicing.py`) | 00:00.005 | 0.0 |
 | [Filling a TensorDict row by row](tensordict_preallocation.html#sphx-glr-tutorials-tensordict-preallocation-py) (`tensordict_preallocation.py`) | 00:00.003 | 0.0 |
 
@@ -46692,7 +46554,7 @@ print("lengths of stream0:", data_cont["stream0"].offsets().diff())
 ```
 
 ```
-TensorDict(batch_size=[2], fields={stream0: f32[j1], stream1: f32[j2]})
+TensorDict(batch_size=[2], fields={stream0: f32[j2], stream1: f32[j1]})
 lengths of stream0: tensor([5, 4])
 ```
 
@@ -46869,7 +46731,7 @@ operations of a lazy stack.
 - The [torch.nested documentation](https://pytorch.org/docs/stable/nested.html)
 explains the jagged layout of nested tensors.
 
-**Total running time of the script:** (0 minutes 6.352 seconds)
+**Total running time of the script:** (0 minutes 6.362 seconds)
 
 [`Download Jupyter notebook: streamed_tensordict.ipynb`](../_downloads/ea350b8ef859f0797dd9ceffacb742e6/streamed_tensordict.ipynb)
 
@@ -47135,7 +46997,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-Tensorclass training done! time: 1.8646 s
+Tensorclass training done! time: 1.6509 s
 ```
 
 ## Conclusion
@@ -47156,7 +47018,7 @@ share it between processes.
 - [Batched data loading with tensorclasses](tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) applies random
 transforms to whole batches, for a larger image dataset.
 
-**Total running time of the script:** (0 minutes 4.520 seconds)
+**Total running time of the script:** (0 minutes 4.001 seconds)
 
 [`Download Jupyter notebook: tensorclass_fashion.ipynb`](../_downloads/5a8f2d6b38b250cbfadc2a295255dde6/tensorclass_fashion.ipynb)
 
@@ -47519,8 +47381,8 @@ measure(train_dataloader_tc, "train, tensorclass DataLoader")
 ```
 
 ```
-train, regular DataLoader: 973 images per second, 0.23 s
-train, tensorclass DataLoader: 2519 images per second, 0.09 s
+train, regular DataLoader: 957 images per second, 0.23 s
+train, tensorclass DataLoader: 2897 images per second, 0.08 s
 ```
 
 The tensorclass data loader reads `uint8` batches from the memory-mapped
@@ -47537,8 +47399,8 @@ measure(val_dataloader_tc, "val, tensorclass DataLoader")
 ```
 
 ```
-val, regular DataLoader: 602 images per second, 0.21 s
-val, tensorclass DataLoader: 14367 images per second, 0.01 s
+val, regular DataLoader: 543 images per second, 0.24 s
+val, tensorclass DataLoader: 25585 images per second, 0.01 s
 ```
 
 The rates above come from the machine that built this page. They depend on
@@ -47585,7 +47447,7 @@ again.
 - [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) applies the same idea to
 a smaller dataset and trains a model on it.
 
-**Total running time of the script:** (0 minutes 1.509 seconds)
+**Total running time of the script:** (0 minutes 1.594 seconds)
 
 [`Download Jupyter notebook: tensorclass_imagenet.ipynb`](../_downloads/a4db2295c156dd86b1f4437d354c9744/tensorclass_imagenet.ipynb)
 
@@ -47632,7 +47494,7 @@ torch.manual_seed(0)
 ```
 
 ```
-<torch._C.Generator object at 0x7fd0d4ef66d0>
+<torch._C.Generator object at 0x7f3171fa26d0>
 ```
 
 ## The state of a system
@@ -47865,7 +47727,7 @@ step by step.
 - [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) uses a tensorclass to
 load a dataset.
 
-**Total running time of the script:** (0 minutes 0.847 seconds)
+**Total running time of the script:** (0 minutes 0.895 seconds)
 
 [`Download Jupyter notebook: tensorclass_particles.ipynb`](../_downloads/5e4a1de83fdd13c95fcfa6bf4edda621/tensorclass_particles.ipynb)
 
@@ -48514,7 +48376,7 @@ another one.
 - [Batched data loading with tensorclasses](tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) loads an image dataset
 from memory-mapped tensors.
 
-**Total running time of the script:** (0 minutes 0.006 seconds)
+**Total running time of the script:** (0 minutes 0.007 seconds)
 
 [`Download Jupyter notebook: tensordict_memory.ipynb`](../_downloads/8e7998c9628f210b43934d3aead5e4e6/tensordict_memory.ipynb)
 
@@ -48772,13 +48634,13 @@ for name, module in [
 
 ```
 Eager
- Regular: 133.4 us
- TDM: 147.2 us
- Sequential: 193.7 us
+ Regular: 137.4 us
+ TDM: 148.9 us
+ Sequential: 199.8 us
 Compiled
- Regular: 135.4 us
- TDM: 150.2 us
- Sequential: 161.5 us
+ Regular: 139.6 us
+ TDM: 152.0 us
+ Sequential: 161.9 us
 ```
 
 The numbers above come from the machine that built this page, which runs on
@@ -48921,7 +48783,7 @@ graph that takes and returns plain tensors.
 and runs ensembles with [`torch.vmap()`](https://docs.pytorch.org/docs/stable/generated/torch.vmap.html#torch.vmap).
 - [tensordict.nn](../reference/nn.html#api-nn) lists all the classes of `tensordict.nn`.
 
-**Total running time of the script:** (0 minutes 17.910 seconds)
+**Total running time of the script:** (0 minutes 17.336 seconds)
 
 [`Download Jupyter notebook: tensordict_module.ipynb`](../_downloads/ba42555713e16dc342a5f3e550dec192/tensordict_module.ipynb)
 
@@ -49106,7 +48968,7 @@ torch.manual_seed(0)
 ```
 
 ```
-<torch._C.Generator object at 0x7fd0d4ef66d0>
+<torch._C.Generator object at 0x7f3171fa26d0>
 ```
 
 ## Indexing
@@ -49447,7 +49309,7 @@ form of a tensordict with typed fields (see [TensorClass: a dataclass of tensors
 and writing into a tensordict with an index.
 - [Shape, batch dimensions, and stacking](../reference/td.html#api-methods-shape) lists all the shape methods.
 
-**Total running time of the script:** (0 minutes 0.406 seconds)
+**Total running time of the script:** (0 minutes 0.410 seconds)
 
 [`Download Jupyter notebook: tensordict_shapes.ipynb`](../_downloads/11a23e1bafc489334eaf020bf977a5bb/tensordict_shapes.ipynb)
 
@@ -49862,7 +49724,7 @@ the other on-disk formats.
 - The [zarr documentation](https://zarr.readthedocs.io) covers stores,
 codecs, and the v3 format in depth.
 
-**Total running time of the script:** (0 minutes 0.133 seconds)
+**Total running time of the script:** (0 minutes 0.127 seconds)
 
 [`Download Jupyter notebook: zarr_storage.ipynb`](../_downloads/299d79c6946d13f056a08f21d56a241b/zarr_storage.ipynb)
 

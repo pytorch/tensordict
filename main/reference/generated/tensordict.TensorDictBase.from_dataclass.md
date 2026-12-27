@@ -14,10 +14,6 @@ Parameters:
 
 **dataclass** - the dataclass instance to convert. With
 `as_tensorclass=True`, it can also be a dataclass type.
-Without it, a dataclass type whose fields all have defaults
-gives a tensordict of the defaults, with a
-[`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning). Starting with TensorDict 0.17, the
-default will change to raising a [`TypeError`](https://docs.python.org/3/builtins/exceptions.html#TypeError) for it.
 
 Keyword Arguments:
 
@@ -28,13 +24,9 @@ the dataclass.
 - **auto_batch_size** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, sets the batch size
 to the largest leading shape that all the entries share.
 Exclusive with `batch_size`. Defaults to `False`.
-- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - with `auto_batch_size`, the maximum
-number of batch dimensions. Ignored without
-`auto_batch_size`, with a `FutureWarning` when it would
-change the result. Starting with TensorDict 0.17, the default
-will change to turning on `auto_batch_size` when
-`batch_dims` is given, as `from_dict` does. Defaults to
-`None`.
+- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the maximum number of batch dimensions.
+Turns on `auto_batch_size` (since TensorDict 0.17). Defaults
+to `None`.
 - **as_tensorclass** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, returns a
 tensorclass instance (or a tensorclass type, for a dataclass
 type) through [`from_dataclass()`](tensordict.from_dataclass.html#tensordict.from_dataclass). Defaults to
@@ -55,12 +47,10 @@ type if `as_tensorclass=True`.
 
 Raises:
 
-[**TypeError**](https://docs.python.org/3/builtins/exceptions.html#TypeError) - if `dataclass` is not a dataclass and
- `as_tensorclass=False`, if it is a dataclass type with a
- field that cannot be read from the class (a field without a
- default, or a field of a tensorclass type) and
- `as_tensorclass=False`, or if both `auto_batch_size=True`
- and `batch_size` are given.
+[**TypeError**](https://docs.python.org/3/builtins/exceptions.html#TypeError) - if `dataclass` is not a dataclass instance and
+ `as_tensorclass=False` (a dataclass type too, since
+ TensorDict 0.17), or if both `auto_batch_size=True` and
+ `batch_size` are given.
 
 Examples
 

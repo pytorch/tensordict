@@ -1,6 +1,6 @@
 # TensorDictBase.__or__
 
-TensorDictBase.__or__(*other: [Any](https://docs.python.org/3/library/typing.html#typing.Any)*) → Self | [bool](https://docs.python.org/3/builtins/functions.html#bool)
+TensorDictBase.__or__(*other: [Any](https://docs.python.org/3/library/typing.html#typing.Any)*) → Self
 
 Computes `self | other` leaf by leaf and returns a new tensordict.
 
@@ -8,9 +8,8 @@ The operation is a logical OR for boolean leaves and a bitwise OR for
 integer leaves. `other` is paired as in [`__eq__()`](tensordict.TensorDictBase.__eq__.html#tensordict.TensorDictBase.__eq__): a
 tensordict or `dict` must have the same keys, or a `KeyError` is
 raised. An `other` of another type, such as `None` or a string,
-gives `False` and a `FutureWarning`. Starting with TensorDict 0.17,
-the default will change to returning `NotImplemented`, so that
-Python raises a `TypeError`, as it does for tensors and for `&`.
+raises a `TypeError`, as for tensors and for `&` (since TensorDict
+0.17).
 
 The result is a new tensordict that is not locked and, except with
 a tensor `other` of one or more dims, has no dim names. `&`, `~`

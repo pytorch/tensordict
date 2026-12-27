@@ -11,19 +11,17 @@ some overhead and of opinionated choices about how each type maps to
 entries:
 
 - a dict or [`collections.UserDict`](https://docs.python.org/3/library/collections.html#collections.UserDict): [`from_dict()`](tensordict.TensorDictBase.from_dict.html#tensordict.TensorDictBase.from_dict);
-- a named tuple: [`from_namedtuple()`](tensordict.TensorDictBase.from_namedtuple.html#tensordict.TensorDictBase.from_namedtuple);
+- a named tuple: [`from_namedtuple()`](tensordict.TensorDictBase.from_namedtuple.html#tensordict.TensorDictBase.from_namedtuple). This includes a
+structseq such as the results of `torch.return_types` (`max`,
+`sort`, `topk`, ...), keyed by their field names
+(`"values"`, `"indices"`, ...) since TensorDict 0.17;
 - a tuple: [`from_tuple()`](tensordict.TensorDictBase.from_tuple.html#tensordict.TensorDictBase.from_tuple), with the keys `"0"`, `"1"`, ...
-This includes the results of `torch.return_types` (`max`,
-`sort`, `topk`, ...), which also emit a [`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning).
-Starting with TensorDict 0.17, the default will change to their
-field names (`"values"`, `"indices"`, ...), as
-[`from_namedtuple()`](tensordict.TensorDictBase.from_namedtuple.html#tensordict.TensorDictBase.from_namedtuple) gives;
+This includes a structseq with unnamed fields, such as
+`os.stat_result`, so that no value is lost;
 - a dataclass instance: [`from_dataclass()`](tensordict.TensorDictBase.from_dataclass.html#tensordict.TensorDictBase.from_dataclass) (the result is a
 tensordict, not a tensorclass). A dataclass type whose fields all
-have defaults gives a tensordict of the defaults too, with a
-[`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning). Starting with TensorDict 0.17, the default
-will change to returning the type unchanged, as for any other
-class;
+have defaults is returned unchanged, as any other class (since
+TensorDict 0.17);
 - a NumPy structured array: [`from_struct_array()`](tensordict.TensorDictBase.from_struct_array.html#tensordict.TensorDictBase.from_struct_array);
 - a pandas DataFrame: [`from_pandas()`](tensordict.TensorDictBase.from_pandas.html#tensordict.TensorDictBase.from_pandas);
 - an open `h5py.File`: a
@@ -45,13 +43,9 @@ to the largest leading shape that all the entries share.
 Exclusive with `batch_size`, except for a dict, where
 `batch_size` wins, and for an `h5py.File`, where
 `auto_batch_size` wins. Defaults to `False`.
-- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - with `auto_batch_size`, the maximum
-number of batch dimensions. Ignored without
-`auto_batch_size`, with a `FutureWarning` when it would
-change the result. Starting with TensorDict 0.17, the default
-will change to turning on `auto_batch_size` when
-`batch_dims` is given, as `from_dict` does. Defaults to
-`None`.
+- **batch_dims** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the maximum number of batch dimensions.
+Turns on `auto_batch_size` (since TensorDict 0.17). Defaults
+to `None`.
 - **device** ([*device*](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device)*,*[*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*or*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the device of the
 result. Leaves on another device are moved to it. `None`
 leaves each leaf where it is, and the result has no device.

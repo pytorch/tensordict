@@ -1,14 +1,12 @@
 # TensorDictBase.__gt__
 
-TensorDictBase.__gt__(*other: [Any](https://docs.python.org/3/library/typing.html#typing.Any)*) → Self | [bool](https://docs.python.org/3/builtins/functions.html#bool)
+TensorDictBase.__gt__(*other: [Any](https://docs.python.org/3/library/typing.html#typing.Any)*) → Self
 
 Compares the tensordict with `other` leaf by leaf with `>`.
 
 Works as [`__eq__()`](tensordict.TensorDictBase.__eq__.html#tensordict.TensorDictBase.__eq__), except that an `other` of another type,
-such as `None`, gives `False` and a `FutureWarning`. Starting
-with TensorDict 0.17, the default will change to returning
-`NotImplemented`, so that Python raises a `TypeError`, as it does
-for tensors and for `&`.
+such as `None`, raises a `TypeError`, as for tensors (since
+TensorDict 0.17).
 
 Parameters:
 
@@ -17,7 +15,7 @@ compare with.
 
 Returns:
 
-A new tensordict of boolean leaves, or `False`.
+A new tensordict of boolean leaves.
 
 Every tensordict class and every tensorclass has this method. For the
 other methods, see [Methods by task](../td.html#api-tensordict-methods).
