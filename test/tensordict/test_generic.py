@@ -2774,7 +2774,8 @@ class TestGeneric:
     def test_consolidated_device_serialized(self, kind, op):
         # #3860: clear_device_, auto_device_ and to(device) left the device in
         # the metadata of consolidate() as it was, so pickle and torch.save
-        # gave back the old device
+        # gave back the old device; auto_device_ starts from no device
+        device = None if op == "auto_device_" else "cpu"
         if kind == "lazy":
             td = LazyStackedTensorDict(
                 *[
@@ -2783,27 +2784,27 @@ class TestGeneric:
                         b={"c": torch.zeros(3, 4)},
                         d="a string",
                         batch_size=[3],
-                        device="cpu",
+                        device=device,
                     )
                     for _ in range(2)
                 ],
                 stack_dim=0,
             )
         elif kind == "tensorclass":
-            td = _LazyStackPoint(x=torch.zeros(2, 3), batch_size=[2], device="cpu")
+            td = _LazyStackPoint(x=torch.zeros(2, 3), batch_size=[2], device=device)
         else:
             td = TensorDict(
                 a=torch.zeros(2, 3),
                 b={"c": torch.zeros(2, 3, 4)},
                 d="a string",
                 batch_size=[2],
-                device="cpu",
+                device=device,
             )
         td = td.consolidate(inplace=kind == "dense_inplace")
         if op == "clear_device_":
             td.clear_device_()
         elif op == "auto_device_":
-            td.clear_device_().auto_device_()
+            td.auto_device_()
         elif op == "clear_to":
             td = td.clear_device_().to("cpu")
         else:
