@@ -2512,10 +2512,12 @@ class TensorDict(TensorDictBase):
                     f"UnbatchedTensor entries cannot be memory-mapped yet, but "
                     f"{key!r} is one. Exclude it first, e.g. with td.exclude({key!r})."
                 )
+        new_folder = None
         if prefix is not None:
             prefix = Path(prefix)
             if not prefix.exists():
                 os.makedirs(prefix, exist_ok=True)
+                new_folder = os.path.join(str(prefix.absolute()), "")
             metadata = {}
         if inplace and self._is_shared:
             raise RuntimeError(
@@ -2580,6 +2582,17 @@ class TensorDict(TensorDictBase):
                 if copies:  # of entries whose file is overwritten first (#4190)
                     filename = _memmap_filename(prefix, key, robust_key)
                     value = copies.pop(Path(filename).absolute(), value)
+                if (
+                    new_folder is not None
+                    and isinstance(value, MemoryMappedTensor)
+                    and value._filename is not None
+                    and value._filename.startswith(new_folder)
+                    and value._filename
+                    == str(Path(_memmap_filename(prefix, key, robust_key)).absolute())
+                ):
+                    # #4261: no file was at its path, so it maps a file that
+                    # was moved or deleted since: write its data there
+                    value = value.as_subclass(Tensor)
                 # Check on the calling thread: memmap() does not re-raise
                 # errors from executor jobs.
                 _raise_if_jagged(value, key)
