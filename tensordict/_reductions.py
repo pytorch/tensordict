@@ -15,6 +15,7 @@ from tensordict._td import TensorDict
 from tensordict.tensorclass import NonTensorData, NonTensorStack
 from tensordict.utils import _is_tensorclass, _LockedSchema, _STR_DTYPE_TO_DTYPE
 from torch.compiler import is_compiling
+from torch.multiprocessing import get_sharing_strategy
 
 CLS_MAP = {
     "TensorDict": TensorDict,
@@ -170,11 +171,36 @@ def _reduce_td(data: TensorDict):
     )
 
 
-reduction.register(TensorDict, _reduce_td)
+def _reduce_td_shared(data: TensorDict):
+    # The reduction of multiprocessing queues, pipes and ForkingPickler.
+    rebuild, args = _reduce_td(data)
+    if (
+        rebuild is _rebuild_tensordict_files_consolidated
+        and get_sharing_strategy() == "file_descriptor"
+    ):
+        metadata, storage = args
+        untyped = storage.untyped_storage()
+        # #3950: torch cannot send a storage mapped with torch.from_file
+        # (consolidate(filename=...), from_consolidated) by its descriptor,
+        # which is -1: send a copy, which torch shares as an in-memory one. A
+        # storage that is not shared yet would be moved into shared memory by
+        # the call, so it is left to torch; a MemoryMappedTensor has its own
+        # reduction.
+        if (
+            type(storage) is torch.Tensor
+            and untyped.device.type == "cpu"
+            and untyped.is_shared()
+            and untyped._share_fd_cpu_()[0] < 0
+        ):
+            args = (metadata, storage.clone())
+    return rebuild, args
+
+
+reduction.register(TensorDict, _reduce_td_shared)
 
 copyreg.pickle(TensorDict, _reduce_td)
 
-reduction.register(LazyStackedTensorDict, _reduce_td)
+reduction.register(LazyStackedTensorDict, _reduce_td_shared)
 
 copyreg.pickle(LazyStackedTensorDict, _reduce_td)
 

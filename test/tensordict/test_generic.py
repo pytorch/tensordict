@@ -3013,6 +3013,53 @@ class TestGeneric:
         assert saved.consolidate(filename=filename) is saved
         assert TensorDict.from_consolidated(filename).names == ["x"]
 
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "consolidate",
+            "from_consolidated",
+            "from_consolidated_nested",
+            "lazy_stack",
+            "lazy_stack_of_files",
+            "tensorclass",
+        ],
+    )
+    def test_consolidated_file_forking_pickler(self, source, tmp_path):
+        # #3950: under the file_descriptor sharing strategy (the default on
+        # Linux), the pickler of the multiprocessing queues raised OSError
+        # (bad file descriptor) for a tensordict that maps its file
+        filename = tmp_path / "td.bin"
+        td = TensorDict(a=torch.zeros(3), group=TensorDict(b=torch.ones(2)))
+        if source == "consolidate":
+            data = td.consolidate(filename=filename)
+        elif source.startswith("from_consolidated"):
+            td.consolidate(filename=filename)
+            data = TensorDict.from_consolidated(filename)
+            if source == "from_consolidated_nested":
+                data = data["group"]
+        elif source == "lazy_stack":
+            data = TensorDict.lazy_stack([td, td.clone()]).consolidate(
+                filename=filename
+            )
+        elif source == "lazy_stack_of_files":
+            data = TensorDict.lazy_stack(
+                [
+                    td.consolidate(filename=filename),
+                    td.consolidate(filename=tmp_path / "other.bin"),
+                ]
+            )
+        else:
+            data = _LazyStackHolder(held=td, batch_size=[]).consolidate(
+                filename=filename
+            )
+        # in-place writes after the file was written are sent too
+        data.apply_(lambda x: x + 1)
+        expected = data.clone()
+        copy = _save_and_load(data, "ForkingPickler")
+        assert type(copy) is type(data)
+        assert_allclose_td(copy, expected)
+        assert_allclose_td(data, expected)
+
     @pytest.mark.skipif(
         _IS_WINDOWS, reason="Windows cannot replace a file while a tensordict maps it"
     )
