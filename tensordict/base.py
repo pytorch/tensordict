@@ -1136,6 +1136,9 @@ def _same_leaf_keys(td: TensorDictBase, others: tuple) -> bool:
     return bool(tds) and all(set(other.keys(True, True)) == keys for other in tds)
 
 
+_POINTWISE_MISSING = object()
+
+
 def _apply_pointwise(
     td: TensorDictBase,
     fn: Callable,
@@ -1148,21 +1151,37 @@ def _apply_pointwise(
     is_td = [isinstance(other, TensorDictBase) for other in others]
 
     def leaf_fn(x, *leaves):
+        if any(leaf is _POINTWISE_MISSING for leaf in leaves):
+            if isinstance(x, TensorDictBase) and not x.keys(True, True):
+                return x if inplace else x.copy()
+            raise KeyError("keys in tensordicts mismatch.")
         leaves = iter(leaves)
         return fn(
             x, *[next(leaves) if flag else other for flag, other in zip(is_td, others)]
         )
 
     tds = [other for flag, other in zip(is_td, others) if flag]
-    if inplace:
-        return td.apply_(leaf_fn, *tds, is_leaf=is_leaf)
-    # apply ignores the keys that only the others have; the dense ops raise
     keys = set(td.keys(True, True))
+    if inplace:
+        for other in tds:
+            other_keys = set(other.keys(True, True))
+            if keys - other_keys:
+                _mismatch_keys(keys, other_keys)
+        return td.apply_(
+            leaf_fn, *tds, default=_POINTWISE_MISSING, is_leaf=is_leaf
+        )
+    # apply ignores the keys that only the others have; the dense ops raise
     for other in tds:
         other_keys = set(other.keys(True, True))
         if other_keys != keys:
             _mismatch_keys(keys, other_keys)
-    return td.apply(leaf_fn, *tds, propagate_lock=True, is_leaf=is_leaf)
+    return td.apply(
+        leaf_fn,
+        *tds,
+        default=_POINTWISE_MISSING,
+        propagate_lock=True,
+        is_leaf=is_leaf,
+    )
 
 
 def _keyword_operand(other: Any, shape: torch.Size, path: tuple) -> Any:
@@ -11372,7 +11391,11 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 # and not is_non_tensor(item)
             ):
                 nested_fn = fn
-                if default is not NO_DEFAULT:
+                if default is _POINTWISE_MISSING and is_non_tensor(item):
+                    if inplace:
+                        continue
+                    _others = ()
+                elif default is not NO_DEFAULT:
                     _others = [_other._get_str(key, default=None) for _other in others]
                     if is_leaf is _is_leaf_written and _others[0] is None:
                         # a walk of update_, which has one other tensordict

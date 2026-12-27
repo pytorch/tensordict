@@ -32,7 +32,7 @@ from tensordict._torch_func import _POINTWISE_FUNCTIONS
 from tensordict.base import TensorDictBase
 from tensordict.memmap import MemoryMappedTensor
 from tensordict.nn import TensorDictParams
-from tensordict.tensorclass import NonTensorData
+from tensordict.tensorclass import MetaData, NonTensorData, NonTensorStack
 from tensordict.utils import (
     _decode_key_from_filesystem,
     _encode_key_for_filesystem,
@@ -913,6 +913,128 @@ class TestPointwiseOps:
         if op.endswith("_"):
             assert result is td
         assert_allclose_td(result, expected)
+
+    @pytest.mark.parametrize("tensor_first", [False, True])
+    @pytest.mark.parametrize(
+        "op", ["lerp", "lerp_", "addcmul", "addcmul_", "addcdiv", "addcdiv_"]
+    )
+    def test_tensordict_and_tensor_operands_preserve_nontensor(self, op, tensor_first):
+        # Mixed tensor/tensordict pointwise ops must ignore non-tensor entries
+        # when pairing operands by key, matching the two-tensordict path (#4235).
+        td = TensorDict(
+            x=torch.tensor([1.0, 2.0]),
+            s="a",
+            m=MetaData("meta"),
+            nt=NonTensorData("nt", batch_size=[2]),
+            tags=NonTensorStack("t0", "t1"),
+            same="keep_self",
+            nested=TensorDict(
+                y=torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]),
+                ns="inner",
+                ntags=NonTensorStack.from_list([["a", "b", "c"], ["d", "e", "f"]]),
+                batch_size=[2, 3],
+            ),
+            str_only=TensorDict(label="only", batch_size=[2]),
+            empty=TensorDict(batch_size=[2]),
+            batch_size=[2],
+        )
+        other_td = TensorDict(
+            x=torch.tensor([0.1, 0.5]),
+            same="from_other",
+            nested=TensorDict(
+                y=torch.full((2, 3), 0.25),
+                batch_size=[2, 3],
+            ),
+            batch_size=[2],
+        )
+        tensor = torch.tensor([10.0, 20.0])
+        tensor_as_td = TensorDict(
+            x=tensor,
+            nested=TensorDict(
+                y=expand_as_right(tensor, td["nested", "y"]),
+                batch_size=[2, 3],
+            ),
+            batch_size=[2],
+        )
+        args = [tensor, other_td]
+        expected_args = [tensor_as_td, other_td]
+        if not tensor_first:
+            args, expected_args = args[::-1], expected_args[::-1]
+        expected = getattr(td.clone(), op)(*expected_args)
+
+        target = td.clone()
+        result = getattr(target, op)(*args)
+        if op.endswith("_"):
+            assert result is target
+        assert_allclose_td(result, expected)
+        assert result["s"] == "a"
+        assert result["same"] == "keep_self"
+        assert result["m"] == "meta"
+        assert result["nt"] == "nt"
+        assert result.get("tags").tolist() == ["t0", "t1"]
+        assert result["nested", "ns"] == "inner"
+        assert result.get(("nested", "ntags")).tolist() == [
+            ["a", "b", "c"],
+            ["d", "e", "f"],
+        ]
+        assert result["str_only", "label"] == "only"
+        assert "empty" in result.keys(include_nested=False)
+
+    def test_mixed_pointwise_nontensor_only_lazy_stack_and_atomic_inplace_error(self):
+        end_t = torch.tensor([10.0, 20.0])
+
+        # String-only tensordict with tensor operand and empty tensordict operand.
+        str_only = TensorDict(s="a", batch_size=[2])
+        empty = TensorDict(batch_size=[2])
+        assert str_only.lerp(end_t, empty).to_dict() == {"s": "a"}
+        assert str_only.clone().lerp_(end_t, empty).to_dict() == {"s": "a"}
+
+        # Lazy stack with strings + dense operand without strings.
+        td_ls = LazyStackedTensorDict(
+            TensorDict(x=torch.tensor(1.0), s="a"),
+            TensorDict(x=torch.tensor(2.0), s="b"),
+            stack_dim=0,
+        )
+        dense_w = TensorDict(x=torch.tensor([0.1, 0.5]), batch_size=[2])
+        dense_end = TensorDict(x=end_t, batch_size=[2])
+        out_lerp = td_ls.lerp(end_t, dense_w)
+        assert torch.allclose(out_lerp["x"], torch.tensor([1.9, 11.0]))
+        assert out_lerp.get("s").tolist() == ["a", "b"]
+        out_add = td_ls.add(dense_end)
+        assert torch.allclose(out_add["x"], torch.tensor([11.0, 22.0]))
+        assert out_add.get("s").tolist() == ["a", "b"]
+        td_ls_inplace = td_ls.clone()
+        td_ls_inplace.add_(dense_end)
+        assert torch.allclose(td_ls_inplace["x"], torch.tensor([11.0, 22.0]))
+        assert td_ls_inplace.get("s").tolist() == ["a", "b"]
+
+        # Nested string-only lazy stack absent from the tensordict operand.
+        td_nls = TensorDict(
+            x=torch.tensor([1.0, 2.0]),
+            ns=LazyStackedTensorDict(
+                TensorDict(s="a"), TensorDict(s="b"), stack_dim=0
+            ),
+            batch_size=[2],
+        )
+        out_nls = td_nls.lerp(end_t, dense_w)
+        assert torch.allclose(out_nls["x"], torch.tensor([1.9, 11.0]))
+        assert out_nls.get(("ns", "s")).tolist() == ["a", "b"]
+        td_nls_inplace = td_nls.clone()
+        td_nls_inplace.lerp_(end_t, dense_w)
+        assert torch.allclose(td_nls_inplace["x"], torch.tensor([1.9, 11.0]))
+        assert td_nls_inplace.get(("ns", "s")).tolist() == ["a", "b"]
+
+        # Missing real tensor key raises KeyError before mutating earlier leaves in place.
+        td_miss = TensorDict(
+            x=torch.tensor([1.0, 2.0]),
+            y=torch.tensor([3.0, 4.0]),
+            s="a",
+            batch_size=[2],
+        )
+        x_before = td_miss["x"].clone()
+        with pytest.raises(KeyError):
+            td_miss.lerp_(end_t, TensorDict(x=torch.tensor([0.5, 0.5]), batch_size=[2]))
+        assert torch.equal(td_miss["x"], x_before)
 
     def test_clamp_min_default(self):
         # Create two tds with different key sets
