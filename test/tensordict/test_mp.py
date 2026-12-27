@@ -283,6 +283,25 @@ class TestMPInplace:
             if proc.is_alive():
                 proc.terminate()
 
+    @pytest.mark.skipif(
+        mp.get_sharing_strategy() != "file_descriptor",
+        reason="torch can send a file map under the file_system strategy",
+    )
+    def test_spawn_arg_consolidated_file(self, tmp_path):
+        # #3950: a copy of the storage, as a queue sends, would be freed before
+        # a spawned process opens it, and the child would map a reused
+        # descriptor: the argument of a spawned process keeps the error that
+        # torch raises in the parent
+        td = TensorDict(a=torch.zeros(3)).consolidate(filename=tmp_path / "td.bin")
+        proc = mp.get_context("spawn").Process(target=self._send_back, args=(td,))
+        try:
+            with pytest.raises(OSError, match="Bad file descriptor"):
+                proc.start()
+        finally:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=10)
+
 
 @pytest.mark.slow
 @pytest.mark.parametrize(
