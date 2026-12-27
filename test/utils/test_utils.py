@@ -23,7 +23,6 @@ import subprocess
 import sys
 import sysconfig
 import threading
-import time
 import types
 import warnings
 import weakref
@@ -1355,8 +1354,6 @@ _WARNING_EXEMPT = {
     "tensordict/base.py:<module>": {"os.environ"},
     "tensordict/nn/functional_modules.py:<module>": {"os.environ"},
     # small ints, dims, dtypes, bools and file names
-    "tensordict/_base/reductions.py:_warn_negative_dim_with_reduce": {"dim"},
-    "tensordict/_base/reductions.py:_warn_tuple_dim": {"dim"},
     "tensordict/_base/serialization.py:consolidate": {"filename"},
     "tensordict/_td_memmap.py:_warn_if_existing_file_smaller": {
         "filename",
@@ -1527,60 +1524,17 @@ def test_warning_messages_hold_no_runtime_values():
     )
 
 
-def _distinct_masks(width, count=50):
-    # count random boolean masks of the given width, distinct for width >= 16
-    generator = torch.Generator().manual_seed(0)
-    return list(torch.rand(count, width, generator=generator) > 0.5)
-
-
-def _past_batch_dims_get():
-    td = TensorDict(a=torch.zeros(8, 16), b=torch.zeros(8, 16), batch_size=[8])
-    return (lambda mask: td[:, mask]), _distinct_masks(16)
-
-
-def _past_batch_dims_set():
-    td = TensorDict(a=torch.zeros(8, 16), b=torch.zeros(8, 16), batch_size=[8])
-
-    def write(mask):
-        td[:, mask] = 0.0
-
-    return write, _distinct_masks(16)
-
-
-def _no_batch_dims_set():
-    td = TensorDict(a=torch.zeros(16), b=torch.zeros(16))
-
-    def write(mask):
-        td[mask] = 0.0
-
-    return write, _distinct_masks(16)
-
-
 def _lazy_split_sizes():
     td = lazy_stack([TensorDict(a=torch.zeros(3)) for _ in range(60)])
     return (lambda size: td.split([size, 1], 0)), range(1, 51)
 
 
-def _non_tensor_expand():
-    data = NonTensorData("a", batch_size=[2])
-    return (lambda size: data.expand(size, 3)), range(1, 51)
-
-
 # Each case returns a call and 50 values that make it warn with the same
-# warning: an index past the batch dims (#3206), a write into a tensordict
-# without batch dims (#3225), split sizes that do not add up (#2437) and a
-# shape that torch.Tensor.expand rejects (#2421).
+# warning: split sizes that do not add up (#2437).
 _WARNING_ONCE_CASES = [
-    pytest.param(_past_batch_dims_get, id="td[:, mask]-past-batch-dims"),
-    pytest.param(_past_batch_dims_set, id="td[:, mask]=v-past-batch-dims"),
-    pytest.param(_no_batch_dims_set, id="td[mask]=v-no-batch-dims"),
     pytest.param(
         _lazy_split_sizes,
         id="LazyStackedTensorDict.split-sizes",
-    ),
-    pytest.param(
-        _non_tensor_expand,
-        id="NonTensorData.expand-shape",
     ),
 ]
 
@@ -1631,83 +1585,6 @@ def test_future_warning_once_per_call_site(case):
             call(value)
     messages = [str(w.message) for w in record]
     assert len(messages) == 1, "\n".join(messages[:2])
-
-
-def _min_time_interleaved(calls, values, rounds=7):
-    # The least time of each call over values, timed in turn in each round,
-    # so that a change in the machine's load affects them alike.
-    best = [float("inf")] * len(calls)
-    for _ in range(rounds):
-        for i, call in enumerate(calls):
-            start = time.perf_counter()
-            for value in values:
-                call(value)
-            best[i] = min(best[i], time.perf_counter() - start)
-    return best
-
-
-def _past_batch_dims_get_cost():
-    td = TensorDict(a=torch.zeros(8, 256), b=torch.zeros(8, 256), batch_size=[8])
-    plain = TensorDict(
-        a=torch.zeros(8, 256), b=torch.zeros(8, 256), batch_size=[8, 256]
-    )
-    return (lambda mask: td[:, mask]), (lambda mask: plain[:, mask])
-
-
-def _past_batch_dims_set_cost():
-    td = TensorDict(a=torch.zeros(8, 256), b=torch.zeros(8, 256), batch_size=[8])
-    plain = TensorDict(
-        a=torch.zeros(8, 256), b=torch.zeros(8, 256), batch_size=[8, 256]
-    )
-
-    def write(mask):
-        td[:, mask] = 0.0
-
-    def write_plain(mask):
-        plain[:, mask] = 0.0
-
-    return write, write_plain
-
-
-def _no_batch_dims_set_cost():
-    td = TensorDict(a=torch.zeros(256), b=torch.zeros(256))
-    plain = TensorDict(a=torch.zeros(256), b=torch.zeros(256), batch_size=[256])
-
-    def write(mask):
-        td[mask] = 0.0
-
-    def write_plain(mask):
-        plain[mask] = 0.0
-
-    return write, write_plain
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        pytest.param(_past_batch_dims_get_cost, id="td[:, mask]-past-batch-dims"),
-        pytest.param(_past_batch_dims_set_cost, id="td[:, mask]=v-past-batch-dims"),
-        pytest.param(_no_batch_dims_set_cost, id="td[mask]=v-no-batch-dims"),
-    ],
-)
-def test_ignored_warning_costs_little(case):
-    # #3232: with the warning filtered out, a call that warns costs about as
-    # much as the same index within the batch dims, which does not warn. The
-    # message held the index, whose repr made each call 25 to 75 times slower.
-    # A screen, with a generous bound: the call that warns also takes a
-    # longer path to the leaves, 2 to 3 times as long as the plain call, and
-    # more under load, so the bound is 10 times.
-    warn_call, plain_call = case()
-    masks = _distinct_masks(256)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        warn_time, plain_time = _min_time_interleaved([warn_call, plain_call], masks)
-    assert warn_time < 10 * plain_time, (
-        f"With the warning ignored, the call that warns takes "
-        f"{warn_time / len(masks) * 1e6:.0f} us, {warn_time / plain_time:.1f} "
-        f"times the {plain_time / len(masks) * 1e6:.0f} us of the plain call: "
-        "building the message costs too much (#3232)"
-    )
 
 
 @pytest.mark.parametrize("key", ("tensor1", "tensor3"))

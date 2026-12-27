@@ -3771,56 +3771,6 @@ def _warn_as_tensor_memmap() -> None:
     )
 
 
-def _warn_index_past_batch_dims(
-    write: bool = False, no_batch_dims: bool = False
-) -> None:
-    """Warns that an index runs past the batch dims and indexes the leaves, which raises from 0.17 (#3202).
-
-    ``write`` is ``True`` for ``td[index] = value``, and ``no_batch_dims`` for
-    such a write into a tensordict without batch dims. The text leaves out the
-    index, so that a filtered warning costs nothing and each call site warns
-    once (#3232).
-    """
-    if is_compiling():
-        return
-    if write and no_batch_dims:
-        op = "written with td[index] = value "
-        replacement = (
-            "To write into the leaves, write "
-            "for leaf in td.values(True, True): leaf[idx] = value, "
-            "or td[...] = value to write whole leaves."
-        )
-    elif write:
-        op = "written with td[index] = value "
-        replacement = (
-            "To write into the leaves, write "
-            "for leaf in td.values(True, True): leaf[:, idx] = value."
-        )
-    else:
-        op = ""
-        replacement = (
-            "To index the leaves, write td.apply(lambda x: x[:, idx]), "
-            "which keeps the batch size."
-        )
-    warnings.warn(
-        f"An index {op}runs past the batch dims, and is used on the "
-        "dims of the leaves instead. Starting with TensorDict 0.17, the default "
-        "will change to raising an IndexError, as torch does for a tensor of "
-        f"the batch size. {replacement}",
-        FutureWarning,
-        stacklevel=_user_stacklevel(),
-    )
-
-
-class _WritePastBatchDims(local):
-    """Per-thread flag: ``True`` while ``td[index] = value`` writes with an index that may run past the batch dims (#3202)."""
-
-    active = False
-
-
-_WRITE_PAST_BATCH_DIMS = _WritePastBatchDims()
-
-
 def _may_index_past_batch_dims(index, batch_dims: int) -> bool:
     """``False`` if ``index`` uses no more than ``batch_dims`` dims, ``True`` if it may use more (#3202).
 
@@ -3893,69 +3843,6 @@ def _index_runs_past_batch_dims(index, batch_dims: int) -> bool:
         return _read_index(_entry_index(index), batch_dims)[3] > batch_dims
     except (IndexError, RuntimeError, TypeError, ValueError):
         return False
-
-
-def _index_past_batch_dims(td, index):
-    """Returns ``td[index]`` for an ``index`` that runs past the batch dims, as TensorDict 0.14 did, or ``None`` (#3202).
-
-    Each leaf is indexed with the whole index, and the batch size grows to
-    cover the leaf dims that the index uses. ``None`` is returned where 0.14
-    gave no result to keep: an index that slices a dim past the batch dims, a
-    tensordict without tensor leaves or with dim names, a sub-tensordict with
-    more batch dims than ``td`` or that is not a tensordict or a tensorclass,
-    and a leaf that the index does not fit.
-    """
-    ndim = td.batch_dims
-    try:
-        dims, _, _, used = _read_index(index, ndim)
-        if used <= ndim or any(dim is not None and dim >= ndim for dim, _ in dims):
-            return None
-        leaf = next((v for v in td.values(True, True) if isinstance(v, Tensor)), None)
-        if leaf is None:
-            return None
-        batch_size = _getitem_batch_size(td.batch_size + leaf.shape[ndim:used], index)
-        return _index_leaves(td, index, batch_size)
-    except (IndexError, RuntimeError, AttributeError):
-        # AttributeError: an int index on the ragged dim of a jagged leaf,
-        # whose nested int has no negation for the bounds check (#3232)
-        return None
-
-
-def _index_leaves(td, index, batch_size):
-    """Indexes each leaf of ``td`` with ``index``, which runs past the batch dims, into a tensordict of ``batch_size`` (#3202)."""
-    if td._has_names():
-        # 0.14 named the dims of these results inconsistently
-        raise IndexError
-    source = {}
-    for key, item in td.items():
-        cls = type(item)
-        if _is_unbatched(item):
-            source[key] = _unbatched_with_batch_size(item, batch_size)
-        elif not _is_tensor_collection(cls):
-            source[key] = item[index]
-            if source[key].shape[: len(batch_size)] != batch_size:
-                raise IndexError
-        elif item.batch_dims != td.batch_dims:
-            raise IndexError
-        elif cls is _TENSORDICT_TYPE:
-            source[key] = _index_leaves(item, index, batch_size)
-        elif _is_tensorclass(cls):
-            from tensordict.tensorclass import _from_tensordict_with_copy
-
-            # the non-tensor data and the non-tensor fields are kept
-            source[key] = _from_tensordict_with_copy(
-                item, _index_leaves(item._tensordict, index, batch_size)
-            )
-        else:
-            raise IndexError
-    result = td._new_unsafe(source=source, batch_size=batch_size, device=td.device)
-    if td._is_memmap and _index_preserve_data_ptr(index):
-        result._is_memmap = True
-        result.lock_()
-    elif td._is_shared and _index_preserve_data_ptr(index):
-        result._is_shared = True
-        result.lock_()
-    return result
 
 
 def _warn_split_keys_kept_in_last() -> None:
@@ -6110,14 +5997,15 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         ``None``, or a tuple of these) applies to the batch dimensions of every
         entry, as it would to a tensor of shape :attr:`~.batch_size`, and
         returns a tensordict. See :ref:`batch-size`. An index that runs past
-        the batch dimensions with ints, lists, tensors or masks indexes the
-        leaves of a tensordict, and grows the batch size to cover their indexed
-        dims, with a ``FutureWarning``. Starting with TensorDict 0.17, the
-        default will change to raising an ``IndexError``: to index the leaves,
-        write ``td.apply(lambda x: x[:, idx])``, which keeps the batch size.
+        the batch dimensions raises an ``IndexError``, as for a tensor, since
+        TensorDict 0.17: to index the leaves, write
+        ``td.apply(lambda x: x[:, idx])``, which keeps the batch size.
 
         Raises:
             KeyError: if the key is missing.
+            IndexError: if the index runs past the batch dimensions.
+            RuntimeError: if the tensordict has no batch dimensions and the
+                index selects elements.
 
         Examples:
             >>> import torch
@@ -6214,15 +6102,14 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         :class:`~tensordict.LazyStackedTensorDict` adds the key only to the
         members that ``index`` selects.
 
-        An index that runs past the batch dimensions with ints, slices, lists,
-        tensors or masks, as in ``td[:, idx] = value`` on a tensordict with one
-        batch dimension, writes into the dims of the leaves, and emits a
-        :class:`FutureWarning` after the write. Starting with TensorDict 0.17,
-        the default will change to raising an ``IndexError``: to write into
-        the leaves, write ``for leaf in td.values(True, True): leaf[:, idx] =
-        value``. On a tensordict without batch dims, any such index runs past
-        them, as in ``td[0] = value`` and ``td[:] = value``, and warns too: to
-        write whole leaves, write ``td[...] = value``.
+        An index that runs past the batch dimensions, as in
+        ``td[:, idx] = value`` on a tensordict with one batch dimension, raises
+        an ``IndexError`` before it writes anything, as for a tensor, since
+        TensorDict 0.17: to write into the leaves, write
+        ``for leaf in td.values(True, True): leaf[:, idx] = value``. On a
+        tensordict without batch dims, any index that uses a dim runs past
+        them, as in ``td[0] = value`` and ``td[:] = value``: to write whole
+        leaves, write ``td[...] = value``.
         """
         istuple = isinstance(index, tuple)
         if istuple or isinstance(index, str):
@@ -6241,22 +6128,21 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         # we must use any and because using Ellipsis in index can break with some indices
         if index is Ellipsis or (istuple and any(idx is Ellipsis for idx in index)):
             index = _expand_batch_ellipsis(index, self.batch_size)
-        if (
-            not _may_index_past_batch_dims(index, self.batch_dims)
-            or is_compiling()
-            or _WRITE_PAST_BATCH_DIMS.active
-        ):
-            self._setitem_index(index, value)
-            return
-        # the nested tensordicts that this write reaches do not warn (#3202)
-        _WRITE_PAST_BATCH_DIMS.active = True
-        try:
-            self._setitem_index(index, value)
-        finally:
-            _WRITE_PAST_BATCH_DIMS.active = False
-        if _index_runs_past_batch_dims(index, self.batch_dims):
-            # warn after the write, so that only the writes that work warn
-            _warn_index_past_batch_dims(write=True, no_batch_dims=not self.batch_dims)
+        if _may_index_past_batch_dims(
+            index, self.batch_dims
+        ) and _index_runs_past_batch_dims(index, self.batch_dims):
+            # #3202: raise before the write, so that nothing is written
+            raise IndexError(
+                f"td[index] = value got an index that runs past the "
+                f"{self.batch_dims} batch dims. To write into the leaves, write "
+                + (
+                    "for leaf in td.values(True, True): leaf[:, idx] = value."
+                    if self.batch_dims
+                    else "for leaf in td.values(True, True): leaf[idx] = value, "
+                    "or td[...] = value to write whole leaves."
+                )
+            )
+        self._setitem_index(index, value)
 
     def _setitem_index(self, index: IndexType, value: Any) -> None:
         """Writes ``value`` at the batch index ``index`` of every entry, for :meth:`__setitem__`.
@@ -14968,12 +14854,37 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                             list_index = _list_to_indices(index[0])
             try:
                 batch_size = _getitem_batch_size(batch_size, index)
-            except IndexError:
-                result = _index_past_batch_dims(self, index)
-                if result is None:
-                    raise
-                _warn_index_past_batch_dims()
-                return result
+            except IndexError as err:
+                # #3202: where TensorDict 0.16 indexed the leaves with the
+                # index (ints, lists, tensors or masks past the batch dims, on
+                # leaves that have more dims), say how to do that now
+                try:
+                    dims, _, _, used = _read_index(_entry_index(index), batch_dims)
+                except (IndexError, RuntimeError, TypeError, ValueError):
+                    dims, used = (), 0
+                leaf = None
+                if used > batch_dims and all(
+                    dim is None or dim < batch_dims for dim, _ in dims
+                ):
+                    try:
+                        # a lazy stack of members of different shapes can't
+                        # give its leaves: raise the error of the index
+                        leaf = next(
+                            (
+                                v
+                                for v in self.values(True, True)
+                                if isinstance(v, Tensor)
+                            ),
+                            None,
+                        )
+                    except Exception:
+                        leaf = None
+                if leaf is not None and leaf.ndim > batch_dims:
+                    raise IndexError(
+                        f"{err}. To index the leaves, write "
+                        "td.apply(lambda x: x[:, idx]), which keeps the batch size."
+                    ) from None
+                raise
 
         if names is None:
             names = self._get_names_idx(index)

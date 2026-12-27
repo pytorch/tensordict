@@ -34,6 +34,7 @@ from tensordict.base import (
 from tensordict.persistent import PersistentTensorDict
 from tensordict.utils import (
     _check_keys,
+    _dim_out_of_range,
     _ErrorInteceptor,
     _is_tensorclass,
     _is_unbatched,
@@ -42,7 +43,6 @@ from tensordict.utils import (
     _pass_through,
     _shape,
     _user_stacklevel,
-    _warn_dim_past_batch_dims,
     _zip_strict,
     DeviceType,
     is_non_tensor,
@@ -456,6 +456,8 @@ def _cat(
     batch_size = list(list_of_tensordicts[0].batch_size)
     tdtype = type(list_of_tensordicts[0])
     if dim < 0:
+        if dim < -len(batch_size):
+            raise _dim_out_of_range(dim, len(batch_size))
         dim = len(batch_size) + dim
     if dim >= len(batch_size):
         raise RuntimeError(
@@ -463,8 +465,6 @@ def _cat(
             f"={dim} and batch_size={batch_size}"
         )
     batch_size[dim] = sum([td.batch_size[dim] for td in list_of_tensordicts])
-    if dim < 0:
-        _warn_dim_past_batch_dims("cat")
     batch_size = TensorDict._parse_batch_size(None, batch_size)
 
     # check that all tensordict match
@@ -600,6 +600,8 @@ def _lazy_cat(
 
     batch_size = list(list_of_tensordicts[0].batch_size)
     if dim < 0:
+        if dim < -len(batch_size):
+            raise _dim_out_of_range(dim, len(batch_size))
         dim = len(batch_size) + dim
     if dim >= len(batch_size):
         raise RuntimeError(
@@ -615,8 +617,6 @@ def _lazy_cat(
             )
 
     batch_size[dim] = sum(td.batch_size[dim] for td in list_of_tensordicts)
-    if dim < 0:
-        _warn_dim_past_batch_dims("cat")
     batch_size = torch.Size(batch_size)
 
     new_dim = dim
@@ -856,10 +856,10 @@ def _stack(
         clz = TensorDict
 
     batch_size = list_of_tensordicts[0].batch_size
+    if not -len(batch_size) - 1 <= dim <= len(batch_size):
+        raise _dim_out_of_range(dim, len(batch_size) + 1)
     if dim < 0:
         dim = len(batch_size) + dim + 1
-    if not 0 <= dim <= len(batch_size):
-        _warn_dim_past_batch_dims("stack")
 
     # check that all tensordict match
     if not _lazy_legacy:
@@ -955,7 +955,6 @@ def _stack(
                     result = None
                     if (
                         not same_stack_dim
-                        and 0 <= dim <= len(batch_size)
                         and all(
                             0 <= td.stack_dim < len(batch_size)
                             for td in list_of_tensordicts
@@ -1290,37 +1289,26 @@ def _stack_uninit_params(list_of_params, dim: int = 0, out=None):
     return out
 
 
-def _warn_positional_unbiased() -> None:
+def _positional_unbiased_as_correction(args: tuple, kwargs: dict) -> tuple:
     # #3720: torch's parser has checked the arguments of torch.var and torch.std
     # against their overloads, so a positional argument after dim, or a bool
-    # alone, is unbiased for torch. td.var and td.std read it as keepdim or dim.
-    if is_dynamo_compiling():
-        # Dynamo can trace neither the frame walk nor warnings.warn
-        return
-    warnings.warn(
-        "torch.var and torch.std on a tensordict read a bool passed by "
-        "position as dim or keepdim, where torch reads it as unbiased. "
-        "Starting with TensorDict 0.17, the default will change to reading "
-        "it as unbiased, as torch does. Pass dim and keepdim by name to keep "
-        "today's result, or pass correction by name (correction=0 for "
-        "unbiased=False, correction=1 for unbiased=True) to get the 0.17 "
-        "result.",
-        FutureWarning,
-        stacklevel=_user_stacklevel(),
-    )
+    # alone, is unbiased, which td.var and td.std take as correction
+    if args and isinstance(args[0], bool):
+        return args[1:], {**kwargs, "correction": int(args[0])}
+    if len(args) > 1:
+        return (args[0], *args[2:]), {**kwargs, "correction": int(args[1])}
+    return args, kwargs
 
 
 @implements_for_td(torch.var)
 def _var(td: T, *args: Any, **kwargs: Any) -> T:
-    if len(args) > 1 or (args and isinstance(args[0], bool)):
-        _warn_positional_unbiased()
+    args, kwargs = _positional_unbiased_as_correction(args, kwargs)
     return td.var(*args, **kwargs)
 
 
 @implements_for_td(torch.std)
 def _std(td: T, *args: Any, **kwargs: Any) -> T:
-    if len(args) > 1 or (args and isinstance(args[0], bool)):
-        _warn_positional_unbiased()
+    args, kwargs = _positional_unbiased_as_correction(args, kwargs)
     return td.std(*args, **kwargs)
 
 

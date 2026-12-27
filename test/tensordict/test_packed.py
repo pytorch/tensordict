@@ -1047,12 +1047,12 @@ class TestStructure:
             _assert_batch(part.exclude("group"), samples, ids)
 
     def test_flatten_a_sample(self):
-        # flatten(-1, 0) needs entries without dims
+        # flatten(-1, 0) runs past the batch dims of a sample
         sample = _sample("tensordict", 3, 2).select("atoms", "energy")
         for td in (sample, sample["atoms"]):
             _assert_batch(td.flatten(0, -1), [td])
-            with pytest.warns(FutureWarning, match="outside the batch dims"):
-                _assert_batch(td.flatten(-1, 0), [td])
+            with pytest.raises(IndexError, match="Dimension out of range"):
+                td.flatten(-1, 0)
 
     @pytest.mark.parametrize(
         "op",
