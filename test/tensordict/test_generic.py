@@ -6876,7 +6876,8 @@ print("done")
     def test_from_any_structseq_unnamed_fields(self):
         # #2139: from_any keeps the tuple keys of a structseq with unnamed
         # fields, so that none of the 10 values of an os.stat_result is lost
-        st = os.stat(__file__)
+        # small values: a file system's inode numbers can overflow int64
+        st = os.stat_result(tuple(range(10)))
         assert type(st).n_unnamed_fields > 0
         keys = {str(i) for i in range(len(st))}
         with warnings.catch_warnings():
