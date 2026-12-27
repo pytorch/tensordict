@@ -1173,6 +1173,9 @@ def _same_leaf_keys(td: TensorDictBase, others: tuple) -> bool:
     return bool(tds) and all(set(other.keys(True, True)) == keys for other in tds)
 
 
+_POINTWISE_DEFAULT = object()
+
+
 def _apply_pointwise(
     td: TensorDictBase,
     fn: Callable,
@@ -1191,15 +1194,19 @@ def _apply_pointwise(
         )
 
     tds = [other for flag, other in zip(is_td, others) if flag]
+    # A mixed tensor/tensordict operation only pairs tensor leaves (#4235).
+    default = _POINTWISE_DEFAULT if len(tds) < len(others) else NO_DEFAULT
     if inplace:
-        return td.apply_(leaf_fn, *tds, is_leaf=is_leaf)
+        return td.apply_(leaf_fn, *tds, is_leaf=is_leaf, default=default)
     # apply ignores the keys that only the others have; the dense ops raise
     keys = set(td.keys(True, True))
     for other in tds:
         other_keys = set(other.keys(True, True))
         if other_keys != keys:
             _mismatch_keys(keys, other_keys)
-    return td.apply(leaf_fn, *tds, propagate_lock=True, is_leaf=is_leaf)
+    return td.apply(
+        leaf_fn, *tds, propagate_lock=True, is_leaf=is_leaf, default=default
+    )
 
 
 def _keyword_operand(other: Any, shape: torch.Size, path: tuple) -> Any:
@@ -12256,6 +12263,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             self, _SUBTENSORDICT_TYPE
         )
 
+        # Use the empty stand-in for absent subtrees, but still raise on
+        # a missing tensor leaf, including one inside such a subtree.
+        leaf_default = NO_DEFAULT if default is _POINTWISE_DEFAULT else default
         for key, item in self.items():
             if (
                 not call_on_nested and not is_leaf(type(item))
@@ -12313,7 +12323,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     item_trsf = _unbatched_with_batch_size(item, batch_size)
                 else:
                     _others = [
-                        _other._get_str(key, default=default) for _other in others
+                        _other._get_str(key, default=leaf_default) for _other in others
                     ]
                     if named:
                         if nested_keys:

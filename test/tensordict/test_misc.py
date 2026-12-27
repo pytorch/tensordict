@@ -3272,6 +3272,24 @@ class TestFromSchema:
         assert td["x"].shape == torch.Size([4, 3])
 
 
+@pytest.mark.parametrize("op", ["lerp", "addcmul", "addcdiv"])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_mixed_pointwise_metadata(op, inplace):
+    td = TensorDict(x=torch.ones(2), s="a", n={"label": "b"}, batch_size=[2])
+    end = torch.tensor([10.0, 20.0])
+    weight = TensorDict(x=torch.tensor([0.1, 0.5]), batch_size=[2])
+    expected = getattr(torch, op)(td["x"], end, weight["x"])
+    result = getattr(td, op + ("_" if inplace else ""))(end, weight)
+    torch.testing.assert_close(result["x"], expected)
+    assert result["s"] == "a"
+    assert result["n", "label"] == "b"
+    assert (result is td) == inplace
+
+    missing = TensorDict(x=torch.ones(2), n={"y": torch.ones(2)}, batch_size=[2])
+    with pytest.raises(KeyError):
+        getattr(missing, op + ("_" if inplace else ""))(end, weight)
+
+
 if __name__ == "__main__":
     args, unknown = argparse.ArgumentParser().parse_known_args()
     pytest.main([__file__, "--capture", "no", "--exitfirst"] + unknown)
