@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, overload, Type, TYPE_CHECKING
 
 import numpy as np
+import tensordict.base as _td_base
 import torch
 from tensordict._base.unsupported import (
     _NoSelectExclude,
@@ -2169,6 +2170,7 @@ class PersistentTensorDict(
             raise TypeError("allow_pickle must be a bool or None.")
         if batch_size is None:
             batch_size = torch.Size(())
+        _td_base._FILES_OPENED = True
         self._lock_id = set()
         backend_cls = _BACKENDS.get(backend)
         if backend_cls is None:
@@ -3943,6 +3945,7 @@ class PersistentTensorDict(
 
     # Override: reopens the file, and reads the pickles of TensorDict 0.14.
     def __setstate__(self, state):
+        _td_base._FILES_OPENED = True
         backend = state["_backend"]
         try:
             state["file"] = backend.setstate(state)
