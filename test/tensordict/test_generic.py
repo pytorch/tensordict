@@ -12854,6 +12854,102 @@ print("done")
         with pytest.raises(RuntimeError, match="Failed to stack tensors"):
             stack["x"]
 
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    @pytest.mark.parametrize(
+        "stack_pad", [[-1, 0], [0, -1], [-1, -1], [1, -1], [-2, 1], [2, -2]]
+    )
+    @pytest.mark.parametrize("other_pad", [[0, 1], [1, -1], [0, -2]])
+    @pytest.mark.parametrize("repeated", [False, True])
+    @pytest.mark.parametrize("form", ["function", "method"])
+    def test_pad_inplace_lazy_stack_mixed_crop(
+        self, stack_dim, stack_pad, other_pad, repeated, form
+    ):
+        # #3862: a negative side along the stack dim, with a pad of another
+        # dim, changed the batch size but kept the members it should crop.
+        # #3880: a repeated member was padded once per place
+        members = [
+            TensorDict(
+                x=torch.arange(3.0) + 10 * i, z=torch.ones(3, 2) * i, batch_size=[3]
+            )
+            for i in range(3)
+        ]
+        if repeated:
+            members = [members[0], members[1], members[1], members[2]]
+        twin = lazy_stack([m.clone() for m in members], dim=stack_dim)
+        stack = lazy_stack(members, dim=stack_dim)
+        if stack_dim == 0:
+            pad_size = stack_pad + other_pad
+        else:
+            pad_size = other_pad + stack_pad
+        ref = pad(twin, pad_size, value=-1.0)
+        start = max(-stack_pad[0], 0)
+        stop = len(members) + min(stack_pad[1], 0)
+        kept = members[start:stop]
+        dropped = [
+            m for m in members[:start] + members[stop:] if all(m is not k for k in kept)
+        ]
+        if form == "function":
+            out = pad(stack, pad_size, value=-1.0, inplace=True)
+        else:
+            out = stack.pad(pad_size, value=-1.0, inplace=True)
+        assert out is stack
+        assert stack.batch_size == ref.batch_size
+        assert len(stack.tensordicts) == ref.batch_size[stack_dim]
+        left = max(stack_pad[0], 0)
+        assert all(
+            a is b for a, b in zip(stack.tensordicts[left : left + len(kept)], kept)
+        )
+        # The members that the crop drops are left as they were
+        assert all(m.batch_size == torch.Size([3]) for m in dropped)
+        assert all(m["x"].shape == torch.Size([3]) for m in dropped)
+        dense = stack.to_tensordict()
+        assert set(dense.keys(True, True)) == set(ref.keys(True, True))
+        for key in ref.keys(True, True):
+            assert torch.equal(dense[key], ref[key]), key
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "locked",
+            "safe_false",
+            "all_original",
+            "nested",
+            "repeated_nested",
+            "non_tensor",
+        ],
+    )
+    def test_pad_inplace_lazy_stack_mixed_crop_kept_members(self, case):
+        # #3862: a mixed pad crops only an unlocked stack of TensorDicts that
+        # hold only tensors, with safe=True, that keeps one of its members.
+        # Every other call keeps the result of the pad without the crop: the
+        # cases below check only which objects the stack holds, not the
+        # values of the members it should have dropped.
+        members = [
+            TensorDict(x=torch.arange(3.0) + 10 * i, batch_size=[3]) for i in range(3)
+        ]
+        if case in ("nested", "repeated_nested"):
+            for i, m in enumerate(members):
+                m["y"] = TensorDict(w=torch.ones(3) * i, batch_size=[3])
+            if case == "repeated_nested":
+                members = [members[0], members[1], members[1]]
+        elif case == "non_tensor":
+            for m in members:
+                m["s"] = NonTensorData("a", batch_size=[3])
+        stack = lazy_stack(members)
+        pad_size = [-3, 1, 0, 1] if case == "all_original" else [-1, 0, 0, 1]
+        if case == "locked":
+            stack.lock_()
+            with pytest.raises(RuntimeError, match="locked"):
+                pad(stack, pad_size, value=-1.0, inplace=True)
+            assert all(a is b for a, b in zip(stack.tensordicts, members, strict=True))
+            return
+        out = pad(stack, pad_size, value=-1.0, inplace=True, safe=case != "safe_false")
+        assert out is stack
+        assert all(a is b for a, b in zip(stack.tensordicts[:3], members, strict=True))
+        if case == "safe_false":
+            # safe=False pads every member once per place, as documented
+            assert all(m["x"].shape == torch.Size([4]) for m in members)
+
     def test_pad_safe_catches_bad_pad_before_mutation(self):
         td = TensorDict(
             {"a": torch.ones(3, 4), "b": torch.zeros(3, 4, 2)},
