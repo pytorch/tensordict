@@ -39,6 +39,13 @@ TensorDict 0.17, the default will change to `str` for the strings that
 tensordict wrote, which it marks with an attribute; reading one as
 `bytes` warns until then. Strings that other tools wrote stay `bytes`.
 
+With the h5 backend, a Python `int`, `float`, `bool` or `complex`
+comes back as a NumPy scalar, such as `numpy.int64`. Starting with
+TensorDict 0.18, the default will change to the Python value for the
+numbers that tensordict wrote, which it marks with an attribute; reading
+one as a NumPy scalar warns until then. Stored NumPy scalars, and numbers
+that other tools or older versions wrote, stay NumPy scalars.
+
 Keyword Arguments:
 
 - **batch_size** ([*Size*](https://docs.pytorch.org/docs/stable/size.html#torch.Size)*or*[*list*](https://docs.python.org/3/builtins/stdtypes.html#list)*of*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the batch size of the

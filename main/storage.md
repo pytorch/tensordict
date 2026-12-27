@@ -328,6 +328,15 @@ Each backend stores non-tensor values, such as strings (see
 | `"zarr"` | JSON or pickle in a `uint8` array | `str` |
 | `"redis"` | a JSON string or pickle bytes | `str` |
 
+The h5 backend also reads a Python `int`, `float`, `bool` or
+`complex` as a NumPy scalar, such as `numpy.int64`, where the other
+backends give the Python value. Starting with TensorDict 0.18, the default
+will change to the Python value for the numbers that tensordict wrote; reading
+one as a NumPy scalar warns until then
+([#4246](https://github.com/pytorch/tensordict/issues/4246)). A NumPy scalar
+that was stored as one, and a number in a file that an older version or
+another tool wrote, stay NumPy scalars.
+
 Add the non-tensor values before you call `memmap_`. A locked
 memory-mapped tensordict cannot get a new entry:
 
