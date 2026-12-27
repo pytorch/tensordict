@@ -16,11 +16,7 @@ from typing import Any, Callable, List
 
 import torch
 from tensordict._nestedkey import NestedKey
-from tensordict.base import (
-    _update_keeping_whole_entries,
-    is_tensor_collection,
-    TensorDictBase,
-)
+from tensordict.base import is_tensor_collection, TensorDictBase
 from tensordict.nn.common import dispatch
 from tensordict.nn.functional_modules import (
     PYTREE_REGISTERED_LAZY_TDS,
@@ -213,10 +209,8 @@ class CudaGraphModule:
                 ...
 
         - Tensor and tensordict arguments can change between calls, if their device and shape stay the same.
-          Arguments that are not tensors (a ``float``, a ``str``) must not change after the capture. If the
-          function takes tensors, a changed value raises a ``ValueError``. If it takes a tensordict, the replay uses
-          the captured value, ignores the new one and emits a ``FutureWarning``. Starting with TensorDict 0.17, the
-          default will change to raising a ``ValueError`` there too (pytorch/tensordict#2075).
+          Arguments that are not tensors (a ``float``, a ``str``) must not change after the capture: a changed value
+          raises a ``ValueError`` (since TensorDict 0.17 also if the function takes a tensordict).
           The keyword arguments of a tensordict module are its ``in_keys`` (see :func:`~tensordict.nn.dispatch`)
           and ``tensordict_out``.
 
@@ -393,11 +387,9 @@ class CudaGraphModule:
                     # ``self._tensordict`` is not a safe update target. Only the
                     # capture-time input leaves are copied; extra keys are ignored.
                     if args or kwargs or self._graph_args:
-                        self._warn_if_args_changed(args, kwargs)
+                        self._check_args_unchanged(args, kwargs)
                     if self._prob_modules:
-                        self._warn_if_interaction_type_changed(
-                            self._args_warning_stacklevel
-                        )
+                        self._warn_if_interaction_type_changed(warning_stacklevel)
                     if tensordict.batch_size != self._graph_batch_size:
                         raise ValueError(
                             f"{self.__class__.__name__} was captured with batch_size="
@@ -453,13 +445,8 @@ class CudaGraphModule:
                     self.graph.replay()
                     if self._out_matches_in:
                         # Clone: the graph overwrites ``self._out`` on the next replay.
-                        result = (
-                            _update_keeping_whole_entries(  # type-ignore[unreachable]
-                                tensordict,
-                                self._out,
-                                keys_to_update=self._selected_keys,
-                                clone=True,
-                            )
+                        result = tensordict.update(  # type-ignore[unreachable]
+                            self._out, keys_to_update=self._selected_keys, clone=True
                         )
                     elif tensordict_out is not None:
                         result = tensordict_out.update(self._out, clone=True)
@@ -493,7 +480,7 @@ class CudaGraphModule:
 
                     _tree_map(self._check_non_tensor, (args, kwargs))
                     # The replay reads the captured arguments: keep them to
-                    # warn when a later call passes others.
+                    # raise when a later call passes others.
                     self._graph_args = _tree_leaves((args, kwargs))
                     self._record_interaction_types()
 
@@ -561,9 +548,9 @@ class CudaGraphModule:
                             )
                     return this_out
 
-            # The frames between the warning and the user's call: this method,
-            # ``_call``, the ``dispatch`` wrapper if there is one, ``__call__``.
-            self._args_warning_stacklevel = 5 if hasattr(_call, "__wrapped__") else 4
+            # The frames between a warning and the user's call: the method that
+            # warns, ``_call``, the ``dispatch`` wrapper if there is one, ``__call__``.
+            warning_stacklevel = 5 if hasattr(_call, "__wrapped__") else 4
 
         else:
 
@@ -685,7 +672,7 @@ class CudaGraphModule:
                 "fixed shapes."
             )
 
-    def _warn_if_args_changed(self, args, kwargs):
+    def _check_args_unchanged(self, args, kwargs):
         # Compares the leaves, as the replay of a function that takes tensors
         # does in ``_maybe_copy_onto_``.
         leaves = _tree_leaves((args, kwargs))
@@ -700,16 +687,11 @@ class CudaGraphModule:
             except Exception:
                 changed = True
         if changed:
-            warnings.warn(
+            raise ValueError(
                 f"{type(self).__name__} was captured with other non-tensor "
-                "arguments than this call's. The replay ignores them and uses "
-                "the captured values. Starting with TensorDict 0.17, the "
-                "default will change to raising a ValueError, as for a "
-                "function that takes tensors. Pass the values that change as "
-                "entries of the tensordict, or use one CudaGraphModule per "
-                "value (pytorch/tensordict#2075).",
-                FutureWarning,
-                stacklevel=self._args_warning_stacklevel,
+                "arguments than this call's, and a replay cannot change them. "
+                "Pass the values that change as entries of the tensordict, or "
+                "use one CudaGraphModule per value."
             )
 
     def _interaction_types(self):

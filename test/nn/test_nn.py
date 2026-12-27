@@ -29,7 +29,6 @@ from collections import OrderedDict
 from collections.abc import MutableSequence
 from concurrent.futures import ThreadPoolExecutor
 
-import functorch
 import numpy as np
 import pytest
 import tensordict.nn.common
@@ -2229,13 +2228,6 @@ print("done")
 
         assert Backported.MODE == "mode"
         assert isinstance(Backported.MODE, str)
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^tensordict\.nn\.utils\.StrEnum is deprecated and will be "
-            r"removed in TensorDict 0\.17\.$",
-        ) as record:
-            assert tensordict.nn.utils.StrEnum is tensordict.nn.utils._StrEnum
-        assert record[0].filename == __file__
 
     def test_str_enum_str(self):
         # str() and format() give the value, as with enum.StrEnum, on every
@@ -2560,56 +2552,14 @@ class TestTDModule:
         assert string.count("module=") == 1
         assert "module=<function" in string
 
-    def test_device_deprecation(self):
-        mod = TensorDictModule(nn.Linear(3, 4), in_keys=["a"], out_keys=["b"])
-        with pytest.warns(DeprecationWarning, match=r"removed in TensorDict 0\.17"):
-            assert mod.device == torch.device("cpu")
-
-    def test_is_functional_deprecation(self):
-        mod = TensorDictModule(nn.Linear(3, 4), in_keys=["a"], out_keys=["b"])
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^TensorDictModule\.is_functional is deprecated and will be "
-            r"removed in TensorDict 0\.17\.$",
-        ) as record:
-            assert mod.is_functional is False
-        assert record[0].filename == __file__
-
-        with pytest.warns(FutureWarning, match="integrated functorch"):
-            fmodule, _, _ = make_functional_functorch(nn.Linear(3, 4))
-        mod = TensorDictModule(fmodule, in_keys=["a"], out_keys=["b"])
-        with pytest.warns(DeprecationWarning, match="is_functional"):
-            assert mod.is_functional is True
-        seq = TensorDictSequential(mod)
-        with pytest.warns(DeprecationWarning, match="is_functional"):
-            assert seq.is_functional is False
-
-    @pytest.mark.parametrize(
-        "name", ["FunctionalModule", "FunctionalModuleWithBuffers"]
-    )
-    def test_functional_module_classes_deprecation(self, name):
-        with pytest.warns(
-            DeprecationWarning,
-            match=rf"^tensordict\.nn\.common\.{name} is deprecated and will be "
-            rf"removed in TensorDict 0\.17\. Use functorch\.{name} instead\.$",
-        ) as record:
-            cls = getattr(tensordict.nn.common, name)
-        assert record[0].filename == __file__
-        assert cls is getattr(functorch, name)
-
-    def test_dispatch_get_source_deprecation(self):
-        class Module(nn.Module):
-            in_keys = ["a"]
-
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^dispatch\.get_source\(\) is deprecated and will be removed "
-            r"in TensorDict 0\.17\.$",
-        ) as record:
-            assert dispatch().get_source(None, Module()) == ["a"]
-        assert record[0].filename == __file__
-        with pytest.warns(DeprecationWarning, match="get_source"):
-            assert dispatch(source=["b"]).get_source(None, Module()) == ["b"]
+    def test_device_is_that_of_the_wrapped_module(self):
+        # device is read from the wrapped module, as any missing attribute is
+        linear = nn.Linear(3, 4)
+        mod = TensorDictModule(linear, in_keys=["a"], out_keys=["b"])
+        with pytest.raises(AttributeError, match="'Linear' object has no attribute"):
+            mod.device
+        linear.device = "of the wrapped module"
+        assert mod.device == "of the wrapped module"
 
     def test_mutable_sequence(self):
         in_keys = self.MyMutableSequence(["a", "b", "c"])
@@ -4067,6 +4017,47 @@ class TestTDSequence:
         output = TensorDictSequential(*modules())(input, tensordict_out=lazy_out())
         assert dump(output) == [{**everything, ("next", "q"): 5.0}, everything]
 
+    @pytest.mark.parametrize("backend", ["h5", "zarr"])
+    def test_tdseq_nested_out_keys_of_file_input(self, tmp_path, backend):
+        # #3367: a file input, which cannot exclude or select entries, gets
+        # only the nested out keys written into an output that lacks them
+        pytest.importorskip("h5py" if backend == "h5" else "zarr")
+        modules = [
+            TensorDictModule(lambda x: x + 1, ["x"], [("nested", "y")]),
+            TensorDictModule(lambda y: y * 2, [("nested", "y")], [("nested", "z")]),
+        ]
+        calls = [
+            lambda input: TensorDictSequential(*modules, inplace=False)(input),
+            lambda input: TensorDictSequential(*modules)(
+                input, tensordict_out=TensorDict(batch_size=[2])
+            ),
+            lambda input: TensorDictSequential(
+                *modules, selected_out_keys=[("nested", "z")]
+            )(input, tensordict_out=TensorDict(batch_size=[2])),
+        ]
+        expected = [
+            {("nested", "y"): [1.0, 1.0], ("nested", "z"): [2.0, 2.0]},
+            {("nested", "y"): [1.0, 1.0], ("nested", "z"): [2.0, 2.0]},
+            {("nested", "z"): [2.0, 2.0]},
+        ]
+        for i, (call, values) in enumerate(zip(calls, expected)):
+            input = PersistentTensorDict.from_dict(
+                TensorDict(
+                    x=torch.zeros(2), nested={"a": torch.ones(2)}, batch_size=[2]
+                ),
+                filename=tmp_path / f"file{i}.{backend}",
+                backend=backend,
+            )
+            with warnings.catch_warnings(record=True) as record:
+                warnings.simplefilter("always")
+                output = call(input)
+            assert not record
+            assert {k: v.tolist() for k, v in output.items(True, True)} == values
+            # the narrowed sub-tensordict is read entry by entry, as from memory
+            assert type(output["nested"]) is TensorDict
+            assert (output == call(input.to_tensordict())).all()
+            input.close()
+
     def test_tdseq_nested_out_keys_with_and_without_other_entries(self):
         # #3367: a sequence whose output lacks the sub-tensordict of a nested
         # out key writes only the out key, whatever else the sub-tensordict
@@ -4136,6 +4127,46 @@ class TestTDSequence:
             *modules(), sample(), selected_out_keys=[("next", "s")]
         )
         assert run(model, plain()) == {"x", ("next", "s")}
+
+    @pytest.mark.parametrize("inplace", [False, "empty"])
+    def test_tdseq_out_key_of_sub_tensordict_and_under_it(self, inplace):
+        # #3367: out keys that name a sub-tensordict and a key under it write
+        # what select() keeps: the deeper key, also where the output lacks
+        # the sub-tensordict, as an output that already holds it gets
+        def modules(first_key):
+            return [
+                TensorDictModule(
+                    lambda x: TensorDict(a=x, b=TensorDict(c=x, d=x)),
+                    in_keys=["x"],
+                    out_keys=[first_key],
+                ),
+                TensorDictModule(
+                    lambda c: c + 1,
+                    in_keys=[(*first_key, "b", "c")],
+                    out_keys=[(*first_key, "b", "e")],
+                ),
+            ]
+
+        td = TensorDict(x=torch.zeros(2), n={"other": torch.zeros(2)})
+        for first_key in (("m",), ("n", "m")):
+            seq = TensorDictSequential(*modules(first_key), inplace=inplace)
+            full = TensorDictSequential(*modules(first_key))(td.clone())
+            selected = set(full.select(*seq.out_keys).keys(True, True))
+            assert selected == {(*first_key, "b", "e")}
+            assert set(seq(td).keys(True, True)) == selected
+            out = TensorDict({(*first_key, "b"): {}})
+            out = TensorDictSequential(*modules(first_key))(td, tensordict_out=out)
+            assert set(out.keys(True, True)) == selected
+            seq = TensorDictSequential(
+                *modules(first_key), selected_out_keys=[(*first_key, "b", "e")]
+            )
+            out = seq(td, tensordict_out=TensorDict())
+            assert set(out.keys(True)) == {
+                "".join(first_key[:1]),
+                *(first_key[:i] for i in range(2, len(first_key) + 1)),
+                (*first_key, "b"),
+                (*first_key, "b", "e"),
+            }
 
     @pytest.mark.parametrize("stack_dim", [0, 1])
     @pytest.mark.parametrize("module_inplace", [True, False, "empty"])
@@ -4725,26 +4756,6 @@ class TestTDSequence:
         assert "key2" in out
         assert "key3" in out
         assert "foo1" not in out
-
-    def test_prob_seq_det_part_deprecation(self):
-        seq = ProbabilisticTensorDictSequential(
-            TensorDictModule(lambda x: x + 1, in_keys=["x"], out_keys=["loc"]),
-            ProbabilisticTensorDictModule(
-                in_keys=["loc"], out_keys=["sample"], distribution_class=Delta
-            ),
-        )
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^ProbabilisticTensorDictSequential\.det_part is deprecated and "
-            r"will be removed in TensorDict 0\.17\. Use "
-            r"ProbabilisticTensorDictSequential\.get_dist_params\(\) instead\.$",
-        ) as record:
-            det_part = seq.det_part
-        assert record[0].filename == __file__
-        assert det_part is seq._det_part
-        assert isinstance(det_part, TensorDictSequential)
-        params = seq.get_dist_params(TensorDict(x=torch.zeros(3)))
-        assert (params["loc"] == 1).all()
 
     def test_prob_seq_get_dist_params_return_hint(self):
         # get_dist_params returns the tensordict, not a (distribution, td) tuple
@@ -6705,27 +6716,21 @@ class _TanhNormalJointNoRsample(_TanhNormalJoint):
 
 
 class TestProbabilisticTensorDictModule:
-    def test_cache_dist_deprecation(self):
+    def test_cache_dist_true_raises(self):
         with warnings.catch_warnings():
             warnings.simplefilter("error", DeprecationWarning)
             ProbabilisticTensorDictModule(
                 in_keys=["loc"], out_keys=["sample"], cache_dist=False
             )
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^ProbabilisticTensorDictModule\(cache_dist=True\) is deprecated "
-            r"and will be removed in TensorDict 0\.17\.$",
-        ) as record:
-            module = ProbabilisticTensorDictModule(
+        with pytest.raises(ValueError, match="cache_dist=True has no effect"):
+            ProbabilisticTensorDictModule(
                 in_keys=["loc"], out_keys=["sample"], cache_dist=True
             )
-        assert record[0].filename == __file__
-        assert module.cache_dist is hasattr(Delta, "update")
 
     def test_cache_dist_false_forwarded(self):
-        # Only cache_dist=True goes in TensorDict 0.17. A wrapper that passes
-        # the default on explicitly, as TorchRL's SafeProbabilisticModule does,
-        # must keep working without a warning.
+        # Only cache_dist=True raises. A wrapper that passes the default on
+        # explicitly, as TorchRL's SafeProbabilisticModule does, must keep
+        # working without a warning.
         class Wrapper(ProbabilisticTensorDictModule):
             def __init__(self, in_keys, out_keys, cache_dist: bool = False):
                 super().__init__(
@@ -6744,60 +6749,22 @@ class TestProbabilisticTensorDictModule:
             in_keys=["param"], out_keys=["sample"], distribution_class="Delta"
         )
         assert module.distribution_class is Delta
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^tensordict\.nn\.distributions\.distributions_maps is "
-            r"deprecated and will be removed in TensorDict 0\.17\.$",
-        ) as record:
-            distributions_maps = tensordict.nn.distributions.distributions_maps
-        assert record[0].filename == __file__
-        assert distributions_maps is tensordict.nn.distributions._distributions_maps
-        assert distributions_maps == {
+        assert tensordict.nn.distributions._distributions_maps == {
             "normalparamextractor": NormalParamExtractor,
             "addstateindependentnormalscale": AddStateIndependentNormalScale,
             "delta": Delta,
             "onehotcategorical": OneHotCategorical,
         }
-        assert "distributions_maps" not in tensordict.nn.distributions.__all__
 
-    def test_deterministic_register_deprecation(self):
+    def test_deterministic_register(self):
         probabilistic = tensordict.nn.probabilistic
         for name in ("dist_name", "dist_cls", "dist_has_enum_support"):
             assert not hasattr(probabilistic, name)
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^tensordict\.nn\.probabilistic\.DETERMINISTIC_REGISTER is "
-            r"deprecated and will be removed in TensorDict 0\.17\. Use a "
-            r"deterministic_sample attribute on the distribution instead\.$",
-        ) as record:
-            register = probabilistic.DETERMINISTIC_REGISTER
-        assert record[0].filename == __file__
-        assert register is probabilistic._DETERMINISTIC_REGISTER
+        register = probabilistic._DETERMINISTIC_REGISTER
         assert register[Normal] is InteractionType.MEAN
         assert register[Categorical] is InteractionType.MODE
         assert register[distributions.LogisticNormal] is InteractionType.DETERMINISTIC
         assert register[Delta] is InteractionType.DETERMINISTIC
-
-    @pytest.mark.parametrize(
-        "name",
-        [
-            "CONST_SQRT_2",
-            "CONST_INV_SQRT_2PI",
-            "CONST_INV_SQRT_2",
-            "CONST_LOG_INV_SQRT_2PI",
-            "CONST_LOG_SQRT_2PI_E",
-        ],
-    )
-    def test_truncated_normal_constants_deprecation(self, name):
-        truncated_normal = tensordict.nn.distributions.truncated_normal
-        with pytest.warns(
-            DeprecationWarning,
-            match=rf"^tensordict\.nn\.distributions\.truncated_normal\.{name} is "
-            rf"deprecated and will be removed in TensorDict 0\.17\.$",
-        ) as record:
-            value = getattr(truncated_normal, name)
-        assert record[0].filename == __file__
-        assert value == getattr(truncated_normal, f"_{name}")
 
     def test_truncated_normal_support(self):
         a, b = torch.tensor([8.0]), torch.tensor([12.0])
@@ -7707,8 +7674,8 @@ class TestProbabilisticTensorDictModule:
         s2 = seq2(td.copy())["sample"].clone()
         assert torch.equal(s1, s2)
 
-    def test_default_out_key_warns(self):
-        # Without out_keys, the sample is written at "_"; from 0.17 it is not (#2971)
+    def test_default_out_key_is_not_written(self):
+        # Without out_keys, the sample is not written at "_" (#2971)
         td = TensorDict(loc=torch.zeros(3), scale=torch.ones(3))
         with warnings.catch_warnings(record=True) as record:
             warnings.simplefilter("always")
@@ -7720,19 +7687,9 @@ class TestProbabilisticTensorDictModule:
                 in_keys=["loc", "scale"], out_keys=["_"], distribution_class=Normal
             )
             assert "_" in explicit(td.clone()).keys()
-        assert not [w for w in record if issubclass(w.category, FutureWarning)]
-        assert module.out_keys == ["_"]
-        with pytest.warns(
-            FutureWarning,
-            match=r'Starting with TensorDict 0\.17, the default will change to not writing the sample at "_"',
-        ) as record:
-            out = module(td.clone())
-        assert record[0].filename == __file__
-        assert "_" in out.keys()
-        # The module warns once
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", FutureWarning)
-            assert "_" in module(td.clone()).keys()
+            assert module.out_keys == ["_"]
+            assert set(module(td.clone()).keys()) == {"loc", "scale"}
+        assert not record
 
 
 class TestEnsembleModule:
@@ -8496,20 +8453,6 @@ class TestTensorDictParams:
         )
         assert type(out) is TensorDict
         assert (tmp_path / "b.tdz").is_file()
-
-    @pytest.mark.parametrize(
-        "name", ["TDPARAM_HANDLED_FUNCTIONS", "implements_for_tdparam"]
-    )
-    def test_deprecated_module_attributes(self, name):
-        with pytest.warns(
-            DeprecationWarning,
-            match=rf"^tensordict\.nn\.params\.{name} is deprecated and will be "
-            rf"removed in TensorDict 0\.17\.$",
-        ) as record:
-            value = getattr(tensordict.nn.params, name)
-        assert record[0].filename == __file__
-        assert value is getattr(tensordict.nn.params, f"_{name}")
-        assert torch.empty_like in tensordict.nn.params._TDPARAM_HANDLED_FUNCTIONS
 
     @pytest.mark.parametrize("filter_empty", [False, True])
     @pytest.mark.parametrize("lock", [False, True])
@@ -14516,33 +14459,6 @@ class TestCompositeDist:
             assert isinstance(ent, TensorDict)
             torch.testing.assert_close(ent["x_entropy"], expected)
 
-    @pytest.mark.parametrize("lp_aggregate", [True, False])
-    @pytest.mark.parametrize("aggregate_probabilities", [True, False])
-    def test_entropy_aggregate_probabilities_deprecated(
-        self, lp_aggregate, aggregate_probabilities
-    ):
-        params = TensorDict(
-            cont={"loc": torch.zeros(3), "scale": torch.ones(3)},
-            disc={"logits": torch.zeros(3, 4)},
-            batch_size=[3],
-        )
-        dist = CompositeDistribution(
-            params,
-            distribution_map={"cont": distributions.Normal, "disc": Categorical},
-        )
-        with set_composite_lp_aggregate(lp_aggregate):
-            expected = dist.entropy()
-            with pytest.warns(
-                DeprecationWarning,
-                match=r"^CompositeDistribution\.entropy\(aggregate_probabilities=\.\.\.\), "
-                r"which has no effect, is deprecated and will be removed in "
-                r"TensorDict 0\.17\. Use set_composite_lp_aggregate instead\.$",
-            ) as record:
-                ent = dist.entropy(aggregate_probabilities=aggregate_probabilities)
-        assert record[0].filename == __file__
-        assert type(ent) is type(expected)
-        assert (ent == expected).all()
-
     def test_cdf(self):
         params = TensorDict(
             {
@@ -15511,9 +15427,8 @@ class TestCompositeDist:
                     )
             assert (out["act"] == act).all()
 
-    def test_partial_name_map_default_out_keys_warns(self):
-        # Without out_keys, a component that name_map leaves out is written but
-        # is not in out_keys; from 0.17 it is (#2972)
+    def test_partial_name_map_default_out_keys(self):
+        # Without out_keys, a component that name_map leaves out is in out_keys (#2972)
         def make(name_map, out_keys=None):
             return ProbabilisticTensorDictModule(
                 in_keys=["params"],
@@ -15538,15 +15453,12 @@ class TestCompositeDist:
                     "x_log_prob",
                     "b_log_prob",
                 ]
-            assert not [w for w in record if issubclass(w.category, FutureWarning)]
-            with pytest.warns(
-                FutureWarning,
-                match=r"Starting with TensorDict 0\.17, the default will change to "
-                r"out_keys that include them",
-            ) as record:
                 module = make({"a": "x"})
-            assert record[0].filename == __file__
-            assert module.out_keys == ["x", "x_log_prob"]
+            assert not [w for w in record if issubclass(w.category, FutureWarning)]
+            assert module.out_keys == ["x", "b", "x_log_prob", "b_log_prob"]
+            normal = {"loc": torch.zeros(3), "scale": torch.ones(3)}
+            out = module(TensorDict(params={"a": normal, "b": normal}))
+            assert set(out.keys()) == {"params", *module.out_keys}
 
 
 class TestAddStateIndependentNormalScale:
@@ -16790,33 +16702,21 @@ class TestTensorClassModuleForward:
         assert td_output["result", "substracted"] == 5
         assert set(td_output["input"].keys()) == {"a", "b"}
 
-    def test_td_forward_extra_args_warn(self) -> None:
-        """Test that the wrapper warns about the arguments it ignores (#2979)."""
+    def test_td_forward_tensordict_out(self) -> None:
+        """Test that the wrapper writes into tensordict_out and takes no other argument (#2979)."""
         td_module = TestTensorClassModule().as_td_module()
         td = TensorDict(a=10, b=5)
         out = TensorDict()
-        with pytest.warns(FutureWarning, match="'tensordict_out'.*TensorDict 0.17"):
-            td_output = td_module(td, tensordict_out=out)
-        assert td_output is not out
-        assert out.is_empty()
-        with pytest.warns(FutureWarning, match="positional argument.*, 'foo'"):
-            td_output = td_module(td, 1, foo=3)
-        assert td_output["result", "added"] == 15
+        assert td_module(td, tensordict_out=out) is out
+        assert out["result", "added"] == 15
+        assert set(out.keys(True, True)) == set(td_module(td).keys(True, True))
+        for args, kwargs in [((1,), {}), ((TensorDict(),), {}), ((), {"foo": 3})]:
+            with pytest.raises(TypeError, match="forward()"):
+                td_module(td, *args, **kwargs)
         with warnings.catch_warnings():
             warnings.simplefilter("error", FutureWarning)
             assert td_module(td)["result", "added"] == 15
             assert td_module(a=10, b=5)[0] == 10
-
-    def test_td_forward_extra_args_warn_once(self) -> None:
-        """Test that one call site warns once for any number of ignored arguments (#3256)."""
-        td_module = TestTensorClassModule().as_td_module()
-        td = TensorDict(a=10, b=5)
-        with warnings.catch_warnings(record=True) as record:
-            warnings.simplefilter("default")
-            for count in range(1, 21):
-                td_module(td, *range(count))
-        messages = [str(w.message) for w in record]
-        assert len(messages) == 1, "\n".join(messages[:2])
 
     def test_td_forward_nested_input_extra_keys(self) -> None:
         """Test that the wrapper ignores the entries next to nested input fields."""
