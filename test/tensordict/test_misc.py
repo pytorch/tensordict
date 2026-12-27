@@ -7,8 +7,11 @@ from __future__ import annotations
 import argparse
 import contextlib
 import gc
+import io
 import json
 import os
+import pickle
+import shutil
 import sysconfig
 import threading
 import types
@@ -17,6 +20,7 @@ import warnings
 import pytest
 import torch
 from tensordict import (
+    lazy_stack,
     LazyStackedTensorDict,
     make_tensordict,
     pack_memmap,
@@ -26,7 +30,7 @@ from tensordict import (
     TypedTensorDict,
     UnbatchedTensor,
 )
-from tensordict._lazy import _CustomOpTensorDict
+from tensordict._lazy import _CustomOpTensorDict, _PermutedTensorDict
 from tensordict._td import is_tensor_collection
 from tensordict._torch_func import _POINTWISE_FUNCTIONS
 from tensordict.base import TensorDictBase
@@ -2574,6 +2578,555 @@ class TestMemmap:
             values = [v for t in leaves for v in t.values(True, True)]
             assert [v.tolist() for v in values] == [v.tolist() for v in expected]
 
+    @staticmethod
+    def _save_view(path, source, op, kwargs, inv_op=None, cls="_CustomOpTensorDict"):
+        # Writes the save of a lazy view of source, as tensordict 0.3 to 0.16 did
+        source.memmap(path / "_source")
+        metadata = {
+            "shape": list(getattr(torch.zeros(source.shape), op)(**kwargs).shape),
+            "device": "cpu",
+            "_type": f"<class 'tensordict._lazy.{cls}'>",
+            "custom_op": op,
+            "inv_op": inv_op,
+            "custom_op_kwargs": kwargs,
+            "inv_op_kwargs": {},
+        }
+        (path / "meta.json").write_text(json.dumps(metadata))
+
+    @pytest.mark.parametrize("lazy", [False, True])
+    @pytest.mark.parametrize(
+        "cls,op,kwargs",
+        [
+            ("_SqueezedTensorDict", "squeeze", {"dim": 1}),
+            ("_UnsqueezedTensorDict", "unsqueeze", {"dim": 0}),
+            ("_ViewedTensorDict", "view", {"size": [3, 2]}),
+            ("_TransposedTensorDict", "transpose", {"dim0": 0, "dim1": 2}),
+            ("_PermutedTensorDict", "permute", {"dims": [2, 0, 1]}),
+        ],
+    )
+    def test_saved_view_loads_as_tensordict(self, tmp_path, cls, op, kwargs, lazy):
+        # The lazy views were removed in 0.17: their saves still load
+        source = TensorDict(
+            x=torch.arange(24).reshape(2, 1, 3, 4),
+            n=TensorDict(y=torch.arange(6).reshape(2, 1, 3), batch_size=[2, 1, 3]),
+            batch_size=[2, 1, 3],
+        )
+        if lazy:
+            source = lazy_stack(list(source.unbind(0)))
+        # a lazy stack has no view: the save of a view of one loads it reshaped
+        if op == "view":
+            expected = source.reshape(kwargs["size"])
+        else:
+            expected = getattr(source, op)(**kwargs)
+        path = tmp_path / "view"
+        self._save_view(path, source, op, kwargs, cls=cls)
+        # a reshape of a lazy stack across its stack dim copies the leaves
+        copies = lazy and op == "view"
+        with (
+            pytest.warns(UserWarning, match="loads as a copy")
+            if copies
+            else contextlib.nullcontext()
+        ):
+            loaded = TensorDict.load_memmap(path)
+        assert type(loaded) is type(expected)
+        assert loaded.batch_size == expected.batch_size
+        assert (loaded == expected).all()
+
+        if not copies:
+            # the leaves are views of the files of the source
+            loaded.set_("x", torch.zeros_like(loaded["x"]))
+            assert not TensorDict.load_memmap(path)["x"].any()
+
+        # as an entry of a save, with out=
+        parent = TensorDict(v=TensorDict(batch_size=expected.shape), a=torch.ones(3))
+        parent.memmap(tmp_path / "parent")
+        shutil.rmtree(tmp_path / "parent" / "v")
+        self._save_view(tmp_path / "parent" / "v", source, op, kwargs, cls=cls)
+        out = TensorDict(stale=torch.zeros(1), v=expected.apply(torch.zeros_like))
+        with (
+            pytest.warns(UserWarning, match="loads as a copy")
+            if copies
+            else contextlib.nullcontext()
+        ):
+            assert TensorDict.load_memmap(tmp_path / "parent", out=out) is out
+        assert set(out.keys()) == {"v", "a"}
+        assert (out["v"] == expected).all()
+
+    def test_saved_view_out(self, tmp_path):
+        source = TensorDict(x=torch.arange(6).reshape(2, 3), batch_size=[2, 3])
+        self._save_view(tmp_path, source, "permute", {"dims": [1, 0]})
+        out = TensorDict(
+            x=torch.zeros(3, 2), stale=torch.zeros(3, 2), batch_size=[3, 2]
+        )
+        assert TensorDict.load_memmap(tmp_path, out=out) is out
+        assert out["x"].tolist() == source["x"].T.tolist()
+        assert list(out.keys()) == ["x"]
+        with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+            TensorDict.load_memmap(tmp_path, out=source.clone())
+
+    def test_saved_view_of_permuted_source(self, tmp_path):
+        # torch.Tensor.view() rejects the strides of the permuted leaves
+        source = TensorDict(x=torch.arange(6).reshape(2, 3), batch_size=[2, 3])
+        inner = tmp_path / "_source"
+        inner.mkdir()
+        self._save_view(inner, source, "permute", {"dims": [1, 0]})
+        metadata = json.loads((inner / "meta.json").read_text())
+        metadata.update(shape=[6], custom_op="view", custom_op_kwargs={"size": [6]})
+        (tmp_path / "meta.json").write_text(json.dumps(metadata))
+        with pytest.warns(UserWarning, match="loads as a copy"):
+            loaded = TensorDict.load_memmap(tmp_path)
+        assert loaded["x"].tolist() == [0, 3, 1, 4, 2, 5]
+
+    @pytest.mark.parametrize("lazy", [False, True])
+    @pytest.mark.parametrize(
+        "cls,op,kwargs",
+        [
+            ("_SqueezedTensorDict", "squeeze", {"dim": 1}),
+            ("_UnsqueezedTensorDict", "unsqueeze", {"dim": 0}),
+            ("_ViewedTensorDict", "view", {"size": torch.Size([3, 2])}),
+            ("_TransposedTensorDict", "transpose", {"dim0": 0, "dim1": 2}),
+            ("_PermutedTensorDict", "permute", {"dims": [2, 0, 1]}),
+            ("_CustomOpTensorDict", "unsqueeze", {"dim": -1}),
+        ],
+    )
+    def test_pickled_view_loads_as_tensordict(self, cls, op, kwargs, lazy):
+        # The lazy views were removed in 0.17: their pickles still load
+        source = TensorDict(
+            x=torch.arange(6).reshape(2, 1, 3),
+            n=TensorDict(y=torch.ones(2, 1, 3, 4), batch_size=[2, 1, 3]),
+            batch_size=[2, 1, 3],
+        )
+        if lazy:
+            source = lazy_stack(list(source.unbind(0)))
+        if op == "view":
+            expected = source.reshape(kwargs["size"])
+        else:
+            expected = getattr(source, op)(**kwargs)
+        state = {
+            "_source": source,
+            "custom_op": op,
+            "inv_op": None,
+            "custom_op_kwargs": kwargs,
+            "inv_op_kwargs": {},
+            "_batch_size": None,
+        }
+        # the pickle of tensordict 0.16: the class, NEWOBJ, its state and BUILD
+        data = (
+            b"\x80\x02ctensordict._lazy\n"
+            + cls.encode()
+            + b"\n)\x81"
+            + pickle.dumps(state, protocol=2)[2:-1]
+            + b"b."
+        )
+        # a reshape of a lazy stack across its stack dim copies the leaves
+        with (
+            pytest.warns(UserWarning, match="loads as a copy")
+            if lazy and op == "view"
+            else contextlib.nullcontext()
+        ):
+            loaded = pickle.loads(data)
+        assert type(loaded) is type(expected)
+        assert loaded.batch_size == expected.batch_size
+        assert (loaded == expected).all()
+        loaded.lock_()
+        assert pickle.loads(pickle.dumps(loaded)).is_locked
+
+    @pytest.mark.parametrize("basic", [True, False])
+    def test_saved_view_of_sub_tensordict(self, tmp_path, basic):
+        # The lazy views were removed in 0.17: the saves of a view of a
+        # _SubTensorDict still load, as views of the files for a basic index
+        index = (slice(None), slice(0, 2) if basic else torch.tensor([0, 2]))
+        source = TensorDict(x=torch.arange(6).reshape(2, 3), batch_size=[2, 3])
+        self._save_view(
+            tmp_path, source._get_sub_tensordict(index), "permute", {"dims": [1, 0]}
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            loaded = TensorDict.load_memmap(tmp_path)
+        assert any("loads as a copy" in str(w.message) for w in caught) is not basic
+        assert loaded["x"].tolist() == source["x"][index].T.tolist()
+        loaded.zero_()
+        saved = TensorDict.load_memmap(tmp_path / "_source" / "_source")
+        assert bool(saved["x"][index].any()) is not basic
+
+    @pytest.mark.parametrize("basic", [True, False])
+    def test_pickled_view_of_sub_tensordict(self, basic):
+        # The lazy views were removed in 0.17: the pickles of a view of a
+        # _SubTensorDict still load, as views of its source for a basic index
+        index = (slice(None), slice(0, 2) if basic else torch.tensor([0, 2]))
+        source = TensorDict(x=torch.arange(6).reshape(2, 3), batch_size=[2, 3])
+        view = object.__new__(_PermutedTensorDict)
+        view.__dict__.update(
+            _source=source._get_sub_tensordict(index),
+            custom_op="permute",
+            inv_op="permute",
+            custom_op_kwargs={"dims": [1, 0]},
+            inv_op_kwargs={"dims": [1, 0]},
+            _batch_size=None,
+        )
+        data = pickle.dumps([source, view])
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            source, loaded = pickle.loads(data)
+        assert any("loads as a copy" in str(w.message) for w in caught) is not basic
+        assert type(loaded) is TensorDict
+        assert loaded["x"].tolist() == source["x"][index].T.tolist()
+        loaded.zero_()
+        assert bool(source["x"][index].any()) is not basic
+
+    @pytest.mark.parametrize(
+        "layout,op,kwargs",
+        [
+            (torch.sparse_coo, "unsqueeze", {"dim": 0}),
+            (torch.sparse_coo, "permute", {"dims": [1, 0]}),
+            (torch.sparse_csr, "transpose", {"dim0": 0, "dim1": 1}),
+        ],
+    )
+    def test_pickled_view_with_sparse_leaf(self, layout, op, kwargs):
+        # The lazy views were removed in 0.17: the pickles of views of a
+        # source with sparse leaves, which have no storage of their own, load
+        dense = torch.eye(3).expand(2, 1, 3, 3).contiguous()
+        with warnings.catch_warnings():
+            # torch warns once that its CSR support is in beta
+            warnings.simplefilter("ignore", UserWarning)
+            sparse = dense.to_sparse(layout=layout)
+        source = TensorDict(x=torch.zeros(2, 1), s=sparse, batch_size=[2, 1])
+        view = object.__new__(_PermutedTensorDict)
+        view.__dict__.update(
+            _source=source,
+            custom_op=op,
+            inv_op=op,
+            custom_op_kwargs=kwargs,
+            inv_op_kwargs=kwargs,
+            _batch_size=None,
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            loaded = pickle.loads(pickle.dumps(view))
+        # the values of the result are views of the values of the source
+        assert not any("lazy view" in str(w.message) for w in caught)
+        expected = getattr(source, op)(**kwargs)
+        assert type(loaded) is TensorDict
+        assert loaded.batch_size == expected.batch_size
+        assert loaded["s"].layout is layout
+        assert (loaded["s"].to_dense() == expected["s"].to_dense()).all()
+
+    @pytest.mark.parametrize(
+        "op,kwargs",
+        [
+            ("unsqueeze", {"dim": 0}),
+            ("transpose", {"dim0": -1, "dim1": 0}),
+            ("view", {"size": [-1]}),
+        ],
+    )
+    def test_pickled_view_with_wrapper_leaf(self, op, kwargs):
+        # The lazy views were removed in 0.17: the pickles of views of a
+        # source with a MaskedTensor leaf, which has no storage, load
+        with warnings.catch_warnings():
+            # torch warns that MaskedTensor is a prototype
+            warnings.simplefilter("ignore", UserWarning)
+            masked = torch.masked.masked_tensor(
+                torch.arange(6.0).reshape(2, 1, 3),
+                torch.ones(2, 1, 3, dtype=torch.bool),
+            )
+            source = TensorDict(a=torch.zeros(2, 1), m=masked, batch_size=[2, 1])
+        data = TensorDict(a=source["a"], m=masked.get_data(), batch_size=[2, 1])
+        expected = getattr(data, op)(**kwargs)
+        view = object.__new__(_PermutedTensorDict)
+        view.__dict__.update(
+            _source=source,
+            custom_op=op,
+            inv_op=op,
+            custom_op_kwargs=kwargs,
+            inv_op_kwargs=kwargs,
+            _batch_size=None,
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            source, loaded = pickle.loads(pickle.dumps([source, view]))
+            assert (loaded["m"].get_data() == expected["m"]).all()
+        # the dense leaf is a view of the source
+        assert not any("lazy view" in str(w.message) for w in caught)
+        assert type(loaded) is TensorDict
+        assert loaded.batch_size == expected.batch_size
+        loaded["a"].fill_(1)
+        assert source["a"].all()
+
+    @pytest.mark.parametrize(
+        "leaf,cls,op,kwargs",
+        [
+            ("csr", "_UnsqueezedTensorDict", "unsqueeze", {"dim": 0}),
+            ("csr", "_PermutedTensorDict", "permute", {"dims": [1, 0]}),
+            ("nested", "_UnsqueezedTensorDict", "unsqueeze", {"dim": 0}),
+        ],
+    )
+    def test_pickled_view_rejected_by_leaf(self, leaf, cls, op, kwargs):
+        # The lazy views were removed in 0.17: the pickle of a view that torch
+        # cannot apply to one entry raises at the load, and names the entry
+        if leaf == "csr":
+            with warnings.catch_warnings():
+                # torch warns once that its CSR support is in beta
+                warnings.simplefilter("ignore", UserWarning)
+                value = torch.eye(3).expand(2, 1, 3, 3).to_sparse_csr()
+            source = TensorDict(a=torch.zeros(2, 1), c=value, batch_size=[2, 1])
+        else:
+            value = torch.nested.nested_tensor([torch.ones(2), torch.ones(3)])
+            source = TensorDict(a=torch.zeros(2), c=value, batch_size=[2])
+        state = {
+            "_source": source,
+            "custom_op": op,
+            "inv_op": None,
+            "custom_op_kwargs": kwargs,
+            "inv_op_kwargs": {},
+            "_batch_size": None,
+        }
+        # the pickle of tensordict 0.16: the class, NEWOBJ, its state and BUILD
+        data = (
+            b"\x80\x02ctensordict._lazy\n"
+            + cls.encode()
+            + b"\n)\x81"
+            + pickle.dumps(state, protocol=2)[2:-1]
+            + b"b."
+        )
+        with pytest.raises(
+            RuntimeError,
+            match="torch cannot apply the view to the entry 'c'. Load the pickle "
+            "with TensorDict 0.16",
+        ):
+            pickle.loads(data)
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_pickled_view_of_lazy_stack_with_wrapper_leaf(self, nested):
+        # The lazy views were removed in 0.17: a lazy stack cannot reshape its
+        # MaskedTensor leaves, but the lazy view reshaped the stacked leaf, so
+        # the pickle loads as a copy
+        with warnings.catch_warnings():
+            # torch warns that MaskedTensor is a prototype
+            warnings.simplefilter("ignore", UserWarning)
+            masked = torch.masked.masked_tensor(
+                torch.arange(3.0), torch.ones(3, dtype=torch.bool)
+            )
+            stack = lazy_stack(
+                [TensorDict(a=torch.zeros(3), m=masked, batch_size=[3])] * 2
+            )
+        source = TensorDict(n=stack, batch_size=[2, 3]) if nested else stack
+        state = {
+            "_source": source,
+            "custom_op": "view",
+            "inv_op": "view",
+            "custom_op_kwargs": {"size": [-1]},
+            "inv_op_kwargs": {"size": [2, 3]},
+            "_batch_size": None,
+        }
+        # the pickle of tensordict 0.16: the class, NEWOBJ, its state and BUILD
+        data = (
+            b"\x80\x02ctensordict._lazy\n_ViewedTensorDict\n)\x81"
+            + pickle.dumps(state, protocol=2)[2:-1]
+            + b"b."
+        )
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", ".*(prototype|not implemented)")
+            with pytest.warns(UserWarning, match="loads as a copy"):
+                loaded = pickle.loads(data)
+        if nested:
+            loaded = loaded["n"]
+        assert loaded.batch_size == (6,)
+        assert loaded["m"].get_data().tolist() == [0.0, 1.0, 2.0] * 2
+
+    @pytest.mark.parametrize(
+        "kind",
+        [
+            "lazy_masked",
+            "sub",
+            pytest.param(
+                "h5",
+                marks=pytest.mark.skipif(not _has_h5py, reason="h5py not available"),
+            ),
+        ],
+    )
+    def test_pickled_view_of_locked_source(self, tmp_path, kind):
+        # The lazy views were removed in 0.17: the pickle of a view of a
+        # locked source loads locked, as the lazy view had the source's lock
+        cls, op, inv_op, kwargs, inv_kwargs = (
+            "_UnsqueezedTensorDict",
+            "unsqueeze",
+            "squeeze",
+            {"dim": 0},
+            {"dim": 0},
+        )
+        if kind == "lazy_masked":
+            with warnings.catch_warnings():
+                # torch warns that MaskedTensor is a prototype
+                warnings.simplefilter("ignore", UserWarning)
+                masked = torch.masked.masked_tensor(
+                    torch.arange(3.0), torch.ones(3, dtype=torch.bool)
+                )
+                source = lazy_stack(
+                    [TensorDict(a=torch.zeros(3), m=masked, batch_size=[3])] * 2
+                ).lock_()
+            cls, op, inv_op = "_ViewedTensorDict", "view", "view"
+            kwargs, inv_kwargs = {"size": [-1]}, {"size": [2, 3]}
+        elif kind == "sub":
+            source = TensorDict(a=torch.zeros(4, 3), batch_size=[4, 3])
+            source = source.lock_()._get_sub_tensordict(slice(1, 3))
+        else:
+            source = PersistentTensorDict.from_dict(
+                TensorDict(a=torch.zeros(2, 3), batch_size=[2, 3]),
+                filename=tmp_path / "source.h5",
+            ).lock_()
+        state = {
+            "_source": source,
+            "custom_op": op,
+            "inv_op": inv_op,
+            "custom_op_kwargs": kwargs,
+            "inv_op_kwargs": inv_kwargs,
+            "_batch_size": None,
+        }
+        # the pickle of tensordict 0.16: the class, NEWOBJ, its state and BUILD
+        data = (
+            b"\x80\x02ctensordict._lazy\n"
+            + cls.encode()
+            + b"\n)\x81"
+            + pickle.dumps(state, protocol=2)[2:-1]
+            + b"b."
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            loaded = pickle.loads(data)
+        assert loaded.is_locked
+        with pytest.raises(RuntimeError, match="locked"):
+            loaded["new"] = torch.zeros(loaded.batch_size)
+
+    def test_pickled_view_of_lazy_stack_names_entry(self):
+        # The lazy views were removed in 0.17: when a lazy stack cannot reshape
+        # its MaskedTensor leaf and cannot stack its CSR leaf, the error names
+        # the CSR leaf, which the lazy view could not read either
+        with warnings.catch_warnings():
+            # torch warns that MaskedTensor is a prototype and CSR is in beta
+            warnings.simplefilter("ignore", UserWarning)
+            masked = torch.masked.masked_tensor(
+                torch.arange(1.0), torch.ones(1, dtype=torch.bool)
+            )
+            csr = torch.eye(3).expand(1, 3, 3).contiguous().to_sparse_csr()
+            source = lazy_stack(
+                [TensorDict(a=torch.zeros(1), m=masked, c=csr, batch_size=[1])] * 2
+            )
+        state = {
+            "_source": source,
+            "custom_op": "view",
+            "inv_op": "view",
+            "custom_op_kwargs": {"size": [-1]},
+            "inv_op_kwargs": {"size": [2, 1]},
+            "_batch_size": None,
+        }
+        # the pickle of tensordict 0.16: the class, NEWOBJ, its state and BUILD
+        data = (
+            b"\x80\x02ctensordict._lazy\n_ViewedTensorDict\n)\x81"
+            + pickle.dumps(state, protocol=2)[2:-1]
+            + b"b."
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            with pytest.raises(
+                RuntimeError, match="torch cannot apply the view to the entry 'c'"
+            ):
+                pickle.loads(data)
+
+    def test_pickled_view_invalid_for_tensordict(self):
+        # The lazy views were removed in 0.17: the pickle of an op that is
+        # invalid for the tensordict itself raises its own error
+        view = object.__new__(_PermutedTensorDict)
+        view.__dict__.update(
+            _source=TensorDict(a=torch.zeros(2), batch_size=[2]),
+            custom_op="unsqueeze",
+            inv_op="squeeze",
+            custom_op_kwargs={"dim": 9},
+            inv_op_kwargs={"dim": 9},
+            _batch_size=None,
+        )
+        with pytest.raises(RuntimeError, match="unsqueezing is allowed for dims"):
+            pickle.loads(pickle.dumps(view))
+
+    @pytest.mark.parametrize(
+        "index,op,kwargs",
+        [
+            (slice(0, 2), "permute", {"dims": [2, 0, 1]}),
+            (slice(0, 2), "transpose", {"dim0": 0, "dim1": 2}),
+            (slice(0, 2), "view", {"size": [4, 3]}),
+            (torch.tensor([0, 2]), "permute", {"dims": [2, 0, 1]}),
+            # mixes the members: a copy
+            (slice(0, 2), "view", {"size": [3, 4]}),
+        ],
+    )
+    def test_pickled_view_of_lazy_stack(self, index, op, kwargs):
+        # The lazy views were removed in 0.17: the pickles of views of a lazy
+        # stack of _SubTensorDicts load as views of their sources where they
+        # can, and else as a copy with one warning per pickle
+        parents = [
+            TensorDict(x=torch.arange(9).reshape(3, 3) + 9 * i, batch_size=[3, 3])
+            for i in range(2)
+        ]
+        source = lazy_stack([parent._get_sub_tensordict(index) for parent in parents])
+        expected = torch.stack([parent["x"][index] for parent in parents])
+        if op == "view":
+            expected = expected.reshape(kwargs["size"])
+        else:
+            expected = getattr(expected, op)(*kwargs.values())
+        # two views in one pickle, as a lazy stack holds a view of each member
+        views = [object.__new__(_PermutedTensorDict) for _ in range(2)]
+        for view in views:
+            view.__dict__.update(
+                _source=source,
+                custom_op=op,
+                inv_op=None,
+                custom_op_kwargs=kwargs,
+                inv_op_kwargs={},
+                _batch_size=None,
+            )
+
+        class OldPickler(pickle._Pickler):
+            # pickles the class by the name that tensordict 0.16 gave it
+            def save_global(self, obj, name=None):
+                if obj is not _PermutedTensorDict:
+                    return super().save_global(obj, name)
+                self.write(pickle.GLOBAL + b"tensordict._lazy\n_PermutedTensorDict\n")
+                self.memoize(obj)
+
+        buffer = io.BytesIO()
+        OldPickler(buffer, protocol=2).dump([parents, views])
+        data = buffer.getvalue()
+        copies = isinstance(index, torch.Tensor) or kwargs.get("size") == [3, 4]
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            parents, views = pickle.loads(data)
+        assert len(caught) == copies
+        assert views[0]["x"].tolist() == expected.tolist()
+        views[0].zero_()
+        assert all(bool(parent["x"][index].any()) is copies for parent in parents)
+
+    def test_saved_views_of_lazy_stack_warn_once(self, tmp_path):
+        # The lazy views were removed in 0.17: a save of a lazy stack of views
+        # that load as copies warns once
+        parents = [
+            TensorDict(x=torch.arange(6).reshape(3, 2), batch_size=[3, 2])
+            for _ in range(2)
+        ]
+        lazy_stack(parents).memmap(tmp_path)
+        for i, parent in enumerate(parents):
+            shutil.rmtree(tmp_path / str(i))
+            self._save_view(
+                tmp_path / str(i),
+                parent._get_sub_tensordict(torch.tensor([0, 2])),
+                "unsqueeze",
+                {"dim": -1},
+            )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            loaded = TensorDict.load_memmap(tmp_path)
+        assert len(caught) == 1
+        assert loaded.batch_size == (2, 2, 2, 1)
+        assert loaded["x"].tolist() == [[[[0], [1]], [[4], [5]]]] * 2
+
     @pytest.mark.parametrize("archive", [False, True])
     @pytest.mark.parametrize("device", ["cpu", "meta"])
     @pytest.mark.parametrize(
@@ -2589,8 +3142,10 @@ class TestMemmap:
     )
     @legacy_lazy_mode()
     def test_saved_view_operation_roundtrip(
-        self, tmp_path, archive, device, op, kwargs
+        self, tmp_path, monkeypatch, archive, device, op, kwargs
     ):
+        # The stdlib backend serializes the torch.Size emitted by legacy view().
+        monkeypatch.setattr("tensordict._utils_key_json._JSON_BACKEND", "json")
         source = TensorDict(
             {"x": torch.arange(24).reshape(2, 1, 3, 4)}, batch_size=[2, 1, 3]
         )

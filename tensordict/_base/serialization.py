@@ -16,6 +16,7 @@ from __future__ import annotations
 import bisect
 import collections
 import concurrent.futures
+import contextvars
 import itertools
 import json
 import os.path
@@ -27,7 +28,7 @@ import weakref
 from concurrent.futures import wait
 from copy import copy
 from pathlib import Path
-from typing import Any, OrderedDict, TYPE_CHECKING
+from typing import Any, Iterator, OrderedDict, TYPE_CHECKING
 
 import torch
 from tensordict._archive import (
@@ -38,6 +39,7 @@ from tensordict._archive import (
     is_memmap_archive,
     TENSORDICT_ARCHIVE_SUFFIX,
 )
+from tensordict._base.unsupported import _NoShapeOps
 from tensordict._nestedkey import NestedKey
 from tensordict._td_memmap import (
     _class_id,
@@ -100,6 +102,241 @@ def _is_saved_tensorclass(prefix: Path) -> bool:
         str(cls) == type_name and _is_tensorclass(cls)
         for cls in tensordict.base._ACCEPTED_CLASSES
     )
+
+
+# The classes of the lazy views, which unsqueeze, permute and other shape
+# operations returned in tensordict 0.3 to 0.16, and the "_type" of their saves.
+_SAVED_VIEW_NAMES = frozenset(
+    f"_{op}TensorDict"
+    for op in (
+        "CustomOp",
+        "Unsqueezed",
+        "Squeezed",
+        "Viewed",
+        "Transposed",
+        "Permuted",
+    )
+)
+_SAVED_VIEW_TYPES = frozenset(
+    f"<class 'tensordict._lazy.{name}'>" for name in _SAVED_VIEW_NAMES
+)
+
+# Only shape operations run: the operation is read from a file.
+_SAVED_VIEW_KWARGS = {
+    "squeeze": {"dim"},
+    "unsqueeze": {"dim"},
+    "view": {"size"},
+    "transpose": {"dim0", "dim1"},
+    "permute": {"dims"},
+}
+
+
+# The load that runs, as [whether it warned about a lazy view], so that it warns once:
+# a lazy stack holds a view of each member.
+_SAVED_VIEW_LOAD: contextvars.ContextVar[list[bool] | None] = contextvars.ContextVar(
+    "_SAVED_VIEW_LOAD", default=None
+)
+
+
+_VALUES_LAYOUTS = (
+    torch.jagged,
+    torch.sparse_csr,
+    torch.sparse_csc,
+    torch.sparse_bsr,
+    torch.sparse_bsc,
+)
+
+
+def _storages(td) -> Iterator[int]:
+    """Yields the address of the storage of each tensor leaf of ``td`` that has one.
+
+    It walks into the members of lazy stacks, whose ``values()`` are stacked copies.
+    """
+    from tensordict._lazy import LazyStackedTensorDict
+
+    if isinstance(td, LazyStackedTensorDict):
+        for member in td.tensordicts:
+            yield from _storages(member)
+        return
+    for value in td.values():
+        if is_tensor_collection(value):
+            yield from _storages(value)
+        elif isinstance(value, torch.Tensor):
+            # sparse and jagged tensors have no storage of their own, but their values do
+            if value.layout is torch.sparse_coo:
+                value = value._values()
+            elif value.layout in _VALUES_LAYOUTS:
+                value = value.values()
+            elif value.layout is not torch.strided:
+                # nothing to compare, such as mkldnn
+                continue
+            try:
+                yield value.untyped_storage().data_ptr()
+            except RuntimeError:
+                # a wrapper subclass (MaskedTensor, TwoTensor) has no storage
+                continue
+
+
+def _shares_storage(result, source) -> bool:
+    """Whether every tensor leaf of ``result`` is in the storage of a leaf of ``source``."""
+    storages = set(_storages(source))
+    return all(storage in storages for storage in _storages(result))
+
+
+class _SavedView:
+    """Loads the save or the pickle of a lazy view as the shape operation applied to its source.
+
+    ``tensordict._lazy`` gives the names of the removed view classes, which
+    pickles name, to this class.
+    """
+
+    @staticmethod
+    def _with_views(source) -> tuple[TensorDictBase, bool]:
+        """Returns ``source`` as a tensordict with shape operations, and whether writes to it still reach ``source``."""
+        from tensordict._lazy import LazyStackedTensorDict
+        from tensordict._td import _SubTensorDict
+
+        if isinstance(source, LazyStackedTensorDict):
+            members = [_SavedView._with_views(td) for td in source.tensordicts]
+            if all(td is old for (td, _), old in zip(members, source.tensordicts)):
+                return source, True
+            result = source._new_lazy_unsafe(
+                *(td for td, _ in members),
+                stack_dim=source.stack_dim,
+                stack_dim_name=source._td_dim_name,
+            )
+            if source.is_locked:
+                result.lock_()
+            return result, all(reaches for _, reaches in members)
+        if isinstance(source, _SubTensorDict):
+            parent, reaches = _SavedView._with_views(source._source)
+            result = parent[source.idx]
+            # an index that is not basic copies
+            return result, reaches and _shares_storage(result, parent)
+        if isinstance(source, _NoShapeOps):
+            return source.to_tensordict(), False
+        return source, True
+
+    @staticmethod
+    def _apply_at_read(source, view, what: str, err: Exception) -> TensorDictBase:
+        """Applies the op that ``view`` failed to apply to ``source`` as the lazy view did: to each entry, at its read."""
+
+        def error(get, *args):
+            try:
+                return view(get(*args))[2], None
+            except Exception as err:
+                return None, err
+
+        # an op that fails without entries is invalid for the tensordict
+        if error(source.select)[1] is not None:
+            raise err
+        # the lazy view read the stacked entries of a lazy stack, which it
+        # cannot regroup for some leaves (MaskedTensor), and then applied the op
+        try:
+            dense = source.to_tensordict()
+        except Exception:
+            dense = source
+        if set(dense.keys(True, True)) != set(source.keys(True, True)):
+            dense = source
+        if dense is not source:
+            result, _ = error(lambda: dense)
+            if result is not None:
+                return result
+        for key in source.keys(True, True):
+            # the lazy view read the entry as a dense stack, then applied the op
+            _, cause = error(lambda k: source.select(k).to_tensordict(), key)
+            if cause is not None:
+                raise RuntimeError(
+                    f"This {what} holds a lazy view of a {type(source).__name__}, "
+                    f"which TensorDict 0.17 removed. torch cannot apply the view to "
+                    f"the entry {key!r}. Load the {what} with TensorDict 0.16 and "
+                    f"save the entries that you need, or the source of the view (its "
+                    f"_source attribute)."
+                ) from cause
+        raise err
+
+    @staticmethod
+    def _apply(
+        source: TensorDictBase, op: str, op_kwargs: dict, what: str
+    ) -> TensorDictBase:
+        source_type = type(source).__name__
+        locked = source.is_locked
+
+        def view(td):
+            td, reaches = _SavedView._with_views(td)
+            if op == "view":
+                # copies the leaves of a permuted source, which torch.Tensor.view rejects
+                return td, reaches, td.reshape(op_kwargs["size"])
+            return td, reaches, getattr(td, op)(**op_kwargs)
+
+        try:
+            source, reaches, result = view(source)
+        except Exception as err:
+            result = _SavedView._apply_at_read(source, view, what, err)
+            reaches = False
+        # the lazy view had the lock of its source, which an index or a copy drops
+        if locked and not result.is_locked:
+            result.lock_()
+        load = _SAVED_VIEW_LOAD.get()
+        if not (reaches and _shares_storage(result, source)) and not (load and load[0]):
+            if load is not None:
+                load[0] = True
+            warnings.warn(
+                f"This {what} holds a lazy view of a {source_type}, which TensorDict "
+                f"0.17 removed. It loads as a copy in memory, so writes to it do not "
+                f"reach the {source_type}.",
+                UserWarning,
+                stacklevel=_user_stacklevel(),
+            )
+        return result
+
+    def __setstate__(self, state: dict) -> None:
+        result = self._apply(
+            state["_source"], state["custom_op"], state["custom_op_kwargs"], "pickle"
+        )
+        # self becomes the result, as if the result had been pickled
+        self.__class__ = type(result)  # ty: ignore[invalid-assignment]
+        self.__setstate__(result.__getstate__())
+
+    @staticmethod
+    def _load_memmap(
+        prefix: Path, metadata: dict, device=None, out=None, **kwargs
+    ) -> Any:
+        from tensordict._td import TensorDict
+
+        op = metadata["custom_op"]
+        op_kwargs = metadata["custom_op_kwargs"]
+        if (
+            not isinstance(op, str)
+            or op not in _SAVED_VIEW_KWARGS
+            or not isinstance(op_kwargs, dict)
+            or (set(op_kwargs) != _SAVED_VIEW_KWARGS[op])
+            and not (op == "squeeze" and not op_kwargs)
+            or any(
+                not isinstance(value, list)
+                or any(type(dim) is not int for dim in value)
+                if key in ("size", "dims")
+                else type(value) is not int
+                for key, value in op_kwargs.items()
+            )
+        ):
+            raise ValueError(
+                "Invalid saved view operation in custom_op or custom_op_kwargs."
+            )
+        if out is not None and out.device is not None:
+            device = out.device
+        source = TensorDict.load_memmap(
+            prefix / "_source", device=device, non_blocking=True, **kwargs
+        )
+        result = _SavedView._apply(source, op, op_kwargs, "save")
+        if out is None:
+            return result
+        # as TensorDict._load_memmap: out keeps its identity, not its leaves
+        for key in set(out.keys()).difference(result.keys()):
+            out.del_(key)
+        for key, value in result.items():
+            out._set_str(key, value, inplace=False, validated=False)
+        return out
 
 
 # Windows cannot rename a directory that holds open (memory-mapped) files.
@@ -419,9 +656,7 @@ def _check_flat_state_dict_keys(td, prefix: str) -> None:
     end with ``"."``, a ``""`` level gets the ``_metadata`` key of ``td``.
     The check reads keys and entry classes only, no values: it lists the
     entries of a lazy stack from its members (see :func:`_members`), so that
-    a lazy stack of files reads no data (#3204), unless it is wrapped in a
-    lazy view such as a permuted tensordict, whose ``entry_class`` gets the
-    entry.
+    a lazy stack of files reads no data (#3204).
     """
     # iter() skips the len() of the key view, which is slow
     keys = sorted(iter(td.keys()))
@@ -3027,7 +3262,10 @@ class _Serialization:
         class_id = metadata.get("_class")
         if device is not None:
             device = torch.device(device)
-        if type_name != str(cls) and class_id != _class_id(cls):
+        current_definition = False
+        if type_name in _SAVED_VIEW_TYPES:
+            other_cls = _SavedView
+        elif type_name != str(cls) and class_id != _class_id(cls):
             import tensordict
 
             accepted_classes = tensordict.base._ACCEPTED_CLASSES
@@ -3075,7 +3313,6 @@ class _Serialization:
                 other_cls = cls
         else:
             other_cls = cls
-            current_definition = False
         load_kwargs = {
             "device": device,
             "out": out,
@@ -3100,11 +3337,13 @@ class _Serialization:
             token = _LOAD_COMPLETED_SAVE.set(
                 completed_save if isinstance(completed_save, str) else ""
             )
+            view_token = _SAVED_VIEW_LOAD.set([False])
         try:
             out = other_cls._load_memmap(prefix, metadata, **load_kwargs)
         finally:
             if token is not None:
                 _LOAD_COMPLETED_SAVE.reset(token)
+                _SAVED_VIEW_LOAD.reset(view_token)
         if (
             not non_blocking
             and device is not None

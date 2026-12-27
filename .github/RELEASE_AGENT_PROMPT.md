@@ -248,7 +248,7 @@ docker run -d --rm --name td-release-redis -p 127.0.0.1:6379:6379 redis:7-alpine
 docker run -d --rm --name td-release-dragonfly -p 127.0.0.1:6380:6380 --ulimit memlock=-1 \
   docker.dragonflydb.io/dragonflydb/dragonfly:v1.27.1 --port 6380 --dbfilename ""
 
-TORCHDYNAMO_INLINE_INBUILT_NN_MODULES=1 TD_GET_DEFAULTS_TO_NONE=1 LIST_TO_STACK=1 PYTORCH_TEST_WITH_SLOW=1 \
+TORCHDYNAMO_INLINE_INBUILT_NN_MODULES=1 PYTORCH_TEST_WITH_SLOW=1 \
   "$V/bin/python" -m pytest --runslow -n 8 --timeout 600 -p no:cacheprovider
 ```
 

@@ -133,8 +133,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       # As in .github/unittest/linux/scripts/run_test.sh
-      TD_GET_DEFAULTS_TO_NONE: 1
-      LIST_TO_STACK: 1
       TD_CHECK_INVARIANTS: 1
     steps:
       - name: Setup Python

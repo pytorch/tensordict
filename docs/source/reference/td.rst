@@ -811,13 +811,12 @@ tensordict from its printed form. See :ref:`printing`.
 
 .. _api-functions-settings:
 
-Global settings
-~~~~~~~~~~~~~~~
+Settings with one value left
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-These functions read or change a behavior of tensordict, for the whole
-process or inside a ``with`` block. ``set_list_to_stack(False)`` and
-``set_capture_non_tensor_stack(True)`` are deprecated, and their pages say
-what to use instead.
+TensorDict 0.17 removed the other value of each of these settings. The setters
+accept the value that is left, and do nothing, so that code written for older
+versions still runs. Their pages say what replaces the removed value.
 
 .. autosummary::
     :toctree: generated/
@@ -827,21 +826,6 @@ what to use instead.
     set_list_to_stack
     capture_non_tensor_stack
     set_capture_non_tensor_stack
-
-.. _api-functions-deprecated:
-
-Deprecated functions
-~~~~~~~~~~~~~~~~~~~~
-
-These functions still work. Their pages name the replacement and the
-release that removes them.
-
-.. autosummary::
-    :toctree: generated/
-    :template: function.rst
-
-    get_defaults_to_none
-    set_get_defaults_to_none
     lazy_legacy
     set_lazy_legacy
 

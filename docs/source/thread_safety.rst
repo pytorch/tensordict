@@ -144,11 +144,8 @@ object:
 - A mode block entered without ``thread_local=True``, or a function decorated
   with one: the mode applies to all threads while the block or the call lasts
   (see :ref:`thread-safety-modes`).
-  :class:`~tensordict.set_printoptions`,
-  :class:`~tensordict.set_list_to_stack`,
-  :class:`~tensordict.set_capture_non_tensor_stack`, and
-  :class:`~tensordict.set_lazy_legacy` have no such argument, and always
-  apply to all threads.
+  :class:`~tensordict.set_printoptions` has no such argument, and always
+  applies to all threads.
 - One mode block object that several threads enter, such as a module-level
   ``MEAN = set_interaction_type("mean", thread_local=True)``: it keeps one
   previous mode, which each entry overwrites, so an exit can restore another
@@ -238,14 +235,6 @@ both calls return
   time can draw from each other's generator or from the global one, and can
   leave each generator, and the global one, in another's state. To avoid this,
   hold one lock around such sampling and around every other random draw.
-- :meth:`~tensordict.TensorDict.from_modules` with its default arguments turns
-  the deprecated lazy legacy mode off during the call, and
-  :meth:`~tensordict.TensorDict.map` with ``chunksize=0`` turns off the
-  deprecated capture of non-tensor stacks. If you turned one of these modes on,
-  other threads read it as off during the call, calls or blocks that overlap can
-  leave it changed, and two :meth:`~tensordict.TensorDict.from_modules` calls at
-  the same time can raise an ``IndexError``. Make such calls before you start
-  threads.
 - :meth:`~tensordict.TensorDict.from_zarr` and
   :meth:`~tensordict.TensorDict.to_zarr` turn off all warnings in all
   threads for part of the call, except on free-threaded Python, where

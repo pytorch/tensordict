@@ -57,11 +57,7 @@ Lazy stacks and views:
   `_indexing.py`, as one index per member that it reaches: an int along the
   stack dim selects one member, a slice selects members whose results are
   stacked, and an advanced index gathers the elements of its block from the
-  members. Reads and writes use this split. The file also holds
-  `_CustomOpTensorDict` and its subclasses (`_UnsqueezedTensorDict`,
-  `_SqueezedTensorDict`, `_ViewedTensorDict`, `_TransposedTensorDict`,
-  `_PermutedTensorDict`), which belong to the legacy lazy mode
-  (`set_lazy_legacy(True)`).
+  members. Reads and writes use this split.
 
 Persistence and serialization:
 
@@ -151,7 +147,6 @@ TensorCollection                       _tensorcollection.py
 │   ├── Packed                         _packed.py
 │   ├── LazyStackedTensorDict          _lazy.py
 │   │   └── NonTensorStack             tensorclass.py
-│   ├── _CustomOpTensorDict            _lazy.py (legacy lazy mode)
 │   ├── PersistentTensorDict           persistent.py
 │   ├── TensorDictStore                store/_store.py
 │   ├── LazyStackedTensorDictStore     store/_lazy.py
@@ -246,8 +241,8 @@ is `TensorDictStore`, *lazy store* is `LazyStackedTensorDictStore`,
 | `_rename_key(old_key, new_key)` | `rename_key_` | move the entry | file, store, lazy store, element (raises) |
 | `_popped_value(value)` | `pop`, `popitem` | return a copy of a nested view that `del_` is about to delete | file, store |
 | `_lock_sub_tensordicts()` | `lock_`, `unlock_`, the default `_rename_subtds` | return the sub-tensordicts to reach, without reading data | file, store, lazy store, element |
-| `_propagate_lock(lock_parents_weakrefs, *, is_compiling)` | `lock_`, and a parent's `_propagate_lock` on each sub-tensordict | lock `self` and its sub-tensordicts, and register the parents that hold the lock | `TensorDict`, sub (raises), lazy, params, the legacy lazy views, typed (locks the source where `_source_holds_lock` allows it) |
-| `_propagate_unlock()` | `unlock_`, and a parent's `_propagate_unlock` on each sub-tensordict | unlock `self` and its sub-tensordicts, and return the sub-tensordicts to check | sub, lazy, params, the legacy lazy views, typed (as `_propagate_lock`) |
+| `_propagate_lock(lock_parents_weakrefs, *, is_compiling)` | `lock_`, and a parent's `_propagate_lock` on each sub-tensordict | lock `self` and its sub-tensordicts, and register the parents that hold the lock | `TensorDict`, sub (raises), lazy, params, typed (locks the source where `_source_holds_lock` allows it) |
+| `_propagate_unlock()` | `unlock_`, and a parent's `_propagate_unlock` on each sub-tensordict | unlock `self` and its sub-tensordicts, and return the sub-tensordicts to check | sub, lazy, params, typed (as `_propagate_lock`) |
 | `_lock_parents_weakrefs` | `unlock_`, `_propagate_lock`, `_erase_cache_and_parents`, a lazy stack's `_lock_parents_weakrefs`, and the cache erasure of `TensorDictParams` | the weakrefs of the parents that hold the lock | lazy (those of its members), typed (as `_propagate_lock`) |
 | `_rename_subtds(value)` | each change of names | rename the sub-tensordicts; the default renames those of `_lock_sub_tensordicts` | `TensorDict`, sub, lazy, file, params, typed, packed |
 | `_share_memory_()` | `share_memory_` | place the leaves in shared memory and lock; the default raises | `TensorDict`, sub (raises), lazy, params, typed, packed |
@@ -270,11 +265,11 @@ to compare it with the shapes in their metadata.
 
 | class attribute | effect | set by |
 | --- | --- | --- |
-| `_lazy` | the base treats the class as a lazy view: for example, a new batch size and `masked_select(inplace=True)` raise | lazy, sub, the legacy lazy views |
+| `_lazy` | the base treats the class as a lazy view: for example, a new batch size and `masked_select(inplace=True)` raise | lazy, sub |
 | `_reads_return_copies` | the in-place methods run on copies of the leaves and write them back (see below) | file, store, lazy store, element; a property on sub, lazy and typed |
 | `_nested_reads_return_copies` | `update` and `_fill_` write the leaves of a nested tensordict back under their full keys | lazy store, element |
 | `_update_stores_copy_of_self` | `update({key: self})` writes a copy of the data instead of raising that a tensordict cannot contain itself | store, lazy store, element |
-| `_masking_on_dense_copy` | `where`, `masked_fill`, and `to` with a new device, dtype or memory format, work on a `to_tensordict()` copy | sub, file, store, lazy store, element, the legacy lazy views |
+| `_masking_on_dense_copy` | `where`, `masked_fill`, and `to` with a new device, dtype or memory format, work on a `to_tensordict()` copy | sub, file, store, lazy store, element |
 | `_masked_select_on_dense_copy` | `masked_select` masks a `to_tensordict()` copy | store, lazy store, element |
 | `_masked_select_inplace_unsupported` | `masked_select(inplace=True)` raises, as on a lazy stack | lazy store, element |
 | `_storage_holds_no_gradients` | `detach_` returns without reading | file, store, lazy store, element |
@@ -324,8 +319,8 @@ until it is replaced by a hook or added to the list with its reason.
 The implementations also reuse code in three ways:
 
 - A few class-level aliases still borrow TensorDict's code where it is
-  specific to dense storage: `_SubTensorDict._add_batch_dim`, the vmap hooks
-  of the legacy lazy views and `TensorDictParams._memmap_`. The default
+  specific to dense storage: `_SubTensorDict._add_batch_dim` and
+  `TensorDictParams._memmap_`. The default
   `_load_memmap` of `TensorDictBase` calls `TensorDict._load_memmap`, so that
   a store, a `PersistentTensorDict` or a `TensorDictParams` loads a memmap as
   a `TensorDict`.
@@ -508,7 +503,7 @@ touches these places:
    - `test/tensordict/test_methods.py`: `TestTensorDicts` runs each test on
      each tensordict type that the fixtures of `TestTensorDictsBase` in
      `test/_utils_internal.py` build (dense, nested, stacked, sub, memmap,
-     h5, params, typed, legacy views, ...).
+     h5, params, typed, ...).
    - The stores are not among these fixtures: see `test/store/test_store.py`.
    - Tensorclasses: `test/tensorclass/test_tensorclass.py`.
    - `test/compile/test_compile.py` for hot paths.

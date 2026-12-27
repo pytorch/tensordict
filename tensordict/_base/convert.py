@@ -71,7 +71,6 @@ from tensordict.utils import (
     ftdim,
     is_non_tensor,
     LinkedList,
-    set_lazy_legacy,
 )
 from torch import nn, Tensor
 from torch.nn.modules.module import _EXTRA_STATE_KEY_SUFFIX
@@ -1386,7 +1385,7 @@ class _Conversion:
                 batch_size=torch.Size([len(param_list), *param_list[0].batch_size]),
             )
         else:
-            with set_lazy_legacy(False), torch.no_grad():
+            with torch.no_grad():
                 params = torch.stack(param_list)
 
             # Make sure params are params, buffers are buffers

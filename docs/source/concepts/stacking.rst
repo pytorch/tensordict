@@ -156,10 +156,8 @@ If the stacked tensordicts have names, all of these methods keep every name.
 .. note::
 
    Only stacking is lazy. Shape operations such as ``squeeze``, ``unsqueeze``,
-   ``permute``, and ``view`` return a regular TensorDict. The legacy lazy
-   versions of these operations exist only with
-   :func:`~tensordict.set_lazy_legacy` set to ``True``. This mode is deprecated
-   and will be removed in TensorDict 0.17.
+   ``permute``, and ``view`` return a regular TensorDict. Since TensorDict
+   0.17, they have no lazy version.
 
 Different keys and batch sizes
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

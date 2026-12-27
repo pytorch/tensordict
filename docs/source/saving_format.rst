@@ -176,10 +176,13 @@ A :class:`~tensordict.LazyStackedTensorDict` is saved as a directory whose
 saved in the subdirectories ``0``, ``1``, and so on, in order.
 
 A tensordict indexed lazily (``_SubTensorDict``) is saved with its source,
-in a ``_source`` subdirectory, and the index in ``"index"``. A lazy view,
-such as the result of ``unsqueeze`` or ``permute`` on a lazy stack, is saved
-with its source in ``_source``, and the operation in ``"custom_op"``,
-``"inv_op"``, ``"custom_op_kwargs"`` and ``"inv_op_kwargs"``.
+in a ``_source`` subdirectory, and the index in ``"index"``.
+
+In TensorDict 0.16 and older, ``unsqueeze``, ``permute`` and other shape
+operations could return a lazy view. It was saved with its source in
+``_source``, and the operation in ``"custom_op"``, ``"inv_op"``,
+``"custom_op_kwargs"`` and ``"inv_op_kwargs"``. Since TensorDict 0.17,
+``load_memmap`` loads the source and applies the operation to it.
 
 Tensorclasses
 -------------

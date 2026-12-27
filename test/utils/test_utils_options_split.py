@@ -381,6 +381,62 @@ def test_lazy_legacy_env_var_is_deprecated():
     assert result.stdout.strip() == "True", result.stderr
 
 
+_REMOVED_OPTION_VALUES = [
+    ("set_lazy_legacy", "lazy_legacy", True, "use lazy_stack"),
+    ("set_capture_non_tensor_stack", "capture_non_tensor_stack", True, r"\.data"),
+    ("set_list_to_stack", "list_to_stack", False, "set_non_tensor"),
+]
+
+
+@pytest.mark.parametrize("setter,getter,removed,advice", _REMOVED_OPTION_VALUES)
+def test_option_with_one_value_left(setter, getter, removed, advice):
+    # The setters take the value that is left, and change nothing
+    import tensordict
+
+    setter, getter = getattr(tensordict, setter), getattr(tensordict, getter)
+    with pytest.raises(ValueError, match=f"TensorDict 0.17 .*{advice}"):
+        setter(removed)
+
+    @setter(not removed)
+    def decorated(x):
+        return x + 1, getter()
+
+    environ = dict(os.environ)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        setter(not removed).set()
+        assert decorated(1) == (2, not removed)
+        with setter(not removed):
+            assert getter() is (not removed)
+    assert getter() is getter(allow_none=True) is (not removed)
+    assert dict(os.environ) == environ
+
+
+@pytest.mark.parametrize(
+    "env_var,removed,left",
+    [
+        ("LAZY_LEGACY_OP", ("1", "True"), "0"),
+        ("CAPTURE_NONTENSOR_STACK", ("1", "yes"), "False"),
+        ("LIST_TO_STACK", ("0", "False"), "1"),
+        ("TD_GET_DEFAULTS_TO_NONE", ("0", "off"), "1"),
+    ],
+)
+def test_removed_option_env_values_raise(env_var, removed, left):
+    for value in (*removed, left):
+        result = subprocess.run(
+            [sys.executable, "-W", "error::FutureWarning", "-c", "import tensordict"],
+            env={**os.environ, env_var: value},
+            capture_output=True,
+            text=True,
+        )
+        if value == left:
+            assert result.returncode == 0, result.stderr
+        else:
+            assert result.returncode
+            message = result.stderr.splitlines()[-1]
+            assert message.startswith(f"ValueError: {env_var}={value}: TensorDict 0.17")
+
+
 def _import_warnings(env_var, value):
     # Imports tensordict in a subprocess with ``env_var=value`` and returns the
     # messages of the FutureWarnings that the import emits.

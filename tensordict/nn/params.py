@@ -31,7 +31,7 @@ from typing import (
 
 import torch
 from tensordict._archive import _td_method
-from tensordict._lazy import _CustomOpTensorDict, LazyStackedTensorDict
+from tensordict._lazy import LazyStackedTensorDict
 from tensordict._nestedkey import NestedKey
 from tensordict._td import _SubTensorDict, TensorDict
 from tensordict._tensorcollection import TensorCollection
@@ -112,9 +112,6 @@ def _apply_leaves(data, fn, *others):
         raise RuntimeError(
             "Using a LazyStackedTensorDict within a TensorDictParams isn't permitted."
         )
-    elif isinstance(data, _CustomOpTensorDict):
-        _apply_leaves(data._source, fn, *(other._source for other in others))
-        return data
     elif isinstance(data, _SubTensorDict):
         raise RuntimeError(
             "Using a _SubTensorDict within a TensorDictParams isn't permitted."
@@ -175,7 +172,7 @@ def _is_plain_float(value):
 def _plain_float_names(data, name=""):
     # The names of the float tensors that the constructor converts, or would
     # convert if it reached into tensorclasses as it does into nested
-    # tensordicts. The tensors that a lazy stack, a lazy view, a file or a
+    # tensordicts. The tensors that a lazy stack, a file or a
     # TypedTensorDict gives can't become parameters.
     if _is_tensorclass(type(data)):
         data = data._tensordict
@@ -1643,9 +1640,6 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         names=None,
     ): ...
 
-    @_carry_over
-    def _legacy_transpose(self, dim0, dim1): ...
-
     @_fallback
     def _transpose(self, dim0, dim1): ...
 
@@ -1667,24 +1661,11 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         dims: list[int] | None = None,
     ) -> TensorDictBase: ...
 
-    @_carry_over
-    def _legacy_permute(
-        self,
-        *dims_list: int,
-        dims: list[int] | None = None,
-    ) -> TensorDictBase: ...
-
     @_fallback
     def _squeeze(self, dim: int | None = None) -> TensorDictBase: ...
 
-    @_carry_over
-    def _legacy_squeeze(self, dim: int | None = None) -> TensorDictBase: ...
-
     @_fallback
     def _unsqueeze(self, dim: int) -> TensorDictBase: ...
-
-    @_carry_over
-    def _legacy_unsqueeze(self, dim: int) -> TensorDictBase: ...
 
     @_fallback
     def _cast_reduction(self, **kwargs): ...
@@ -1761,9 +1742,6 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
 
     @_fallback
     def _view(self, *args, **kwargs): ...
-
-    @_carry_over
-    def _legacy_view(self, *args, **kwargs): ...
 
     @_unlock_and_set
     def create_nested(self, key): ...

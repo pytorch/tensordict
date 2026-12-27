@@ -53,11 +53,7 @@ from tensordict._contextlib import LAST_OP_MAPS
 # isort: split
 from tensordict._archive import _td_method
 from tensordict._base.unsupported import _NoSelectExclude, _unsupported
-from tensordict._deprecation import (
-    deprecated,
-    deprecation_message,
-    warn_deprecated_env_var,
-)
+from tensordict._deprecation import deprecation_message
 from tensordict._indexing import (
     _entry_index,
     _expand_batch_ellipsis,
@@ -117,13 +113,11 @@ from tensordict.utils import (
     _shape,
     _SKIP_TENSORCLASS_POST_INIT,
     _split_tensordict,
-    _strtobool,
     _td_fields,
     _unravel_key_to_tuple,
     _user_stacklevel,
     _warn_unwritten_copy,
     _zip_strict,
-    capture_non_tensor_stack,
     DeviceType,
     expand_as_right,
     ftdim,
@@ -132,8 +126,6 @@ from tensordict.utils import (
     is_non_tensor,
     is_tensorclass,
     KEY_SEPARATOR,
-    list_to_stack,
-    set_capture_non_tensor_stack,
     unravel_key,
     unravel_key_list,
 )
@@ -158,9 +150,7 @@ __all__ = [
     "from_struct_array",
     "from_tuple",
     "from_zarr",
-    "get_defaults_to_none",
     "is_tensor_collection",
-    "set_get_defaults_to_none",
 ]
 
 _foreach_copy_compiled = (
@@ -291,78 +281,6 @@ _CLONE_PER_LEAF_DTYPES = frozenset(
 # graph. is_compiling() runs once per clone, and Dynamo reads it already while
 # it traces a clone, so the test adds no guard.
 _CLONE_PER_LEAF_DTYPES_TRACED = frozenset((torch.bool,))
-
-_GET_DEFAULTS_TO_NONE_REPLACEMENT = "td[key] to raise a KeyError for a missing key"
-
-if "TD_GET_DEFAULTS_TO_NONE" in os.environ:
-    _GET_DEFAULTS_TO_NONE = _strtobool(os.environ["TD_GET_DEFAULTS_TO_NONE"])
-else:
-    _GET_DEFAULTS_TO_NONE = True
-
-if not _GET_DEFAULTS_TO_NONE:
-    warn_deprecated_env_var(
-        "TD_GET_DEFAULTS_TO_NONE",
-        os.environ["TD_GET_DEFAULTS_TO_NONE"],
-        removal="0.17",
-        replacement=_GET_DEFAULTS_TO_NONE_REPLACEMENT,
-    )
-
-
-def _set_get_defaults_to_none(set_to_none: bool = True) -> None:
-    global _GET_DEFAULTS_TO_NONE
-    _GET_DEFAULTS_TO_NONE = bool(set_to_none)
-
-
-def _get_defaults_to_none() -> bool:
-    return _GET_DEFAULTS_TO_NONE
-
-
-@deprecated(
-    "set_get_defaults_to_none()",
-    removal="0.17",
-    replacement=_GET_DEFAULTS_TO_NONE_REPLACEMENT,
-)
-def set_get_defaults_to_none(set_to_none: bool = True):
-    """Sets whether :meth:`~tensordict.TensorDictBase.get` returns ``None`` or raises for a missing key.
-
-    The setting applies to every call of ``get`` and ``get_at`` that passes no
-    default. The environment variable ``TD_GET_DEFAULTS_TO_NONE`` sets its
-    initial value.
-
-    .. deprecated:: 0.15
-        Since v0.7, :meth:`~tensordict.TensorDictBase.get` returns ``None`` for a
-        missing key by default. This function, and setting ``TD_GET_DEFAULTS_TO_NONE``
-        to a false value, are deprecated and will be removed in TensorDict 0.17.
-        Use ``td[key]`` to raise a ``KeyError`` for a missing key.
-
-    Args:
-        set_to_none (bool, optional): if ``True``, ``get`` returns ``None`` for
-            a missing key when no default is passed. If ``False``, it raises a
-            ``KeyError``. Defaults to ``True``.
-    """
-    _set_get_defaults_to_none(set_to_none)
-
-
-@deprecated(
-    "get_defaults_to_none()",
-    removal="0.17",
-    replacement=_GET_DEFAULTS_TO_NONE_REPLACEMENT,
-)
-def get_defaults_to_none(set_to_none: bool = True):
-    """Returns whether :meth:`~tensordict.TensorDictBase.get` returns ``None`` for a missing key.
-
-    ``False`` means that ``get`` raises a ``KeyError`` when no default is
-    passed. See :func:`~tensordict.set_get_defaults_to_none`.
-
-    .. deprecated:: 0.15
-        Since v0.7, :meth:`~tensordict.TensorDictBase.get` returns ``None`` for a
-        missing key by default. This function is deprecated and will be removed in
-        TensorDict 0.17. Use ``td[key]`` to raise a ``KeyError`` for a missing key.
-
-    Args:
-        set_to_none (bool, optional): ignored. Defaults to ``True``.
-    """
-    return _get_defaults_to_none()
 
 
 class _RecorderState(local):
@@ -625,8 +543,8 @@ def _holds_its_tensors(td: TensorDictBase) -> bool:
     """Returns whether ``td`` reads its entries from a ``TensorDict``, which holds its tensors.
 
     ``TensorDictParams``, ``TypedTensorDict`` and tensorclasses read through the
-    container that they wrap. h5 files, stores, lazy stacks, sub-tensordicts
-    and lazy views build their entries again on each read.
+    container that they wrap. h5 files, stores, lazy stacks and
+    sub-tensordicts build their entries again on each read.
     """
     from tensordict._td import TensorDict
 
@@ -3166,8 +3084,8 @@ def _nested_nodes(td: TensorDictBase) -> Iterator[TensorCollection]:
     no use for them.
 
     This holds for an exact :class:`~tensordict.TensorDict`, whose nodes are
-    read from its dictionary. A lazy node (a lazy stack, a sub-tensordict or
-    a legacy lazy view) is yielded and not entered. Any other class keeps the
+    read from its dictionary. A lazy node (a lazy stack or a sub-tensordict)
+    is yielded and not entered. Any other class keeps the
     ``values`` walk above, which goes below lazy stacks.
     """
     if type(td) is not _TENSORDICT_TYPE:
@@ -5549,9 +5467,9 @@ def _batch_mismatch_error(
 #   decorators and default values, cannot use it. A method that uses it at
 #   run time imports it locally (ruff's TC004 flags a run-time use of the
 #   TYPE_CHECKING import).
-# - Globals that this module rebinds at run time, such as
-#   _GET_DEFAULTS_TO_NONE and _ACCEPTED_CLASSES, must be read as
-#   tensordict.base.<name>: a mixin that imports one keeps its first value.
+# - Globals that this module rebinds at run time, such as _ACCEPTED_CLASSES,
+#   must be read as tensordict.base.<name>: a mixin that imports one keeps its
+#   first value.
 # - Abstract methods, properties and methods that read a rebound global stay
 #   in the class below.
 from tensordict._base.convert import _Conversion
@@ -5774,9 +5692,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
     # place: pin_memory raises.
     _pin_memory_unsupported: bool = False
     # Set by LazyStackedTensorDict, whose leaves belong to its members, and by
-    # _SubTensorDict and the legacy lazy views (_CustomOpTensorDict), whose
-    # leaves belong to their source: reshape and repeat_interleave with
-    # inplace=True raise NotImplementedError before they change anything.
+    # _SubTensorDict, whose leaves belong to its source: reshape and
+    # repeat_interleave with inplace=True raise NotImplementedError before they
+    # change anything.
     _inplace_shape_ops_unsupported: bool = False
     # Set by LazyStackedTensorDict, whose flatten regroups its members rather
     # than flattening leaves: flatten(d, d) returns self, and for
@@ -8320,7 +8238,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         if is_non_tensor(value):
             from tensordict import NonTensorStack
 
-            if isinstance(value, NonTensorStack) and not capture_non_tensor_stack():
+            if isinstance(value, NonTensorStack):
                 return value.tolist(as_linked_list=True)
             data = getattr(value, "data", None)
             if data is None:
@@ -8671,9 +8589,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
         .. versionchanged:: 0.7
             A missing key returns ``None`` instead of raising ``KeyError``.
-            ``set_get_defaults_to_none(False)`` and ``TD_GET_DEFAULTS_TO_NONE=0``
-            restore the old behavior. They are deprecated and will be removed
-            in TensorDict 0.17.
+            Use ``td[key]`` to raise a ``KeyError``.
 
         Examples:
             >>> from tensordict import TensorDict
@@ -8719,11 +8635,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             default = kwargs.pop("default")
             if args:
                 raise TypeError("'default' arg was passed twice.")
-        elif _GET_DEFAULTS_TO_NONE:
+        else:
             default = None
             passed_default = False
-        else:
-            default = NO_DEFAULT
         try:
             result = self._get_tuple(key_tuple, default=default, **kwargs)
         except _KeyThroughLeafError:
@@ -8833,10 +8747,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 raise TypeError("only one (keyword) argument is allowed.")
         elif "default" in kwargs:
             default = kwargs.pop("default")
-        elif _GET_DEFAULTS_TO_NONE:
-            default = None
         else:
-            default = NO_DEFAULT
+            default = None
 
         return self._get_at_tuple(key_tuple, _entry_index(index), default, **kwargs)
 
@@ -10303,7 +10215,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         tensor, a lazy stack, a tensorclass, a typed tensordict or a locked
         tensordict, is replaced by a new empty tensordict, and so is every
         level of the path when the tensordict is of any other type, such as a
-        lazy view or a store.
+        store.
 
         Args:
             key (NestedKey): the key of the new tensordict.
@@ -12606,9 +12518,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         ``inplace=True``. Finding a lazy stack halfway through would leave the
         earlier leaves rewritten while ``batch_size`` is unchanged, so the
         whole tree is checked first. The check tests ``_lazy``, so it also
-        catches ``_SubTensorDict`` and the legacy lazy views
-        (``_CustomOpTensorDict``), which refuse these ops too. The calls on nested tensordicts skip the walk, which the top-level
-        call has done.
+        catches ``_SubTensorDict``, which refuses these ops too. The calls on
+        nested tensordicts skip the walk, which the top-level call has done.
 
         ``new_batch_size`` is the batch size that the op gives ``self``. When
         it differs from the batch size, a nested tensordict whose
@@ -13092,8 +13003,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     from tensordict._lazy import LazyStackedTensorDict
 
                     # We want to be able to return whichever data structure
-                    with set_capture_non_tensor_stack(False):
-                        out = LazyStackedTensorDict.maybe_dense_stack(imaplist, dim)
+                    out = LazyStackedTensorDict.maybe_dense_stack(imaplist, dim)
                 else:
                     out = torch.cat(imaplist, dim)
             return out
@@ -13265,7 +13175,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         castable = None
         if isinstance(array, (float, int, bool)):
             castable = True
-        elif isinstance(array, list) and list_to_stack():
+        elif isinstance(array, list):
             return _convert_list_to_stack(array)[0]
         elif isinstance(array, np.bool_):
             castable = True

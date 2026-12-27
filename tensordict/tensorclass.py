@@ -70,10 +70,6 @@ from tensordict._td import is_tensor_collection, NO_DEFAULT, TensorDict, TensorD
 from tensordict._td_memmap import _format_metadata, _TOP_LEVEL_SAVE
 from tensordict._tensorcollection import TensorCollection
 from tensordict._torch_func import _POINTWISE_FUNCTIONS, TD_HANDLED_FUNCTIONS
-from tensordict._utils_options import (
-    _CAPTURE_IN_THREAD,
-    _set_capture_non_tensor_stack,
-)
 from tensordict.base import (
     _current_definition,
     _is_accepted_class,
@@ -116,13 +112,11 @@ from tensordict.utils import (  # @manual=//pytorch/tensordict:_C
     _unravel_key_to_tuple,
     _user_stacklevel,
     _zip_strict,
-    capture_non_tensor_stack,
     DeviceType,
     expand_as_right,
     IndexType,
     is_tensorclass,
     LinkedList,
-    list_to_stack,
     TensorDictFuture,
 )
 from torch import multiprocessing as mp, Tensor
@@ -5778,7 +5772,7 @@ def _set(
                     if inplace or not (is_non_tensor(dest) and is_tensorclass(dest)):
                         _warn_scalar_field(cls, key, value)
             return set_tensor()
-        elif issubclass(value_type, list) and list_to_stack():
+        elif issubclass(value_type, list):
             # set() will take care of casting to non tensor
             non_tensor = False
         else:
@@ -6008,11 +6002,9 @@ def _get(self, key: NestedKey, *args, **kwargs):
         default = kwargs.pop("default")
         if args:
             raise TypeError("'default' arg was passed twice.")
-    elif _td_base._GET_DEFAULTS_TO_NONE:
+    else:
         default = None
         passed_default = False
-    else:
-        default = NO_DEFAULT
 
     try:
         if len(key) > 1:
@@ -6080,10 +6072,8 @@ def _get_at(self, key: NestedKey, *args, **kwargs):
             raise TypeError("only one (keyword) argument is allowed.")
     elif "default" in kwargs:
         default = kwargs.pop("default")
-    elif _td_base._GET_DEFAULTS_TO_NONE:
-        default = None
     else:
-        default = NO_DEFAULT
+        default = None
 
     try:
         # the other keywords go on to get, as TensorDictBase.get_at does
@@ -8291,18 +8281,17 @@ class NonTensorData(NonTensorDataBase):
         if out is not None:
             if out.batch_size != result.batch_size:
                 raise RuntimeError("out.batch_size and cat batch size must match.")
-            if isinstance(out, NonTensorData) and isinstance(result, NonTensorStack):
-                if is_compiling():
-                    with _set_capture_non_tensor_stack(True):
-                        result = cls._stack_non_tensor(values, dim=dim)
-                else:
-                    # In eager, the capture mode is on in this thread only
-                    old = _CAPTURE_IN_THREAD.value
-                    _CAPTURE_IN_THREAD.value = True
-                    try:
-                        result = cls._stack_non_tensor(values, dim=dim)
-                    finally:
-                        _CAPTURE_IN_THREAD.value = old
+            if (
+                isinstance(out, NonTensorData)
+                and isinstance(result, NonTensorStack)
+                and all(isinstance(value, cls) for value in values)
+                and result._holds_only(values[0].data, values[0])
+            ):
+                result = NonTensorData(
+                    data=values[0].data,
+                    batch_size=result.batch_size,
+                    device=result.device,
+                )
             out.update_(result)
             return out
         return result
@@ -8450,42 +8439,6 @@ class NonTensorData(NonTensorDataBase):
         list_of_non_tensor: list[NonTensorDataBase | NonTensorStack],
         dim: int = 0,
     ):
-        # checks have been performed previously, so we're sure the list is non-empty
-        first = list_of_non_tensor[0]
-
-        firstdata = NO_DEFAULT
-        return_stack = not capture_non_tensor_stack()
-        if return_stack:
-            return NonTensorStack(*list_of_non_tensor, stack_dim=dim)
-        for data in list_of_non_tensor:
-            if not isinstance(data, cls):
-                return_stack = True
-                break
-            # Hold the values and not their ids: shared memory returns a new object
-            # at each read, and one that is freed can pass its id on (#4017)
-            value = data.data
-            if firstdata is NO_DEFAULT:
-                firstdata = value
-            # id() and not `is`, which Dynamo can't decide for two reads of a tuple
-            elif (
-                id(value) != id(firstdata)
-                and not _check_equal(value, firstdata)
-                and not _same_shared_value(first, firstdata, data, value)
-            ):
-                return_stack = True
-                break
-        else:
-            return_stack = not capture_non_tensor_stack()
-        if not return_stack:
-            batch_size = list(first.batch_size)
-            batch_size.insert(dim, len(list_of_non_tensor))
-            return NonTensorData(
-                data=first.data,
-                batch_size=batch_size,
-                names=first._maybe_names(),
-                device=first.device,
-            )
-
         return NonTensorStack(*list_of_non_tensor, stack_dim=dim)
 
 
@@ -9539,8 +9492,6 @@ class NonTensorStack(LazyStackedTensorDict):
             or not tensordicts
             # e.g. a stack of MetaData, which stacks in another way
             or type(tensordicts[0]) not in (NonTensorData, NonTensorStack)
-            # equal values would stack as one NonTensorData
-            or capture_non_tensor_stack()
             or is_compiling()
         ):
             return None
@@ -9695,7 +9646,6 @@ class NonTensorStack(LazyStackedTensorDict):
                 return False
             else:
                 value = item.data
-            # as in NonTensorData._stack_non_tensor
             if (
                 id(value) != id(data)
                 and not _check_equal(value, data)
