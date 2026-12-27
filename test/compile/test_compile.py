@@ -3185,7 +3185,8 @@ class TestTD:
         assert td["n"].batch_size == (2,)
 
     def test_to_batch_size_new_device_future_warning(self, mode):
-        # eager mode warns on this call; compiled code skips the warning
+        # compiled code sets the batch size as eager code does: the nested
+        # batch size and the names are kept (#2374)
         def to_meta(td):
             return td.to("meta", batch_size=[2, 3])
 
@@ -3195,8 +3196,9 @@ class TestTD:
             batch_size=[2],
             names=["r"],
         )
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            expected = to_meta(td)
+        expected = to_meta(td)
+        assert expected["nested"].batch_size == (2, 3, 4)
+        assert expected.names == ["r", None]
         to_meta_c = torch.compile(to_meta, fullgraph=True, mode=mode)
         result = to_meta_c(td)
         assert result.batch_size == expected.batch_size
@@ -3216,6 +3218,12 @@ class TestTD:
             batch_size=[2],
         ).lock_()
         to_double_c = torch.compile(to_double, fullgraph=True, mode=mode)
+        if batch_size == [2, 3]:
+            # the nested lazy stack would need more batch dims, as with the
+            # batch-size setter
+            with pytest.raises(RuntimeError):
+                to_double_c(td)
+            return
         result = to_double_c(td)
         assert result.batch_size == torch.Size(batch_size)
         assert result.is_locked

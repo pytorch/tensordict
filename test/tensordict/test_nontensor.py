@@ -6415,12 +6415,13 @@ class TestUnbatchedTensor:
             n=TensorDict(v=UnbatchedTensor(torch.ones(7)), batch_size=[3, 2]),
             batch_size=[3, 2],
         )
-        with pytest.warns(FutureWarning, match="batch_size"):
-            out = td.to(torch.float64, batch_size=[3])
+        out = td.to(torch.float64, batch_size=[3])
         for key in ("u", ("n", "v")):
             assert isinstance(out.get(key), UnbatchedTensor)
             assert out.get(key).dtype == torch.float64
-            assert out.get(key).batch_size == (3,)
+        assert out.get("u").batch_size == (3,)
+        # Since 0.17, "n" keeps its batch size, which its leaf takes
+        assert out.get(("n", "v")).batch_size == out.get("n").batch_size
         out = td.to(torch.float64, batch_size=[3, 2])
         assert out.get("u").dtype == torch.float64
 
