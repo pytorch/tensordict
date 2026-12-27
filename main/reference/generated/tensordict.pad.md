@@ -26,13 +26,17 @@ identity and keys, its leaves are replaced one by one with padded
 tensors, and the call returns it. A lazy stack pads each of its
 tensordicts in place and grows along the stack dimension with new
 tensordicts filled with `value`. A negative side along its
-stack dimension drops its tensordicts on that side, when the pad
-changes no other dimension, the stack is not locked, the crop
-takes no more tensordicts than the stack has and leaves at least
-one, and `safe` is `True`. A tensordict that the lazy stack
-passed to `pad` holds at several places is padded once, when
-`safe` is `True`, no side along the stack dimension is
-negative, every tensordict in the stack is exactly a
+stack dimension drops its tensordicts on that side, unpadded,
+when the stack is not locked, the crop takes no more tensordicts
+than the stack has and leaves at least one, and `safe` is
+`True`. When the pad also changes another dimension, the crop
+also needs a call that is not compiled, one of the stack's own
+tensordicts to stay, and every tensordict in the stack to be
+exactly a [`TensorDict`](tensordict.TensorDict.html#tensordict.TensorDict) that holds only
+tensors. A tensordict that the lazy stack passed to `pad` holds
+at several places is padded once, when `safe` is `True`, no
+side along the stack dimension is negative or the stack is
+cropped, every tensordict in the stack is exactly a
 [`TensorDict`](tensordict.TensorDict.html#tensordict.TensorDict) that holds only tensors,
 `NonTensorData`, and unbatched entries, and the call is not
 compiled. See [In-place operations](../../concepts/operations.html#inplace-conventions). Defaults to `False`.
