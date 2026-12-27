@@ -6,7 +6,9 @@ Returns a shallow copy of the tensordict with some entries replaced.
 
 The copy is made with [`copy()`](tensordict.TensorDictBase.copy.html#tensordict.TensorDictBase.copy), and the new entries are written
 into it with [`update()`](tensordict.TensorDictBase.update.html#tensordict.TensorDictBase.update): nested tensordicts are merged, and the
-tensordict does not change. With no entry to write, `replace`
+tensordict does not change. A [`Packed`](tensordict.Packed.html#tensordict.Packed) value replaces
+the entry at its key instead, whatever its counts; one inside a nested
+tensordict or dict is merged. With no entry to write, `replace`
 returns `self`.
 
 When both a positional argument and `**kwargs` are given, the

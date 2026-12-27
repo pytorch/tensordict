@@ -4,6 +4,9 @@ TensorDictBase.pack(*dim: [int](https://docs.python.org/3/builtins/functions.htm
 
 Packs all the leaves of a tensordict into one tensor of features.
 
+This joins the fields of each element. To join the rows of samples with
+different numbers of rows, see [`Packed`](tensordict.Packed.html#tensordict.Packed).
+
 Each leaf is flattened after the batch dimensions, and the leaves are
 concatenated in the order of `keys(True, True, sort=True)`, so the
 columns depend on the set of keys only. Leaves can have different

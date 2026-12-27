@@ -79,7 +79,7 @@
 
 <meta name="llm:navigation-file" content="https://docs.pytorch.org/tensordict/stable/llms.txt">
 <meta name="llm:sitemap" content="https://docs.pytorch.org/tensordict/stable/sitemap.xml">
-<meta name="llm:version" content="main (0.15.0.dev7754+g49927b697.d20261227)">
+<meta name="llm:version" content="main (0.15.0.dev7763+ge353823c2.d20261227)">
 <meta name="llm:project" content="tensordict">
 <meta name="llm:page-type" content="api">
 <link rel="alternate" type="text/plain" href="https://docs.pytorch.org/tensordict/stable/llms.txt" title="LLM Navigation Guide">
@@ -185,7 +185,7 @@
   fbq('track', 'PageView');
 </script>
 <script>
-  document.documentElement.setAttribute('data-version', 'main (0.15.0.dev7754+g49927b697.d20261227)');
+  document.documentElement.setAttribute('data-version', 'main (0.15.0.dev7763+ge353823c2.d20261227)');
 </script>
 <noscript>
   <img height="1" width="1" src="https://www.facebook.com/tr?id=243028289693773&ev=PageView&noscript=1" />
@@ -839,6 +839,12 @@ document.write(`
                 </a>
               </li>
             
+              <li class=" ">
+                <a class="nav-link dropdown-item nav-internal" href="../../tutorials/packed_crystals.html">
+                  Training on crystals of different sizes
+                </a>
+              </li>
+            
           </ul>
         
       </li>
@@ -1396,6 +1402,12 @@ document.write(`
                 </a>
               </li>
             
+              <li class=" ">
+                <a class="nav-link dropdown-item nav-internal" href="../../tutorials/packed_crystals.html">
+                  Training on crystals of different sizes
+                </a>
+              </li>
+            
           </ul>
         
       </li>
@@ -1622,6 +1634,7 @@ document.write(`
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Tutorials: scientific computing</span></p>
 <ul class="nav bd-sidenav">
 <li class="toctree-l1"><a class="reference internal" href="../../tutorials/tensorclass_particles.html">Simulating particles with a tensorclass</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../tutorials/packed_crystals.html">Training on crystals of different sizes</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">API reference</span></p>
 <ul class="current nav bd-sidenav">
@@ -1804,6 +1817,9 @@ listed by task in <a class="reference internal" href="../td.html#api-tensordict-
 </div><div class="sphx-glr-thumbcontainer" tooltip="The parameters of a Module form a tree of named tensors, which a TensorDict holds with the same structure. With the parameters in a tensordict, one call replaces all the parameters of a module, stacks the parameters of several models, or passes them to torch.func. This tutorial is for readers who train ensembles of models, or who swap the parameters of a model at run time."><img alt="" src="../../_images/sphx_glr_functional_thumb.png" />
 <p><a class="reference internal" href="../../tutorials/functional.html"><span class="doc">Functional calls and ensembles with TensorDict</span></a></p>
   <div class="sphx-glr-thumbnail-title">Functional calls and ensembles with TensorDict</div>
+</div><div class="sphx-glr-thumbcontainer" tooltip="Each crystal, molecule, mesh, or graph of a dataset has its own number of atoms, nodes, or edges, so torch.stack cannot make a batch of them. A Packed entry can: it stores the atoms of all the crystals one after the other, without padding, and the batch still has one element per crystal. This tutorial trains a small graph neural network on such batches. It is for readers who write models of atomistic systems, meshes, or graphs in PyTorch."><img alt="" src="../../_images/sphx_glr_packed_crystals_thumb.png" />
+<p><a class="reference internal" href="../../tutorials/packed_crystals.html"><span class="doc">Training on crystals of different sizes</span></a></p>
+  <div class="sphx-glr-thumbnail-title">Training on crystals of different sizes</div>
 </div><div class="sphx-glr-thumbcontainer" tooltip="Author: Vincent Moens"><img alt="" src="../../_images/sphx_glr_serialization_speed_thumb.png" />
 <p><a class="reference internal" href="../../tutorials/serialization_speed.html"><span class="doc">Benchmarking TensorDict serialization speed</span></a></p>
   <div class="sphx-glr-thumbnail-title">Benchmarking TensorDict serialization speed</div>
@@ -2189,7 +2205,7 @@ listed by task in <a class="reference internal" href="../td.html#api-tensordict-
        "headline": "TensorDictBase",
        "description": "A dict[str, torch.Tensor] that behaves like one tensor. - TensorDictBase",
        "url": "/reference/generated/tensordict.TensorDictBase.html",
-       "articleBody": "TensorDictBase# The methods of TensorDictBase are shared by every tensordict class and by tensorclasses. They are listed by task in Methods by task, with one page for each method. class tensordict.TensorDictBase(*args, **kwargs)# The abstract base class of every tensordict. TensorDict, LazyStackedTensorDict, PersistentTensorDict and the other tensordict classes subclass it, and tensorclasses have the same methods. You do not create a TensorDictBase: use it in type hints and in isinstance checks. A tensorclass is not an instance of it: use is_tensor_collection() to accept both. The methods are listed by task in Methods by task. Examples \u003e\u003e\u003e import torch \u003e\u003e\u003e from tensordict import TensorDict, TensorDictBase, lazy_stack \u003e\u003e\u003e td = TensorDict(a=torch.zeros(3), batch_size=[3]) \u003e\u003e\u003e isinstance(td, TensorDictBase), isinstance(lazy_stack([td, td]), TensorDictBase) (True, True) Tutorials that use TensorDictBase# Using TensorDict for datasets Using TensorDict for datasets Functional calls and ensembles with TensorDict Functional calls and ensembles with TensorDict Benchmarking TensorDict serialization speed Benchmarking TensorDict serialization speed Building tensordicts from streams Building tensordicts from streams Getting, setting, and nesting keys Getting, setting, and nesting keys Devices and memory-mapped tensors Devices and memory-mapped tensors Building models with TensorDictModule Building models with TensorDictModule Filling a TensorDict row by row Filling a TensorDict row by row Changing the shape of a TensorDict Changing the shape of a TensorDict Slicing, indexing, and masking Slicing, indexing, and masking Storing TensorDicts in zarr Storing TensorDicts in zarr",
+       "articleBody": "TensorDictBase# The methods of TensorDictBase are shared by every tensordict class and by tensorclasses. They are listed by task in Methods by task, with one page for each method. class tensordict.TensorDictBase(*args, **kwargs)# The abstract base class of every tensordict. TensorDict, LazyStackedTensorDict, PersistentTensorDict and the other tensordict classes subclass it, and tensorclasses have the same methods. You do not create a TensorDictBase: use it in type hints and in isinstance checks. A tensorclass is not an instance of it: use is_tensor_collection() to accept both. The methods are listed by task in Methods by task. Examples \u003e\u003e\u003e import torch \u003e\u003e\u003e from tensordict import TensorDict, TensorDictBase, lazy_stack \u003e\u003e\u003e td = TensorDict(a=torch.zeros(3), batch_size=[3]) \u003e\u003e\u003e isinstance(td, TensorDictBase), isinstance(lazy_stack([td, td]), TensorDictBase) (True, True) Tutorials that use TensorDictBase# Using TensorDict for datasets Using TensorDict for datasets Functional calls and ensembles with TensorDict Functional calls and ensembles with TensorDict Training on crystals of different sizes Training on crystals of different sizes Benchmarking TensorDict serialization speed Benchmarking TensorDict serialization speed Building tensordicts from streams Building tensordicts from streams Getting, setting, and nesting keys Getting, setting, and nesting keys Devices and memory-mapped tensors Devices and memory-mapped tensors Building models with TensorDictModule Building models with TensorDictModule Filling a TensorDict row by row Filling a TensorDict row by row Changing the shape of a TensorDict Changing the shape of a TensorDict Slicing, indexing, and masking Slicing, indexing, and masking Storing TensorDicts in zarr Storing TensorDicts in zarr",
        "author": {
          "@type": "Organization",
          "name": "PyTorch Contributors",

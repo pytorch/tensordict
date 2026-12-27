@@ -45,6 +45,7 @@ reshaping, and stacking apply to these dimensions.
 | [`TensorDict`](reference/generated/tensordict.TensorDict.html#tensordict.TensorDict) | Tensors that share their batch dimensions, under string keys or nested keys that you add and remove at any time. The data is in memory, on any device. | Each entry must start with the batch dimensions. Any other value raises `RuntimeError: batch dimension mismatch`. |
 | [`TensorClass`](reference/generated/tensordict.TensorClass.html#tensordict.TensorClass) | A fixed set of fields that you declare like a dataclass, with attribute access, your own methods, and plain Python values for fields that are not tensors. | It is not a [`TensorDictBase`](reference/generated/tensordict.TensorDictBase.html#tensordict.TensorDictBase) or a `Mapping`: `tc["key"]` and `**tc` raise `ValueError`, and a function that tests `isinstance(x, TensorDictBase)` rejects it. |
 | [`LazyStackedTensorDict`](reference/generated/tensordict.LazyStackedTensorDict.html#tensordict.LazyStackedTensorDict) | A stack of tensordicts whose entries have different shapes, for example sequences of different lengths. [`lazy_stack()`](reference/generated/tensordict.lazy_stack.html#tensordict.lazy_stack) makes one. It keeps the stacked tensordicts, so a write to the stack changes them. | Each read of an entry stacks it into a new tensor. An entry with different shapes raises `RuntimeError` unless you ask for a padded tensor, a nested tensor, or a list (`get(key, as_padded_tensor=True)`). `keys()` lists only the keys that all the stacked tensordicts have. |
+| [`Packed`](reference/generated/tensordict.Packed.html#tensordict.Packed) | An entry with a different number of rows for each element of the batch, such as atoms, mesh nodes, or the steps of time series. The rows of all the elements are together, without padding, so you compute on them in one call. | Experimental: its API can change in a minor release without a deprecation cycle. All the elements have the same keys. You reach the fields through `rows`. |
 | [`PersistentTensorDict`](reference/generated/tensordict.PersistentTensorDict.html#tensordict.PersistentTensorDict) | Data in an HDF5 or Zarr file, read on demand. The file can be larger than the memory. | Each read loads a new tensor from the file, so an in-place operation on that tensor does not change the file. The in-place methods of the tensordict, such as `add_()` and `update_()`, write to the file when it is open for writing (`mode="r+"`); `from_h5()` and `from_zarr()` open it read-only by default. Needs `h5py` or `zarr`. |
 | [`TensorDictStore`](reference/generated/tensordict.store.TensorDictStore.html#tensordict.store.TensorDictStore) | Data on a Redis, Dragonfly, or KeyDB server, which several processes or machines can read and write. | Needs a running server and the `redis` package. Each read goes over the network. The data stays on the server until you call `clear_redis()`. |
 | [`TypedTensorDict`](reference/generated/tensordict.TypedTensorDict.html#tensordict.TypedTensorDict) | Declared fields on a class that is a `TensorDictBase`, with `**state` unpacking and the full tensordict API. | Experimental: its API can change in a minor release without a deprecation cycle (see [TypedTensorDict](typed_tensordict.html#typed-tensordict-guide)). Attribute access returns a string field as a [`NonTensorData`](reference/generated/tensordict.NonTensorData.html#tensordict.NonTensorData) wrapper. No custom `__init__` and no `__post_init__`. |
@@ -67,10 +68,10 @@ a [`TypedTensorDict`](reference/generated/tensordict.TypedTensorDict.html#tensor
 - If you stack items of different shapes, use
 [`lazy_stack()`](reference/generated/tensordict.lazy_stack.html#tensordict.lazy_stack), which returns a
 [`LazyStackedTensorDict`](reference/generated/tensordict.LazyStackedTensorDict.html#tensordict.LazyStackedTensorDict). See [Stacking and variable-size data](concepts/stacking.html#stacking).
-- If you compute on samples of different sizes, such as molecules, meshes, or
-graphs, pack them into one [`TensorClass`](reference/generated/tensordict.TensorClass.html#tensordict.TensorClass), with a field
-that says which sample each item belongs to ([Compute on molecules, meshes, or graphs of different sizes](cookbook.html#cookbook-packed-samples)).
-[Batch samples of different sizes without padding](variable_size_batches.html#variable-size-batches) shows the other layouts.
+- If you compute on samples of different sizes, such as molecules, meshes,
+graphs, or time series, put what varies in size in a
+[`Packed`](reference/generated/tensordict.Packed.html#tensordict.Packed) entry. [Batch samples of different sizes without padding](variable_size_batches.html#variable-size-batches) shows it and
+the other layouts.
 - If your dataset is larger than the memory and is on a local disk, save a
 `TensorDict` with [`memmap_()`](reference/generated/tensordict.TensorDictBase.memmap_.html#tensordict.TensorDictBase.memmap_) and load it with
 [`load_memmap()`](reference/generated/tensordict.TensorDictBase.load_memmap.html#tensordict.TensorDictBase.load_memmap). Its entries are then
@@ -943,10 +944,14 @@ TensorDictBase
 ├── TypedTensorDict (typed fields, wraps any TensorDictBase)
 ├── PersistentTensorDict (HDF5 or zarr file)
 ├── TensorDictStore (Redis, Dragonfly or KeyDB server)
-└── LazyStackedTensorDict (lazy stack of tensordicts)
+├── LazyStackedTensorDict (lazy stack of tensordicts)
+└── Packed (an entry with a different number of rows for each element)
 
 TensorClass (typed fields, has a TensorDictBase)
 ```
+
+A `Packed` is an entry of one of the others, and not a storage for them (see
+[Packed entries](variable_size_batches.html#packed-entries)).
 
 A `TypedTensorDict` is a [`TensorDictBase`](reference/generated/tensordict.TensorDictBase.html#tensordict.TensorDictBase). A
 `TensorClass` is not: it keeps its fields in a tensordict that it holds.
@@ -987,7 +992,8 @@ field is a tensordict, `from_tensordict` builds a `Pose` from that entry,
 recursively. The `Pose` goes into a shallow copy of the input. The leaves
 are shared, but the input keeps its tensordict entry, and it does not see the
 entries set later on the tensorclass. An entry with keys that `Pose` does
-not declare stays a tensordict. On the other backends, `from_tensordict`
+not declare stays a tensordict. The rows of a field `a: Packed[Pose]`
+become a `Pose` in the same way. On the other backends, `from_tensordict`
 wraps the input as it is, and the nested entry stays a tensordict, so that
 the wrapper writes nothing to their storage.
 
@@ -3788,7 +3794,7 @@ raises a `KeyError` if the keys differ:
 >>> torch.stack([a, c])
 Traceback (most recent call last):
 ...
-RuntimeError: The shapes of the tensors to stack is incompatible: torch.Size([2, 2]) vs torch.Size([2, 3]) for key pos. To stack samples of different sizes, use lazy_stack, or pad them with pad_sequence.
+RuntimeError: The shapes of the tensors to stack is incompatible: torch.Size([2, 2]) vs torch.Size([2, 3]) for key pos. To stack samples of different sizes, use lazy_stack, or pad them with pad_sequence. To compute on all of them at once, wrap what differs in size in tensordict.Packed.
 >>> torch.stack([a, TensorDict({"vel": torch.zeros(2, 3)}, batch_size=[2])])
 Traceback (most recent call last):
 ...
@@ -4011,9 +4017,9 @@ different lengths, graphs with different numbers of nodes, strings. A dense
 TensorDict cannot hold it, because each entry is one tensor.
 
 A lazy stack keeps the samples apart, so a computation on it runs once per
-sample. To compute on all the samples in one call, pack them
-([Compute on molecules, meshes, or graphs of different sizes](../cookbook.html#cookbook-packed-samples)). [Batch samples of different sizes without padding](../variable_size_batches.html#variable-size-batches) compares the
-packed layout with nested tensors and padding.
+sample. To compute on all the samples in one call, put what varies in size in
+a [`Packed`](../reference/generated/tensordict.Packed.html#tensordict.Packed) entry. [Batch samples of different sizes without padding](../variable_size_batches.html#variable-size-batches) shows how,
+and compares it with nested tensors and padding.
 
 ### Lazy stacks
 
@@ -4157,6 +4163,9 @@ A list of strings, one for each element of the batch, becomes a
 
 ### Choose an option
 
+- To compute on all the elements in one call, or to save many of them, put what
+varies in size in a [`Packed`](../reference/generated/tensordict.Packed.html#tensordict.Packed) entry: atoms, mesh nodes,
+tokens, or the steps of time series.
 - To keep each element as it is, and to write into the elements, use a lazy
 stack.
 - To give a model one tensor with a mask, use `pad_sequence`, or
@@ -4284,9 +4293,8 @@ Variable-length attention kernels, such as FlashAttention's
 `torch.nn.attention.varlen.varlen_attn`, take a batch without padding: the
 tokens of all the sequences one after the other in one dimension, the offsets
 where each sequence starts (`cu_seqlens`, which ends with the total number
-of tokens), and the longest length. Point clouds and graphs use the same
-packed layout, for example the `ptr` and `batch` tensors of PyG:
-Compute on molecules, meshes, or graphs of different sizes shows how to compute on them.
+of tokens), and the longest length. A [`Packed`](reference/generated/tensordict.Packed.html#tensordict.Packed) entry holds
+the same layout and its offsets ([Packed entries](variable_size_batches.html#packed-entries)).
 
 ### From a list of samples
 
@@ -4438,88 +4446,54 @@ heuristic (the largest differencing method).
 
 ## Compute on molecules, meshes, or graphs of different sizes
 
-A computation on a lazy stack runs once per sample. To run it once for the
-whole batch, pack the samples: one [`TensorClass`](reference/generated/tensordict.TensorClass.html#tensordict.TensorClass) holds the
-atoms of all the molecules, one molecule after the other, with a field that
-says which molecule each atom belongs to. The same layout holds the nodes of
-meshes and graphs, and it is the one that PyG uses for a batch
-([Batch samples of different sizes without padding](variable_size_batches.html#variable-size-batches) compares it with nested tensors, lazy stacks,
-and padding):
+Put what varies in size in [`Packed`](reference/generated/tensordict.Packed.html#tensordict.Packed) fields, to compute on
+all the samples in one call ([Packed entries](variable_size_batches.html#packed-entries) explains them). Bonds, like
+the edges of a graph or the faces of a mesh, hold atom numbers that start at 0
+in each molecule. `global_index` turns them into rows of `atoms`. Without
+it, or with numbers that start at 1, you get wrong atoms and no error:
 
 ```
->>> from tensordict import TensorClass
+>>> from tensordict import Packed, TensorClass
 >>> class Atoms(TensorClass):
 ... pos: torch.Tensor # [atoms, 3]
-... mass: torch.Tensor # [atoms]
-... molecule: torch.Tensor # [atoms], the index of the atom's molecule
->>> def pack(samples):
-... packed = torch.cat(samples)
-... sizes = torch.tensor([len(s) for s in samples], device=packed.molecule.device)
-... packed.molecule = torch.repeat_interleave(sizes)
-... return packed, sizes
->>> molecules = [
-... Atoms(torch.rand(n, 3), torch.ones(n), torch.zeros(n, dtype=torch.long), batch_size=[n])
-... for n in (3, 5, 2)
-... ]
->>> atoms, n_atoms = pack(molecules)
->>> atoms.batch_size, atoms.molecule
-(torch.Size([10]), tensor([0, 0, 0, 1, 1, 1, 1, 1, 2, 2]))
-```
-
-`index_add` sums over the atoms of each molecule, and `index_select` gives
-a result of each molecule back to its atoms. Both have a backward pass:
-
-```
->>> def center_of_mass(atoms, n_molecules):
-... mass = atoms.mass.new_zeros(n_molecules).index_add(0, atoms.molecule, atoms.mass)
-... moment = atoms.pos.new_zeros(n_molecules, 3)
-... moment = moment.index_add(0, atoms.molecule, atoms.pos * atoms.mass.unsqueeze(-1))
-... return moment / mass.unsqueeze(-1)
->>> center = center_of_mass(atoms, len(molecules))
->>> center.shape
-torch.Size([3, 3])
->>> atoms.pos = atoms.pos - center.index_select(0, atoms.molecule)
-```
-
-Keep what a molecule has once, such as its energy or its box, in a second
-tensorclass with one row per molecule. A mask over the molecules then also
-selects their atoms. Number the molecules that are left again:
-
-```
->>> class Molecules(TensorClass):
-... energy: torch.Tensor # [molecules]
->>> systems = Molecules(energy=torch.tensor([-1.0, 2.0, -3.0]), batch_size=[3])
->>> keep = systems.energy < 0
->>> low, low_atoms = systems[keep], atoms[keep[atoms.molecule]]
->>> low_atoms.molecule = (keep.cumsum(0) - 1)[low_atoms.molecule]
->>> low.batch_size, low_atoms.molecule, n_atoms[keep]
-(torch.Size([2]), tensor([0, 0, 0, 1, 1]), tensor([3, 2]))
-```
-
-Bonds, edges, and mesh elements hold the numbers of their nodes, which start
-at zero in each sample. Pack them in the same way, and add the number of the
-first node of their sample:
-
-```
 >>> class Bonds(TensorClass):
-... ends: torch.Tensor # [bonds, 2], the two atoms
-... molecule: torch.Tensor # [bonds]
->>> ends = [torch.tensor([[0, 1], [1, 2]]), torch.tensor([[3, 4]]), torch.tensor([[0, 1]])]
->>> bonds, _ = pack(
-... [Bonds(e, torch.zeros(len(e), dtype=torch.long), batch_size=[len(e)]) for e in ends]
-... )
->>> first = n_atoms.cumsum(0) - n_atoms
->>> bonds.ends = bonds.ends + first[bonds.molecule].unsqueeze(-1)
->>> bonds.ends.tolist()
-[[0, 1], [1, 2], [6, 7], [8, 9]]
->>> vector = atoms.pos[bonds.ends[:, 0]] - atoms.pos[bonds.ends[:, 1]]
+... ends: torch.Tensor # [bonds, 2], two atom numbers
+>>> class Molecule(TensorClass):
+... atoms: Packed[Atoms]
+... bonds: Packed[Bonds]
+>>> def chain(n):
+... atoms = Atoms(torch.rand(n, 3), batch_size=[n])
+... ends = torch.stack([torch.arange(n - 1), torch.arange(1, n)], -1)
+... return Molecule(Packed(atoms), Packed(Bonds(ends, batch_size=[n - 1])), batch_size=[])
+>>> batch = torch.stack([chain(3), chain(5), chain(2)])
+>>> ends = batch.atoms.global_index(batch.bonds.rows.ends, batch.bonds)
+>>> ends.tolist()
+[[0, 1], [1, 2], [3, 4], [4, 5], [5, 6], [6, 7], [8, 9]]
+>>> start, end = batch.atoms.rows.pos[ends].unbind(1)
+>>> length = batch.bonds.segment_reduce((end - start).norm(dim=-1), "mean") # NaN without bonds
 ```
 
-`split` gives back the separate molecules:
+[Training on crystals of different sizes](tutorials/packed_crystals.html) trains a graph network on such batches.
+
+The rows of a packed entry can hold another one. A protein has residues, and
+each residue has atoms. Reduce from atoms to residues, then to proteins:
 
 ```
->>> [m.batch_size for m in atoms.split(n_atoms.tolist())]
-[torch.Size([3]), torch.Size([5]), torch.Size([2])]
+>>> class Residues(TensorClass):
+... atoms: Packed[Atoms]
+>>> class Protein(TensorClass):
+... residues: Packed[Residues]
+>>> def protein(*counts): # the number of atoms of each residue
+... atoms = Atoms(torch.rand(sum(counts), 3), batch_size=[sum(counts)])
+... residues = Residues(Packed(atoms, counts=counts), batch_size=[len(counts)])
+... return Protein(Packed(residues), batch_size=[])
+>>> residues = torch.stack([protein(4, 6), protein(5, 1, 2)]).residues
+>>> atoms = residues.rows.atoms
+>>> residues.counts, atoms.counts
+(tensor([2, 3]), tensor([4, 6, 5, 1, 2]))
+>>> center = atoms.segment_reduce(atoms.rows.pos, "mean") # one per residue
+>>> residues.segment_reduce(center, "mean").shape # the mean over residues, not over atoms
+torch.Size([2, 3])
 ```
 
 ## Load a memory-mapped dataset with a DataLoader
@@ -4925,6 +4899,10 @@ The default `collate_fn` gives the same batches, so you need to pass
 >>> type(next(iter(DataLoader(clouds, batch_size=4)))).__name__
 'LazyStackedTensorDict'
 ```
+
+To compute on the points of all the clouds in one call, put them in a
+[`Packed`](reference/generated/tensordict.Packed.html#tensordict.Packed) entry. The default `collate_fn` then puts them one
+cloud after the other, without padding (see [Packed entries](variable_size_batches.html#packed-entries)).
 
 To pad some entries instead, each with its own value, or to stack them as
 jagged nested tensors, pass the keyword arguments of
@@ -6402,8 +6380,11 @@ torch.Size([5])
 torch.Size([2, 5])
 ```
 
-[Stacking and variable-size data](concepts/stacking.html#stacking) explains lazy stacks and the other ways to store data of
-different sizes.
+An operation on a lazy stack runs once per sample. To compute on many
+molecules, meshes, or time series of different sizes in one call, use a
+[`Packed`](reference/generated/tensordict.Packed.html#tensordict.Packed) entry. [Stacking and variable-size data](concepts/stacking.html#stacking) explains lazy stacks, and
+[Batch samples of different sizes without padding](variable_size_batches.html#variable-size-batches) compares the ways to batch data of different
+sizes.
 
 ## Non-tensor data
 
@@ -10584,7 +10565,8 @@ Wraps a tensordict in a new instance of the tensorclass, without copying the lea
 
 If `tensordict` is a [`TensorDict`](tensordict.TensorDict.html#tensordict.TensorDict), the entries of the fields
 annotated with a tensorclass (or `Optional` of one) that are tensordicts become
-instances of that tensorclass, recursively. They are set in a shallow copy of
+instances of that tensorclass, recursively, and so do the rows of a field annotated
+`Packed[T]` (see [`Packed`](tensordict.Packed.html#tensordict.Packed)). They are set in a shallow copy of
 `tensordict`, which keeps its own entries. An entry with keys that the annotated
 class does not declare stays a tensordict. Other backends are wrapped as they are:
 setting a tensorclass in them would write to their storage (e.g. an H5 file).
@@ -10939,7 +10921,8 @@ Wraps a tensordict in a new instance of the tensorclass, without copying the lea
 
 If `tensordict` is a [`TensorDict`](tensordict.TensorDict.html#tensordict.TensorDict), the entries of the fields
 annotated with a tensorclass (or `Optional` of one) that are tensordicts become
-instances of that tensorclass, recursively. They are set in a shallow copy of
+instances of that tensorclass, recursively, and so do the rows of a field annotated
+`Packed[T]` (see [`Packed`](tensordict.Packed.html#tensordict.Packed)). They are set in a shallow copy of
 `tensordict`, which keeps its own entries. An entry with keys that the annotated
 class does not declare stays a tensordict. Other backends are wrapped as they are:
 setting a tensorclass in them would write to their storage (e.g. an H5 file).
@@ -11117,7 +11100,8 @@ Wraps a tensordict in a new instance of the tensorclass, without copying the lea
 
 If `tensordict` is a [`TensorDict`](tensordict.TensorDict.html#tensordict.TensorDict), the entries of the fields
 annotated with a tensorclass (or `Optional` of one) that are tensordicts become
-instances of that tensorclass, recursively. They are set in a shallow copy of
+instances of that tensorclass, recursively, and so do the rows of a field annotated
+`Packed[T]` (see [`Packed`](tensordict.Packed.html#tensordict.Packed)). They are set in a shallow copy of
 `tensordict`, which keeps its own entries. An entry with keys that the annotated
 class does not declare stays a tensordict. Other backends are wrapped as they are:
 setting a tensorclass in them would write to their storage (e.g. an H5 file).
@@ -11463,6 +11447,288 @@ True
 
 ---
 
+# Packed
+
+`Packed` has the methods of [`TensorDictBase`](tensordict.TensorDictBase.html#tensordict.TensorDictBase),
+listed by task in [Methods by task](../td.html#api-tensordict-methods). This page lists only the
+methods that `Packed` adds, and the overrides that have their own
+documentation.
+
+*class*tensordict.Packed(*rows: T*, ***, *counts: [Tensor](https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor) | [Sequence](https://docs.python.org/3/library/collections.abc.html#collections.abc.Sequence) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*)
+
+Bases: `_NoVmap`, [`TensorDictBase`](tensordict.TensorDictBase.html#tensordict.TensorDictBase), [`Generic`](https://docs.python.org/3/library/typing.html#typing.Generic)[`T`]
+
+An entry with a different number of rows for each sample of the batch, stored without padding.
+
+Warning
+
+`Packed` is experimental: its API can change in a minor release
+without a deprecation cycle.
+
+Use it for the atoms of crystals, the nodes and faces of meshes, the steps
+of time series, or the tokens of sequences. `Packed(atoms)` marks the
+atoms of one sample as rows. [`torch.stack()`](https://docs.pytorch.org/docs/stable/generated/torch.stack.html#torch.stack) then puts the atoms of all
+the samples one after the other, and the batch knows which atoms belong to
+which sample. The batch size of the entry is that of the batch, so that
+indexing, [`torch.cat()`](https://docs.pytorch.org/docs/stable/generated/torch.cat.html#torch.cat), `split`, `to` and `save` work on the
+batch as for any other entry, with one operation per field and no loop over
+the samples.
+
+The rows are an ordinary tensordict or tensorclass, `rows`, so a model
+computes on plain tensors. They can hold `Packed` entries themselves, but
+no lazy stack. A field is `batch.atoms.rows.pos` in a tensorclass, and
+`td["atoms", "rows", "pos"]` in a TensorDict. Arithmetic on the batch acts
+on every field of the rows, atom numbers included, and `apply` calls its
+function on the rows of all the samples at once. Reductions such as
+`sum(0)` raise: use `segment_reduce()`. So do the operations that
+would lose the counts, such as `to_dict`, `to_h5` and `vmap`.
+
+Two operands must have the same number of rows in each sample, and so must
+a value and the samples that it is written to. Otherwise the operation
+raises. Code under [`torch.compile()`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile) raises too, when it runs. On a GPU,
+this is an assertion on the device: as after an index out of range, the
+process cannot use CUDA afterwards.
+
+Selecting samples that follow one another gives views of the rows, as an
+int, a slice with step 1, or `split`, `chunk` and `unbind` along the
+first dimension do. So does `reshape`. Every other selection, and the
+operations that move samples, copy the rows. An in-place operation on such
+a copy does not reach the rows of the batch, although it changes the tensors
+that torch gives a view of, as in `batch[::2].zero_()` or
+`batch[:, 0].zero_()`. To write, use `batch[::2] = 0`. For a separate
+copy, use `clone()`.
+
+In compiled code, an index, `split`, `chunk` and `unbind` can copy the
+rows too, so a write into `batch[i]` may not reach the batch: write
+`batch[i] = value`. They also break the graph, as a boolean mask does for
+any tensor, unless you compile with `fullgraph=True`.
+
+To change the counts, make a new batch with `batch.replace(atoms=Packed(rows, counts=counts))`,
+or assign the entry: `batch.atoms = ...` in a tensorclass, `td["atoms"] = ...`
+in a TensorDict. `update` merges the fields of an entry with equal counts.
+
+Parameters:
+
+**rows** ([*TensorDict*](tensordict.TensorDict.html#tensordict.TensorDict)*or*[*TensorClass*](tensordict.TensorClass.html#tensordict.TensorClass)) - the rows, of one sample or of a whole
+batch. The first batch dimension runs over the rows.
+
+Keyword Arguments:
+
+**counts** (*Tensor**or**nested sequence**of*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the number of rows
+of each sample. Its shape is the batch size of the entry. Defaults
+to `None`: the rows belong to one sample, of batch size `[]`.
+
+Raises:
+
+- [**TypeError**](https://docs.python.org/3/builtins/exceptions.html#TypeError) - if `rows` is not a tensordict or a tensorclass, or if the
+ counts are not integers.
+- [**ValueError**](https://docs.python.org/3/builtins/exceptions.html#ValueError) - if `rows` has no batch dimension, or if the counts are
+ negative or do not add up to the number of rows.
+- [**NotImplementedError**](https://docs.python.org/3/builtins/exceptions.html#NotImplementedError) - if `rows` is or holds a lazy stack, or an open
+ HDF5 file, zarr file or store.
+
+See also
+
+[`pad_sequence()`](tensordict.pad_sequence.html#tensordict.pad_sequence) pads the samples to one length.
+[`TensorDict.pack()`](tensordict.TensorDictBase.pack.html#tensordict.TensorDictBase.pack) joins the fields of a tensordict into the columns
+of one tensor.
+
+Examples
+
+```
+>>> import torch
+>>> from tensordict import Packed, TensorClass
+>>> class Atoms(TensorClass):
+... pos: torch.Tensor # [atoms, 3]
+... mass: torch.Tensor # [atoms]
+>>> class Bonds(TensorClass):
+... ends: torch.Tensor # [bonds, 2], atom numbers within the crystal
+>>> class Crystal(TensorClass):
+... atoms: Packed[Atoms] # a different number in each crystal
+... bonds: Packed[Bonds]
+... cell: torch.Tensor # [*batch, 3, 3]
+>>> def chain(n):
+... atoms = Atoms(pos=torch.rand(n, 3), mass=torch.ones(n), batch_size=[n])
+... ends = torch.stack([torch.arange(n - 1), torch.arange(1, n)], -1)
+... bonds = Bonds(ends=ends, batch_size=[n - 1])
+... return Crystal(atoms=Packed(atoms), bonds=Packed(bonds), cell=torch.eye(3), batch_size=[])
+>>> batch = torch.stack([chain(n) for n in (3, 5, 2)])
+>>> batch.batch_size, batch.atoms.rows.batch_size, batch.atoms.counts
+(torch.Size([3]), torch.Size([10]), tensor([3, 5, 2]))
+>>> batch.atoms.segment_reduce(batch.atoms.rows.mass)
+tensor([3., 5., 2.])
+>>> batch.atoms.per_row(batch.cell).shape
+torch.Size([10, 3, 3])
+>>> batch[torch.tensor([2, 0])].atoms.counts
+tensor([2, 3])
+```
+
+The bonds hold atom numbers within their crystal, so that selecting
+and joining crystals never renumbers them. `global_index` gives the
+atom numbers in `batch.atoms.rows`:
+
+```
+>>> ends = batch.atoms.global_index(batch.bonds.rows.ends, batch.bonds)
+>>> ends.tolist()
+[[0, 1], [1, 2], [3, 4], [4, 5], [5, 6], [6, 7], [8, 9]]
+```
+
+*property*batch_index*: [Tensor](https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor)*
+
+The element of each row, as an index into the flattened batch, as a copy.
+
+*property*counts*: [Tensor](https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor)*
+
+an int64 tensor of the shape of the batch.
+
+It is a copy. To change the number of rows of an element, build a new
+entry.
+
+Type:
+
+The number of rows of each element
+
+entry_class(*key*)
+
+The class of the entry at `key`, as [`TensorDict.entry_class()`](tensordict.TensorDictBase.entry_class.html#tensordict.TensorDictBase.entry_class).
+
+*classmethod*from_dict(**args*, ***kwargs*)
+
+Raises: a dict of rows does not say which element each row belongs to.
+
+global_index(*index: [Tensor](https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor)*, *entry: Packed*) → [Tensor](https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor)
+
+Turns row numbers within an element into row numbers in `rows`.
+
+Parameters:
+
+- **index** (*Tensor*) - row numbers of this entry within their element, of
+shape `[m, ...]`: one row per row of `entry`, such as the
+two atoms of each bond. They start at 0. A number that is
+negative or too large for its element is not checked, and can
+give a row of another element.
+- **entry** (*Packed*) - the entry that `index` is a field of, with the
+same batch size.
+
+Returns:
+
+The row numbers in `rows`, of the shape of `index`.
+
+Raises:
+
+[**ValueError**](https://docs.python.org/3/builtins/exceptions.html#ValueError) - if the entries have different batch sizes, or if
+ `index` does not have one row per row of `entry`.
+
+Examples
+
+```
+>>> import torch
+>>> from tensordict import Packed, TensorDict
+>>> atoms = Packed(TensorDict(batch_size=[5]), counts=[2, 3])
+>>> ends = torch.tensor([[0, 1], [0, 1], [1, 2]])
+>>> bonds = Packed(TensorDict(ends=ends, batch_size=[3]), counts=[1, 2])
+>>> atoms.global_index(ends, bonds)
+tensor([[0, 1],
+ [2, 3],
+ [3, 4]])
+```
+
+keys(*include_nested=False*, *leaves_only=False*, *is_leaf=None*, ***, *sort=False*)
+
+The one key `"rows"`, and the keys below it with `include_nested=True`.
+
+*property*offsets*: [Tensor](https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor)*
+
+The first row of each element, in row-major order, then the total number of rows, as a copy.
+
+If no element is empty, `offsets[1:] - 1` holds the last row of each one.
+
+per_row(*x: [Tensor](https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor)*) → [Tensor](https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor)
+
+Gives each row the value of its element: `[*batch, ...]` to `[n, ...]`.
+
+For one batch dimension, the same as `x[packed.batch_index]`, with a
+backward pass that stays fast on a GPU when a few elements have many
+rows.
+
+Parameters:
+
+**x** (*Tensor*) - one value per element, of a shape that starts with the
+batch size.
+
+Returns:
+
+A new tensor of shape `[n, ...]`.
+
+Raises:
+
+[**ValueError**](https://docs.python.org/3/builtins/exceptions.html#ValueError) - if the shape of `x` does not start with the batch size.
+
+Examples
+
+```
+>>> import torch
+>>> from tensordict import Packed, TensorDict
+>>> packed = Packed(TensorDict(batch_size=[4]), counts=[1, 3])
+>>> packed.per_row(torch.tensor([10.0, 20.0]))
+tensor([10., 20., 20., 20.])
+```
+
+*property*rows*: T*
+
+The rows of all the elements, one after the other, with the batch size `[n, ...]`.
+
+It is the tensordict or tensorclass that the entry holds, not a copy.
+
+segment_reduce(*x: [Tensor](https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor)*, *reduce: [Literal](https://docs.python.org/3/library/typing.html#typing.Literal)['sum', 'mean', 'max', 'min'] = 'sum'*) → [Tensor](https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor)
+
+Reduces the values of the rows to one per element: `[n, ...]` to `[*batch, ...]`.
+
+Unlike those of [`torch.segment_reduce()`](https://docs.pytorch.org/docs/stable/generated/torch.segment_reduce.html#torch.segment_reduce), the sum and the mean have
+second derivatives, which training on forces needs. PyTorch has none
+through a compiled function: with [`torch.compile()`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile), compute the
+forces inside that function, with [`torch.func.grad()`](https://docs.pytorch.org/docs/stable/generated/torch.func.grad.html#torch.func.grad).
+
+Parameters:
+
+- **x** (*Tensor*) - one value per row.
+- **reduce** ([*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*,**optional*) - `"sum"`, `"mean"`, `"max"` or
+`"min"`. The last two do not take complex values. Defaults to
+`"sum"`.
+
+Returns:
+
+The reduced values. The sum of integers and booleans is int64, and
+their mean has the default float dtype; the other results have the
+dtype of `x`. An element without rows gets 0 for the sum, NaN for
+the mean, and the lowest (highest) value of the dtype for the
+maximum (minimum).
+
+Raises:
+
+[**ValueError**](https://docs.python.org/3/builtins/exceptions.html#ValueError) - if `x` does not have one value per row, or for another
+ `reduce`.
+
+Examples
+
+```
+>>> import torch
+>>> from tensordict import Packed, TensorDict
+>>> packed = Packed(TensorDict(batch_size=[4]), counts=[1, 3])
+>>> packed.segment_reduce(torch.tensor([1.0, 2.0, 3.0, 4.0]), "mean")
+tensor([1., 3.])
+```
+
+## Tutorials that use `Packed`
+
+![](../../_images/sphx_glr_packed_crystals_thumb.png)
+
+[Training on crystals of different sizes](../../tutorials/packed_crystals.html)
+
+Training on crystals of different sizes
+
+---
+
 # PersistentTensorDict
 
 `PersistentTensorDict` has the methods of [`TensorDictBase`](tensordict.TensorDictBase.html#tensordict.TensorDictBase),
@@ -11798,7 +12064,8 @@ Wraps a tensordict in a new instance of the tensorclass, without copying the lea
 
 If `tensordict` is a [`TensorDict`](tensordict.TensorDict.html#tensordict.TensorDict), the entries of the fields
 annotated with a tensorclass (or `Optional` of one) that are tensordicts become
-instances of that tensorclass, recursively. They are set in a shallow copy of
+instances of that tensorclass, recursively, and so do the rows of a field annotated
+`Packed[T]` (see [`Packed`](tensordict.Packed.html#tensordict.Packed)). They are set in a shallow copy of
 `tensordict`, which keeps its own entries. An entry with keys that the annotated
 class does not declare stays a tensordict. Other backends are wrapped as they are:
 setting a tensorclass in them would write to their storage (e.g. an H5 file).
@@ -12206,7 +12473,8 @@ Wraps a tensordict in a new instance of the tensorclass, without copying the lea
 
 If `tensordict` is a [`TensorDict`](tensordict.TensorDict.html#tensordict.TensorDict), the entries of the fields
 annotated with a tensorclass (or `Optional` of one) that are tensordicts become
-instances of that tensorclass, recursively. They are set in a shallow copy of
+instances of that tensorclass, recursively, and so do the rows of a field annotated
+`Packed[T]` (see [`Packed`](tensordict.Packed.html#tensordict.Packed)). They are set in a shallow copy of
 `tensordict`, which keeps its own entries. An entry with keys that the annotated
 class does not declare stays a tensordict. Other backends are wrapped as they are:
 setting a tensorclass in them would write to their storage (e.g. an H5 file).
@@ -12496,6 +12764,11 @@ does.
 
 ## Tutorials that use `TensorClass`
 
+![](../../_images/sphx_glr_packed_crystals_thumb.png)
+
+[Training on crystals of different sizes](../../tutorials/packed_crystals.html)
+
+Training on crystals of different sizes
 ![](../../_images/sphx_glr_tensorclass_fashion_thumb.png)
 
 [Using tensorclasses for datasets](../../tutorials/tensorclass_fashion.html)
@@ -12568,6 +12841,11 @@ Using TensorDict for datasets
 [Functional calls and ensembles with TensorDict](../../tutorials/functional.html)
 
 Functional calls and ensembles with TensorDict
+![](../../_images/sphx_glr_packed_crystals_thumb.png)
+
+[Training on crystals of different sizes](../../tutorials/packed_crystals.html)
+
+Training on crystals of different sizes
 ![](../../_images/sphx_glr_serialization_speed_thumb.png)
 
 [Benchmarking TensorDict serialization speed](../../tutorials/serialization_speed.html)
@@ -12938,6 +13216,11 @@ Using TensorDict for datasets
 [Functional calls and ensembles with TensorDict](../../tutorials/functional.html)
 
 Functional calls and ensembles with TensorDict
+![](../../_images/sphx_glr_packed_crystals_thumb.png)
+
+[Training on crystals of different sizes](../../tutorials/packed_crystals.html)
+
+Training on crystals of different sizes
 ![](../../_images/sphx_glr_serialization_speed_thumb.png)
 
 [Benchmarking TensorDict serialization speed](../../tutorials/serialization_speed.html)
@@ -14605,6 +14888,11 @@ other methods, see [Methods by task](../td.html#api-tensordict-methods).
 [Functional calls and ensembles with TensorDict](../../tutorials/functional.html)
 
 Functional calls and ensembles with TensorDict
+![](../../_images/sphx_glr_packed_crystals_thumb.png)
+
+[Training on crystals of different sizes](../../tutorials/packed_crystals.html)
+
+Training on crystals of different sizes
 ![](../../_images/sphx_glr_tensordict_shapes_thumb.png)
 
 [Changing the shape of a TensorDict](../../tutorials/tensordict_shapes.html)
@@ -23012,6 +23300,9 @@ TensorDictBase.pack(*dim: [int](https://docs.python.org/3/builtins/functions.htm
 
 Packs all the leaves of a tensordict into one tensor of features.
 
+This joins the fields of each element. To join the rows of samples with
+different numbers of rows, see [`Packed`](tensordict.Packed.html#tensordict.Packed).
+
 Each leaf is flattened after the batch dimensions, and the leaves are
 concatenated in the order of `keys(True, True, sort=True)`, so the
 columns depend on the set of keys only. Leaves can have different
@@ -24215,7 +24506,9 @@ Returns a shallow copy of the tensordict with some entries replaced.
 
 The copy is made with [`copy()`](tensordict.TensorDictBase.copy.html#tensordict.TensorDictBase.copy), and the new entries are written
 into it with [`update()`](tensordict.TensorDictBase.update.html#tensordict.TensorDictBase.update): nested tensordicts are merged, and the
-tensordict does not change. With no entry to write, `replace`
+tensordict does not change. A [`Packed`](tensordict.Packed.html#tensordict.Packed) value replaces
+the entry at its key instead, whatever its counts; one inside a nested
+tensordict or dict is merged. With no entry to write, `replace`
 returns `self`.
 
 When both a positional argument and `**kwargs` are given, the
@@ -40191,6 +40484,11 @@ tensordict separate, so that their entries can have different shapes.
 See [Stacking and variable-size data](../concepts/stacking.html#stacking).
 - [`PersistentTensorDict`](generated/tensordict.PersistentTensorDict.html#tensordict.PersistentTensorDict) reads and writes its entries in an HDF5 or
 zarr file. See [Large datasets and storage backends](../storage.html#storage).
+- [`Packed`](generated/tensordict.Packed.html#tensordict.Packed) is an entry of a tensordict or tensorclass with a different
+number of rows for each element of the batch, such as the atoms of
+crystals or the tokens of texts, stored without padding. It is
+experimental: its API can change in a minor release without a deprecation
+cycle.
 - [`TensorDictParams`](generated/tensordict.TensorDictParams.html#tensordict.TensorDictParams) is a tensordict and a [`torch.nn.Module`](https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html#torch.nn.Module).
 If a module holds one, the parameters and buffers of the module include
 its tensors.
@@ -40213,6 +40511,7 @@ form with typed fields and methods, and non-tensor data
 | [`TensorDict`](generated/tensordict.TensorDict.html#tensordict.TensorDict)([source, batch_size, device, ...]) | A dictionary of tensors that share a batch size. |
 | [`LazyStackedTensorDict`](generated/tensordict.LazyStackedTensorDict.html#tensordict.LazyStackedTensorDict)(*tensordicts[, ...]) | A stack of tensordicts that keeps each input as a separate tensordict. |
 | [`PersistentTensorDict`](generated/tensordict.PersistentTensorDict.html#tensordict.PersistentTensorDict)(*[, batch_size, ...]) | A tensordict whose entries live in an HDF5 file or a Zarr store. |
+| [`Packed`](generated/tensordict.Packed.html#tensordict.Packed)(rows, *[, counts]) | An entry with a different number of rows for each sample of the batch, stored without padding. |
 | [`TensorDictParams`](generated/tensordict.TensorDictParams.html#tensordict.TensorDictParams)([parameters, no_convert, lock]) | A TensorDict whose entries are registered as the parameters and buffers of an [`Module`](https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html#torch.nn.Module). |
 
 | [`MemoryMappedTensor`](generated/tensordict.MemoryMappedTensor.html#tensordict.MemoryMappedTensor)(source, *[, dtype, ...]) | A CPU tensor whose storage is a file on disk, or anonymous shared memory when no filename is given. |
@@ -42228,24 +42527,25 @@ have a different layout that this page does not specify.
 
 # Computation times
 
-**01:23.961** total execution time for 15 files **from all galleries**:
+**01:23.475** total execution time for 16 files **from all galleries**:
 
 | Example | Time | Mem (MB) |
 | --- | --- | --- |
-| [Benchmarking TensorDict serialization speed](tutorials/serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`reference/generated/tutorials/serialization_speed.py`) | 00:37.351 | 0.0 |
-| [Building models with TensorDictModule](tutorials/tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`reference/generated/tutorials/tensordict_module.py`) | 00:17.101 | 0.0 |
-| [Using TensorDict for datasets](tutorials/data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`reference/generated/tutorials/data_fashion.py`) | 00:16.086 | 0.0 |
-| [Building tensordicts from streams](tutorials/streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`reference/generated/tutorials/streamed_tensordict.py`) | 00:06.332 | 0.0 |
-| [Using tensorclasses for datasets](tutorials/tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`reference/generated/tutorials/tensorclass_fashion.py`) | 00:04.098 | 0.0 |
-| [Batched data loading with tensorclasses](tutorials/tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`reference/generated/tutorials/tensorclass_imagenet.py`) | 00:01.485 | 0.0 |
-| [Simulating particles with a tensorclass](tutorials/tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`reference/generated/tutorials/tensorclass_particles.py`) | 00:00.857 | 0.0 |
-| [Changing the shape of a TensorDict](tutorials/tensordict_shapes.html#sphx-glr-tutorials-tensordict-shapes-py) (`reference/generated/tutorials/tensordict_shapes.py`) | 00:00.368 | 0.0 |
-| [Storing TensorDicts in zarr](tutorials/zarr_storage.html#sphx-glr-tutorials-zarr-storage-py) (`reference/generated/tutorials/zarr_storage.py`) | 00:00.128 | 0.0 |
-| [Exporting tensordict modules](tutorials/export.html#sphx-glr-tutorials-export-py) (`reference/generated/tutorials/export.py`) | 00:00.126 | 0.0 |
+| [Benchmarking TensorDict serialization speed](tutorials/serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`reference/generated/tutorials/serialization_speed.py`) | 00:34.265 | 0.0 |
+| [Building models with TensorDictModule](tutorials/tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`reference/generated/tutorials/tensordict_module.py`) | 00:16.699 | 0.0 |
+| [Using TensorDict for datasets](tutorials/data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`reference/generated/tutorials/data_fashion.py`) | 00:14.305 | 0.0 |
+| [Building tensordicts from streams](tutorials/streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`reference/generated/tutorials/streamed_tensordict.py`) | 00:06.319 | 0.0 |
+| [Training on crystals of different sizes](tutorials/packed_crystals.html#sphx-glr-tutorials-packed-crystals-py) (`reference/generated/tutorials/packed_crystals.py`) | 00:04.913 | 0.0 |
+| [Using tensorclasses for datasets](tutorials/tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`reference/generated/tutorials/tensorclass_fashion.py`) | 00:04.134 | 0.0 |
+| [Batched data loading with tensorclasses](tutorials/tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`reference/generated/tutorials/tensorclass_imagenet.py`) | 00:01.376 | 0.0 |
+| [Simulating particles with a tensorclass](tutorials/tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`reference/generated/tutorials/tensorclass_particles.py`) | 00:00.834 | 0.0 |
+| [Changing the shape of a TensorDict](tutorials/tensordict_shapes.html#sphx-glr-tutorials-tensordict-shapes-py) (`reference/generated/tutorials/tensordict_shapes.py`) | 00:00.353 | 0.0 |
+| [Storing TensorDicts in zarr](tutorials/zarr_storage.html#sphx-glr-tutorials-zarr-storage-py) (`reference/generated/tutorials/zarr_storage.py`) | 00:00.125 | 0.0 |
+| [Exporting tensordict modules](tutorials/export.html#sphx-glr-tutorials-export-py) (`reference/generated/tutorials/export.py`) | 00:00.124 | 0.0 |
 | [Functional calls and ensembles with TensorDict](tutorials/functional.html#sphx-glr-tutorials-functional-py) (`reference/generated/tutorials/functional.py`) | 00:00.009 | 0.0 |
 | [Getting, setting, and nesting keys](tutorials/tensordict_keys.html#sphx-glr-tutorials-tensordict-keys-py) (`reference/generated/tutorials/tensordict_keys.py`) | 00:00.008 | 0.0 |
-| [Devices and memory-mapped tensors](tutorials/tensordict_memory.html#sphx-glr-tutorials-tensordict-memory-py) (`reference/generated/tutorials/tensordict_memory.py`) | 00:00.006 | 0.0 |
-| [Slicing, indexing, and masking](tutorials/tensordict_slicing.html#sphx-glr-tutorials-tensordict-slicing-py) (`reference/generated/tutorials/tensordict_slicing.py`) | 00:00.005 | 0.0 |
+| [Devices and memory-mapped tensors](tutorials/tensordict_memory.html#sphx-glr-tutorials-tensordict-memory-py) (`reference/generated/tutorials/tensordict_memory.py`) | 00:00.005 | 0.0 |
+| [Slicing, indexing, and masking](tutorials/tensordict_slicing.html#sphx-glr-tutorials-tensordict-slicing-py) (`reference/generated/tutorials/tensordict_slicing.py`) | 00:00.004 | 0.0 |
 | [Filling a TensorDict row by row](tutorials/tensordict_preallocation.html#sphx-glr-tutorials-tensordict-preallocation-py) (`reference/generated/tutorials/tensordict_preallocation.py`) | 00:00.003 | 0.0 |
 
 ---
@@ -44522,40 +44822,29 @@ test_data = datasets.FashionMNIST(
 
 ```
 0%| | 0.00/26.4M [00:00<?, ?B/s]
- 0%| | 32.8k/26.4M [00:00<01:53, 233kB/s]
- 0%| | 65.5k/26.4M [00:00<01:53, 233kB/s]
- 0%| | 131k/26.4M [00:00<01:17, 339kB/s]
- 1%| | 197k/26.4M [00:00<01:07, 389kB/s]
- 1%|▏ | 393k/26.4M [00:00<00:34, 751kB/s]
- 3%|▎ | 721k/26.4M [00:00<00:19, 1.29MB/s]
- 5%|▌ | 1.41M/26.4M [00:00<00:10, 2.46MB/s]
- 11%|█ | 2.82M/26.4M [00:01<00:04, 4.86MB/s]
- 21%|██ | 5.47M/26.4M [00:01<00:02, 9.22MB/s]
- 36%|███▌ | 9.57M/26.4M [00:01<00:01, 15.2MB/s]
- 52%|█████▏ | 13.7M/26.4M [00:01<00:00, 19.3MB/s]
- 66%|██████▌ | 17.3M/26.4M [00:01<00:00, 21.2MB/s]
- 81%|████████ | 21.5M/26.4M [00:01<00:00, 23.5MB/s]
- 97%|█████████▋| 25.6M/26.4M [00:01<00:00, 25.1MB/s]
-100%|██████████| 26.4M/26.4M [00:01<00:00, 13.3MB/s]
+ 0%| | 65.5k/26.4M [00:00<01:14, 352kB/s]
+ 1%| | 197k/26.4M [00:00<00:46, 559kB/s]
+ 3%|▎ | 754k/26.4M [00:00<00:13, 1.84MB/s]
+ 6%|▌ | 1.61M/26.4M [00:00<00:07, 3.40MB/s]
+ 23%|██▎ | 6.06M/26.4M [00:00<00:01, 12.8MB/s]
+ 39%|███▊ | 10.2M/26.4M [00:00<00:00, 18.7MB/s]
+ 54%|█████▍ | 14.3M/26.4M [00:01<00:00, 24.2MB/s]
+ 77%|███████▋ | 20.3M/26.4M [00:01<00:00, 33.7MB/s]
+ 95%|█████████▌| 25.2M/26.4M [00:01<00:00, 37.6MB/s]
+100%|██████████| 26.4M/26.4M [00:01<00:00, 20.0MB/s]
 
  0%| | 0.00/29.5k [00:00<?, ?B/s]
-100%|██████████| 29.5k/29.5k [00:00<00:00, 210kB/s]
-100%|██████████| 29.5k/29.5k [00:00<00:00, 210kB/s]
+100%|██████████| 29.5k/29.5k [00:00<00:00, 317kB/s]
 
  0%| | 0.00/4.42M [00:00<?, ?B/s]
- 1%| | 32.8k/4.42M [00:00<00:19, 231kB/s]
- 1%|▏ | 65.5k/4.42M [00:00<00:18, 231kB/s]
- 3%|▎ | 131k/4.42M [00:00<00:12, 336kB/s]
- 4%|▍ | 197k/4.42M [00:00<00:10, 385kB/s]
- 6%|▌ | 262k/4.42M [00:00<00:10, 413kB/s]
- 11%|█ | 492k/4.42M [00:00<00:04, 821kB/s]
- 21%|██ | 918k/4.42M [00:00<00:02, 1.53MB/s]
- 41%|████ | 1.80M/4.42M [00:01<00:00, 3.02MB/s]
- 80%|████████ | 3.54M/4.42M [00:01<00:00, 5.90MB/s]
-100%|██████████| 4.42M/4.42M [00:01<00:00, 3.45MB/s]
+ 1%|▏ | 65.5k/4.42M [00:00<00:12, 348kB/s]
+ 4%|▍ | 197k/4.42M [00:00<00:07, 552kB/s]
+ 11%|█ | 492k/4.42M [00:00<00:03, 1.01MB/s]
+ 37%|███▋ | 1.64M/4.42M [00:00<00:00, 3.01MB/s]
+100%|██████████| 4.42M/4.42M [00:00<00:00, 5.19MB/s]
 
  0%| | 0.00/5.15k [00:00<?, ?B/s]
-100%|██████████| 5.15k/5.15k [00:00<00:00, 36.7MB/s]
+100%|██████████| 5.15k/5.15k [00:00<00:00, 41.7MB/s]
 ```
 
 Create two tensordicts, one for the training data and one for the test
@@ -44663,7 +44952,7 @@ print(f"TensorDict DataLoader: {time_one_pass(train_dataloader_td):.2f} s")
 ```
 
 ```
-torchvision DataLoader: 1.97 s
+torchvision DataLoader: 2.00 s
 TensorDict DataLoader: 0.06 s
 ```
 
@@ -44826,7 +45115,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-TensorDict training done! time: 1.5303 s
+TensorDict training done! time: 1.5293 s
 Epoch 1
 -------------------------
 loss: 2.305311 [ 0/60000]
@@ -44836,7 +45125,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-Training done! time: 3.9771 s
+Training done! time: 4.0440 s
 ```
 
 ## Conclusion
@@ -44865,7 +45154,7 @@ transforms to whole batches, for a larger image dataset.
 - [Save and load tensordicts](../saving.html#saving) explains how to save the memory-mapped tensordict to disk
 and load it again.
 
-**Total running time of the script:** (0 minutes 16.086 seconds)
+**Total running time of the script:** (0 minutes 14.305 seconds)
 
 [`Download Jupyter notebook: data_fashion.ipynb`](../_downloads/e330622d5b746a093c669dc804b45baf/data_fashion.ipynb)
 
@@ -45224,7 +45513,7 @@ built on `torch.export`.
 [AOTInductor](https://pytorch.org/docs/main/torch.compiler_aot_inductor.html)
 documentation.
 
-**Total running time of the script:** (0 minutes 0.126 seconds)
+**Total running time of the script:** (0 minutes 0.124 seconds)
 
 [`Download Jupyter notebook: export.ipynb`](../_downloads/4e8ac58ef63f1e596d49d1b7366ef9bc/export.ipynb)
 
@@ -45571,10 +45860,278 @@ Batched data loading with tensorclasses
 [Simulating particles with a tensorclass](tensorclass_particles.html)
 
 Simulating particles with a tensorclass
+![](../_images/sphx_glr_packed_crystals_thumb.png)
+
+[Training on crystals of different sizes](packed_crystals.html)
+
+Training on crystals of different sizes
 
 [`Download all examples in Python source code: tutorials_python.zip`](../_downloads/315c4c52fb68082a731b192d944e2ede/tutorials_python.zip)
 
 [`Download all examples in Jupyter notebooks: tutorials_jupyter.zip`](../_downloads/a5659940aa3f8f568547d47752a43172/tutorials_jupyter.zip)
+
+[Gallery generated by Sphinx-Gallery](https://sphinx-gallery.github.io)
+
+---
+
+Note
+
+Go to the end
+to download the full example code.
+
+# Training on crystals of different sizes
+
+Each crystal, molecule, mesh, or graph of a dataset has its own number of
+atoms, nodes, or edges, so [`torch.stack()`](https://docs.pytorch.org/docs/stable/generated/torch.stack.html#torch.stack) cannot make a batch of them.
+A [`Packed`](../reference/generated/tensordict.Packed.html#tensordict.Packed) entry can: it stores the atoms of all the
+crystals one after the other, without padding, and the batch still has one
+element per crystal. This tutorial trains a small graph neural network on
+such batches. It is for readers who write models of atomistic systems,
+meshes, or graphs in PyTorch.
+
+What you will learn:
+
+- How to declare a field with a different number of rows in each sample, and
+how a `DataLoader` batches it.
+- How to compute on the atoms of all the crystals at once, and how to go from
+crystals to atoms and back.
+- How to use bonds, which hold the numbers of their atoms.
+- How to train and compile a model on such batches.
+- How to select, join, and save them.
+
+```
+import tempfile
+
+import torch
+from tensordict import Packed, TensorClass
+from torch import nn
+from torch.utils.data import DataLoader
+
+torch.manual_seed(0)
+```
+
+```
+<torch._C.Generator object at 0x7f0981ae26d0>
+```
+
+## One crystal
+
+The atoms of a crystal are a tensorclass with one row per atom, and its bonds
+another one with one row per bond. A bond holds the numbers of its two atoms.
+The crystal itself has one cell and one energy, whatever its size. Its batch
+size is empty, because it is a single sample:
+
+```
+class Atoms(TensorClass):
+ species: torch.Tensor # [atoms]
+ position: torch.Tensor # [atoms, 3], as fractions of the cell
+
+class Bonds(TensorClass):
+ ends: torch.Tensor # [bonds, 2], two atom numbers
+
+class Crystal(TensorClass):
+ atoms: Packed[Atoms]
+ bonds: Packed[Bonds]
+ cell: torch.Tensor # [*batch, 3, 3]
+ energy: torch.Tensor # [*batch]
+```
+
+This function stands for reading a file. It makes a ring of atoms at random
+positions, and an energy that grows as the bonds move away from a length that
+depends on the species. To stay short, it ignores the periodic images of the
+cell. [`Packed`](../reference/generated/tensordict.Packed.html#tensordict.Packed) wraps the rows of a sample:
+
+```
+def random_crystal():
+ n = int(torch.randint(3, 30, ()))
+ species = torch.randint(4, (n,))
+ position = torch.rand(n, 3)
+ ends = torch.stack([torch.arange(n), torch.arange(1, n + 1) % n], -1)
+ cell = (2 + torch.rand(3)).diag()
+ length = ((position[ends[:, 0]] - position[ends[:, 1]]) @ cell).norm(dim=-1)
+ energy = (length - 1 - species[ends].float().mean(-1) / 4).pow(2).sum()
+ return Crystal(
+ atoms=Packed(Atoms(species, position, batch_size=[n])),
+ bonds=Packed(Bonds(ends, batch_size=[n])),
+ cell=cell,
+ energy=energy,
+ batch_size=[],
+ )
+```
+
+## A batch
+
+[`torch.stack()`](https://docs.pytorch.org/docs/stable/generated/torch.stack.html#torch.stack) joins the crystals. The batch size of the result, and of
+its two packed entries, counts crystals:
+
+```
+batch = torch.stack([random_crystal() for _ in range(4)])
+assert batch.batch_size == torch.Size([4])
+assert batch.atoms.batch_size == torch.Size([4])
+batch.atoms.counts
+```
+
+```
+tensor([29, 9, 22, 13])
+```
+
+`rows` gives the atoms of all the crystals, as an ordinary `Atoms`:
+
+```
+atoms = batch.atoms.rows
+assert isinstance(atoms, Atoms)
+assert atoms.batch_size == torch.Size([batch.atoms.counts.sum()])
+```
+
+## From crystals to atoms and back
+
+Two methods link the two sizes:
+
+- `per_row` gives each atom the value of its crystal.
+- `segment_reduce` reduces the values of the atoms to one per crystal, with
+`"sum"`, `"mean"`, `"max"`, or `"min"`.
+
+This converts the positions of all the atoms with the cell of their own
+crystal, then moves the center of each crystal to the origin:
+
+```
+cell = batch.atoms.per_row(batch.cell)
+assert cell.shape == (len(atoms), 3, 3)
+xyz = (atoms.position.unsqueeze(-2) @ cell).squeeze(-2)
+center = batch.atoms.segment_reduce(xyz, "mean")
+assert center.shape == (4, 3)
+xyz = xyz - batch.atoms.per_row(center)
+```
+
+## Bonds
+
+The ends of a bond are atom numbers within its crystal, so they start at 0 in
+each crystal of the batch. `global_index` turns them into numbers of rows
+in `atoms`. Its second argument says to which crystal each bond belongs. It
+does not check the numbers: if those of a file start at 1, subtract 1 first.
+
+```
+ends = batch.atoms.global_index(batch.bonds.rows.ends, batch.bonds)
+length = (xyz[ends[:, 0]] - xyz[ends[:, 1]]).norm(dim=-1)
+species = atoms.species[ends].float().mean(-1)
+energy = batch.bonds.segment_reduce((length - 1 - species / 4).pow(2), "sum")
+torch.testing.assert_close(energy, batch.energy)
+```
+
+Because the stored numbers belong to one crystal, they stay right when you
+select or join crystals. If you index `atoms` with `batch.bonds.rows.ends`
+itself, you get atoms of the wrong crystals, and no error: always go through
+`global_index`.
+
+## A model
+
+The network below embeds the species, passes messages along the bonds, and
+sums a contribution of each atom. Everything between `global_index` and
+`segment_reduce` is ordinary PyTorch code on tensors with one row per atom or
+per bond:
+
+```
+class Model(nn.Module):
+ def __init__(self, width=32):
+ super().__init__()
+ self.embed = nn.Embedding(4, width)
+ self.message = nn.Sequential(
+ nn.Linear(2 * width + 1, width), nn.SiLU(), nn.Linear(width, width)
+ )
+ self.readout = nn.Sequential(nn.SiLU(), nn.Linear(width, 1))
+
+ def forward(self, crystal):
+ atoms = crystal.atoms
+ ends = atoms.global_index(crystal.bonds.rows.ends, crystal.bonds)
+ cell = atoms.per_row(crystal.cell)
+ xyz = (atoms.rows.position.unsqueeze(-2) @ cell).squeeze(-2)
+ length = (xyz[ends[:, 0]] - xyz[ends[:, 1]]).norm(dim=-1, keepdim=True)
+ x = self.embed(atoms.rows.species)
+ message = self.message(torch.cat([x[ends[:, 0]], x[ends[:, 1]], length], -1))
+ x = x.index_add(0, ends[:, 0], message).index_add(0, ends[:, 1], message)
+ return atoms.segment_reduce(self.readout(x).squeeze(-1), "sum")
+```
+
+## Train it
+
+The default `collate_fn` of a `DataLoader` calls [`torch.stack()`](https://docs.pytorch.org/docs/stable/generated/torch.stack.html#torch.stack), so it
+needs no argument for these batches. The number of atoms changes from batch to
+batch. [`torch.compile()`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile) accepts that: after the second call, all batches of
+64 crystals use the same graph. `drop_last=True` leaves out a smaller last batch,
+which can compile once more, as a batch without any bonds can.
+
+```
+dataset = [random_crystal() for _ in range(512)]
+loader = DataLoader( # noqa: TOR401
+ dataset, batch_size=64, shuffle=True, drop_last=True
+)
+model = Model()
+optimizer = torch.optim.Adam(model.parameters(), lr=3e-3)
+compiled = torch.compile(model)
+losses = []
+for _ in range(10):
+ for batch in loader:
+ loss = (compiled(batch) - batch.energy).pow(2).mean()
+ optimizer.zero_grad()
+ loss.backward()
+ optimizer.step()
+ losses.append(loss.item())
+assert sum(losses[-8:]) < 0.5 * sum(losses[:8])
+```
+
+On a GPU, `batch.to("cuda")` moves the atoms, the bonds, and the crystals
+in one call.
+
+## Select, join, and save
+
+An index on the batch selects crystals, with their atoms and bonds:
+
+```
+large = batch[batch.atoms.counts > 20]
+assert (large.atoms.counts > 20).all()
+assert len(large.atoms.rows) == large.atoms.counts.sum()
+both = torch.cat([large, batch[:2]])
+assert both.batch_size[0] == large.batch_size[0] + 2
+```
+
+A whole dataset fits in one object. Each batch is then one index, with no loop over
+crystals, which is faster than a list unless the batches have only a few crystals. A
+`DataLoader` takes it in place of the list. `save` writes one file per field and one
+for the counts of each packed entry, and an index on the loaded object reads only the
+crystals that you select:
+
+```
+everything = torch.stack(dataset)
+with tempfile.TemporaryDirectory() as folder:
+ everything.save(folder)
+ loaded = Crystal.load(folder)
+ picked = loaded[torch.randperm(512)[:64]]
+ assert picked.batch_size == torch.Size([64])
+ del loaded
+```
+
+## Conclusion
+
+A batch with [`Packed`](../reference/generated/tensordict.Packed.html#tensordict.Packed) fields has one element per crystal, so
+you stack, index, move, and save it as any tensorclass. A model computes on
+`rows`, the atoms of all the crystals, and `per_row`, `segment_reduce`,
+and `global_index` link the two.
+
+## Further reading
+
+- [Batch samples of different sizes without padding](../variable_size_batches.html#variable-size-batches) compares this layout with nested tensors, lazy
+stacks, and padding.
+- [Simulating particles with a tensorclass](tensorclass_particles.html) uses a tensorclass for the state of a
+simulation, with the same number of particles in each system.
+- [TensorClass: a dataclass of tensors](../tensorclass.html#tensorclass-guide) describes tensorclasses.
+
+**Total running time of the script:** (0 minutes 4.913 seconds)
+
+[`Download Jupyter notebook: packed_crystals.ipynb`](../_downloads/f4a259015e6395c2cd4d1df34ad98d04/packed_crystals.ipynb)
+
+[`Download Python source code: packed_crystals.py`](../_downloads/b27815315b037e75d68e1ead37600e66/packed_crystals.py)
+
+[`Download zipped: packed_crystals.zip`](../_downloads/fc1753faaa76817bb8498d40e50b0abf/packed_crystals.zip)
 
 [Gallery generated by Sphinx-Gallery](https://sphinx-gallery.github.io)
 
@@ -46071,7 +46628,7 @@ tracks these operations with `pytest-benchmark`.
 offline version of the format comparison, with larger payloads, more
 layouts, and read timings.
 
-**Total running time of the script:** (0 minutes 37.351 seconds)
+**Total running time of the script:** (0 minutes 34.265 seconds)
 
 [`Download Jupyter notebook: serialization_speed.ipynb`](../_downloads/7587cc1b855a09e68c4f61c6c20f4220/serialization_speed.ipynb)
 
@@ -46085,24 +46642,25 @@ layouts, and read timings.
 
 # Computation times
 
-**01:23.961** total execution time for 15 files **from tutorials**:
+**01:23.475** total execution time for 16 files **from tutorials**:
 
 | Example | Time | Mem (MB) |
 | --- | --- | --- |
-| [Benchmarking TensorDict serialization speed](serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`serialization_speed.py`) | 00:37.351 | 0.0 |
-| [Building models with TensorDictModule](tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`tensordict_module.py`) | 00:17.101 | 0.0 |
-| [Using TensorDict for datasets](data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`data_fashion.py`) | 00:16.086 | 0.0 |
-| [Building tensordicts from streams](streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`streamed_tensordict.py`) | 00:06.332 | 0.0 |
-| [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`tensorclass_fashion.py`) | 00:04.098 | 0.0 |
-| [Batched data loading with tensorclasses](tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`tensorclass_imagenet.py`) | 00:01.485 | 0.0 |
-| [Simulating particles with a tensorclass](tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`tensorclass_particles.py`) | 00:00.857 | 0.0 |
-| [Changing the shape of a TensorDict](tensordict_shapes.html#sphx-glr-tutorials-tensordict-shapes-py) (`tensordict_shapes.py`) | 00:00.368 | 0.0 |
-| [Storing TensorDicts in zarr](zarr_storage.html#sphx-glr-tutorials-zarr-storage-py) (`zarr_storage.py`) | 00:00.128 | 0.0 |
-| [Exporting tensordict modules](export.html#sphx-glr-tutorials-export-py) (`export.py`) | 00:00.126 | 0.0 |
+| [Benchmarking TensorDict serialization speed](serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`serialization_speed.py`) | 00:34.265 | 0.0 |
+| [Building models with TensorDictModule](tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`tensordict_module.py`) | 00:16.699 | 0.0 |
+| [Using TensorDict for datasets](data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`data_fashion.py`) | 00:14.305 | 0.0 |
+| [Building tensordicts from streams](streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`streamed_tensordict.py`) | 00:06.319 | 0.0 |
+| [Training on crystals of different sizes](packed_crystals.html#sphx-glr-tutorials-packed-crystals-py) (`packed_crystals.py`) | 00:04.913 | 0.0 |
+| [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`tensorclass_fashion.py`) | 00:04.134 | 0.0 |
+| [Batched data loading with tensorclasses](tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`tensorclass_imagenet.py`) | 00:01.376 | 0.0 |
+| [Simulating particles with a tensorclass](tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`tensorclass_particles.py`) | 00:00.834 | 0.0 |
+| [Changing the shape of a TensorDict](tensordict_shapes.html#sphx-glr-tutorials-tensordict-shapes-py) (`tensordict_shapes.py`) | 00:00.353 | 0.0 |
+| [Storing TensorDicts in zarr](zarr_storage.html#sphx-glr-tutorials-zarr-storage-py) (`zarr_storage.py`) | 00:00.125 | 0.0 |
+| [Exporting tensordict modules](export.html#sphx-glr-tutorials-export-py) (`export.py`) | 00:00.124 | 0.0 |
 | [Functional calls and ensembles with TensorDict](functional.html#sphx-glr-tutorials-functional-py) (`functional.py`) | 00:00.009 | 0.0 |
 | [Getting, setting, and nesting keys](tensordict_keys.html#sphx-glr-tutorials-tensordict-keys-py) (`tensordict_keys.py`) | 00:00.008 | 0.0 |
-| [Devices and memory-mapped tensors](tensordict_memory.html#sphx-glr-tutorials-tensordict-memory-py) (`tensordict_memory.py`) | 00:00.006 | 0.0 |
-| [Slicing, indexing, and masking](tensordict_slicing.html#sphx-glr-tutorials-tensordict-slicing-py) (`tensordict_slicing.py`) | 00:00.005 | 0.0 |
+| [Devices and memory-mapped tensors](tensordict_memory.html#sphx-glr-tutorials-tensordict-memory-py) (`tensordict_memory.py`) | 00:00.005 | 0.0 |
+| [Slicing, indexing, and masking](tensordict_slicing.html#sphx-glr-tutorials-tensordict-slicing-py) (`tensordict_slicing.py`) | 00:00.004 | 0.0 |
 | [Filling a TensorDict row by row](tensordict_preallocation.html#sphx-glr-tutorials-tensordict-preallocation-py) (`tensordict_preallocation.py`) | 00:00.003 | 0.0 |
 
 ---
@@ -46198,7 +46756,7 @@ print("lengths of stream0:", data_cont["stream0"].offsets().diff())
 ```
 
 ```
-TensorDict(batch_size=[2], fields={stream0: f32[j2], stream1: f32[j1]})
+TensorDict(batch_size=[2], fields={stream0: f32[j1], stream1: f32[j2]})
 lengths of stream0: tensor([5, 4])
 ```
 
@@ -46375,7 +46933,7 @@ operations of a lazy stack.
 - The [torch.nested documentation](https://pytorch.org/docs/stable/nested.html)
 explains the jagged layout of nested tensors.
 
-**Total running time of the script:** (0 minutes 6.332 seconds)
+**Total running time of the script:** (0 minutes 6.319 seconds)
 
 [`Download Jupyter notebook: streamed_tensordict.ipynb`](../_downloads/ea350b8ef859f0797dd9ceffacb742e6/streamed_tensordict.ipynb)
 
@@ -46641,7 +47199,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-Tensorclass training done! time: 1.7599 s
+Tensorclass training done! time: 1.7758 s
 ```
 
 ## Conclusion
@@ -46662,7 +47220,7 @@ share it between processes.
 - [Batched data loading with tensorclasses](tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) applies random
 transforms to whole batches, for a larger image dataset.
 
-**Total running time of the script:** (0 minutes 4.098 seconds)
+**Total running time of the script:** (0 minutes 4.134 seconds)
 
 [`Download Jupyter notebook: tensorclass_fashion.ipynb`](../_downloads/5a8f2d6b38b250cbfadc2a295255dde6/tensorclass_fashion.ipynb)
 
@@ -47025,8 +47583,8 @@ measure(train_dataloader_tc, "train, tensorclass DataLoader")
 ```
 
 ```
-train, regular DataLoader: 938 images per second, 0.23 s
-train, tensorclass DataLoader: 3133 images per second, 0.07 s
+train, regular DataLoader: 1039 images per second, 0.21 s
+train, tensorclass DataLoader: 2570 images per second, 0.09 s
 ```
 
 The tensorclass data loader reads `uint8` batches from the memory-mapped
@@ -47043,8 +47601,8 @@ measure(val_dataloader_tc, "val, tensorclass DataLoader")
 ```
 
 ```
-val, regular DataLoader: 594 images per second, 0.22 s
-val, tensorclass DataLoader: 18705 images per second, 0.01 s
+val, regular DataLoader: 663 images per second, 0.19 s
+val, tensorclass DataLoader: 28468 images per second, 0.00 s
 ```
 
 The rates above come from the machine that built this page. They depend on
@@ -47091,7 +47649,7 @@ again.
 - [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) applies the same idea to
 a smaller dataset and trains a model on it.
 
-**Total running time of the script:** (0 minutes 1.485 seconds)
+**Total running time of the script:** (0 minutes 1.376 seconds)
 
 [`Download Jupyter notebook: tensorclass_imagenet.ipynb`](../_downloads/a4db2295c156dd86b1f4437d354c9744/tensorclass_imagenet.ipynb)
 
@@ -47138,7 +47696,7 @@ torch.manual_seed(0)
 ```
 
 ```
-<torch._C.Generator object at 0x7f791db966d0>
+<torch._C.Generator object at 0x7f0981ae26d0>
 ```
 
 ## The state of a system
@@ -47371,7 +47929,7 @@ step by step.
 - [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) uses a tensorclass to
 load a dataset.
 
-**Total running time of the script:** (0 minutes 0.857 seconds)
+**Total running time of the script:** (0 minutes 0.834 seconds)
 
 [`Download Jupyter notebook: tensorclass_particles.ipynb`](../_downloads/5e4a1de83fdd13c95fcfa6bf4edda621/tensorclass_particles.ipynb)
 
@@ -48020,7 +48578,7 @@ another one.
 - [Batched data loading with tensorclasses](tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) loads an image dataset
 from memory-mapped tensors.
 
-**Total running time of the script:** (0 minutes 0.006 seconds)
+**Total running time of the script:** (0 minutes 0.005 seconds)
 
 [`Download Jupyter notebook: tensordict_memory.ipynb`](../_downloads/8e7998c9628f210b43934d3aead5e4e6/tensordict_memory.ipynb)
 
@@ -48278,13 +48836,13 @@ for name, module in [
 
 ```
 Eager
- Regular: 133.4 us
- TDM: 147.0 us
- Sequential: 194.1 us
+ Regular: 134.2 us
+ TDM: 147.7 us
+ Sequential: 193.9 us
 Compiled
- Regular: 137.2 us
- TDM: 150.5 us
- Sequential: 162.6 us
+ Regular: 137.5 us
+ TDM: 151.7 us
+ Sequential: 163.3 us
 ```
 
 The numbers above come from the machine that built this page, which runs on
@@ -48427,7 +48985,7 @@ graph that takes and returns plain tensors.
 and runs ensembles with [`torch.vmap()`](https://docs.pytorch.org/docs/stable/generated/torch.vmap.html#torch.vmap).
 - [tensordict.nn](../reference/nn.html#api-nn) lists all the classes of `tensordict.nn`.
 
-**Total running time of the script:** (0 minutes 17.101 seconds)
+**Total running time of the script:** (0 minutes 16.699 seconds)
 
 [`Download Jupyter notebook: tensordict_module.ipynb`](../_downloads/ba42555713e16dc342a5f3e550dec192/tensordict_module.ipynb)
 
@@ -48612,7 +49170,7 @@ torch.manual_seed(0)
 ```
 
 ```
-<torch._C.Generator object at 0x7f791db966d0>
+<torch._C.Generator object at 0x7f0981ae26d0>
 ```
 
 ## Indexing
@@ -48953,7 +49511,7 @@ form of a tensordict with typed fields (see [TensorClass: a dataclass of tensors
 and writing into a tensordict with an index.
 - [Shape, batch dimensions, and stacking](../reference/td.html#api-methods-shape) lists all the shape methods.
 
-**Total running time of the script:** (0 minutes 0.368 seconds)
+**Total running time of the script:** (0 minutes 0.353 seconds)
 
 [`Download Jupyter notebook: tensordict_shapes.ipynb`](../_downloads/11a23e1bafc489334eaf020bf977a5bb/tensordict_shapes.ipynb)
 
@@ -49141,7 +49699,7 @@ operations: reshape, split, stack, permute.
 tensordict row by row with an index.
 - [Indexing, masking, and splitting](../reference/td.html#api-methods-indexing) lists the indexing methods.
 
-**Total running time of the script:** (0 minutes 0.005 seconds)
+**Total running time of the script:** (0 minutes 0.004 seconds)
 
 [`Download Jupyter notebook: tensordict_slicing.ipynb`](../_downloads/245c7aad3c5052fda391900ac51962d9/tensordict_slicing.ipynb)
 
@@ -49368,7 +49926,7 @@ the other on-disk formats.
 - The [zarr documentation](https://zarr.readthedocs.io) covers stores,
 codecs, and the v3 format in depth.
 
-**Total running time of the script:** (0 minutes 0.128 seconds)
+**Total running time of the script:** (0 minutes 0.125 seconds)
 
 [`Download Jupyter notebook: zarr_storage.ipynb`](../_downloads/299d79c6946d13f056a08f21d56a241b/zarr_storage.ipynb)
 
@@ -49729,18 +50287,19 @@ memory-mapped tensordicts.
 
 How do you batch samples that have different sizes in PyTorch, such as
 molecules with different numbers of atoms, meshes with different numbers of
-vertices, point clouds, or token sequences? The default `collate_fn` of a
-[`DataLoader`](https://docs.pytorch.org/docs/stable/utils/data.html#torch.utils.data.DataLoader) calls [`torch.stack()`](https://docs.pytorch.org/docs/stable/generated/torch.stack.html#torch.stack), which raises
-for them, and padding every sample to the largest one wastes memory and
-compute. A [`TensorDict`](reference/generated/tensordict.TensorDict.html#tensordict.TensorDict) or
-[`TensorClass`](reference/generated/tensordict.TensorClass.html#tensordict.TensorClass) holds such a batch without padding, as
-jagged nested tensors ([`torch.nested`](https://docs.pytorch.org/docs/stable/nested.html#module-torch.nested)) or as a lazy stack of the
-samples, and you index, split, concatenate, move and send it as one object.
-You pad only the entries that a model needs as dense tensors, with a mask.
+vertices, point clouds, time series, or token sequences? The default
+`collate_fn` of a [`DataLoader`](https://docs.pytorch.org/docs/stable/utils/data.html#torch.utils.data.DataLoader) calls
+[`torch.stack()`](https://docs.pytorch.org/docs/stable/generated/torch.stack.html#torch.stack), which raises for them, and padding every sample to the
+largest one wastes memory and compute. A [`Packed`](reference/generated/tensordict.Packed.html#tensordict.Packed) entry of a
+[`TensorDict`](reference/generated/tensordict.TensorDict.html#tensordict.TensorDict) or [`TensorClass`](reference/generated/tensordict.TensorClass.html#tensordict.TensorClass) holds the
+atoms of all the molecules one after the other, without padding, and you
+index, split, concatenate, move and save the batch as one object.
 
-This page shows each layout on a batch of molecules, then the
-`DataLoader` code, the packed layout that some kernels need, and a table
-to choose between them. Run the examples in order in one Python session:
+This page starts with packed entries, the layout to try first. Then it shows
+the others on the same molecules: jagged nested tensors
+([`torch.nested`](https://docs.pytorch.org/docs/stable/nested.html#module-torch.nested)), lazy stacks, and padded tensors with a mask. It ends
+with a table to choose between them. Run the examples in order in one Python
+session:
 
 ```
 >>> import pickle
@@ -49748,7 +50307,7 @@ to choose between them. Run the examples in order in one Python session:
 >>> from functools import partial
 >>> import torch
 >>> from torch.utils.data import DataLoader
->>> from tensordict import TensorClass, TensorDict, collate, lazy_stack, pad_sequence
+>>> from tensordict import Packed, TensorClass, TensorDict, collate, lazy_stack, pad_sequence
 >>> _ = torch.manual_seed(0)
 >>> device = "cuda" if torch.cuda.is_available() else "cpu"
 ```
@@ -49764,6 +50323,96 @@ a position, and each molecule has one energy:
 ... ]
 ```
 
+## Packed entries
+
+Give the atoms a class of their own, and declare the field that holds them as
+[`Packed`](reference/generated/tensordict.Packed.html#tensordict.Packed). Wrap the atoms of each molecule in it yourself:
+the annotation does not do it. Without it, [`torch.stack()`](https://docs.pytorch.org/docs/stable/generated/torch.stack.html#torch.stack) raises for
+molecules of different sizes, and a `DataLoader` gives a lazy stack. With
+`batch_size=[n]`, each row of `Atoms` is one atom, and with
+`batch_size=[]`, a `Molecule` is one sample ([Batch size, shapes, and indexing](concepts/batch_size.html#batch-size)). In the
+comments, `[*batch]` is the batch size of the object: empty for one molecule,
+`[4]` for a batch of four. [`torch.stack()`](https://docs.pytorch.org/docs/stable/generated/torch.stack.html#torch.stack) makes the batch, and so does
+the default `collate_fn` of a `DataLoader`:
+
+```
+>>> class Atoms(TensorClass):
+... z: torch.Tensor # [atoms]
+... pos: torch.Tensor # [atoms, 3]
+>>> class Molecule(TensorClass):
+... atoms: Packed[Atoms]
+... energy: torch.Tensor # [*batch]
+>>> samples = [
+... Molecule(Packed(Atoms(m["z"], m["pos"], batch_size=[n])), m["energy"], batch_size=[])
+... for n, m in zip(num_atoms, molecules)
+... ]
+>>> packed = next(iter(DataLoader(samples, batch_size=4)))
+>>> packed.batch_size, packed.atoms.batch_size, packed.atoms.counts
+(torch.Size([4]), torch.Size([4]), tensor([3, 5, 2, 4]))
+```
+
+`counts` holds the number of atoms of each molecule, and both batch sizes
+count molecules. An index selects molecules with their atoms, and
+[`torch.cat()`](https://docs.pytorch.org/docs/stable/generated/torch.cat.html#torch.cat) joins them:
+
+```
+>>> large = packed[packed.atoms.counts > 2]
+>>> large.atoms.counts
+tensor([3, 5, 4])
+>>> torch.cat([large, packed[:1]]).atoms.counts
+tensor([3, 5, 4, 3])
+```
+
+`rows` holds all the atoms, as one `Atoms`, so a computation on them is
+one call. `segment_reduce` reduces its result to one value for each
+molecule, with `"sum"`, `"mean"`, `"max"` or `"min"`, and `per_row`
+gives each atom the value of its molecule. Both have a backward pass, and
+compile with [`torch.compile()`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile). `rows` is not a copy:
+`atoms.pos = centered` would change the batch, and
+`atoms.replace(pos=centered)` gives new atoms:
+
+```
+>>> atoms = packed.atoms.rows # batch size [14]
+>>> center = packed.atoms.segment_reduce(atoms.pos, "mean")
+>>> center.shape
+torch.Size([4, 3])
+>>> centered = atoms.pos - packed.atoms.per_row(center)
+```
+
+To keep only some of the atoms, index the rows with a mask, and count those that
+stay in each molecule. Atom numbers in other entries, such as bonds, are then
+out of date:
+
+```
+>>> keep = atoms.z > 3
+>>> counts = packed.atoms.segment_reduce(keep, "sum")
+>>> heavy = packed.replace(atoms=Packed(atoms[keep], counts=counts))
+>>> heavy.atoms.counts
+tensor([1, 4, 2, 3])
+```
+
+A batch can have several packed entries, each with its own counts, such as
+the atoms and the bonds of a molecule: see [Compute on molecules, meshes, or graphs of different sizes](cookbook.html#cookbook-packed-samples) and
+[Training on crystals of different sizes](tutorials/packed_crystals.html).
+
+If the data set fits in memory, stack it once and take the batches from it
+with an index, or pass it to a `DataLoader` in place of the list. No loop over
+the samples runs then:
+
+```
+>>> dataset = torch.stack(samples)
+>>> dataset[torch.tensor([3, 0])].atoms.counts
+tensor([4, 3])
+```
+
+In a TensorDict, the keys of a packed entry go through `"rows"`:
+
+```
+>>> td = TensorDict(atoms=packed.atoms, energy=packed.energy, batch_size=[4])
+>>> td["atoms", "rows", "pos"].shape, td[1]["atoms", "rows", "pos"].shape
+(torch.Size([14, 3]), torch.Size([5, 3]))
+```
+
 ## Jagged nested tensors in a TensorDict
 
 A nested tensor with the `torch.jagged` layout stores the atoms of all the
@@ -49776,7 +50425,7 @@ entries share them:
 ```
 >>> pos = torch.nested.nested_tensor([m["pos"] for m in molecules], layout=torch.jagged)
 >>> z = torch.nested.nested_tensor_from_jagged(
-... torch.cat([m["z"] for m in molecules]), offsets=pos.offsets()
+... torch.cat([m["z"] for m in molecules]), offsets=pos.offsets(), max_seqlen=5
 ... )
 >>> batch = TensorDict(
 ... pos=pos, z=z, energy=torch.stack([m["energy"] for m in molecules]), batch_size=[4]
@@ -49841,8 +50490,7 @@ torch.Size([4, 8])
 
 You can't train through this mean: in PyTorch 2.11 to 2.16, the backward pass
 of a `sum` or `mean` over the ragged dimension raises. To train a model
-that pools over the atoms, pack them instead, as in
-[Compute on molecules, meshes, or graphs of different sizes](cookbook.html#cookbook-packed-samples).
+that pools over the atoms, use a packed entry (Packed entries).
 
 A function that reads such a TensorDict compiles with [`torch.compile()`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile).
 After the first call, a batch with other lengths recompiles once with a
@@ -49983,48 +50631,64 @@ sample with a 0-dim entry, such as the energy here:
 (torch.Size([4, 5, 3]), tensor([3, 5, 2, 4]))
 ```
 
-## Packed layout with offsets
+## Flat arrays, nested and padded tensors from a packed entry
 
-Some kernels take flat arrays instead: the atoms of all the molecules one
-after the other, and either the offsets where each molecule starts (the
-`cu_seqlens` of variable-length attention, the `ptr` of PyG) or the
-index of the molecule of each atom (the `batch` vector of PyG). The
-`values()` and `offsets()` of a jagged nested tensor are that layout,
-and [`torch.repeat_interleave()`](https://docs.pytorch.org/docs/stable/generated/torch.repeat_interleave.html#torch.repeat_interleave) gives the molecule index. A sum over
-the atoms of each molecule is then one `index_add_`:
+Functions for variable-length attention and graph libraries such as PyTorch
+Geometric (PyG) take the atoms of all the molecules one after the other, and
+either the offsets where each molecule starts (`cu_seqlens` in attention,
+`ptr` in PyG) or the index of the molecule of each atom (`batch` in PyG).
+A packed entry has both, in `int64`. FlashAttention takes `int32`: pass
+`offsets.int()`:
 
 ```
->>> atoms = TensorDict(z=jagged["z"].values(), pos=jagged["pos"].values(), batch_size=[14])
->>> lengths = jagged["pos"].offsets().diff()
->>> mol_index = torch.repeat_interleave(torch.arange(4), lengths)
->>> mol_index
+>>> packed.atoms.offsets
+tensor([ 0, 3, 8, 10, 14])
+>>> packed.atoms.batch_index
 tensor([0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 3, 3, 3, 3])
->>> torch.zeros(4).index_add_(0, mol_index, atoms["z"].float()).shape
-torch.Size([4])
 ```
 
-[Pack variable-length sequences](cookbook.html#cookbook-packing) shows how to pack from a list of samples, from
-nested tensors and from a padded batch, and how to go back.
-[Compute on molecules, meshes, or graphs of different sizes](cookbook.html#cookbook-packed-samples) packs a list of samples into one
-[`TensorClass`](reference/generated/tensordict.TensorClass.html#tensordict.TensorClass), selects molecules, and shifts the atom
-numbers of bonds.
+`offsets[1:] - 1` is the last row of each sample, if none is empty, such as
+the last step of each time series:
 
-The packed form is also how you save such a batch, because
+```
+>>> atoms.pos[packed.atoms.offsets[1:] - 1].shape
+torch.Size([4, 3])
+```
+
+A field of the rows and the offsets make a jagged nested tensor, for example for
+attention. Pass `max_seqlen`: without it, `to_padded_tensor` pads to the
+total number of rows. The counts give the mask:
+
+```
+>>> counts = packed.atoms.counts
+>>> longest = int(counts.max())
+>>> pos = torch.nested.nested_tensor_from_jagged(
+... packed.atoms.rows.pos, packed.atoms.offsets, max_seqlen=longest
+... )
+>>> mask = torch.arange(longest, device=counts.device) < counts.unsqueeze(-1)
+>>> pos.to_padded_tensor(0.0).shape, mask.shape
+(torch.Size([4, 5, 3]), torch.Size([4, 5]))
+```
+
+The other way round, pass `counts=ptr.diff()`, or
+`counts=torch.bincount(batch, minlength=n)` for `n` graphs and a sorted
+`batch`.
+
+The `values()` and `offsets()` of a jagged nested tensor are the same
+layout, so they make a packed entry without a copy. If its `lengths()` is not
+`None`, as after [`torch.nested.narrow()`](https://docs.pytorch.org/docs/stable/nested.html#torch.nested.narrow), the values have gaps: call
+`contiguous()` on it first. It is also how you save such a batch, because
 [`memmap()`](reference/generated/tensordict.TensorDictBase.memmap.html#tensordict.TensorDictBase.memmap) and
 [`save()`](reference/generated/tensordict.TensorDictBase.save.html#tensordict.TensorDictBase.save) raise a `NotImplementedError` for
-jagged nested tensors. Save the packed atoms and the offsets, then rebuild
-the nested tensors with [`torch.nested.nested_tensor_from_jagged()`](https://docs.pytorch.org/docs/stable/nested.html#torch.nested.nested_tensor_from_jagged):
+jagged nested tensors:
 
 ```
+>>> rows = TensorDict(z=jagged["z"].values(), pos=jagged["pos"].values(), batch_size=[14])
+>>> atoms = Packed(rows, counts=jagged["pos"].offsets().diff())
 >>> tmp = tempfile.TemporaryDirectory()
->>> offsets = jagged["pos"].offsets()
->>> _ = TensorDict(atoms=atoms, offsets=offsets).memmap(tmp.name)
->>> saved = TensorDict.load_memmap(tmp.name)
->>> restored = saved["atoms"].apply(
-... lambda x: torch.nested.nested_tensor_from_jagged(x.clone(), saved["offsets"].clone()),
-... batch_size=[4],
-... )
->>> restored[1]["pos"].shape
+>>> _ = TensorDict(atoms=atoms, batch_size=[4]).save(tmp.name)
+>>> saved = TensorDict.load(tmp.name)
+>>> saved[1]["atoms", "rows", "pos"].shape
 torch.Size([5, 3])
 >>> del saved
 >>> tmp.cleanup()
@@ -50034,11 +50698,86 @@ torch.Size([5, 3])
 
 | Layout | Memory | What works | Use it for |
 | --- | --- | --- | --- |
-| Jagged nested tensors in a TensorDict or TensorClass | The values and one offsets tensor | Indexing, `split` and `cat` along the batch, `to`, `consolidate`, pickle, [`torch.compile()`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile), and the PyTorch ops that support nested tensors. Not `torch.stack`, `memmap` or `save`. | Attention and layers that act on each atom or token, and inference. A `sum` or `mean` over the atoms has no backward pass. |
+| Packed entries of a TensorDict or TensorClass | The values and one tensor of counts | Indexing, `stack`, `cat`, `split`, `to`, `save`, pickle, a `DataLoader`. The fields of `rows` are plain tensors, so every PyTorch op works on them, with its backward pass and in [`torch.compile()`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile). Not reductions of the batch or `vmap`. | The default for molecules, meshes, point clouds, graphs, and time series: models that pool over the atoms or pass values between them. Data sets of samples of different sizes. |
+| Jagged nested tensors in a TensorDict or TensorClass | The values and one offsets tensor | Indexing, `split` and `cat` along the batch, `to`, `consolidate`, pickle, [`torch.compile()`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile), and the PyTorch ops that support nested tensors. Not `torch.stack`, `memmap` or `save`. | Attention and layers that act on each atom or token, and inference. A `sum`, `mean` or `max` over the atoms has no backward pass. |
 | Lazy stack | The samples as they are | Different keys and shapes in one batch, writes into each sample. Each operation loops over the samples. | Gathering, routing and editing samples before the model. |
 | Padded tensors with a mask | The longest sample times the batch size | Every PyTorch op, static shapes for [`torch.compile()`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile) and CUDA graphs if you pad to a fixed length. | Models and kernels that need dense input, or batches whose sizes are close. |
-| Packed values with offsets | The values and the offsets | Plain tensors: every op, `memmap` and `save`; segment operations with `index_add_` or `scatter_reduce`. | The default for a model that pools over the atoms or passes values between them. Also variable-length attention kernels, and saving. |
 | PyG's `Batch` | The values, plus `batch` and `ptr` | PyG's message-passing layers. `Batch.from_data_list` shifts the `edge_index` of each graph by the number of nodes before it. | Graph neural networks built on PyG layers. `torch.cat` on a tensordict does not shift edge indices. |
+
+## Limits of packed entries
+
+- They are experimental: the API of [`Packed`](reference/generated/tensordict.Packed.html#tensordict.Packed), and the files
+that `save` writes for it, can change in a minor release without a
+deprecation cycle.
+- All samples have the same keys, and the fields of the rows the same shape
+after the first dimension. The rows can hold packed entries themselves
+([Compute on molecules, meshes, or graphs of different sizes](cookbook.html#cookbook-packed-samples)). For samples with different keys, use
+[`lazy_stack()`](reference/generated/tensordict.lazy_stack.html#tensordict.lazy_stack).
+- A lazy stack of samples with packed entries works sample by sample. To read
+such an entry for all of them, call `contiguous()` first, which gives a dense
+batch. The rows themselves cannot be a lazy stack.
+- A dense batch joins a lazy stack that you write into it with `update`,
+`update_` or `batch[index] = value`, or that you combine it with by `+`,
+`add_`, `maximum` and the like. All samples of the lazy stack must then
+have the same keys, and all of their fields must stack. For other operations,
+such as comparisons, `where`, `apply` and `lerp_`, call `contiguous()`
+on the lazy stack first, or they can raise. The writes raise if such a lazy
+stack lies further down in the value, except that `update` stores it under a
+new key.
+- A lazy stack takes a value that is dense, or stacked along the same dimension.
+- A value can hold a plain tensordict or dict at the key of a packed entry.
+Then `update`, `update_`, and `copy_` write it into the rows of the
+entry, key by key. If the entry has as many rows in all as the batch has
+samples, a tensordict with the batch size of the batch fits too. Row j then
+takes the value of sample j, whichever sample it belongs to. To write the
+rows of each sample, pass a [`Packed`](reference/generated/tensordict.Packed.html#tensordict.Packed) entry with the same
+counts.
+- A write cannot change the number of rows of a sample. Replace the whole
+entry, as in Packed entries. An operation on the rows with
+`inplace=True` that changes their number, such as `gather`, leaves the
+counts as they are. The next selection, join, or write at an index then
+raises, except in compiled code, where nothing notices.
+- Arithmetic on the batch acts on every field of the rows, atom numbers
+included.
+- A slice that skips samples, such as `batch[::2]` or `batch[:, 0]`, copies
+the rows and gives views of the other tensors. So an in-place operation on
+it, as in `batch[::2].zero_()`, changes these tensors of the batch but not
+its rows. Write `batch[::2] = 0`.
+- In code under [`torch.compile()`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile), any index can copy the rows,
+`batch[0]` too. So write `batch[0] = 0` instead of `batch[0].zero_()`.
+An index also breaks the graph, as a boolean mask does for any tensor, because
+the number of rows that it gives depends on the data. With `fullgraph=True`,
+there is one graph, but a write of a dense batch into a lazy stack does not
+compile.
+- Once a process holds a packed entry, compiled code looks for one in what it
+writes, joins, or leaves out. So a function that uses ordinary tensordicts can
+compile again when a nested one that it only passes on has other keys than
+before, as in `stack[0] = sample` with a new nested entry in `sample`. If
+the keys change with each call, exclude that entry before the call.
+- A compiled function that stacks samples compiles again for each new number of
+samples, as for any list of tensors, and for each new pattern of samples with
+0 or 1 rows, as [`torch.compile()`](https://docs.pytorch.org/docs/stable/generated/torch.compile.html#torch.compile) treats these sizes apart. Once it
+reaches the limit of compiles, `fullgraph=True` raises. Stack the samples
+outside the compiled function, as a `DataLoader` does.
+- If two operands in compiled code have different numbers of rows on a GPU, the
+error is an assertion on the device. As after an index out of range, the
+process cannot use CUDA afterward.
+- `torch.export()` fixes the counts of a batch that the module takes as an
+input: build the packed entry inside the module. With `strict=True`, the
+module cannot return a batch with a packed entry: export it with
+`strict=False`, or return tensors.
+- Under a `FakeTensorMode`, [`Packed`](reference/generated/tensordict.Packed.html#tensordict.Packed) and the load of a saved
+batch raise, because they read the counts. To get the shapes of a saved batch
+without its data, load it with `device="meta"`.
+- The rows of all the samples are together. A function that you give to
+`apply`, and an operation along the rows such as `diff` or `cumsum`, go
+from the last row of a sample to the first one of the next.
+- An operation that would lose the counts raises: a reduction such as
+`batch.sum()`, [`torch.vmap()`](https://docs.pytorch.org/docs/stable/generated/torch.vmap.html#torch.vmap), `to_dict`, `pad_keys` and
+`nested_keys` of [`collate()`](reference/generated/tensordict.collate.html#tensordict.collate), the calls of
+[`torch.distributed`](https://docs.pytorch.org/docs/stable/distributed.html#module-torch.distributed), and the export to HDF5, zarr or pandas.
+- `torch.testing.assert_close` does not compare the counts. Use
+[`tensordict.assert_close()`](reference/generated/tensordict.assert_close.html#tensordict.assert_close).
 
 ## Limits of jagged nested tensors
 
@@ -50046,11 +50785,11 @@ torch.Size([5, 3])
 holds jagged nested tensors has one batch dimension: `reshape` and
 `view` of the batch raise.
 - [`torch.stack()`](https://docs.pytorch.org/docs/stable/generated/torch.stack.html#torch.stack) raises. Use [`lazy_stack()`](reference/generated/tensordict.lazy_stack.html#tensordict.lazy_stack).
-- The backward pass of a `sum` or `mean` over the ragged dimension raises
-(PyTorch 2.11 to 2.16). That of attention, `amax`, softmax, and
+- The backward pass of a `sum`, `mean` or `max` over the ragged dimension
+raises (PyTorch 2.11 to 2.16). That of attention, `amax`, softmax, and
 elementwise operations works.
 - `memmap` and `save` raise. Save the packed values and offsets, as
-above, or convert to the `torch.strided` layout.
+above, or build the batch with `densify(layout=torch.strided)`.
 - Writing a sample of another length in place, as in
 `batch[0] = other_molecule`, raises, in a lazy stack too. Build a new
 batch instead, for example with [`torch.cat()`](https://docs.pytorch.org/docs/stable/generated/torch.cat.html#torch.cat) of slices.
@@ -50063,5 +50802,6 @@ raises an error.
 - [Variable-size data](concepts/stacking.html#stacking-variable-size): lazy stacks, `get` with `as_list`,
 `as_padded_tensor` and `as_nested_tensor`, `pad_sequence` and
 `unpad_sequence`.
-- [Pack variable-length sequences](cookbook.html#cookbook-packing): packing, token budgets and balancing.
+- [Pack variable-length sequences](cookbook.html#cookbook-packing): arrays for an attention kernel, token budgets and
+balancing.
 - [Load data and share it between processes](data_loading.html#data-loading): datasets, `collate_fn` and worker processes.

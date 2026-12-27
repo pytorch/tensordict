@@ -93,6 +93,11 @@ Batched data loading with tensorclasses
 [Simulating particles with a tensorclass](tensorclass_particles.html)
 
 Simulating particles with a tensorclass
+![](../_images/sphx_glr_packed_crystals_thumb.png)
+
+[Training on crystals of different sizes](packed_crystals.html)
+
+Training on crystals of different sizes
 
 [`Download all examples in Python source code: tutorials_python.zip`](../_downloads/315c4c52fb68082a731b192d944e2ede/tutorials_python.zip)
 

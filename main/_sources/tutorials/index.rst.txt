@@ -288,6 +288,23 @@ The sidebar lists the tutorials in four groups, in reading order:
     </div>
 
 
+.. raw:: html
+
+    <div class="sphx-glr-thumbcontainer" tooltip="Each crystal, molecule, mesh, or graph of a dataset has its own number of atoms, nodes, or edges, so torch.stack cannot make a batch of them. A Packed entry can: it stores the atoms of all the crystals one after the other, without padding, and the batch still has one element per crystal. This tutorial trains a small graph neural network on such batches. It is for readers who write models of atomistic systems, meshes, or graphs in PyTorch.">
+
+.. only:: html
+
+  .. image:: /tutorials/images/thumb/sphx_glr_packed_crystals_thumb.png
+    :alt:
+
+  :doc:`/tutorials/packed_crystals`
+
+.. raw:: html
+
+      <div class="sphx-glr-thumbnail-title">Training on crystals of different sizes</div>
+    </div>
+
+
 .. thumbnail-parent-div-close
 
 .. raw:: html
@@ -313,6 +330,7 @@ The sidebar lists the tutorials in four groups, in reading order:
    /tutorials/tensorclass_fashion
    /tutorials/tensorclass_imagenet
    /tutorials/tensorclass_particles
+   /tutorials/packed_crystals
 
 
 .. only:: html

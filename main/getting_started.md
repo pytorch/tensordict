@@ -340,8 +340,11 @@ torch.Size([5])
 torch.Size([2, 5])
 ```
 
-[Stacking and variable-size data](concepts/stacking.html#stacking) explains lazy stacks and the other ways to store data of
-different sizes.
+An operation on a lazy stack runs once per sample. To compute on many
+molecules, meshes, or time series of different sizes in one call, use a
+[`Packed`](reference/generated/tensordict.Packed.html#tensordict.Packed) entry. [Stacking and variable-size data](concepts/stacking.html#stacking) explains lazy stacks, and
+[Batch samples of different sizes without padding](variable_size_batches.html#variable-size-batches) compares the ways to batch data of different
+sizes.
 
 ## Non-tensor data
 

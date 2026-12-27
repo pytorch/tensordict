@@ -54,6 +54,11 @@ other methods, see [Methods by task](../td.html#api-tensordict-methods).
 [Functional calls and ensembles with TensorDict](../../tutorials/functional.html)
 
 Functional calls and ensembles with TensorDict
+![](../../_images/sphx_glr_packed_crystals_thumb.png)
+
+[Training on crystals of different sizes](../../tutorials/packed_crystals.html)
+
+Training on crystals of different sizes
 ![](../../_images/sphx_glr_tensordict_shapes_thumb.png)
 
 [Changing the shape of a TensorDict](../../tutorials/tensordict_shapes.html)

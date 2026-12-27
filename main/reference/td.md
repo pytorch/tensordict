@@ -20,6 +20,11 @@ tensordict separate, so that their entries can have different shapes.
 See [Stacking and variable-size data](../concepts/stacking.html#stacking).
 - [`PersistentTensorDict`](generated/tensordict.PersistentTensorDict.html#tensordict.PersistentTensorDict) reads and writes its entries in an HDF5 or
 zarr file. See [Large datasets and storage backends](../storage.html#storage).
+- [`Packed`](generated/tensordict.Packed.html#tensordict.Packed) is an entry of a tensordict or tensorclass with a different
+number of rows for each element of the batch, such as the atoms of
+crystals or the tokens of texts, stored without padding. It is
+experimental: its API can change in a minor release without a deprecation
+cycle.
 - [`TensorDictParams`](generated/tensordict.TensorDictParams.html#tensordict.TensorDictParams) is a tensordict and a [`torch.nn.Module`](https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html#torch.nn.Module).
 If a module holds one, the parameters and buffers of the module include
 its tensors.
@@ -42,6 +47,7 @@ form with typed fields and methods, and non-tensor data
 | [`TensorDict`](generated/tensordict.TensorDict.html#tensordict.TensorDict)([source, batch_size, device, ...]) | A dictionary of tensors that share a batch size. |
 | [`LazyStackedTensorDict`](generated/tensordict.LazyStackedTensorDict.html#tensordict.LazyStackedTensorDict)(*tensordicts[, ...]) | A stack of tensordicts that keeps each input as a separate tensordict. |
 | [`PersistentTensorDict`](generated/tensordict.PersistentTensorDict.html#tensordict.PersistentTensorDict)(*[, batch_size, ...]) | A tensordict whose entries live in an HDF5 file or a Zarr store. |
+| [`Packed`](generated/tensordict.Packed.html#tensordict.Packed)(rows, *[, counts]) | An entry with a different number of rows for each sample of the batch, stored without padding. |
 | [`TensorDictParams`](generated/tensordict.TensorDictParams.html#tensordict.TensorDictParams)([parameters, no_convert, lock]) | A TensorDict whose entries are registered as the parameters and buffers of an [`Module`](https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html#torch.nn.Module). |
 
 | [`MemoryMappedTensor`](generated/tensordict.MemoryMappedTensor.html#tensordict.MemoryMappedTensor)(source, *[, dtype, ...]) | A CPU tensor whose storage is a file on disk, or anonymous shared memory when no filename is given. |

@@ -76,7 +76,7 @@
 
 <meta name="llm:navigation-file" content="https://docs.pytorch.org/tensordict/stable/llms.txt">
 <meta name="llm:sitemap" content="https://docs.pytorch.org/tensordict/stable/sitemap.xml">
-<meta name="llm:version" content="main (0.15.0.dev7754+g49927b697.d20261227)">
+<meta name="llm:version" content="main (0.15.0.dev7763+ge353823c2.d20261227)">
 <meta name="llm:project" content="tensordict">
 <meta name="llm:page-type" content="documentation">
 <link rel="alternate" type="text/plain" href="https://docs.pytorch.org/tensordict/stable/llms.txt" title="LLM Navigation Guide">
@@ -182,7 +182,7 @@
   fbq('track', 'PageView');
 </script>
 <script>
-  document.documentElement.setAttribute('data-version', 'main (0.15.0.dev7754+g49927b697.d20261227)');
+  document.documentElement.setAttribute('data-version', 'main (0.15.0.dev7763+ge353823c2.d20261227)');
 </script>
 <noscript>
   <img height="1" width="1" src="https://www.facebook.com/tr?id=243028289693773&ev=PageView&noscript=1" />
@@ -836,6 +836,12 @@ document.write(`
                 </a>
               </li>
             
+              <li class=" ">
+                <a class="nav-link dropdown-item nav-internal" href="tutorials/packed_crystals.html">
+                  Training on crystals of different sizes
+                </a>
+              </li>
+            
           </ul>
         
       </li>
@@ -1389,6 +1395,12 @@ document.write(`
                 </a>
               </li>
             
+              <li class=" ">
+                <a class="nav-link dropdown-item nav-internal" href="tutorials/packed_crystals.html">
+                  Training on crystals of different sizes
+                </a>
+              </li>
+            
           </ul>
         
       </li>
@@ -1615,6 +1627,7 @@ document.write(`
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">Tutorials: scientific computing</span></p>
 <ul class="nav bd-sidenav">
 <li class="toctree-l1"><a class="reference internal" href="tutorials/tensorclass_particles.html">Simulating particles with a tensorclass</a></li>
+<li class="toctree-l1"><a class="reference internal" href="tutorials/packed_crystals.html">Training on crystals of different sizes</a></li>
 </ul>
 <p aria-level="2" class="caption" role="heading"><span class="caption-text">API reference</span></p>
 <ul class="nav bd-sidenav">
@@ -1867,6 +1880,8 @@ document.write(`
 </li>
       <li><a href="reference/generated/tensordict.TensorDictBase.batch_dims.html#tensordict.TensorDictBase.batch_dims">batch_dims (tensordict.TensorDictBase property)</a>
 </li>
+      <li><a href="reference/generated/tensordict.Packed.html#tensordict.Packed.batch_index">batch_index (tensordict.Packed property)</a>
+</li>
       <li><a href="reference/generated/tensordict.TensorDictBase.batch_size.html#tensordict.TensorDictBase.batch_size">batch_size (tensordict.TensorDictBase property)</a>
 </li>
       <li><a href="reference/generated/tensordict.TensorDictBase.bfloat16.html#tensordict.TensorDictBase.bfloat16">bfloat16() (tensordict.TensorDictBase method)</a>
@@ -1999,6 +2014,8 @@ document.write(`
 </li>
       <li><a href="reference/generated/tensordict.TensorDictBase.cosh_.html#tensordict.TensorDictBase.cosh_">cosh_() (tensordict.TensorDictBase method)</a>
 </li>
+      <li><a href="reference/generated/tensordict.Packed.html#tensordict.Packed.counts">counts (tensordict.Packed property)</a>
+</li>
       <li><a href="reference/generated/tensordict.TensorDictBase.cpu.html#tensordict.TensorDictBase.cpu">cpu() (tensordict.TensorDictBase method)</a>
 </li>
       <li><a href="reference/generated/tensordict.TensorDictBase.create_nested.html#tensordict.TensorDictBase.create_nested">create_nested() (tensordict.TensorDictBase method)</a>
@@ -2117,18 +2134,22 @@ document.write(`
 </li>
       <li><a href="reference/generated/tensordict.nn.distributions.CompositeDistribution.html#tensordict.nn.distributions.CompositeDistribution.entropy_key">entropy_key (tensordict.nn.distributions.CompositeDistribution property)</a>
 </li>
-      <li><a href="reference/generated/tensordict.TensorDictBase.entry_class.html#tensordict.TensorDictBase.entry_class">entry_class() (tensordict.TensorDictBase method)</a>
+      <li><a href="reference/generated/tensordict.Packed.html#tensordict.Packed.entry_class">entry_class() (tensordict.Packed method)</a>
+
+      <ul>
+        <li><a href="reference/generated/tensordict.TensorDictBase.entry_class.html#tensordict.TensorDictBase.entry_class">(tensordict.TensorDictBase method)</a>
 </li>
+      </ul></li>
       <li><a href="reference/generated/tensordict.TensorDictBase.erf.html#tensordict.TensorDictBase.erf">erf() (tensordict.TensorDictBase method)</a>
 </li>
       <li><a href="reference/generated/tensordict.TensorDictBase.erf_.html#tensordict.TensorDictBase.erf_">erf_() (tensordict.TensorDictBase method)</a>
 </li>
       <li><a href="reference/generated/tensordict.TensorDictBase.erfc.html#tensordict.TensorDictBase.erfc">erfc() (tensordict.TensorDictBase method)</a>
 </li>
-      <li><a href="reference/generated/tensordict.TensorDictBase.erfc_.html#tensordict.TensorDictBase.erfc_">erfc_() (tensordict.TensorDictBase method)</a>
-</li>
   </ul></td>
   <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="reference/generated/tensordict.TensorDictBase.erfc_.html#tensordict.TensorDictBase.erfc_">erfc_() (tensordict.TensorDictBase method)</a>
+</li>
       <li><a href="reference/generated/tensordict.TensorDictBase.exclude.html#tensordict.TensorDictBase.exclude">exclude() (tensordict.TensorDictBase method)</a>
 </li>
       <li><a href="reference/generated/tensordict.TensorDictBase.exp.html#tensordict.TensorDictBase.exp">exp() (tensordict.TensorDictBase method)</a>
@@ -2266,6 +2287,8 @@ document.write(`
       <ul>
         <li><a href="reference/generated/tensordict.LazyStackedTensorDict.html#tensordict.LazyStackedTensorDict.from_dict">(tensordict.LazyStackedTensorDict class method)</a>
 </li>
+        <li><a href="reference/generated/tensordict.Packed.html#tensordict.Packed.from_dict">(tensordict.Packed class method)</a>
+</li>
         <li><a href="reference/generated/tensordict.PersistentTensorDict.html#tensordict.PersistentTensorDict.from_dict">(tensordict.PersistentTensorDict class method)</a>
 </li>
         <li><a href="reference/generated/tensordict.store.LazyStackedTensorDictStore.html#tensordict.store.LazyStackedTensorDictStore.from_dict">(tensordict.store.LazyStackedTensorDictStore class method)</a>
@@ -2285,10 +2308,10 @@ document.write(`
         <li><a href="reference/generated/tensordict.TypedTensorDict.html#tensordict.TypedTensorDict.from_dict_instance">(tensordict.TypedTensorDict method)</a>
 </li>
       </ul></li>
-      <li><a href="reference/generated/tensordict.nn.distributions.CompositeDistribution.html#tensordict.nn.distributions.CompositeDistribution.from_distributions">from_distributions() (tensordict.nn.distributions.CompositeDistribution class method)</a>
-</li>
   </ul></td>
   <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="reference/generated/tensordict.nn.distributions.CompositeDistribution.html#tensordict.nn.distributions.CompositeDistribution.from_distributions">from_distributions() (tensordict.nn.distributions.CompositeDistribution class method)</a>
+</li>
       <li><a href="reference/generated/tensordict.MemoryMappedTensor.html#tensordict.MemoryMappedTensor.from_filename">from_filename() (tensordict.MemoryMappedTensor class method)</a>
 </li>
       <li><a href="reference/generated/tensordict.from_h5.html#tensordict.from_h5">from_h5() (in module tensordict)</a>
@@ -2469,6 +2492,8 @@ document.write(`
 </li>
       <li><a href="reference/generated/tensordict.get_printoptions.html#tensordict.get_printoptions">get_printoptions() (in module tensordict)</a>
 </li>
+      <li><a href="reference/generated/tensordict.Packed.html#tensordict.Packed.global_index">global_index() (tensordict.Packed method)</a>
+</li>
       <li><a href="reference/generated/tensordict.TensorDictBase.grad.html#tensordict.TensorDictBase.grad">grad (tensordict.TensorDictBase property)</a>
 </li>
       <li><a href="reference/generated/tensordict.group_by.html#tensordict.group_by">group_by() (in module tensordict)</a>
@@ -2631,8 +2656,12 @@ document.write(`
 </li>
   </ul></td>
   <td style="width: 33%; vertical-align: top;"><ul>
-      <li><a href="reference/generated/tensordict.TensorDictBase.keys.html#tensordict.TensorDictBase.keys">keys() (tensordict.TensorDictBase method)</a>
+      <li><a href="reference/generated/tensordict.Packed.html#tensordict.Packed.keys">keys() (tensordict.Packed method)</a>
+
+      <ul>
+        <li><a href="reference/generated/tensordict.TensorDictBase.keys.html#tensordict.TensorDictBase.keys">(tensordict.TensorDictBase method)</a>
 </li>
+      </ul></li>
   </ul></td>
 </tr></table>
 
@@ -2938,6 +2967,8 @@ document.write(`
 <h2 id="O">O</h2>
 <table style="width: 100%" class="indextable genindextable"><tr>
   <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="reference/generated/tensordict.Packed.html#tensordict.Packed.offsets">offsets (tensordict.Packed property)</a>
+</li>
       <li><a href="reference/generated/tensordict.nn.distributions.OneHotCategorical.html#tensordict.nn.distributions.OneHotCategorical">OneHotCategorical (class in tensordict.nn.distributions)</a>
 </li>
       <li><a href="reference/generated/tensordict.MemoryMappedTensor.html#tensordict.MemoryMappedTensor.ones">ones() (tensordict.MemoryMappedTensor class method)</a>
@@ -2994,6 +3025,8 @@ document.write(`
 </li>
       <li><a href="reference/generated/tensordict.pack_memmap.html#tensordict.pack_memmap">pack_memmap() (in module tensordict)</a>
 </li>
+      <li><a href="reference/generated/tensordict.Packed.html#tensordict.Packed">Packed (class in tensordict)</a>
+</li>
       <li><a href="reference/generated/tensordict.PackLayout.html#tensordict.PackLayout">PackLayout (class in tensordict)</a>
 </li>
       <li><a href="reference/generated/tensordict.pad.html#tensordict.pad">pad() (in module tensordict)</a>
@@ -3008,14 +3041,16 @@ document.write(`
 </li>
       <li><a href="reference/generated/tensordict.parse_tensor_dict_string.html#tensordict.parse_tensor_dict_string">parse_tensor_dict_string() (in module tensordict)</a>
 </li>
+      <li><a href="reference/generated/tensordict.Packed.html#tensordict.Packed.per_row">per_row() (tensordict.Packed method)</a>
+</li>
       <li><a href="reference/generated/tensordict.TensorDictBase.permute.html#tensordict.TensorDictBase.permute">permute() (tensordict.TensorDictBase method)</a>
 </li>
       <li><a href="reference/generated/tensordict.PersistentTensorDict.html#tensordict.PersistentTensorDict">PersistentTensorDict (class in tensordict)</a>
 </li>
-      <li><a href="reference/generated/tensordict.TensorDictBase.pin_memory.html#tensordict.TensorDictBase.pin_memory">pin_memory() (tensordict.TensorDictBase method)</a>
-</li>
   </ul></td>
   <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="reference/generated/tensordict.TensorDictBase.pin_memory.html#tensordict.TensorDictBase.pin_memory">pin_memory() (tensordict.TensorDictBase method)</a>
+</li>
       <li><a href="reference/generated/tensordict.TensorDictBase.pop.html#tensordict.TensorDictBase.pop">pop() (tensordict.TensorDictBase method)</a>
 
       <ul>
@@ -3173,6 +3208,8 @@ document.write(`
 </li>
       <li><a href="reference/generated/tensordict.TensorDictBase.round_.html#tensordict.TensorDictBase.round_">round_() (tensordict.TensorDictBase method)</a>
 </li>
+      <li><a href="reference/generated/tensordict.Packed.html#tensordict.Packed.rows">rows (tensordict.Packed property)</a>
+</li>
       <li><a href="reference/generated/tensordict.nn.distributions.CompositeDistribution.html#tensordict.nn.distributions.CompositeDistribution.rsample">rsample() (tensordict.nn.distributions.CompositeDistribution method)</a>
 
       <ul>
@@ -3212,6 +3249,8 @@ document.write(`
       <li><a href="reference/generated/tensordict.TensorDictBase.saved_path.html#tensordict.TensorDictBase.saved_path">saved_path (tensordict.TensorDictBase property)</a>
 </li>
       <li><a href="reference/generated/tensordict.TensorDictBase.scatter.html#tensordict.TensorDictBase.scatter">scatter() (tensordict.TensorDictBase method)</a>
+</li>
+      <li><a href="reference/generated/tensordict.Packed.html#tensordict.Packed.segment_reduce">segment_reduce() (tensordict.Packed method)</a>
 </li>
       <li><a href="reference/generated/tensordict.NonTensorDataBase.html#tensordict.NonTensorDataBase.select">select() (tensordict.NonTensorDataBase method)</a>
 

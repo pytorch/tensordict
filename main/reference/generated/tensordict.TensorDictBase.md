@@ -38,6 +38,11 @@ Using TensorDict for datasets
 [Functional calls and ensembles with TensorDict](../../tutorials/functional.html)
 
 Functional calls and ensembles with TensorDict
+![](../../_images/sphx_glr_packed_crystals_thumb.png)
+
+[Training on crystals of different sizes](../../tutorials/packed_crystals.html)
+
+Training on crystals of different sizes
 ![](../../_images/sphx_glr_serialization_speed_thumb.png)
 
 [Benchmarking TensorDict serialization speed](../../tutorials/serialization_speed.html)

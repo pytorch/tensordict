@@ -317,7 +317,8 @@ Wraps a tensordict in a new instance of the tensorclass, without copying the lea
 
 If `tensordict` is a [`TensorDict`](tensordict.TensorDict.html#tensordict.TensorDict), the entries of the fields
 annotated with a tensorclass (or `Optional` of one) that are tensordicts become
-instances of that tensorclass, recursively. They are set in a shallow copy of
+instances of that tensorclass, recursively, and so do the rows of a field annotated
+`Packed[T]` (see [`Packed`](tensordict.Packed.html#tensordict.Packed)). They are set in a shallow copy of
 `tensordict`, which keeps its own entries. An entry with keys that the annotated
 class does not declare stays a tensordict. Other backends are wrapped as they are:
 setting a tensorclass in them would write to their storage (e.g. an H5 file).
@@ -607,6 +608,11 @@ does.
 
 ## Tutorials that use `TensorClass`
 
+![](../../_images/sphx_glr_packed_crystals_thumb.png)
+
+[Training on crystals of different sizes](../../tutorials/packed_crystals.html)
+
+Training on crystals of different sizes
 ![](../../_images/sphx_glr_tensorclass_fashion_thumb.png)
 
 [Using tensorclasses for datasets](../../tutorials/tensorclass_fashion.html)

@@ -128,6 +128,10 @@ The default `collate_fn` gives the same batches, so you need to pass
 'LazyStackedTensorDict'
 ```
 
+To compute on the points of all the clouds in one call, put them in a
+[`Packed`](reference/generated/tensordict.Packed.html#tensordict.Packed) entry. The default `collate_fn` then puts them one
+cloud after the other, without padding (see [Packed entries](variable_size_batches.html#packed-entries)).
+
 To pad some entries instead, each with its own value, or to stack them as
 jagged nested tensors, pass the keyword arguments of
 [`collate()`](reference/generated/tensordict.collate.html#tensordict.collate) with [`functools.partial()`](https://docs.python.org/3/library/functools.html#functools.partial). The other
