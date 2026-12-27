@@ -1517,7 +1517,7 @@ class TestTensorDicts(TestTensorDictsBase):
         assert (td == 1).all()
 
     def test_flatten_decorator_inplace_to_last_dim(self, td_name, device):
-        # this block kept the flat shape before gh-2700: it still does, and warns
+        # this block kept the flat shape before gh-2700: it restores it now
         td = getattr(self, td_name)(device)
         td.unlock_()
         if td_name in (
@@ -1531,10 +1531,10 @@ class TestTensorDicts(TestTensorDictsBase):
             "unsqueezed_td",
         ):
             return
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            with td.flatten(0, -1, inplace=True):
-                pass
-        assert td.batch_size == (24,)
+        batch_size = td.batch_size
+        with td.flatten(0, -1, inplace=True) as flat:
+            assert flat.batch_size == (24,)
+        assert td.batch_size == batch_size
 
     def test_flatten_unflatten_bis(self, td_name, device):
         td = getattr(self, td_name)(device)
@@ -7399,20 +7399,18 @@ def test_flatten_keys_context_manager_keyword_separator_overlap():
 @pytest.mark.parametrize("keyword", [False, True])
 def test_flatten_keys_context_manager_keyword_separator_inplace(keyword):
     # #3430 changes the non-inplace with-blocks only: with inplace=True, the
-    # keyword separator keeps the keys flat with a FutureWarning (gh-2700),
+    # keyword separator restores the keys as the positional one (gh-2700),
     # and unflatten_keys leaves the keys that it left before.
     td = TensorDict(a=torch.ones(2), b={"c": torch.ones(2)}, batch_size=[2])
-    if keyword:
-        with pytest.warns(FutureWarning, match="keys flat"):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        if keyword:
             with td.flatten_keys(separator="/", inplace=True):
                 pass
-        assert set(td.keys(True, True)) == {"a", "b/c"}
-    else:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
+        else:
             with td.flatten_keys("/", inplace=True):
                 pass
-        assert set(td.keys(True, True)) == {"a", ("b", "c")}
+    assert set(td.keys(True, True)) == {"a", ("b", "c")}
 
     td = TensorDict({"a": torch.ones(2), "b/c": torch.ones(2)}, batch_size=[2])
     with warnings.catch_warnings():

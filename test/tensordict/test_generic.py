@@ -6842,9 +6842,9 @@ print("done")
         t[0][1].extend([0, 2])
         assert isinstance(TensorDict.from_any(t), NonTensorStack)
 
-    def test_from_any_structseq_warns(self):
-        # from_any converts a torch.return_types result like a tuple, with the
-        # keys "0", "1", and warns that 0.17 gives its field names instead
+    def test_from_any_structseq(self):
+        # from_any keys a torch.return_types result by its field names, like a
+        # namedtuple (#2139)
         t = torch.arange(12.0).reshape(3, 4)
         NT = namedtuple("NT", ["a", "b"])
         calls = [
@@ -6856,15 +6856,13 @@ print("done")
             (lambda: TensorDict.from_dict({"x": t.sort(1)}), ("x",)),
         ]
         for call, key in calls:
-            with pytest.warns(
-                FutureWarning, match="Starting with TensorDict 0.17"
-            ) as record:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
                 td = call()
-            assert [w.filename for w in record] == [__file__]
             sub = td[key] if key else td
-            assert set(sub.keys()) == {"0", "1"}
-            assert (sub["0"] == t.sort(1).values).all()
-            assert (sub["1"] == t.sort(1).indices).all()
+            assert set(sub.keys()) == {"values", "indices"}
+            assert (sub["values"] == t.sort(1).values).all()
+            assert (sub["indices"] == t.sort(1).indices).all()
         # other tuples, and the explicit from_namedtuple and from_tuple, do not warn
         with warnings.catch_warnings():
             warnings.simplefilter("error")
@@ -7686,7 +7684,7 @@ print("done")
                 TensorDict.from_dict({"c": cls})
             assert is_tensorclass(TensorDict.from_dataclass(cls, as_tensorclass=True))
 
-    def test_from_dataclass_type_defaults_warns(self):
+    def test_from_dataclass_type_defaults(self):
         # https://github.com/pytorch/tensordict/issues/2960
         @dataclass
         class Defaults:
@@ -7696,17 +7694,13 @@ print("done")
         class Holder:
             cfg: type = Defaults
 
-        # A type whose fields all have defaults gives a tensordict of them,
-        # with a warning: from 0.17 from_dataclass raises and the others keep
-        # the type.
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            assert TensorDict.from_dataclass(Defaults)["n"] == 3
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            assert TensorDict.from_any(Defaults)["n"] == 3
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            assert TensorDict.from_dict({"c": Defaults})["c", "n"] == 3
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            assert TensorDict.from_dataclass(Holder())["cfg", "n"] == 3
+        # A type whose fields all have defaults: from_dataclass raises and the
+        # others keep the type.
+        with pytest.raises(TypeError, match="Pass an instance"):
+            TensorDict.from_dataclass(Defaults)
+        assert TensorDict.from_any(Defaults) is Defaults
+        assert TensorDict.from_dict({"c": Defaults})["c"] is Defaults
+        assert TensorDict.from_dataclass(Holder())["cfg"] is Defaults
         # Instances, as_tensorclass=True and the constructor stay silent.
         with warnings.catch_warnings(record=True) as record:
             warnings.simplefilter("always")
@@ -8403,27 +8397,24 @@ print("done")
 
     def test_from_list_names_mismatch(self):
         data = [{"a": torch.zeros(3)}, {"a": torch.zeros(3)}]
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            td = TensorDict.from_list(data, batch_dims=1, names=["x", "y"])
-        assert td.names == [None]
+        with pytest.raises(ValueError, match="2 names for a result with 1 batch"):
+            TensorDict.from_list(data, batch_dims=1, names=["x", "y"])
         with pytest.raises(ValueError):
             TensorDict.from_list(data, batch_size=[2, 3], names=["x"])
 
-    def test_from_list_tensor_collections_warn(self):
+    def test_from_list_tensor_collections(self):
         # https://github.com/pytorch/tensordict/issues/2979
+        # batch_size and device apply to the tensor collections of the list
         td = TensorDict(a=torch.zeros(3))
         td3 = TensorDict(a=torch.zeros(3), batch_size=[3])
-        with pytest.warns(FutureWarning, match="batch_size.* for the tensor"):
-            assert TensorDict.from_list([td, td], batch_size=[2, 3]).batch_size == (2,)
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            out = TensorDict.from_list([td3, td3], batch_size=[2])
-        assert out.batch_size == (2, 3)
-        with pytest.warns(FutureWarning, match="device.* for the tensor"):
-            assert TensorDict.from_list([td, td], device="meta").device is None
-        # silent when the result has the batch size and device asked for
         data = [{"a": torch.zeros(3)}, {"a": torch.zeros(3)}]
         with warnings.catch_warnings():
             warnings.simplefilter("error")
+            out = TensorDict.from_list([td, td], batch_size=[2, 3])
+            assert out.batch_size == (2, 3)
+            assert TensorDict.from_list([td3, td3], batch_size=[2]).batch_size == (2,)
+            out = TensorDict.from_list([td, td], device="meta")
+            assert out.device == torch.device("meta")
             out = TensorDict.from_list([td3, td3], batch_size=[2, 3])
             assert out.batch_size == (2, 3)
             assert TensorDict.from_list([td, td], batch_size=2).batch_size == (2,)
@@ -8450,8 +8441,9 @@ print("done")
         assert out.batch_size == (2,)
         assert (out["a"] == 0).all()
 
-    def test_from_batch_dims_without_auto_batch_size_warns(self):
+    def test_from_batch_dims_without_auto_batch_size(self):
         # https://github.com/pytorch/tensordict/issues/2979
+        # batch_dims turns auto_batch_size on
         @dataclass
         class Data:
             a: torch.Tensor
@@ -8474,16 +8466,14 @@ print("done")
         ]
         for call in calls:
             expected = call(auto_batch_size=True, batch_dims=1)
-            with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
                 td = call(batch_dims=1)
-            # the result is the one without batch_dims, until 0.17
-            assert td.batch_size == call().batch_size != expected.batch_size
-        with pytest.warns(FutureWarning, match="from_tuple ignores batch_dims=1") as w:
-            td = TensorDict.from_tuple((x,), batch_dims=1, batch_size=[3])
-        assert td.batch_size == (3,)
-        # auto_batch_size=True with batch_size raises: the message does not advise it
-        assert not any("Pass auto_batch_size=True" in str(m.message) for m in w)
-        # silent where turning auto_batch_size on gives the same result
+            assert td.batch_size == expected.batch_size != call().batch_size
+        # as auto_batch_size=True, it raises with a batch_size
+        with pytest.raises(TypeError, match="Conflicting batch sizes"):
+            TensorDict.from_tuple((x,), batch_dims=1, batch_size=[3])
+        # the calls whose result does not change
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             assert TensorDict.from_tuple((1, 2), batch_dims=1).batch_size == ()
@@ -8822,9 +8812,8 @@ print("done")
         assert type(pytree_recon) is NT
         assert (pytree_recon.a == nt.a).all()
         assert (pytree_recon.b == nt.b).all()
-        # without auto_batch_size, batch_dims is ignored until TensorDict 0.17
-        with pytest.warns(FutureWarning, match="from_pytree ignores batch_dims"):
-            assert TensorDict.from_pytree(nt, batch_dims=1).batch_size == ()
+        # batch_dims turns auto_batch_size on
+        assert TensorDict.from_pytree(nt, batch_dims=1).batch_size == (3,)
         # an int batch_size with batch_dims gives the same batch size as for lists
         td = TensorDict.from_pytree(nt, batch_size=3, batch_dims=1)
         assert td.batch_size == (3,)
@@ -20420,8 +20409,7 @@ print("done")
     @pytest.mark.parametrize("finish_writer", [None, True, False])
     def test_to_mds_writer_finish(self, tmpdir, finish_writer):
         # after a tensordict with batch dims, a writer passed by the caller is
-        # finished unless finish_writer=False; the default warns that it stays
-        # open from 0.17 (#2967)
+        # left open unless finish_writer=True (#2967)
         from streaming import MDSWriter
 
         td = TensorDict(a=torch.arange(4), batch_size=[4])
@@ -20431,19 +20419,15 @@ print("done")
         with warnings.catch_warnings(record=True) as record:
             warnings.simplefilter("always")
             td[:2].to_mds(out=tmpdir, writer=writer, finish_writer=finish_writer)
-        record = [w for w in record if "finish_writer" in str(w.message)]
-        assert len(record) == (finish_writer is None)
-        if record:
-            assert record[0].category is FutureWarning
-            assert record[0].filename == __file__
+        assert not [w for w in record if "finish_writer" in str(w.message)]
         index = os.path.join(tmpdir, "index.json")
-        assert os.path.exists(index) == (finish_writer is not False)
-        if finish_writer is False:
+        assert os.path.exists(index) == (finish_writer is True)
+        if finish_writer is not True:
             td[2:].to_mds(out=tmpdir, writer=writer, finish_writer=False)
             writer.finish()
 
         dataset = streaming_dataset(local=tmpdir, remote=None, batch_size=1)
-        n = 4 if finish_writer is False else 2
+        n = 2 if finish_writer is True else 4
         assert len(dataset) == n
         test_td = TensorDict.from_list([dataset[i] for i in range(n)])
         assert (test_td["a"] == td["a"][:n]).all()
@@ -22512,36 +22496,27 @@ print("done")
     @pytest.mark.parametrize("operand", [None, "abc"])
     def test_comparison_unsupported_operand(self, operand):
         # An operand that is not a tensor, number, dict or tensor collection
-        # gives a bool: True for != and ^, False for the other ops. All but
-        # == and != warn that they return NotImplemented from 0.17 (#2979).
+        # gives NotImplemented, so Python raises a TypeError, except for == and
+        # !=, which give False and True, as for torch tensors (#2979).
         td = TensorDict(a=torch.zeros(3, dtype=torch.long), batch_size=[3])
         for op, result in (
             ("__eq__", False),
             ("__ne__", True),
-            ("__lt__", False),
-            ("__le__", False),
-            ("__gt__", False),
-            ("__ge__", False),
-            ("__or__", False),
-            ("__xor__", True),
+            ("__lt__", NotImplemented),
+            ("__le__", NotImplemented),
+            ("__gt__", NotImplemented),
+            ("__ge__", NotImplemented),
+            ("__or__", NotImplemented),
+            ("__xor__", NotImplemented),
         ):
-            with warnings.catch_warnings(record=True) as record:
-                warnings.simplefilter("always")
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
                 assert getattr(td, op)(operand) is result
-            record = [w for w in record if "NotImplemented" in str(w.message)]
-            if op in ("__eq__", "__ne__"):
-                assert not record, op
-                continue
-            assert len(record) == 1, op
-            assert record[0].category is FutureWarning
-            assert f"{op} got an operand of type {type(operand).__name__}" in str(
-                record[0].message
-            )
-            assert "Starting with TensorDict 0.17" in str(record[0].message)
-        with pytest.warns(FutureWarning, match="__xor__ got an operand") as record:
-            assert (operand ^ td) is True
-        assert record[0].filename == __file__
-        # the operands that keep their result in 0.17 stay silent
+        with pytest.raises(TypeError):
+            _ = td < operand
+        with pytest.raises(TypeError):
+            operand ^ td
+        # the other operands keep their result
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             zeros = torch.zeros(3, dtype=torch.long)
