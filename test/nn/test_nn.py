@@ -9144,6 +9144,73 @@ class TestTensorDictParams:
             pass
         assert (params["w"] == 1).all() == (inner["v"] == 1).all()
 
+    @staticmethod
+    def _file_layout(layout, file):
+        if layout == "root":
+            return file
+        if layout == "nested":
+            return TensorDict(w=torch.zeros(2), sub=file)
+        if layout == "deep":
+            return TensorDict(w=torch.zeros(2), a=TensorDict(b=TensorDict(sub=file)))
+        return TensorDict(w=torch.zeros(2), sub=TensorDictParams(file))
+
+    @pytest.mark.parametrize("keys", ["same", "missing", "extra"])
+    @pytest.mark.parametrize("layout", ["root", "nested", "deep", "params"])
+    @pytest.mark.parametrize("backend", ["h5", "zarr"])
+    def test_load_state_dict_writes_file(self, tmp_path, backend, layout, keys):
+        # #4234: parameters that hold an h5 or zarr file loaded into copies of
+        # it, and the file kept its values. The load gives what it gives in
+        # memory.
+        pytest.importorskip("h5py" if backend == "h5" else "zarr")
+        filename = tmp_path / f"file.{backend}"
+        content = TensorDict(v=torch.zeros(1), x=TensorDict(y=torch.zeros(3)))
+        file = PersistentTensorDict.from_dict(
+            content, filename=filename, backend=backend
+        )
+        params = TensorDictParams(self._file_layout(layout, file))
+        dense = TensorDictParams(self._file_layout(layout, content.clone()))
+        src = dense.data.apply(lambda x: x + 1)
+        strict = keys == "same"
+        if keys == "missing":
+            src = src.exclude(
+                ("x", "y"), ("sub", "x", "y"), ("a", "b", "sub", "x", "y")
+            )
+        state_dict = src.state_dict()
+        if keys == "extra":
+            # Keys that the file lacks are ignored, as in memory.
+            prefix = {"root": (), "deep": ("a", "b", "sub")}.get(layout, ("sub",))
+            src[prefix + ("extra",)] = torch.ones(1)
+            src[prefix + ("x", "extra")] = torch.ones(1)
+            state_dict = dict(src.flatten_keys(".").items())
+        assert params.load_state_dict(state_dict, strict=strict) is params
+        dense.load_state_dict(state_dict, strict=strict)
+        assert (params.data == dense.data).all()
+        file.close()
+        reopened = PersistentTensorDict(filename=filename, backend=backend)
+        expected = dense.data
+        if layout != "root":
+            expected = expected.get(("a", "b", "sub") if layout == "deep" else "sub")
+        assert (reopened == expected).all()
+        reopened.close()
+
+    @pytest.mark.parametrize("layout", ["root", "nested"])
+    def test_load_state_dict_read_only_file(self, tmp_path, layout):
+        # #4234: a file opened read-only keeps its values, and the load
+        # returns and warns nothing, as before.
+        pytest.importorskip("h5py")
+        filename = tmp_path / "file.h5"
+        PersistentTensorDict.from_dict(
+            TensorDict(v=torch.zeros(1)), filename=filename
+        ).close()
+        file = PersistentTensorDict(filename=filename, mode="r")
+        params = TensorDictParams(self._file_layout(layout, file))
+        src = params.data.apply(lambda x: x + 1)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert params.load_state_dict(src.state_dict()) is params
+        assert file["v"].tolist() == [0.0]
+        file.close()
+
     @pytest.mark.parametrize("strict", [False, True])
     def test_load_state_dict_non_tensor_dotted_key(self, strict):
         # #3534: a key with a "." looks like a nested key in a flat state

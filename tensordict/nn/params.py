@@ -383,6 +383,31 @@ def _write_back_data(param_td, data, name):
         param_td._write_back(*data._items_list(True, True), name)
 
 
+def _write_back_files(param_td, data, name):
+    # As _write_back_data, also for the files and stores that param_td holds
+    # in nested TensorDicts or TensorDictParams, whose copies data holds under
+    # the same keys (#4234). Only the tensordicts are visited.
+    if type(param_td) is TensorDict:
+        # data is a TensorDict too
+        for key, value in param_td._tensordict.items():
+            cls = type(value)
+            if cls is TensorDict:
+                _write_back_files(value, data._tensordict[key], name)
+            elif (
+                cls is not Parameter
+                and cls is not Tensor
+                and _is_tensor_collection(cls)
+            ):
+                if isinstance(value, TensorDictParams):
+                    value = value._param_td
+                _write_back_files(value, data._tensordict[key], name)
+    elif param_td._reads_return_copies:
+        # With strict=False, data may hold keys that the file lacks: they
+        # are left out, as in memory.
+        data = data.select(*param_td.keys(True, True), strict=False)
+        _write_back_data(param_td, data, name)
+
+
 def _data_and_non_tensor(value):
     return value if is_non_tensor(value) else value.data
 
@@ -1898,9 +1923,11 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         if assign:
             self._assign_state_dict(state_dict, strict, from_flatten)
             return self
-        self.data.load_state_dict(
+        # load_state_dict returns the copy of the parameters that it loads.
+        data = self.data.load_state_dict(
             state_dict, strict=strict, assign=assign, from_flatten=from_flatten
         )
+        _write_back_files(self._param_td, data, "load_state_dict")
         return self
 
     def _assign_state_dict(self, state_dict, strict, from_flatten):
