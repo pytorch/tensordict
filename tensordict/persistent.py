@@ -334,6 +334,13 @@ _H5_STR_ATTR = "__tensordict_str__"
 # marks the h5 datasets of a Python int, float, bool or complex that tensordict
 # wrote, with the name of its type (#4246)
 _H5_NUMBER_ATTR = "__tensordict_number__"
+# the type of the NumPy scalar that h5 reads for each marked Python number
+_H5_NUMBER_KINDS = {
+    np.bool_: "bool",
+    np.int64: "int",
+    np.float64: "float",
+    np.complex128: "complex",
+}
 # the lengths of the bytes in an h5 dataset if one of them ends in a NUL character,
 # which h5py drops: an int, or an array of one length per value (#4089)
 _H5_LENGTHS_ATTR = "__tensordict_lengths__"
@@ -597,7 +604,8 @@ class _H5Backend(_PersistentBackend):
                 stacklevel=_user_stacklevel(),
             )
         elif isinstance(value, np.generic) and self._has_attr(node, _H5_NUMBER_ATTR):
-            kind = node.attrs[_H5_NUMBER_ATTR]
+            # h5py is slow to read an attribute: read the mark only for another type
+            kind = _H5_NUMBER_KINDS.get(type(value)) or node.attrs[_H5_NUMBER_ATTR]
             warnings.warn(
                 f"The h5 backend of PersistentTensorDict reads the {kind} "
                 f"{node.name!r}, which tensordict wrote, as numpy."
