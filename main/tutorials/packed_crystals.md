@@ -35,7 +35,7 @@ torch.manual_seed(0)
 ```
 
 ```
-<torch._C.Generator object at 0x7feba1cee6d0>
+<torch._C.Generator object at 0x7f0239b8e6d0>
 ```
 
 ## One crystal
@@ -249,7 +249,7 @@ stacks, and padding.
 simulation, with the same number of particles in each system.
 - [TensorClass: a dataclass of tensors](../tensorclass.html#tensorclass-guide) describes tensorclasses.
 
-**Total running time of the script:** (0 minutes 4.971 seconds)
+**Total running time of the script:** (0 minutes 4.980 seconds)
 
 [`Download Jupyter notebook: packed_crystals.ipynb`](../_downloads/f4a259015e6395c2cd4d1df34ad98d04/packed_crystals.ipynb)
 
