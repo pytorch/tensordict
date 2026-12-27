@@ -3860,21 +3860,6 @@ def _warn_split_keys_kept_in_last() -> None:
     )
 
 
-def _warn_map_seed(method: str) -> None:
-    """Warns that ``method`` seeds its workers alike on every call without a ``generator``, until 0.17 (#2954)."""
-    warnings.warn(
-        f"{method}() got no generator and draws the base seed of its workers "
-        "from a new torch.Generator, so every call seeds them alike. Starting "
-        "with TensorDict 0.17, the default will change to drawing it from the "
-        "global torch RNG, as torch.utils.data.DataLoader does, which also "
-        "advances that RNG by one draw. Pass generator=torch.default_generator "
-        "for the new behaviour now, or generator=torch.Generator() to keep the "
-        "current seeds.",
-        FutureWarning,
-        stacklevel=_user_stacklevel(),
-    )
-
-
 @lru_cache(maxsize=128)
 def _update_keys_nest(keys_to_update: Sequence[tuple[str, ...]]) -> bool:
     """Whether a key of ``keys_to_update`` is strictly under another one."""
@@ -4093,19 +4078,12 @@ def _trie_keys(trie: dict, prefix: tuple[str, ...] = ()) -> Iterator[tuple[str, 
             yield from _trie_keys(child, (*prefix, part))
 
 
-def _warn_unsupported_operand(op: str, other: Any, result: bool) -> None:
-    """Warns that ``op`` (``"__xor__"``, ``"__lt__"``, ...) returns ``result`` for ``other``, which is not a tensor collection, a tensor or a number, until 0.17 (#2979)."""
-    if is_compiling():
-        return
-    warnings.warn(
-        f"{op} got an operand of type {type(other).__name__}, which is not a "
-        f"tensordict, a tensor or a number, and returns {result}. Starting "
-        "with TensorDict 0.17, the default will change to returning "
-        "NotImplemented, so that Python raises a TypeError, as it does for "
-        "torch tensors and for the & operator.",
-        FutureWarning,
-        stacklevel=_user_stacklevel(),
-    )
+def _unsupported_operand(symbol: str, self: Any, other: Any) -> TypeError:
+    """Returns the ``TypeError`` that Python raises when no operand of ``symbol`` (``"<"``, ``"|"``, ...) supports the other."""
+    names = f"'{type(self).__name__}' and '{type(other).__name__}'"
+    if symbol in ("|", "^"):
+        return TypeError(f"unsupported operand type(s) for {symbol}: {names}")
+    return TypeError(f"'{symbol}' not supported between instances of {names}")
 
 
 def _warn_get_kwargs(
@@ -5720,12 +5698,13 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
     # method (notably under ``torch.compile`` where that decorator
     # short-circuits and never writes the attribute).
     _last_op = None
-    # Set by flatten(inplace=True): (start_dim, merged sizes), which a
-    # with-block around the call reads on exit.
+    # Set by flatten(inplace=True): (start_dim, merged sizes, names before),
+    # which a with-block around the call reads on exit.
     _inplace_flatten_sizes = None
-    # Set by flatten_keys(inplace=True): whether unflatten_keys undoes it,
-    # that is, no key held the separator before. A with-block reads it on exit.
-    _inplace_flatten_keys_exact = None
+    # Set by flatten_keys(inplace=True): ({flat key: key before}, {root key:
+    # nested tensordict that it removed}), which a with-block around the call
+    # reads on exit.
+    _inplace_flatten_keys = None
     # Class-level default; instances populate this on lock_() so locked-
     # fast-paths can avoid iterating ``_tensordict`` (which would emit
     # DICT_KEYS_MATCH guards under Dynamo). Cleared on unlock_().
@@ -6305,6 +6284,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # the vmap level that marks a lazy stack (#3594, #3621): the copy
             # is read after that vmap returns, or in another process
             "_vmap_mark",
+            # the nested tensordicts that flatten_keys(inplace=True) removed,
+            # kept for a with-block, which the copy is not in
+            "_inplace_flatten_keys",
         ):
             result.pop(key, None)
         return result
@@ -12739,16 +12721,12 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 base seed plus ``i``, and NumPy with a seed derived from both,
                 so that the workers draw different random numbers. This makes the workers independent,
                 not the results reproducible: which worker gets which chunk
-                changes from call to call. Defaults to ``None``, which uses a
-                new :class:`torch.Generator`, so the base seed is the same on
-                every call, and emits a :class:`FutureWarning`. Starting with
-                TensorDict 0.17, the default will change to drawing the base
-                seed from the global torch RNG, as
-                :class:`~torch.utils.data.DataLoader` does, which also advances
-                it by one draw. Pass ``generator=torch.default_generator`` for
-                that behaviour now, or ``generator=torch.Generator()`` to keep
-                the current seeds. To leave the workers unseeded, pass a
-                ``pool``.
+                changes from call to call. Defaults to ``None``, which draws
+                the base seed from the global torch RNG, as
+                :class:`~torch.utils.data.DataLoader` does, and advances it by
+                one draw (since TensorDict 0.17). Pass
+                ``generator=torch.Generator()`` to get the same base seed on
+                every call. To leave the workers unseeded, pass a ``pool``.
             max_tasks_per_child (int, optional): the number of chunks a worker
                 process handles before it is replaced by a new one. Defaults to
                 ``None``, which keeps the workers for the whole call.
@@ -12789,11 +12767,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
                 if __name__ == "__main__":
                     data = TensorDict({"x": torch.zeros(1, 1_000)}, [1, 1_000]).memmap_()
-                    # generator=torch.default_generator seeds the workers from
-                    # the global RNG, the default from TensorDict 0.17.
-                    data = data.map(
-                        process_data, dim=1, num_workers=2, generator=torch.default_generator
-                    )
+                    data = data.map(process_data, dim=1, num_workers=2)
                     print(data["y"][:, :10])
                     # tensor([[1., 1., 1., 1., 1., 1., 1., 1., 1., 1.]])
         """
@@ -12802,9 +12776,6 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         if pool is None:
             if num_workers is None:
                 num_workers = mp.cpu_count()  # Get the number of CPU cores
-            if generator is None:
-                _warn_map_seed("map")
-                generator = torch.Generator()
             seed = (
                 torch.empty((), dtype=torch.int64).random_(generator=generator).item()
             )
@@ -12913,16 +12884,12 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 base seed plus ``i``, and NumPy with a seed derived from both,
                 so that the workers draw different random numbers. This makes the workers independent,
                 not the results reproducible: which worker gets which chunk
-                changes from call to call. Defaults to ``None``, which uses a
-                new :class:`torch.Generator`, so the base seed is the same on
-                every call, and emits a :class:`FutureWarning`. Starting with
-                TensorDict 0.17, the default will change to drawing the base
-                seed from the global torch RNG, as
-                :class:`~torch.utils.data.DataLoader` does, which also advances
-                it by one draw. Pass ``generator=torch.default_generator`` for
-                that behaviour now, or ``generator=torch.Generator()`` to keep
-                the current seeds. To leave the workers unseeded, pass a
-                ``pool``.
+                changes from call to call. Defaults to ``None``, which draws
+                the base seed from the global torch RNG, as
+                :class:`~torch.utils.data.DataLoader` does, and advances it by
+                one draw (since TensorDict 0.17). Pass
+                ``generator=torch.Generator()`` to get the same base seed on
+                every call. To leave the workers unseeded, pass a ``pool``.
             max_tasks_per_child (int, optional): the number of chunks a worker
                 process handles before it is replaced by a new one. Defaults to
                 ``None``, which keeps the workers for the whole call.
@@ -12962,14 +12929,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
                 if __name__ == "__main__":
                     data = TensorDict({"x": torch.zeros(1, 1_000)}, [1, 1_000]).memmap_()
-                    # generator=torch.default_generator seeds the workers from
-                    # the global RNG, the default from TensorDict 0.17.
                     for sample in data.map_iter(
-                        process_data,
-                        dim=1,
-                        num_workers=2,
-                        chunksize=5,
-                        generator=torch.default_generator,
+                        process_data, dim=1, num_workers=2, chunksize=5
                     ):
                         print(sample["y"])
                         # tensor([[1., 1., 1., 1., 1.]])
@@ -12980,9 +12941,6 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         if pool is None:
             if num_workers is None:
                 num_workers = mp.cpu_count()  # Get the number of CPU cores
-            if generator is None:
-                _warn_map_seed("map_iter")
-                generator = torch.Generator()
             seed = (
                 torch.empty((), dtype=torch.int64).random_(generator=generator).item()
             )
@@ -13623,12 +13581,15 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 if not _is_tensorclass(type(self))
                 else self._tensordict._last_op_queue
             )
-        if is_tc:
-            # get last-op from tensordict - that's where it's written
-            _last_op = self._tensordict._last_op
-        else:
-            _last_op = self._last_op
-        _last_op_queue.append(_last_op)
+        holder = self._tensordict if is_tc else self
+        # get last-op from tensordict - that's where it's written
+        _last_op = holder._last_op
+        # flatten(inplace=True) and flatten_keys(inplace=True) record what
+        # the exit undoes: keep the record of this block from the calls in it
+        record = None
+        if _last_op is not None and _last_op[0] in ("flatten", "flatten_keys"):
+            record = holder._inplace_flatten_sizes, holder._inplace_flatten_keys
+        _last_op_queue.append((_last_op, record))
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> Any:
@@ -13637,11 +13598,10 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         if is_compiling():
             self.clear_refs_for_compile_()
         is_tc = _is_tensorclass(type(self))
-        _last_op = (
-            self._last_op_queue.pop()
-            if not is_tc
-            else self._tensordict._last_op_queue.pop()
-        )
+        holder = self._tensordict if is_tc else self
+        _last_op, record = holder._last_op_queue.pop()
+        if record is not None:
+            holder._inplace_flatten_sizes, holder._inplace_flatten_keys = record
         if exc_type is not None:
             # Any exception, a KeyboardInterrupt or a SystemExit included.
             # to_module, lock_ and unlock_ change the original object on entry:
@@ -14410,9 +14370,6 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             raise KeyError(
                 f"Flattening keys in tensordict causes keys {conflicts} to collide."
             )
-        self._inplace_flatten_keys_exact = not any(
-            separator in part for key in all_leaves for part in key
-        )
         # we will need to remove the empty tensordicts later on, but not the
         # leaves that sit at the root
         root_keys = set(self.keys())
@@ -14420,6 +14377,10 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             self.rename_key_(leaf, leaf_flat)
             if len(leaf) == 1:
                 root_keys.discard(leaf[0])
+        # a with-block puts the nested tensordicts back, so that they keep
+        # their class, batch size and names
+        nodes = {key: self._get_str(key, NO_DEFAULT) for key in root_keys}
+        self._inplace_flatten_keys = dict(zip(all_leaves_flat, all_leaves)), nodes
         self.exclude(*root_keys, inplace=True)
         return self
 

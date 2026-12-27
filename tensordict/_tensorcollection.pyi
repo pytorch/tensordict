@@ -1581,7 +1581,7 @@ class TensorCollection:
         out: str | tuple[str, str],
         columns: dict[str, str] | None = None,
         writer: MDSWriter | None = None,
-        finish_writer: builtins.bool | None = None,
+        finish_writer: builtins.bool = False,
     ) -> None: ...
     def to_dict(
         self,

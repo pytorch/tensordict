@@ -6875,6 +6875,22 @@ print("done")
             assert set(td.keys()) == {"values", "indices"}
             assert set(TensorDict.from_tuple(t.sort(1)).keys()) == {"0", "1"}
 
+    def test_from_any_structseq_unnamed_fields(self):
+        # #2139: from_any keeps the tuple keys of a structseq with unnamed
+        # fields, so that none of the 10 values of an os.stat_result is lost
+        st = os.stat(__file__)
+        assert type(st).n_unnamed_fields > 0
+        keys = {str(i) for i in range(len(st))}
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            for td in (
+                TensorDict.from_any(st),
+                from_any(st),
+                TensorDict.from_any({"x": st})["x"],
+            ):
+                assert set(td.keys()) == keys
+                assert [td[str(i)].item() for i in range(len(st))] == list(st)
+
     def test_from_any_userdict(self):
         class D(UserDict): ...
 
@@ -7734,6 +7750,20 @@ print("done")
         assert td.batch_size == (3,)
         assert td.get("b").batch_size == (3, 2)
 
+    @pytest.mark.parametrize("batch_dims", [False, 0.0, True])
+    def test_from_any_dataclass_batch_dims_not_int(self, batch_dims):
+        # #2979: batch_dims alone turns auto_batch_size on and applies as given,
+        # where auto_batch_size=True ignores a batch_dims that is not an int
+        @dataclass
+        class MyClass:
+            a: torch.Tensor
+
+        obj = MyClass(a=torch.zeros(3, 4))
+        expected = torch.Size([3, 4][: int(batch_dims)])
+        assert TensorDict.from_any(obj, batch_dims=batch_dims).batch_size == expected
+        td = TensorDict.from_any(obj, auto_batch_size=True, batch_dims=batch_dims)
+        assert td.batch_size == (3, 4)
+
     @pytest.mark.parametrize("batch_size", [None, [3, 4]])
     @pytest.mark.parametrize("batch_dims", [None, 1, 2])
     @pytest.mark.parametrize("device", get_available_devices())
@@ -8402,6 +8432,23 @@ print("done")
             out = TensorDict.from_list(data, batch_size=[2, 3], device="meta")
             assert out.batch_size == (2, 3) and out.device == torch.device("meta")
             assert TensorDict.from_list([td, td], batch_dims=2).batch_size == (2,)
+
+    @pytest.mark.parametrize("lazy", [None, True])
+    def test_from_list_mixed_nested_batch_size(self, lazy):
+        # #2979: a nested tensordict keeps its batch size when from_list
+        # applies the batch size to a tensor collection of the list, so a lazy
+        # stack that could not read it raises at the call.
+        nested = TensorDict(c=torch.zeros(3), batch_size=[3])
+        data = [
+            {"a": torch.zeros(3), "b": {"c": torch.zeros(3)}},
+            TensorDict(a=torch.zeros(3), b=nested, batch_size=[3]),
+        ]
+        with pytest.raises(RuntimeError, match="batch sizes in tensordicts differs"):
+            TensorDict.from_list(data, batch_size=[2], lazy=lazy)
+        data = [{"a": torch.zeros(3)}, TensorDict(a=torch.zeros(3), batch_size=[3])]
+        out = TensorDict.from_list(data, batch_size=[2], lazy=lazy)
+        assert out.batch_size == (2,)
+        assert (out["a"] == 0).all()
 
     def test_from_batch_dims_without_auto_batch_size_warns(self):
         # https://github.com/pytorch/tensordict/issues/2979

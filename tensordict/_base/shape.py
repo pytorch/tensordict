@@ -3122,12 +3122,13 @@ class _ShapeOps:
             def nested_fn(nested):
                 nested.flatten(start_dim, end_dim, inplace=True)
 
-            # the sizes that a with-block restores on exit
+            # the sizes and names that a with-block restores on exit
             sizes = self.batch_size[start_dim : end_dim + 1]
+            old_names = None if names is None else self.names
             self._inplace_rebind_leaves(flatten, nested_fn, torch.Size(batch_size))
             if names is not None:
                 self.names = names
-            self._inplace_flatten_sizes = (start_dim, sizes)
+            self._inplace_flatten_sizes = (start_dim, sizes, old_names)
             return self
         if _is_packed(type(self)) or start_dim != end_dim:
             return self._reshape(torch.Size(batch_size), names, flatten)

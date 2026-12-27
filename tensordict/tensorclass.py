@@ -88,8 +88,8 @@ from tensordict.base import (
     _SELF_NESTING_ERROR,
     _TENSORDICTBASE_MIXINS,
     _UNSET,
+    _unsupported_operand,
     _warn_get_kwargs,
-    _warn_unsupported_operand,
     CompatibleType,
 )
 from tensordict.utils import (  # @manual=//pytorch/tensordict:_C
@@ -115,7 +115,6 @@ from tensordict.utils import (  # @manual=//pytorch/tensordict:_C
     _TENSORCLASS_MEMO,
     _unravel_key_to_tuple,
     _user_stacklevel,
-    _warn_batch_dims_ignored,
     _zip_strict,
     capture_non_tensor_stack,
     DeviceType,
@@ -887,13 +886,10 @@ def from_dataclass(
         auto_batch_size (bool, optional): for an instance, if ``True``, sets
             the batch size to the largest leading shape that all the entries
             share. Exclusive with ``batch_size``. Defaults to ``False``.
-        batch_dims (int, optional): with ``auto_batch_size``, the maximum
-            number of batch dimensions. Ignored without ``auto_batch_size``,
-            with a ``FutureWarning`` when it would change the result.
-            Starting with TensorDict 0.17, the default will change to
-            turning on ``auto_batch_size`` when ``batch_dims`` is given, as
-            ``from_dict`` does. Defaults to ``None``, which allows as many as
-            the entries share.
+        batch_dims (int, optional): for an instance, the maximum number of
+            batch dimensions. Turns on ``auto_batch_size`` (since TensorDict
+            0.17). Defaults to ``None``, which allows as many as the entries
+            share.
         batch_size (torch.Size or list of int, optional): for an instance, the
             batch size of the result: the leading dimensions that all its
             entries share. Defaults to ``None``, which gives an empty batch
@@ -1024,14 +1020,12 @@ def from_dataclass(
         for key in clz._tensordict_fields:
             data[key] = getattr(obj, key)
     result = clz(**data, batch_size=batch_size, device=device)
-    if auto_batch_size:
+    if auto_batch_size or batch_dims is not None:
         if batch_size is not None:
             raise TypeError(
                 TensorDictBase._CONFLICTING_BATCH_SIZES.format("from_dataclass")
             )
         result = result.auto_batch_size_(batch_dims=batch_dims)
-    elif batch_dims is not None:
-        _warn_batch_dims_ignored("from_dataclass", result, batch_dims, batch_size)
     return result
 
 
@@ -4308,7 +4302,7 @@ def _record_tensorclass(tc, result, last_op):
 
 def _exit(self, exc_type, exc_val, exc_tb):
     queue = getattr(self._tensordict, "_last_op_queue", None)
-    last_op = queue[-1] if queue else None
+    last_op = queue[-1][0] if queue else None
     result = TensorDict.__exit__(self, exc_type, exc_val, exc_tb)
     if exc_type is None and last_op is not None:
         dest = last_op[1][2]
@@ -6586,7 +6580,7 @@ def _ne(self, other: object) -> bool:
     return _from_tensordict_with_none(self, tensor)
 
 
-def _or(self, other: object) -> bool:
+def _or(self, other: object) -> TensorCollection:
     """Computes the element-wise logical OR of the tensorclass and another object.
 
     As for a tensordict, the result is not locked and, except with a tensor
@@ -6598,17 +6592,19 @@ def _or(self, other: object) -> bool:
             which case the equality check will be propagated to the leaves.
 
     Returns:
-        ``False`` if ``other`` is not a tensor collection, a dict, a number or
-        a tensor, with a ``FutureWarning``: starting with TensorDict 0.17, the
-        default will change to returning ``NotImplemented``, so that Python
-        raises a ``TypeError``. Otherwise a tensorclass of boolean tensors.
+        A tensorclass of boolean tensors, or ``NotImplemented`` if ``other`` is
+        not a tensor collection, a dict, a number or a tensor, so that Python
+        raises a ``TypeError`` (since TensorDict 0.17).
 
     """
     if not is_tensor_collection(other) and not isinstance(
         other, (dict, numbers.Number, Tensor)
     ):
-        _warn_unsupported_operand("__or__", other, False)
-        return False
+        if is_compiling():
+            # Dynamo can return NotImplemented to the caller instead of
+            # raising: raise as Python does
+            raise _unsupported_operand("|", self, other)
+        return NotImplemented
     if is_tensorclass(other):
         tensor = self._tensordict | other._tensordict
     else:
@@ -6623,7 +6619,7 @@ def _or(self, other: object) -> bool:
     return _from_tensordict_with_none(self, tensor)
 
 
-def _xor(self, other: object) -> bool:
+def _xor(self, other: object) -> TensorCollection:
     """Computes the element-wise exclusive OR of the tensorclass and another object.
 
     As for a tensordict, the result is not locked and, except with a tensor
@@ -6635,17 +6631,19 @@ def _xor(self, other: object) -> bool:
             which case the equality check will be propagated to the leaves.
 
     Returns:
-        ``False`` if ``other`` is not a tensor collection, a dict, a number or
-        a tensor, with a ``FutureWarning``: starting with TensorDict 0.17, the
-        default will change to returning ``NotImplemented``, so that Python
-        raises a ``TypeError``. Otherwise a tensorclass of boolean tensors.
+        A tensorclass of boolean tensors, or ``NotImplemented`` if ``other`` is
+        not a tensor collection, a dict, a number or a tensor, so that Python
+        raises a ``TypeError`` (since TensorDict 0.17).
 
     """
     if not is_tensor_collection(other) and not isinstance(
         other, (dict, numbers.Number, Tensor)
     ):
-        _warn_unsupported_operand("__xor__", other, False)
-        return False
+        if is_compiling():
+            # Dynamo can return NotImplemented to the caller instead of
+            # raising: raise as Python does
+            raise _unsupported_operand("^", self, other)
+        return NotImplemented
     if is_tensorclass(other):
         tensor = self._tensordict ^ other._tensordict
     else:

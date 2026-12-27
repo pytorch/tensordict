@@ -10,6 +10,7 @@ import gc
 import importlib.util
 import inspect
 import io
+import operator
 import pickle
 import platform
 import re
@@ -3362,6 +3363,31 @@ class TestTD:
         detach_c = torch.compile(detach_, fullgraph=True, mode=mode)
         assert detach_c(td) is td
         assert_close(td, expected)
+
+    @pytest.mark.parametrize("fullgraph", [False, True])
+    @pytest.mark.parametrize("reflected", [False, True])
+    @pytest.mark.parametrize("op", ["lt", "le", "gt", "ge", "or_", "xor"])
+    @pytest.mark.parametrize("tc", [False, True])
+    def test_compare_unsupported_operand_ops(self, tc, op, reflected, fullgraph, mode):
+        # #2979: every operator that has no result for an operand that is not
+        # a tensor or a number raises in compiled code, as in eager mode
+        op = getattr(operator, op)
+
+        def compare(td):
+            return op(None, td) if reflected else op(td, None)
+
+        x = torch.ones(3, dtype=torch.bool)
+        td = (
+            MyClass(a=None, b=x, batch_size=[3])
+            if tc
+            else TensorDict(a=x, batch_size=[3])
+        )
+        with pytest.raises(TypeError):
+            compare(td)
+        compare_c = torch.compile(compare, fullgraph=fullgraph, mode=mode)
+        # with fullgraph=True, Dynamo reports the TypeError as unsupported
+        with pytest.raises(torch._dynamo.exc.Unsupported if fullgraph else TypeError):
+            compare_c(td)
 
     @pytest.mark.parametrize("after_empty", ["tensor", "nested"])
     def test_tree_map_empty_nested_first(self, after_empty, mode):
