@@ -331,6 +331,9 @@ class _PersistentBackend:
 
 # marks the h5 string datasets that tensordict wrote
 _H5_STR_ATTR = "__tensordict_str__"
+# marks the h5 datasets of a Python int, float, bool or complex that tensordict
+# wrote, with the name of its type (#4246)
+_H5_NUMBER_ATTR = "__tensordict_number__"
 # the lengths of the bytes in an h5 dataset if one of them ends in a NUL character,
 # which h5py drops: an int, or an array of one length per value (#4089)
 _H5_LENGTHS_ATTR = "__tensordict_lengths__"
@@ -593,6 +596,18 @@ class _H5Backend(_PersistentBackend):
                 FutureWarning,
                 stacklevel=_user_stacklevel(),
             )
+        elif isinstance(value, np.generic) and self._has_attr(node, _H5_NUMBER_ATTR):
+            kind = node.attrs[_H5_NUMBER_ATTR]
+            warnings.warn(
+                f"The h5 backend of PersistentTensorDict reads the {kind} "
+                f"{node.name!r}, which tensordict wrote, as numpy."
+                f"{type(value).__name__}. Starting with TensorDict 0.18, the "
+                f"default will change to reading it as {kind}, as the other "
+                "backends do. To support both, convert only NumPy scalars: "
+                "`value.item() if isinstance(value, np.generic) else value`.",
+                FutureWarning,
+                stacklevel=_user_stacklevel(),
+            )
         if (
             isinstance(value, bytes)
             # np.bytes_ is a fixed-width value: one of full length is complete
@@ -708,6 +723,20 @@ class _H5Backend(_PersistentBackend):
             type(value) is np.ndarray and value.dtype.kind == "S"
         ):
             self._write_lengths(node, value)
+        if isinstance(value, str) or (
+            # the dtype of a non-tensor value carries metadata
+            type(value) is np.ndarray and value.dtype.metadata
+        ):
+            self._write_number_mark(node, value)
+
+    def _write_number_mark(self, node, value) -> None:
+        """Marks ``node`` if ``value``, just written to it, is a Python number, or removes an old mark."""
+        metadata = value.dtype.metadata if isinstance(value, np.ndarray) else None
+        kind = (metadata or {}).get(_H5_NUMBER_ATTR)
+        if kind is not None and value.shape == node.shape:
+            node.attrs[_H5_NUMBER_ATTR] = kind
+        elif self._has_attr(node, _H5_NUMBER_ATTR):
+            del node.attrs[_H5_NUMBER_ATTR]
 
     @staticmethod
     def _check_empty_fits(node, idx, value) -> None:
@@ -989,6 +1018,9 @@ class _H5Backend(_PersistentBackend):
                     node.attrs[_STACK_ATTR] = list(stack_shape)
                 if _H5_LENGTHS_ATTR in (value.dtype.metadata or ()):
                     self._write_lengths(node, value)
+                kind = (value.dtype.metadata or {}).get(_H5_NUMBER_ATTR)
+                if kind is not None:
+                    node.attrs[_H5_NUMBER_ATTR] = kind
             return True
         except (ValueError, OSError) as err:
             if "name already exists" in str(err):
@@ -1012,7 +1044,7 @@ class _H5Backend(_PersistentBackend):
 
     def copy_dataset(self, dest_file, key, src_node, kwargs) -> None:
         node = self._create_dataset(dest_file, key, src_node, kwargs)
-        for attr in (_H5_STR_ATTR, _STACK_ATTR, _H5_LENGTHS_ATTR):
+        for attr in (_H5_STR_ATTR, _STACK_ATTR, _H5_LENGTHS_ATTR, _H5_NUMBER_ATTR):
             if attr in src_node.attrs:
                 node.attrs[attr] = src_node.attrs[attr]
 
@@ -1125,6 +1157,11 @@ class _H5Backend(_PersistentBackend):
 
         out = np.array(value)
         out = out.astype(h5py.opaque_dtype(out.dtype))
+        if type(value) in (int, float, bool, complex):
+            # marks the dataset, to read it as a Python value in 0.18 (#4246)
+            out = out.astype(
+                np.dtype(out.dtype, metadata={_H5_NUMBER_ATTR: type(value).__name__})
+            )
         return self._add_lengths(out, [value]) if isinstance(value, bytes) else out
 
     def encode_non_tensor_stack(self, values, shape, kwargs):
@@ -1998,6 +2035,13 @@ class PersistentTensorDict(
     TensorDict 0.17, the default will change to ``str`` for the strings that
     tensordict wrote, which it marks with an attribute; reading one as
     ``bytes`` warns until then. Strings that other tools wrote stay ``bytes``.
+
+    With the h5 backend, a Python ``int``, ``float``, ``bool`` or ``complex``
+    comes back as a NumPy scalar, such as ``numpy.int64``. Starting with
+    TensorDict 0.18, the default will change to the Python value for the
+    numbers that tensordict wrote, which it marks with an attribute; reading
+    one as a NumPy scalar warns until then. Stored NumPy scalars, and numbers
+    that other tools or older versions wrote, stay NumPy scalars.
 
     Keyword Args:
         batch_size (torch.Size or list of int, optional): the batch size of the
