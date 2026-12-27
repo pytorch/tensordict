@@ -3139,6 +3139,18 @@ class TestFailedSaveKeepsOlderSave:
             tc.memmap_()
         assert self._files(tmp_path) == before
 
+    def test_loaded_tensorclass_attributes(self, tmp_path):
+        # #4174: the folder that memmap_() without a path saves into is not
+        # among the attributes of a loaded tensorclass, nor in its pickle
+        self._td("tensorclass", 1.0).memmap(tmp_path)
+        tc = _TC4183.load_memmap(tmp_path)
+        assert list(tc.__dict__) == ["_tensordict", "_non_tensordict"]
+        assert sorted(vars(tc)) == ["_non_tensordict", "_tensordict"]
+        assert not any(name.startswith("#") for name in dir(tc))
+        # the tensordict pickles as one loaded on its own
+        td = TensorDict.load_memmap(tmp_path / "_tensordict")
+        assert pickle.dumps(tc._tensordict) == pickle.dumps(td)
+
     def test_tensordict_of_tensorclass_without_path(self, tmp_path):
         # #4174: the tensordict of a saved tensorclass still saves into its
         # own folder, and memmap_refresh_() still works

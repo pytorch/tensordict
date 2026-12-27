@@ -23,6 +23,7 @@ import shutil
 import sys
 import tempfile
 import warnings
+import weakref
 from concurrent.futures import wait
 from copy import copy
 from pathlib import Path
@@ -475,9 +476,28 @@ def _check_flat_state_dict_keys(td, prefix: str) -> None:
         )
 
 
-# The key of the folder that a tensorclass was loaded from, in its __dict__:
-# not an identifier, so that no field, attribute or method has it
-_SAVED_FOLDER = "#saved_folder"
+class _SavedFolder(weakref.ref):
+    """A weakref to the tensordict of a tensorclass loaded from ``folder``."""
+
+    __slots__ = ("folder", "key")
+
+
+def _forget_saved_folder(ref: _SavedFolder) -> None:
+    if _SAVED_FOLDERS.get(ref.key) is ref:
+        _SAVED_FOLDERS.pop(ref.key, None)
+
+
+# The folder that a tensorclass was loaded from, by the id() of its tensordict:
+# kept out of both objects, so that no call of either sees it (#4174)
+_SAVED_FOLDERS: dict[int, _SavedFolder] = {}
+
+
+def _record_saved_folder(td, folder) -> None:
+    ref = _SavedFolder(td, _forget_saved_folder)
+    ref.folder, ref.key = folder, id(td)
+    _SAVED_FOLDERS[ref.key] = ref
+
+
 # The data of a non-tensor entry that memmap_() without a path saves into the
 # folder: plain values, by exact type, which map no file
 _PLAIN_DATA_TYPES = frozenset({str, bytes, int, float, bool, complex, type(None)})
@@ -513,8 +533,12 @@ def _saved_folder(td, copy_existing: bool, return_early: bool):
     # folder/_tensordict, its _memmap_prefix. A save there raises if a tensor
     # is mapped to a file of the folder: save into the folder, as
     # memmap_(folder) does, if each such tensor maps the file at its path
-    folder = td.__dict__.get(_SAVED_FOLDER)
-    if folder is None or prefix != folder / "_tensordict":
+    inner = td._tensordict
+    ref = _SAVED_FOLDERS.get(id(inner))
+    if ref is None or ref() is not inner:
+        return prefix
+    folder = ref.folder
+    if prefix != folder / "_tensordict":
         return prefix
     files = os.path.join(os.path.abspath(prefix), "")
     # main's route writes into this folder: a tensor mapped there may be in
