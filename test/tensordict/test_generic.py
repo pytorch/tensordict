@@ -56,6 +56,7 @@ from tensordict import (
     TensorDict,
     TypedTensorDict,
 )
+from tensordict._base import device as td_device, serialization as td_serialization
 from tensordict._indexing import convert_ellipsis_to_idx
 from tensordict._lazy import _CustomOpTensorDict
 from tensordict._td import _SubTensorDict, _TensorDictKeysView, is_tensor_collection
@@ -4778,6 +4779,48 @@ print("done")
         assert bool(syncs) is synced
         assert result["a"].dtype == torch.float64
         assert result["nested", "c"].dtype == torch.float64
+
+    @pytest.mark.parametrize("non_blocking", [None, False, True])
+    @pytest.mark.parametrize("transfer", ["h2d", "d2h"])
+    @pytest.mark.parametrize("consolidated", [True, False])
+    def test_tpu_sync(self, monkeypatch, consolidated, transfer, non_blocking):
+        # torch.tpu.synchronize and torch.tpu.current_stream raise if they are
+        # called from outside of torch. Fake xpu tensors stand in for tpu ones,
+        # which need torch_tpu.
+        def not_allowed(*args, **kwargs):
+            raise RuntimeError("internal to TorchTPU")
+
+        tpu = mock.Mock(synchronize=not_allowed, current_stream=not_allowed)
+        syncs = []
+        for module in (td_device, td_serialization):
+            monkeypatch.setattr(module, "_get_available_device_type", lambda: "tpu")
+            monkeypatch.setattr(module, "_get_device_module", lambda device_type: tpu)
+        monkeypatch.setattr(
+            torch.accelerator, "synchronize", lambda: syncs.append("device")
+        )
+        monkeypatch.setattr(
+            torch.accelerator,
+            "current_stream",
+            lambda device: mock.Mock(
+                synchronize=lambda: syncs.append(("stream", device))
+            ),
+        )
+        with FakeTensorMode():
+            td = TensorDict(a=torch.zeros(3), b=torch.zeros(3, 2), batch_size=[3])
+            if consolidated:
+                td = td.consolidate()
+            if transfer == "d2h":
+                td = td.to("xpu:0", non_blocking=True)
+            td.to("xpu:0" if transfer == "h2d" else "cpu", non_blocking=non_blocking)
+        if consolidated:
+            synced = non_blocking is False or (
+                non_blocking is None and transfer == "d2h"
+            )
+            expected_device = torch.device("xpu", 0) if transfer == "h2d" else "xpu"
+            assert syncs == [("stream", expected_device)] * synced
+        else:
+            # non_blocking=False copies each leaf with a blocking call
+            assert syncs == ["device"] * (non_blocking is None)
 
     @pytest.mark.parametrize(
         "kind",
