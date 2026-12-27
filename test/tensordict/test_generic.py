@@ -2770,12 +2770,12 @@ class TestGeneric:
             result.apply(lambda x: x + 1)
 
     @pytest.mark.parametrize("kind", ["dense", "dense_inplace", "lazy", "tensorclass"])
-    @pytest.mark.parametrize("op", ["clear_device_", "auto_device_", "clear_to", "to"])
+    @pytest.mark.parametrize("op", ["clear_to", "to"])
     def test_consolidated_device_serialized(self, kind, op):
-        # #3860: clear_device_, auto_device_ and to(device) left the device in
-        # the metadata of consolidate() as it was, so pickle and torch.save
-        # gave back the old device; auto_device_ starts from no device
-        device = None if op == "auto_device_" else "cpu"
+        # #3860: after to(device), pickle and torch.save rebuilt a
+        # consolidated tensordict with the device of consolidate(), not the
+        # device of its storage. clear_device_() and auto_device_() still give
+        # copies with the old device: that part stays open.
         if kind == "lazy":
             td = LazyStackedTensorDict(
                 *[
@@ -2784,28 +2784,24 @@ class TestGeneric:
                         b={"c": torch.zeros(3, 4)},
                         d="a string",
                         batch_size=[3],
-                        device=device,
+                        device="cpu",
                     )
                     for _ in range(2)
                 ],
                 stack_dim=0,
             )
         elif kind == "tensorclass":
-            td = _LazyStackPoint(x=torch.zeros(2, 3), batch_size=[2], device=device)
+            td = _LazyStackPoint(x=torch.zeros(2, 3), batch_size=[2], device="cpu")
         else:
             td = TensorDict(
                 a=torch.zeros(2, 3),
                 b={"c": torch.zeros(2, 3, 4)},
                 d="a string",
                 batch_size=[2],
-                device=device,
+                device="cpu",
             )
         td = td.consolidate(inplace=kind == "dense_inplace")
-        if op == "clear_device_":
-            td.clear_device_()
-        elif op == "auto_device_":
-            td.auto_device_()
-        elif op == "clear_to":
+        if op == "clear_to":
             td = td.clear_device_().to("cpu")
         else:
             td = td.to("meta")

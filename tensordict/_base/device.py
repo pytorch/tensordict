@@ -29,7 +29,6 @@ from tensordict.base import (
     _sync_cuda_transfer,
     Buffer,
     is_compiling,
-    is_dynamo_compiling,
     Self,
     T,
 )
@@ -194,10 +193,7 @@ class _DeviceOps:
         }
         if len(devices) == 1:
             self.clear_device_()
-            device = list(devices)[0]
-            self._set_device(device)
-            if not is_dynamo_compiling() and "_consolidated" in self.__dict__:
-                self._set_consolidated_device(device)
+            self._set_device(list(devices)[0])
         else:
             self.clear_device_()
         return self
@@ -274,10 +270,7 @@ class _DeviceOps:
             device(type='cpu')
 
         """
-        result = self._set_device(None)
-        if not is_dynamo_compiling() and "_consolidated" in self.__dict__:
-            self._set_consolidated_device(None)
-        return result
+        return self._set_device(None)
 
     def _set_device(self, device: torch.device) -> Self:
         self._device = device

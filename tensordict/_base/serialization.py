@@ -1864,14 +1864,6 @@ class _Serialization:
             return
         _update_consolidated_metadata(self, consolidated["metadata"])
 
-    def _set_consolidated_device(self, device) -> None:
-        # pickle, torch.save and send rebuild a consolidated tensordict from
-        # the metadata of consolidate(): write the device that
-        # clear_device_() or auto_device_() gave the whole tree into it
-        metadata = self.__dict__["_consolidated"].get("metadata")
-        if metadata is not None:
-            _set_consolidated_metadata_device(metadata, device)
-
     def memmap_(
         self,
         prefix: str | Path | None = None,
@@ -3257,7 +3249,6 @@ class _Serialization:
             if not is_compiling():
                 # copy_dict calls itself too
                 del copy_dict
-            _set_consolidated_metadata_device(result._consolidated["metadata"], device)
         # Ensure the result remains locked to maintain consolidated state integrity
         result.lock_()
         if non_blocking in (False, None):
@@ -3525,27 +3516,6 @@ def _update_consolidated_metadata(td, metadata: dict) -> None:
         ):
             continue
         _update_consolidated_metadata(get(key), value)
-
-
-def _set_consolidated_metadata_device(metadata: dict, device) -> None:
-    """Writes ``device`` as the device of every node and non-tensor entry of a consolidated ``metadata``, in place.
-
-    It follows ``clear_device_()``, ``auto_device_()`` and ``to(device)``,
-    which give the whole tree one device.
-    """
-    device = str(device) if device is not None else None
-    cls_metadata = metadata["cls_metadata"]
-    if "device" in cls_metadata:
-        # a lazy stack records no device: its members do
-        cls_metadata["device"] = device
-    non_tensors = metadata["non_tensors"]
-    for key, (data, batch_size, _) in list(non_tensors.items()):
-        non_tensors[key] = (data, batch_size, device)
-    for key, value in metadata.items():
-        if key not in ("cls_metadata", "non_tensors", "leaves") and isinstance(
-            value, dict
-        ):
-            _set_consolidated_metadata_device(value, device)
 
 
 def _is_leaf_requiring_grad(value) -> bool:
