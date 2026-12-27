@@ -2796,6 +2796,11 @@ class TestFailedSaveKeepsOlderSave:
             tc.unlock_()
             tc.a = torch.full((2, 3), 2.0)
             gc.collect()  # Windows cannot truncate a file that is mapped
+            if not _HAS_PROC_MAPS:
+                self._raises_without_proc(
+                    tmp_path, lambda: tc.memmap_(num_threads=num_threads)
+                )
+                return
             assert tc.memmap_(num_threads=num_threads) is tc
             assert (_TC4183.load_memmap(tmp_path).a == 2).all()
         else:
