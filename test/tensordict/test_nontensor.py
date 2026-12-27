@@ -1779,6 +1779,24 @@ class TestNonTensorData:
         assert (obj.get("s") == 0).all()
         assert (obj.get("z") == 0).all()
 
+    @pytest.mark.parametrize("kind", ["dense", "lazy", "tensorclass"])
+    def test_string_write_over_collection(self, kind):
+        entry = TensorDict(x=torch.zeros(3), batch_size=[3])
+        if kind == "lazy":
+            entry = lazy_stack(list(entry.unbind(0)))
+        elif kind == "tensorclass":
+
+            class Row(TensorClass):
+                x: torch.Tensor
+
+            entry = Row(x=torch.zeros(3), batch_size=[3])
+        td = TensorDict(n=entry, batch_size=[3])
+        with pytest.raises(ValueError, match="Failed to update 'n'"):
+            td[0] = TensorDict(n="text")
+        with pytest.raises(ValueError, match="Failed to update 'n'"):
+            td.update_at_(TensorDict(n="text"), 1)
+        assert not td["n", "x"].any()
+
     @pytest.mark.parametrize(
         "index",
         [torch.tensor([1, 3]), slice(1, 3), [0, 2], torch.tensor([1, 0, 1, 0]) == 1],
