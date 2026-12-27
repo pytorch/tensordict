@@ -5232,6 +5232,34 @@ class TestLazyStack:
         assert not td["n", "y"].any()
         assert not td["x"].any()
 
+    @pytest.mark.parametrize("op", ["lerp", "addcmul"])
+    def test_tensor_and_a_lazy_stack_of_batches_by_member(self, op):
+        # lerp with a tensordict weight by keyword, and addcmul with a tensor of
+        # the batch shape, give each member of a lazy stack of batches its result:
+        # the line-up of main for a lazy stack does not read Packed entries
+        def batch(v):
+            b = TensorDict(e=torch.full((2, 2), v), batch_size=[2])
+            rows = TensorDict(pos=torch.full((3, 2), v), batch_size=[3])
+            b["a"] = Packed(rows, counts=torch.tensor([1, 2]))
+            return b
+
+        stack = lazy_stack([batch(1.0), batch(2.0)])
+        other = lazy_stack([batch(3.0), batch(5.0)])
+        if op == "lerp":
+            t = torch.tensor(0.5)
+            got = stack.lerp(t, weight=other)
+            want = [m.lerp(t, weight=other[i]) for i, m in enumerate(stack.tensordicts)]
+        else:
+            t = torch.full((2, 2), 0.3)
+            got = stack.addcmul(t, other)
+            want = [m.addcmul(t[i], other[i]) for i, m in enumerate(stack.tensordicts)]
+        for i in range(2):
+            assert got[i]["a"].counts.tolist() == [1, 2]
+            torch.testing.assert_close(
+                got[i]["a"].rows["pos"], want[i]["a"].rows["pos"]
+            )
+            torch.testing.assert_close(got[i]["e"], want[i]["e"])
+
     def test_densify_keeps_the_name_of_the_stack_dim(self):
         td = lazy_stack(_samples())
         td.names = ["crystal"]

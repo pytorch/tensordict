@@ -1340,6 +1340,12 @@ def _line_up(
     from tensordict._td import TensorDict
 
     other = _unwrap_tensorclass(other)
+    if _PACKED is not None and (
+        (stack._lazy and _holds_packed(stack)) or (other._lazy and _holds_packed(other))
+    ):
+        # a lazy stack does not read the Packed entries of its members, and a
+        # TensorDict of its leaves would not be one: each member gets its part
+        return None
     dense, shapes = _entry_shapes(stack), _entry_shapes(other)
     if dense.keys() != shapes.keys():
         return None
