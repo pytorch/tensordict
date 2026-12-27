@@ -41,20 +41,23 @@ def _consolidated_cls(name: str) -> type:
     )
 
 
-def _consolidated_top_devices(metadata: dict) -> set:
-    """Returns the devices that a consolidated ``metadata`` records for the tensordict, or for the members of a lazy stack."""
-    cls_metadata = metadata["cls_metadata"]
-    if "device" in cls_metadata:
-        return {cls_metadata["device"]}
-    # a lazy stack records no device: its members do
-    return set().union(
-        *(
-            _consolidated_top_devices(value)
-            for key, value in metadata.items()
-            if key not in ("cls_metadata", "non_tensors", "leaves")
-            and isinstance(value, dict)
-        )
-    )
+def _consolidated_storage_device(metadata: dict) -> str | None:
+    """Returns the one device that a consolidated ``metadata`` records for the members of a lazy stack, or ``None``."""
+    device = None
+    for key, value in metadata.items():
+        if key in ("cls_metadata", "non_tensors", "leaves") or not isinstance(
+            value, dict
+        ):
+            continue
+        cls_metadata = value["cls_metadata"]
+        if "device" in cls_metadata:
+            member = cls_metadata["device"]
+        else:
+            member = _consolidated_storage_device(value)
+        if member is None or (device is not None and member != device):
+            return None
+        device = member
+    return device
 
 
 def _rebuild_tensordict_files_consolidated(
@@ -68,11 +71,16 @@ def _rebuild_tensordict_files_consolidated(
     # device equal to that one becomes the storage's. Other devices, such as
     # that of a non-tensor entry of a tensordict with no device, stay.
     remap = {}
-    devices = _consolidated_top_devices(metadata)
-    if len(devices) == 1 and (old_device := devices.pop()) is not None:
-        storage_device = storage.device
-        storage_device_str = str(storage_device)
+    cls_metadata = metadata["cls_metadata"]
+    if "device" in cls_metadata:
+        old_device = cls_metadata["device"]
+    else:
+        # a lazy stack records no device: its members do
+        old_device = _consolidated_storage_device(metadata)
+    if old_device is not None:
+        storage_device_str = str(storage.device)
         if old_device != storage_device_str:
+            storage_device = storage.device
             parsed = torch.device(old_device)
             # A CPU storage reports no index: an index counts only on both sides
             if parsed.type != storage_device.type or (
