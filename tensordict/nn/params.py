@@ -934,12 +934,23 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         # A non-persistent buffer has no key in a state dict, and the load
         # keeps it already: leave it out, so that the load takes the plain path.
         non_persistent = self._non_persistent_buffers_set
-        return {
+        # Assigning a Parameter to a leaf buffer moves its registration
+        # to the end of _parameters. Its leaf stays in the tensordict, and
+        # the first buffer added afterwards now lies inside the old count.
+        added = set()
+        for name in islice(self._parameters, n_params, None):
+            if "." in name:
+                continue
+            if n_buffers and name in self._param_td.keys():
+                n_buffers -= 1
+            else:
+                added.add(name)
+        added.update(
             name
-            for names, n in ((self._parameters, n_params), (self._buffers, n_buffers))
-            for name in islice(names, n, None)
+            for name in islice(self._buffers, n_buffers, None)
             if "." not in name and name not in non_persistent
-        } or None
+        )
+        return added or None
 
     def _count_leaves(self) -> tuple[int, int] | None:
         # The counts that _reset_params would record now, if each registry

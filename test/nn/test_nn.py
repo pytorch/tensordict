@@ -10655,6 +10655,22 @@ class TestTensorDictParams:
         for owner, entry in entries.items():
             assert owner._buffers["extra"] is entry
 
+    @pytest.mark.parametrize("assign", [False, True])
+    def test_load_after_buffer_becomes_parameter(self, assign):
+        # Moving a leaf out of the buffer registry shifts later registrations.
+        params = TensorDictParams(
+            TensorDict(a=torch.zeros(3), b=torch.ones(2)), no_convert=True
+        )
+        params.a = nn.Parameter(torch.ones(3))
+        stats = torch.full((2,), 3.0)
+        params.register_buffer("stats", stats)
+        module = self._parent(params)
+        state = module.state_dict()
+        state["params.a"] = torch.full((3,), 2.0)
+        module.load_state_dict(state, assign=assign)
+        assert dict(module.named_buffers())["params.stats"] is stats
+        torch.testing.assert_close(params.a, state["params.a"])
+
     @pytest.mark.parametrize("assign", [True, False])
     def test_load_state_dict_not_a_leaf_no_key_other_names(self, assign):
         # #3728: with no key for the TensorDictParams, the entry is kept and
