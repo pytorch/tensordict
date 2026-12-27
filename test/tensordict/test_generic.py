@@ -9785,6 +9785,19 @@ print("done")
         assert type(td.get(("n", "t"))) is NonTensorData
         assert td.get(("n", "t")).tolist() == ["y", "y"]
 
+    @pytest.mark.parametrize("rows", [slice(0, 1), [0], torch.tensor([True, False])])
+    def test_lazy_setitem_scalar_metadata(self, rows):
+        members = [TensorDict(x=torch.zeros(2), batch_size=[2]) for _ in range(2)]
+        stack = lazy_stack(members)
+        value = TensorDict(x=torch.ones(()), s="label", n={"t": "nested"})
+        stack[1, rows] = value
+        assert "s" not in members[0].keys()
+        assert members[1]["x"].tolist() == [1.0, 0.0]
+        assert members[1].get("s").tolist() == ["label", "label"]
+        assert members[1].get(("n", "t")).tolist() == ["nested", "nested"]
+        stack[1, rows] = TensorDict(s="changed")
+        assert members[1].get("s").tolist() == ["changed", "label"]
+
     def test_setitem_value_no_batch_dims_copy_step(self):
         # a value of batch [] whose leaves start with the size of the index
         # result takes that batch size and is written row by row, as before

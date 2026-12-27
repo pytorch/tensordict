@@ -5043,7 +5043,12 @@ class LazyStackedTensorDict(TensorDictBase):
             if value.batch_size != indexed_bs:
                 # try to expand
                 try:
-                    value = value.expand(indexed_bs)
+                    if not value.batch_dims and value._has_non_tensor:
+                        # As on a dense write, a new scalar label fills the
+                        # member instead of padding untouched rows with None.
+                        value = _td_base._value_at_batch_size(value, indexed_bs)
+                    else:
+                        value = value.expand(indexed_bs)
                 except RuntimeError as err:
                     raise RuntimeError(
                         f"indexed destination TensorDict batch size is {indexed_bs} "
