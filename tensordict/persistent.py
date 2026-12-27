@@ -538,6 +538,14 @@ def _h5_null_space():
     return h5py.h5s.create(h5py.h5s.NULL)
 
 
+@cache
+def _h5_number_dtype(dtype, kind):
+    """The opaque h5 dtype of a Python number of type ``kind``, read as ``dtype``, with its mark."""
+    import h5py
+
+    return np.dtype(h5py.opaque_dtype(dtype), metadata={_H5_NUMBER_ATTR: kind})
+
+
 class _H5Backend(_PersistentBackend):
     """h5py storage dialect."""
 
@@ -1199,12 +1207,10 @@ class _H5Backend(_PersistentBackend):
         import h5py
 
         out = np.array(value)
-        out = out.astype(h5py.opaque_dtype(out.dtype))
         if type(value) in (int, float, bool, complex):
             # marks the dataset, to read it as a Python value in 0.18 (#4246)
-            out = out.astype(
-                np.dtype(out.dtype, metadata={_H5_NUMBER_ATTR: type(value).__name__})
-            )
+            return out.astype(_h5_number_dtype(out.dtype, type(value).__name__))
+        out = out.astype(h5py.opaque_dtype(out.dtype))
         return self._add_lengths(out, [value]) if isinstance(value, bytes) else out
 
     def encode_non_tensor_stack(self, values, shape, kwargs):
