@@ -28,6 +28,8 @@ import torch
 from cloudpickle import dumps as cloudpickle_dumps, loads as cloudpickle_loads
 from tensordict._td import TensorDict
 from tensordict.base import (
+    _add_packed_above,
+    _check_packed_above,
     _is_leaf_nontensor,
     is_tensor_collection,
     NO_DEFAULT,
@@ -1173,10 +1175,15 @@ class TensorDictModule(TensorDictModuleBase):
             )
         elif len(out_keys) > len(tensors):
             raise RuntimeError("There are more out_keys than tensors.")
+        below_packed = tensordict_out is not tensordict and _check_packed_above(
+            tensordict_out, tensordict, out_keys
+        )
         for _out_key, _tensor in zip(out_keys, tensors):
             if _out_key != "_":
                 if type(_tensor) is not Tensor:
                     _tensor = TensorDict.from_any(_tensor)
+                if below_packed:
+                    _add_packed_above(tensordict_out, tensordict, _out_key)
                 tensordict_out.set(_out_key, _tensor)
         return tensordict_out
 

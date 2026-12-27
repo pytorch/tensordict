@@ -321,8 +321,11 @@ tensor:
   >>> ragged.get("tokens", as_padded_tensor=True).shape
   torch.Size([2, 5])
 
-:ref:`stacking` explains lazy stacks and the other ways to store data of
-different sizes.
+An operation on a lazy stack runs once per sample. To compute on many
+molecules, meshes, or time series of different sizes in one call, use a
+:class:`~tensordict.Packed` entry. :ref:`stacking` explains lazy stacks, and
+:ref:`variable-size-batches` compares the ways to batch data of different
+sizes.
 
 Non-tensor data
 ---------------

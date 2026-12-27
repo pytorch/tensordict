@@ -229,6 +229,7 @@ Where to go
    :caption: Tutorials: scientific computing
 
    tutorials/tensorclass_particles
+   tutorials/packed_crystals
 
 .. toctree::
    :hidden:
