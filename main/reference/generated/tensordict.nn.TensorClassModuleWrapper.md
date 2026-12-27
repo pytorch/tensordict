@@ -12,8 +12,8 @@ TensorDict. Its `in_keys` and `out_keys` are the fields of the input
 and output classes, with nested keys for nested tensorclasses.
 [`TensorClassModuleBase.as_td_module()`](tensordict.nn.TensorClassModuleBase.html#tensordict.nn.TensorClassModuleBase.as_td_module) returns one.
 
-The wrapper returns a new TensorDict that holds only the output fields. It
-does not write into the input. In a
+The wrapper returns a new TensorDict that holds only the output fields, or
+writes them into `tensordict_out`. It does not write into the input. In a
 [`TensorDictSequential`](tensordict.nn.TensorDictSequential.html#tensordict.nn.TensorDictSequential), the modules after it cannot
 read the input keys, and by default the sequence returns only the
 outputs.
@@ -51,25 +51,29 @@ Examples
 False
 ```
 
-forward(*tensordict: [TensorDict](tensordict.TensorDict.html#tensordict.TensorDict) = None*, *args=None*, ***kwargs*) → [TensorDict](tensordict.TensorDict.html#tensordict.TensorDict)
+forward(*tensordict: [TensorDict](tensordict.TensorDict.html#tensordict.TensorDict) = None*, *args=None*, ***, *tensordict_out: [TensorDictBase](tensordict.TensorDictBase.html#tensordict.TensorDictBase) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, ***kwargs*) → [TensorDictBase](tensordict.TensorDictBase.html#tensordict.TensorDictBase)
 
 Converts `tensordict` to the input class, calls the module, and returns its output as a TensorDict.
 
 Parameters:
 
-- **tensordict** ([*TensorDictBase*](tensordict.TensorDictBase.html#tensordict.TensorDictBase)) - the input tensordict. Its entries that
+**tensordict** ([*TensorDictBase*](tensordict.TensorDictBase.html#tensordict.TensorDictBase)) - the input tensordict. Its entries that
 are not fields of the input class are ignored.
-- ***args** - ignored, with a [`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning).
-- ****kwargs** - ignored, `tensordict_out` included, with a
-[`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning). Starting with TensorDict 0.17, the
-default will change to writing the outputs into
-`tensordict_out` and returning it, as
-[`TensorDictModule`](tensordict.nn.TensorDictModule.html#tensordict.nn.TensorDictModule) does, and to raising
-a `TypeError` for the other arguments.
+
+Keyword Arguments:
+
+**tensordict_out** ([*TensorDictBase*](tensordict.TensorDictBase.html#tensordict.TensorDictBase)*,**optional*) - if given, the outputs
+are written into it and it is returned (since TensorDict
+0.17). Defaults to `None`.
 
 Returns:
 
-A new TensorDict with the fields of the output tensorclass.
+`tensordict_out`, or a new TensorDict, with the fields of the
+output tensorclass.
+
+Raises:
+
+[**TypeError**](https://docs.python.org/3/builtins/exceptions.html#TypeError) - for other arguments (since TensorDict 0.17).
 
 *property*in_keys
 

@@ -313,12 +313,10 @@ the inputs are written on another stream, order that work before the call,
 for instance with `torch.cuda.current_stream().wait_stream(stream)`.
 Issue consecutive calls from one stream, or order them in the same way.
 - Arguments that are not tensors (a `float`, a `str`) must not change
-after the capture. If the function takes a tensordict, the replay uses the
-captured values, ignores the new ones and emits a `FutureWarning`.
-Starting with TensorDict 0.17, the default will change to raising a
-`ValueError` (pytorch/tensordict#2075). Every tensor must be an entry of
-the tensordict, not a separate argument. If the function takes tensors, a
-changed value raises a `ValueError`.
+after the capture: a changed value raises a `ValueError` (since
+TensorDict 0.17 also if the function takes a tensordict). If the function
+takes a tensordict, every tensor must be an entry of the tensordict, not a
+separate argument.
 
 ### `mode="reduce-overhead"`
 

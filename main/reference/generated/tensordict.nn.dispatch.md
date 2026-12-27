@@ -119,16 +119,6 @@ Traceback (most recent call last):
 RuntimeError: Duplicated argument in args and kwargs.
 ```
 
-get_source(*func*, *self_func*)
-
-Returns the input keys that `source` points to.
-
-A string `source` is read as an attribute of `self_func`. `func`
-is not used.
-
-Deprecated since version 0.15: This method will be removed in TensorDict 0.17. It has no
-replacement.
-
 ## Tutorials that use `dispatch`
 
 ![](../../_images/sphx_glr_export_thumb.png)

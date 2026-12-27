@@ -65,11 +65,9 @@ returns, so the `inplace` value of each module decides.
 With `False` or `"empty"`, the modules run on a shallow copy
 of the input, so the input does not change.
 
-Where the output lacks the sub-tensordict of a nested out key, the
-sequence writes that whole sub-tensordict, entries that are not
-out keys included, and warns if it holds any. Starting with
-TensorDict 0.17, the default will change to writing only the
-`out_keys`.
+The sequence writes only its `out_keys`: since TensorDict 0.17,
+a nested out key does not bring the other entries of its
+sub-tensordict into the output.
 
 Raises:
 
@@ -204,20 +202,6 @@ If no module has one, the value of
 [`interaction_type()`](tensordict.nn.interaction_type.html#tensordict.nn.interaction_type), which is `None` outside of a
 [`set_interaction_type`](tensordict.nn.set_interaction_type.html#tensordict.nn.set_interaction_type) block.
 
-*property*det_part
-
-The modules that compute the distribution parameters.
-
-Deprecated since version 0.15: This property will be removed in TensorDict 0.17. Use
-`get_dist_params()` to compute the distribution parameters.
-
-*property*device*: [device](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device)*
-
-The device of the first parameter of the module, or `cpu` if it has no parameter.
-
-Deprecated since version 0.15: This property will be removed in TensorDict 0.17 because modules may
-contain parameters and buffers on multiple devices.
-
 *property*dist_params_keys*: [List](https://docs.python.org/3/library/typing.html#typing.List)[[NestedKey](tensordict.NestedKey.html#tensordict.NestedKey)]*
 
 The keys of the distribution parameters of all the probabilistic modules, those of the last module first.
@@ -349,14 +333,6 @@ Normal(loc: torch.Size([2]), scale: torch.Size([2]))
 *property*in_keys
 
 The keys that the module reads from the input tensordict.
-
-*property*is_functional*: [bool](https://docs.python.org/3/builtins/functions.html#bool)*
-
-Whether the wrapped module is a legacy functorch functional module.
-
-Deprecated since version 0.15: This property will be removed in TensorDict 0.17. It only checks
-for the `FunctionalModule` classes of the legacy
-`functorch.make_functional` API and has no replacement.
 
 *static*is_tdmodule_compatible(*module*)
 
@@ -520,11 +496,8 @@ Keeps only some of the `out_keys` in the output of the sequence, and returns the
 The sequence changes in place, and `reset_out_keys()` undoes the
 change. The modules still compute all their outputs; the call then
 writes only the selected ones, and the entries of the input, into the
-output.
-Where the output lacks the sub-tensordict of a selected nested key, the
-call writes that whole sub-tensordict, and warns if it holds other
-entries. Starting with TensorDict 0.17, the default will change to
-writing only the selected keys.
+output. Since TensorDict 0.17, a selected nested key does not bring the
+other entries of its sub-tensordict into the output.
 
 Parameters:
 

@@ -1530,12 +1530,10 @@ the inputs are written on another stream, order that work before the call,
 for instance with `torch.cuda.current_stream().wait_stream(stream)`.
 Issue consecutive calls from one stream, or order them in the same way.
 - Arguments that are not tensors (a `float`, a `str`) must not change
-after the capture. If the function takes a tensordict, the replay uses the
-captured values, ignores the new ones and emits a `FutureWarning`.
-Starting with TensorDict 0.17, the default will change to raising a
-`ValueError` (pytorch/tensordict#2075). Every tensor must be an entry of
-the tensordict, not a separate argument. If the function takes tensors, a
-changed value raises a `ValueError`.
+after the capture: a changed value raises a `ValueError` (since
+TensorDict 0.17 also if the function takes a tensordict). If the function
+takes a tensordict, every tensor must be an entry of the tensordict, not a
+separate argument.
 
 ### `mode="reduce-overhead"`
 
@@ -7828,10 +7826,9 @@ shallow copy of the input. The sequence returns a new tensordict with its
 ['x']
 ```
 
-When the output lacks the sub-tensordict of a nested out key, such as
-`("next", "y")`, the sequence writes that whole sub-tensordict, entries
-that are not out keys included, and warns if it holds any. Starting with
-TensorDict 0.17, the default will change to writing only the `out_keys`.
+The sequence writes only its `out_keys`. Since TensorDict 0.17, a nested out
+key such as `("next", "y")` does not bring the other entries of `"next"`
+into the output.
 
 ## Control the outputs
 
@@ -32054,10 +32051,8 @@ def func(x, w): # wrong: w is passed at each call
  ...
 ```
 - Tensor and tensordict arguments can change between calls, if their device and shape stay the same.
-Arguments that are not tensors (a `float`, a `str`) must not change after the capture. If the
-function takes tensors, a changed value raises a `ValueError`. If it takes a tensordict, the replay uses
-the captured value, ignores the new one and emits a `FutureWarning`. Starting with TensorDict 0.17, the
-default will change to raising a `ValueError` there too (pytorch/tensordict#2075).
+Arguments that are not tensors (a `float`, a `str`) must not change after the capture: a changed value
+raises a `ValueError` (since TensorDict 0.17 also if the function takes a tensordict).
 The keyword arguments of a tensordict module are its `in_keys` (see [`dispatch()`](tensordict.nn.dispatch.html#tensordict.nn.dispatch))
 and `tensordict_out`.
 - If the module is a [`TensorDictModuleBase`](tensordict.nn.TensorDictModuleBase.html#tensordict.nn.TensorDictModuleBase) instance and the output id matches the input
@@ -32535,18 +32530,12 @@ If the input already has these keys, the module overwrites them,
 unless [`skip_existing()`](tensordict.nn.skip_existing.html#tensordict.nn.skip_existing) is `True`. Defaults
 to `None`: for a
 [`CompositeDistribution`](tensordict.nn.distributions.CompositeDistribution.html#tensordict.nn.distributions.CompositeDistribution), the
-values of the `name_map` of `distribution_kwargs` if it has
-one, and the keys of its `distribution_map` otherwise. A
-component that `name_map` leaves out is written under its own
-name but is not in `out_keys`, and the module warns. Starting
-with TensorDict 0.17, the default will change to `out_keys` that
-include these components. For another distribution, `None`
-gives the key `"_"`: the module writes the sample there, and
-warns the first time it does.
-Starting with TensorDict 0.17, the default will change to not
-writing the sample at `"_"`, which marks an output that is not
-written, as in [`TensorDictModule`](tensordict.nn.TensorDictModule.html#tensordict.nn.TensorDictModule). Pass
-`out_keys` to keep the current keys.
+values of the `name_map` of `distribution_kwargs`, then the
+names of the `distribution_map` components that it leaves out
+(included since TensorDict 0.17). For another distribution,
+`None` gives the key `"_"`, which marks an output that is not
+written, as in [`TensorDictModule`](tensordict.nn.TensorDictModule.html#tensordict.nn.TensorDictModule): since
+TensorDict 0.17, the module does not write the sample.
 
 Keyword Arguments:
 
@@ -32597,11 +32586,8 @@ would overwrite the sample. The check runs when
 `distribution_class` is a class (and, for a
 `CompositeDistribution`, when `distribution_kwargs` holds its
 `distribution_map`).
-- **cache_dist** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - has no effect. Deprecated: passing
-`True` warns, and support for `True` will be removed in
-TensorDict 0.17. `cache_dist=False`, the default, does not warn,
-and will keep working, doing nothing, after the removal. Defaults
-to `False`.
+- **cache_dist** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - has no effect. Since TensorDict 0.17,
+`True` raises a `ValueError`. Defaults to `False`.
 - **n_empirical_estimate** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the number of samples that
 `MEAN` averages when the distribution has no mean. Defaults to
 `1000`.
@@ -33165,11 +33151,9 @@ returns, so the `inplace` value of each module decides.
 With `False` or `"empty"`, the modules run on a shallow copy
 of the input, so the input does not change.
 
-Where the output lacks the sub-tensordict of a nested out key, the
-sequence writes that whole sub-tensordict, entries that are not
-out keys included, and warns if it holds any. Starting with
-TensorDict 0.17, the default will change to writing only the
-`out_keys`.
+The sequence writes only its `out_keys`: since TensorDict 0.17,
+a nested out key does not bring the other entries of its
+sub-tensordict into the output.
 
 Raises:
 
@@ -33304,20 +33288,6 @@ If no module has one, the value of
 [`interaction_type()`](tensordict.nn.interaction_type.html#tensordict.nn.interaction_type), which is `None` outside of a
 [`set_interaction_type`](tensordict.nn.set_interaction_type.html#tensordict.nn.set_interaction_type) block.
 
-*property*det_part
-
-The modules that compute the distribution parameters.
-
-Deprecated since version 0.15: This property will be removed in TensorDict 0.17. Use
-`get_dist_params()` to compute the distribution parameters.
-
-*property*device*: [device](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device)*
-
-The device of the first parameter of the module, or `cpu` if it has no parameter.
-
-Deprecated since version 0.15: This property will be removed in TensorDict 0.17 because modules may
-contain parameters and buffers on multiple devices.
-
 *property*dist_params_keys*: [List](https://docs.python.org/3/library/typing.html#typing.List)[[NestedKey](tensordict.NestedKey.html#tensordict.NestedKey)]*
 
 The keys of the distribution parameters of all the probabilistic modules, those of the last module first.
@@ -33449,14 +33419,6 @@ Normal(loc: torch.Size([2]), scale: torch.Size([2]))
 *property*in_keys
 
 The keys that the module reads from the input tensordict.
-
-*property*is_functional*: [bool](https://docs.python.org/3/builtins/functions.html#bool)*
-
-Whether the wrapped module is a legacy functorch functional module.
-
-Deprecated since version 0.15: This property will be removed in TensorDict 0.17. It only checks
-for the `FunctionalModule` classes of the legacy
-`functorch.make_functional` API and has no replacement.
 
 *static*is_tdmodule_compatible(*module*)
 
@@ -33620,11 +33582,8 @@ Keeps only some of the `out_keys` in the output of the sequence, and returns the
 The sequence changes in place, and `reset_out_keys()` undoes the
 change. The modules still compute all their outputs; the call then
 writes only the selected ones, and the entries of the input, into the
-output.
-Where the output lacks the sub-tensordict of a selected nested key, the
-call writes that whole sub-tensordict, and warns if it holds other
-entries. Starting with TensorDict 0.17, the default will change to
-writing only the selected keys.
+output. Since TensorDict 0.17, a selected nested key does not bring the
+other entries of its sub-tensordict into the output.
 
 Parameters:
 
@@ -33867,8 +33826,8 @@ TensorDict. Its `in_keys` and `out_keys` are the fields of the input
 and output classes, with nested keys for nested tensorclasses.
 [`TensorClassModuleBase.as_td_module()`](tensordict.nn.TensorClassModuleBase.html#tensordict.nn.TensorClassModuleBase.as_td_module) returns one.
 
-The wrapper returns a new TensorDict that holds only the output fields. It
-does not write into the input. In a
+The wrapper returns a new TensorDict that holds only the output fields, or
+writes them into `tensordict_out`. It does not write into the input. In a
 [`TensorDictSequential`](tensordict.nn.TensorDictSequential.html#tensordict.nn.TensorDictSequential), the modules after it cannot
 read the input keys, and by default the sequence returns only the
 outputs.
@@ -33906,25 +33865,29 @@ Examples
 False
 ```
 
-forward(*tensordict: [TensorDict](tensordict.TensorDict.html#tensordict.TensorDict) = None*, *args=None*, ***kwargs*) → [TensorDict](tensordict.TensorDict.html#tensordict.TensorDict)
+forward(*tensordict: [TensorDict](tensordict.TensorDict.html#tensordict.TensorDict) = None*, *args=None*, ***, *tensordict_out: [TensorDictBase](tensordict.TensorDictBase.html#tensordict.TensorDictBase) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, ***kwargs*) → [TensorDictBase](tensordict.TensorDictBase.html#tensordict.TensorDictBase)
 
 Converts `tensordict` to the input class, calls the module, and returns its output as a TensorDict.
 
 Parameters:
 
-- **tensordict** ([*TensorDictBase*](tensordict.TensorDictBase.html#tensordict.TensorDictBase)) - the input tensordict. Its entries that
+**tensordict** ([*TensorDictBase*](tensordict.TensorDictBase.html#tensordict.TensorDictBase)) - the input tensordict. Its entries that
 are not fields of the input class are ignored.
-- ***args** - ignored, with a [`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning).
-- ****kwargs** - ignored, `tensordict_out` included, with a
-[`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning). Starting with TensorDict 0.17, the
-default will change to writing the outputs into
-`tensordict_out` and returning it, as
-[`TensorDictModule`](tensordict.nn.TensorDictModule.html#tensordict.nn.TensorDictModule) does, and to raising
-a `TypeError` for the other arguments.
+
+Keyword Arguments:
+
+**tensordict_out** ([*TensorDictBase*](tensordict.TensorDictBase.html#tensordict.TensorDictBase)*,**optional*) - if given, the outputs
+are written into it and it is returned (since TensorDict
+0.17). Defaults to `None`.
 
 Returns:
 
-A new TensorDict with the fields of the output tensorclass.
+`tensordict_out`, or a new TensorDict, with the fields of the
+output tensorclass.
+
+Raises:
+
+[**TypeError**](https://docs.python.org/3/builtins/exceptions.html#TypeError) - for other arguments (since TensorDict 0.17).
 
 *property*in_keys
 
@@ -34281,13 +34244,6 @@ use [`to_module()`](tensordict.TensorDictBase.to_module.html#tensordict.TensorDi
 tensor(True)
 ```
 
-*property*device*: [device](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device)*
-
-The device of the first parameter of the module, or `cpu` if it has no parameter.
-
-Deprecated since version 0.15: This property will be removed in TensorDict 0.17 because modules may
-contain parameters and buffers on multiple devices.
-
 forward(*tensordict: [TensorDictBase](tensordict.TensorDictBase.html#tensordict.TensorDictBase) = None*, *args=None*, ***, *tensordict_out: [TensorDictBase](tensordict.TensorDictBase.html#tensordict.TensorDictBase) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, ***kwargs: [Any](https://docs.python.org/3/library/typing.html#typing.Any)*) → [TensorDictBase](tensordict.TensorDictBase.html#tensordict.TensorDictBase)
 
 Reads `in_keys` from `tensordict`, calls the wrapped module, and writes `out_keys`.
@@ -34314,14 +34270,6 @@ The tensordict that holds the outputs (see `inplace`).
 *property*in_keys
 
 The keys that the module reads from the input tensordict.
-
-*property*is_functional*: [bool](https://docs.python.org/3/builtins/functions.html#bool)*
-
-Whether the wrapped module is a legacy functorch functional module.
-
-Deprecated since version 0.15: This property will be removed in TensorDict 0.17. It only checks
-for the `FunctionalModule` classes of the legacy
-`functorch.make_functional` API and has no replacement.
 
 *static*is_tdmodule_compatible(*module*)
 
@@ -35047,11 +34995,9 @@ With `False` or `"empty"`, the modules run on a shallow copy
 of the input, so the input does not change. See the last example.
 Defaults to `None`.
 
-Where the output lacks the sub-tensordict of a nested out key, the
-sequence writes that whole sub-tensordict, entries that are not
-out keys included, and warns if it holds any. Starting with
-TensorDict 0.17, the default will change to writing only the
-`out_keys`.
+The sequence writes only its `out_keys`: since TensorDict 0.17,
+a nested out key does not bring the other entries of its
+sub-tensordict into the output.
 
 Examples
 
@@ -35168,13 +35114,6 @@ into it.
 MyClass(batch_size=[2], fields={input: f32[3], output: f32[3]})
 ```
 
-*property*device*: [device](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device)*
-
-The device of the first parameter of the module, or `cpu` if it has no parameter.
-
-Deprecated since version 0.15: This property will be removed in TensorDict 0.17 because modules may
-contain parameters and buffers on multiple devices.
-
 forward(*tensordict: [TensorDictBase](tensordict.TensorDictBase.html#tensordict.TensorDictBase) = None*, *tensordict_out: [TensorDictBase](tensordict.TensorDictBase.html#tensordict.TensorDictBase) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, ***kwargs: [Any](https://docs.python.org/3/library/typing.html#typing.Any)*) → [TensorDictBase](tensordict.TensorDictBase.html#tensordict.TensorDictBase)
 
 Runs the modules in order on `tensordict` and returns the result (see `inplace`).
@@ -35196,14 +35135,6 @@ Raises:
 *property*in_keys
 
 The keys that the module reads from the input tensordict.
-
-*property*is_functional*: [bool](https://docs.python.org/3/builtins/functions.html#bool)*
-
-Whether the wrapped module is a legacy functorch functional module.
-
-Deprecated since version 0.15: This property will be removed in TensorDict 0.17. It only checks
-for the `FunctionalModule` classes of the legacy
-`functorch.make_functional` API and has no replacement.
 
 *static*is_tdmodule_compatible(*module*)
 
@@ -35298,11 +35229,8 @@ Keeps only some of the `out_keys` in the output of the sequence, and returns the
 The sequence changes in place, and `reset_out_keys()` undoes the
 change. The modules still compute all their outputs; the call then
 writes only the selected ones, and the entries of the input, into the
-output.
-Where the output lacks the sub-tensordict of a selected nested key, the
-call writes that whole sub-tensordict, and warns if it holds other
-entries. Starting with TensorDict 0.17, the default will change to
-writing only the selected keys.
+output. Since TensorDict 0.17, a selected nested key does not bring the
+other entries of its sub-tensordict into the output.
 
 Parameters:
 
@@ -35932,16 +35860,6 @@ Traceback (most recent call last):
 RuntimeError: Duplicated argument in args and kwargs.
 ```
 
-get_source(*func*, *self_func*)
-
-Returns the input keys that `source` points to.
-
-A string `source` is read as an attribute of `self_func`. `func`
-is not used.
-
-Deprecated since version 0.15: This method will be removed in TensorDict 0.17. It has no
-replacement.
-
 ## Tutorials that use `dispatch`
 
 ![](../../_images/sphx_glr_export_thumb.png)
@@ -36191,7 +36109,7 @@ Raises:
  `deterministic_sample` and the mean or mode it falls back on
  is not implemented.
 
-entropy(*samples_mc: [int](https://docs.python.org/3/builtins/functions.html#int) = 1*, ***, *aggregate_probabilities: [bool](https://docs.python.org/3/builtins/functions.html#bool) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *include_sum: [bool](https://docs.python.org/3/builtins/functions.html#bool) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*) → [Tensor](https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor) | [TensorDictBase](tensordict.TensorDictBase.html#tensordict.TensorDictBase)
+entropy(*samples_mc: [int](https://docs.python.org/3/builtins/functions.html#int) = 1*, ***, *include_sum: [bool](https://docs.python.org/3/builtins/functions.html#bool) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*) → [Tensor](https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor) | [TensorDictBase](tensordict.TensorDictBase.html#tensordict.TensorDictBase)
 
 Computes the entropy of each component, or their sum.
 
@@ -36206,11 +36124,7 @@ estimate. Defaults to `1`.
 
 Keyword Arguments:
 
-- **aggregate_probabilities** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - deprecated and ignored,
-will be removed in TensorDict 0.17. A value other than
-`None` emits a `DeprecationWarning`. Use
-[`set_composite_lp_aggregate()`](tensordict.nn.set_composite_lp_aggregate.html#tensordict.nn.set_composite_lp_aggregate) instead.
-- **include_sum** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - used while
+**include_sum** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - used while
 [`composite_lp_aggregate()`](tensordict.nn.composite_lp_aggregate.html#tensordict.nn.composite_lp_aggregate) is `False`: if
 `True`, the tensordict also holds the summed entropy at
 `entropy_key`. Defaults to `None`, which uses the value
@@ -42310,20 +42224,20 @@ have a different layout that this page does not specify.
 
 # Computation times
 
-**01:29.789** total execution time for 15 files **from all galleries**:
+**01:21.582** total execution time for 15 files **from all galleries**:
 
 | Example | Time | Mem (MB) |
 | --- | --- | --- |
-| [Benchmarking TensorDict serialization speed](tutorials/serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`reference/generated/tutorials/serialization_speed.py`) | 00:44.929 | 0.0 |
-| [Building models with TensorDictModule](tutorials/tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`reference/generated/tutorials/tensordict_module.py`) | 00:17.106 | 0.0 |
-| [Using TensorDict for datasets](tutorials/data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`reference/generated/tutorials/data_fashion.py`) | 00:14.318 | 0.0 |
-| [Building tensordicts from streams](tutorials/streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`reference/generated/tutorials/streamed_tensordict.py`) | 00:06.357 | 0.0 |
-| [Using tensorclasses for datasets](tutorials/tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`reference/generated/tutorials/tensorclass_fashion.py`) | 00:03.980 | 0.0 |
-| [Batched data loading with tensorclasses](tutorials/tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`reference/generated/tutorials/tensorclass_imagenet.py`) | 00:01.566 | 0.0 |
-| [Simulating particles with a tensorclass](tutorials/tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`reference/generated/tutorials/tensorclass_particles.py`) | 00:00.858 | 0.0 |
-| [Changing the shape of a TensorDict](tutorials/tensordict_shapes.html#sphx-glr-tutorials-tensordict-shapes-py) (`reference/generated/tutorials/tensordict_shapes.py`) | 00:00.392 | 0.0 |
-| [Exporting tensordict modules](tutorials/export.html#sphx-glr-tutorials-export-py) (`reference/generated/tutorials/export.py`) | 00:00.128 | 0.0 |
-| [Storing TensorDicts in zarr](tutorials/zarr_storage.html#sphx-glr-tutorials-zarr-storage-py) (`reference/generated/tutorials/zarr_storage.py`) | 00:00.124 | 0.0 |
+| [Benchmarking TensorDict serialization speed](tutorials/serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`reference/generated/tutorials/serialization_speed.py`) | 00:35.554 | 0.0 |
+| [Building models with TensorDictModule](tutorials/tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`reference/generated/tutorials/tensordict_module.py`) | 00:17.847 | 0.0 |
+| [Using TensorDict for datasets](tutorials/data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`reference/generated/tutorials/data_fashion.py`) | 00:14.571 | 0.0 |
+| [Building tensordicts from streams](tutorials/streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`reference/generated/tutorials/streamed_tensordict.py`) | 00:06.348 | 0.0 |
+| [Using tensorclasses for datasets](tutorials/tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`reference/generated/tutorials/tensorclass_fashion.py`) | 00:04.145 | 0.0 |
+| [Batched data loading with tensorclasses](tutorials/tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`reference/generated/tutorials/tensorclass_imagenet.py`) | 00:01.576 | 0.0 |
+| [Simulating particles with a tensorclass](tutorials/tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`reference/generated/tutorials/tensorclass_particles.py`) | 00:00.879 | 0.0 |
+| [Changing the shape of a TensorDict](tutorials/tensordict_shapes.html#sphx-glr-tutorials-tensordict-shapes-py) (`reference/generated/tutorials/tensordict_shapes.py`) | 00:00.371 | 0.0 |
+| [Exporting tensordict modules](tutorials/export.html#sphx-glr-tutorials-export-py) (`reference/generated/tutorials/export.py`) | 00:00.138 | 0.0 |
+| [Storing TensorDicts in zarr](tutorials/zarr_storage.html#sphx-glr-tutorials-zarr-storage-py) (`reference/generated/tutorials/zarr_storage.py`) | 00:00.122 | 0.0 |
 | [Functional calls and ensembles with TensorDict](tutorials/functional.html#sphx-glr-tutorials-functional-py) (`reference/generated/tutorials/functional.py`) | 00:00.009 | 0.0 |
 | [Getting, setting, and nesting keys](tutorials/tensordict_keys.html#sphx-glr-tutorials-tensordict-keys-py) (`reference/generated/tutorials/tensordict_keys.py`) | 00:00.008 | 0.0 |
 | [Devices and memory-mapped tensors](tutorials/tensordict_memory.html#sphx-glr-tutorials-tensordict-memory-py) (`reference/generated/tutorials/tensordict_memory.py`) | 00:00.006 | 0.0 |
@@ -44604,29 +44518,30 @@ test_data = datasets.FashionMNIST(
 
 ```
 0%| | 0.00/26.4M [00:00<?, ?B/s]
- 0%| | 65.5k/26.4M [00:00<01:15, 351kB/s]
- 1%| | 197k/26.4M [00:00<00:47, 557kB/s]
- 2%|▏ | 557k/26.4M [00:00<00:21, 1.18MB/s]
- 8%|▊ | 2.10M/26.4M [00:00<00:06, 3.97MB/s]
- 26%|██▋ | 6.95M/26.4M [00:00<00:01, 13.0MB/s]
- 39%|███▉ | 10.3M/26.4M [00:01<00:00, 16.4MB/s]
- 56%|█████▌ | 14.7M/26.4M [00:01<00:00, 22.8MB/s]
- 73%|███████▎ | 19.3M/26.4M [00:01<00:00, 28.6MB/s]
- 92%|█████████▏| 24.2M/26.4M [00:01<00:00, 32.0MB/s]
-100%|██████████| 26.4M/26.4M [00:01<00:00, 18.6MB/s]
+ 0%| | 65.5k/26.4M [00:00<01:10, 373kB/s]
+ 1%| | 197k/26.4M [00:00<00:44, 592kB/s]
+ 2%|▏ | 590k/26.4M [00:00<00:19, 1.34MB/s]
+ 8%|▊ | 2.16M/26.4M [00:00<00:05, 4.72MB/s]
+ 16%|█▌ | 4.29M/26.4M [00:00<00:02, 8.50MB/s]
+ 41%|████ | 10.8M/26.4M [00:00<00:00, 22.6MB/s]
+ 55%|█████▌ | 14.6M/26.4M [00:01<00:00, 26.0MB/s]
+ 71%|███████ | 18.8M/26.4M [00:01<00:00, 28.6MB/s]
+ 87%|████████▋ | 22.9M/26.4M [00:01<00:00, 31.5MB/s]
+100%|██████████| 26.4M/26.4M [00:01<00:00, 19.9MB/s]
 
  0%| | 0.00/29.5k [00:00<?, ?B/s]
-100%|██████████| 29.5k/29.5k [00:00<00:00, 307kB/s]
+100%|██████████| 29.5k/29.5k [00:00<00:00, 337kB/s]
 
  0%| | 0.00/4.42M [00:00<?, ?B/s]
- 1%|▏ | 65.5k/4.42M [00:00<00:12, 341kB/s]
- 4%|▍ | 197k/4.42M [00:00<00:07, 541kB/s]
- 18%|█▊ | 786k/4.42M [00:00<00:02, 1.69MB/s]
- 70%|███████ | 3.11M/4.42M [00:00<00:00, 5.79MB/s]
-100%|██████████| 4.42M/4.42M [00:00<00:00, 5.72MB/s]
+ 1%|▏ | 65.5k/4.42M [00:00<00:11, 369kB/s]
+ 4%|▎ | 164k/4.42M [00:00<00:08, 477kB/s]
+ 13%|█▎ | 557k/4.42M [00:00<00:03, 1.27MB/s]
+ 49%|████▉ | 2.16M/4.42M [00:00<00:00, 4.74MB/s]
+ 98%|█████████▊| 4.33M/4.42M [00:00<00:00, 8.48MB/s]
+100%|██████████| 4.42M/4.42M [00:00<00:00, 5.52MB/s]
 
  0%| | 0.00/5.15k [00:00<?, ?B/s]
-100%|██████████| 5.15k/5.15k [00:00<00:00, 45.0MB/s]
+100%|██████████| 5.15k/5.15k [00:00<00:00, 48.9MB/s]
 ```
 
 Create two tensordicts, one for the training data and one for the test
@@ -44734,7 +44649,7 @@ print(f"TensorDict DataLoader: {time_one_pass(train_dataloader_td):.2f} s")
 ```
 
 ```
-torchvision DataLoader: 1.97 s
+torchvision DataLoader: 2.06 s
 TensorDict DataLoader: 0.06 s
 ```
 
@@ -44897,7 +44812,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-TensorDict training done! time: 1.5556 s
+TensorDict training done! time: 1.6181 s
 Epoch 1
 -------------------------
 loss: 2.305311 [ 0/60000]
@@ -44907,7 +44822,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-Training done! time: 3.9626 s
+Training done! time: 4.1581 s
 ```
 
 ## Conclusion
@@ -44936,7 +44851,7 @@ transforms to whole batches, for a larger image dataset.
 - [Save and load tensordicts](../saving.html#saving) explains how to save the memory-mapped tensordict to disk
 and load it again.
 
-**Total running time of the script:** (0 minutes 14.318 seconds)
+**Total running time of the script:** (0 minutes 14.571 seconds)
 
 [`Download Jupyter notebook: data_fashion.ipynb`](../_downloads/e330622d5b746a093c669dc804b45baf/data_fashion.ipynb)
 
@@ -45125,7 +45040,7 @@ class GraphModule(torch.nn.Module):
  getitem: "f32[1, 2]" = chunk[0]
  getitem_1: "f32[1, 2]" = chunk[1]; chunk = None
 
- # File: /__w/tensordict/tensordict/tensordict/nn/utils.py:131 in forward, code: return torch.nn.functional.softplus(x + self.bias) + self.min_val
+ # File: /__w/tensordict/tensordict/tensordict/nn/utils.py:130 in forward, code: return torch.nn.functional.softplus(x + self.bias) + self.min_val
  add: "f32[1, 2]" = torch.ops.aten.add.Tensor(getitem_1, 0.5254586935043335); getitem_1 = None
  softplus: "f32[1, 2]" = torch.ops.aten.softplus.default(add); add = None
  add_1: "f32[1, 2]" = torch.ops.aten.add.Tensor(softplus, 0.01); softplus = None
@@ -45295,7 +45210,7 @@ built on `torch.export`.
 [AOTInductor](https://pytorch.org/docs/main/torch.compiler_aot_inductor.html)
 documentation.
 
-**Total running time of the script:** (0 minutes 0.128 seconds)
+**Total running time of the script:** (0 minutes 0.138 seconds)
 
 [`Download Jupyter notebook: export.ipynb`](../_downloads/4e8ac58ef63f1e596d49d1b7366ef9bc/export.ipynb)
 
@@ -46142,7 +46057,7 @@ tracks these operations with `pytest-benchmark`.
 offline version of the format comparison, with larger payloads, more
 layouts, and read timings.
 
-**Total running time of the script:** (0 minutes 44.929 seconds)
+**Total running time of the script:** (0 minutes 35.554 seconds)
 
 [`Download Jupyter notebook: serialization_speed.ipynb`](../_downloads/7587cc1b855a09e68c4f61c6c20f4220/serialization_speed.ipynb)
 
@@ -46156,20 +46071,20 @@ layouts, and read timings.
 
 # Computation times
 
-**01:29.789** total execution time for 15 files **from tutorials**:
+**01:21.582** total execution time for 15 files **from tutorials**:
 
 | Example | Time | Mem (MB) |
 | --- | --- | --- |
-| [Benchmarking TensorDict serialization speed](serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`serialization_speed.py`) | 00:44.929 | 0.0 |
-| [Building models with TensorDictModule](tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`tensordict_module.py`) | 00:17.106 | 0.0 |
-| [Using TensorDict for datasets](data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`data_fashion.py`) | 00:14.318 | 0.0 |
-| [Building tensordicts from streams](streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`streamed_tensordict.py`) | 00:06.357 | 0.0 |
-| [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`tensorclass_fashion.py`) | 00:03.980 | 0.0 |
-| [Batched data loading with tensorclasses](tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`tensorclass_imagenet.py`) | 00:01.566 | 0.0 |
-| [Simulating particles with a tensorclass](tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`tensorclass_particles.py`) | 00:00.858 | 0.0 |
-| [Changing the shape of a TensorDict](tensordict_shapes.html#sphx-glr-tutorials-tensordict-shapes-py) (`tensordict_shapes.py`) | 00:00.392 | 0.0 |
-| [Exporting tensordict modules](export.html#sphx-glr-tutorials-export-py) (`export.py`) | 00:00.128 | 0.0 |
-| [Storing TensorDicts in zarr](zarr_storage.html#sphx-glr-tutorials-zarr-storage-py) (`zarr_storage.py`) | 00:00.124 | 0.0 |
+| [Benchmarking TensorDict serialization speed](serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`serialization_speed.py`) | 00:35.554 | 0.0 |
+| [Building models with TensorDictModule](tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`tensordict_module.py`) | 00:17.847 | 0.0 |
+| [Using TensorDict for datasets](data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`data_fashion.py`) | 00:14.571 | 0.0 |
+| [Building tensordicts from streams](streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`streamed_tensordict.py`) | 00:06.348 | 0.0 |
+| [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`tensorclass_fashion.py`) | 00:04.145 | 0.0 |
+| [Batched data loading with tensorclasses](tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`tensorclass_imagenet.py`) | 00:01.576 | 0.0 |
+| [Simulating particles with a tensorclass](tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`tensorclass_particles.py`) | 00:00.879 | 0.0 |
+| [Changing the shape of a TensorDict](tensordict_shapes.html#sphx-glr-tutorials-tensordict-shapes-py) (`tensordict_shapes.py`) | 00:00.371 | 0.0 |
+| [Exporting tensordict modules](export.html#sphx-glr-tutorials-export-py) (`export.py`) | 00:00.138 | 0.0 |
+| [Storing TensorDicts in zarr](zarr_storage.html#sphx-glr-tutorials-zarr-storage-py) (`zarr_storage.py`) | 00:00.122 | 0.0 |
 | [Functional calls and ensembles with TensorDict](functional.html#sphx-glr-tutorials-functional-py) (`functional.py`) | 00:00.009 | 0.0 |
 | [Getting, setting, and nesting keys](tensordict_keys.html#sphx-glr-tutorials-tensordict-keys-py) (`tensordict_keys.py`) | 00:00.008 | 0.0 |
 | [Devices and memory-mapped tensors](tensordict_memory.html#sphx-glr-tutorials-tensordict-memory-py) (`tensordict_memory.py`) | 00:00.006 | 0.0 |
@@ -46407,7 +46322,7 @@ print("TensorDict from stream", td)
 ```
 
 ```
-TensorDict from stream TensorDict(batch_size=[5], fields={bucket0: i64[j4], bucket1: i64[j3]})
+TensorDict from stream TensorDict(batch_size=[5], fields={bucket0: i64[j3], bucket1: i64[j4]})
 ```
 
 Print the data of both streams. Each stream counts up from 0, so the values
@@ -46446,7 +46361,7 @@ operations of a lazy stack.
 - The [torch.nested documentation](https://pytorch.org/docs/stable/nested.html)
 explains the jagged layout of nested tensors.
 
-**Total running time of the script:** (0 minutes 6.357 seconds)
+**Total running time of the script:** (0 minutes 6.348 seconds)
 
 [`Download Jupyter notebook: streamed_tensordict.ipynb`](../_downloads/ea350b8ef859f0797dd9ceffacb742e6/streamed_tensordict.ipynb)
 
@@ -46712,7 +46627,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-Tensorclass training done! time: 1.6027 s
+Tensorclass training done! time: 1.6841 s
 ```
 
 ## Conclusion
@@ -46733,7 +46648,7 @@ share it between processes.
 - [Batched data loading with tensorclasses](tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) applies random
 transforms to whole batches, for a larger image dataset.
 
-**Total running time of the script:** (0 minutes 3.980 seconds)
+**Total running time of the script:** (0 minutes 4.145 seconds)
 
 [`Download Jupyter notebook: tensorclass_fashion.ipynb`](../_downloads/5a8f2d6b38b250cbfadc2a295255dde6/tensorclass_fashion.ipynb)
 
@@ -47096,8 +47011,8 @@ measure(train_dataloader_tc, "train, tensorclass DataLoader")
 ```
 
 ```
-train, regular DataLoader: 936 images per second, 0.24 s
-train, tensorclass DataLoader: 2116 images per second, 0.10 s
+train, regular DataLoader: 951 images per second, 0.23 s
+train, tensorclass DataLoader: 2758 images per second, 0.08 s
 ```
 
 The tensorclass data loader reads `uint8` batches from the memory-mapped
@@ -47114,8 +47029,8 @@ measure(val_dataloader_tc, "val, tensorclass DataLoader")
 ```
 
 ```
-val, regular DataLoader: 595 images per second, 0.22 s
-val, tensorclass DataLoader: 21659 images per second, 0.01 s
+val, regular DataLoader: 530 images per second, 0.24 s
+val, tensorclass DataLoader: 17192 images per second, 0.01 s
 ```
 
 The rates above come from the machine that built this page. They depend on
@@ -47162,7 +47077,7 @@ again.
 - [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) applies the same idea to
 a smaller dataset and trains a model on it.
 
-**Total running time of the script:** (0 minutes 1.566 seconds)
+**Total running time of the script:** (0 minutes 1.576 seconds)
 
 [`Download Jupyter notebook: tensorclass_imagenet.ipynb`](../_downloads/a4db2295c156dd86b1f4437d354c9744/tensorclass_imagenet.ipynb)
 
@@ -47209,7 +47124,7 @@ torch.manual_seed(0)
 ```
 
 ```
-<torch._C.Generator object at 0x7fc3b017e6d0>
+<torch._C.Generator object at 0x7f34d698e6d0>
 ```
 
 ## The state of a system
@@ -47442,7 +47357,7 @@ step by step.
 - [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) uses a tensorclass to
 load a dataset.
 
-**Total running time of the script:** (0 minutes 0.858 seconds)
+**Total running time of the script:** (0 minutes 0.879 seconds)
 
 [`Download Jupyter notebook: tensorclass_particles.ipynb`](../_downloads/5e4a1de83fdd13c95fcfa6bf4edda621/tensorclass_particles.ipynb)
 
@@ -48349,13 +48264,13 @@ for name, module in [
 
 ```
 Eager
- Regular: 135.3 us
- TDM: 149.9 us
- Sequential: 195.8 us
+ Regular: 137.7 us
+ TDM: 151.5 us
+ Sequential: 197.0 us
 Compiled
- Regular: 138.7 us
- TDM: 152.2 us
- Sequential: 163.8 us
+ Regular: 140.2 us
+ TDM: 152.5 us
+ Sequential: 163.0 us
 ```
 
 The numbers above come from the machine that built this page, which runs on
@@ -48498,7 +48413,7 @@ graph that takes and returns plain tensors.
 and runs ensembles with [`torch.vmap()`](https://docs.pytorch.org/docs/stable/generated/torch.vmap.html#torch.vmap).
 - [tensordict.nn](../reference/nn.html#api-nn) lists all the classes of `tensordict.nn`.
 
-**Total running time of the script:** (0 minutes 17.106 seconds)
+**Total running time of the script:** (0 minutes 17.847 seconds)
 
 [`Download Jupyter notebook: tensordict_module.ipynb`](../_downloads/ba42555713e16dc342a5f3e550dec192/tensordict_module.ipynb)
 
@@ -48683,7 +48598,7 @@ torch.manual_seed(0)
 ```
 
 ```
-<torch._C.Generator object at 0x7fc3b017e6d0>
+<torch._C.Generator object at 0x7f34d698e6d0>
 ```
 
 ## Indexing
@@ -49024,7 +48939,7 @@ form of a tensordict with typed fields (see [TensorClass: a dataclass of tensors
 and writing into a tensordict with an index.
 - [Shape, batch dimensions, and stacking](../reference/td.html#api-methods-shape) lists all the shape methods.
 
-**Total running time of the script:** (0 minutes 0.392 seconds)
+**Total running time of the script:** (0 minutes 0.371 seconds)
 
 [`Download Jupyter notebook: tensordict_shapes.ipynb`](../_downloads/11a23e1bafc489334eaf020bf977a5bb/tensordict_shapes.ipynb)
 
@@ -49439,7 +49354,7 @@ the other on-disk formats.
 - The [zarr documentation](https://zarr.readthedocs.io) covers stores,
 codecs, and the v3 format in depth.
 
-**Total running time of the script:** (0 minutes 0.124 seconds)
+**Total running time of the script:** (0 minutes 0.122 seconds)
 
 [`Download Jupyter notebook: zarr_storage.ipynb`](../_downloads/299d79c6946d13f056a08f21d56a241b/zarr_storage.ipynb)
 

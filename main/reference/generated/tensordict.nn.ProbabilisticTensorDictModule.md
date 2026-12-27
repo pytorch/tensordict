@@ -88,18 +88,12 @@ If the input already has these keys, the module overwrites them,
 unless [`skip_existing()`](tensordict.nn.skip_existing.html#tensordict.nn.skip_existing) is `True`. Defaults
 to `None`: for a
 [`CompositeDistribution`](tensordict.nn.distributions.CompositeDistribution.html#tensordict.nn.distributions.CompositeDistribution), the
-values of the `name_map` of `distribution_kwargs` if it has
-one, and the keys of its `distribution_map` otherwise. A
-component that `name_map` leaves out is written under its own
-name but is not in `out_keys`, and the module warns. Starting
-with TensorDict 0.17, the default will change to `out_keys` that
-include these components. For another distribution, `None`
-gives the key `"_"`: the module writes the sample there, and
-warns the first time it does.
-Starting with TensorDict 0.17, the default will change to not
-writing the sample at `"_"`, which marks an output that is not
-written, as in [`TensorDictModule`](tensordict.nn.TensorDictModule.html#tensordict.nn.TensorDictModule). Pass
-`out_keys` to keep the current keys.
+values of the `name_map` of `distribution_kwargs`, then the
+names of the `distribution_map` components that it leaves out
+(included since TensorDict 0.17). For another distribution,
+`None` gives the key `"_"`, which marks an output that is not
+written, as in [`TensorDictModule`](tensordict.nn.TensorDictModule.html#tensordict.nn.TensorDictModule): since
+TensorDict 0.17, the module does not write the sample.
 
 Keyword Arguments:
 
@@ -150,11 +144,8 @@ would overwrite the sample. The check runs when
 `distribution_class` is a class (and, for a
 `CompositeDistribution`, when `distribution_kwargs` holds its
 `distribution_map`).
-- **cache_dist** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - has no effect. Deprecated: passing
-`True` warns, and support for `True` will be removed in
-TensorDict 0.17. `cache_dist=False`, the default, does not warn,
-and will keep working, doing nothing, after the removal. Defaults
-to `False`.
+- **cache_dist** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - has no effect. Since TensorDict 0.17,
+`True` raises a `ValueError`. Defaults to `False`.
 - **n_empirical_estimate** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the number of samples that
 `MEAN` averages when the distribution has no mean. Defaults to
 `1000`.

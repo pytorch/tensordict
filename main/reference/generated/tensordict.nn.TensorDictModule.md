@@ -171,13 +171,6 @@ use [`to_module()`](tensordict.TensorDictBase.to_module.html#tensordict.TensorDi
 tensor(True)
 ```
 
-*property*device*: [device](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device)*
-
-The device of the first parameter of the module, or `cpu` if it has no parameter.
-
-Deprecated since version 0.15: This property will be removed in TensorDict 0.17 because modules may
-contain parameters and buffers on multiple devices.
-
 forward(*tensordict: [TensorDictBase](tensordict.TensorDictBase.html#tensordict.TensorDictBase) = None*, *args=None*, ***, *tensordict_out: [TensorDictBase](tensordict.TensorDictBase.html#tensordict.TensorDictBase) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, ***kwargs: [Any](https://docs.python.org/3/library/typing.html#typing.Any)*) → [TensorDictBase](tensordict.TensorDictBase.html#tensordict.TensorDictBase)
 
 Reads `in_keys` from `tensordict`, calls the wrapped module, and writes `out_keys`.
@@ -204,14 +197,6 @@ The tensordict that holds the outputs (see `inplace`).
 *property*in_keys
 
 The keys that the module reads from the input tensordict.
-
-*property*is_functional*: [bool](https://docs.python.org/3/builtins/functions.html#bool)*
-
-Whether the wrapped module is a legacy functorch functional module.
-
-Deprecated since version 0.15: This property will be removed in TensorDict 0.17. It only checks
-for the `FunctionalModule` classes of the legacy
-`functorch.make_functional` API and has no replacement.
 
 *static*is_tdmodule_compatible(*module*)
 

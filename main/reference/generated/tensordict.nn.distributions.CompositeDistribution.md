@@ -148,7 +148,7 @@ Raises:
  `deterministic_sample` and the mean or mode it falls back on
  is not implemented.
 
-entropy(*samples_mc: [int](https://docs.python.org/3/builtins/functions.html#int) = 1*, ***, *aggregate_probabilities: [bool](https://docs.python.org/3/builtins/functions.html#bool) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*, *include_sum: [bool](https://docs.python.org/3/builtins/functions.html#bool) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*) → [Tensor](https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor) | [TensorDictBase](tensordict.TensorDictBase.html#tensordict.TensorDictBase)
+entropy(*samples_mc: [int](https://docs.python.org/3/builtins/functions.html#int) = 1*, ***, *include_sum: [bool](https://docs.python.org/3/builtins/functions.html#bool) | [None](https://docs.python.org/3/builtins/constants.html#None) = None*) → [Tensor](https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor) | [TensorDictBase](tensordict.TensorDictBase.html#tensordict.TensorDictBase)
 
 Computes the entropy of each component, or their sum.
 
@@ -163,11 +163,7 @@ estimate. Defaults to `1`.
 
 Keyword Arguments:
 
-- **aggregate_probabilities** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - deprecated and ignored,
-will be removed in TensorDict 0.17. A value other than
-`None` emits a `DeprecationWarning`. Use
-[`set_composite_lp_aggregate()`](tensordict.nn.set_composite_lp_aggregate.html#tensordict.nn.set_composite_lp_aggregate) instead.
-- **include_sum** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - used while
+**include_sum** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - used while
 [`composite_lp_aggregate()`](tensordict.nn.composite_lp_aggregate.html#tensordict.nn.composite_lp_aggregate) is `False`: if
 `True`, the tensordict also holds the summed entropy at
 `entropy_key`. Defaults to `None`, which uses the value
