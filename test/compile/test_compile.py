@@ -1342,7 +1342,11 @@ def test_compiled_tensorclass_copy_of_itself_new_stacks(source):
     assert counter.frame_count == 1
 
 
-@pytest.mark.parametrize("index", [[0, 0, 2, 3], [1, 2, 3, 3], [1, 0, 2, 3], "routes"])
+@pytest.mark.parametrize(
+    "index",
+    [[0, 0, 2, 3], [1, 2, 3, 3], [1, 0, 2, 3], "routes"],
+    ids=["0023", "1233", "1023", "routes"],
+)
 def test_compiled_tensorclass_copy_of_itself_rows(index):
     # #3822: a compiled copy_ into a lazy stack of tensorclasses from its own
     # members writes the rows of eager code, also when a member takes the
