@@ -2644,6 +2644,11 @@ class _Data4174:
     x: Any = None
 
 
+# #4174: memmap_() without a path proves its tensors' files through
+# /proc/self/maps; without it (macOS, Windows), it raises, as before
+_HAS_PROC_MAPS = os.path.exists("/proc/self/maps")
+
+
 class TestFailedSaveKeepsOlderSave:
     # #4183: a save that raises for a tensor mapped to another file wrote the
     # entries before that tensor, so an older save loaded as a mix of values
@@ -2772,6 +2777,13 @@ class TestFailedSaveKeepsOlderSave:
         td.memmap(tmp_path / "td")
         assert (TensorDict.load_memmap(tmp_path / "td")["b"] == 1).all()
 
+    def _raises_without_proc(self, root, call):
+        """Without /proc/self/maps, ``call`` raises, as before #4174, and writes nothing."""
+        before = self._files(root)
+        with pytest.raises(RuntimeError, match="already has a file associated"):
+            call()
+        assert self._files(root) == before
+
     @pytest.mark.parametrize("num_threads", [0, 2])
     @pytest.mark.parametrize("method", ["memmap_", "memmap", "save"])
     def test_tensorclass_without_path(self, tmp_path, method, num_threads):
@@ -2813,6 +2825,11 @@ class TestFailedSaveKeepsOlderSave:
                 tc.a = torch.full((2, 3), 2.0)
             gc.collect()  # Windows cannot truncate a file that is mapped
             if path == "tc":
+                if not _HAS_PROC_MAPS:
+                    self._raises_without_proc(
+                        tmp_path, lambda tc=tc: tc.memmap_(num_threads=num_threads)
+                    )
+                    return
                 assert tc.memmap_(num_threads=num_threads) is tc
             else:
                 tc.memmap_(tmp_path / path, num_threads=num_threads)
@@ -2836,6 +2853,9 @@ class TestFailedSaveKeepsOlderSave:
             n.a = torch.full((2, 3), 2.0)
             gc.collect()  # Windows cannot truncate a file that is mapped
             if path == "tc":
+                if not _HAS_PROC_MAPS:
+                    self._raises_without_proc(tmp_path, n.memmap_)
+                    return
                 assert n.memmap_() is n
             else:
                 n.memmap_(tmp_path / path / folder)
@@ -2915,9 +2935,13 @@ class TestFailedSaveKeepsOlderSave:
         tc = _Named4174(_saved_folder=torch.zeros(2), a=torch.zeros(2), batch_size=[2])
         saved = tc.memmap(tmp_path)
         loaded = _Named4174.load_memmap(tmp_path)
-        for tc in (saved, loaded, loaded.memmap_()):
+        if _HAS_PROC_MAPS:
+            loaded.memmap_()
+            assert loaded.saved_path == tmp_path / "_tensordict"
+        else:
+            self._raises_without_proc(tmp_path, loaded.memmap_)
+        for tc in (saved, loaded):
             assert type(tc._saved_folder) is MemoryMappedTensor
-        assert loaded.saved_path == tmp_path / "_tensordict"
 
     @pytest.mark.skipif(
         sys.platform == "win32", reason="a mapped file can't be moved or deleted"
@@ -3008,9 +3032,6 @@ class TestFailedSaveKeepsOlderSave:
         elif how in ("rename", "rmtree"):
             assert not path.exists()
 
-    @pytest.mark.skipif(
-        not os.path.exists("/proc/self/maps"), reason="needs /proc/self/maps"
-    )
     def test_tensorclass_rewritten_in_place_without_path(self, tmp_path):
         # #4174: another save written over the files of the save keeps them,
         # so the instance reads it: memmap_() saves what the instance holds
@@ -3021,6 +3042,9 @@ class TestFailedSaveKeepsOlderSave:
         tc.a = torch.full((2, 3), 2.0)
         self._td("tensorclass", 5.0).memmap(path)
         assert (tc.b == 5).all()
+        if not _HAS_PROC_MAPS:
+            self._raises_without_proc(tmp_path, tc.memmap_)
+            return
         assert tc.memmap_() is tc
         loaded = _TC4183.load_memmap(path)
         assert (loaded.a == 2).all() and (loaded.b == 5).all()
