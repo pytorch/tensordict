@@ -49,7 +49,11 @@ from tensordict import (
     TypedTensorDict,
 )
 from tensordict._unbatched import _HAS_WRAPPER_SUBCLASS_FIX, UnbatchedTensor
-from tensordict.base import _get_defaults_to_none, _set_get_defaults_to_none
+from tensordict.base import (
+    _get_defaults_to_none,
+    _maybe_broadcast_other,
+    _set_get_defaults_to_none,
+)
 from tensordict.nn import (
     composite_lp_aggregate,
     CompositeDistribution,
@@ -7474,6 +7478,147 @@ class TestGuardCount:
         for _ in range(2):
             assert (compiled(td, torch.tensor(0.0)) == 2).all()
         assert counter.frame_count == 1, f"Recompilation: {counter.frame_count} frames"
+
+    def test_first_lerp_compiles_once(self):
+        # #4194: the first call stored the names of the operands. If it was a
+        # compiled one, the next call compiled again. A new wrapper has no call yet.
+        lerp = _maybe_broadcast_other("lerp", 2)(TensorDictBase.lerp.__wrapped__)
+        counter = CompileCounterWithBackend("eager")
+        compiled = torch.compile(
+            lambda td, end: lerp(td, end, weight=0.5), backend=counter, fullgraph=True
+        )
+        stack = lazy_stack([TensorDict(x=torch.zeros(())) for _ in range(3)])
+        for _ in range(2):
+            assert (compiled(stack, torch.ones(3)) == 0.5).all()
+        assert counter.frame_count == 1, f"Recompilation: {counter.frame_count} frames"
+
+    def test_lerp_weight_that_does_not_fit(self):
+        # #4197: one weight per feature, not per row. On torch 2.11, Dynamo
+        # cannot catch the error of torch.broadcast_shapes.
+        counter = CompileCounterWithBackend("eager")
+
+        @torch.compile(backend=counter, fullgraph=True)
+        def fn(stack, end, weight):
+            return stack.lerp(end, weight=weight)
+
+        stack = lazy_stack([TensorDict(x=torch.zeros(3)) for _ in range(2)])
+        weight = TensorDict(x=torch.tensor([0.0, 0.5, 1.0]), batch_size=[3])
+        for _ in range(2):
+            result = fn(stack, torch.tensor([10.0, 20.0]), weight)
+            assert result["x"].tolist() == [[0, 5, 10], [0, 10, 20]]
+        assert counter.frame_count == 1, f"Recompilation: {counter.frame_count} frames"
+
+    @pytest.mark.parametrize("mode", ["eager", "compile", "export"])
+    @pytest.mark.parametrize("how", ["pos", "0d"])
+    def test_addcmul_of_members_that_override_it(self, mode, how):
+        # #4194: no private keyword reaches a method that a user overrides,
+        # eager, compiled, or exported
+        class MyTD(TensorDict):
+            def addcmul(self, other1, other2, value=1):
+                return super().addcmul(other1, other2, value=value)
+
+        class Mod(torch.nn.Module):
+            def forward(self, x0, x1, t, ox):
+                stack = lazy_stack(
+                    [MyTD(x=x0, batch_size=[3]), MyTD(x=x1, batch_size=[3])]
+                )
+                other = TensorDict(x=ox, batch_size=[2, 3])
+                if how == "pos":
+                    return stack.addcmul(t, other)["x"]
+                return stack.addcmul(t[0, 0], other)["x"]
+
+        args = (torch.rand(3), torch.rand(3), torch.rand(2, 3), torch.rand(2, 3))
+        x = torch.stack(args[:2])
+        t = args[2][0, 0] if how == "0d" else args[2]
+        expected = x + t * args[3]
+        mod = Mod()
+        if mode == "compile":
+            mod = torch.compile(mod, fullgraph=True)
+        elif mode == "export":
+            mod = torch.export.export(mod, args).module()
+        torch.testing.assert_close(mod(*args), expected)
+
+    @pytest.mark.parametrize("mode", ["eager", "compile", "export"])
+    @pytest.mark.parametrize(
+        "op,how",
+        [
+            ["lerp", "weight"],
+            ["addcmul", "value"],
+            ["addcdiv", "value"],
+            ["addcmul", "other2"],
+            ["addcdiv", "other2"],
+        ],
+    )
+    def test_keyword_operand_reaches_members_by_keyword(self, mode, op, how):
+        # #4197: an operand given by keyword reaches the members of a lazy
+        # stack by its keyword, as before, also a tensordict that lines up.
+        # By keyword, other2 raised a TypeError before.
+        class KwTD(TensorDict):
+            def lerp(self, end, *, weight):
+                return super().lerp(end, weight)
+
+            def addcmul(self, other1, other2, *, value=1):
+                return super().addcmul(other1, other2, value=value)
+
+            def addcdiv(self, other1, other2, *, value=1):
+                return super().addcdiv(other1, other2, value=value)
+
+        class KwOnlyTD(TensorDict):
+            def addcmul(self, other1, *, other2, value=1):
+                return super().addcmul(other1, other2, value=value)
+
+            def addcdiv(self, other1, *, other2, value=1):
+                return super().addcdiv(other1, other2, value=value)
+
+        cls = KwOnlyTD if how == "other2" else KwTD
+
+        class Mod(torch.nn.Module):
+            def forward(self, x, t, w):
+                stack = lazy_stack(
+                    [cls(x=x[i], batch_size=x.shape[1:2]) for i in range(3)]
+                )
+                other = TensorDict(x=w, batch_size=x.shape[1:2])
+                if how == "weight":
+                    return stack.lerp(t, weight=other)["x"]
+                if how == "value":
+                    return getattr(stack, op)(t, other, value=2)["x"]
+                return getattr(stack, op)(t, other2=other)["x"]
+
+        # rows without batch dims for lerp and by keyword, with them by position
+        shape = (3,) if how != "value" else (3, 2)
+        x, t = torch.rand(shape), torch.rand(shape)
+        w = torch.rand(shape[1:]) + 0.5
+        args = (x, t, w)
+        kwargs = {"value": 2} if how == "value" else {}
+        expected = getattr(torch, op)(x, t, w, **kwargs)
+        mod = Mod()
+        if mode == "compile":
+            mod = torch.compile(mod, fullgraph=True)
+        elif mode == "export":
+            mod = torch.export.export(mod, args).module()
+        torch.testing.assert_close(mod(*args), expected)
+
+    @pytest.mark.parametrize("mode", ["eager", "compile", "export"])
+    def test_keyword_operand_reaches_nested_members_by_keyword(self, mode):
+        # #4197: also the members of a lazy stack inside a lazy stack
+        class KwTD(TensorDict):
+            def lerp(self, end, *, weight):
+                return super().lerp(end, weight)
+
+        class Mod(torch.nn.Module):
+            def forward(self, x, t, w):
+                stack = lazy_stack(
+                    [lazy_stack([KwTD(x=x[i, j]) for j in range(2)]) for i in range(3)]
+                )
+                return stack.lerp(t, weight=TensorDict(x=w))["x"]
+
+        args = (torch.rand(3, 2), torch.rand(3, 2), torch.tensor(0.3))
+        mod = Mod()
+        if mode == "compile":
+            mod = torch.compile(mod, fullgraph=True)
+        elif mode == "export":
+            mod = torch.export.export(mod, args).module()
+        torch.testing.assert_close(mod(*args), torch.lerp(*args))
 
     def test_contains_key_order_no_recompile(self):
         # `key in td` guards on the key, not on the order of the keys (#2892)
