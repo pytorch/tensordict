@@ -6,7 +6,7 @@
 
 Computation times
 =================
-**01:27.785** total execution time for 16 files **from tutorials**:
+**01:25.035** total execution time for 16 files **from tutorials**:
 
 .. container::
 
@@ -33,40 +33,40 @@ Computation times
      - Time
      - Mem (MB)
    * - :ref:`sphx_glr_tutorials_serialization_speed.py` (``serialization_speed.py``)
-     - 00:34.841
-     - 0.0
-   * - :ref:`sphx_glr_tutorials_data_fashion.py` (``data_fashion.py``)
-     - 00:17.881
+     - 00:34.556
      - 0.0
    * - :ref:`sphx_glr_tutorials_tensordict_module.py` (``tensordict_module.py``)
-     - 00:16.723
+     - 00:16.821
+     - 0.0
+   * - :ref:`sphx_glr_tutorials_data_fashion.py` (``data_fashion.py``)
+     - 00:14.929
      - 0.0
    * - :ref:`sphx_glr_tutorials_streamed_tensordict.py` (``streamed_tensordict.py``)
-     - 00:06.339
+     - 00:06.331
      - 0.0
    * - :ref:`sphx_glr_tutorials_packed_crystals.py` (``packed_crystals.py``)
-     - 00:05.036
+     - 00:05.189
      - 0.0
    * - :ref:`sphx_glr_tutorials_tensorclass_fashion.py` (``tensorclass_fashion.py``)
-     - 00:04.094
+     - 00:04.129
      - 0.0
    * - :ref:`sphx_glr_tutorials_tensorclass_imagenet.py` (``tensorclass_imagenet.py``)
-     - 00:01.407
+     - 00:01.518
      - 0.0
    * - :ref:`sphx_glr_tutorials_tensorclass_particles.py` (``tensorclass_particles.py``)
-     - 00:00.832
+     - 00:00.892
      - 0.0
    * - :ref:`sphx_glr_tutorials_tensordict_shapes.py` (``tensordict_shapes.py``)
-     - 00:00.366
+     - 00:00.377
      - 0.0
    * - :ref:`sphx_glr_tutorials_export.py` (``export.py``)
-     - 00:00.123
+     - 00:00.131
      - 0.0
    * - :ref:`sphx_glr_tutorials_zarr_storage.py` (``zarr_storage.py``)
-     - 00:00.113
+     - 00:00.130
      - 0.0
    * - :ref:`sphx_glr_tutorials_functional.py` (``functional.py``)
-     - 00:00.009
+     - 00:00.010
      - 0.0
    * - :ref:`sphx_glr_tutorials_tensordict_keys.py` (``tensordict_keys.py``)
      - 00:00.008
@@ -75,7 +75,7 @@ Computation times
      - 00:00.006
      - 0.0
    * - :ref:`sphx_glr_tutorials_tensordict_slicing.py` (``tensordict_slicing.py``)
-     - 00:00.004
+     - 00:00.005
      - 0.0
    * - :ref:`sphx_glr_tutorials_tensordict_preallocation.py` (``tensordict_preallocation.py``)
      - 00:00.003
