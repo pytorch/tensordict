@@ -27,7 +27,7 @@ from tensordict import (
 )
 from tensordict._td import _SubTensorDict
 from tensordict.base import _is_leaf_nontensor, is_tensor_collection
-from tensordict.nn import TensorDictParams
+from tensordict.nn import TensorDictModule, TensorDictParams, TensorDictSequential
 from tensordict.utils import _NUMPY_TO_TORCH_DTYPE_DICT, is_non_tensor
 from torch import multiprocessing as mp
 from torch.utils.data import BatchSampler, DataLoader, SequentialSampler
@@ -4033,6 +4033,21 @@ def test_nontensor_from_tensordict_keeps_entry_on_disk(tmp_path):
     assert (result.data == td["data"]).all()
     assert result.batch_size == td.batch_size
     assert (file["data"] == td["data"]).all()
+
+
+@pytest.mark.skipif(not _has_zarr, reason="zarr>=3.0 not found.")
+@pytest.mark.parametrize("inplace", [False, "empty"])
+def test_sequence_copy_does_not_write_into_file(tmp_path, inplace):
+    # #4244: the sequence ran its modules on a copy of the file, which
+    # wrote their outputs into the file
+    td = TensorDict(x=torch.arange(2.0), batch_size=[2])
+    file = td.to_zarr(tmp_path / "file.zarr")
+    seq = TensorDictSequential(
+        TensorDictModule(lambda x: x + 1, ["x"], ["y"]), inplace=inplace
+    )
+    out = seq(file)
+    assert (out["y"] == td["x"] + 1).all()
+    assert set(file.keys()) == {"x"}
 
 
 @pytest.mark.skipif(not _has_zarr, reason="zarr>=3.0 not found.")

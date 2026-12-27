@@ -12,6 +12,7 @@ from typing import Any, Callable, Iterable, List, overload, TYPE_CHECKING
 
 from tensordict._nestedkey import NestedKey
 from tensordict._td import TensorDict
+from tensordict.base import _copy_for_update
 from tensordict.nn.common import (
     dispatch,
     TensorDictModule,
@@ -547,6 +548,25 @@ class TensorDictSequential(TensorDictModule):
                             sub_td.update(out, keys_to_update=out_keys)
         return tensordict
 
+    def _copy_of_input(self, tensordict: TensorDictBase) -> TensorDictBase:
+        """``tensordict.copy()``, into which the modules write their outputs without writing into a file or store of ``tensordict``.
+
+        The copy of a file or a store, or of a lazy stack of them, shares their
+        storage, so every group and the paths of the ``out_keys`` get new
+        containers there, as in :meth:`~.replace` (#4244).
+        """
+        if tensordict._copy_shares_storage or (
+            type(tensordict) is LazyStackedTensorDict
+            and any(td._copy_shares_storage for td in tensordict.tensordicts)
+        ):
+            # A nested sequence may write keys that are not in out_keys: every
+            # group, empty ones too, gets a new container ({} reaches a group).
+            keys = [*self._complete_out_keys, *tensordict.keys(True)]
+            copy = _copy_for_update(tensordict, dict.fromkeys(keys, {}))
+            if copy is not None:
+                return copy
+        return tensordict.copy()
+
     def _module_iter(self):
         if isinstance(self.module, nn.ModuleDict):
             yield from self.module.values()
@@ -596,7 +616,16 @@ class TensorDictSequential(TensorDictModule):
             or self.inplace == "empty"
         ):
             # With inplace=False or "empty", the modules must not write into the input.
-            tensordict_exec = tensordict.copy()
+            # With inplace=True, or None without tensordict_out, the outputs go
+            # into the input, and the copy of a file shares it, as before.
+            if (
+                self.inplace is True
+                or (self.inplace is None and tensordict_out is None)
+                or is_compiling()
+            ):
+                tensordict_exec = tensordict.copy()
+            else:
+                tensordict_exec = self._copy_of_input(tensordict)
         else:
             tensordict_exec = tensordict
         if tensordict_out is None:

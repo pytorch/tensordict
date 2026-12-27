@@ -37,7 +37,13 @@ from tensordict import (
 )
 from tensordict._td import _SubTensorDict
 from tensordict.base import _is_leaf_nontensor, is_tensor_collection
-from tensordict.nn import TensorDictParams
+from tensordict.nn import (
+    ProbabilisticTensorDictModule,
+    ProbabilisticTensorDictSequential,
+    TensorDictModule,
+    TensorDictParams,
+    TensorDictSequential,
+)
 from tensordict.utils import is_non_tensor
 from torch import multiprocessing as mp
 from torch.autograd import forward_ad
@@ -7284,6 +7290,106 @@ def test_nontensor_from_tensordict_keeps_entry_on_disk(tmp_path):
     assert (result.data == td["data"]).all()
     assert result.batch_size == td.batch_size
     assert (file["data"] == td["data"]).all()
+
+
+def _sequence_and_args(kind):
+    """A sequence of two modules, with the arguments of a call that must not write into its input."""
+    m1 = TensorDictModule(lambda x: x + 1, ["x"], [("n", "y")])
+    m2 = TensorDictModule(lambda y: y * 2, [("n", "y")], ["w"])
+    if kind == "selected_out_keys":
+        return TensorDictSequential(m1, m2, selected_out_keys=["w"], inplace=False), {}
+    if kind == "tensordict_out":
+        return TensorDictSequential(m1, m2), {"tensordict_out": TensorDict()}
+    if kind == "probabilistic":
+        scale = TensorDictModule(lambda y: y.abs() + 1, [("n", "y")], ["w"])
+        sample = ProbabilisticTensorDictModule(
+            in_keys={"loc": ("n", "y"), "scale": "w"},
+            out_keys=["s"],
+            distribution_class=torch.distributions.Normal,
+            default_interaction_type="mode",
+        )
+        return ProbabilisticTensorDictSequential(m1, scale, sample, inplace=False), {}
+    return TensorDictSequential(m1, m2, inplace=kind), {}
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize(
+    "kind", [False, "empty", "selected_out_keys", "tensordict_out", "probabilistic"]
+)
+@pytest.mark.parametrize("source", ["file", "read_only", "lazy_stack"])
+def test_sequence_copy_does_not_write_into_file(tmp_path, kind, source):
+    # #4244: the sequence ran its modules on a copy of the file, which
+    # wrote their outputs into the file
+    td = TensorDict(
+        x=torch.arange(4.0).reshape(2, 2),
+        n=TensorDict(z=torch.ones(2, 2)),
+        batch_size=[2],
+    )
+    seq, kwargs = _sequence_and_args(kind)
+    expected = seq(td.clone(), **kwargs)
+    seq, kwargs = _sequence_and_args(kind)
+    if source == "lazy_stack":
+        data = LazyStackedTensorDict(
+            *(t.to_h5(tmp_path / f"{i}.h5") for i, t in enumerate(td.unbind(0))),
+            stack_dim=0,
+        )
+    else:
+        td.to_h5(tmp_path / "file.h5").close()
+        mode = "r" if source == "read_only" else "r+"
+        data = PersistentTensorDict(
+            filename=tmp_path / "file.h5", batch_size=[2], mode=mode
+        )
+    out = seq(data, **kwargs)
+    assert set(out.keys(True, True)) == set(expected.keys(True, True))
+    for key in expected.keys(True, True):
+        assert (out[key] == expected[key]).all()
+    assert set(data.keys(True, True)) == {"x", ("n", "z")}
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("source", ["file", "locked", "slice"])
+@pytest.mark.parametrize("group", ["with_entries", "empty"])
+def test_sequence_copy_with_nested_sequence_does_not_write_into_file(
+    tmp_path, source, group
+):
+    # #4244: an inner sequence writes keys that the outer one does not list
+    n = TensorDict(z=torch.ones(2, 2)) if group == "with_entries" else TensorDict()
+    td = TensorDict(x=torch.ones(2, 2), n=n, batch_size=[2])
+    inner = TensorDictSequential(
+        TensorDictModule(lambda x: x + 1, ["x"], [("n", "y")]),
+        TensorDictModule(lambda y: y * 2, [("n", "y")], ["w"]),
+        selected_out_keys=["w"],
+    )
+    seq = TensorDictSequential(
+        inner, TensorDictModule(lambda w: w + 3, ["w"], ["v"]), inplace=False
+    )
+    file = td.to_h5(tmp_path / "file.h5")
+    if source == "locked":
+        data = file.lock_()
+    elif source == "slice":
+        data = file[:2]
+    else:
+        data = file
+    out = seq(data)
+    assert set(out.keys()) == {"v", "w"}
+    assert (out["v"] == 7).all()
+    assert set(data.keys(True)) == set(td.keys(True))
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("selected", [False, True])
+@pytest.mark.parametrize("inplace", [True, None])
+def test_sequence_inplace_writes_into_file(tmp_path, selected, inplace):
+    # #4244: with inplace=True or None, the outputs still go into the file
+    td = TensorDict(x=torch.arange(2.0), batch_size=[2])
+    file = td.to_h5(tmp_path / "file.h5")
+    m1 = TensorDictModule(lambda x: x + 1, ["x"], ["y"])
+    m2 = TensorDictModule(lambda y: y * 2, ["y"], ["w"])
+    seq = TensorDictSequential(
+        m1, m2, inplace=inplace, selected_out_keys=["w"] if selected else None
+    )
+    assert seq(file) is file
+    assert (file["w"] == (td["x"] + 1) * 2).all()
 
 
 if __name__ == "__main__":
