@@ -9,6 +9,7 @@ import json
 import operator
 import os
 import pickle
+import re
 import subprocess
 import sys
 import threading
@@ -1043,7 +1044,9 @@ class TestH5Serialization:
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             assert (h5td["a"] == 0).all()
-            assert h5td["i"] == 1
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", "The h5 backend", FutureWarning)
+                assert h5td["i"] == 1
             h5td["label"] = "pig"
         with pytest.warns(FutureWarning, match=match):
             assert h5td["label"] == b"pig"
@@ -1059,6 +1062,92 @@ class TestH5Serialization:
             assert h5td["s"] == b"dog"
             assert h5td.to_tensordict()["s"] == b"dog"
         h5td.close()
+
+    # from_h5 and to_tensordict read every key, so the other kinds warn too
+    @pytest.mark.filterwarnings("ignore:The h5 backend:FutureWarning")
+    def test_h5_number_read_as_numpy_scalar_warns(self, tmp_path):
+        # #4246: the Python numbers that tensordict writes are marked; reading
+        # one still gives a NumPy scalar and warns that it will give the number
+        td = TensorDict(
+            {
+                "i": NonTensorData(7, batch_size=[3]),
+                "f": NonTensorData(1.5, batch_size=[3]),
+                ("n", "b"): NonTensorData(True, batch_size=[3]),
+                "c": NonTensorData(1j, batch_size=[3]),
+                "np": NonTensorData(np.int32(3), batch_size=[3]),
+                "td64": NonTensorData(np.timedelta64(5, "s"), batch_size=[3]),
+                "ints": NonTensorStack(1, 2, 3),
+            },
+            [3],
+        )
+        numbers = (
+            ("i", "int", np.int64(7)),
+            ("f", "float", np.float64(1.5)),
+            (("n", "b"), "bool", np.True_),
+            ("c", "complex", np.complex128(1j)),
+        )
+        files = [
+            PersistentTensorDict.from_dict(td, filename=tmp_path / f"file{i}.h5")
+            for i in range(3)
+        ]
+        for source in (
+            lambda: files[0],
+            lambda: files[1].to_tensordict(),
+            lambda: TensorDict.from_h5(tmp_path / "file2.h5", batch_size=[3]),
+        ):
+            # the first read of each file and key warns, at the caller's line
+            with pytest.warns(FutureWarning) as record:
+                data = source()
+                values = [data[key] for key, _, _ in numbers]
+            assert {r.filename for r in record} == {__file__}
+            messages = [str(r.message) for r in record]
+            for (_, kind, expected), value in zip(numbers, values):
+                assert type(value) is type(expected) and value == expected
+                match = (
+                    rf"reads the {kind} .* as numpy\.{type(expected).__name__}\. "
+                    r"Starting with TensorDict 0\.18, the default will change to "
+                    rf"reading it as {kind}"
+                )
+                assert sum(bool(re.search(match, m)) for m in messages) == 1
+            # later reads of the same file and key do not warn
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                data = source()
+                for key, _, expected in numbers:
+                    assert data[key] == expected
+        for f in files:
+            f.close()
+
+        h5td = PersistentTensorDict.from_dict(td, filename=tmp_path / "writes.h5")
+        # stored NumPy scalars and stacks of numbers do not warn
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert type(h5td["np"]) is np.int32 and h5td["np"] == 3
+            assert h5td["td64"] == np.timedelta64(5, "s")
+            assert h5td["ints"] == [1, 2, 3]
+            # a NumPy scalar written over a marked number removes the mark
+            h5td.set_("i", NonTensorData(np.int64(8), batch_size=[3]))
+            assert h5td["i"] == 8
+        # update reads the entry that it replaces, as it does for strings
+        with pytest.warns(FutureWarning, match="reads the float"):
+            h5td.update(TensorDict(f=NonTensorData(np.float32(2.5), batch_size=[3])))
+        assert "__tensordict_number__" not in h5td.file["f"].attrs
+        assert h5td["f"] == 2.5
+        # a Python number written over another value is marked
+        h5td.set_("i", NonTensorData(9, batch_size=[3]))
+        h5td.update(TensorDict(np=NonTensorData(5, batch_size=[3])))
+        with pytest.warns(FutureWarning, match="reads the int"):
+            assert h5td["i"] == 9
+        with pytest.warns(FutureWarning, match="reads the int"):
+            assert h5td["np"] == 5
+        h5td.close()
+
+        # numbers that another writer or an older version stored do not warn
+        with h5py.File(tmp_path / "other.h5", "w") as f:
+            f["i"] = np.array(7).astype(h5py.opaque_dtype(np.dtype("int64")))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert TensorDict.from_h5(tmp_path / "other.h5")["i"] == 7
 
     def test_h5_nontensor_stack(self, tmp_path):
         # one value per row is written as a dataset of the stack's shape and

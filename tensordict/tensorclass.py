@@ -8318,10 +8318,8 @@ class NonTensorData(NonTensorDataBase):
         empty :class:`~tensordict.NonTensorData`.
         A shape that :meth:`torch.Tensor.expand` rejects (fewer sizes than
         batch dimensions, or a size that differs from a batch dimension that
-        is not 1) warns, and the batch size of the result can differ from the
-        shape. Starting with TensorDict 0.17, the default will change to
-        raising a RuntimeError for such shapes, as
-        :meth:`~tensordict.TensorDictBase.expand` does.
+        is not 1) raises a ``RuntimeError``, as
+        :meth:`~tensordict.TensorDictBase.expand` does, since TensorDict 0.17.
 
         Args:
             *shape (int or torch.Size): the new batch size. ``-1`` keeps the
@@ -8336,15 +8334,12 @@ class NonTensorData(NonTensorDataBase):
         shape = _get_shape_from_args(*args, **kwargs)
         if _has_minus_one(shape) if is_dynamo_compiling() else -1 in shape:
             shape = _resolve_expand_shape(shape, self.batch_size)
-        valid = _expands_to(self.batch_size, shape)
-        if not valid:
-            warnings.warn(
-                "Expanding a NonTensorData to a shape that torch.Tensor.expand "
-                "rejects does not raise today. Starting with "
-                "TensorDict 0.17, the default will change to raising a "
-                "RuntimeError, as TensorDict.expand does.",
-                FutureWarning,
-                stacklevel=2,
+        if not _expands_to(self.batch_size, shape):
+            raise RuntimeError(
+                f"Cannot expand a NonTensorData of batch size "
+                f"{list(self.batch_size)} to {list(shape)}: as in "
+                "torch.Tensor.expand, each batch dim needs a size, equal to it "
+                "unless the dim is 1."
             )
 
         # Replicate self until we have the appropriate batch size
@@ -8353,7 +8348,7 @@ class NonTensorData(NonTensorDataBase):
             j = -i - 1
             if i < self.ndim and self.batch_size[j] == s:
                 continue
-            if s == 0 and valid and min(shape) >= 0:
+            if s == 0 and min(shape) >= 0:
                 # torch.cat and torch.stack reject an empty list
                 return self.empty(batch_size=shape)
             if i < self.ndim and self.batch_size[j] == 1:

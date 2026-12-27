@@ -191,13 +191,13 @@ class TensorClass(_TensorClassInitArgs):
     @overload
     def amin(
         self,
-        dim: builtins.int | _NoDefault = ...,
+        dim: builtins.int | tuple[builtins.int, ...] | _NoDefault = ...,
         keepdim: builtins.bool = False,
     ) -> Self: ...
     @overload
     def amin(
         self,
-        dim: builtins.int | _NoDefault = ...,
+        dim: builtins.int | tuple[builtins.int, ...] | _NoDefault = ...,
         keepdim: builtins.bool = False,
         *,
         reduce: builtins.bool,
@@ -222,13 +222,13 @@ class TensorClass(_TensorClassInitArgs):
     @overload
     def amax(
         self,
-        dim: builtins.int | _NoDefault = ...,
+        dim: builtins.int | tuple[builtins.int, ...] | _NoDefault = ...,
         keepdim: builtins.bool = False,
     ) -> Self: ...
     @overload
     def amax(
         self,
-        dim: builtins.int | _NoDefault = ...,
+        dim: builtins.int | tuple[builtins.int, ...] | _NoDefault = ...,
         keepdim: builtins.bool = False,
         *,
         reduce: builtins.bool,
@@ -311,7 +311,7 @@ class TensorClass(_TensorClassInitArgs):
     @overload
     def prod(
         self,
-        dim: builtins.int | tuple[builtins.int] = ...,
+        dim: builtins.int = ...,
         keepdim: builtins.bool = ...,
         *,
         dtype: torch.dtype | None = None,
@@ -319,7 +319,7 @@ class TensorClass(_TensorClassInitArgs):
     @overload
     def prod(
         self,
-        dim: builtins.int | tuple[builtins.int] = ...,
+        dim: builtins.int = ...,
         keepdim: builtins.bool = ...,
         *,
         dtype: torch.dtype | None = None,
@@ -397,7 +397,7 @@ class TensorClass(_TensorClassInitArgs):
     def quantile(
         self,
         q: builtins.float | torch.Tensor,
-        dim: builtins.int | tuple[builtins.int] = ...,
+        dim: builtins.int = ...,
         keepdim: builtins.bool = ...,
         *,
         interpolation: str = "linear",
@@ -406,7 +406,7 @@ class TensorClass(_TensorClassInitArgs):
     def quantile(
         self,
         q: builtins.float | torch.Tensor,
-        dim: builtins.int | tuple[builtins.int] = ...,
+        dim: builtins.int = ...,
         keepdim: builtins.bool = ...,
         *,
         interpolation: str = "linear",

@@ -124,6 +124,7 @@ from tensordict.utils import (
     _check_is_flatten,
     _check_is_unflatten,
     _convert_list_to_stack,
+    _dim_out_of_range,
     _disable_compile,
     _encode_key_for_filesystem,
     _erase_cache_first,
@@ -147,7 +148,6 @@ from tensordict.utils import (
     _td_fields,
     _unravel_key_to_tuple,
     _user_stacklevel,
-    _warn_dim_past_batch_dims,
     _warn_lazy_shape_args,
     _zip_strict,
     DeviceType,
@@ -3819,11 +3819,9 @@ class LazyStackedTensorDict(TensorDictBase):
         Args:
             items (Sequence of TensorDictBase): the tensordicts to stack. It
                 must not be empty, or a ``RuntimeError`` is raised.
-            dim (int, optional): the dimension along which to stack. Defaults
-                to ``0``. A ``dim`` below ``-batch_dims - 1`` warns and wraps
-                around once more (and raises if it is still out of range).
-                Starting with TensorDict 0.17, the default will change to
-                raising an ``IndexError``, as for a tensor.
+            dim (int, optional): the dimension along which to stack. Defaults to ``0``.
+                A ``dim`` below ``-batch_dims - 1`` raises an ``IndexError``, as for a
+                tensor, since TensorDict 0.17.
 
         Keyword Args:
             device (torch.device, optional): not used: the stack takes the
@@ -3925,9 +3923,9 @@ class LazyStackedTensorDict(TensorDictBase):
 
         batch_size = items[0].batch_size
         if dim < 0:
+            if dim < -len(batch_size) - 1:
+                raise _dim_out_of_range(dim, len(batch_size) + 1)
             dim = len(batch_size) + dim + 1
-            if dim < 0:
-                _warn_dim_past_batch_dims("lazy_stack")
 
         if strict_shape:
             for td in items[1:]:
@@ -3989,11 +3987,9 @@ class LazyStackedTensorDict(TensorDictBase):
         Args:
             items (Sequence of TensorDictBase or tensorclass instances): the
                 tensordicts to stack.
-            dim (int, optional): the new dimension. Defaults to ``0``. A
-                ``dim`` outside ``[-batch_dims - 1, batch_dims]`` warns, and
-                is used on the dims of the leaves. Starting with TensorDict
-                0.17, the default will change to raising an ``IndexError``,
-                as for a tensor.
+            dim (int, optional): the new dimension. Defaults to ``0``. A ``dim`` outside
+                ``[-batch_dims - 1, batch_dims]`` raises an ``IndexError``, as for a
+                tensor, since TensorDict 0.17.
             out (TensorDictBase, optional): a tensordict to write the result
                 into. Defaults to ``None``.
             strict (bool, optional): used only with ``out``. If ``True``,

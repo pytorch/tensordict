@@ -876,13 +876,13 @@ class TestGeneric:
                     warnings.simplefilter("error")
                     with pytest.raises(IndexError):
                         td[index]
-        # a tensor or list index on the ragged dim still indexes the leaves
+        # a tensor or list index on the ragged dim raises too, since
+        # TensorDict 0.17 (#3202)
         leaf = self._jagged("ragged_dim_1")
         td = TensorDict(ids=leaf, batch_size=[6])
         for idx in (torch.tensor([2, 0]), [0, 2]):
-            with pytest.warns(FutureWarning, match="past the batch dims"):
-                result = td[1, idx]
-            torch.testing.assert_close(result["ids"], leaf[1][idx])
+            with pytest.raises(IndexError, match="td.apply"):
+                td[1, idx]
 
     @pytest.mark.parametrize("recurse", [True, False])
     def test_clone_empty(self, recurse):
@@ -9459,10 +9459,26 @@ print("done")
             with pytest.raises(IndexError):
                 td[index] = TensorDict()
 
-    def test_getitem_past_batch_dims_deprecated(self):
-        # TensorDict 0.14 indexed the leaves with an index that runs past the
-        # batch dims, 0.15 raised an IndexError without a warning first: the
-        # result of 0.14 comes back with a FutureWarning, until 0.17 (#3202)
+    @pytest.mark.parametrize(
+        "index",
+        [5, -5, (0, 0), (slice(None), 5), torch.tensor([True, False, True])],
+        ids=["int", "negative", "tuple", "past-batch-dims", "mask"],
+    )
+    def test_getitem_out_of_range_ragged_lazy_stack(self, index):
+        # #3202: an index out of range of a tensordict that holds a lazy stack
+        # of members of different shapes raises the IndexError of the index,
+        # as before TensorDict 0.17, not the error of stacking the members
+        td = TensorDict(
+            n=lazy_stack([TensorDict(x=torch.zeros(3)), TensorDict(x=torch.zeros(4))]),
+            batch_size=[2],
+        )
+        with pytest.raises(IndexError):
+            td[index]
+
+    def test_getitem_past_batch_dims_raises(self):
+        # An index that runs past the batch dims raises an IndexError, which
+        # names the spelling that indexes the leaves, since TensorDict 0.17
+        # (#3202)
         @tensorclass
         class _Leaves:
             a: torch.Tensor
@@ -9477,43 +9493,27 @@ print("done")
             batch_size=[4],
         )
         tc = _Leaves(a=leaf, s="x", batch_size=[4])
-        for index, batch_size in [
-            ((slice(None), [0, 1]), (4, 2)),
-            ((slice(None), ids), (4, 2)),
-            ((slice(None), 1), (4,)),
-            ((slice(None), -1), (4,)),
-            ((slice(None), torch.tensor([True, False])), (4, 1)),
-            ((0, [1, 0]), (2,)),
-            ((None, slice(None), 1), (1, 4)),
+        for index in [
+            (slice(None), [0, 1]),
+            (slice(None), ids),
+            (slice(None), 1),
+            (slice(None), -1),
+            (slice(None), torch.tensor([True, False])),
+            (0, [1, 0]),
+            (None, slice(None), 1),
         ]:
             for data in (tc, td):
-                with warnings.catch_warnings(record=True) as record:
-                    warnings.simplefilter("always")
-                    result = data[index]
-                messages = [
-                    w for w in record if "runs past the batch dims" in str(w.message)
-                ]
-                assert len(messages) == 1
-                assert messages[0].category is FutureWarning
-                assert messages[0].filename == __file__
-                assert "td.apply(lambda x: x[:, idx])" in str(messages[0].message)
-                assert type(result) is type(data)
-                assert result.batch_size == batch_size
-                assert (result.get("a") == leaf[index]).all()
-                entries = result.to_tensordict(retain_none=True)
-                assert entries.get("s").batch_size == batch_size
-                assert entries["s"] == "x"
-            # the tensordict comes last
-            assert (result["n", "b"] == td["n", "b"][index]).all()
-            assert result["n"].batch_size == batch_size
-        # an int keeps the views of a shared tensordict, which stays locked
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error")
+                    with pytest.raises(
+                        IndexError, match=r"td\.apply\(lambda x: x\[:, idx\]\)"
+                    ):
+                        data[index]
         shared = td.exclude("s").clone().share_memory_()
-        with pytest.warns(FutureWarning, match="runs past the batch dims"):
-            result = shared[:, 1]
-        assert result._is_shared and result.is_locked
-        assert result["n"]._is_shared
-        # 0.14 gave nothing to keep for a tensordict without entries, a slice
-        # past the batch dims, a leaf too short for the index, and a lazy stack
+        with pytest.raises(IndexError, match="td.apply"):
+            shared[:, 1]
+        # a tensordict without entries, a slice past the batch dims, a leaf too
+        # short for the index, and a lazy stack raise too
         lazy = LazyStackedTensorDict.lazy_stack(
             [TensorDict(a=torch.zeros(2)) for _ in range(4)]
         )
@@ -9533,27 +9533,16 @@ print("done")
     def test_getitem_past_batch_dims_joint_axis(self, as_tensor):
         # #3202: indexing the joint axis of a proprioception TensorDict, as
         # EmbodiChain does with get_proprioception()[:, active_joint_ids],
-        # worked on 0.14 and raised an IndexError on 0.15.0: it returns the
-        # 0.14 result, with a FutureWarning, until 0.17
+        # worked on 0.14 and warned on 0.15 and 0.16. It raises an IndexError
+        # since TensorDict 0.17, which names the spelling that works.
         num_envs, dof = 4, 3
         qpos = torch.arange(num_envs * dof, dtype=torch.float).reshape(num_envs, dof)
         proprio = TensorDict(
             qpos=qpos, qvel=qpos + 100, qf=qpos + 200, batch_size=[num_envs]
         )
         ids = torch.tensor([0, 2]) if as_tensor else [0, 2]
-        with warnings.catch_warnings(record=True) as record:
-            warnings.simplefilter("always")
-            robot = proprio[:, ids]
-        messages = [w for w in record if "runs past the batch dims" in str(w.message)]
-        assert len(messages) == 1
-        assert messages[0].category is FutureWarning
-        assert robot.batch_size == (num_envs, 2)
-        for key in ("qpos", "qvel", "qf"):
-            assert torch.equal(robot[key], proprio[key][:, ids])
-        obs = TensorDict({"robot": robot}, batch_size=[num_envs])
-        assert obs.batch_size == (num_envs,)
-        assert obs["robot"].batch_size == (num_envs, 2)
-        assert torch.equal(obs["robot", "qpos"], qpos[:, ids])
+        with pytest.raises(IndexError, match=r"td\.apply\(lambda x: x\[:, idx\]\)"):
+            proprio[:, ids]
 
     @pytest.mark.parametrize("as_tensor", [False, True])
     def test_getitem_past_batch_dims_apply_spelling(self, as_tensor):
@@ -9574,10 +9563,10 @@ print("done")
 
     @pytest.mark.parametrize("as_tensor", [False, True])
     @pytest.mark.parametrize("scalar", [False, True])
-    def test_setitem_past_batch_dims_deprecated(self, as_tensor, scalar):
+    def test_setitem_past_batch_dims_raises(self, as_tensor, scalar):
         # #3202: writing the joint axis of a proprioception TensorDict, as in
-        # td[:, active_joint_ids] = value, writes into the leaves, and warns
-        # that it raises from 0.17, like the read
+        # td[:, active_joint_ids] = value, raises an IndexError before it
+        # writes anything, like the read, since TensorDict 0.17
         @tensorclass
         class _Robot:
             qpos: torch.Tensor
@@ -9605,21 +9594,12 @@ print("done")
             }
 
         for name, data in make().items():
-            with warnings.catch_warnings(record=True) as record:
-                warnings.simplefilter("always")
+            with pytest.raises(IndexError, match=r"leaf\[:, idx\] = value"):
                 data[:, ids] = value
-            messages = [
-                w for w in record if "runs past the batch dims" in str(w.message)
-            ]
-            assert len(messages) == 1, name
-            assert messages[0].category is FutureWarning
-            assert messages[0].filename == __file__
-            assert "leaf[:, idx] = value" in str(messages[0].message)
             robot = data["robot"] if name == "nested" else data
-            assert torch.equal(robot.get("qpos"), expected)
-            assert torch.equal(robot.get("qvel"), expected_qvel)
-        # the spelling that the warning names writes the same leaves, without
-        # a warning
+            assert torch.equal(robot.get("qpos"), qpos), name
+            assert torch.equal(robot.get("qvel"), qpos + 100), name
+        # the spelling that the error names writes into the leaves
         for name, data in make().items():
             with warnings.catch_warnings():
                 warnings.simplefilter("error")
@@ -9628,8 +9608,7 @@ print("done")
             robot = data["robot"] if name == "nested" else data
             assert torch.equal(robot.get("qpos"), expected)
             assert torch.equal(robot.get("qvel"), expected_qvel)
-        # the writes within the batch dims do not warn, nor do the writes that
-        # raise
+        # the writes within the batch dims do not warn
         data = make()["td"]
         with warnings.catch_warnings():
             warnings.simplefilter("error")
@@ -9646,43 +9625,28 @@ print("done")
                 data[:, :, 0] = 1.0
 
     def test_setitem_past_batch_dims_no_batch_dims(self):
-        # #3202: on a tensordict without batch dims, a write with an index
-        # runs past them, as the reads that raise a RuntimeError do. It still
-        # writes into the leaves, and warns once that it raises from 0.17.
+        # #3202, #3221: on a tensordict without batch dims, a write with an
+        # index runs past them, as the reads that raise a RuntimeError do. It
+        # raises an IndexError before it writes anything, since TensorDict 0.17.
         def make():
             return TensorDict(a=torch.zeros(3), b=TensorDict(c=torch.zeros(3, 2)))
 
-        for index, value, expected in [
-            (0, 1.0, [1.0, 0.0, 0.0]),
-            (slice(None), 1.0, [1.0, 1.0, 1.0]),
-            ([0, 2], 2.0, [2.0, 0.0, 2.0]),
-            (torch.tensor([0, 2]), 2.0, [2.0, 0.0, 2.0]),
-            (torch.tensor([True, False, True]), 2.0, [2.0, 0.0, 2.0]),
-            (slice(1, 3), 3.0, [0.0, 3.0, 3.0]),
+        for index, value in [
+            (0, 1.0),
+            (slice(None), 1.0),
+            ([0, 2], 2.0),
+            (torch.tensor([0, 2]), 2.0),
+            (torch.tensor([True, False, True]), 2.0),
+            (slice(1, 3), 3.0),
+            (slice(None), make().apply(lambda x: x + 1)),
         ]:
             td = make()
-            with warnings.catch_warnings(record=True) as record:
-                warnings.simplefilter("always")
+            with pytest.raises(IndexError) as error:
                 td[index] = value
-            messages = [
-                w for w in record if "runs past the batch dims" in str(w.message)
-            ]
-            assert len(messages) == 1, index
-            assert messages[0].category is FutureWarning
-            assert messages[0].filename == __file__
-            assert "TensorDict 0.17" in str(messages[0].message)
-            assert "leaf[idx] = value" in str(messages[0].message)
-            assert "td[...] = value" in str(messages[0].message)
-            expected = torch.tensor(expected)
-            assert (td["a"] == expected).all(), index
-            assert (td["b", "c"] == expected[:, None]).all(), index
-        # a tensordict value, as in td[:] = other
-        td = make()
-        with pytest.warns(FutureWarning, match="runs past the batch dims"):
-            td[:] = make().apply(lambda x: x + 1)
-        assert (td["a"] == 1).all() and (td["b", "c"] == 1).all()
-        # the spellings that the warning names write the same leaves, without
-        # a warning
+            assert "leaf[idx] = value" in str(error.value)
+            assert "td[...] = value" in str(error.value)
+            assert (td["a"] == 0).all() and (td["b", "c"] == 0).all(), index
+        # the spellings that the error names write into the leaves
         td = make()
         with warnings.catch_warnings():
             warnings.simplefilter("error")
@@ -9698,18 +9662,17 @@ print("done")
             td["a"] = torch.zeros(3)
             td["b", "c"] = torch.zeros(3, 2)
             assert (td["a"] == 0).all() and (td["b", "c"] == 0).all()
-        # a write that raises does not warn: a 0-dim leaf has no dim to index
+        # a 0-dim leaf has no dim to index
         td = TensorDict(s=torch.zeros(()), a=torch.zeros(3))
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             with pytest.raises(IndexError):
                 td[0] = 1.0
 
-    def test_past_batch_dims_warning_once_per_call_site(self, monkeypatch):
+    def test_past_batch_dims_error_does_not_format_index(self, monkeypatch):
         # #3232: the FutureWarning of an index past the batch dims held the
-        # index, so that it formatted every mask, even when filtered out, and
-        # warned once per distinct mask. Its text is fixed: it warns once per
-        # call site, and never formats the index.
+        # index, so that it formatted every mask. The IndexError that replaces
+        # it since TensorDict 0.17 does not format the index either.
         formatted = []
         tensor_repr = torch.Tensor.__repr__
 
@@ -9722,24 +9685,15 @@ print("done")
         masks = [(i >> torch.arange(16)) % 2 == 1 for i in range(1, 51)]
         td = TensorDict(a=torch.zeros(8, 16), b=torch.zeros(8, 16), batch_size=[8])
         no_batch_dims = TensorDict(a=torch.zeros(16), b=torch.zeros(16))
-        for action in ("default", "ignore"):
-            with warnings.catch_warnings(record=True) as record:
-                warnings.simplefilter(action)
-                for mask in masks:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            for mask in masks:
+                with pytest.raises(IndexError, match="td.apply"):
                     td[:, mask]
-                for mask in masks:
+                with pytest.raises(IndexError, match="leaf\\[:, idx\\] = value"):
                     td[:, mask] = 0.0
-                for mask in masks:
+                with pytest.raises(IndexError, match="td\\[...\\] = value"):
                     no_batch_dims[mask] = 0.0
-            messages = [str(w.message) for w in record]
-            if action == "default":
-                assert len(messages) == 3, messages
-                assert all("runs past the batch dims" in m for m in messages)
-                assert "td.apply(lambda x: x[:, idx])" in messages[0]
-                assert "leaf[:, idx] = value" in messages[1]
-                assert "td[...] = value" in messages[2]
-            else:
-                assert not messages
         assert not formatted
 
     def test_getitem_slice_no_batch_dims_raises(self):
@@ -13712,80 +13666,56 @@ print("done")
             "lazy_stack",
         ],
     )
-    def test_dim_past_batch_dims_warns(self, op):
-        # A dim outside the batch dims is used on the dims of the leaves. It
-        # warns, and will raise an IndexError in 0.17, as for a tensor (#2148).
+    def test_dim_past_batch_dims_raises(self, op):
+        # A dim outside the batch dims raises an IndexError, as for a tensor,
+        # since TensorDict 0.17 (#2148).
         td = TensorDict({"a": torch.arange(24.0).view(2, 3, 4)}, [2, 3])
-        x = td["a"]
         tds = list(td.unbind(0))  # batch size [3], leaves [3, 4]
         lazy = lazy_stack(tds)
-        # leaves that make valid results, which TD_CHECK_INVARIANTS accepts
+        # leaves that made valid results when the dim was used on them
         y = torch.arange(12.0).view(2, 3, 2)
         tds_y = list(TensorDict({"a": y}, [2, 3]).unbind(0))  # leaves [3, 2]
         z = torch.arange(6.0).view(2, 3)
         tds_z = list(TensorDict({"a": z}, [2, 3]).unbind(0))  # leaves [3]
-        # op: (call with a dim outside the batch dims, its batch size and leaf
-        # today, the same op with dims inside the batch dims)
+        # op: (call with a dim outside the batch dims, the same op with dims
+        # inside the batch dims)
         calls = {
             "repeat_interleave": (
                 lambda: td.repeat_interleave(2, dim=2),
-                (2, 3),
-                x.repeat_interleave(2, dim=2),
                 lambda: td.repeat_interleave(2, dim=-2),
             ),
             "flatten": (
                 lambda: td.flatten(0, 2),
-                (6,),
-                x.flatten(0, 2),
                 lambda: td.flatten(-2, -1),
             ),
             "stack": (
                 lambda: torch.stack(tds_y, 2),
-                (3, 2),
-                torch.stack([y[0], y[1]], 2),
                 lambda: torch.stack(tds_y, -2),
             ),
             "stack_wraps": (
                 lambda: torch.stack(tds, -5),
-                (2, 3),
-                x,
                 lambda: torch.stack(tds, 1),
             ),
             "maybe_dense_stack": (
                 lambda: LazyStackedTensorDict.maybe_dense_stack(tds, -5),
-                (2, 3),
-                x,
                 lambda: LazyStackedTensorDict.maybe_dense_stack(tds, -1),
             ),
             "cat": (
                 lambda: torch.cat(tds_z, -2),
-                (6,),
-                torch.cat([z[0], z[1]]),
                 lambda: torch.cat(tds_z, -1),
             ),
             "cat_lazy": (
                 lambda: torch.cat([lazy, lazy], -3),
-                (2, 6),
-                torch.cat([x, x], 1),
                 lambda: torch.cat([lazy, lazy], -1),
             ),
             "lazy_stack": (
                 lambda: lazy_stack(tds, -3),
-                (3, 2),
-                torch.stack([x[0], x[1]], 1),
                 lambda: lazy_stack(tds, -2),
             ),
         }
-        call, batch_size, leaf, in_range = calls[op]
-        with pytest.warns(
-            FutureWarning,
-            match="Starting with TensorDict 0.17, the default will change to "
-            "raising an IndexError",
-        ) as record:
-            out = call()
-        assert record[0].filename == __file__
-        assert out.batch_size == batch_size
-        assert torch.equal(out["a"], leaf)
+        call, in_range = calls[op]
+        with pytest.raises(IndexError, match="Dimension out of range"):
+            call()
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             in_range()
@@ -19410,26 +19340,30 @@ print("done")
     @pytest.mark.parametrize(
         "reduction", ["sum", "mean", "std", "amax", "prod", "quantile"]
     )
-    def test_reduction_negative_dim_reduce_warns(self, reduction):
-        # With reduce=True, a negative dim counts from the end of the leaves. It
-        # warns, and will count from the end of the batch dims in 0.17 (#2044).
+    def test_reduction_negative_dim_reduce(self, reduction):
+        # With reduce=True, a negative dim counts from the end of the batch
+        # dims, as with reduce=False, since TensorDict 0.17 (#2044).
         x = torch.rand(3, 4, 5)
         td = TensorDict(
             a=x, b=TensorDict(c=x + 1, batch_size=(3, 4)), batch_size=(3, 4)
         )
         args = (0.5,) if reduction == "quantile" else ()
-        leaves = torch.cat([x, x + 1], -1)
-        for dim in (-1, (0, -1)) if reduction in ("sum", "mean", "std") else (-1,):
-            with pytest.warns(
-                FutureWarning,
-                match="Starting with TensorDict 0.17, the default will change to "
-                "counting it from the end of the batch dims",
-            ) as record:
-                result = getattr(td, reduction)(*args, dim=dim, reduce=True)
-            assert record[0].filename == __file__
-            torch.testing.assert_close(
-                result, getattr(torch, reduction)(leaves, *args, dim=dim)
+        for dim, batch_dim in (
+            ((-1, 1), ((0, -1), (0, 1)))
+            if reduction in ("sum", "mean", "std")
+            else ((-1, 1),)
+        ):
+            leaves = torch.cat(
+                [x, x + 1], batch_dim[0] if isinstance(batch_dim, tuple) else batch_dim
             )
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                result = getattr(td, reduction)(*args, dim=dim, reduce=True)
+            torch.testing.assert_close(
+                result, getattr(torch, reduction)(leaves, *args, dim=batch_dim)
+            )
+        with pytest.raises(IndexError):
+            getattr(td, reduction)(*args, dim=-3, reduce=True)
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             # a non-negative dim, and a negative dim without feature dims
@@ -19441,17 +19375,12 @@ print("done")
     @pytest.mark.parametrize(
         "reduction", ["amax", "amin", "max", "min", "prod", "cummax", "cummin"]
     )
-    def test_reduction_tuple_dim_warns(self, reduction):
-        # amax, amin, max, min, prod, cummax and cummin use only the first dim of
-        # a tuple. amax and amin will reduce every dim in 0.17, the others reject
-        # a tuple, as torch does (#2044).
+    def test_reduction_tuple_dim(self, reduction):
+        # amax and amin reduce every dim of a tuple, counted from the batch
+        # dims, and max, min, prod, cummax and cummin raise a TypeError, as
+        # torch does, since TensorDict 0.17 (#2044).
         x = torch.rand(3, 4, 5)
         td = TensorDict(a=x, batch_size=(3, 4))
-        category, match = (
-            (FutureWarning, "the default will change to reducing every dim")
-            if reduction in ("amax", "amin")
-            else (DeprecationWarning, "will be removed in TensorDict 0.17")
-        )
         kwargs = (
             {"return_indices": False}
             if reduction in ("max", "min", "cummax", "cummin")
@@ -19461,15 +19390,18 @@ print("done")
         if reduction not in ("amax", "amin"):
             tuples.append((1,))
         for dim in tuples:
-            with pytest.warns(category, match=match) as record:
-                result = getattr(td, reduction)(dim=dim, **kwargs)
-            assert record[0].filename == __file__
-            torch_reduction = {"max": "amax", "min": "amin"}.get(reduction, reduction)
-            expected = getattr(torch, torch_reduction)(x, dim=dim[0])
-            if reduction in ("cummax", "cummin"):
-                expected = expected.values
-            # the first dim of the tuple, not checked against the batch dims
-            torch.testing.assert_close(result["a"], expected)
+            if reduction in ("amax", "amin"):
+                result = getattr(td, reduction)(dim=dim)
+                batch_dims = tuple(d % 2 for d in dim)
+                torch.testing.assert_close(
+                    result["a"], getattr(torch, reduction)(x, dim=batch_dims)
+                )
+                assert result.batch_size == torch.Size(
+                    [s for i, s in enumerate(td.batch_size) if i not in batch_dims]
+                )
+            else:
+                with pytest.raises(TypeError, match="takes an int dim"):
+                    getattr(td, reduction)(dim=dim, **kwargs)
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             getattr(td, reduction)(dim=1, **kwargs)
@@ -19477,6 +19409,8 @@ print("done")
             if reduction in ("amax", "amin"):
                 # one dim inside the batch dims: the same result as torch
                 assert getattr(td, reduction)(dim=(1,)).batch_size == (3,)
+                with pytest.raises(IndexError):
+                    getattr(td, reduction)(dim=(2,))
 
     @pytest.mark.parametrize("dim", [0, 1, -2, -1])
     def test_prod_keepdim(self, dim):
@@ -19503,6 +19437,20 @@ print("done")
         torch.testing.assert_close(
             td.prod(dim, keepdim=True, reduce=True),
             torch.cat([td["a"], td["b"]], dim).prod(dim, keepdim=True),
+        )
+
+    @pytest.mark.parametrize("dim", [-1, -2])
+    def test_prod_keepdim_reduce_negative_dim(self, dim):
+        # #2044: with feature dims, keepdim=True keeps the batch dim that a
+        # negative dim names, not a dim counted from the end of the leaves
+        x = torch.rand(3, 4, 5)
+        td = TensorDict(
+            a=x, b=TensorDict(c=x + 1, batch_size=(3, 4)), batch_size=(3, 4)
+        )
+        batch_dim = dim % td.batch_dims
+        torch.testing.assert_close(
+            td.prod(dim, keepdim=True, reduce=True),
+            torch.cat([x, x + 1], batch_dim).prod(batch_dim, keepdim=True),
         )
 
     def test_quantile(self):
@@ -19588,22 +19536,13 @@ print("done")
     @pytest.mark.parametrize("keepdim", [False, True])
     @pytest.mark.parametrize("batch_size", [(3, 4), (3, 4, 5)])
     def test_quantile_tuple_dim(self, batch_size, keepdim):
-        # torch.quantile takes one dim: a tuple reduces the leaves and the batch
-        # size over its first dim only. Passing one is deprecated, and will be
-        # rejected in 0.17, as torch does (#2044).
+        # torch.quantile takes one dim: a tuple raises a TypeError, as torch
+        # does, since TensorDict 0.17 (#2044).
         x = torch.rand(3, 4, 5)
         td = TensorDict(a=x, batch_size=batch_size)
         for dim in [(0, 1), (-1,)]:
-            with pytest.warns(
-                DeprecationWarning, match="will be removed in TensorDict 0.17"
-            ) as record:
-                result = td.quantile(0.5, dim=dim, keepdim=keepdim)
-            assert record[0].filename == __file__
-            expected = td.quantile(0.5, dim=dim[0], keepdim=keepdim)
-            assert result.batch_size == expected.batch_size
-            assert_allclose_td(result, expected)
-            assert result["a"].shape[: result.batch_dims] == result.batch_size
-            result.unbind(0)
+            with pytest.raises(TypeError, match="takes an int dim"):
+                td.quantile(0.5, dim=dim, keepdim=keepdim)
 
     def test_subclassing(self):
         class SubTD(TensorDict): ...

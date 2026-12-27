@@ -88,10 +88,8 @@ iterate over it:
   ...
   RuntimeError: indexing a tensordict with td.batch_dims==0 is not permitted. Got index 0.
 
-A write with such an index, as in ``data[0] = 0``, still goes into the first
-row of every entry, and emits a ``FutureWarning``: starting with TensorDict
-0.17, the default will change to raising an ``IndexError``. To write whole
-entries, write ``data[...] = 0``.
+A write with such an index, as in ``data[0] = 0``, raises an ``IndexError``
+since TensorDict 0.17. To write whole entries, write ``data[...] = 0``.
 
 ``TensorDict()`` creates a tensordict with no entries and an empty batch size.
 
@@ -172,17 +170,13 @@ tensor. Its shape must match those dimensions:
   >>> td[torch.tensor([True, False])].batch_size
   torch.Size([1, 3])
 
-An index that runs past the batch dimensions with integers, lists, tensors or
-masks indexes the leaves when every leaf has the indexed dimensions, and grows
-the batch size to cover them, as in TensorDict 0.14, with a
-``FutureWarning``: starting with TensorDict 0.17, the default will change to
-raising an ``IndexError``. Here, ``td.select("joints")[:, :, [0, 1]]`` has
-batch size ``[2, 3, 2]``, and ``td[:, :, [0, 1]]`` raises, because
-``battery`` has no third dimension. To index the leaves, write
+An index that runs past the batch dimensions raises an ``IndexError``, as for
+a tensor of the batch size, since TensorDict 0.17. Here, ``td[:, :, [0, 1]]``
+raises. To index the leaves, write
 ``td.select("joints").apply(lambda x: x[:, :, [0, 1]])``, which keeps the
 batch size. A write through such an index, as in
-``td.select("joints")[:, :, [0, 1]] = 0``, goes into the leaves and emits the
-same ``FutureWarning``; to write into the leaves, write
+``td.select("joints")[:, :, [0, 1]] = 0``, raises too, before it writes
+anything. To write into the leaves, write
 ``for leaf in td.select("joints").values(True, True): leaf[:, :, [0, 1]] = 0``.
 
 A list of strings is not a key selection. To keep some keys, use

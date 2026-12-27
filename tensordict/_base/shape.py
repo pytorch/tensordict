@@ -41,6 +41,7 @@ from tensordict.utils import (
     _as_context_manager,
     _check_unflatten_size,
     _create_segments_from_list,
+    _dim_out_of_range,
     _get_shape_from_args,
     _has_minus_one,
     _infer_size_impl,
@@ -50,7 +51,6 @@ from tensordict.utils import (
     _maybe_correct_neg_dim,
     _resolve_expand_shape,
     _user_stacklevel,
-    _warn_dim_past_batch_dims,
     _warn_lazy_shape_args,
     _zip_strict,
     is_compiling,
@@ -914,9 +914,8 @@ class _ShapeOps:
             dim (int, optional): the batch dimension to repeat along. Defaults
                 to ``None``, which flattens the batch dimensions first, so the
                 result has one batch dimension. A ``dim`` past the batch
-                dimensions warns, and is used on the dimensions of the leaves.
-                Starting with TensorDict 0.17, the default will change to
-                raising an ``IndexError``, as for a tensor.
+                dimensions raises an ``IndexError``, as for a tensor, since
+                TensorDict 0.17.
 
         Keyword Args:
             output_size (int, optional): the size of the result along ``dim``
@@ -981,7 +980,7 @@ class _ShapeOps:
                 f"dim {dim} is out of range for tensordict with shape {self.shape}."
             )
         if dim_corrected >= ndim:
-            _warn_dim_past_batch_dims("repeat_interleave")
+            raise _dim_out_of_range(dim, ndim)
         if inplace:
             new_batch_size = _repeat_interleave_batch_size(
                 self.batch_size, repeats, dim_corrected
@@ -1016,7 +1015,7 @@ class _ShapeOps:
 
         Called by :meth:`repeat_interleave` for ``inplace=False`` after it has
         handled a 0-d tensordict and ``dim=None``, and made ``dim``
-        non-negative (warning for a ``dim`` past the batch dims, until 0.17).
+        checked ``dim`` against the batch dims and made it non-negative.
         The result keeps the names of ``self``.
 
         The default repeats each leaf. ``LazyStackedTensorDict`` repeats its
@@ -3011,9 +3010,8 @@ class _ShapeOps:
         name. A tensordict without batch dimensions gets one batch dimension
         of size 1.
 
-        A ``start_dim`` or ``end_dim`` outside the batch dimensions warns, and
-        is used on the dimensions of the leaves. Starting with TensorDict 0.17,
-        the default will change to raising an ``IndexError``, as for a tensor.
+        A ``start_dim`` or ``end_dim`` outside the batch dimensions raises an
+        ``IndexError``, as for a tensor, since TensorDict 0.17.
 
         It can be used as a context manager, as :meth:`unsqueeze` can: when
         the ``with`` block exits, the entries of the block are written back to
@@ -3085,10 +3083,11 @@ class _ShapeOps:
             batch_size = list(self.batch_size)
             batch_size.insert(start_dim, 1)
             return self._reshape(torch.Size(batch_size), None)
-        past_batch_dims = start_dim < 0 or end_dim >= self.ndim
-        if past_batch_dims:
-            _warn_dim_past_batch_dims("flatten")
-        elif start_dim == end_dim and self._flatten_lenient:
+        if start_dim < 0:
+            raise _dim_out_of_range(start_dim - self.ndim, self.ndim)
+        if end_dim >= self.ndim:
+            raise _dim_out_of_range(end_dim, self.ndim)
+        if start_dim == end_dim and self._flatten_lenient:
             # a no-op, which returns the input, as torch.flatten does (the
             # members of a lazy stack may have no dim to flatten)
             return self
@@ -3128,11 +3127,9 @@ class _ShapeOps:
             self._inplace_rebind_leaves(flatten, nested_fn, torch.Size(batch_size))
             if names is not None:
                 self.names = names
-            self._inplace_flatten_sizes = (
-                None if past_batch_dims else (start_dim, sizes)
-            )
+            self._inplace_flatten_sizes = (start_dim, sizes)
             return self
-        if _is_packed(type(self)) or not past_batch_dims and start_dim != end_dim:
+        if _is_packed(type(self)) or start_dim != end_dim:
             return self._reshape(torch.Size(batch_size), names, flatten)
         out = self._fast_apply(
             flatten,
