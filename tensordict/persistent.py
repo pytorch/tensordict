@@ -3752,9 +3752,10 @@ class PersistentTensorDict(
             for td in (owner, *(ref() for ref in parents)):
                 cache = td._cache if isinstance(td, PersistentTensorDict) else None
                 if cache and (found := cache.get("_get_str")):
+                    # a copy: another thread can add to the cache meanwhile
                     groups = {
                         k: v
-                        for k, v in found.items()
+                        for k, v in found.copy().items()
                         if isinstance(v, PersistentTensorDict)
                     }
                     if groups:
