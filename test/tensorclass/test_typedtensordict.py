@@ -2861,14 +2861,14 @@ class TestBackends:
         "pad_stack_dim": (lambda s: s.pad([1, 0], inplace=True), "raise"),
         "gather_out_of_bounds": (
             lambda s: s.gather(1, torch.full((4, 3), 5), inplace=True),
-            "error",
+            "raise",
         ),
         "flatten_same": (lambda s: s.flatten(1, 1, inplace=True), "self"),
         "unflatten_same": (lambda s: s.unflatten(1, (3,), inplace=True), "self"),
         "repeat_ones": (lambda s: s.repeat(1, 1, inplace=True), "self"),
         "gather_same_shape": (
             lambda s: s.gather(1, torch.tensor([[2, 0, 1]] * 4), inplace=True),
-            "warn",
+            "raise",
         ),
     }
 

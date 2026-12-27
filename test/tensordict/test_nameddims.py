@@ -356,10 +356,9 @@ class TestNamedDims(TestTensorDictsBase):
         td = LazyStackedTensorDict(stack_dim=0, batch_size=[3])
         assert td.all(1).names == [None]
         assert td.any(0).names == [None]
-        # names that repeat once a dim is reduced: lazy_stack accepts a stack
-        # dim name that names a member dim, with a warning until 0.17 (#2690)
-        with pytest.warns(FutureWarning, match="stack dim name 'x'"):
-            td = LazyStackedTensorDict.lazy_stack(
+        # a stack dim name that names a member dim raises (#2690)
+        with pytest.raises(ValueError, match="already taken"):
+            LazyStackedTensorDict.lazy_stack(
                 [
                     TensorDict({"a": torch.zeros(3, 4, 2)}, [3, 4], names=["x", "y"])
                     for _ in range(2)
@@ -367,8 +366,6 @@ class TestNamedDims(TestTensorDictsBase):
                 2,
                 stack_dim_name="x",
             )
-        assert td.all(1).names == [None, None]
-        assert td.any(1).names == [None, None]
         # a nested lazy stack whose members have different names can't be
         # renamed, which must not make expand fail
         td = LazyStackedTensorDict(
@@ -786,40 +783,31 @@ class TestNamedDims(TestTensorDictsBase):
 
     def test_names_wrong_length_with_none_entries_warns(self):
         # a list one entry too long, with as many None entries as batch dims,
-        # is accepted and dropped until 0.17, where it raises (#2600)
-        match = r"Got the dimension names \['s', None\] for 1 batch dims"
-        with pytest.warns(FutureWarning, match=match) as record:
-            td = TensorDict(a=torch.zeros(3), batch_size=[3], names=["s", None])
-        assert record[0].filename == __file__
-        assert td.names == [None]
+        # raises as any other list of the wrong length (#2600)
+        match = "the length of the dimension names"
+        with pytest.raises(ValueError, match=match):
+            TensorDict(a=torch.zeros(3), batch_size=[3], names=["s", None])
         td = TensorDict(a=torch.zeros(3), batch_size=[3], names=["prev"])
-        with pytest.warns(FutureWarning, match=match) as record:
+        with pytest.raises(ValueError, match=match):
             td.names = ["s", None]
-        assert record[0].filename == __file__
-        assert td.names == [None]
-        with pytest.warns(FutureWarning, match=match):
-            assert td.rename_("s", None).names == [None]
-        with pytest.warns(FutureWarning, match=match):
-            td = TensorDict.from_dict(
+        assert td.names == ["prev"]
+        with pytest.raises(ValueError, match=match):
+            td.rename_("s", None)
+        with pytest.raises(ValueError, match=match):
+            TensorDict.from_dict(
                 {"a": torch.zeros(3)}, batch_size=[3], names=["s", None]
             )
-        assert td.names == [None]
 
         tc = self.nested_tensorclass("cpu").get("my_nested_tc")
-        with pytest.warns(FutureWarning, match="for 4 batch dims") as record:
+        with pytest.raises(ValueError, match=match):
             tc.names = ["s", None, None, None, None]
-        assert record[0].filename == __file__
-        assert tc.names == [None] * 4
 
         stack = LazyStackedTensorDict(
             *[TensorDict(a=torch.zeros(3), batch_size=[3]) for _ in range(2)]
         )
-        with pytest.warns(FutureWarning, match="for 2 batch dims") as record:
+        with pytest.raises(ValueError, match=match):
             stack.names = ["s", "t", None]
-        # the members get the list, but the user's call warns once
-        assert len(record) == 1
-        assert record[0].filename == __file__
-        assert stack.names == ["s", None]
+        assert stack.names == [None, None]
 
         with warnings.catch_warnings():
             warnings.filterwarnings("error", message="Got the dimension names")
@@ -1083,11 +1071,11 @@ class TestNamedDims(TestTensorDictsBase):
             ["inner"],
         ]
 
-        # the members take the name in the rename: accepted until 0.17
+        # the members take the name in the rename: raises (#2690)
         stack = stack_of(None)
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
+        with pytest.raises(ValueError, match="already taken"):
             stack.names = ["a", "a"]
-        assert stack.names == ["a", "a"]
+        assert stack.names == [None, None]
 
         # names that do not clash stay silent
         stack = stack_of(["inner"])
@@ -1098,15 +1086,13 @@ class TestNamedDims(TestTensorDictsBase):
 
     @pytest.mark.filterwarnings("error::FutureWarning")
     def test_lazy_stack_stack_dim_name_taken_warns(self):
-        # A stack dim name that names a member dim gives duplicate names:
-        # accepted until 0.17 (#2690).
+        # A stack dim name that names a member dim gives duplicate names,
+        # which raise (#2690).
         members = [TensorDict({"x": torch.zeros(3)}, [3], names=["a"]) for _ in "ab"]
-        with pytest.warns(FutureWarning, match="stack dim name 'a'"):
-            stack = LazyStackedTensorDict(*members, stack_dim_name="a")
-        assert stack.names == ["a", "a"]
-        with pytest.warns(FutureWarning, match="stack dim name 'a'"):
-            stack = lazy_stack(members, stack_dim_name="a")
-        assert stack.names == ["a", "a"]
+        with pytest.raises(ValueError, match="already taken"):
+            LazyStackedTensorDict(*members, stack_dim_name="a")
+        with pytest.raises(ValueError, match="already taken"):
+            lazy_stack(members, stack_dim_name="a")
 
         # an unnamed or unique stack dim name stays silent
         assert LazyStackedTensorDict(*members).names == [None, "a"]
