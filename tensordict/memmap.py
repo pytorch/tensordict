@@ -62,6 +62,15 @@ def _prepare_memmap_file(
         os.close(fd)
 
 
+def _file_identity(filename: str | Path) -> tuple[int, int] | None:
+    """Returns the identity of the file at a path, or None if it is missing."""
+    try:
+        stat = os.stat(filename)
+    except FileNotFoundError:
+        return None
+    return stat.st_dev, stat.st_ino
+
+
 def _index_elements(index, ndim: int) -> list:
     """Read an index that makes a view of a tensor with ``ndim`` dims.
 
@@ -284,6 +293,7 @@ class MemoryMappedTensor(torch.Tensor):
     """
 
     _filename: str | Path = None
+    _mapped_file_id: tuple[int, int] | None = None
     _handler: _FileHandler = None
     _mode: str | None = None
     _index: Any
@@ -373,8 +383,10 @@ class MemoryMappedTensor(torch.Tensor):
 
         If ``input`` is a MemoryMappedTensor, it is returned unchanged in two
         cases: ``filename`` is ``None`` and ``input`` has no file, or
-        ``filename`` is the file of ``input`` (and ``input`` was not opened
-        with ``mode="r"``). A file-backed ``input`` with ``filename=None`` is
+        ``filename`` still names the file that ``input`` maps (and ``input`` was
+        not opened with ``mode="r"``). If that file has been moved, removed or
+        replaced, saving to the same path writes a new mapping instead. A
+        file-backed ``input`` with ``filename=None`` is
         copied to anonymous shared memory. In all other cases, a new
         :class:`MemoryMappedTensor` is produced.
 
@@ -434,6 +446,7 @@ class MemoryMappedTensor(torch.Tensor):
                 and Path(filename).absolute() == Path(input.filename).absolute()
                 # a copy-on-write mapping can hold writes that its file lacks
                 and input._mode != "r"
+                and input._maps_file(filename)
             ):
                 # either location was not specified, or memmap is already in the
                 # correct location, so just return the MemmapTensor unmodified
@@ -655,6 +668,10 @@ class MemoryMappedTensor(torch.Tensor):
         tensor = cls(tensor)
         if filename is not None:
             tensor.filename = filename
+            if getattr(storage, "filename", None) is None:
+                # A caller-supplied path does not make an anonymous storage
+                # a mapping of the file at that path.
+                tensor._mapped_file_id = None
         elif handler is not None:
             tensor._handler = handler
         if getattr(storage, "filename", None) is not None:
@@ -689,7 +706,19 @@ class MemoryMappedTensor(torch.Tensor):
             raise RuntimeError(
                 "the MemoryMappedTensor has already a filename associated."
             )
+        if self._filename is None:
+            # Record the identity once, while the tensor is being mapped.
+            # The filename can later refer to a different file, even though
+            # the original mapping remains valid.
+            self._mapped_file_id = _file_identity(value)
         self._filename = value
+
+    def _maps_file(self, filename: str | Path) -> bool:
+        """Returns whether the file at the path is the one this tensor maps."""
+        return (
+            self._mapped_file_id is not None
+            and self._mapped_file_id == _file_identity(filename)
+        )
 
     @classmethod
     def empty_like(cls, input, *, filename=None):
@@ -1371,6 +1400,7 @@ class MemoryMappedTensor(torch.Tensor):
         if filename is not None:
             # Already what the filename setter stores: skip its pathlib call
             tensor._filename = filename
+            tensor._mapped_file_id = self._mapped_file_id
         tensor._mode = self._mode
         tensor._index = item
         tensor._index_chain = (self._index_chain, item)

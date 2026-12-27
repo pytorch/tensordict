@@ -1538,7 +1538,7 @@ def _find_written_tensors(
             if isinstance(value, MemoryMappedTensor):
                 name = _encode_key_for_filesystem(key, robust=robust)
                 filename = f"{folder}{name}.memmap"
-                if value._filename == filename:
+                if value._filename == filename and value._maps_file(filename):
                     if value._mode != "r" and not _is_view(value):
                         continue  # in its place already
                     if value._mode != "r" and not value.requires_grad:

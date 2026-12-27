@@ -926,6 +926,38 @@ def test_filename(tmp_path):
     assert (tmp_path / "test2.memmap").exists()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="a mapped file cannot be moved or deleted"
+)
+@pytest.mark.parametrize("source", ["from_tensor", "from_filename", "from_storage"])
+@pytest.mark.parametrize("view", [False, True])
+def test_from_tensor_replaced_file(tmp_path, source, view):
+    file = tmp_path / "x.memmap"
+    mmap = MemoryMappedTensor.from_tensor(torch.arange(4.0), filename=file)
+    if source == "from_filename":
+        mmap = MemoryMappedTensor.from_filename(file, torch.float32, (4,))
+    elif source == "from_storage":
+        mmap = MemoryMappedTensor.from_storage(
+            mmap.untyped_storage(), shape=(4,), dtype=torch.float32
+        )
+    other = tmp_path / "other.memmap"
+    file.rename(other)
+    MemoryMappedTensor.from_tensor(torch.full((4,), 5.0), filename=file)
+    # Construct the view after replacement: it must keep the parent's file
+    # identity, not acquire the identity of the new file at the same path.
+    value = mmap[1:] if view else mmap
+    expected = torch.arange(1.0, 4.0) if view else torch.arange(4.0)
+    with pytest.raises(RuntimeError, match="already exists"):
+        MemoryMappedTensor.from_tensor(value, filename=file)
+    result = MemoryMappedTensor.from_tensor(value, filename=file, existsok=True)
+    assert result is not value
+    torch.testing.assert_close(result, expected)
+    result.fill_(7)
+    loaded = MemoryMappedTensor.from_filename(file, torch.float32, result.shape)
+    torch.testing.assert_close(loaded, torch.full_like(expected, 7))
+    torch.testing.assert_close(value, expected)
+
+
 def test_constructor_filename_source_and_index(tmp_path):
     # https://github.com/pytorch/tensordict/issues/2970
     filename = str(tmp_path / "x.memmap")
@@ -2763,6 +2795,49 @@ class TestFailedSaveKeepsOlderSave:
         with pytest.raises(RuntimeError, match="already has a file associated"):
             td.memmap(tmp_path / "td" / "n", robust_key=robust_key)
         assert self._files(tmp_path) == before
+
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="a mapped file cannot be moved or deleted"
+    )
+    @pytest.mark.parametrize("kind", ["dense", "tensorclass"])
+    @pytest.mark.parametrize("source", ["created", "loaded"])
+    @pytest.mark.parametrize("change", ["moved", "deleted", "replaced"])
+    @pytest.mark.parametrize("method", ["memmap", "memmap_", "save"])
+    @pytest.mark.parametrize("copy_existing", [False, True])
+    def test_resave_stale_memmap_path(
+        self, tmp_path, kind, source, change, method, copy_existing
+    ):
+        # #4261: matching filenames do not imply that the mapped file is
+        # still the file at that path.
+        path = tmp_path / "td"
+        td = self._td(kind, 1.0).memmap(path)
+        if source == "loaded":
+            td = type(td).load_memmap(path)
+        if change == "moved":
+            path.rename(tmp_path / "moved")
+        else:
+            shutil.rmtree(path)
+            if change == "replaced":
+                self._td(kind, 5.0).memmap(path)
+
+        def leaf(container, key):
+            if kind == "tensorclass":
+                return getattr(container, key)
+            return container[key]
+
+        old_leaf = leaf(td, "a")
+        result = getattr(td, method)(path, copy_existing=copy_existing, num_threads=2)
+        restored = type(td).load_memmap(path)
+        for key in ("a", "b"):
+            torch.testing.assert_close(leaf(restored, key), torch.ones(2, 3))
+            torch.testing.assert_close(leaf(result, key), torch.ones(2, 3))
+        assert (result is td) == (method == "memmap_")
+        assert leaf(result, "a").data_ptr() != old_leaf.data_ptr()
+        leaf(result, "a").fill_(7)
+        torch.testing.assert_close(
+            leaf(type(td).load_memmap(path), "a"), torch.full((2, 3), 7.0)
+        )
+        torch.testing.assert_close(old_leaf, torch.ones(2, 3))
 
     def test_copied_tensors(self, tmp_path):
         # a mapped tensor that is copied still saves
