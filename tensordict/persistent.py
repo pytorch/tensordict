@@ -15,6 +15,7 @@ import pickle
 import tempfile
 import warnings
 import weakref
+from functools import cache
 from itertools import chain
 from numbers import Number
 from pathlib import Path
@@ -332,7 +333,7 @@ class _PersistentBackend:
 # marks the h5 string datasets that tensordict wrote
 _H5_STR_ATTR = "__tensordict_str__"
 # marks the h5 datasets of a Python int, float, bool or complex that tensordict
-# wrote, with the name of its type (#4246)
+# wrote (#4246): an attribute with no value, which h5py creates fastest
 _H5_NUMBER_ATTR = "__tensordict_number__"
 # the type of the NumPy scalar that h5 reads for each marked Python number
 _H5_NUMBER_KINDS = {
@@ -529,6 +530,14 @@ def _cached_nested(nested):
         yield from _cached_nested(td._nested_tensordicts)
 
 
+@cache
+def _h5_null_space():
+    """The h5 dataspace of an attribute with no value."""
+    import h5py
+
+    return h5py.h5s.create(h5py.h5s.NULL)
+
+
 class _H5Backend(_PersistentBackend):
     """h5py storage dialect."""
 
@@ -618,7 +627,8 @@ class _H5Backend(_PersistentBackend):
                 if type(value) in _H5_NUMBER_KINDS:
                     kind = _H5_NUMBER_KINDS[type(value)]
                 else:
-                    kind = node.attrs[_H5_NUMBER_ATTR]
+                    # the type that the conversion in the warning gives
+                    kind = type(value.item()).__name__
                 warnings.warn(
                     f"The h5 backend of PersistentTensorDict reads the {kind} "
                     f"{node.name!r}, which tensordict wrote, as numpy."
@@ -754,10 +764,23 @@ class _H5Backend(_PersistentBackend):
         """Marks ``node`` if ``value``, just written to it, is a Python number, or removes an old mark."""
         metadata = value.dtype.metadata if isinstance(value, np.ndarray) else None
         kind = (metadata or {}).get(_H5_NUMBER_ATTR)
+        marked = self._has_attr(node, _H5_NUMBER_ATTR)
         if kind is not None and value.shape == node.shape:
-            node.attrs[_H5_NUMBER_ATTR] = kind
-        elif self._has_attr(node, _H5_NUMBER_ATTR):
-            del node.attrs[_H5_NUMBER_ATTR]
+            if not marked:
+                self._mark_number(node)
+        elif marked:
+            import h5py
+
+            h5py.h5a.delete(node.id, _H5_NUMBER_ATTR.encode())
+
+    @staticmethod
+    def _mark_number(node) -> None:
+        """Adds the number mark to ``node``, which has none, through h5py's fast low-level API."""
+        import h5py
+
+        h5py.h5a.create(
+            node.id, _H5_NUMBER_ATTR.encode(), h5py.h5t.STD_U8LE, _h5_null_space()
+        )
 
     @staticmethod
     def _check_empty_fits(node, idx, value) -> None:
@@ -1039,9 +1062,8 @@ class _H5Backend(_PersistentBackend):
                     node.attrs[_STACK_ATTR] = list(stack_shape)
                 if _H5_LENGTHS_ATTR in (value.dtype.metadata or ()):
                     self._write_lengths(node, value)
-                kind = (value.dtype.metadata or {}).get(_H5_NUMBER_ATTR)
-                if kind is not None:
-                    node.attrs[_H5_NUMBER_ATTR] = kind
+                if _H5_NUMBER_ATTR in (value.dtype.metadata or ()):
+                    self._mark_number(node)
             return True
         except (ValueError, OSError) as err:
             if "name already exists" in str(err):
