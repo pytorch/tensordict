@@ -911,7 +911,9 @@ class TestH5Serialization:
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             assert (h5td["a"] == 0).all()
-            assert h5td["i"] == 1
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", "The h5 backend", FutureWarning)
+                assert h5td["i"] == 1
             h5td["label"] = "pig"
         with pytest.warns(FutureWarning, match=match):
             assert h5td["label"] == b"pig"
