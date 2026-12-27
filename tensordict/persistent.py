@@ -1954,6 +1954,13 @@ _BACKENDS: dict[str, Type[_PersistentBackend]] = {
 }
 
 
+def _leaves(value) -> list:
+    """The tensors and non-tensor data in ``value``, or ``[value]`` for a leaf."""
+    if is_tensor_collection(value) and not is_non_tensor(value):
+        return list(value.values(True, True, is_leaf=_is_leaf_nontensor))
+    return [value]
+
+
 def _holds_mask_tensor(element) -> bool:
     """Whether a tuple or list in an index holds a bool or uint8 tensor or NumPy array, at any depth."""
     for e in element:
@@ -3582,8 +3589,24 @@ class PersistentTensorDict(
         if is_tensor_collection(value):
             # raises before a group of the path is created (#4090)
             self._process_key(key, new=not inplace)
+            # #3741: set_at_ checks and adds keys as a TensorDict does at an
+            # int index, or a tuple of ints within the batch dims. A read-only
+            # file and any other index (the file may refuse it after a new
+            # entry is made) keep the old path.
+            items = idx if type(idx) is tuple else (idx,)
+            add_keys = (
+                not self._storage_is_read_only()
+                and len(items) <= self.batch_dims
+                and all(type(i) is int for i in items)
+            )
             target_td = self._get_str(first_key, default=None)
             if target_td is None:
+                if add_keys and any(
+                    True for _ in value.keys(True, True, is_leaf=_is_leaf_nontensor)
+                ):
+                    # #3741: the write needs the key, as on a TensorDict:
+                    # raise before the group is created
+                    self._get_str(first_key, default=NO_DEFAULT)
                 metadata = None
                 if self._backend.metadata_on_create:
                     metadata = _attrs_metadata(value.batch_size, _source_names(value))
@@ -3611,7 +3634,33 @@ class PersistentTensorDict(
                     ):
                         # Resolve batch axes before writing individual leaves.
                         idx = convert_ellipsis_to_idx(idx, target_td.batch_size)
-                    target_td.update_at_(value, idx=idx)
+                    # #3741: a key that target_td lacks is added, as
+                    # target_td[idx] = value does, if the new entries hold
+                    # tensors. A string is not written at an index yet, and
+                    # update_at_ sends an empty index to update_.
+                    new = {}
+                    if add_keys:
+                        keys = target_td.keys()
+                        new = {
+                            k: _leaves(value.get(k))
+                            for k in value.keys()
+                            if k not in keys
+                        }
+                    if (
+                        any(new.values())
+                        and not (isinstance(idx, tuple) and not idx)
+                        and not any(map(is_non_tensor, chain(*new.values())))
+                    ):
+                        subtd = target_td._get_sub_tensordict(idx)
+                        for k in value.keys():
+                            if k in new:
+                                # an empty sub-tensordict too, with the batch
+                                # size that a TensorDict gives it
+                                subtd.set(k, value.get(k), inplace=True)
+                            else:
+                                target_td.update_at_({k: value.get(k)}, idx)
+                    else:
+                        target_td.update_at_(value, idx=idx)
 
             return self
 
