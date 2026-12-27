@@ -1342,6 +1342,43 @@ def test_compiled_tensorclass_copy_of_itself_new_stacks(source):
     assert counter.frame_count == 1
 
 
+@pytest.mark.parametrize("index", [[0, 0, 2, 3], [1, 2, 3, 3], [1, 0, 2, 3], "routes"])
+def test_compiled_tensorclass_copy_of_itself_rows(index):
+    # #3822: a compiled copy_ into a lazy stack of tensorclasses from its own
+    # members writes the rows of eager code, also when a member takes the
+    # update_ route, which writes it before the others
+    @tensorclass
+    class Data:
+        a: torch.Tensor
+
+    def make():
+        members = [Data(a=torch.full((2,), float(i)), batch_size=[]) for i in range(4)]
+        if index == "routes":
+            params = TensorDictParams(
+                TensorDict(a=torch.full((2,), 2.0)), no_convert=True
+            )
+            members[2] = Data._from_tensordict(params)
+        return lazy_stack(members)
+
+    def read(data):
+        if index == "routes":
+            other = Data(a=torch.full((2,), 9.0), batch_size=[])
+            return lazy_stack([data[2], data[1], other, data[3]])
+        return data[index]
+
+    def copy_into(data, source):
+        data.copy_(source)
+
+    expected = make()
+    with torch.no_grad():
+        copy_into(expected, read(expected))
+    torch._dynamo.reset()
+    data = make()
+    with torch.no_grad():
+        torch.compile(copy_into, fullgraph=True, backend="eager")(data, read(data))
+    assert data.a[:, 0].tolist() == expected.a[:, 0].tolist()
+
+
 class _RowTyped(TypedTensorDict):
     a: torch.Tensor
 

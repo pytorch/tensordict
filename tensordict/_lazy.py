@@ -1088,17 +1088,24 @@ def _reorders_members(sources, dests, *, traced_by_is: bool = False) -> bool:
     With ``traced_by_is``, code that Dynamo compiles compares each pair with
     ``is``: id() would guard on the identity of each member, and compile again
     for each new stack, while Dynamo guards only the aliases that ``is``
-    finds. Its trace grows with the square of the number of members.
+    finds. Its trace grows with the square of the number of members. There,
+    the answer is only whether a member that is written from another one is
+    read at another position: a source that repeats members without that,
+    such as ``td[[0, 0, 2]]``, is written as it comes.
     """
-    if len(sources) == len(dests) and all(map(operator.is_, sources, dests)):
-        return False
     if traced_by_is and is_dynamo_compiling():
-        # loops, not generators: Dynamo traces them about twice as fast
+        # Any other position counts, before or after: update_ does not write
+        # the members in their order, as those on the update_ route come first
+        # and the finishes of #4198 last. Loops, not generators: Dynamo traces
+        # them about twice as fast. A source that is dest sits at another
+        # position, as the source at the position of dest is not dest.
         for source, dest in zip(sources, dests):
             if source is not dest:
-                for member in dests:
-                    if source is member:
+                for other in sources:
+                    if other is dest:
                         return True
+        return False
+    if len(sources) == len(dests) and all(map(operator.is_, sources, dests)):
         return False
     members = set(map(id, dests))
     if members.isdisjoint(map(id, sources)):
