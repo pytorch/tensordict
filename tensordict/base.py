@@ -1915,6 +1915,9 @@ def _maybe_broadcast_other(
 # the checks that only concern these entries. It does not say what a class is:
 # see _is_packed.
 _PACKED: Any = None
+# True once the process has made a PersistentTensorDict (an h5 or zarr file):
+# update() looks for files to write only then (#4182)
+_FILES_OPENED: bool = False
 _NUMBERS = frozenset({bool, int, float, complex})
 _UNCOUNTED = _NUMBERS | {Tensor}
 # What the methods that write a file say about a Packed entry
@@ -9372,6 +9375,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                         if (
                             inplace
                             and value_is_lazy_stack
+                            and _FILES_OPENED
                             and not is_compiling()
                             and not self._reads_return_copies
                             and _update_held_files(

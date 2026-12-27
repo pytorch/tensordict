@@ -5525,6 +5525,50 @@ def test_update_inplace_shorter_lazy_source_into_held_file(tmp_path):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_update_inplace_lazy_source_without_files_in_process(tmp_path):
+    # #4182: a process that has made no file never looks for one in update(),
+    # and unpickling a file counts as making one
+    file = PersistentTensorDict.from_dict(
+        TensorDict(x=torch.zeros(2), batch_size=[2]), filename=tmp_path / "file.h5"
+    )
+    with open(tmp_path / "file.pkl", "wb") as f:
+        pickle.dump(file, f)
+    file.close()
+    code = """
+import pickle, sys
+import tensordict.base as base
+import torch
+from tensordict import TensorDict, lazy_stack
+
+def looks_for_files(*args):
+    raise AssertionError("update() looked for files")
+
+base._update_held_files = looks_for_files
+td = TensorDict(n=TensorDict(x=torch.zeros(2), batch_size=[2]))
+td.update({"n": lazy_stack([TensorDict(x=torch.ones(())) for _ in range(2)])}, inplace=True)
+print(base._FILES_OPENED, td["n", "x"].tolist())
+with open(sys.argv[1], "rb") as f:
+    file = pickle.load(f)
+print(base._FILES_OPENED)
+file.close()
+"""
+    # The child imports the tensordict that this test imports.
+    package_root = str(Path(tensordict_persistent.__file__).parents[1])
+    pythonpath = os.pathsep.join(
+        filter(None, [package_root, os.environ.get("PYTHONPATH")])
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path / "file.pkl")],
+        env={**os.environ, "PYTHONPATH": pythonpath},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["False [1.0, 1.0]", "True"]
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_inplace_read_only_warns(tmp_path):
     # from_h5 opens files read-only by default: the in-place methods leave the
     # file unchanged, as before they wrote to files, and warn that this will
