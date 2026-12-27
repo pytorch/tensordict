@@ -1357,11 +1357,6 @@ _WARNING_EXEMPT = {
         "value.dtype",
     },
     "tensordict/base.py:_warn_names_length": {"batch_dims"},
-    "tensordict/base.py:_warn_tuple_dtype": {
-        "torch.as_tensor(array).dtype",
-        "torch.get_default_dtype()",
-        "{torch.float16: torch.complex32, torch.float32: torch.complex64}.get(new)",
-    },
     "tensordict/tensorclass.py:_warn_if_int_wraps": {"ctypes.c_longlong(val).value"},
     "tensordict/tensorclass.py:_update_shared_nontensor": {
         "len(nontensor)",

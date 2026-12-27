@@ -3956,10 +3956,8 @@ class TestTensorClass:
             # an instance's values are deep-copied: nothing changes in 0.17
             from_dataclass(Cfg())
             TensorDict.from_dataclass(Cfg(), as_tensorclass=True)
-        # only Silent() casting b to a 0-d tensor warns (#1199), not a default
-        assert [m.split(" is stored")[0] for m in messages(record)] == [
-            "The int given to the field 'b' of Silent"
-        ]
+        # Silent() keeps b as a Python value (#1199), and no default warns
+        assert messages(record) == []
 
     @pytest.mark.parametrize("pre_dataclass", [False, True])
     def test_defaultfactory_init_false_setattr(self, pre_dataclass):
@@ -4917,11 +4915,10 @@ class TestTensorClass:
             from_dataclass(Tensors, tensor_only=True)
             # The flags are not used with dest_cls or for a tensorclass type.
             dest_cls = from_dataclass(MyDataClass)
-            with pytest.warns(FutureWarning, match="keeping the Python value"):
-                assert isinstance(
-                    from_dataclass(x, dest_cls=dest_cls, autocast=True, nocast=True),
-                    dest_cls,
-                )
+            assert isinstance(
+                from_dataclass(x, dest_cls=dest_cls, autocast=True, nocast=True),
+                dest_cls,
+            )
             assert from_dataclass(dest_cls, tensor_only=True, autocast=True) is dest_cls
             # Inputs that are not dataclasses raise as before.
             with pytest.raises(TypeError, match="Expected a obj input"):
@@ -4950,26 +4947,20 @@ class TestTensorClass:
         assert isinstance(x.b, int)
         assert isinstance(x.c, int)
 
-        with pytest.warns(FutureWarning, match="keeping the Python value"):
-            x = MyTensorClass(a=0, b=0, c=0)
-        assert isinstance(x.a, torch.Tensor)
+        x = MyTensorClass(a=0, b=0, c=0)
+        assert type(x.a) is int
         assert isinstance(x.b, torch.Tensor)
         assert isinstance(x.c, torch.Tensor)
 
-        with pytest.warns(FutureWarning, match="keeping the Python value"):
-            x = TensorDict.from_dataclass(MyTensorClass(a=0, b=0, c=0))
+        x = TensorDict.from_dataclass(MyTensorClass(a=0, b=0, c=0))
         assert isinstance(x, TensorDict)
         assert isinstance(x["a"], torch.Tensor)
         assert isinstance(x["b"], torch.Tensor)
         assert isinstance(x["c"], torch.Tensor)
 
-        with pytest.warns(FutureWarning, match="keeping the Python value") as record:
-            x = from_dataclass(MyTensorClass(a=0, b=0, c=0))
-        # it points at the call, so Python shows it once per call site, not
-        # once per call
-        assert {w.filename for w in record} == {__file__}
+        x = from_dataclass(MyTensorClass(a=0, b=0, c=0))
         assert is_tensorclass(x)
-        assert isinstance(x.a, torch.Tensor)
+        assert type(x.a) is int
         assert isinstance(x.b, torch.Tensor)
         assert isinstance(x.c, torch.Tensor)
 
@@ -4980,13 +4971,12 @@ class TestTensorClass:
             c: int = 0
 
         cls = from_dataclass(MyOtherDataClass)
-        with pytest.warns(FutureWarning, match="keeping the Python value"):
-            x = from_dataclass(MyOtherDataClass(), dest_cls=cls)
+        x = from_dataclass(MyOtherDataClass(), dest_cls=cls)
         assert is_tensorclass(x)
         assert type(x) is cls
-        assert isinstance(x.a, torch.Tensor)
-        assert isinstance(x.b, torch.Tensor)
-        assert isinstance(x.c, torch.Tensor)
+        assert type(x.a) is int
+        assert type(x.b) is int
+        assert type(x.c) is int
 
     @pytest.mark.parametrize(
         "conversion", ["from_dataclass", "inplace", "from_instance", "decorator"]
@@ -5105,9 +5095,9 @@ class TestTensorClass:
         with pytest.raises(TypeError, match="unhashable"):
             _ = {x: 0}
         assert not x.is_locked
-        # a scalar over a NonTensorData entry: a tensor until 0.17 (gh-1199)
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            x.y = 0
+        # a scalar over a NonTensorData entry stays non-tensor data (gh-1199)
+        x.y = 0
+        assert type(x.y) is int and x.y == 0
 
     @pytest.mark.parametrize("from_torch", [True, False])
     def test_gather(self, from_torch):
@@ -7009,17 +6999,8 @@ class TestTensorClass:
             elif broadcast_type == "maptensor":
                 val = MemoryMappedTensor.from_tensor(torch.zeros(4, 5))
 
-            if broadcast_type == "scalar":
-                # z is a non-tensor entry, where the scalar is cast to a
-                # tensor until 0.17, which leaves it unchanged (gh-2522). The
-                # call warns once, for z and y.z.
-                with pytest.warns(
-                    FutureWarning, match="leaving the non-tensor entries unchanged"
-                ) as w:
-                    data[:2] = val
-                assert len(w) == 1
-            else:
-                data[:2] = val
+            # z is a non-tensor entry, which a scalar leaves unchanged (gh-2522)
+            data[:2] = val
             assert (data[:2] == 0).all()
             assert (data.X[:2] == 0).all()
             assert (data.y.X[:2] == 0).all()
@@ -9256,15 +9237,14 @@ class TestMemmap:
         class MyOtherClass:
             Y: torch.Tensor
 
-        with pytest.warns(FutureWarning, match="keeping the Python value"):
-            data = MyClass(
-                X=torch.randn(10, 3),
-                td=TensorDict({"y": torch.randn(10)}, batch_size=[10]),
-                integer=3,
-                string="a string",
-                dictionary={"some_data": "a"},
-                batch_size=[],
-            )
+        data = MyClass(
+            X=torch.randn(10, 3),
+            td=TensorDict({"y": torch.randn(10)}, batch_size=[10]),
+            integer=3,
+            string="a string",
+            dictionary={"some_data": "a"},
+            batch_size=[],
+        )
 
         data.memmap_(tmpdir)
         data2 = MyClass.load_memmap(tmpdir)
@@ -10246,8 +10226,7 @@ class TestNoCasting:
         class X:
             a: int  # type is irrelevant
 
-        with pytest.warns(FutureWarning, match="keeping the Python value"):
-            assert isinstance(X(1).a, torch.Tensor)
+        assert type(X(1).a) is int
 
         @tensorclass(nocast=True)
         class X:
@@ -10273,8 +10252,7 @@ class TestNoCasting:
         class X:
             a: int  # type is irrelevant
 
-        with pytest.warns(FutureWarning, match="keeping the Python value"):
-            assert isinstance(X(True).a, torch.Tensor)
+        assert type(X(True).a) is bool
 
         @tensorclass(nocast=True)
         class X:
@@ -10336,10 +10314,9 @@ class TestNoCasting:
             x.update({"n": 9})
             assert type(x.n) is int and x.n == 9
         else:
-            with pytest.warns(FutureWarning, match="keeping the Python value"):
-                x = Default(a=torch.zeros(()), n=3, batch_size=batch_size)
+            x = Default(a=torch.zeros(()), n=3, batch_size=batch_size)
             x.update({"n": 9})
-            assert isinstance(x.n, torch.Tensor) and x.n == 9
+            assert type(x.n) is int and x.n == 9
 
         x = NC(a=torch.zeros(batch_size), n=3, batch_size=batch_size)
         x.update({"a": torch.ones(batch_size)})
@@ -12410,17 +12387,12 @@ class TestDeprecations:
         MyClass = type(
             "MyClass", (TensorClass,), {"__annotations__": {"a": annotation}}
         )
-        match = r"Starting with TensorDict 0\.17, the default will change to keeping"
-        with pytest.warns(FutureWarning, match=match) as record:
-            c = MyClass(a=value)
-        assert record[0].filename == __file__
-        assert c.a.shape == () and c.a == value
-        with pytest.warns(FutureWarning, match=match) as record:
-            c.a = value
-        assert record[0].filename == __file__
-
-        # with a non-empty batch size, where a 0-d tensor raises, the value is
-        # kept already
+        # the Python value is kept, with any batch size (#1199)
+        c = MyClass(a=value)
+        assert type(c.a) is type(value) and c.a == value
+        assert isinstance(c._tensordict.get("a"), NonTensorData)
+        c.a = value
+        assert type(c.a) is type(value) and c.a == value
         c = MyClass(a=value, batch_size=[2])
         assert type(c.a) is type(value) and c.a == value
         assert isinstance(c._tensordict.get("a"), NonTensorData)
@@ -12432,8 +12404,8 @@ class TestDeprecations:
             x: torch.Tensor
             n: int = 3
 
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            assert MyClass(x=torch.zeros(())).n == torch.tensor(3)
+        assert type(MyClass(x=torch.zeros(())).n) is int
+        assert MyClass(x=torch.zeros(())).n == 3
         assert MyClass(x=torch.zeros(4), batch_size=[4]).n == 3
 
     @pytest.mark.parametrize("entry", ["tensor", "non_tensor"])
@@ -12513,16 +12485,13 @@ class TestDeprecations:
         assert c.a == 4
 
     def test_scalar_field_over_non_tensor(self):
-        # over a NonTensorData entry, only the warning of TensorDict.set (#2432)
+        # over a NonTensorData entry, the value stays non-tensor data (#1199)
         class MyClass(TensorClass):
             n: int
 
         c = MyClass(n=NonTensorData(3))
-        with pytest.warns(FutureWarning) as record:
-            c.n = 4
-        assert len(record) == 1
-        assert "written over the NonTensorData entry" in str(record[0].message)
-        assert c.n == torch.tensor(4)
+        c.n = 4
+        assert type(c.n) is int and c.n == 4
 
     @pytest.mark.parametrize("batch_size", [[], [2]])
     def test_scalar_field_routes(self, batch_size):
@@ -12790,12 +12759,10 @@ class TestSubClassing:
         assert not SubClass._autocast
         assert not SubClass._nocast
         assert issubclass(SubClass, TensorClass)
-        with pytest.warns(FutureWarning, match="keeping the Python value"):
-            obj = SubClass(a=0)
+        obj = SubClass(a=0)
         assert is_called
         is_called = False
-        with pytest.warns(FutureWarning, match="keeping the Python value"):
-            obj.a = 1
+        obj.a = 1
         assert obj.a == 1
         assert is_called
 

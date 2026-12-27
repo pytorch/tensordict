@@ -206,7 +206,6 @@ THREAD_UNSAFE_TESTS = (
     (
         "expects a warning that is raised once per process or call site",
         (
-            "test/nn/test_functorch.py::TestPyTree::test_pytree_non_tensor_stack_equal_warns",
             "test/nn/test_nn.py::TestTDSequence::test_tdseq_inplace_false_keeps_input",
             "test/nn/test_nn.py::TestTensorClassModuleForward::test_td_forward_extra_args_warn_once",
             "test/tensordict/test_lazy.py::TestLazyStackedTensorDict::test_split_stack_dim_bad_sizes_warn_once",
@@ -214,7 +213,6 @@ THREAD_UNSAFE_TESTS = (
             "test/tensordict/test_nontensor.py::TestNonTensorData::test_expand_rejected_shape_warns_once",
             "test/utils/test_utils.py::test_future_warning_once_per_call_site",
             "test/utils/test_utils.py::test_warning_once_per_call_site",
-            "test/nn/test_functorch.py::TestPyTree::test_pytree_non_tensor_stack_equal_warning_points_to_caller",
         ),
     ),
     (

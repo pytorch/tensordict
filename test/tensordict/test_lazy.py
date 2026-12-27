@@ -13065,12 +13065,8 @@ class TestLazyStackedTensorDict:
         dense = TensorDict(a="s0", batch_size=(3, *member_batch_size))
         lazy = lazy_stack(list(dense.clone().unbind(0)))
         for td in (dense, lazy):
-            if isinstance(value, list):
-                # a list is cast to a tensor until 0.17
-                with pytest.warns(FutureWarning, match="storing it as non-tensor data"):
-                    td.set_at_("a", value, index)
-            else:
-                td.set_at_("a", value, index)
+            # a list is stored as non-tensor data, a tensor as it is
+            td.set_at_("a", value, index)
         written = torch.arange(3)[index].reshape(-1).tolist()
         for td in (dense, lazy):
             for i in range(3):
@@ -13078,8 +13074,10 @@ class TestLazyStackedTensorDict:
                 if not member_batch_size:
                     elements = [elements]
                 for element in elements:
-                    if i in written:
-                        assert torch.equal(element, torch.as_tensor(value))
+                    if i in written and isinstance(value, list):
+                        assert element == value
+                    elif i in written:
+                        assert torch.equal(element, value)
                     else:
                         assert element == "s0"
 

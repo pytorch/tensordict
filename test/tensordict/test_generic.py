@@ -7652,8 +7652,7 @@ print("done")
 
         obj = MyClass(a=0, b=1)
         obj_td = TensorDict.from_dataclass(obj)
-        with pytest.warns(FutureWarning, match="keeping the Python value"):
-            obj_tc = TensorDict.from_dataclass(obj, as_tensorclass=True)
+        obj_tc = TensorDict.from_dataclass(obj, as_tensorclass=True)
         assert is_tensorclass(obj_tc)
         assert not is_tensorclass(obj_td)
 
@@ -11568,10 +11567,9 @@ print("done")
 
     @pytest.mark.parametrize("flatten", [True, False])
     @pytest.mark.parametrize("keep_vars", [True, False])
-    def test_state_dict_non_tensor_stack_warns(self, flatten, keep_vars):
-        # #3721: state_dict() leaves out the values of a NonTensorStack, and
-        # warns at the caller's line, once for each level that holds one,
-        # that 0.17 stores them
+    def test_state_dict_non_tensor_stack(self, flatten, keep_vars):
+        # #3721: state_dict() stores the values of a NonTensorStack, without a
+        # warning, and load_state_dict() writes them
         def make(texts):
             return TensorDict(
                 obs=torch.arange(3.0),
@@ -11581,31 +11579,22 @@ print("done")
             )
 
         src = make("abc")
-        with warnings.catch_warnings(record=True) as record:
-            warnings.simplefilter("always")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
             sd = src.state_dict(flatten=flatten, keep_vars=keep_vars)
-        # one warning for the top level, one for the level of ("n", "m")
-        assert [type(w.message) for w in record] == [FutureWarning, FutureWarning]
-        for w in record:
-            assert w.filename == __file__
-            assert "Starting with TensorDict 0.17, the default will change to" in str(
-                w.message
-            )
-        with pytest.warns(FutureWarning, match="leaves out the values"):
-            src.state_dict(flatten=flatten, keep_vars=keep_vars)
-        # The result is unchanged: the strings are not in the state dict
+        # the strings are in the metadata, not in the keys
         if flatten:
             assert list(sd.keys()) == ["obs"]
             assert set(sd._metadata) == {"", "text", "n", "n.m", "n.m.u"}
-            assert "_non_tensor" not in sd._metadata["text"]
+            assert sd._metadata["text"]["_non_tensor_stack"] == ["a", "b", "c"]
         else:
             assert list(sd.keys()) == ["obs", "text", "n"]
             assert list(sd["text"].keys()) == []
         dst = make("xyz")
         dst.load_state_dict(sd)
         assert dst["obs"].tolist() == [0.0, 1.0, 2.0]
-        assert dst.get("text").tolist() == ["x", "y", "z"]
-        assert dst.get(("n", "m", "u")).tolist() == ["x", "y", "z"]
+        assert dst.get("text").tolist() == ["a", "b", "c"]
+        assert dst.get(("n", "m", "u")).tolist() == ["a", "b", "c"]
 
     @pytest.mark.parametrize(
         "make",
@@ -11632,7 +11621,7 @@ print("done")
 
     def test_state_dict_non_tensor_stack_raise_does_not_warn(self):
         # #3721: a state_dict() call that raises does not warn, and the
-        # next call warns again
+        # next call stores the values
         td = TensorDict(
             {
                 "a.b": torch.zeros(3),
@@ -11645,8 +11634,8 @@ print("done")
             warnings.simplefilter("error", FutureWarning)
             with pytest.raises(KeyError, match="collide"):
                 td.state_dict()
-        with pytest.warns(FutureWarning, match="leaves out the values"):
-            td.state_dict(flatten=False)
+            sd = td.state_dict(flatten=False)
+        assert sd["text"]._metadata[""]["_non_tensor_stack"] == ["a", "b", "c"]
 
     @pytest.mark.parametrize("flatten", [True, False])
     def test_state_dict_non_tensor_stack_old_state_dict(self, flatten):
@@ -18049,9 +18038,7 @@ print("done")
         ],
     )
     def test_set_tuple_of_numbers_dtype(self, value, default_dtype):
-        # A tuple of numbers keeps NumPy's dtype until 0.17, with a
-        # FutureWarning where torch.tensor gives another dtype (#2679)
-        old = torch.as_tensor(np.asarray(value)).dtype
+        # A tuple of numbers gets the dtype that torch.tensor gives (#2679)
         default = torch.get_default_dtype()
         torch.set_default_dtype(default_dtype)
         try:
@@ -18062,22 +18049,9 @@ print("done")
                 td["b"] = value
         finally:
             torch.set_default_dtype(default)
-        assert td["a"].dtype == td["b"].dtype == old
+        assert td["a"].dtype == td["b"].dtype == new
         assert (td["a"] == torch.tensor(value)).all()
-        record = [w for w in record if issubclass(w.category, FutureWarning)]
-        if default_dtype == torch.float64 or old in (torch.int64, torch.bool):
-            assert old == new
-            assert not record
-        else:
-            assert old != new
-            assert len(record) == 2
-            for w in record:
-                assert w.filename == __file__
-                assert (
-                    f"stored as a {old} tensor today. Starting with TensorDict "
-                    f"0.17, the default will change to the tensor that "
-                    f"torch.tensor(value) gives ({new})"
-                ) in str(w.message)
+        assert not [w for w in record if issubclass(w.category, FutureWarning)]
 
     def test_set_unknown_kwargs_raises(self):
         # set raises a TypeError for unknown keywords, as set_ does (#2979)

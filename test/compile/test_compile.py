@@ -395,8 +395,8 @@ def test_where_non_tensor_data():
 @pytest.mark.parametrize("value", [3, [1, 2]], ids=type)
 @pytest.mark.parametrize("setitem", [False, True], ids=["set_at_", "setitem"])
 def test_set_at_cast_non_tensor(setitem, value, lazy):
-    # The FutureWarning for a value cast to a tensor in a non-tensor entry
-    # (gh-2522) is skipped under compile, which traces no warnings.warn
+    # A number or a list goes into a non-tensor entry as non-tensor data with
+    # set_at_, and td[index] = value leaves the entry unchanged (gh-2522)
     def fn(td):
         if setitem:
             td[:2] = value
@@ -410,7 +410,7 @@ def test_set_at_cast_non_tensor(setitem, value, lazy):
     if lazy:
         td = lazy_stack(td.unbind(0))
     torch.compile(fn, fullgraph=True, backend="eager")(td)
-    assert torch.equal(td[1]["a"], torch.as_tensor(value))
+    assert td[1]["a"] == ("s" if setitem else value)
 
 
 @pytest.mark.parametrize(
@@ -560,8 +560,8 @@ def test_setitem_past_batch_dims_raises_compiled():
 @pytest.mark.parametrize("where", ["top", "nested", "lazy"])
 @pytest.mark.parametrize("flatten", [False, True])
 def test_state_dict_non_tensor_stack_compiles(where, flatten):
-    # #3721: the FutureWarning for a NonTensorStack that the state dict leaves
-    # out is skipped under compile, so the call compiles without a graph break
+    # #3721: the state dict of a NonTensorStack, which stores its values,
+    # compiles without a graph break
     if where == "lazy":
         td = lazy_stack(
             [
@@ -576,8 +576,7 @@ def test_state_dict_non_tensor_stack_compiles(where, flatten):
             batch_size=[2],
         )
         td["s" if where == "top" else ("n", "s")] = NonTensorStack("x", "y")
-    with pytest.warns(FutureWarning, match="NonTensorStack"):
-        expected = td.state_dict(flatten=flatten)["a"] + 1
+    expected = td.state_dict(flatten=flatten)["a"] + 1
     out = torch.compile(
         lambda td: td.state_dict(flatten=flatten)["a"] + 1,
         fullgraph=True,

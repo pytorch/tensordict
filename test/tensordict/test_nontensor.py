@@ -1281,17 +1281,16 @@ class TestNonTensorData:
             "np-float64",
         ],
     )
-    def test_set_scalar_over_non_tensor_warns(self, write, key, expected):
-        # A Python or NumPy scalar written over a NonTensorData entry is a 0-d tensor
-        # today, and stays NonTensorData in 0.17 (gh-1199)
+    def test_set_scalar_over_non_tensor(self, write, key, expected):
+        # A Python or NumPy scalar written over a NonTensorData entry stays
+        # NonTensorData (gh-1199)
         td = TensorDict(a=NonTensorData(True), nested=TensorDict(a=NonTensorData(True)))
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17") as w:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
             write(td)
-        assert w[0].filename == __file__
         value = td.get(key)
-        assert type(value) is torch.Tensor
-        assert value.ndim == 0
-        assert value == torch.tensor(expected)
+        assert type(value) is NonTensorData
+        assert value.data == expected
 
     @pytest.mark.parametrize(
         "write",
@@ -1341,32 +1340,24 @@ class TestNonTensorData:
         [[1, 2], 1, True, 1.5, np.bool_(True), np.int64(1), np.float32(1.5)],
         ids=lambda value: type(value).__name__,
     )
-    def test_set_at_cast_over_non_tensor_warns(self, value, index, lazy):
-        # set_at_ casts a list or a scalar written into a non-tensor entry to
-        # a tensor today, and stores it as non-tensor data in 0.17 (gh-2522).
-        # A lazy stack warns once, not once per member.
+    def test_set_at_cast_over_non_tensor(self, value, index, lazy):
+        # set_at_ stores a list or a scalar written into a non-tensor entry
+        # as non-tensor data (gh-2522)
         td = TensorDict(a=NonTensorData("s", batch_size=[3]), batch_size=[3])
         if lazy:
             td = lazy_stack(td.unbind(0))
-        with pytest.warns(
-            FutureWarning,
-            match="Starting with TensorDict 0.17, the default will change to "
-            "storing it as non-tensor data",
-        ) as w:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
             td.set_at_("a", value, index)
-        assert len(w) == 1
-        assert w[0].filename == __file__
-        assert torch.equal(td[1]["a"], torch.as_tensor(value))
+        assert td[1]["a"] == value and type(td[1]["a"]) is type(value)
 
     @pytest.mark.parametrize("lazy", [False, True], ids=["dense", "lazy"])
     @pytest.mark.parametrize(
         "value", [[1, 2], 0, np.float32(1.5)], ids=lambda value: type(value).__name__
     )
-    def test_setitem_cast_over_non_tensor_warns(self, value, lazy):
-        # td[index] = value casts a list or a scalar to a tensor in the
-        # non-tensor entries today, and leaves them unchanged in 0.17, as a
-        # TensorDictStore does (gh-2522). The call warns once, whatever the
-        # number of non-tensor entries and members.
+    def test_setitem_cast_over_non_tensor(self, value, lazy):
+        # td[index] = value leaves the non-tensor entries unchanged, as a
+        # TensorDictStore does (gh-2522)
         td = TensorDict(
             a=NonTensorData("s", batch_size=[3]),
             b=torch.zeros(3),
@@ -1375,27 +1366,22 @@ class TestNonTensorData:
         )
         if lazy:
             td = lazy_stack(td.unbind(0))
-        with pytest.warns(
-            FutureWarning,
-            match="Starting with TensorDict 0.17, the default will change to "
-            "leaving the non-tensor entries unchanged",
-        ) as w:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
             td[:2] = value
-        assert len(w) == 1
-        assert w[0].filename == __file__
-        expected = torch.as_tensor(value)
-        assert torch.equal(td[1]["a"], expected)
-        assert torch.equal(td[1]["nested", "c"], expected)
+        assert td[1]["a"] == "s"
+        assert td[1]["nested", "c"] == "t"
         assert td[2]["a"] == "s"
+        assert (td["b"][:2] == torch.as_tensor(value)).all()
 
     @pytest.mark.parametrize("lazy", [False, True], ids=["dense", "lazy"])
     @pytest.mark.parametrize("nested", ["tensorclass", "tensordict"])
     @pytest.mark.parametrize(
         "value", [3, np.bool_(True), [1, 2]], ids=lambda value: type(value).__name__
     )
-    def test_set_at_cast_into_nested_non_tensor_warns(self, value, nested, lazy):
+    def test_set_at_cast_into_nested_non_tensor(self, value, nested, lazy):
         # set_at_ of a list or a scalar on a nested tensordict writes it into
-        # each entry, as td[index] = value does, and warns once (gh-2522)
+        # each tensor entry, as td[index] = value does (gh-2522)
         @tensorclass
         class Named:
             x: torch.Tensor
@@ -1410,14 +1396,12 @@ class TestNonTensorData:
         td = TensorDict(n=inner, batch_size=[3])
         if lazy:
             td = lazy_stack(td.unbind(0))
-        with pytest.warns(
-            FutureWarning, match="leaving the non-tensor entries unchanged"
-        ) as w:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
             td.set_at_("n", value, slice(0, 2))
-        assert len(w) == 1
-        assert w[0].filename == __file__
-        assert torch.equal(td[0]["n", "s"], torch.as_tensor(value))
+        assert td[0]["n", "s"] == "v"
         assert td[2]["n", "s"] == "v"
+        assert (td.get(("n", "x"))[:2] == torch.as_tensor(value)).all()
 
     def test_set_at_non_tensor_stack_data(self):
         # The members of a NonTensorStack are NonTensorData: set_at_ writes
@@ -1539,20 +1523,14 @@ class TestNonTensorData:
 
         dense = make()
         lazy = lazy_stack(list(make().unbind(0)))
-        # the scalar is cast to a tensor until 0.17 (gh-2522)
-        with pytest.warns(FutureWarning, match="storing it as non-tensor data"):
-            dense.set_at_("a", value, index)
-        with pytest.warns(FutureWarning, match="storing it as non-tensor data"):
-            lazy.set_at_("a", value, index)
+        # the scalar is stored as non-tensor data (gh-2522)
+        dense.set_at_("a", value, index)
+        lazy.set_at_("a", value, index)
         expected = dense.get("a").tolist()
         result = lazy.get("a").tolist()
         assert [type(x) for x in result] == [type(x) for x in expected]
-        for x, y in zip(result, expected):
-            if isinstance(y, torch.Tensor):
-                assert x.dtype == y.dtype
-                assert x == y
-            else:
-                assert x == y == "s0"
+        assert result == expected
+        assert any(type(x) is type(value) for x in result)
         assert lazy["b"].tolist() == [0.0, 0.0, 0.0]
         # each member keeps the device of its entries
         for member in lazy.tensordicts:
@@ -1563,11 +1541,10 @@ class TestNonTensorData:
         # A member of a lazy stack writes a scalar into its non-tensor entry
         # at (), which selects the whole entry
         td = TensorDict(a=NonTensorData("s0"))
-        # the scalar is cast to a tensor until 0.17 (gh-2522)
-        with pytest.warns(FutureWarning, match="storing it as non-tensor data"):
-            td.set_at_("a", 3, ())
+        # the scalar is stored as non-tensor data (gh-2522)
+        td.set_at_("a", 3, ())
         assert type(td.get("a")) is NonTensorData
-        assert td.get("a").data == torch.tensor(3)
+        assert td.get("a").data == 3
 
     @pytest.mark.parametrize("cls", [NonTensorData, MetaData])
     @pytest.mark.parametrize("locked", [False, True])
