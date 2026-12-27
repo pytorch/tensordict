@@ -2751,7 +2751,12 @@ class TestMemmap:
             inv_op_kwargs={"dims": [1, 0]},
             _batch_size=None,
         )
-        data = pickle.dumps([source, view])
+        # the pickle of tensordict 0.16 names the class of the lazy view, so
+        # that each load warns: protocol 2 has no frames to rewrite
+        data = pickle.dumps([source, view], protocol=2)
+        saved = b"ctensordict._base.serialization\n_SavedView\n"
+        assert data.count(saved) == 1
+        data = data.replace(saved, b"ctensordict._lazy\n_PermutedTensorDict\n")
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             source, loaded = pickle.loads(data)
