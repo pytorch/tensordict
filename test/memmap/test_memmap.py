@@ -2775,15 +2775,23 @@ class TestFailedSaveKeepsOlderSave:
     @pytest.mark.parametrize("num_threads", [0, 2])
     @pytest.mark.parametrize("method", ["memmap_", "memmap", "save"])
     def test_tensorclass_without_path(self, tmp_path, method, num_threads):
-        # #4174: the call raises, and the save still loads
+        # #4174: memmap_() saves into the folder of the save; memmap() and
+        # save() raise, and the save still loads
         self._td("tensorclass", 1.0).memmap(tmp_path)
         before = self._files(tmp_path)
         tc = _TC4183.load_memmap(tmp_path)
-        with pytest.raises(RuntimeError, match="already has a file associated"):
-            getattr(tc, method)(num_threads=num_threads)
-        assert self._files(tmp_path) == before
-        assert tc.memmap_(tmp_path) is tc
-        assert self._files(tmp_path) == before
+        if method == "memmap_":
+            tc.unlock_()
+            tc.a = torch.full((2, 3), 2.0)
+            gc.collect()  # Windows cannot truncate a file that is mapped
+            assert tc.memmap_(num_threads=num_threads) is tc
+            assert (_TC4183.load_memmap(tmp_path).a == 2).all()
+        else:
+            with pytest.raises(RuntimeError, match="already has a file associated"):
+                getattr(tc, method)(num_threads=num_threads)
+            assert self._files(tmp_path) == before
+            assert tc.memmap_(tmp_path) is tc
+            assert self._files(tmp_path) == before
 
     @pytest.mark.parametrize("num_threads", [0, 2])
     @pytest.mark.parametrize("change", ["none", "one"])
