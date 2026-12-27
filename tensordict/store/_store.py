@@ -741,9 +741,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         raw = await self._client.hgetall(self._meta_key(key_path))
         return _decode_meta(raw)
 
-    async def _aget_batch_tensors(
-        self, key_paths: list[str]
-    ) -> dict[str, Any]:
+    async def _aget_batch_tensors(self, key_paths: list[str]) -> dict[str, Any]:
         """Batch-fetch multiple tensors using a Redis pipeline.
 
         Metadata is looked up from ``_meta_cache`` when available; only
