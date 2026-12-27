@@ -111,6 +111,18 @@ def _empty_from_key_registry(td, recurse, batch_size, device, names):
     )
 
 
+def _check_tensor_entries(value, key):
+    """Reject entries that the tensor-only key walk would silently omit."""
+    if is_non_tensor(value):
+        raise TypeError(
+            f"LazyStackedTensorDictStore only supports tensors, got non-tensor data at {key!r}"
+        )
+    for sub_key, _ in value.non_tensor_items(include_nested=True):
+        raise TypeError(
+            f"LazyStackedTensorDictStore only supports tensors, got non-tensor data at {key!r}, {sub_key!r}"
+        )
+
+
 def _writes_existing_leaves(key_paths: set[str], key_path: str, value: Any) -> bool:
     """Returns whether writing ``value`` at ``key_path`` only writes leaves in ``key_paths``.
 
@@ -356,6 +368,7 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
             raise RuntimeError(_LOCK_ERROR)
 
         if is_tensor_collection(value):
+            _check_tensor_entries(value, key)
             for sub_key in value.keys(include_nested=True, leaves_only=True):
                 sub_tuple = _unravel_key_to_tuple(sub_key)
                 full_kp = key + _KEY_SEP + _KEY_SEP.join(sub_tuple)
@@ -411,6 +424,7 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
                 self._parent._aset_element_key(self._element_idx, key_path, value)
             )
         elif is_tensor_collection(value):
+            _check_tensor_entries(value, key)
             for sub_key in value.keys(include_nested=True, leaves_only=True):
                 sub_tuple = _unravel_key_to_tuple(sub_key)
                 full_kp = key_path + _KEY_SEP + _KEY_SEP.join(sub_tuple)
@@ -1791,6 +1805,7 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
         key_path = key
 
         if is_tensor_collection(value):
+            _check_tensor_entries(value, key)
             for sub_key in value.keys(include_nested=True, leaves_only=True):
                 sub_tuple = _unravel_key_to_tuple(sub_key)
                 full_kp = key_path + _KEY_SEP + _KEY_SEP.join(sub_tuple)
@@ -1863,6 +1878,7 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
         if isinstance(value, torch.Tensor):
             self._run_sync(self._aset_full_tensor(key_path, value, inplace))
         elif is_tensor_collection(value):
+            _check_tensor_entries(value, key)
             for sub_key in value.keys(include_nested=True, leaves_only=True):
                 sub_tuple = _unravel_key_to_tuple(sub_key)
                 full_kp = key_path + _KEY_SEP + _KEY_SEP.join(sub_tuple)
@@ -2113,7 +2129,8 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
 
         Raises:
             TypeError: if ``lazy_td`` is not a
-                :class:`~tensordict.LazyStackedTensorDict`.
+                :class:`~tensordict.LazyStackedTensorDict` or a member contains
+                non-tensor data.
 
         Examples:
             The example needs a Redis server on ``localhost:6379``.
@@ -2132,6 +2149,11 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
 
         if not isinstance(lazy_td, LazyStackedTensorDict):
             raise TypeError(f"Expected LazyStackedTensorDict, got {type(lazy_td)}")
+
+        # Check each member before opening the store. An exclusive key
+        # is absent from the intersection of the stack's keys.
+        for index, member in enumerate(lazy_td.tensordicts):
+            _check_tensor_entries(member, index)
 
         if device is None:
             device = lazy_td.device

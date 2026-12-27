@@ -2784,6 +2784,27 @@ class TestLazyStackedTensorDictStore:
 
     # ---- Construction ----
 
+    @pytest.mark.parametrize(
+        "factory",
+        [TensorDictStore.from_tensordict, LazyStackedTensorDictStore.from_lazy_stack],
+    )
+    def test_reject_non_tensor_upload(self, factory, store_kwargs):
+        rows = [TensorDict(x=torch.ones(i + 1)) for i in range(2)]
+        rows[1]["info", "label"] = "text"
+        with pytest.raises(TypeError, match="label"):
+            store = factory(lazy_stack(rows), **store_kwargs)
+            store.clear_redis()
+            store.close()
+
+    @pytest.mark.parametrize("key", ["label", ("info", "label")])
+    def test_reject_non_tensor_write(self, key, store_stack):
+        store, _, _ = store_stack
+        with pytest.raises(TypeError, match="label"):
+            store.set(key, "text")
+        with pytest.raises(TypeError, match="label"):
+            store.update(TensorDict({key: "text"}, batch_size=store.batch_size))
+        assert set(store.keys()) == {"a", "b"}
+
     def test_from_lazy_stack_batch_size(self, store_stack):
         store_td, tds, lazy_td = store_stack
         assert store_td.batch_size == torch.Size([5, 4])
