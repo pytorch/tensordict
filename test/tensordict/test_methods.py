@@ -1493,6 +1493,22 @@ class TestTensorDicts(TestTensorDictsBase):
         td_gather2 = torch.gather(td, dim=dim, index=index, out=out)
         assert (td_gather2 != 0).any()
 
+    @pytest.mark.parametrize("dim", [0, 1])
+    def test_gather_index_without_rows(self, td_name, device, dim):
+        # an index with no rows gives a tensordict with no rows, as torch.gather
+        # does on each leaf
+        td = getattr(self, td_name)(device)
+        index = torch.zeros(0, *td.shape[1:], device=td.device, dtype=torch.long)
+        td_gather = torch.gather(td, dim=dim, index=index)
+        assert td_gather.batch_size == index.shape
+        assert td_gather.names == td.names
+        one_row = torch.gather(td, dim=dim, index=index.new_zeros(1, *td.shape[1:]))
+        expected = one_row[:0]
+        assert set(td_gather.keys(True)) == set(expected.keys(True))
+        for key, value in expected.items(True, True):
+            if isinstance(value, torch.Tensor):
+                assert td_gather.get(key).shape == value.shape
+
     @pytest.mark.parametrize(
         "actual_index,expected_index",
         [

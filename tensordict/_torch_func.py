@@ -215,8 +215,9 @@ def _gather(
         raise NotImplementedError(
             "sparse_grad=True not implemented for torch.gather(tensordict, ...)"
         )
-    # the index must have as many dims as the tensordict
-    if not len(index):
+    # the index must have as many dims as the tensordict. A tensor with no
+    # rows gathers nothing, as torch.gather does, and a 0-d one has no len
+    if not len(index) and not isinstance(index, Tensor):
         raise RuntimeError("Cannot use torch.gather with an empty index")
     dim_orig = dim
     if dim < 0:

@@ -914,15 +914,17 @@ class _Reductions:
             >>> td.prod(reduce=True)
             tensor(24.)
         """
+        # without a dim, keepdim=True keeps every dim of each leaf, as sum does
+        keep_all = bool(keepdim) and not reduce and (dim is None or dim is NO_DEFAULT)
         result = self._cast_reduction(
             reduction_name="prod",
-            dim=dim,
-            keepdim=False,
+            dim=NO_DEFAULT if keep_all else dim,
+            keepdim=keep_all,
             tuple_ok=False,
             dtype=dtype,
             further_reduce=reduce,
         )
-        if keepdim:
+        if keepdim and not keep_all:
             if isinstance(dim, tuple):
                 dim = dim[0]
             if dim is not None and dim is not NO_DEFAULT:
@@ -1643,6 +1645,8 @@ class _Reductions:
                 kwargs["dim"] = None
             if keepdim is not NO_DEFAULT:
                 kwargs["keepdim"] = keepdim
+            # torch.prod takes keepdim only with a dim
+            prod_whole = reduction_name == "prod" and "dim" not in kwargs
 
             def reduction(val):
                 if reduction_name == "quantile":
@@ -1654,6 +1658,8 @@ class _Reductions:
                         result = getattr(val, reduction_name)(q, dim_val, **kwargs_copy)
                     else:
                         result = getattr(val, reduction_name)(q, **kwargs_copy)
+                elif prod_whole and isinstance(val, Tensor):
+                    result = val.prod(dtype=kwargs["dtype"]).reshape([1] * val.ndim)
                 elif isinstance(val, Tensor):
                     result = getattr(val, reduction_name)(**kwargs)
                 else:

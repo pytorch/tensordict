@@ -14260,6 +14260,44 @@ print("done")
         for key in expected.keys(include_nested=True, leaves_only=True):
             assert torch.equal(result[key], expected[key]), key
 
+    @pytest.mark.parametrize("lazy", [False, True])
+    @pytest.mark.parametrize("with_out", [False, True])
+    @pytest.mark.parametrize("dim", [0, 1])
+    def test_gather_index_without_rows(self, dim, with_out, lazy):
+        # an index with no rows gives a tensordict with no rows, as torch.gather
+        # does on each leaf
+        index = torch.zeros(0, 4, dtype=torch.long)
+        a = torch.arange(24).view(3, 4, 2)
+        b = torch.arange(12).view(3, 4)
+        td = TensorDict(
+            a=a, nested=TensorDict(b=b, batch_size=[3, 4]), batch_size=[3, 4]
+        )
+        if lazy:
+            td = lazy_stack(list(td.unbind(0)))
+        for gather in (torch.gather, TensorDict.gather):
+            out = (
+                TensorDict(
+                    a=torch.zeros(0, 4, 2, dtype=torch.long),
+                    nested=TensorDict(
+                        b=torch.zeros(0, 4, dtype=torch.long), batch_size=[0, 4]
+                    ),
+                    batch_size=[0, 4],
+                )
+                if with_out
+                else None
+            )
+            result = gather(td, dim, index, out=out)
+            if with_out:
+                assert result is out
+            assert result.batch_size == (0, 4)
+            assert torch.equal(
+                result["a"], a.gather(dim, index.unsqueeze(-1).expand(0, 4, 2))
+            )
+            assert torch.equal(result["nested", "b"], b.gather(dim, index))
+        with pytest.raises(TypeError):
+            # a 0-d index is refused, as before
+            torch.gather(td, 0, torch.tensor(0))
+
     @staticmethod
     def _gather_out_case(b, s):
         # integers, a nested tensordict, and strings that follow the integers
@@ -19344,6 +19382,28 @@ print("done")
         for key in ("a", ("b", "c")):
             torch.testing.assert_close(
                 result[key], td[key].prod(batch_dim, keepdim=True)
+            )
+
+    @pytest.mark.parametrize("dim", [None, "omitted"])
+    def test_prod_keepdim_no_dim(self, dim):
+        # without a dim, keepdim=True keeps every dim of each leaf with size 1,
+        # and the names, as sum does
+        td = TensorDict(
+            a=torch.rand(2, 3, 4),
+            b=TensorDict(c=torch.rand(2, 3, 4, 5), batch_size=(2, 3, 4)),
+            batch_size=(2, 3),
+            names=["x", "y"],
+        )
+        kwargs = {} if dim == "omitted" else {"dim": dim}
+        result = td.prod(keepdim=True, **kwargs)
+        expected = td.sum(keepdim=True)
+        assert result.batch_size == expected.batch_size == (1, 1)
+        assert result.names == expected.names == ["x", "y"]
+        assert result["b"].batch_size == expected["b"].batch_size
+        for key in ("a", ("b", "c")):
+            assert result[key].shape == expected[key].shape
+            torch.testing.assert_close(
+                result[key], td[key].prod().reshape(expected[key].shape)
             )
 
     @pytest.mark.parametrize("dim", [0, 1])
