@@ -1823,6 +1823,57 @@ class TestNonTensorData:
         assert (obj.get("s") == 0).all()
         assert (obj.get("z") == 0).all()
 
+    @tensorclass
+    class _Row:
+        x: torch.Tensor
+
+    @pytest.mark.parametrize("entry", ["tensordict", "tensorclass", "lazy_stack"])
+    @pytest.mark.parametrize("call", ["setitem", "update_at_", "set_at_"])
+    def test_write_string_at_index_over_nested_entry_names_key(self, call, entry):
+        # #3843: writing a string at an index over a nested tensordict,
+        # tensorclass or lazy-stack entry raised AttributeError about
+        # maybe_to_stack, which named no key.
+        if entry == "tensordict":
+            s = TensorDict(x=torch.zeros(3), batch_size=[3])
+        elif entry == "tensorclass":
+            s = self._Row(x=torch.zeros(3), batch_size=[3])
+        else:
+            s = lazy_stack([TensorDict(x=torch.zeros(())) for _ in range(3)])
+        td = TensorDict(a=torch.zeros(3), s=s, z=torch.zeros(3), batch_size=[3])
+        value = TensorDict(
+            a=torch.ones(()), s=NonTensorData("w"), z=torch.ones(()), batch_size=[]
+        )
+        with pytest.raises(ValueError, match="Failed to update 's'"):
+            if call == "setitem":
+                td[0] = value
+            elif call == "update_at_":
+                td.update_at_(value, 0)
+            else:
+                td.set_at_("s", "w", 0)
+        # The entries before s are written and the ones after it are not.
+        if call == "set_at_":
+            assert (td.get("a") == 0).all()
+        else:
+            assert (td.get("a") == torch.tensor([1.0, 0.0, 0.0])).all()
+        assert td.get("s") is s
+        assert (s.get("x") == 0).all()
+        assert (td.get("z") == 0).all()
+
+    @tensorclass
+    class _Tags:
+        x: torch.Tensor
+
+        def maybe_to_stack(self):
+            return NonTensorStack(*[str(int(v)) for v in self.x])
+
+    def test_write_string_at_index_over_user_maybe_to_stack(self):
+        # #3843: a tensorclass entry with its own maybe_to_stack keeps working:
+        # the stack it returns replaces the entry.
+        td = TensorDict(s=self._Tags(x=torch.zeros(3), batch_size=[3]), batch_size=[3])
+        td[0] = TensorDict(s=NonTensorData("w"))
+        assert isinstance(td.get("s"), NonTensorStack)
+        assert td.get("s").tolist() == ["w", "0", "0"]
+
     @pytest.mark.parametrize(
         "index",
         [torch.tensor([1, 3]), slice(1, 3), [0, 2], torch.tensor([1, 0, 1, 0]) == 1],
