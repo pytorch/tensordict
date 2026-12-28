@@ -6513,6 +6513,196 @@ class TestUnbatchedTensor:
         assert out.get("t")._tensordict.batch_size == (3, 2)
         assert out.get("t").batch_size == 7
 
+    def test_unbatched_batch_size_setter(self):
+        # https://github.com/pytorch/tensordict/issues/4275
+        data = torch.arange(5.0)
+        td = TensorDict(
+            a=torch.zeros(3, 1),
+            u=UnbatchedTensor(data),
+            batch_size=[3, 1],
+        )
+        old_u = td.get("u")
+        shared = TensorDict(u=old_u, batch_size=[3, 1])
+        copied_before = td.copy()
+
+        td.batch_size = [3]
+        assert td.batch_size == torch.Size([3])
+        assert td.get("u").batch_size == torch.Size([3])
+        assert td.get("u").shape == torch.Size([5])
+        assert td.get("u").data_ptr() == data.data_ptr()
+        assert td.get("u") is not old_u
+        # Other tensordicts holding the old wrapper keep their batch size.
+        assert old_u.batch_size == torch.Size([3, 1])
+        assert shared.get("u").batch_size == torch.Size([3, 1])
+        assert copied_before.get("u").batch_size == torch.Size([3, 1])
+        _check_recursive_properties(td)
+
+        # clone() and copy() after setting batch_size preserve the new metadata.
+        cloned = td.clone()
+        copied_after = td.copy()
+        assert cloned.get("u").batch_size == torch.Size([3])
+        assert copied_after.get("u").batch_size == torch.Size([3])
+        assert copied_after.get("u").data_ptr() == data.data_ptr()
+
+        # No-op assignment keeps the same wrapper object.
+        current_u = td.get("u")
+        td.batch_size = [3]
+        assert td.get("u") is current_u
+
+        # Expanding and clearing batch dimensions.
+        td.batch_size = [3, 1]
+        assert td.get("u").batch_size == torch.Size([3, 1])
+        assert td.get("u").data_ptr() == data.data_ptr()
+        td.batch_size = []
+        assert td.get("u").batch_size == torch.Size([])
+        assert td.get("u").data_ptr() == data.data_ptr()
+
+        # Failed validation leaves the UnbatchedTensor entry unchanged.
+        before_fail = td.get("u")
+        with pytest.raises(RuntimeError, match="incompatible with the batch-size"):
+            td.batch_size = [5]
+        assert td.batch_size == torch.Size([])
+        assert td.get("u") is before_fail
+        assert td.get("u").batch_size == torch.Size([])
+
+        # to(batch_size=...) without device or dtype goes through the setter.
+        td.batch_size = [3, 1]
+        out = td.to(batch_size=[3])
+        assert out is td
+        assert td.get("u").batch_size == torch.Size([3])
+        assert td.get("u").data_ptr() == data.data_ptr()
+
+    def test_unbatched_batch_size_setter_names(self):
+        data = torch.arange(5.0)
+        td = TensorDict(
+            a=torch.zeros(3, 1),
+            u=UnbatchedTensor(data),
+            batch_size=[3, 1],
+            names=["b", "t"],
+        )
+        td.batch_size = [3]
+        assert td.names == ["b"]
+        assert td.get("u").batch_size == torch.Size([3])
+        assert td.get("u").data_ptr() == data.data_ptr()
+
+    def test_unbatched_auto_batch_size_updates_metadata(self):
+        # https://github.com/pytorch/tensordict/issues/4275
+        data = torch.arange(5.0)
+        td = TensorDict(a=torch.zeros(3, 4), u=UnbatchedTensor(data))
+        assert td.batch_size == torch.Size([])
+        assert td.get("u").batch_size == torch.Size([])
+        td.auto_batch_size_()
+        assert td.batch_size == torch.Size([3, 4])
+        assert td.get("u").batch_size == torch.Size([3, 4])
+        assert td.get("u").data_ptr() == data.data_ptr()
+        _check_recursive_properties(td)
+
+    @pytest.mark.skipif(PYTORCH_TEST_FBCODE, reason="vmap not working in fbcode")
+    def test_unbatched_batch_size_setter_vmap(self):
+        # https://github.com/pytorch/tensordict/issues/4275
+        data = torch.arange(5.0)
+        a = torch.randn(3, 4)
+        td = TensorDict(a=a, u=UnbatchedTensor(data))
+        td.batch_size = [3]
+        assert td.get("u").batch_size == torch.Size([3])
+        result = torch.vmap(lambda x, u: x + u.sum())(td["a"], td["u"])
+        torch.testing.assert_close(result, a + data.sum())
+
+    def test_unbatched_batch_size_setter_nested_locked_and_tensorclass(self):
+        # https://github.com/pytorch/tensordict/issues/4275
+        data = torch.arange(5.0)
+        nested_data = torch.arange(3.0)
+
+        # Nested tensordict with fewer dims is resized along with its entry.
+        td_expand = TensorDict(
+            a=torch.zeros(3, 1),
+            u=UnbatchedTensor(data),
+            nested=TensorDict(v=UnbatchedTensor(nested_data), batch_size=[]),
+            batch_size=[],
+        )
+        copied = td_expand.copy()
+        td_expand.batch_size = [3]
+        assert td_expand.get("u").batch_size == torch.Size([3])
+        assert td_expand["nested"].batch_size == torch.Size([3])
+        assert td_expand.get(("nested", "v")).batch_size == torch.Size([3])
+        assert td_expand.get(("nested", "v")).data_ptr() == nested_data.data_ptr()
+        assert copied.get(("nested", "v")).batch_size == torch.Size([])
+
+        # Nested tensordict with equal or more dims keeps its batch size and
+        # entry metadata.
+        td_shrink = TensorDict(
+            a=torch.zeros(3, 1),
+            u=UnbatchedTensor(data),
+            nested=TensorDict(v=UnbatchedTensor(nested_data), batch_size=[3, 1]),
+            batch_size=[3, 1],
+        )
+        td_shrink.batch_size = [3]
+        assert td_shrink.get("u").batch_size == torch.Size([3])
+        assert td_shrink["nested"].batch_size == torch.Size([3, 1])
+        assert td_shrink.get(("nested", "v")).batch_size == torch.Size([3, 1])
+
+        # Locked tensordicts (including nested) update entries and invalidate
+        # lock caches.
+        locked = TensorDict(
+            a=torch.zeros(3, 1),
+            u=UnbatchedTensor(data),
+            nested=TensorDict(v=UnbatchedTensor(nested_data), batch_size=[]),
+            batch_size=[],
+        ).lock_()
+        assert list(locked.values(True, True))
+        assert locked.detach().get("u").batch_size == torch.Size([])
+        locked.batch_size = [3]
+        assert locked.is_locked
+        assert locked["nested"].is_locked
+        assert locked.get("u").batch_size == torch.Size([3])
+        assert locked.get(("nested", "v")).batch_size == torch.Size([3])
+        assert locked.get("u").data_ptr() == data.data_ptr()
+        assert locked.detach().get("u").batch_size == torch.Size([3])
+        assert locked.detach().get(("nested", "v")).batch_size == torch.Size([3])
+        assert [
+            v.batch_size
+            for v in locked.values(True, True)
+            if isinstance(v, UnbatchedTensor)
+        ] == [torch.Size([3]), torch.Size([3])]
+
+        locked_to = TensorDict(
+            a=torch.zeros(3, 1),
+            u=UnbatchedTensor(data),
+            batch_size=[3, 1],
+        ).lock_()
+        assert locked_to.detach().get("u").batch_size == torch.Size([3, 1])
+        assert locked_to.to(batch_size=[3]) is locked_to
+        assert locked_to.is_locked
+        assert locked_to.get("u").batch_size == torch.Size([3])
+        assert locked_to.detach().get("u").batch_size == torch.Size([3])
+
+        # tensorclass delegates batch_size, to(batch_size=...) and auto_batch_size_().
+        @tensorclass
+        class MyClass:
+            a: torch.Tensor
+            u: torch.Tensor
+
+        tc = MyClass(a=torch.zeros(3, 1), u=UnbatchedTensor(data), batch_size=[3, 1])
+        tc.batch_size = [3]
+        assert tc.u.batch_size == torch.Size([3])
+        assert tc.u.data_ptr() == data.data_ptr()
+        tc.to(batch_size=[])
+        assert tc.u.batch_size == torch.Size([])
+        tc.auto_batch_size_()
+        assert tc.batch_size == torch.Size([3, 1])
+        assert tc.u.batch_size == torch.Size([3, 1])
+
+        # LazyStackedTensorDict continues to raise on batch_size assignment.
+        stacked = lazy_stack(
+            [
+                TensorDict(a=torch.zeros(2), u=UnbatchedTensor(data), batch_size=[2])
+                for _ in range(3)
+            ]
+        )
+        with pytest.raises(RuntimeError, match="lazy TD"):
+            stacked.batch_size = [3]
+        assert stacked.get("u").batch_size == torch.Size([3, 2])
+
     def test_unbatched_apply_batch_size(self):
         # https://github.com/pytorch/tensordict/issues/2499
         # apply with a batch_size is a shape op: fn is not called on the

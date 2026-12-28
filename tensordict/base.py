@@ -6542,8 +6542,15 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             )
         if not isinstance(new_batch_size, torch.Size):
             new_batch_size = torch.Size(new_batch_size)
+        unbatched = None
         for key, value in self.items():
-            if _is_tensor_collection(type(value)):
+            if _is_unbatched(value):
+                if value.batch_size != new_batch_size:
+                    if unbatched is None:
+                        unbatched = [(key, value)]
+                    else:
+                        unbatched.append((key, value))
+            elif _is_tensor_collection(type(value)):
                 if len(value.batch_size) < len(new_batch_size):
                     # document as edge case
                     value.batch_size = new_batch_size
@@ -6551,6 +6558,21 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                         key, value, inplace=True, validated=True, non_blocking=False
                     )
         self._check_new_batch_size(new_batch_size)
+        if unbatched is not None:
+            for key, value in unbatched:
+                # Replace the entry with an alias rather than mutating in place
+                # so other tensordicts sharing the old wrapper keep their own
+                # batch size.
+                self._set_str(
+                    key,
+                    _unbatched_with_batch_size(value, new_batch_size),
+                    inplace=False,
+                    validated=True,
+                    ignore_lock=True,
+                    non_blocking=False,
+                )
+            if not is_compiling() and self.is_locked:
+                self._erase_cache_and_parents()
         has_names = self._has_names()
         if has_names:
             # if the tensordict has dim names and the new batch-size has more dims,
