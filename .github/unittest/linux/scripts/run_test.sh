@@ -5,6 +5,8 @@ set -e
 # Activate the environment
 if [[ "${PYTHON_VERSION}" == *t ]]; then
     source ./env/bin/activate
+    # test/conftest.py fails the run if the GIL turns on
+    export TD_CHECK_GIL=1
 else
     eval "$(./conda/bin/conda shell.bash hook)"
     conda activate ./env
@@ -23,8 +25,6 @@ lib_dir="${env_dir}/lib"
 export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:$lib_dir
 export MKL_THREADING_LAYER=GNU
 export TORCHDYNAMO_INLINE_INBUILT_NN_MODULES=1
-export TD_GET_DEFAULTS_TO_NONE=1
-export LIST_TO_STACK=1
 # check the tensordicts that are built without validation (see _check_invariants)
 export TD_CHECK_INVARIANTS=1
 

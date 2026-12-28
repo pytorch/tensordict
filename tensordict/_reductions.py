@@ -7,6 +7,7 @@ from __future__ import annotations
 import copyreg
 import weakref
 from multiprocessing import reduction
+from multiprocessing.context import get_spawning_popen
 
 import tensordict.base as _td_base
 import torch
@@ -15,6 +16,7 @@ from tensordict._td import TensorDict
 from tensordict.tensorclass import NonTensorData, NonTensorStack
 from tensordict.utils import _is_tensorclass, _LockedSchema, _STR_DTYPE_TO_DTYPE
 from torch.compiler import is_compiling
+from torch.multiprocessing import get_sharing_strategy
 
 CLS_MAP = {
     "TensorDict": TensorDict,
@@ -32,7 +34,7 @@ def _consolidated_cls(name: str) -> type:
     # Look the tensorclass up among the defined ones, as load_memmap does,
     # rather than import a module that the file names.
     for cls in _td_base._ACCEPTED_CLASSES:
-        if str(cls) == name and _is_tensorclass(cls):
+        if str(cls) == name and (_is_tensorclass(cls) or _td_base._is_packed(cls)):
             return cls
     saved_name = name.removeprefix("<class '").removesuffix("'>")
     raise RuntimeError(
@@ -41,12 +43,61 @@ def _consolidated_cls(name: str) -> type:
     )
 
 
+def _consolidated_storage_device(metadata: dict) -> str | None:
+    """Returns the one device that a consolidated ``metadata`` records for the members of a lazy stack, or ``None``."""
+    device = None
+    for key, value in metadata.items():
+        if key in ("cls_metadata", "non_tensors", "leaves") or not isinstance(
+            value, dict
+        ):
+            continue
+        cls_metadata = value["cls_metadata"]
+        if "device" in cls_metadata:
+            member = cls_metadata["device"]
+        else:
+            member = _consolidated_storage_device(value)
+        if member is None or (device is not None and member != device):
+            return None
+        device = member
+    return device
+
+
 def _rebuild_tensordict_files_consolidated(
     metadata,
     storage,
+    from_file=False,
 ):
+    # The leaves are views of the storage, which consolidate() and to(device)
+    # put on the device recorded for the tensordict (for a lazy stack, for its
+    # members). A storage on another device, from torch.load(map_location=...)
+    # or a receive into another device, holds the leaves there: each recorded
+    # device equal to that one becomes the storage's. Other devices, such as
+    # that of a non-tensor entry of a tensordict with no device, stay.
+    remap = {}
+    cls_metadata = metadata["cls_metadata"]
+    if "device" in cls_metadata:
+        old_device = cls_metadata["device"]
+    else:
+        # a lazy stack records no device: its members do
+        old_device = _consolidated_storage_device(metadata)
+    if old_device is not None:
+        storage_device_str = str(storage.device)
+        if old_device != storage_device_str:
+            storage_device = storage.device
+            parsed = torch.device(old_device)
+            # A CPU storage reports no index: an index counts only on both sides
+            if parsed.type != storage_device.type or (
+                parsed.index is not None
+                and storage_device.index is not None
+                and parsed.index != storage_device.index
+            ):
+                remap[old_device] = storage_device_str
+
     def from_metadata(metadata=metadata, prefix=None, parent=None):
         consolidated = {"storage": storage, "metadata": metadata}
+        if from_file:
+            # from_consolidated: the storage maps the file (see _reduce_td)
+            consolidated["from_file"] = True
         if parent is not None:
             # A write to this sub-tensordict makes the parent's state stale too
             consolidated["parent"] = parent
@@ -56,8 +107,14 @@ def _rebuild_tensordict_files_consolidated(
         cls = metadata.pop("cls")
         cls_metadata = dict(metadata.pop("cls_metadata"))
         is_locked = cls_metadata.pop("is_locked", False)
-        # size can be there to tell what the size of the file is
-        _ = metadata.pop("size", None)
+        if remap:
+            if "device" in cls_metadata:
+                device = cls_metadata["device"]
+                cls_metadata["device"] = remap.get(device, device)
+            non_tensor = {
+                key: (data, batch_size, remap.get(device, device))
+                for (key, (data, batch_size, device)) in non_tensor.items()
+            }
 
         d = {
             key: NonTensorData(
@@ -149,7 +206,7 @@ def _make_td(cls, state):
     return td
 
 
-def _reduce_td(data: TensorDict):
+def _reduce_td(data: TensorDict, shared: bool = False):
     consolidated = getattr(data, "_consolidated", None)
     if consolidated and consolidated.get("stale", False):
         # memmap_() or a non-tensor write made the consolidated state stale:
@@ -157,6 +214,18 @@ def _reduce_td(data: TensorDict):
         consolidated = data.consolidate(metadata=True)._consolidated
     if consolidated and consolidated["metadata"] is not None:
         storage = consolidated["storage"]
+        if (
+            shared
+            and consolidated.get("from_file")
+            and get_sharing_strategy() == "file_descriptor"
+            and get_spawning_popen() is None
+            and storage.untyped_storage()._share_fd_cpu_()[0] < 0
+        ):
+            # #3950: torch cannot send a storage mapped with torch.from_file
+            # by its descriptor, which is -1: send a copy, which torch shares
+            # as an in-memory one. Not for the arguments of a spawned process,
+            # which the copy would not outlive.
+            storage = storage.clone()
         storge_metadata = consolidated["metadata"]
         return (
             _rebuild_tensordict_files_consolidated,
@@ -172,11 +241,16 @@ def _reduce_td(data: TensorDict):
     )
 
 
-reduction.register(TensorDict, _reduce_td)
+def _reduce_td_shared(data: TensorDict):
+    # The reduction of multiprocessing queues, pipes and ForkingPickler
+    return _reduce_td(data, shared=True)
+
+
+reduction.register(TensorDict, _reduce_td_shared)
 
 copyreg.pickle(TensorDict, _reduce_td)
 
-reduction.register(LazyStackedTensorDict, _reduce_td)
+reduction.register(LazyStackedTensorDict, _reduce_td_shared)
 
 copyreg.pickle(LazyStackedTensorDict, _reduce_td)
 

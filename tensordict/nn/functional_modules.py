@@ -10,76 +10,18 @@ from typing import Any, Callable
 
 import torch
 import torch.utils._pytree
-from tensordict._deprecation import deprecated, warn_deprecated_env_var
+from tensordict._archive import _td_method
 from tensordict._lazy import LazyStackedTensorDict
 from tensordict._pytree import PYTREE_REGISTERED_LAZY_TDS, PYTREE_REGISTERED_TDS
 from tensordict.base import is_tensor_collection
 from tensordict.utils import _is_unbatched, _strtobool
 from torch import nn
 from torch.compiler import is_compiling
-from torch.nn.modules.module import _global_parameter_registration_hooks
 from torch.utils._pytree import SUPPORTED_NODES
 
 __all__ = []
 
 __base__setattr__ = nn.Module.__setattr__
-
-
-def _register_params(self, name, param):
-    """A simplified version of register_param where checks are skipped."""
-    for hook in _global_parameter_registration_hooks.values():
-        output = hook(self, name, param)
-        if output is not None:
-            param = output
-    self._parameters[name] = param
-
-
-@deprecated("tensordict.nn.functional_modules.set_tensor()", removal="0.17")
-def set_tensor(module: "torch.nn.Module", name: str, tensor: torch.Tensor) -> None:
-    """Sets ``tensor`` as the attribute ``name`` of ``module``: a parameter, a buffer, or a plain attribute.
-
-    .. deprecated:: 0.15
-        This function will be removed in TensorDict 0.17. It has no replacement.
-    """
-    if name in module._parameters:
-        del module._parameters[name]  # type: ignore[assignment]
-    was_buffer = name in module._buffers
-    if was_buffer:
-        del module._buffers[name]
-    if isinstance(tensor, nn.Parameter):
-        module.__dict__.pop(name, None)
-        # module.register_parameter(name, tensor)
-        _register_params(module, name, tensor)
-    elif was_buffer and isinstance(tensor, Tensor):
-        module._buffers[name] = tensor
-    else:
-        module.__dict__[name] = tensor
-
-
-@deprecated("tensordict.nn.functional_modules.set_tensor_dict()", removal="0.17")
-def set_tensor_dict(module_dict, module, name: str, tensor: torch.Tensor) -> None:
-    """Sets ``tensor`` as the attribute ``name`` of a module, given the ``__dict__`` of the module.
-
-    .. deprecated:: 0.15
-        This function will be removed in TensorDict 0.17. It has no replacement.
-    """
-    if name in module_dict["_parameters"]:
-        del module_dict["_parameters"][name]  # type: ignore[assignment]
-    was_buffer = name in module_dict["_buffers"]
-    if was_buffer:
-        del module_dict["_buffers"][name]
-    if isinstance(tensor, nn.Parameter):
-        module_dict.pop(name, None)
-        # module.register_parameter(name, tensor)
-        for hook in _global_parameter_registration_hooks.values():
-            output = hook(module, name, tensor)
-            if output is not None:
-                tensor = output
-        module_dict["_parameters"][name] = tensor
-    elif was_buffer and isinstance(tensor, Tensor):
-        module_dict["_buffers"][name] = tensor
-    else:
-        module_dict[name] = tensor
 
 
 import torch._functorch.vmap as vmap_src  # @manual=fbcode//caffe2:torch
@@ -130,13 +72,15 @@ if not _strtobool(os.getenv("PYTORCH_TENSORDICT_IMPORT_VMAP", "False")):
     def _vmap_size(arg: Any, dim: int) -> int:
         if _is_unbatched(arg):
             return arg.batch_size[dim]
-        return arg.size(dim)
+        return _td_method(arg, "size")(dim)
 
     def _validate_tensordict_vmap_batch_size(
-        flat_in_dims: list[int | None], flat_args: list[Any]
+        flat_in_dims: list[int | None],
+        flat_args: list[Any],
+        size: Callable[[Any, int], int] = _vmap_size,
     ) -> int:
         batch_sizes = [
-            _vmap_size(arg, in_dim)
+            size(arg, in_dim)
             for in_dim, arg in zip(flat_in_dims, flat_args)
             if in_dim is not None
         ]
@@ -203,7 +147,11 @@ please use None as the respective in_dim"""
                 # but tensors have dims). This occurs when tree_unflatten
                 # creates a TD from transformed tensors (e.g. jacrev basis).
                 # Infer batch_size from contained tensor shapes.
-                td_shapes = [v.shape for v in arg.values() if isinstance(v, Tensor)]
+                td_shapes = [
+                    v.shape
+                    for v in _td_method(arg, "values")()
+                    if isinstance(v, Tensor)
+                ]
                 needed_dims = (in_dim + 1) if in_dim >= 0 else (-in_dim)
                 if td_shapes:
                     td_min_dims = min(len(s) for s in td_shapes)
@@ -239,6 +187,18 @@ of dimensionality {_vmap_dim(arg)} so expected in_dim to satisfy
         )
 
     vmap_src._process_batched_inputs = _process_batched_inputs
+
+    def _validate_chunk_batch_size(
+        flat_in_dims: list[int | None], flat_args: list[Any]
+    ) -> int:
+        # torch calls this for each chunk, with chunk_size. As torch does, it asks
+        # for the size of the data: tensor_split splits the data of an
+        # UnbatchedTensor, but not its batch size, which _vmap_size reads.
+        return _validate_tensordict_vmap_batch_size(
+            flat_in_dims, flat_args, lambda arg, dim: _td_method(arg, "size")(dim)
+        )
+
+    vmap_src._validate_and_get_batch_size = _validate_chunk_batch_size  # ty: ignore[invalid-assignment]  # as the others here
 
     def _create_batched_inputs(
         flat_in_dims: list[int], flat_args: list[Any], vmap_level: int, args_spec
@@ -277,7 +237,7 @@ of dimensionality {_vmap_dim(arg)} so expected in_dim to satisfy
         # would stack every leaf
         if type(td) is LazyStackedTensorDict:
             return any(_batched_at(member, vmap_level) for member in td.tensordicts)
-        for value in td.values():
+        for value in _td_method(td, "values")():
             if isinstance(value, Tensor):
                 if torch._C._functorch.maybe_get_level(value) >= vmap_level:
                     return True
@@ -368,15 +328,3 @@ of dimensionality {_vmap_dim(arg)} so expected in_dim to satisfy
         return tree_unflatten(flat_outputs, output_spec)
 
     vmap_src._unwrap_batched = _unwrap_batched
-
-
-if _strtobool(os.environ.get("EXCLUDE_TD_FROM_PYTREE", "0")):
-    # Removing tensordicts from the pytree registry breaks torch.export,
-    # torch.func and tree_map on them (pytorch/tensordict#2076), and
-    # CudaGraphModule no longer needs it (pytorch/tensordict#2312).
-    warn_deprecated_env_var(
-        "EXCLUDE_TD_FROM_PYTREE",
-        os.environ["EXCLUDE_TD_FROM_PYTREE"],
-        removal="0.17",
-    )
-    _exclude_td_from_pytree().set()

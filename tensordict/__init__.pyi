@@ -13,6 +13,7 @@ from tensordict._arrow import from_arrow, to_arrow
 from tensordict._base.shape import PackLayout
 from tensordict._lazy import LazyStackedTensorDict
 from tensordict._nestedkey import NestedKey
+from tensordict._packed import Packed
 from tensordict._safetensors import from_safetensors, to_safetensors
 from tensordict._td import (
     append_memmap,
@@ -48,8 +49,6 @@ from tensordict.base import (
     from_struct_array,
     from_tuple,
     from_zarr,
-    get_defaults_to_none,
-    set_get_defaults_to_none,
     TensorDictBase,
 )
 from tensordict.functional import (
@@ -122,6 +121,7 @@ __all__ = [
     "TensorDictStore",
     "LazyStackedTensorDictStore",
     "NestedKey",
+    "Packed",
     "PackLayout",
     # Constants
     "KEY_SEPARATOR",
@@ -191,8 +191,6 @@ __all__ = [
     # Configuration
     "default_is_leaf",
     "is_leaf_nontensor",
-    "get_defaults_to_none",
-    "set_get_defaults_to_none",
     "capture_non_tensor_stack",
     "set_capture_non_tensor_stack",
     "lazy_legacy",

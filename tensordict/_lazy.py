@@ -7,18 +7,18 @@ from __future__ import annotations
 
 import bisect
 import functools
+import json
 import math
 import numbers
 import operator
 import os
 import re
-import textwrap
 import warnings
 import weakref
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
-from copy import copy, deepcopy
-from itertools import islice
+from copy import copy
+from itertools import chain, islice, repeat, zip_longest
 from pathlib import Path
 from textwrap import indent
 from typing import (
@@ -31,14 +31,15 @@ from typing import (
     NamedTuple,
     overload,
     Sequence,
-    Tuple,
     Type,
     TYPE_CHECKING,
 )
 
 import numpy as np
+import tensordict.base as _td_base
 import torch
-from tensordict._deprecation import deprecated, warn_deprecated
+from tensordict._archive import _td_method
+from tensordict._base.serialization import _SavedView
 from tensordict._indexing import (
     _advanced_ndim,
     _BOOL,
@@ -54,7 +55,13 @@ from tensordict._indexing import (
     _SLICE,
     _slices_ragged_dim,
 )
-from tensordict._td import _SubTensorDict, _TensorDictKeysView, TensorDict
+from tensordict._td import (
+    _nested_copies,
+    _NO_PACKED_MEMBERS,
+    _SubTensorDict,
+    _TensorDictKeysView,
+    TensorDict,
+)
 from tensordict._td_memmap import (
     _format_metadata,
     _LOAD_COMPLETED_SAVE,
@@ -65,51 +72,56 @@ from tensordict._unbatched import _unbatched_with_batch_size
 from tensordict.base import (
     _copy_leaves,
     _default_is_leaf,
-    _empty_misfit,
     _has_lazy_stack,
+    _has_packed,
     _is_leaf_nontensor,
     _is_leaf_written,
+    _is_nested_td,
+    _is_packed,
     _is_tensor_collection,
     _keep,
     _KeyThroughLeafError,
+    _load_metadata,
     _NESTED_TENSORS_AS_LISTS,
     _NESTED_TENSORS_AS_LISTS_NONTENSOR,
     _NestedReadsCopies,
     _on_copies,
-    _READ_ONLY_CALL,
+    _packed_above,
+    _raise_if_read_only,
+    _raise_read_only,
+    _reads_copies_under,
     _register_tensor_class,
     _rename_entries,
+    _SCALAR_OR_LIST_TYPES,
     _SELF_NESTING_ERROR,
-    _SET_AT_CAST_TYPES,
     _set_at_each_key,
-    _SET_MEMBERS_CALL,
-    _SetMissingEntryError,
+    _set_lazy_stack_type,
+    _StackedOther,
     _unwrap,
-    _UPDATE_MEMBERS_CALL,
-    _warn_names_length,
-    _warn_read_only,
-    _warn_set_at_cast,
-    _warn_stack_dim_name_taken,
+    _UPDATE_ROOT,
     _write_back_members,
+    _Written,
     CompatibleType,
     is_tensor_collection,
     NO_DEFAULT,
     T,
     TensorDictBase,
 )
-from tensordict.memmap import MemoryMappedTensor
+from tensordict.memmap import _is_view, MemoryMappedTensor
 from tensordict.persistent import PersistentTensorDict
 from tensordict.utils import (
     _add_batch_dim,
-    _as_context_manager,
+    _assume_constant_result,
     _cache_while_locked,
-    _canonicalize_tensor,
-    _cast_scalar,
     _check_is_flatten,
     _check_is_unflatten,
     _convert_list_to_stack,
+    _dim_out_of_range,
+    _disable_compile,
+    _encode_key_for_filesystem,
     _erase_cache_first,
     _GENERIC_NESTED_ERR,
+    _has_minus_one,
     _infer_size_impl,
     _is_non_tensor,
     _is_tensorclass,
@@ -117,19 +129,15 @@ from tensordict.utils import (
     _KEY_ERROR,
     _lock_blocked,
     _maybe_correct_neg_dim,
-    _parse_to,
     _pass_through,
-    _positional_non_blocking,
     _recursive_unbind_list,
     _remove_batch_dim,
     _REPR_OPTIONS,
     _shape,
+    _SKIP_TENSORCLASS_POST_INIT,
     _td_fields,
     _unravel_key_to_tuple,
     _user_stacklevel,
-    _warn_dim_past_batch_dims,
-    _warn_lazy_shape_args,
-    _warn_nested_key_in_flat_keys,
     _zip_strict,
     DeviceType,
     expand_right,
@@ -137,11 +145,10 @@ from tensordict.utils import (
     IndexType,
     is_non_tensor,
     is_tensorclass,
-    list_to_stack,
     NestedKey,
 )
 from torch import Tensor
-from torch.compiler import assume_constant_result, is_compiling, is_dynamo_compiling
+from torch.compiler import is_compiling, is_dynamo_compiling
 from torch.nn.utils.rnn import pad_sequence
 
 if TYPE_CHECKING:
@@ -194,7 +201,9 @@ class _LazyStackedTensorDictKeysView(_TensorDictKeysView):
                 return data_type
             return self.tensordict.entry_class(key)
         except RuntimeError as err:
-            if not str(err).startswith(_STACK_ERROR):
+            # a stack in the first member does not read its Packed entries
+            packed = str(err) == _NO_PACKED_MEMBERS
+            if not packed and not str(err).startswith(_STACK_ERROR):
                 raise
             # Both read the class with get(), which cannot stack the leaves of
             # a lazy stack on the path of the key when their shapes differ.
@@ -209,7 +218,7 @@ class _LazyStackedTensorDictKeysView(_TensorDictKeysView):
                     # the key goes through a leaf
                     raise
                 td = td._get_str(subkey, None)
-            if td is None or _is_tensor_collection(type(td)):
+            if td is None or not packed and _is_tensor_collection(type(td)):
                 # not a leaf
                 raise
             return type(td)
@@ -233,28 +242,41 @@ class _LazyStackedTensorDictKeysView(_TensorDictKeysView):
                 # class of the full key
                 for tensordict in self.tensordict.tensordicts:
                     sub = tensordict
-                    for key in item[:-1]:
-                        sub = sub._get_str(key, None)
+                    for i, key in enumerate(item[:-1]):
+                        try:
+                            sub = sub._get_str(key, None)
+                        except NotImplementedError:
+                            # a stack does not read the Packed entries of its
+                            # members, but lists their keys
+                            if item[i:] not in sub.keys(True, True, self.is_leaf):
+                                return False
+                            break
                         if not _is_tensor_collection(type(sub)) or is_non_tensor(sub):
                             return False
-                    if item[-1] not in sub.keys():
-                        return False
+                    else:
+                        if item[-1] not in sub.keys():
+                            return False
                 return self.is_leaf(self._entry_class(item))
             has_first_key = True
         else:
             has_first_key = False
         if not has_first_key or len(item) == 1:
             return has_first_key
+        # keys(include_nested=False) has no nested key, as in TensorDict
+        if not self.include_nested:
+            return False
         # otherwise take the long way
         for tensordict in self.tensordict.tensordicts:
-            sub = tensordict._get_str(item[0], None)
+            try:
+                sub, subitem = tensordict._get_str(item[0], None), item[1:]
+            except NotImplementedError:
+                # a member that is a stack: see above
+                sub, subitem = tensordict, item
             # As in TensorDict, a nested key that goes through a tensor is absent
             if not _is_tensor_collection(type(sub)):
                 return False
-            if item[1:] not in sub.keys(self.include_nested, self.leaves_only):
+            if subitem not in sub.keys(self.include_nested, self.leaves_only):
                 return False
-        if not self.include_nested:
-            _warn_nested_key_in_flat_keys(item, self.tensordict)
         return True
 
     def __repr__(self):
@@ -370,6 +392,9 @@ class _LazyStackedTensorDictKeysView(_TensorDictKeysView):
                 yield from self._iter_members(root, chain + (values,), values, full_key)
                 if not leaves_only or is_leaf(LazyStackedTensorDict):
                     yield key if prefix is None else full_key
+            elif _is_packed(type(td0)):
+                # the stack does not read it: the first member gives the keys
+                yield from self._iter_entry(key, td0, prefix)
             else:
                 value = _stack_chain(root, chain)._get_str(key, NO_DEFAULT)
                 yield from self._iter_entry(key, value, prefix)
@@ -396,7 +421,7 @@ class _LazyStackedTensorDictKeysView(_TensorDictKeysView):
             yield key if prefix is None else full_key
 
 
-@assume_constant_result
+@_assume_constant_result
 def _promote_dtypes(dtypes: tuple[torch.dtype, ...]) -> torch.dtype | None:
     # torch.compile takes the result as a constant and does not trace the try
     try:
@@ -587,24 +612,9 @@ def _raise_if_missing(name, source, dest) -> None:
 
 
 def _update_members(pairs, kwargs: dict) -> None:
-    """Updates each member ``dest`` of a lazy stack with its ``source``, for each ``(dest, source)`` of ``pairs``.
-
-    The members warn once in all that update writes an entry whole (#3360).
-    """
-    if kwargs["keys_to_update"] is None or is_dynamo_compiling():
-        for dest, source in pairs:
-            dest.update(source, **kwargs)
-        return
-    # a nested stack keeps the state of the outer one
-    warned = getattr(_UPDATE_MEMBERS_CALL, "warned", None)
-    if warned is None:
-        _UPDATE_MEMBERS_CALL.warned = False
-    try:
-        for dest, source in pairs:
-            dest.update(source, **kwargs)
-    finally:
-        if warned is None:
-            _UPDATE_MEMBERS_CALL.warned = None
+    """Updates each member ``dest`` of a lazy stack with its ``source``, for each ``(dest, source)`` of ``pairs``."""
+    for dest, source in pairs:
+        dest.update(source, **kwargs)
 
 
 def _raise_if_update_fails(
@@ -744,7 +754,14 @@ def _entry_shapes(td: TensorCollection) -> dict[tuple[str, ...], torch.Size | No
             if all(key in other for other in others)
         }
     shapes = {}
-    for key, value in td.items():
+    metadata = getattr(td, "_get_metadata", None)
+    for key in td.keys():
+        if metadata is not None and "array" in (meta := metadata(key)):
+            if meta["array"]:
+                # an array of a file, which is not read
+                shapes[(key,)] = meta["shape"]
+                continue
+        value = td._get_str(key, NO_DEFAULT)
         if _is_tensor_collection(type(value)) and not _is_non_tensor(type(value)):
             for subkey, shape in _entry_shapes(value).items():
                 shapes[(key, *subkey)] = shape
@@ -808,26 +825,37 @@ def _stack_block(items: list, shape: torch.Size, dim: int, names: list):
     return LazyStackedTensorDict.lazy_stack(items, dim, stack_dim_name=names[0])
 
 
-def _collect_memory(data, memory: set) -> None:
+def _collect_memory(data, memory: set, exporting: bool = False) -> None:
     """Add to ``memory`` the memory that the tensor collection ``data`` reads and writes.
 
     That is the storage of each strided tensor, read through the members of
     lazy stacks, and the object itself for anything else (non-tensor data,
     other layouts and backends). Empty storages are left out.
+
+    The fake tensors that ``torch.export`` traces have no address, but the views
+    of one tensor share its storage object: ``exporting`` adds that object.
     """
     if isinstance(data, TensorDict):
         for value in data._tensordict.values():
             if isinstance(value, Tensor) and value.layout is torch.strided:
-                ptr = value.untyped_storage().data_ptr()
+                if exporting:
+                    # torch.vmap and torch.func wrap the tensor that has it
+                    while torch._C._functorch.is_functorch_wrapped_tensor(value):
+                        value = torch._C._functorch.get_unwrapped(value)
+                    ptr = value.untyped_storage()._cdata
+                else:
+                    ptr = value.untyped_storage().data_ptr()
                 if ptr:
                     memory.add(ptr)
             else:
-                _collect_memory(value, memory)
+                _collect_memory(value, memory, exporting)
     elif isinstance(data, LazyStackedTensorDict):
         for td in data.tensordicts:
-            _collect_memory(td, memory)
+            _collect_memory(td, memory, exporting)
     elif is_tensorclass(data) and not is_non_tensor(data):
-        _collect_memory(data._tensordict, memory)
+        _collect_memory(data._tensordict, memory, exporting)
+    elif _is_packed(type(data)):
+        _collect_memory(data.rows, memory, exporting)
     else:
         memory.add(id(data))
 
@@ -863,51 +891,170 @@ def _is_plain_leaf(tensor) -> bool:
     return True
 
 
-def _broadcasts(shape: torch.Size, other_shape: torch.Size) -> bool:
-    try:
-        torch.broadcast_shapes(shape, other_shape)
-    except RuntimeError:
+def _where_splits(td: TensorDictBase, shape: tuple) -> bool:
+    """Whether lazy where with a tensor ``other`` of ``shape`` gives the dense result by splitting ``other`` along the stack dims, as 0.16 did.
+
+    That holds when ``other`` starts with the batch shape up to each stack dim,
+    each leaf has the dims of ``other``, and ``other`` widens no batch dim of a
+    member or of its sub-tensordicts. It is the fast path: the per-leaf
+    broadcasting of ``_StackedOther`` gives the same result. ``shape`` is a
+    tuple, which slices faster than a ``torch.Size``.
+    """
+    if type(td) is TensorDict:
+        batch_size = td._batch_size
+        values = td._tensordict.values()
+    elif isinstance(td, LazyStackedTensorDict):
+        stack_dim = td.stack_dim
+        if shape[: stack_dim + 1] != td._batch_size[: stack_dim + 1]:
+            return False
+        shape = shape[:stack_dim] + shape[stack_dim + 1 :]
+        for member in td.tensordicts:
+            if not _where_splits(member, shape):
+                return False
+        return True
+    elif is_non_tensor(td):
         return False
+    elif (inner := _unwrap_params(td)) is not td:
+        # a tensorclass, TypedTensorDict or TensorDictParams runs where on the
+        # tensordict that it wraps
+        return _where_splits(inner, shape)
+    else:
+        batch_size = td.batch_size
+        values = td.values()
+    if shape[: len(batch_size)] != batch_size and any(
+        size != batch and size != 1 for size, batch in zip(shape, batch_size)
+    ):
+        return False
+    if type(td) is TensorDict:
+        types = set(map(type, values))
+        if {Tensor}.issuperset(types) or all(
+            issubclass(cls, Tensor) and not getattr(cls, "_pass_through", False)
+            for cls in types
+        ):
+            # a member of tensors only (an UnbatchedTensor has no batch dims to
+            # split), checked without a Python loop per leaf
+            return {len(shape)}.issuperset(map(Tensor.dim, values))
+    for value in values:
+        if isinstance(value, Tensor):
+            # an UnbatchedTensor has no batch dims to split
+            if value.ndim != len(shape) or _is_unbatched(value):
+                return False
+        elif is_non_tensor(value):
+            # 0.16 split `other` past non-tensor data too
+            continue
+        elif (
+            not _is_tensor_collection(type(value))
+            # the where of a dense tensordict gives a lazy stack below it all
+            # of `other`, unsplit
+            or isinstance(_unwrap_params(value), LazyStackedTensorDict)
+            or not _where_splits(value, shape)
+        ):
+            return False
     return True
 
 
-def _where_split_differs(td: TensorDictBase, ndim: int) -> bool:
-    """Whether lazy where with a tensor ``other`` of ``ndim`` dims differs from TensorDict.where.
+def _where_keeps_batch(leaf: tuple, shape: tuple, batch_dims: int) -> bool:
+    """Whether torch.where of a leaf of shape ``leaf`` and a tensor of ``shape`` gives a shape that starts with the first ``batch_dims`` dims of ``leaf``.
 
-    The lazy stack splits ``other`` along the stack dim. The pieces line up
-    with the leaves as in TensorDict.where, which aligns ``other`` with each
-    leaf from the right, only for the leaves with ``ndim`` dims.
+    In Python: under torch.compile, torch.broadcast_shapes adds an op.
     """
+    ndim = max(len(leaf), len(shape))
+    result = []
+    for size, other in zip(
+        (1,) * (ndim - len(leaf)) + tuple(leaf),
+        (1,) * (ndim - len(shape)) + tuple(shape),
+    ):
+        if size != other and size != 1 and other != 1:
+            return False
+        result.append(size if other == 1 else other)
+    return tuple(result[:batch_dims]) == tuple(leaf[:batch_dims])
+
+
+def _where_whole_fits(td: TensorDictBase, shape: tuple, member: bool = True) -> bool:
+    """Whether ``td``, a member of a lazy stack, keeps its batch shape when its where gets all of a tensor ``other`` of ``shape``.
+
+    0.16 gave each member all of ``other``, without a warning, where ``other``
+    did not start with the batch shape up to the stack dim. Its result stays
+    where it is well-formed. A lazy stack member runs its own where on
+    ``other``, and a sparse leaf raises the error of torch.where, as in 0.16.
+    """
+    td = _unwrap_params(td)
+    if is_non_tensor(td):
+        return True
     if isinstance(td, LazyStackedTensorDict):
-        # This runs on every lazy where with a tensor `other`. The leaves of a
-        # member have one dim less than those of the stack.
-        dims = {ndim - 1}
-        for member in td.tensordicts:
-            if type(member) is TensorDict:
-                try:
-                    # a member of tensors only, checked without a Python loop
-                    if not dims.issuperset(
-                        map(Tensor.dim, member._tensordict.values())
-                    ):
-                        return True
-                    continue
-                except TypeError:
-                    # a sub-tensordict or non-tensor data
-                    pass
-            if _where_split_differs(member, ndim - 1):
-                return True
-        return False
+        stack_dim = td.stack_dim
+        if member and shape[:stack_dim] == td._batch_size[:stack_dim]:
+            # its own where splits `other`, as 0.16 did where that gives the
+            # dense result
+            return _where_splits(td, shape)
+        # its own where gives each member all of `other`, and so does the
+        # where of a dense tensordict above it
+        return _where_whole_fits_all(td.tensordicts, shape, member)
+    batch_dims = td.batch_dims
+    if type(td) is TensorDict:
+        values = td._tensordict.values()
+        types = set(map(type, values))
+        if {Tensor}.issuperset(types) or all(
+            issubclass(cls, Tensor) and not getattr(cls, "_pass_through", False)
+            for cls in types
+        ):
+            # a member of tensors, checked by their numbers of dims without a
+            # Python loop per leaf. A size of `other` that meets a batch dim
+            # must be 1 or that size. A misfit of the other dims raises, as in
+            # the dense result
+            batch_size = tuple(td._batch_size)
+            for ndim in set(map(Tensor.dim, values)):
+                start = ndim - len(shape)
+                if start < 0:
+                    return all(
+                        _where_keeps_batch(leaf, shape, batch_dims)
+                        for leaf in set(map(Tensor.size, values))
+                    )
+                if any(
+                    size != 1 and size != batch
+                    for size, batch in zip(shape, batch_size[start:])
+                ):
+                    return False
+            return True
     for value in td.values():
         if isinstance(value, Tensor):
-            if value.ndim != ndim:
+            if value.layout is not torch.strided:
                 return True
-        elif (
-            _is_tensor_collection(type(value))
-            and not is_non_tensor(value)
-            and _where_split_differs(value, ndim)
+            if _is_unbatched(value) or not _where_keeps_batch(
+                value.shape, shape, batch_dims
+            ):
+                return False
+        elif _is_tensor_collection(type(value)) and not _where_whole_fits(
+            value, shape, member=False
         ):
-            return True
-    return False
+            return False
+    return True
+
+
+def _where_whole_fits_all(tds: list, shape: tuple, member: bool = True) -> bool:
+    """Whether :func:`_where_whole_fits` holds for every member in ``tds``.
+
+    Members that are TensorDicts of tensors of the same batch size share one
+    check of the numbers of dims of all their leaves, where no leaf has fewer
+    dims than ``other``: it is exact there, as each dim is checked alone.
+    """
+    if set(map(type, tds)) == {TensorDict} and len({td._batch_size for td in tds}) == 1:
+        # without a Python loop per leaf
+        values = [*chain.from_iterable(td._tensordict.values() for td in tds)]
+        types = set(map(type, values))
+        if {Tensor}.issuperset(types) or all(
+            issubclass(cls, Tensor) and not getattr(cls, "_pass_through", False)
+            for cls in types
+        ):
+            ndims = set(map(Tensor.dim, values))
+            if min(ndims, default=len(shape)) >= len(shape):
+                batch_size = tds[0]._batch_size
+                for ndim in ndims:
+                    for size, batch in zip(shape, batch_size[ndim - len(shape) :]):
+                        if size != 1 and size != batch:
+                            return False
+                return True
+    return all(_where_whole_fits(td, shape, member) for td in tds)
 
 
 def _where_pad_missing(result: TensorDictBase, other: TensorDictBase, pad) -> None:
@@ -975,8 +1122,11 @@ def _where_selects_whole(td: LazyStackedTensorDict, condition: Tensor) -> bool:
     member whose condition has one element: there it pads the member with the
     entries of ``other`` that it lacks.
     """
+    # split the condition as LazyStackedTensorDict._where does
     if condition.ndim < td.ndim:
         condition = expand_right(condition, td.batch_size)
+    if condition.size(td.stack_dim) == 1 != len(td.tensordicts):
+        condition = condition.expand(*td.batch_size, *condition.shape[td.ndim :])
     for member, cond in zip(td.tensordicts, condition.unbind(td.stack_dim)):
         if cond.numel() <= 1 or (
             isinstance(member, LazyStackedTensorDict)
@@ -1042,8 +1192,63 @@ def _is_plain_tensor(tensor) -> bool:
     )
 
 
-def _reorders_members(sources, dests) -> bool:
-    """Whether a source of ``sources`` is a member of ``dests`` at another position."""
+def _holds_read_only_file(td: TensorDictBase, keys: list | None) -> bool:
+    """Whether ``td`` is or holds a tensordict stored in a file opened read-only, such as an h5 file, that ``td.update_(..., keys_to_update=keys)`` can write.
+
+    With ``keys``, only the entries that ``_reads_copies_under`` reads are
+    read where ``td`` reads no copies itself. No data of a file is read.
+    """
+    if type(td) is not TensorDict:
+        td = _unwrap(td)
+        if td._reads_return_copies:
+            return td._storage_is_read_only()
+    elif keys is not None:
+        # the walk of _reads_copies_under, for the common case at less cost
+        for key in keys:
+            node = td
+            for part in key:
+                node = node._tensordict.get(part)
+                if type(node) is not TensorDict:
+                    break
+            if type(node) is not Tensor:
+                break
+        else:
+            # each key leads through exact TensorDicts to a tensor
+            return False
+    if keys is not None and not _reads_copies_under(td, keys):
+        return False
+    if isinstance(td, LazyStackedTensorDict):
+        return any(_holds_read_only_file(member, None) for member in td.tensordicts)
+    return any(
+        _holds_read_only_file(value, None)
+        for value in td.values()
+        if _is_tensor_collection(type(value)) and not _is_non_tensor(type(value))
+    )
+
+
+def _reorders_members(sources, dests, *, traced_by_is: bool = False) -> bool:
+    """Whether a source of ``sources`` is a member of ``dests`` at another position.
+
+    With ``traced_by_is``, code that Dynamo compiles compares each pair with
+    ``is``: id() would guard on the identity of each member, and compile again
+    for each new stack, while Dynamo guards only the aliases that ``is``
+    finds. Its trace grows with the square of the number of members. There,
+    the answer is only whether a member that is written from another one is
+    read at another position: a source that repeats members without that,
+    such as ``td[[0, 0, 2]]``, is written as it comes.
+    """
+    if traced_by_is and is_dynamo_compiling():
+        # Any other position counts, before or after: update_ does not write
+        # the members in their order, as those on the update_ route come first
+        # and the finishes of #4198 last. Loops, not generators: Dynamo traces
+        # them about twice as fast. A source that is dest sits at another
+        # position, as the source at the position of dest is not dest.
+        for source, dest in zip(sources, dests):
+            if source is not dest:
+                for other in sources:
+                    if other is dest:
+                        return True
+        return False
     if len(sources) == len(dests) and all(map(operator.is_, sources, dests)):
         return False
     members = set(map(id, dests))
@@ -1053,6 +1258,340 @@ def _reorders_members(sources, dests) -> bool:
         source is not dest and id(source) in members
         for source, dest in zip(sources, dests)
     )
+
+
+def _reads_no_written_row(writes, own_keys: bool) -> bool:
+    """Whether one entry of each row shows that no source is a dest of an earlier one of the ``(source, dest)`` writes.
+
+    Dynamo traces each step of a loop: there is one per row here, and one per
+    pair of rows in :func:`_overwrites_rows`. It cannot hash a tensordict, and
+    compiles again if anything that was read changes, such as an ``id()`` or
+    the order of keys. So this reads only what the writes read as well.
+    """
+    if not writes:
+        return True
+    sources, dests = zip(*writes)
+    if {*map(type, [*sources, *dests])} != {TensorDict}:
+        return False
+    keyed, others = (dests, sources) if own_keys else (sources, dests)
+    other = others[0]._tensordict
+    # not next() of a generator: on torch 2.11, that reads the first entry of other
+    for key, value in keyed[0]._tensordict.items():
+        if key in other and type(value) is Tensor:
+            break
+    else:
+        return False
+    tensors = []
+    for rows in (keyed, others):
+        tensors.append([td._tensordict.get(key) for td in rows])
+        if {*map(type, tensors[-1])} != {Tensor}:
+            return False
+    dest_tensors, source_tensors = tensors if own_keys else tensors[::-1]
+    written = set()
+    for source, dest in zip(source_tensors, dest_tensors):
+        if source in written:
+            return False
+        written.add(dest)
+    return True
+
+
+def _adds_entry(dest, source) -> bool:
+    """Whether writing ``source`` to ``dest`` adds an entry, which shares its tensor with that of ``source``."""
+    dest, source = _unwrap(dest), _unwrap(source)
+    if type(source) is LazyStackedTensorDict is type(dest):
+        # not items(), which stacks the entries of the rows. A member written
+        # to itself adds nothing: reading it would compile again for its keys
+        return any(
+            _adds_entry(d, s)
+            for d, s in zip(dest.tensordicts, source.tensordicts)
+            if s is not d
+        )
+    if type(source) is not TensorDict or type(dest) is not TensorDict:
+        if _is_packed(type(source)) and _is_packed(type(dest)):
+            # the rows of a Packed entry can lack a field
+            return _adds_entry(dest.rows, source.rows)
+        return False
+    for key, value in source._tensordict.items():
+        old = dest._tensordict.get(key)
+        if old is None:
+            return True
+        if type(value) is not Tensor and _is_nested_td(value) and _is_nested_td(old):
+            if _adds_entry(old, value):
+                return True
+    return False
+
+
+def _overwrites_rows(sources, dests, own_keys: bool | None) -> bool:
+    """Whether writing ``sources`` to ``dests``, one after another, reads a tensor that an earlier write changed.
+
+    ``own_keys`` tells whose keys the write goes through: ``True`` for those of
+    the ``dests``, as in ``update_at_`` with whole rows, ``False`` for those of
+    the ``sources``, and ``None`` if it writes something else than the rows.
+    """
+    writes = [(s, d) for s, d in zip(sources, dests) if s is not d]
+    only_kept = own_keys is not None and _reads_no_written_row(writes, own_keys)
+    if only_kept and len(writes) == len(sources):
+        return False
+    is_leaf = _NESTED_TENSORS_AS_LISTS
+    # from the last write to the first: the rows that a later step holds
+    later = []
+    for source, dest in zip(sources[::-1], dests[::-1]):
+        if source is not dest and True in list(map(operator.is_, later, repeat(dest))):
+            old = dict(dest.items(True, True, is_leaf=is_leaf))
+            for key, new in source.items(True, True, is_leaf=is_leaf):
+                # an entry that dest lacks is added, and changes no tensor
+                if old.get(key, new) is not new:
+                    return True
+        if source is dest or not only_kept:
+            later.append(source)
+    return False
+
+
+def _shares_new_entry(sources, dests) -> bool:
+    """Whether writing ``sources`` to ``dests``, one after another, adds an entry, and one of the ``dests`` is written to another.
+
+    A row gets the tensor itself of an entry that it lacks: a later write can
+    change it, or pass the new entry on to another row (#4043).
+    """
+    writes = [(s, d) for s, d in zip(sources, dests) if s is not d]
+    return any(_adds_entry(dest, source) for source, dest in writes) and any(
+        True in list(map(operator.is_, dests, repeat(source))) for source, _ in writes
+    )
+
+
+def _whole_rows(td, value, index) -> list[tuple[TensorDictBase, TensorDictBase]] | None:
+    """The ``(member, row)`` pairs of a write of ``value`` at ``index`` of the lazy stack ``td`` if it writes whole rows, else ``None``.
+
+    A member that is a lazy stack too gives the pairs of its own rows.
+    """
+    if not (isinstance(td, LazyStackedTensorDict) and is_tensor_collection(value)):
+        return None
+    items = index if type(index) is tuple else (index,)
+    # on torch 2.11, "if items" and "is Ellipsis" make constants of the bounds of a slice
+    if len(items) and type(items[-1]) is type(Ellipsis):
+        items = items[:-1]
+    if len(items) > len(td.batch_size) or not all(
+        [
+            type(item) is slice or type(item) is int and -size <= item < size
+            for item, size in zip(items, td.batch_size)
+        ]
+    ):
+        return None  # a write at another index can take another route, or raises
+    split, value = td._split_index(index), _unwrap(value)
+    pieces = []
+    if split.kind == _MEMBER:
+        pieces = [value]
+    elif isinstance(value, LazyStackedTensorDict) and value.stack_dim == split.dim:
+        pieces = value.tensordicts
+    if len(pieces) != len(split.parts):  # one row can be written into them all
+        return None
+    rows = []
+    for (i, part, _), piece in zip(split.parts, pieces):
+        member, piece = _unwrap(td.tensordicts[i]), _unwrap(piece)
+        below = _whole_rows(member, piece, () if part is None else part)
+        if below is None and part is not None:
+            return None
+        rows.extend([(member, piece)] if below is None else below)
+    return rows
+
+
+def _holds_plain_tensors(td) -> bool:
+    """Whether Dynamo can clone the tensors of ``td`` and keep the types of all entries."""
+    td = _unwrap(td)
+    if isinstance(td, LazyStackedTensorDict):
+        return all(_holds_plain_tensors(member) for member in td.tensordicts)
+    return (type(td) is TensorDict or _is_packed(type(td))) and all(
+        # the type of a Buffer is Tensor too
+        not isinstance(value, torch.nn.Buffer)
+        if type(value) is Tensor
+        else _holds_plain_tensors(value)
+        for value in td._tensordict.values()
+    )
+
+
+def _sources_as_read(sources, dests, is_leaf, update_batch_size):
+    """``sources``, for an update whose step ``i`` writes ``sources[i]`` into ``dests[i]`` (#4064).
+
+    If a step reads a member of ``dests`` that an earlier one has updated, as
+    in ``td.update(td[[2, 1, 0]])``, the sources that the update changes are
+    copied. The extra sources of a longer list are read last.
+    """
+    writers = {}
+    stale = False
+    for source, dest in zip_longest(sources, dests):
+        if source is not dest:
+            if id(source) in writers:
+                stale = True
+            writers[id(dest)] = source
+    if not stale:
+        return sources
+    token = _SKIP_TENSORCLASS_POST_INIT.set(True)
+    try:
+        return [
+            source
+            if source is dest or id(source) not in writers
+            else _copy_before_update(
+                source, writers[id(source)], is_leaf, update_batch_size
+            )
+            for source, dest in zip_longest(sources, dests)
+        ]
+    finally:
+        _SKIP_TENSORCLASS_POST_INIT.reset(token)
+
+
+def _sources_as_read_compiled(sources, dests, is_leaf, update_batch_size):
+    """As :func:`_sources_as_read`, in code that Dynamo compiles: with ``is``, as an ``id()`` would guard on each member."""
+    updated = [None if source is dest else dest for source, dest in zip(sources, dests)]
+    # one map() per distance between the two steps: Dynamo traces it faster
+    # than a loop over the pairs
+    if not any(
+        True in list(map(operator.is_, sources[distance:], updated))
+        for distance in range(1, len(sources))
+    ):
+        return sources
+    result = []
+    uncopied = []
+    for source, own in zip_longest(sources, dests):
+        if source is not own:
+            for dest, written in zip(updated, sources):
+                if source is dest:
+                    source = _copy_before_update(
+                        source, written, is_leaf, update_batch_size, uncopied
+                    )
+                    break
+        result.append(source)
+    # with a copy of only some entries, the update would mix two rows
+    return sources if uncopied else result
+
+
+def _creates_nested_path(td, key) -> bool:
+    """Whether ``td``, or each member of a lazy stack, creates every level of ``key`` itself, and replaces nothing in a file.
+
+    Files and ``TensorDictParams`` do not store the tensordict that ``set``
+    gives them, so a lazy stack must hand them the whole key (#4123).
+    """
+    if type(td) is LazyStackedTensorDict:
+        return all(_creates_nested_path(member, key) for member in td.tensordicts)
+    # only a TensorDictParams has this attribute; importing the class here would
+    # make create_nested on a stack of two tensorclasses 3% slower
+    while "_param_td" in td.__dict__:
+        td = td._param_td
+    if type(td) is PersistentTensorDict:
+        return td._only_adds_nested(key)
+    return type(td) is TensorDict
+
+
+def _unwrap_params(td) -> Any:
+    """The tensordict behind a tensorclass, a ``TypedTensorDict``, or a ``TensorDictParams``, else ``td``."""
+    td = _unwrap(td)
+    params = getattr(td, "_param_td", None)
+    return td if params is None else _unwrap_params(params)
+
+
+def _copy_compiled(td, recurse, uncopied):
+    """``td.copy()``, in code that Dynamo compiles, for :func:`_copy_before_update`.
+
+    It keeps the non-tensor data as it is, as a copy would guard on its values,
+    and runs no ``__post_init__``. With ``recurse=False``, it keeps the nested
+    tensordicts and the members of a lazy stack too. Other kinds of tensordicts,
+    which Dynamo cannot always copy, are added to the list ``uncopied``.
+    """
+    if type(td) is TensorDict:
+        return td._new_unsafe(
+            {
+                key: _copy_compiled(value, True, uncopied)
+                if recurse
+                and _is_tensor_collection(type(value))
+                and not _is_non_tensor(type(value))
+                else value
+                for key, value in td._tensordict.items()
+            },
+            batch_size=td.batch_size,
+            device=td.device,
+            names=td._maybe_names(),
+        )
+    if type(td) is LazyStackedTensorDict:
+        members = td.tensordicts
+        if not members:
+            return td.copy()
+        if recurse:
+            members = [_copy_compiled(member, True, uncopied) for member in members]
+        return LazyStackedTensorDict(
+            *members, stack_dim=td.stack_dim, stack_dim_name=td._td_dim_name
+        )
+    if _is_tensorclass(type(td)) and not _is_non_tensor(type(td)):
+        result = type(td).__new__(type(td))
+        object.__setattr__(
+            result, "_tensordict", _copy_compiled(td._tensordict, recurse, uncopied)
+        )
+        object.__setattr__(result, "_non_tensordict", dict(td._non_tensordict))
+        return result
+    if getattr(type(td), "_wrapped_attr", None) is not None:
+        # a TypedTensorDict
+        return type(td)._wrap_td(_copy_compiled(_unwrap(td), recurse, uncopied))
+    if _is_packed(type(td)):
+        return td._with_rows(_copy_compiled(td.rows, recurse, uncopied))
+    uncopied.append(td)
+    return td
+
+
+def _copy_before_update(td, source, is_leaf, update_batch_size, uncopied=None):
+    """A copy of ``td`` that ``td.update(source)`` does not change.
+
+    The update merges the nested tensordicts that both have, and replaces the
+    other entries. So the copy holds copies of those tensordicts, and the other
+    entries as they are. In code that Dynamo compiles, ``uncopied`` is a list
+    that gets the tensordicts that it cannot copy.
+    """
+    compiling = uncopied is not None
+    if not compiling and td._reads_return_copies:
+        # an update writes into the arrays of a file
+        return td._fast_apply(lambda x: x)
+    row, td, source = td, _unwrap_params(td), _unwrap_params(source)
+    dim = getattr(td, "stack_dim", None)
+    # update() pairs the members with those of a dense source too
+    stacks = (
+        isinstance(td, LazyStackedTensorDict)
+        and source.shape[dim : dim + 1] == td.shape[dim : dim + 1]
+    )
+    dense = isinstance(td, TensorDict) and isinstance(source, TensorDict)
+    # what follows replaces the members, or each nested tensordict
+    if compiling:
+        result = _copy_compiled(row, not (stacks or dense), uncopied)
+        if uncopied:
+            return result
+    else:
+        result = row.copy()
+    copy = _unwrap_params(result)
+    if stacks:
+        copy.tensordicts = [
+            _copy_before_update(member, other, is_leaf, update_batch_size, uncopied)
+            for member, other in zip(td.tensordicts, source.unbind(dim))
+        ]
+    elif dense:
+        for key, value in td._tensordict.items():
+            if not _is_tensor_collection(type(value)):
+                continue
+            other = source._tensordict.get(key)
+            if (
+                other is not value
+                and _is_tensor_collection(type(other))
+                and (
+                    not (is_leaf(type(value)) or is_leaf(type(other)))
+                    # update_batch_size=True changes a leaf of another size in place
+                    or (
+                        update_batch_size
+                        and type(value) is type(other)
+                        and value.shape != other.shape
+                    )
+                )
+            ):
+                # update() does not hand is_leaf to the nested tensordicts
+                value = _copy_before_update(
+                    value, other, _is_leaf_nontensor, update_batch_size, uncopied
+                )
+            copy._tensordict[key] = value
+    return result
 
 
 def _stack_reordered_source(td):
@@ -1194,24 +1733,107 @@ def _dense_stack_build(td0, vals_by_key, n, dim):
     )
 
 
-def _ragged_numel(td) -> int | None:
+def _ragged_numel(td, is_compiling: bool) -> int | None:
     """The number of elements of the batch of ``td``, whose dims may be ragged.
 
     Returns ``None`` when they cannot be counted from the members: a ragged
     member that is not a lazy stack, or a stack vmapped over its stack dim.
     """
     batch_size = td.batch_size
-    if -1 not in batch_size:
+    if not _has_minus_one(batch_size) if is_compiling else -1 not in batch_size:
         return batch_size.numel()
     if not isinstance(td, LazyStackedTensorDict) or td._is_vmapped:
         return None
     total = 0
     for member in td.tensordicts:
-        member_numel = _ragged_numel(member)
+        member_numel = _ragged_numel(member, is_compiling)
         if member_numel is None:
             return None
         total += member_numel
     return total
+
+
+def _find_written_tensors(
+    td, folder: str, tensors: list, robust: bool, copy_existing: bool, check: bool
+) -> None:
+    """Appends ``(folder, key, tensor)`` to ``tensors`` for each tensor that a save of ``td`` in ``folder`` writes, in its order.
+
+    ``folder`` is an absolute path that ends with a separator. A tensor that is
+    memory-mapped to another file raises if ``check=True`` and
+    ``copy_existing=False`` (#4183). The save raises the same error, but after
+    it has written the entries before that tensor.
+    """
+    args = (tensors, robust, copy_existing, check)
+    if type(td)._memmap_ is TensorDict._memmap_:  # also a TensorDictParams
+        for key, value in td.items():
+            if isinstance(value, MemoryMappedTensor):
+                name = _encode_key_for_filesystem(key, robust=robust)
+                filename = f"{folder}{name}.memmap"
+                if value._filename == filename:
+                    if value._mode != "r" and not _is_view(value):
+                        continue  # in its place already
+                    if value._mode != "r" and not value.requires_grad:
+                        # raises, unless the view has no elements (#3431)
+                        MemoryMappedTensor.from_tensor(value, filename=filename)
+                        continue
+                elif (
+                    not copy_existing
+                    and value._filename is not None
+                    # its data is copied
+                    and not value.requires_grad
+                    # another spelling of the same path is rare, and slower to compare
+                    and Path(value._filename).absolute() != Path(filename)
+                ):
+                    if check:
+                        MemoryMappedTensor.from_tensor(value, filename=filename)
+                    continue  # the save raises
+            elif _is_tensor_collection(type(value)):
+                name = _encode_key_for_filesystem(key, robust=robust)
+                _find_written_tensors(value, f"{folder}{name}{os.sep}", *args)
+                continue
+            tensors.append((folder, key, value))
+    elif _is_tensorclass(type(td)):
+        _find_written_tensors(td._tensordict, f"{folder}_tensordict{os.sep}", *args)
+    elif type(td)._wrapped_attr is not None:  # a TypedTensorDict
+        _find_written_tensors(getattr(td, type(td)._wrapped_attr), folder, *args)
+    elif _is_packed(type(td)):
+        _find_written_tensors(td.rows, f"{folder}rows{os.sep}", *args)
+        tensors.append((folder, "counts", td._segments.counts))
+    elif isinstance(td, LazyStackedTensorDict):
+        for i, member in enumerate(td.tensordicts):
+            _find_written_tensors(member, f"{folder}{i}{os.sep}", *args)
+    elif isinstance(td, _SubTensorDict):
+        _find_written_tensors(td._source, f"{folder}_source{os.sep}", *args)
+
+
+def _raise_if_loaded_from_dense(td, root: Path) -> None:
+    """Raises if a lazy stack in ``td`` took its Packed entries from a dense save in ``root``.
+
+    ``load_memmap_()`` would put a lazy stack in the place of that save: the
+    members can hold copies of the rows, which are mapped to no file elsewhere.
+    """
+    td = _unwrap(td)
+    if not _has_packed(td):
+        return
+    if isinstance(td, LazyStackedTensorDict):
+        folder, values = td._memmap_prefix, td.tensordicts
+        if (
+            folder is not None
+            and folder.is_relative_to(root)
+            and (folder / "meta.json").exists()
+            and _load_metadata(folder)["_type"] != str(type(td))
+        ):
+            raise RuntimeError(
+                f"The dense save in {str(folder)!r} is loaded, but a lazy stack can't be "
+                "memory-mapped to its files. Call unlock_() before load_memmap_()."
+            )
+    elif isinstance(td, TensorDict):
+        values = td._tensordict.values()
+    else:
+        return  # rows, which hold no lazy stack
+    for value in values:
+        if _is_tensor_collection(type(value)):
+            _raise_if_loaded_from_dense(value, root)
 
 
 class LazyStackedTensorDict(TensorDictBase):
@@ -1276,20 +1898,6 @@ class LazyStackedTensorDict(TensorDictBase):
         stack_dim (int, optional): the dimension of the batch size along which the
             tensordicts are stacked. It must be between ``-td.ndim - 1`` and
             ``td.ndim``, where ``td`` is one of the inputs. Defaults to ``0``.
-        hook_out (Callable, optional): a callable to execute after :meth:`~.get`.
-
-            .. deprecated:: 0.15
-                ``hook_out`` belongs to the :func:`~torch.vmap` support of lazy
-                stacks and has no replacement. This argument will be removed
-                in TensorDict 0.17.
-
-        hook_in (Callable, optional): a callable to execute before :meth:`~.set`.
-
-            .. deprecated:: 0.15
-                ``hook_in`` belongs to the :func:`~torch.vmap` support of lazy
-                stacks and has no replacement. This argument will be removed
-                in TensorDict 0.17.
-
         batch_size (torch.Size or list of int, optional): if no tensordict is
             given, the batch size of the stacked tensordicts: the empty stack
             has a ``batch_size`` with ``0`` at ``stack_dim``. If tensordicts
@@ -1298,12 +1906,12 @@ class LazyStackedTensorDict(TensorDictBase):
         device (torch.device, optional): the device of an empty stack. If
             tensordicts are given, the stack takes the device of the first
             one and ignores this argument. Defaults to ``None``.
-        names (list of str, optional): the dimension names of an empty stack.
-            If tensordicts are given, the names come from them, and this
-            argument is ignored with a ``FutureWarning``. To name the dimensions
-            of such a stack, pass ``stack_dim_name``, or set ``names`` on the
-            stack. Starting with TensorDict 0.17, the default will change to
-            applying these names to the stack.
+        names (list of str, optional): the names of the dimensions of the
+            stack, stack dimension included, as the ``names`` setter takes them
+            (since TensorDict 0.17). The names of the other dimensions are set
+            on the given tensordicts themselves. If no tensordict is given,
+            these are the names of ``batch_size``, without the stack dimension.
+            Defaults to ``None``, which keeps the names of the tensordicts.
         stack_dim_name (str, optional): the name of the stack dimension.
             Defaults to ``None``.
         strict_shape (bool, optional): if ``True``, the batch sizes of the
@@ -1358,40 +1966,6 @@ class LazyStackedTensorDict(TensorDictBase):
     _vmap_mark: int | None = None
     _device: torch.device | None = None
 
-    @property
-    @deprecated("LazyStackedTensorDict.hook_out", removal="0.17")
-    def hook_out(self) -> Callable | None:
-        """The callable that the lazy stack applies to the values it returns.
-
-        .. deprecated:: 0.15
-            ``hook_out`` belongs to the :func:`~torch.vmap` support of lazy
-            stacks and has no replacement. This property will be removed in
-            TensorDict 0.17.
-        """
-        return self._hook_out
-
-    @hook_out.setter
-    @deprecated("LazyStackedTensorDict.hook_out", removal="0.17")
-    def hook_out(self, value: Callable | None) -> None:
-        self._hook_out = value
-
-    @property
-    @deprecated("LazyStackedTensorDict.hook_in", removal="0.17")
-    def hook_in(self) -> Callable | None:
-        """The callable that the lazy stack applies to the values it writes.
-
-        .. deprecated:: 0.15
-            ``hook_in`` belongs to the :func:`~torch.vmap` support of lazy
-            stacks and has no replacement. This property will be removed in
-            TensorDict 0.17.
-        """
-        return self._hook_in
-
-    @hook_in.setter
-    @deprecated("LazyStackedTensorDict.hook_in", removal="0.17")
-    def hook_in(self, value: Callable | None) -> None:
-        self._hook_in = value
-
     # Override: reads the pickles of TensorDict 0.14 and earlier.
     def __setstate__(self, state: dict[str, Any]) -> None:
         # Pickles made with TensorDict 0.14 and earlier store the hooks under
@@ -1427,18 +2001,16 @@ class LazyStackedTensorDict(TensorDictBase):
     # stack dim. None if these dims have no names.
     _empty_stack_names = None
     _lazy = True
-    _set_at_warns_cast = True
+    _set_at_each_key_skips_non_tensor = True
     _leaves_built_on_read = True
     _inplace_shape_ops_unsupported = True
     _flatten_lenient = True
-    _get_ignores_kwargs = False
+    _get_gives_rows = False
 
     def __init__(
         self,
         *tensordicts: T,
         stack_dim: int = 0,
-        hook_out: callable | None = None,
-        hook_in: callable | None = None,
         batch_size: Sequence[int] | None = None,
         device: torch.device | None = None,
         names: Sequence[str] | None = None,
@@ -1457,17 +2029,12 @@ class LazyStackedTensorDict(TensorDictBase):
             self._empty_stack_names = td0._maybe_names()
         else:
             td0 = tensordicts[0]
+            # a lazy stack cannot hold a Packed entry as a member: see _NO_PACKED_MEMBERS
+            if _td_base._PACKED is not None and _td_base._PACKED in set(
+                map(type, tensordicts)
+            ):
+                raise NotImplementedError(_NO_PACKED_MEMBERS)
             device = td0.device
-            if names is not None:
-                warnings.warn(
-                    "LazyStackedTensorDict(*tensordicts, names=...) ignores the "
-                    "names when tensordicts are given. To name the dims, pass "
-                    "stack_dim_name=, or set names on the stack. Starting with "
-                    "TensorDict 0.17, the default will change to applying the "
-                    "names to the stack.",
-                    FutureWarning,
-                    stacklevel=2,
-                )
         if stack_dim < 0:
             ndim = td0.ndim
             try:
@@ -1489,17 +2056,22 @@ class LazyStackedTensorDict(TensorDictBase):
             )
 
         self.tensordicts: list[TensorDictBase] = list(tensordicts)
-        if hook_out is not None:
-            warn_deprecated("LazyStackedTensorDict(hook_out=...)", removal="0.17")
-        if hook_in is not None:
-            warn_deprecated("LazyStackedTensorDict(hook_in=...)", removal="0.17")
-        self._hook_out = hook_out
-        self._hook_in = hook_in
+        self._hook_out = None
+        self._hook_in = None
         if batch_size is not None and batch_size != self.batch_size and num_tds != 0:
             raise RuntimeError(
                 f"batch_size does not match self.batch_size: {batch_size} vs {self.batch_size}."
             )
-        if stack_dim_name is not None:
+        if names is not None and num_tds:
+            # raise for a wrong list before the names reach a member
+            names = TensorDict(batch_size=self.batch_size, names=names).names
+            if stack_dim_name not in (None, names[stack_dim]):
+                raise ValueError(
+                    f"stack_dim_name={stack_dim_name!r} and names={names} give the "
+                    "stack dim different names."
+                )
+            self.names = names
+        elif stack_dim_name is not None:
             self._td_dim_name = stack_dim_name
             # the stack has names only if its members share them
             if num_tds and td0._has_names():
@@ -1509,7 +2081,9 @@ class LazyStackedTensorDict(TensorDictBase):
                     # a lazy stack whose members disagree on names has none
                     taken = False
                 if taken:
-                    _warn_stack_dim_name_taken(stack_dim_name)
+                    raise ValueError(
+                        f"The dimension name {stack_dim_name} is already taken."
+                    )
 
     def _new_impl(
         self,
@@ -1663,13 +2237,15 @@ class LazyStackedTensorDict(TensorDictBase):
     # the batch size means nothing; the members count their own elements.
     def numel(self) -> int:
         batch_size = self._batch_size
-        if -1 not in batch_size:
-            # Not `n or 1`: bool() cannot be traced on an unbacked size
-            return max(1, batch_size.numel())
-        numel = _ragged_numel(self)
-        if numel is None:
-            return max(1, batch_size.numel())
-        return max(1, numel)
+        is_compiling = is_dynamo_compiling()
+        if _has_minus_one(batch_size) if is_compiling else -1 in batch_size:
+            numel = _ragged_numel(self, is_compiling)
+            if numel is None:
+                return max(1, batch_size.numel())
+        else:
+            numel = batch_size.numel()
+        # bool() cannot be traced on an unbacked size
+        return max(1, numel) if is_compiling else numel or 1
 
     @property
     @_cache_while_locked
@@ -1736,15 +2312,9 @@ class LazyStackedTensorDict(TensorDictBase):
             stack_dim (int, optional): the stack dimension. Defaults to ``0``.
             names (list of str, optional): the names of the dimensions of the
                 result, stack dimension included. Exclusive with
-                ``stack_dim_name``. Without a ``batch_size``, only
-                ``names[stack_dim]`` is used today and the members get no
-                names. Starting with TensorDict 0.17, the default will change
-                to giving the others to the members once their batch size is
-                known (a :class:`FutureWarning` is emitted when this changes
-                the result). Passing other entries whose number differs from
-                the member batch dimensions is deprecated and will be removed
-                in TensorDict 0.17 (a :class:`DeprecationWarning` is emitted);
-                use ``stack_dim_name`` instead.
+                ``stack_dim_name``, which names only the stack dimension. A
+                list with another number of names raises a ``ValueError``
+                (since TensorDict 0.17 also without a ``batch_size``).
 
         Returns:
             A :class:`~tensordict.LazyStackedTensorDict`.
@@ -1761,7 +2331,7 @@ class LazyStackedTensorDict(TensorDictBase):
             torch.Size([4])
 
         """
-        member_names = names
+        member_names = names if batch_size is not None else None
         if names is not None:
             if stack_dim_name is not None:
                 raise ValueError("names and stack_dim_name are exclusive.")
@@ -1797,43 +2367,20 @@ class LazyStackedTensorDict(TensorDictBase):
             if stack_dim_name in stack_names:
                 stack_names.insert(stack_dim % (len(stack_names) + 1), stack_dim_name)
                 raise ValueError(f"Some dimension names are non-unique: {stack_names}.")
-        if names is not None and batch_size is None:
-            # TensorDict.from_dict dropped the names: say when that changes
-            dropped = list(names)
-            del dropped[stack_dim]
-            if dropped or any(td.batch_dims for td in tensordicts):
-                stacklevel = _user_stacklevel()
-                if all(td.batch_dims == len(dropped) for td in tensordicts):
-                    warnings.warn(
-                        "LazyStackedTensorDict.from_dict without a batch_size "
-                        "uses only names[stack_dim] and leaves the members "
-                        "unnamed. Starting with TensorDict 0.17, the default "
-                        "will change to giving the other entries of names, "
-                        f"{dropped}, to the members once their batch size is "
-                        "known.",
-                        FutureWarning,
-                        stacklevel=stacklevel,
-                    )
-                else:
-                    warn_deprecated(
-                        "LazyStackedTensorDict.from_dict with names whose "
-                        "entries other than names[stack_dim] do not match the "
-                        "member batch dimensions",
-                        removal="0.17",
-                        replacement="stack_dim_name",
-                        stacklevel=stacklevel,
-                    )
-
         if stack_dim < 0 and tensordicts:
             # count from the end of the stack's dims, as __init__ does
             ndim = tensordicts[0].batch_dims + 1
             if stack_dim >= -ndim:
                 stack_dim += ndim
-        return cls._new_lazy_unsafe(
+        result = cls._new_lazy_unsafe(
             *tensordicts,
             stack_dim=stack_dim,
             stack_dim_name=stack_dim_name,
         )
+        if names is not None and batch_size is None and tensordicts:
+            # the batch size of the members is known now
+            result.names = TensorDict(batch_size=result.batch_size, names=names).names
+        return result
 
     # Override: stacks one tensordict per element; batch_size is the members' (#1955).
     @classmethod
@@ -1954,22 +2501,12 @@ class LazyStackedTensorDict(TensorDictBase):
         # An empty stack has no members, so any list that reaches the stack
         # dim is kept. With members, the stack dim name may not be one the
         # members use after the rename, as on a TensorDict: undo the rename
-        # if it is, or if a rename_ fails. A name the members use only after
-        # the rename was accepted before 0.15, so it warns until 0.17.
+        # if it is, or if a rename_ fails.
         names_list = list(names)
         stack_name = names_list.pop(self.stack_dim)
         taken = stack_name is not None and any(
             td._check_dim_name(stack_name) for td in self.tensordicts
         )
-        member_dims = self.batch_dims - 1
-        if (
-            len(names_list) != member_dims
-            and self.tensordicts
-            and sum(n is None for n in names_list) == member_dims
-        ):
-            # each member would drop these names and warn: warn once
-            _warn_names_length(list(names), self.batch_dims)
-            names_list = [None] * member_dims
         previous_stack_name = self._td_dim_name
         previous_empty_names = self._empty_stack_names
         renamed = []
@@ -1983,17 +2520,16 @@ class LazyStackedTensorDict(TensorDictBase):
             # The rename gives the members names_list and keeps the names of
             # the dims their nested tensordicts add, so a name free before
             # the rename is taken after it only if it is in names_list.
-            if taken:
-                if stack_name in names_list or any(
-                    td._check_dim_name(stack_name) for td in self.tensordicts
-                ):
-                    raise ValueError(
-                        f"The dimension name {stack_name} is already taken."
-                    )
-            elif (
-                self.tensordicts and stack_name is not None and stack_name in names_list
+            if (
+                self.tensordicts
+                and stack_name is not None
+                and (
+                    stack_name in names_list
+                    or taken
+                    and any(td._check_dim_name(stack_name) for td in self.tensordicts)
+                )
             ):
-                _warn_stack_dim_name_taken(stack_name)
+                raise ValueError(f"The dimension name {stack_name} is already taken.")
         except Exception:
             self._td_dim_name = previous_stack_name
             self._empty_stack_names = previous_empty_names
@@ -2278,7 +2814,10 @@ class LazyStackedTensorDict(TensorDictBase):
                 "permitted if all members of the stack have this key in "
                 "their register."
             ) from e
-        assign_list = isinstance(value, list) and list_to_stack()
+        if inplace and _td_base._PACKED is not None:
+            # before a member is written
+            _td_base._check_packed_write(self, {key: value})
+        assign_list = isinstance(value, list)
         if not validated:
             if assign_list:
                 # Each member takes one tensor of a ragged tensor list, so
@@ -2334,6 +2873,10 @@ class LazyStackedTensorDict(TensorDictBase):
                 validated=validated,
                 non_blocking=non_blocking,
             )
+        if "rows" in key and _packed_above(self, key):
+            raise NotImplementedError(_NO_PACKED_MEMBERS)
+        if inplace is not False and (_td_base._PACKED is not None):
+            _td_base._check_packed_write(self, {key: value})
         # if inplace is not False:  # inplace could be None
         #     # we don't want to end up in the situation where one tensordict has
         #     # inplace=True and another one inplace=False because inplace was loose.
@@ -2358,36 +2901,26 @@ class LazyStackedTensorDict(TensorDictBase):
             values = self._unbatched_member_values(value)
         else:
             values = value.unbind(self.stack_dim)
-        # set_ warns once, not once per member, if the members lack the first
-        # entry of the key and create it
-        outermost = (
-            inplace is True
-            and not is_dynamo_compiling()
-            and getattr(_SET_MEMBERS_CALL, "warned", None) is None
-        )
-        if outermost:
-            _SET_MEMBERS_CALL.warned = False
-        try:
-            for tensordict, item in _zip_strict(self.tensordicts, values):
-                tensordict._set_tuple(
-                    key,
-                    item,
-                    inplace=inplace,
-                    validated=validated,
-                    non_blocking=non_blocking,
-                )
-        finally:
-            if outermost:
-                _SET_MEMBERS_CALL.warned = None
+        for tensordict, item in _zip_strict(self.tensordicts, values):
+            tensordict._set_tuple(
+                key,
+                item,
+                inplace=inplace,
+                validated=validated,
+                non_blocking=non_blocking,
+            )
         return self
 
     # Override: each member keeps or replaces its own entry on the path.
     def _create_nested_tuple(self, key):
-        # A stack of plain TensorDicts, or of such stacks, hands the key to
-        # each member, which keeps or replaces its own entry at key[0]. Any
-        # other stack, such as a NonTensorStack or a stack of files, replaces
-        # each level.
-        if len(key) == 1 or not self._hands_nested_key_to_members():
+        # A stack of plain TensorDicts, files, TensorDictParams, or such stacks
+        # hands the key to each member, which keeps or replaces its own entry
+        # at key[0]. Any other stack replaces each level: a NonTensorStack, or a
+        # stack with a view of a file, or with a file that would lose an entry.
+        # There, set() keeps what the file holds.
+        if len(key) == 1 or not (
+            self._hands_nested_key_to_members() or _creates_nested_path(self, key)
+        ):
             return super()._create_nested_tuple(key)
         for td in self.tensordicts:
             td._create_nested_tuple(key)
@@ -2620,32 +3153,85 @@ class LazyStackedTensorDict(TensorDictBase):
             parts.append((member, tuple(member_index), member_positions))
         return _SplitIndex(_GATHER, parts, dim=dim, shape=shape, block=True)
 
-    def _split_value(self, index: IndexType, value):
+    def _split_value(
+        self,
+        index: IndexType,
+        value,
+        keys_to_update=None,
+        *,
+        own_keys: bool | None = None,
+    ):
         """Yield the ``(member, member_index, piece)`` that writing ``value`` at ``index`` writes, as ``member[member_index] = piece``.
 
         ``value`` has the batch dims of the result of ``index``. See
-        :meth:`_split_index`.
+        :meth:`_split_index`. If only the entries of ``keys_to_update`` are
+        written, code that Dynamo traces does not copy the value. For
+        ``own_keys``, see :func:`_overwrites_rows`.
         """
         split = self._split_index(index)
-        if len(split.parts) > 1 and is_tensor_collection(value) and not is_compiling():
+        rows = None
+        if (
+            len(split.parts) > 1
+            and is_tensor_collection(value)
+            and not is_dynamo_compiling()
+        ):
             # The pieces are written one member after another. If the value
             # shares memory with these members, as a read of this stack does,
             # a later piece would be read after an earlier one overwrote it.
-            # torch.compile cannot trace the storage of a tensor, so the check
-            # is left out of compiled code.
+            exporting = is_compiling()
             destination = set()
-            for member, _, _ in split.parts:
-                _collect_memory(self.tensordicts[member], destination)
             source = set()
-            _collect_memory(value, source)
-            if not destination.isdisjoint(source):
-                value = value.clone()
+            try:
+                for member, _, _ in split.parts:
+                    _collect_memory(self.tensordicts[member], destination, exporting)
+                _collect_memory(value, source, exporting)
+            except RuntimeError:
+                # The tensors of torch.vmap and torch.func, and wrapper
+                # subclasses such as DTensor, have no address, so any of them
+                # may share memory (#4048). Unlike clone(), this copy keeps the
+                # gradient of a nested TensorDictParams.
+                value = value._fast_apply(torch.clone)
+            else:
+                if not destination.isdisjoint(source):
+                    value = value.clone()
+        elif (
+            split.kind == _STACK
+            and is_dynamo_compiling()
+            and keys_to_update is None
+            and isinstance(value, LazyStackedTensorDict)
+            and value.stack_dim == split.dim
+        ):
+            # Dynamo cannot trace the storage of a tensor, but it knows which
+            # members a slice of this stack holds. Not clone(): on torch 2.11,
+            # it cannot trace the copy of non-tensor data.
+            sources = value.tensordicts
+            dests = [self.tensordicts[i] for i, _, _ in split.parts]
+            if _overwrites_rows(
+                sources,
+                dests,
+                # at an index of the rows, the same for all parts, update_at_
+                # goes through the keys of the value
+                own_keys and all(part is None for _, part, _ in split.parts[:1]),
+            ):
+                if _holds_plain_tensors(value):
+                    value = value._fast_apply(torch.clone)
+            elif (
+                own_keys is False
+                and _shares_new_entry(sources, dests)
+                and _holds_plain_tensors(value)
+            ):
+                # a row that is written to itself stays: a write can raise,
+                # as for a leaf that requires grad
+                rows = [
+                    source if source is dest else source._fast_apply(torch.clone)
+                    for source, dest in zip(sources, dests)
+                ]
         if split.kind == _MEMBER:
             ((member, member_index, _),) = split.parts
             yield member, member_index, value
         elif split.kind == _STACK:
             for (member, member_index, _), piece in _zip_strict(
-                split.parts, value.unbind(split.dim)
+                split.parts, rows or value.unbind(split.dim)
             ):
                 if split.keepdim:
                     piece = piece.unsqueeze(split.dim)
@@ -2714,14 +3300,7 @@ class LazyStackedTensorDict(TensorDictBase):
         )
 
     def _set_at_str(
-        self,
-        key,
-        value,
-        index,
-        *,
-        validated,
-        non_blocking: bool,
-        warn_cast: bool = True,
+        self, key, value, index, *, validated, non_blocking: bool, index_read=False
     ):
         if not self._is_vmapped and self._ellipsis_covers_entry_dims(key, index):
             # torch reads the index on the entry, where the Ellipsis also
@@ -2735,15 +3314,14 @@ class LazyStackedTensorDict(TensorDictBase):
             return self
         if not validated and not self._is_vmapped and isinstance(value, numbers.Number):
             # each member writes a Python scalar in the dtype of its entry, as
-            # torch does. A non-tensor entry casts it to a tensor: only the
-            # first member warns, once for the whole stack.
+            # torch does, or as non-tensor data into a non-tensor entry
             self._set_at_members(
                 key,
                 value,
                 index,
                 validated=False,
                 non_blocking=non_blocking,
-                warn_cast=warn_cast,
+                index_read=index_read,
             )
             return self
         converted = False
@@ -2764,7 +3342,7 @@ class LazyStackedTensorDict(TensorDictBase):
             batch_size = _getitem_batch_size(self.batch_size, index)
             if (
                 is_dynamo_compiling()
-                and -1 in self.batch_size
+                and _has_minus_one(self.batch_size)
                 and _slices_ragged_dim(self.batch_size, index)
                 # a tensordict-like value keeps the path it takes on main
                 and not is_tensor_collection(value)
@@ -2772,7 +3350,7 @@ class LazyStackedTensorDict(TensorDictBase):
                 # the ValueError that slice.indices raises in eager mode
                 raise ValueError("length should not be negative")
         except ValueError as err:
-            if -1 not in self.batch_size or (
+            if not _has_minus_one(self.batch_size) or (
                 # the members may skip the non-tensor leaves of a tensordict
                 not converted and is_tensor_collection(value) and value._has_non_tensor
             ):
@@ -2798,6 +3376,8 @@ class LazyStackedTensorDict(TensorDictBase):
                 ):
                     raise ragged_error
                 value = value.expand(batch_size)
+            if _td_base._PACKED is not None:
+                _td_base._check_packed_write(self, {key: value}, index)
         else:
             entry, entry_batch_dims = self._member_entry(key)
             if entry is None:
@@ -2807,22 +3387,29 @@ class LazyStackedTensorDict(TensorDictBase):
             if is_tensor_collection(entry) and not is_non_tensor(entry):
                 # the value is written to each entry of the nested tensordicts
                 if (
-                    warn_cast
-                    and isinstance(original, _SET_AT_CAST_TYPES)
+                    isinstance(original, _SCALAR_OR_LIST_TYPES)
                     and entry._has_non_tensor
                     and not (self._is_shared or self._is_memmap)
                 ):
-                    _warn_set_at_cast(None, original)
-                self._get_str(key, NO_DEFAULT)[index] = value
+                    # as td[index] = value does, which leaves the non-tensor
+                    # entries unchanged
+                    value = original
+                dest = self._get_str(key, NO_DEFAULT)
+                if is_tensorclass(dest):
+                    dest = dest._tensordict
+                dest[index] = value
                 return self
             if (
-                warn_cast
-                and getattr(type(entry), "_is_non_tensor", False)
-                and isinstance(original, _SET_AT_CAST_TYPES)
+                getattr(type(entry), "_is_non_tensor", False)
+                and isinstance(original, _SCALAR_OR_LIST_TYPES)
                 # shared and memmap members refuse the write
                 and not (self._is_shared or self._is_memmap)
             ):
-                _warn_set_at_cast(key, original)
+                # each member stores the whole value as non-tensor data
+                self._set_at_members(
+                    key, original, index, validated=False, non_blocking=non_blocking
+                )
+                return self
             feature_ndim = entry.ndim
             if not _is_unbatched(entry):
                 feature_ndim -= entry_batch_dims
@@ -2870,28 +3457,29 @@ class LazyStackedTensorDict(TensorDictBase):
         )
 
     def _set_at_members(
-        self, key, value, index, *, validated, non_blocking: bool, warn_cast=False
+        self, key, value, index, *, validated, non_blocking: bool, index_read=False
     ):
         """Write ``value``, the same for every element, at ``index`` of each member that the index reaches.
 
-        With ``warn_cast``, the first member may warn of a cast to a tensor in
-        a non-tensor entry, and the others do not.
+        With ``index_read``, from ``td[index] = value``, the members that take
+        it write a number into their nested collections directly.
         """
         for member, member_index, _ in self._split_index(index).parts:
             td = self.tensordicts[member]
             member_index = () if member_index is None else member_index
-            # the members of a NonTensorStack are NonTensorData tensorclasses,
-            # which do not have the attribute
-            if getattr(type(td), "_set_at_warns_cast", False):
+            # only TensorDict and LazyStackedTensorDict members take
+            # index_read; tensorclasses do not have the attribute
+            if index_read and getattr(
+                type(td), "_set_at_each_key_skips_non_tensor", False
+            ):
                 td._set_at_str(
                     key,
                     value,
                     member_index,
                     validated=validated,
                     non_blocking=non_blocking,
-                    warn_cast=warn_cast,
+                    index_read=True,
                 )
-                warn_cast = False
             else:
                 td._set_at_str(
                     key,
@@ -2917,6 +3505,8 @@ class LazyStackedTensorDict(TensorDictBase):
             return self._set_at_str(
                 key[0], value, idx, validated=validated, non_blocking=non_blocking
             )
+        if "rows" in key and _packed_above(self, key):
+            raise NotImplementedError(_NO_PACKED_MEMBERS)
         # write through a lazy stack of the tensordicts that hold the entry
         tds = []
         for td in self.tensordicts:
@@ -2937,66 +3527,6 @@ class LazyStackedTensorDict(TensorDictBase):
             key[-1], value, idx, validated=validated, non_blocking=non_blocking
         )
         return self
-
-    def _legacy_unsqueeze(self, dim: int) -> Self:
-        if dim < 0:
-            dim = self.batch_dims + dim + 1
-
-        if (dim > self.batch_dims) or (dim < 0):
-            raise RuntimeError(
-                f"unsqueezing is allowed for dims comprised between "
-                f"`-td.batch_dims` and `td.batch_dims` only. Got "
-                f"dim={dim} with a batch size of {self.batch_size}."
-            )
-        if dim <= self.stack_dim:
-            stack_dim = self.stack_dim + 1
-        else:
-            dim = dim - 1
-            stack_dim = self.stack_dim
-        return type(self)(
-            *(tensordict.unsqueeze(dim) for tensordict in self.tensordicts),
-            stack_dim=stack_dim,
-            stack_dim_name=self._td_dim_name,
-        )
-
-    def _legacy_squeeze(self, dim: int | None = None) -> Self:
-        """Squeezes all tensors for a dimension comprised in between `-td.batch_dims+1` and `td.batch_dims-1` and returns them in a new tensordict.
-
-        Args:
-            dim (Optional[int]): dimension along which to squeeze. If dim is None, all singleton dimensions will be squeezed. dim is None by default.
-
-        """
-        if dim is None:
-            size = self.size()
-            if len(self.size()) == 1 or size.count(1) == 0:
-                return self
-            first_singleton_dim = size.index(1)
-            return self.squeeze(first_singleton_dim).squeeze()
-
-        if dim < 0:
-            dim = self.batch_dims + dim
-
-        if self.batch_dims and (dim >= self.batch_dims or dim < 0):
-            raise RuntimeError(
-                f"squeezing is allowed for dims comprised between 0 and "
-                f"td.batch_dims only. Got dim={dim} and batch_size"
-                f"={self.batch_size}."
-            )
-
-        if dim >= self.batch_dims or self.batch_size[dim] != 1:
-            return self
-        if dim == self.stack_dim:
-            return self.tensordicts[0]
-        elif dim < self.stack_dim:
-            stack_dim = self.stack_dim - 1
-        else:
-            dim = dim - 1
-            stack_dim = self.stack_dim
-        return type(self)(
-            *(tensordict.squeeze(dim) for tensordict in self.tensordicts),
-            stack_dim=stack_dim,
-            stack_dim_name=self._td_dim_name,
-        )
 
     def _unbind(self, dim: int) -> tuple[TensorCollection, ...]:
         if dim == self.stack_dim:
@@ -3021,6 +3551,12 @@ class LazyStackedTensorDict(TensorDictBase):
         dim: int,
     ) -> Self:
         if dim == self.stack_dim:
+            if _has_packed(self):
+                # before a member is written: the next one may not fit
+                for source, tensordict_dest in _zip_strict(list_item, self.tensordicts):
+                    _td_base._check_packed_write(
+                        tensordict_dest, source, broadcasts=True
+                    )
             for source, tensordict_dest in _zip_strict(list_item, self.tensordicts):
                 tensordict_dest.update_(source)
         else:
@@ -3036,7 +3572,7 @@ class LazyStackedTensorDict(TensorDictBase):
                 val = td._maybe_get_list(key)
             else:
                 val = td._get_str(key, None)
-                if _is_tensor_collection(type(val)):
+                if _is_tensor_collection(type(val)) and not _is_packed(type(val)):
                     return self._get_str(key, NO_DEFAULT)
                 elif val is None:
                     return None
@@ -3052,7 +3588,44 @@ class LazyStackedTensorDict(TensorDictBase):
             # batch size that its members and stack dim do not give
             if out is not None and out._batch_size == self._batch_size:
                 return out
+        out = self._dense_if_packed(
+            lambda td: td.to_tensordict(retain_none=retain_none),
+            self.tensordicts and self.tensordicts[0],
+        )
+        if out is not None:
+            return out
         return TensorDictBase._to_tensordict(self, retain_none=retain_none)
+
+    def _dense_if_packed(
+        self, dense: Callable, like: Any, names: Sequence[str] | None = None
+    ) -> Any:
+        """The dense stack of the ``dense`` members if ``like`` holds ``Packed`` entries, which the stack does not join when it reads them, else ``None``.
+
+        ``like`` is the first member for a result with the keys that all the
+        members share, and else the stack. Without ``names``, the result has those
+        of the stack if its members have names. Raises if the members have
+        different keys.
+        """
+        if not _has_packed(like):
+            return None
+        # where() can give members of a tensorclass and plain ones
+        members = [_unwrap(dense(td)) for td in self.tensordicts]
+        _td_base._check_same_keys(members)
+        out = torch.stack(members, self.stack_dim)
+        names = names or self._maybe_names()
+        if names != out._maybe_names():
+            out._set_names(names)
+        return out
+
+    # Override: see _dense_if_packed.
+    def _contiguous_outplace(self, canonical: bool) -> Self:
+        if _td_base._PACKED is not None:
+            out = self._dense_if_packed(
+                lambda td: td.contiguous(), self.tensordicts and self.tensordicts[0]
+            )
+            if out is not None:
+                return out
+        return TensorDictBase._contiguous_outplace(self, canonical)
 
     @_cache_while_locked
     def _get_str(
@@ -3291,11 +3864,9 @@ class LazyStackedTensorDict(TensorDictBase):
         Args:
             items (Sequence of TensorDictBase): the tensordicts to stack. It
                 must not be empty, or a ``RuntimeError`` is raised.
-            dim (int, optional): the dimension along which to stack. Defaults
-                to ``0``. A ``dim`` below ``-batch_dims - 1`` warns and wraps
-                around once more (and raises if it is still out of range).
-                Starting with TensorDict 0.17, the default will change to
-                raising an ``IndexError``, as for a tensor.
+            dim (int, optional): the dimension along which to stack. Defaults to ``0``.
+                A ``dim`` below ``-batch_dims - 1`` raises an ``IndexError``, as for a
+                tensor, since TensorDict 0.17.
 
         Keyword Args:
             device (torch.device, optional): not used: the stack takes the
@@ -3397,9 +3968,9 @@ class LazyStackedTensorDict(TensorDictBase):
 
         batch_size = items[0].batch_size
         if dim < 0:
+            if dim < -len(batch_size) - 1:
+                raise _dim_out_of_range(dim, len(batch_size) + 1)
             dim = len(batch_size) + dim + 1
-            if dim < 0:
-                _warn_dim_past_batch_dims("lazy_stack")
 
         if strict_shape:
             for td in items[1:]:
@@ -3461,11 +4032,9 @@ class LazyStackedTensorDict(TensorDictBase):
         Args:
             items (Sequence of TensorDictBase or tensorclass instances): the
                 tensordicts to stack.
-            dim (int, optional): the new dimension. Defaults to ``0``. A
-                ``dim`` outside ``[-batch_dims - 1, batch_dims]`` warns, and
-                is used on the dims of the leaves. Starting with TensorDict
-                0.17, the default will change to raising an ``IndexError``,
-                as for a tensor.
+            dim (int, optional): the new dimension. Defaults to ``0``. A ``dim`` outside
+                ``[-batch_dims - 1, batch_dims]`` raises an ``IndexError``, as for a
+                tensor, since TensorDict 0.17.
             out (TensorDictBase, optional): a tensordict to write the result
                 into. Defaults to ``None``.
             strict (bool, optional): used only with ``out``. If ``True``,
@@ -3494,7 +4063,7 @@ class LazyStackedTensorDict(TensorDictBase):
     def _add_batch_dim(self, *, in_dim, vmap_level):
         if self.is_memmap():
             td = LazyStackedTensorDict.lazy_stack(
-                [td.cpu()._as_tensor(warn=False) for td in self.tensordicts], 0
+                [td.cpu().as_tensor() for td in self.tensordicts], 0
             )
         else:
             td = self
@@ -3651,91 +4220,6 @@ class LazyStackedTensorDict(TensorDictBase):
             result.lock_()
         return result
 
-    @deprecated(
-        "LazyStackedTensorDict.get_nestedtensor()",
-        removal="0.17",
-        replacement="get(key, as_nested_tensor=True)",
-    )
-    def get_nestedtensor(
-        self,
-        key: NestedKey,
-        default: Any = NO_DEFAULT,
-        *,
-        layout: torch.layout | None = None,
-    ) -> CompatibleType:
-        """Returns an entry of the lazy stack as a nested tensor.
-
-        .. deprecated:: 0.15
-            This method will be removed in TensorDict 0.17. Use
-            ``get(key, as_nested_tensor=True)`` instead. It differs in three
-            ways: it builds a ``torch.jagged`` nested tensor unless you pass
-            ``layout=torch.strided``, whereas this method builds a
-            ``torch.strided`` one by default; when a tensor ``default`` is
-            given and some tensordicts lack ``key``, it returns ``default``
-            itself, whereas this method uses ``default`` as the value of the
-            tensordicts that lack ``key``; and when the stack dim is not 0, it
-            nests the tensors along the stack dim and puts that dim first,
-            whereas this method raises.
-
-        Args:
-            key (NestedKey): the entry to nest.
-            default (Any, optional): the value for the tensordicts that lack
-                ``key``. If it is a tensor, it is nested with the entries of
-                the other tensordicts. Otherwise, it is returned as is.
-                Without a default, a missing key raises a ``KeyError``.
-
-        Keyword Args:
-            layout (torch.layout, optional): the layout of the nested tensor.
-                Defaults to ``None``, which builds a ``torch.strided`` one.
-
-        Examples:
-            >>> import torch
-            >>> from tensordict import LazyStackedTensorDict, TensorDict
-            >>> td0 = TensorDict({"a": torch.zeros(4), "b": torch.zeros(4)}, [])
-            >>> td1 = TensorDict({"a": torch.ones(5)}, [])
-            >>> td = LazyStackedTensorDict.lazy_stack([td0, td1], 0)
-            >>> a = td.get_nestedtensor("a")
-            >>> # using a tensor as default uses this default to build the nested tensor
-            >>> b = td.get_nestedtensor("b", default=torch.ones(4))
-            >>> assert (b[1] == 1).all()
-            >>> # using anything else as default returns the default
-            >>> b2 = td.get_nestedtensor("b", None)
-            >>> assert b2 is None
-
-        """
-        return self._get_nestedtensor(key, default, layout=layout)
-
-    def _get_nestedtensor(
-        self,
-        key: NestedKey,
-        default: Any = NO_DEFAULT,
-        *,
-        layout: torch.layout | None = None,
-    ) -> CompatibleType:
-        # disallow getting nested tensor if the stacking dimension is not 0
-        if self.stack_dim != 0:
-            raise RuntimeError(
-                "Because nested tensors can only be stacked along their first "
-                "dimension, LazyStackedTensorDict.get_nestedtensor can only be called "
-                "when the stack_dim is 0."
-            )
-
-        # we can handle the case where the key is a tuple of length 1
-        key = _unravel_key_to_tuple(key)
-        subkey = key[0]
-        if len(key) > 1:
-            tensordict = self.get(subkey, default)
-            if tensordict is default:
-                return default
-            return tensordict._get_nestedtensor(key[1:], default=default, layout=layout)
-        tensors = [td.get(subkey, default=default) for td in self.tensordicts]
-        if not isinstance(default, torch.Tensor) and any(
-            tensor is default for tensor in tensors
-        ):
-            # we don't stack but return the default
-            return default
-        return torch.nested.nested_tensor(tensors, layout=layout)
-
     # Override: stack the entries of the members, padding the exclusive keys.
     def _densify(self, layout: torch.layout) -> TensorDictBase:
         try:
@@ -3750,6 +4234,9 @@ class LazyStackedTensorDict(TensorDictBase):
             if self._td_dim_name is not None:
                 names = [None] * self.batch_dims
                 names[self.stack_dim] = self._td_dim_name
+        out = self._dense_if_packed(lambda td: td.densify(layout=layout), self, names)
+        if out is not None:
+            return out
         result = TensorDict._new_unsafe(
             batch_size=self.batch_size, device=self.device, names=names
         )
@@ -3798,7 +4285,7 @@ class LazyStackedTensorDict(TensorDictBase):
                         if tensor is not None
                         else a_tensor.new_zeros(
                             none_shape
-                            if -1 in td.batch_size[:kept]
+                            if _has_minus_one(td.batch_size[:kept])
                             else td.batch_size[:kept] + none_shape[kept:]
                         )
                         for td, tensor in zip(self.tensordicts, list_of_entries)
@@ -3808,6 +4295,27 @@ class LazyStackedTensorDict(TensorDictBase):
                     tensor = torch.stack(list_of_entries, self.stack_dim)
                 else:
                     if self.stack_dim == 0:
+                        if (
+                            # Dynamo cannot trace warnings.warn
+                            not is_dynamo_compiling()
+                            and torch.is_grad_enabled()
+                            and any(entry.requires_grad for entry in list_of_entries)
+                            # torch has no autograd for complex nested tensors
+                            and list_of_entries[0].is_floating_point()
+                        ):
+                            warnings.warn(
+                                "densify() drops the gradient history of the entry "
+                                f"{key!r}, because its shapes differ. Starting with "
+                                "TensorDict 0.18, the default will change to keeping "
+                                "it, as for an entry whose shapes match. If the entry "
+                                "needs no gradient, detach it in each sample before "
+                                "you stack them, to silence this warning. To keep its "
+                                "gradient now, densify stack.exclude(key), and set "
+                                "the entry to stack.get(key, as_nested_tensor=True, "
+                                "layout=layout), where key is its full key.",
+                                FutureWarning,
+                                stacklevel=_user_stacklevel(),
+                            )
                         tensor = torch.nested.nested_tensor(
                             list_of_entries, layout=layout
                         )
@@ -3830,9 +4338,7 @@ class LazyStackedTensorDict(TensorDictBase):
     def _empty(self, recurse, batch_size, device, names):
         # names=None keeps the names of the stack and of its members
         name = self._td_dim_name
-        warning = None
         if batch_size is not None:
-            given = batch_size
             if type(batch_size) is not torch.Size:
                 batch_size = torch.Size(batch_size)
             if self._is_non_tensor:
@@ -3844,62 +4350,65 @@ class LazyStackedTensorDict(TensorDictBase):
                 stack_end = self.stack_dim + 1
             if batch_size[:stack_end] != self._batch_size[:stack_end]:
                 # the members cannot give the leading dims or the stack dim:
-                # the result is a TensorDict. Before 0.15, the members got the
-                # batch size without the stack dim when the dims before it were
-                # equal (a list never compared equal to them): until 0.17, keep
-                # that result where the TensorDict cannot be built, or would get
-                # invalid names (empty() warns of these, #2711).
-                stack_dim = self.stack_dim
-                members_before = (
-                    not stack_dim or given[:stack_dim] == self._batch_size[:stack_dim]
-                )
+                # the result is a TensorDict
                 source = self
-                problem = None
-                if (
-                    members_before
-                    and names is not None
-                    and len(names) != len(batch_size)
-                ):
-                    problem = "names"
-                elif recurse:
+                if recurse:
                     # a TensorDict with the sub-tensordicts of self
                     source = self._empty(True, None, NO_DEFAULT, None).to_tensordict()
-                    misfit = (
-                        _empty_misfit(source, batch_size) if members_before else None
-                    )
-                    if misfit is not None:
-                        key, _ = misfit
-                        problem = (
-                            f"cannot give that batch size to the entry {key!r}, whose "
-                            "batch size does not start with it",
-                            "a RuntimeError, as TensorDict.empty does",
-                        )
-                if problem is None:
-                    return TensorDict.empty(
-                        source,
-                        recurse=recurse,
-                        batch_size=batch_size,
-                        device=device if device is not NO_DEFAULT else self.device,
-                        names=names if names is not None else NO_DEFAULT,
-                    )
-                if problem != "names":
-                    warning = (
-                        "LazyStackedTensorDict.empty with recurse=True and a new "
-                        f"batch size {problem[0]}, and "
-                        "returns the empty stack of its members, which keeps the "
-                        "size of the stack dim. Starting with TensorDict 0.17, the "
-                        f"default will change to raising {problem[1]}."
-                    )
+                return TensorDict.empty(
+                    source,
+                    recurse=recurse,
+                    batch_size=batch_size,
+                    device=device if device is not NO_DEFAULT else self.device,
+                    names=names if names is not None else NO_DEFAULT,
+                )
         names_kwarg = {}
+        asked = self._batch_size if batch_size is None else batch_size
+        if batch_size is not None:
+            batch_size = torch.Size(
+                [b for i, b in enumerate(batch_size) if i != self.stack_dim]
+            )
+        if (
+            names is not None
+            # names of the right length whose only repeat is None pass the
+            # setter
+            and (
+                len(names) != len(asked)
+                or len(unique := set(names)) != len(names)
+                and len(unique - {None}) != len(names) - list(names).count(None)
+            )
+            and (
+                # 0.16 gave a stack without members, NonTensorStack.from_list([])
+                # for instance, no names without a warning when its result had
+                # the batch size asked for and names had one None per dim of it
+                self.tensordicts
+                or len(names) <= self.stack_dim
+                or names[self.stack_dim] is not None
+                or list(names).count(None) != len(asked)
+                or type(self)(stack_dim=self.stack_dim).batch_size != asked
+            )
+        ):
+            try:
+                # the names setter's errors, for the names of the whole stack
+                names = TensorDict(batch_size=asked, names=names).names
+            except Exception:
+                if recurse and batch_size is not None:
+                    # each member raises first what it raised in 0.16, a misfit
+                    # sub-tensordict or its share of the names. Valid names
+                    # meet the misfit below
+                    member_names = [
+                        n for i, n in enumerate(names) if i != self.stack_dim
+                    ]
+                    for td in self.tensordicts:
+                        td.empty(
+                            recurse=True, batch_size=batch_size, names=member_names
+                        )
+                raise
         if names is not None:
             name = names[self.stack_dim] if len(names) > self.stack_dim else None
             names_kwarg["names"] = [
                 name for i, name in enumerate(names) if i != self.stack_dim
             ]
-        if batch_size is not None:
-            batch_size = torch.Size(
-                [b for i, b in enumerate(batch_size) if i != self.stack_dim]
-            )
         result = type(self)(
             *[
                 td.empty(
@@ -3910,9 +4419,6 @@ class LazyStackedTensorDict(TensorDictBase):
             stack_dim=self.stack_dim,
             stack_dim_name=name,
         )
-        if warning is not None:
-            # once the result exists: a call that raises, as before 0.15, warns not
-            warnings.warn(warning, FutureWarning, stacklevel=_user_stacklevel())
         if not is_dynamo_compiling() and self._vmap_mark is not None:
             _copy_vmap_mark(self, result)
         return result
@@ -3996,31 +4502,6 @@ class LazyStackedTensorDict(TensorDictBase):
     # Override: the traversals walk each member.
     def _members_as_lists(self) -> list[TensorDictBase]:
         return self.tensordicts
-
-    @deprecated(
-        "LazyStackedTensorDict.valid_keys()", removal="0.17", replacement="keys()"
-    )
-    def valid_keys(
-        self,
-        include_nested: bool = False,
-        leaves_only: bool = False,
-        is_leaf: Callable[[Type], bool] | None = None,
-        *,
-        sort: bool = False,
-    ) -> _LazyStackedTensorDictKeysView:
-        """Returns the keys of the lazy stack, like :meth:`keys`.
-
-        .. deprecated:: 0.15
-            Use :meth:`keys` instead, which takes the same arguments. Will be
-            removed in TensorDict 0.17.
-        """
-        return LazyStackedTensorDict.keys(
-            self,
-            include_nested=include_nested,
-            leaves_only=leaves_only,
-            is_leaf=is_leaf,
-            sort=sort,
-        )
 
     # Override: stacks the non-tensor leaves that every member holds.
     def non_tensor_items(self, include_nested: bool = False):
@@ -4117,24 +4598,15 @@ class LazyStackedTensorDict(TensorDictBase):
 
     # Override: where a member reads copies, each member zeros itself, so that
     # a file member writes zeros without reading its data, as one file does
-    # (_fills_without_reading). A read-only member is left unchanged, with one
-    # warning for the call, as in the other in-place methods of a stack.
+    # (_fills_without_reading). A read-only member raises before any member
+    # is written, as in the other in-place methods of a stack.
     def zero_(self) -> Self:
         if not self._reads_return_copies:
             return self._zero_()
-        running = getattr(_READ_ONLY_CALL, "running", False)
-        _READ_ONLY_CALL.running = True
-        try:
-            for td in self.tensordicts:
-                # a nested stack skips its own read-only members
-                if isinstance(td, LazyStackedTensorDict) or not (
-                    td._storage_is_read_only()
-                ):
-                    td.zero_()
-        finally:
-            _READ_ONLY_CALL.running = running
         if self._storage_is_read_only():
-            _warn_read_only("zero_")
+            _raise_read_only("zero_")
+        for td in self.tensordicts:
+            td.zero_()
         return self
 
     # Override: the base implementation reads the leaves of the stack under
@@ -4145,8 +4617,9 @@ class LazyStackedTensorDict(TensorDictBase):
     def _inplace_on_copies(self, method: Callable, *args, **kwargs) -> Self:
         # the public name of a hook such as _zero_
         name = method.__name__.lstrip("_")
-        written = []
+        written = _Written(name, (*args, *kwargs.values()))
         copies = self._stack_of_copies(written)
+        _raise_if_read_only(written, name)
         result = method(copies, *args, **kwargs)
         if result is not copies:
             # broadcasting self returns a new tensordict and writes nothing
@@ -4171,31 +4644,24 @@ class LazyStackedTensorDict(TensorDictBase):
         ``written``, for the member to write the copy back.
         """
         members = []
-        for td in self.tensordicts:
-            if isinstance(td, TensorDict):
-                # a member that holds files (#2775)
-                members.append(td._tree_of_copies(written))
-            elif isinstance(td, LazyStackedTensorDict) and not td._is_non_tensor:
-                members.append(td._stack_of_copies(written))
-            elif isinstance(td, _SubTensorDict) and not td._reads_return_copies:
-                # a view of a tensordict that holds a lazy stack (#3048)
-                members.append(td._tree_of_copies(written))
-            elif not td._reads_return_copies:
-                members.append(td)
-            elif _has_lazy_stack(td):
-                # a TypedTensorDict over a lazy stack, whose copy would split
-                # the keys over the members of that stack: changed as before
-                members.append(td)
+        for i, td in enumerate(self.tensordicts):
+            if isinstance(td, LazyStackedTensorDict):
+                stays = td._is_non_tensor
             else:
-                leaves = td._copy_of_leaves()
-                written.append((td, leaves))
-                members.append(leaves)
+                # a TypedTensorDict over a lazy stack of files changes them as before
+                stays = _is_non_tensor(type(td)) or (
+                    td._reads_return_copies and _has_lazy_stack(td)
+                )
+            written.path.append(i)
+            members.append(td if stays else _nested_copies(td, written, in_stack=True))
+            written.path.pop()
         return self._new_lazy_unsafe(*members, stack_dim=self.stack_dim)
 
     # Override: applies fn to each member in place, which is faster than
     # apply(inplace=True) and accepts the keyword arguments of TensorDict.apply.
     def _apply_(self, fn: Callable, *others, **kwargs) -> None:
         kwargs.pop("propagate_lock", None)
+        _td_base._check_packed_operands(self, others)
         others = (other.unbind(self.stack_dim) for other in others)
         for td, *_others in _zip_strict(self.tensordicts, *others):
             td._fast_apply(fn, *_others, inplace=True, propagate_lock=True, **kwargs)
@@ -4636,7 +5102,11 @@ class LazyStackedTensorDict(TensorDictBase):
                         f"(batch_size = {self.batch_size}, index={index}), "
                         f"which differs from the source batch size {value.batch_size}"
                     ) from err
-            for member, member_index, piece in self._split_value(index, value):
+            if _td_base._PACKED is not None:
+                _td_base._check_packed_write(self, value, index, own_keys=False)
+            for member, member_index, piece in self._split_value(
+                index, value, own_keys=False
+            ):
                 if member_index is None:
                     self.tensordicts[member].update(piece, inplace=True)
                 else:
@@ -5249,9 +5719,7 @@ class LazyStackedTensorDict(TensorDictBase):
                 if not prefix.exists():
                     os.makedirs(prefix, exist_ok=True)
                 with open(prefix / "meta.json", "wb") as f:
-                    from tensordict._utils_key_json import json_dumps
-
-                    json_str = json_dumps(
+                    json_str = json.dumps(
                         {
                             "_type": str(type(self)),
                             **_format_metadata(type(self)),
@@ -5260,11 +5728,7 @@ class LazyStackedTensorDict(TensorDictBase):
                             **num_members,
                         }
                     )
-                    # Ensure we write bytes to the binary file
-                    if isinstance(json_str, str):
-                        f.write(json_str.encode("utf-8"))
-                    else:
-                        f.write(json_str)
+                    f.write(json_str.encode("utf-8"))
 
             if executor is None:
                 save_metadata()
@@ -5287,9 +5751,20 @@ class LazyStackedTensorDict(TensorDictBase):
                 )
             )
         if not inplace:
-            results = LazyStackedTensorDict.lazy_stack(
+            stacked = LazyStackedTensorDict.lazy_stack(
                 results, dim=self.stack_dim, stack_dim_name=self._td_dim_name
             )
+            try:
+                stacked._device = torch.device("cpu")
+            except AttributeError:
+                # #3921: lazy_stack wraps members of one tensorclass in that class,
+                # whose __setattr__ refuses _device; keep a lazy stack of the
+                # members, as memmap_() does.
+                stacked = LazyStackedTensorDict(
+                    *results, stack_dim=self.stack_dim, stack_dim_name=self._td_dim_name
+                )
+                stacked._device = torch.device("cpu")
+            results = stacked
             if executor is not None:
                 save = _TOP_LEVEL_SAVE.get()
                 if save is not None:
@@ -5299,7 +5774,7 @@ class LazyStackedTensorDict(TensorDictBase):
             results = self
             # The leaves leave the consolidated storage
             self._mark_consolidated_stale()
-        results._device = torch.device("cpu")
+            results._device = torch.device("cpu")
         return results
 
     @classmethod
@@ -5410,7 +5885,6 @@ class LazyStackedTensorDict(TensorDictBase):
         keys_to_update: list[NestedKey] | None,
         is_leaf: Callable[[Type], bool],
         update_batch_size: bool,
-        ignore_lock: bool,
     ) -> Self:
         # We iterate over the tensordicts rather than iterating over the keys,
         # which requires stacking and unbinding but is also not robust to missing keys.
@@ -5432,7 +5906,6 @@ class LazyStackedTensorDict(TensorDictBase):
             "non_blocking": non_blocking,
             "is_leaf": is_leaf,
             "update_batch_size": update_batch_size,
-            "ignore_lock": ignore_lock,
         }
 
         if (
@@ -5477,6 +5950,19 @@ class LazyStackedTensorDict(TensorDictBase):
             elif len(sources) < n:
                 raise ValueError(
                     "cannot update stacked tensordicts with different shapes when update_batch_size=False."
+                )
+            # In place, the tensors would have to be copied too, as update_() does.
+            if len(sources) > 1 and not inplace:
+                as_read = (
+                    _sources_as_read_compiled
+                    if is_dynamo_compiling()
+                    else _sources_as_read
+                )
+                sources = as_read(
+                    sources if update_batch_size else sources[:n],
+                    self.tensordicts,
+                    is_leaf,
+                    update_batch_size,
                 )
             _update_members(zip(self.tensordicts, sources), kwargs)
             if update_batch_size:
@@ -5566,6 +6052,7 @@ class LazyStackedTensorDict(TensorDictBase):
         non_blocking: bool,
         keys_to_update: list[tuple[str, ...]] | None,
     ) -> Self:
+        unwrapped = False
         if not is_tensor_collection(input_dict_or_td):
             input_dict_or_td = TensorDict.from_dict(
                 input_dict_or_td, batch_dims=self.batch_dims
@@ -5577,19 +6064,28 @@ class LazyStackedTensorDict(TensorDictBase):
             and getattr(type(input_dict_or_td), "_is_tensorclass", False)
         ):
             # a read of a lazy stack of tensorclasses holds the members in its
-            # tensordict: write it as update_ on the tensorclass does (#3822).
-            # Compiled code is left as is: the check of the members would
-            # guard on their identity.
+            # tensordict: write it as update_ on the tensorclass does (#3822)
             inner = input_dict_or_td._tensordict
-            if (
-                isinstance(inner, LazyStackedTensorDict)
-                and not is_compiling()
-                and _reorders_members(inner.tensordicts, self.tensordicts)
+            if isinstance(inner, LazyStackedTensorDict) and _reorders_members(
+                inner.tensordicts, self.tensordicts, traced_by_is=True
             ):
                 input_dict_or_td = inner
-        reorders = isinstance(
-            input_dict_or_td, LazyStackedTensorDict
-        ) and _reorders_members(input_dict_or_td.tensordicts, self.tensordicts)
+                unwrapped = True
+        keys = keys_to_update
+        if _td_base._PACKED is not None and keys is not None and len(keys) > 1:
+            # only the keys that the members write: see _narrow_update_keys
+            keys = _td_base._narrow_update_keys(input_dict_or_td, keys)
+        if _td_base._PACKED is not None and _td_base._holds_packed(self, keys):
+            # before a member is written, and also for a value without such an entry
+            _td_base._PACKED._check_write(
+                self, input_dict_or_td, keys_to_update=keys, broadcasts=True
+            )
+        # an unwrapped source reorders the members: the id() check of them
+        # would guard on each member in compiled code
+        reorders = unwrapped or (
+            isinstance(input_dict_or_td, LazyStackedTensorDict)
+            and _reorders_members(input_dict_or_td.tensordicts, self.tensordicts)
+        )
         pieces = self._update_pieces(input_dict_or_td)
         stacked = None
         if reorders and is_compiling():
@@ -5635,10 +6131,14 @@ class LazyStackedTensorDict(TensorDictBase):
         else:
             plans = [None] * len(pieces)
         dests, sources, ends = [], [], []
+        # update_ on another route, and the finish of a plan, can write the
+        # rows that only some rows of the source have (#4198)
+        writes_rows = None in plans
         for plan in plans:
             if plan is not None:
                 dests += plan[0]
                 sources += plan[1]
+                writes_rows = writes_rows or plan[2] is not None
             ends.append(len(dests))
         # a copy into the first member, unless it is a lazy stack, raises
         # before the other members are written: their pairs are checked first
@@ -5652,30 +6152,64 @@ class LazyStackedTensorDict(TensorDictBase):
         _raise_if_update_fails(
             self.tensordicts, pieces, plans, dests, sources, ends, non_blocking, start
         )
-        # the members on other routes are written first: one that raises
-        # leaves the planned members unchanged
-        for td_dest, td_source, plan in _zip_strict(self.tensordicts, pieces, plans):
-            if plan is None:
-                td_dest.update_(
-                    td_source,
+        # such a row is only written where no leaf of any member holds its
+        # memory, of self or of a lazy stack whose update_ reached self
+        roots = None
+        if writes_rows and not is_compiling():
+            roots = getattr(_UPDATE_ROOT, "roots", ())
+            if any(root[0] is self for root in roots):
+                roots = None
+            else:
+                _UPDATE_ROOT.roots = (*roots, [self, None])
+        try:
+            # the members on other routes are written first: one that raises
+            # leaves the planned members unchanged. Of these, the members that
+            # hold a file opened read-only go first, so that their error comes
+            # before any other member is written.
+            tds = self.tensordicts
+            others = [i for i, plan in enumerate(plans) if plan is None]
+            if (
+                len(others) > 1
+                # is_compiling() first: compiled code never reads the flag.
+                # Only a PersistentTensorDict, which sets it, is read-only.
+                and (is_compiling() or _td_base._FILES_OPENED)
+                and any(
+                    _holds_read_only_file(tds[i], keys_to_update) for i in others[1:]
+                )
+            ):
+                others.sort(
+                    key=lambda i: not _holds_read_only_file(tds[i], keys_to_update)
+                )
+            for i in others:
+                tds[i].update_(
+                    pieces[i],
                     clone=clone,
                     non_blocking=non_blocking,
                     keys_to_update=keys_to_update,
                 )
-        if dests:
-            try:
-                _copy_leaves(dests, sources, non_blocking)
-            except RuntimeError:
-                # the copy checks the leaves that require grad before the
-                # shapes of the first member: raise as update_ of that
-                # member does where both fail
-                _raise_if_update_fails(
-                    self.tensordicts, pieces, plans, dests, sources, ends, non_blocking
-                )
-                raise
-        for plan in plans:
-            if plan is not None and plan[2] is not None:
-                plan[2]()
+            if dests:
+                try:
+                    _copy_leaves(dests, sources, non_blocking)
+                except RuntimeError:
+                    # the copy checks the leaves that require grad before the
+                    # shapes of the first member: raise as update_ of that
+                    # member does where both fail
+                    _raise_if_update_fails(
+                        self.tensordicts,
+                        pieces,
+                        plans,
+                        dests,
+                        sources,
+                        ends,
+                        non_blocking,
+                    )
+                    raise
+            for plan in plans:
+                if plan is not None and plan[2] is not None:
+                    plan[2]()
+        finally:
+            if roots is not None:
+                _UPDATE_ROOT.roots = roots
         return self
 
     # Override: joins the plans of the members.
@@ -5725,6 +6259,9 @@ class LazyStackedTensorDict(TensorDictBase):
                     if (
                         type(td)._inplace_on_nested_copies
                         is TensorDictBase._inplace_on_nested_copies
+                        # a TypedTensorDict over a file
+                        or type(td)._wrapped_attr is not None
+                        and td._reads_return_copies
                     ):
                         # a file, which update_ writes on its fast route
                         # too, once it has raised so
@@ -5793,6 +6330,8 @@ class LazyStackedTensorDict(TensorDictBase):
     ) -> Self:
         if isinstance(idx, tuple) and any(element is Ellipsis for element in idx[:-1]):
             # each entry reads the Ellipsis on its own dims, as in set_at_
+            if _td_base._PACKED is not None:
+                input_dict_or_td = _td_base._join_packed(input_dict_or_td)
             return TensorDictBase._update_at_(
                 self,
                 input_dict_or_td,
@@ -5807,7 +6346,7 @@ class LazyStackedTensorDict(TensorDictBase):
             indexed_bs = _getitem_batch_size(self.batch_size, idx)
             if (
                 is_dynamo_compiling()
-                and -1 in self.batch_size
+                and _has_minus_one(self.batch_size)
                 and _slices_ragged_dim(self.batch_size, idx)
             ):
                 # the ValueError that slice.indices raises in eager mode. A
@@ -5817,7 +6356,7 @@ class LazyStackedTensorDict(TensorDictBase):
                 raise ValueError("length should not be negative")
         except ValueError as err:
             if (
-                -1 not in self.batch_size
+                not _has_minus_one(self.batch_size)
                 or not _is_tensor_collection(type(input_dict_or_td))
                 # the members may skip the non-tensor leaves of the value
                 or input_dict_or_td._has_non_tensor
@@ -5875,7 +6414,7 @@ class LazyStackedTensorDict(TensorDictBase):
                     for size, value_size in zip(indexed_bs, value_bs)
                 ) and any(
                     _is_tensor_collection(type(value))
-                    for value in input_dict_or_td.values()
+                    for value in _td_method(input_dict_or_td, "values")()
                 ):
                     if dynamo_batch_size is not None:
                         # under Dynamo, keep main's path for such a value
@@ -5917,7 +6456,9 @@ class LazyStackedTensorDict(TensorDictBase):
                 input_dict_or_td = expanded
         # the members of a NonTensorStack take no keys_to_update
         kwargs = {} if keys_to_update is None else {"keys_to_update": keys_to_update}
-        for member, member_index, piece in self._split_value(idx, input_dict_or_td):
+        for member, member_index, piece in self._split_value(
+            idx, input_dict_or_td, keys_to_update, own_keys=True
+        ):
             self.tensordicts[member].update_at_(
                 piece,
                 () if member_index is None else member_index,
@@ -6092,36 +6633,28 @@ class LazyStackedTensorDict(TensorDictBase):
     # Override: where runs on each member, so that members with different
     # shapes work, and the result is a lazy stack.
     def _where(self, condition, other, *, out, pad, update_batch_size):
+        # split the condition as _where_selects_whole does
         if condition.ndim < self.ndim:
             condition = expand_right(condition, self.batch_size)
-        condition = condition.unbind(self.stack_dim)
-        # A 0-dim tensor goes whole to each member, as a scalar does
-        if _is_tensor_collection(type(other)) or (
-            isinstance(other, Tensor)
-            and other.ndim > 0
-            and other.shape[: self.stack_dim] == self.shape[: self.stack_dim]
-        ):
-            if (
-                isinstance(other, Tensor)
-                and (
-                    other.ndim <= self.stack_dim
-                    or other.shape[self.stack_dim] != self.shape[self.stack_dim]
-                )
-                and _broadcasts(other.shape, self.shape)
-            ):
-                # A tensor that does not broadcast against the batch fails
-                # below as it does on TensorDict
-                raise ValueError(
-                    "A tensor `other` in LazyStackedTensorDict.where must be 0-dim "
-                    "or start with the batch shape up to the stack dim, "
-                    f"{self.shape[: self.stack_dim + 1]}, got shape {other.shape}. "
-                    f"Expand it to the batch shape {self.shape} first."
-                )
-            other_tensor = other if isinstance(other, Tensor) else None
+        stack_dim = self.stack_dim
+        size = len(self.tensordicts)
+        if condition.size(stack_dim) == 1 != size:
+            # a dense tensordict broadcasts a condition of size 1 along the stack
+            # dim: expand it to the batch shape, so that each member gets its part.
+            # All dims, not only the stack dim: a piece of one element would
+            # select a member whole, keeping its dtype
+            condition = condition.expand(
+                *self.batch_size, *condition.shape[self.ndim :]
+            )
+        # with a tensordict condition, each member gets all of a tensor `other`,
+        # whose where raises the TypeError of the dense where
+        tensor_condition = not _is_tensor_collection(type(condition))
+        condition = condition.unbind(stack_dim)
+        if _is_tensor_collection(type(other)):
             other = other.unbind(self.stack_dim)
 
             def where(td, cond, other, pad):
-                if cond.numel() > 1 or isinstance(other, Tensor):
+                if cond.numel() > 1:
                     return td.where(cond, other, pad=pad)
                 # The condition selects a whole member. Copy its tensors so the
                 # result shares no memory with the inputs (clone would also
@@ -6142,30 +6675,58 @@ class LazyStackedTensorDict(TensorDictBase):
                 self.stack_dim,
                 stack_dim_name=self._td_dim_name,
             )
-            # once the result exists: a call that raises does not warn
-            if (
-                other_tensor is not None
-                and not is_compiling()
-                and _where_split_differs(self, other_tensor.ndim)
-            ):
-                warnings.warn(
-                    "LazyStackedTensorDict.where splits a tensor `other` along "
-                    "the stack dim and gives each member its piece, which "
-                    "differs from TensorDict.where for the leaves that do not "
-                    "have as many dims as `other`. "
-                    "Starting with TensorDict 0.17, the default will change to "
-                    "broadcasting like TensorDict.where, which aligns `other` with "
-                    "each leaf from the right. To keep the current result, add "
-                    "size-1 dims to `other` after its stack dim until it has the "
-                    "dims of the leaves, or pass a tensordict.",
-                    FutureWarning,
-                    stacklevel=_user_stacklevel(),
-                )
         else:
+            others = [other] * len(self.tensordicts)
+            # A 0-dim tensor goes whole to each member, as a scalar does
+            if isinstance(other, Tensor) and other.ndim and tensor_condition:
+                shape = tuple(other.shape)
+                if _has_packed(self):
+                    # The checks below read the leaves of a Packed entry, which
+                    # do not start with the batch dims: 0.16's route
+                    batch_size = self.batch_size
+                    if shape[:stack_dim] == batch_size[:stack_dim]:
+                        if (
+                            len(shape) <= stack_dim
+                            or shape[stack_dim] != batch_size[stack_dim]
+                        ):
+                            try:
+                                torch.broadcast_shapes(other.shape, batch_size)
+                            except RuntimeError:
+                                pass
+                            else:
+                                raise ValueError(
+                                    "A tensor `other` in LazyStackedTensorDict.where "
+                                    "must be 0-dim or start with the batch shape up to "
+                                    f"the stack dim, {batch_size[: stack_dim + 1]}, got "
+                                    f"shape {other.shape}. Expand it to the batch shape "
+                                    f"{batch_size} first."
+                                )
+                        others = other.unbind(stack_dim)
+                elif _where_splits(self, shape):
+                    others = other.unbind(stack_dim)
+                # 0.16 gave each member all of an `other` that does not start
+                # with the batch shape up to the stack dim: so does this where
+                # the members keep their batch shape
+                elif shape[:stack_dim] == self._batch_size[
+                    :stack_dim
+                ] or not _where_whole_fits_all(self.tensordicts, shape):
+                    other = _StackedOther(other)
+            if isinstance(other, _StackedOther):
+                # each member broadcasts with its part of the tensor
+                batch_sizes = (*other.batch_sizes, self.batch_size)
+                others = [
+                    other._replace(
+                        path=(*other.path, (self.stack_dim, i, size)),
+                        batch_sizes=batch_sizes,
+                    )
+                    for i in range(size)
+                ]
             result = LazyStackedTensorDict.lazy_stack(
                 [
-                    td.where(cond, other, pad=pad)
-                    for td, cond in _zip_strict(self.tensordicts, condition)
+                    td.where(cond, _other, pad=pad)
+                    for td, cond, _other in _zip_strict(
+                        self.tensordicts, condition, others
+                    )
                 ],
                 self.stack_dim,
                 stack_dim_name=self._td_dim_name,
@@ -6243,6 +6804,8 @@ class LazyStackedTensorDict(TensorDictBase):
                 "Expected new value to be TensorDictBase instance but got "
                 f"{type(tensordict)} instead."
             )
+        if _td_base._PACKED is not None and type(tensordict) is _td_base._PACKED:
+            raise NotImplementedError(_NO_PACKED_MEMBERS)
         if self.tensordicts:
             batch_size = self.tensordicts[0].batch_size
             device = self.tensordicts[0].device
@@ -6262,7 +6825,7 @@ class LazyStackedTensorDict(TensorDictBase):
                     f"Batch sizes in tensordicts differs: stack has "
                     f"batch_size={batch_size}, new_value has batch_size={_batch_size}."
                 )
-            if -1 in self._batch_size:
+            if _has_minus_one(self._batch_size):
                 # keep the dims where the members differ
                 batch_size = [
                     s for i, s in enumerate(self._batch_size) if i != self.stack_dim
@@ -6317,6 +6880,10 @@ class LazyStackedTensorDict(TensorDictBase):
                 "Expected new value to be TensorDictBase instance but got "
                 f"{[type(tensordict) for tensordict in tensordict]} instead."
             )
+        if _td_base._PACKED is not None and _td_base._PACKED in set(
+            map(type, tensordict)
+        ):
+            raise NotImplementedError(_NO_PACKED_MEMBERS)
         # an empty stack checks the new members against the first one
         td0 = self.tensordicts[0] if self.tensordicts else tensordict[0]
         batch_size = td0.batch_size
@@ -6339,7 +6906,7 @@ class LazyStackedTensorDict(TensorDictBase):
                     f"Batch sizes in tensordicts differs: stack has "
                     f"batch_size={batch_size}, new_value has batch_size={_batch_size}."
                 )
-        if self.tensordicts and -1 in self._batch_size:
+        if self.tensordicts and _has_minus_one(self._batch_size):
             # keep the dims where the members differ
             batch_size = [
                 s for i, s in enumerate(self._batch_size) if i != self.stack_dim
@@ -6405,7 +6972,12 @@ class LazyStackedTensorDict(TensorDictBase):
         ]
         return _lock_parents_weakrefs
 
-    @torch.compiler.disable
+    @_lock_parents_weakrefs.setter
+    def _lock_parents_weakrefs(self, value: list):
+        # The members keep the parents, and unlock_() clears them there
+        pass
+
+    @_disable_compile
     def _lock_parents_weakrefs_eager(self):
         """Returns ``_lock_parents_weakrefs`` outside of ``torch.compile``."""
         return self._lock_parents_weakrefs
@@ -6413,6 +6985,8 @@ class LazyStackedTensorDict(TensorDictBase):
     # Override: walks the members; a stack keeps no parent list of its own.
     def _propagate_lock(self, lock_parents_weakrefs=None, *, is_compiling):
         """Registers the parent tensordict that handles the lock."""
+        if not is_compiling:
+            self._erase_late_cache()
         self._is_locked = True
         if not is_compiling:
             is_root = lock_parents_weakrefs is None
@@ -6432,7 +7006,14 @@ class LazyStackedTensorDict(TensorDictBase):
         # Remove consolidated metadata when unlocking to prevent silent errors,
         # as TensorDictBase._propagate_unlock does
         if hasattr(self, "_consolidated"):
-            delattr(self, "_consolidated")
+            try:
+                delattr(self, "_consolidated")
+            except AttributeError:
+                # another thread that unlocks another parent of self has
+                # removed it since the check; any other AttributeError is
+                # raised as before
+                if hasattr(self, "_consolidated"):
+                    raise
         sub_tds = defaultdict()
         for child in self.tensordicts:
             # we want to make sure that if the same child is present twice in the
@@ -6758,6 +7339,7 @@ class LazyStackedTensorDict(TensorDictBase):
         invalid = any(dim < 0 or dim >= ndim for dim in dims_list) or sorted(
             dims_list
         ) != list(range(len(dims_list)))
+        given = dims_list
         # find the new stack dim, as np.argsort(dims_list)[self.stack_dim]: a
         # Python int, which torch.compile traces
         stack_dim = sorted(range(len(dims_list)), key=dims_list.__getitem__)[
@@ -6767,14 +7349,21 @@ class LazyStackedTensorDict(TensorDictBase):
         dims_list = [
             d if d < self.stack_dim else d - 1 for d in dims_list if d != self.stack_dim
         ]
-        result = LazyStackedTensorDict.lazy_stack(
-            [td.permute(dims_list) for td in self.tensordicts],
-            stack_dim,
-            stack_dim_name=self._td_dim_name,
-        )
+        try:
+            result = LazyStackedTensorDict.lazy_stack(
+                [td.permute(dims_list) for td in self.tensordicts],
+                stack_dim,
+                stack_dim_name=self._td_dim_name,
+            )
+        except ValueError:
+            # other errors of the members come first, as in 0.16, but a
+            # nested stack prints its own dims
+            if not invalid:
+                raise
+            result = None
         if invalid:
-            _warn_lazy_shape_args(
-                "permute", "dims that are not a permutation of its batch dims"
+            raise ValueError(
+                f"The dims {given} are not a permutation of the {ndim} batch dims."
             )
         return result
 
@@ -6839,17 +7428,18 @@ class LazyStackedTensorDict(TensorDictBase):
                         stack_dim_name=self._td_dim_name,
                     )
                     start = stop
-                if negative or start != len(self.tensordicts):
-                    # stacklevel 4: skip this generator, _split and split
-                    warnings.warn(
-                        "LazyStackedTensorDict.split got sizes along the stack "
-                        "dim that are negative or do not add up to the stack "
-                        "size. Today the "
-                        "pieces miss members or have a wrong batch size. Starting "
-                        "with TensorDict 0.17, the default will change to raising "
-                        "a RuntimeError, as TensorDict.split and torch.split do.",
-                        FutureWarning,
-                        stacklevel=4,
+                # the errors of TensorDict.split, checked after the loop, which
+                # keeps the hot path as short as in 0.16
+                if not split_sizes and self.tensordicts:
+                    raise RuntimeError("Insufficient number of elements in split_size.")
+                if negative:
+                    raise RuntimeError(
+                        f"split sizes must be non-negative, but got {split_sizes}."
+                    )
+                if start != len(self.tensordicts):
+                    raise RuntimeError(
+                        "Split method expects split_size to sum exactly to "
+                        f"{len(self.tensordicts)}, but got sum({split_sizes}) = {start}"
                     )
 
             return tuple(iter_across_tds())
@@ -6865,982 +7455,6 @@ class LazyStackedTensorDict(TensorDictBase):
         )
 
 
-class _CustomOpTensorDict(TensorDictBase):
-    """Encodes lazy operations on tensors contained in a TensorDict."""
-
-    _lazy = True
-    _masking_on_dense_copy = True
-    _inplace_shape_ops_unsupported = True
-
-    def __init__(
-        self,
-        source: T,
-        custom_op: str,
-        inv_op: str | None = None,
-        custom_op_kwargs: dict | None = None,
-        inv_op_kwargs: dict | None = None,
-        batch_size: Sequence[int] | None = None,
-    ) -> None:
-
-        if not isinstance(source, TensorDictBase):
-            raise TypeError(
-                f"Expected source to be a TensorDictBase isntance, "
-                f"but got {type(source)} instead."
-            )
-        self._source = source
-        self.custom_op = custom_op
-        self.inv_op = inv_op
-        self.custom_op_kwargs = custom_op_kwargs if custom_op_kwargs is not None else {}
-        self.inv_op_kwargs = inv_op_kwargs if inv_op_kwargs is not None else {}
-        self._batch_size = None
-        if batch_size is not None and batch_size != self.batch_size:
-            raise RuntimeError("batch_size does not match self.batch_size.")
-
-    # These attributes should never be set
-    @property
-    @_cache_while_locked
-    def _is_shared(self):
-        return self._source._is_shared
-
-    @property
-    @_cache_while_locked
-    def _is_memmap(self):
-        return self._source._is_memmap
-
-    def is_empty(self) -> bool:
-        return self._source.is_empty()
-
-    def is_memmap(self) -> bool:
-        return self._source.is_memmap()
-
-    def is_shared(self) -> bool:
-        return self._source.is_shared()
-
-    def _update_custom_op_kwargs(self, source_tensor: Tensor) -> dict[str, Any]:
-        """Allows for a transformation to be customized for a certain shape, device or dtype.
-
-        By default, this is a no-op on self.custom_op_kwargs
-
-        Args:
-            source_tensor: corresponding Tensor
-
-        Returns:
-            a dictionary with the kwargs of the operation to execute
-            for the tensor
-
-        """
-        return self.custom_op_kwargs
-
-    def _update_inv_op_kwargs(self, source_tensor: Tensor) -> dict[str, Any]:
-        """Allows for an inverse transformation to be customized for a certain shape, device or dtype.
-
-        By default, this is a no-op on self.inv_op_kwargs
-
-        Args:
-            source_tensor: corresponding tensor
-
-        Returns:
-            a dictionary with the kwargs of the operation to execute for
-            the tensor
-
-        """
-        return self.inv_op_kwargs
-
-    def entry_class(self, key: NestedKey) -> type:
-        return type(self._source.get(key))
-
-    @classmethod
-    def from_dict(
-        cls, input_dict, batch_size=None, device=None, batch_dims=None, names=None
-    ):
-        raise NotImplementedError(f"from_dict not implemented for {cls.__name__}.")
-
-    # Override: the device is the source's.
-    @property
-    def device(self) -> torch.device | None:
-        return self._source.device
-
-    @device.setter
-    def device(self, value: DeviceType) -> None:
-        self._source.device = value
-
-    # Override: the batch size is computed from the source on first read.
-    @TensorDictBase.batch_size.getter
-    def batch_size(self) -> torch.Size:
-        if self._batch_size is None:
-            self._batch_size = getattr(
-                torch.zeros(self._source.batch_size, device="meta"), self.custom_op
-            )(**self.custom_op_kwargs).shape
-        return self._batch_size
-
-    # Override: the names are the source's.
-    def _has_names(self):
-        return self._source._has_names()
-
-    # Override: a lazy view cannot modify the names of its source.
-    def _set_names(self, names: Sequence[str] | None):
-        if names is None:
-            names = [None] * self.batch_dims
-        if names[: self.batch_dims] == self.names:
-            return
-        raise RuntimeError(
-            "Names of a lazy tensordict cannot be modified. Call to_tensordict() first."
-        )
-
-    # Override: a lazy view cannot erase the names of its source.
-    def _erase_names(self):
-        raise RuntimeError(
-            f"Cannot erase names of a {type(self).__name__}. "
-            f"Erase source TensorDict's names instead."
-        )
-
-    def _rename_subtds(self, names):
-        for key in self.keys():
-            if _is_tensor_collection(self.entry_class(key)):
-                raise RuntimeError(
-                    "Cannot rename dimensions of a lazy TensorDict with "
-                    "nested collections. Convert the instance to a regular "
-                    "tensordict by using the `to_tensordict()` method first."
-                )
-
-    def _get_str(self, key, default, **kwargs):
-        tensor = self._source._get_str(key, default, **kwargs)
-        if tensor is default:
-            return tensor
-        return self._transform_value(tensor)
-
-    def _get_tuple(self, key, default, **kwargs):
-        tensor = self._source._get_tuple(key, default, **kwargs)
-        if tensor is default:
-            return tensor
-        return self._transform_value(tensor)
-
-    def _transform_value(self, item):
-        if _is_unbatched(item):
-            return _unbatched_with_batch_size(item, self.batch_size)
-        return getattr(item, self.custom_op)(**self._update_custom_op_kwargs(item))
-
-    def _set_str(
-        self,
-        key,
-        value,
-        *,
-        inplace: bool,
-        validated: bool,
-        ignore_lock: bool = False,
-        non_blocking: bool = False,
-    ):
-        if not validated:
-            value = self._validate_value(
-                value, check_shape=True, non_blocking=non_blocking
-            )
-            validated = True
-        value = getattr(value, self.inv_op)(**self._update_inv_op_kwargs(value))
-        self._source._set_str(
-            key,
-            value,
-            inplace=inplace,
-            validated=validated,
-            ignore_lock=ignore_lock,
-            non_blocking=non_blocking,
-        )
-        return self
-
-    def _set_tuple(
-        self, key, value, *, inplace: bool, validated: bool, non_blocking: bool
-    ):
-        if len(key) == 1:
-            return self._set_str(
-                key[0],
-                value,
-                inplace=inplace,
-                validated=validated,
-                non_blocking=non_blocking,
-            )
-        source = self._source._get_str(key[0], None)
-        if source is None:
-            if inplace is True:
-                raise _SetMissingEntryError(
-                    _KEY_ERROR.format(key[0], type(self).__name__, sorted(self.keys()))
-                )
-            source = self._source._create_nested_str(key[0])
-        nested = type(self)(
-            source,
-            custom_op=self.custom_op,
-            inv_op=self.inv_op,
-            custom_op_kwargs=self._update_custom_op_kwargs(source),
-            inv_op_kwargs=self._update_inv_op_kwargs(source),
-        )
-        nested._set_tuple(
-            key[1:],
-            value,
-            inplace=inplace,
-            validated=validated,
-            non_blocking=non_blocking,
-        )
-        return self
-
-    def _set_at_str(self, key, value, idx, *, validated, non_blocking: bool):
-        transformed_tensor, original_tensor = (
-            self._get_str(key, NO_DEFAULT),
-            self._source._get_str(key, NO_DEFAULT),
-        )
-        if transformed_tensor.data_ptr() != original_tensor.data_ptr():
-            raise RuntimeError(
-                f"{self} original tensor and transformed_in do not point to the "
-                f"same storage. Setting values in place is not currently "
-                f"supported in this setting, consider calling "
-                f"`td.clone()` before `td.set_at_(...)`"
-            )
-        transformed_tensor[idx] = value
-        return self
-
-    def _set_at_tuple(self, key, value, idx, *, validated, non_blocking: bool):
-        transformed_tensor, original_tensor = (
-            self._get_tuple(key, NO_DEFAULT),
-            self._source._get_tuple(key, NO_DEFAULT),
-        )
-        if transformed_tensor.data_ptr() != original_tensor.data_ptr():
-            raise RuntimeError(
-                f"{self} original tensor and transformed_in do not point to the "
-                f"same storage. Setting values in place is not currently "
-                f"supported in this setting, consider calling "
-                f"`td.clone()` before `td.set_at_(...)`"
-            )
-        if not validated:
-            value = self._validate_value(
-                _cast_scalar(value, transformed_tensor),
-                check_shape=False,
-                non_blocking=non_blocking,
-            )
-
-        transformed_tensor[idx] = value
-        return self
-
-    def _stack_onto_(
-        self,
-        list_item: list[CompatibleType],
-        dim: int,
-    ) -> Self:
-        raise RuntimeError(
-            f"stacking tensordicts is not allowed for type {type(self).__name__}"
-            f"consider calling 'to_tensordict()` first"
-        )
-
-    def __repr__(self) -> str:
-        custom_op_kwargs_str = ", ".join(
-            [f"{key}={value}" for key, value in self.custom_op_kwargs.items()]
-        )
-        indented_source = textwrap.indent(f"source={self._source}", "\t")
-        return (
-            f"{type(self).__name__}(\n{indented_source}, "
-            f"\n\top={self.custom_op}({custom_op_kwargs_str}))"
-        )
-
-    # @_cache_while_locked
-    def keys(  # ty: ignore[invalid-method-override]  # Mapping.keys takes extra filters
-        self,
-        include_nested: bool = False,
-        leaves_only: bool = False,
-        is_leaf: Callable[[Type], bool] | None = None,
-        *,
-        sort: bool = False,
-    ) -> _TensorDictKeysView:
-        return self._source.keys(
-            include_nested=include_nested,
-            leaves_only=leaves_only,
-            is_leaf=is_leaf,
-            sort=sort,
-        )
-
-    # Override: keeps the None fields of tensorclasses (retain_none=True).
-    def _select(
-        self,
-        *keys: NestedKey,
-        inplace: bool = False,
-        strict: bool = True,
-        set_shared: bool = True,
-    ) -> _CustomOpTensorDict:
-        if inplace:
-            raise RuntimeError("Cannot call select inplace on a lazy tensordict.")
-        return self.to_tensordict(retain_none=True)._select(
-            *keys, inplace=False, strict=strict, set_shared=set_shared
-        )
-
-    def _clone(self, recurse: bool = True) -> Self:
-        """Clones the Lazy TensorDict.
-
-        Args:
-            recurse (bool, optional): if ``True`` (default), a regular
-                :class:`~.tensordict.TensorDict` instance will be returned.
-                Otherwise, another :class:`~.tensordict.SubTensorDict` with identical content
-                will be returned.
-        """
-        if not recurse:
-            return type(self)(
-                source=self._source.clone(False),
-                custom_op=self.custom_op,
-                inv_op=self.inv_op,
-                custom_op_kwargs=self.custom_op_kwargs,
-                inv_op_kwargs=self.inv_op_kwargs,
-                batch_size=self.batch_size,
-            )
-        return self.to_tensordict()
-
-    def contiguous(self, *, canonical: bool = False, inplace: bool = False) -> Self:
-        if inplace:
-            raise NotImplementedError(
-                "contiguous(inplace=True) is not supported on _CustomOpTensorDict "
-                "(views over another tensordict). Call .to_tensordict() first or "
-                "use inplace=False."
-            )
-        if canonical:
-
-            def contiguous(x):
-                return _canonicalize_tensor(x.contiguous())
-
-        else:
-
-            def contiguous(x):
-                return x.contiguous()
-
-        return self._fast_apply(contiguous, propagate_lock=True)
-
-    # Override: the source checks its lock and the keys, and renames.
-    def rename_key_(
-        self, old_key: NestedKey, new_key: NestedKey, safe: bool = False
-    ) -> _CustomOpTensorDict:
-        self._source.rename_key_(old_key, new_key, safe=safe)
-        return self
-
-    @_lock_blocked
-    def del_(self, key: NestedKey) -> _CustomOpTensorDict:
-        self._source = self._source.del_(key)
-        return self
-
-    def to(self, *args, **kwargs) -> Self:
-        positional = "non_blocking" not in kwargs
-        non_blocking = kwargs.pop("non_blocking", None)
-        (
-            device,
-            dtype,
-            _,
-            convert_to_format,
-            batch_size,
-            pin_memory,
-            num_threads,
-            inplace,
-        ) = _parse_to(*args, **kwargs)
-        if positional and len(args) > 1:
-            non_blocking = _positional_non_blocking(args)
-        if inplace:
-            raise TypeError(f"Cannot use inplace=True with {type(self).__name__}.to().")
-
-        if batch_size is not None:
-            raise TypeError(f"Cannot pass batch-size to {type(self).__name__}.to().")
-        result = self
-
-        if device is not None and dtype is None and device == self.device:
-            return result
-
-        td = self._source.to(*args, non_blocking=non_blocking, **kwargs)
-        self_copy = copy(self)
-        self_copy._source = td
-        return self_copy
-
-    def pin_memory(
-        self, *, num_threads: int | str = 0, inplace: bool = False
-    ) -> _CustomOpTensorDict:
-        _source = self._source.pin_memory(num_threads=num_threads, inplace=inplace)
-        if not inplace:
-            return type(self)(
-                source=_source,
-                custom_op=self.custom_op,
-                inv_op=self.inv_op,
-                custom_op_kwargs=self.custom_op_kwargs,
-                inv_op_kwargs=self.inv_op_kwargs,
-                batch_size=self.batch_size,
-            )
-        return self
-
-    # Override: pops from the source and transforms the value.
-    @_lock_blocked
-    def popitem(self) -> Tuple[NestedKey, CompatibleType]:
-        key, val = self._source.popitem()
-        return key, self._transform_value(val)
-
-    def detach_(self) -> _CustomOpTensorDict:
-        self._source.detach_()
-        return self
-
-    # Override: the mask goes through the inverse op and fills the source.
-    def masked_fill_(self, mask: Tensor, value: float | bool) -> _CustomOpTensorDict:
-        for key, item in self.items():
-            val = self._source.get(key)
-            mask_exp = expand_right(
-                mask, list(mask.shape) + list(val.shape[self._source.batch_dims :])
-            )
-            mask_proc_inv = getattr(mask_exp, self.inv_op)(
-                **self._update_inv_op_kwargs(item)
-            )
-            val[mask_proc_inv] = value
-            self._source.set(key, val)
-        return self
-
-    def _memmap_(
-        self,
-        *,
-        prefix: str | None,
-        copy_existing: bool,
-        executor,
-        futures,
-        inplace,
-        like,
-        share_non_tensor,
-        existsok,
-        robust_key,
-    ) -> Self:
-        def save_metadata(data: TensorDictBase, filepath, metadata=None):
-            if metadata is None:
-                metadata = {}
-            metadata.update(
-                {
-                    "shape": list(data.shape),
-                    "device": str(data.device),
-                    "_type": str(type(data)),
-                    "custom_op": data.custom_op,
-                    "inv_op": data.inv_op,
-                    "custom_op_kwargs": data.custom_op_kwargs,
-                    "inv_op_kwargs": data.inv_op_kwargs,
-                }
-            )
-            for name, value in _format_metadata(type(data)).items():
-                metadata.setdefault(name, value)
-            with open(filepath, "wb") as json_metadata:
-                from tensordict._utils_key_json import json_dumps
-
-                json_str = json_dumps(metadata)
-                # Ensure we write bytes to the binary file
-                if isinstance(json_str, str):
-                    json_metadata.write(json_str.encode("utf-8"))
-                else:
-                    json_metadata.write(json_str)
-
-        if prefix is not None:
-            prefix = Path(prefix)
-            if not prefix.exists():
-                os.makedirs(prefix, exist_ok=True)
-            metadata = {}
-
-        dest_source = self._source._memmap_(
-            prefix=None if prefix is None else prefix / "_source",
-            copy_existing=copy_existing,
-            executor=executor,
-            futures=futures,
-            inplace=inplace,
-            like=like,
-            share_non_tensor=share_non_tensor,
-            existsok=existsok,
-            robust_key=robust_key,
-        )
-        if not inplace:
-            dest = type(self)(
-                dest_source,
-                custom_op=self.custom_op,
-                inv_op=self.inv_op,
-                custom_op_kwargs=self.custom_op_kwargs,
-                inv_op_kwargs=self.inv_op_kwargs,
-                batch_size=self.batch_size,
-            )
-            if executor is not None:
-                save = _TOP_LEVEL_SAVE.get()
-                if save is not None:
-                    # #3909: its lock cache is erased once the keys are in order
-                    save.key_orders.append((dest, ()))
-        else:
-            dest = self
-
-        if prefix is not None:
-            if executor is None:
-                save_metadata(
-                    dest,
-                    prefix / "meta.json",
-                    metadata=metadata,
-                )
-            else:
-                futures.append(
-                    executor.submit(save_metadata, dest, prefix / "meta.json", metadata)
-                )
-        return dest
-
-    @classmethod
-    def _load_memmap(cls, prefix: str, metadata: dict, **kwargs) -> _CustomOpTensorDict:
-        custom_op = metadata.pop("custom_op")
-        inv_op = metadata.pop("inv_op")
-        custom_op_kwargs = metadata.pop("custom_op_kwargs")
-        inv_op_kwargs = metadata.pop("inv_op_kwargs")
-
-        # Saved lazy views may only dispatch shape operations, in either direction.
-        allowed_kwargs = {
-            "squeeze": {"dim"},
-            "unsqueeze": {"dim"},
-            "view": {"size"},
-            "transpose": {"dim0", "dim1"},
-            "permute": {"dims"},
-        }
-        for name, op, op_kwargs in (
-            ("custom_op", custom_op, custom_op_kwargs),
-            ("inv_op", inv_op, inv_op_kwargs),
-        ):
-            error = f"Invalid saved view operation in {name} or {name}_kwargs."
-            if not isinstance(op_kwargs, dict):
-                raise ValueError(error)
-            if name == "inv_op" and op is None:
-                continue
-            if not isinstance(op, str) or op not in allowed_kwargs:
-                raise ValueError(error)
-            if set(op_kwargs) != allowed_kwargs[op] and not (
-                op == "squeeze" and not op_kwargs
-            ):
-                raise ValueError(error)
-            for key, value in op_kwargs.items():
-                if key in ("size", "dims") or (
-                    op == "squeeze" and isinstance(value, (list, tuple))
-                ):
-                    values = value
-                else:
-                    values = (value,)
-                if not isinstance(values, (list, tuple)) or any(
-                    type(dim) is not int for dim in values
-                ):
-                    raise ValueError(error)
-
-        source = TensorDict.load_memmap(prefix / "_source", **kwargs, non_blocking=True)
-
-        return cls(
-            source,
-            custom_op=custom_op,
-            inv_op=inv_op,
-            custom_op_kwargs=custom_op_kwargs,
-            inv_op_kwargs=inv_op_kwargs,
-        )
-
-    def make_memmap(
-        self,
-        key: NestedKey,
-        shape: torch.Size | torch.Tensor,
-        *,
-        dtype: torch.dtype | None = None,
-    ) -> MemoryMappedTensor:
-        raise RuntimeError(
-            "Making a memory-mapped tensor after instantiation isn't currently allowed for lazy tensordicts."
-            "If this feature is required, open an issue on GitHub to trigger a discussion on the topic!"
-        )
-
-    def make_memmap_from_storage(
-        self,
-        key: NestedKey,
-        storage: torch.UntypedStorage,
-        shape: torch.Size | torch.Tensor,
-        *,
-        dtype: torch.dtype | None = None,
-    ) -> MemoryMappedTensor:
-        raise RuntimeError(
-            "Making a memory-mapped tensor after instantiation isn't currently allowed for lazy tensordicts."
-            "If this feature is required, open an issue on GitHub to trigger a discussion on the topic!"
-        )
-
-    def make_memmap_from_tensor(
-        self, key: NestedKey, tensor: torch.Tensor, *, copy_data: bool = True
-    ) -> MemoryMappedTensor:
-        raise RuntimeError(
-            "Making a memory-mapped tensor after instantiation isn't currently allowed for lazy tensordicts."
-            "If this feature is required, open an issue on GitHub to trigger a discussion on the topic!"
-        )
-
-    def share_memory_(self) -> _CustomOpTensorDict:
-        self._source.share_memory_()
-        self.lock_()
-        return self
-
-    @property
-    def _td_dim_names(self):
-        # we also want for _td_dim_names to be accurate
-        if self._source._td_dim_names is None:
-            return None
-        return self.names
-
-    @TensorDictBase.is_locked.getter
-    def is_locked(self) -> bool:
-        return self._source.is_locked
-
-    @_as_context_manager("is_locked")
-    def lock_(self) -> Self:
-        self._source.lock_()
-        return self
-
-    @_erase_cache_first
-    @_as_context_manager("is_locked")
-    def unlock_(self) -> Self:
-        self._source.unlock_()
-        return self
-
-    @_erase_cache_first
-    def _propagate_lock(self, lock_ids, *, is_compiling):
-        return self._source._propagate_lock(lock_ids, is_compiling=is_compiling)
-
-    @_erase_cache_first
-    def _propagate_unlock(self):
-        return self._source._propagate_unlock()
-
-    @property
-    def sorted_keys(self):
-        return self._source.sorted_keys
-
-    def _view(self, *args, **kwargs):
-        raise RuntimeError(
-            "Cannot call `view` on a lazy tensordict. Call `reshape` instead."
-        )
-
-    def _transpose(self, dim0, dim1):
-        raise RuntimeError(
-            "Cannot call `transpose` on a lazy tensordict. Make it dense before calling this method by calling `to_tensordict`."
-        )
-
-    def _permute(
-        self,
-        *args,
-        **kwargs,
-    ):
-        raise RuntimeError(
-            "Cannot call `permute` on a lazy tensordict. Make it dense before calling this method by calling `to_tensordict`."
-        )
-
-    def _squeeze(self, dim=None):
-        raise RuntimeError(
-            "Cannot call `squeeze` on a lazy tensordict. Make it dense before calling this method by calling `to_tensordict`."
-        )
-
-    def _unsqueeze(self, dim: int):
-        raise RuntimeError(
-            "Cannot call `unsqueeze` on a lazy tensordict. Make it dense before calling this method by calling `to_tensordict`."
-        )
-
-    # Override: reduces a dense copy, which is faster than reading each
-    # entry through the view.
-    _cast_reduction = _SubTensorDict._cast_reduction
-
-    _add_batch_dim = TensorDict._add_batch_dim
-
-    _maybe_remove_batch_dim = TensorDict._maybe_remove_batch_dim
-    _remove_batch_dim = TensorDict._remove_batch_dim
-
-
-class _UnsqueezedTensorDict(_CustomOpTensorDict):
-    """A lazy view on an unsqueezed TensorDict.
-
-    When calling `tensordict.unsqueeze(dim)`, a lazy view of this operation is
-    returned such that the following code snippet works without raising an
-    exception::
-
-        assert tensordict.unsqueeze(dim).squeeze(dim) is tensordict
-
-    Examples:
-        >>> from tensordict import TensorDict, set_lazy_legacy
-        >>> import torch
-        >>> td = TensorDict({'a': torch.randn(3, 4)}, batch_size=[3])
-        >>> with set_lazy_legacy(True):
-        ...     td_unsqueeze = td.unsqueeze(-1)
-        ...     print(td_unsqueeze.shape)
-        ...     print(td_unsqueeze.squeeze(-1) is td)
-        torch.Size([3, 1])
-        True
-    """
-
-    def _legacy_squeeze(self, dim: int | None = None) -> Self:
-        if dim is not None and dim < 0:
-            dim = self.batch_dims + dim
-        if dim == self.custom_op_kwargs.get("dim"):
-            return self._source
-        return super()._legacy_squeeze(dim)
-
-    def _stack_onto_(
-        self,
-        list_item: list[CompatibleType],
-        dim: int,
-    ) -> Self:
-        unsqueezed_dim = self.custom_op_kwargs["dim"]
-        diff_to_apply = 1 if dim < unsqueezed_dim else 0
-        list_item_unsqueeze = [
-            item.squeeze(unsqueezed_dim - diff_to_apply) for item in list_item
-        ]
-        return self._source._stack_onto_(list_item_unsqueeze, dim)
-
-    # Override: the names come from the source.
-    @TensorDictBase.names.getter
-    def names(self):
-        names = list(self._source.names)
-        dim = self.custom_op_kwargs.get("dim")
-        names.insert(dim, None)
-        return names
-
-
-class _SqueezedTensorDict(_CustomOpTensorDict):
-    """A lazy view on a squeezed TensorDict.
-
-    See the `UnsqueezedTensorDict` class documentation for more information.
-
-    """
-
-    def _legacy_unsqueeze(self, dim: int) -> Self:
-        if dim < 0:
-            dim = self.batch_dims + dim + 1
-        inv_op_dim = self.inv_op_kwargs.get("dim")
-        if inv_op_dim < 0:
-            inv_op_dim = self.batch_dims + inv_op_dim + 1
-        if dim == inv_op_dim:
-            return self._source
-        return super()._legacy_unsqueeze(dim)
-
-    def _stack_onto_(
-        self,
-        list_item: list[CompatibleType],
-        dim: int,
-    ) -> Self:
-        squeezed_dim = self.custom_op_kwargs["dim"]
-        # dim=0, squeezed_dim=2, [3, 4, 5] [3, 4, 1, 5] [[4, 5], [4, 5], [4, 5]] => unsq 1
-        # dim=1, squeezed_dim=2, [3, 4, 5] [3, 4, 1, 5] [[3, 5], [3, 5], [3, 5], [3, 4]] => unsq 1
-        # dim=2, squeezed_dim=2, [3, 4, 5] [3, 4, 1, 5] [[3, 4], [3, 4], ...] => unsq 2
-        diff_to_apply = 1 if dim < squeezed_dim else 0
-        list_item_unsqueeze = [
-            item.unsqueeze(squeezed_dim - diff_to_apply) for item in list_item
-        ]
-        return self._source._stack_onto_(list_item_unsqueeze, dim)
-
-    # Override: the names come from the source.
-    @TensorDictBase.names.getter
-    def names(self):
-        names = list(self._source.names)
-        dim = self.custom_op_kwargs["dim"]
-        if self._source.batch_size[dim] == 1:
-            del names[dim]
-        return names
-
-
-class _ViewedTensorDict(_CustomOpTensorDict):
-    def _update_custom_op_kwargs(self, source_tensor: Tensor) -> dict[str, Any]:
-        new_dim_list = list(self.custom_op_kwargs.get("size"))
-        new_dim_list += list(source_tensor.shape[self._source.batch_dims :])
-        new_dim = torch.Size(new_dim_list)
-        new_dict = deepcopy(self.custom_op_kwargs)
-        new_dict.update({"size": new_dim})
-        return new_dict
-
-    def _update_inv_op_kwargs(self, tensor: Tensor) -> dict:
-        size = list(self.inv_op_kwargs.get("size"))
-        size += list(_shape(tensor)[self.batch_dims :])
-        new_dim = torch.Size(size)
-        new_dict = deepcopy(self.inv_op_kwargs)
-        new_dict.update({"size": new_dim})
-        return new_dict
-
-    def _legacy_view(
-        self, *shape: int, size: list | tuple | torch.Size | None = None
-    ) -> Self:
-        if len(shape) == 0 and size is not None:
-            return self._legacy_view(*size)
-        elif len(shape) == 1 and isinstance(shape[0], (list, tuple, torch.Size)):
-            return self._legacy_view(*shape[0])
-        elif not isinstance(shape, torch.Size):
-            shape = _infer_size_impl(shape, self.batch_size.numel())
-            shape = torch.Size(shape)
-        if shape == self._source.batch_size:
-            return self._source
-        return super()._legacy_view(*shape)
-
-    # Override: a view has no dim names.
-    @TensorDictBase.names.getter
-    def names(self):
-        return [None] * self.ndim
-
-
-class _TransposedTensorDict(_CustomOpTensorDict):
-    """A lazy view on a TensorDict with two batch dimensions transposed.
-
-    When calling `tensordict.permute(dims_list, dim)`, a lazy view of this operation is
-    returned such that the following code snippet works without raising an
-    exception::
-
-        assert tensordict.transpose(dims_list, dim).transpose(dims_list, dim) is tensordict
-
-    """
-
-    def _legacy_transpose(self, dim0, dim1) -> Self:
-        if dim0 < 0:
-            dim0 = self.ndim + dim0
-        if dim1 < 0:
-            dim1 = self.ndim + dim1
-        if any((dim0 < 0, dim1 < 0)):
-            raise ValueError(
-                "The provided dimensions are incompatible with the tensordict batch-size."
-            )
-        if dim0 == dim1:
-            return self
-        dims = (self.inv_op_kwargs.get("dim0"), self.inv_op_kwargs.get("dim1"))
-        if dim0 in dims and dim1 in dims:
-            return self._source
-        return super()._legacy_transpose(dim0, dim1)
-
-    def add_missing_dims(
-        self, num_dims: int, batch_dims: tuple[int, ...]
-    ) -> tuple[int, ...]:
-        dim_diff = num_dims - len(batch_dims)
-        all_dims = list(range(num_dims))
-        for i, x in enumerate(batch_dims):
-            if x < 0:
-                x = x - dim_diff
-            all_dims[i] = x
-        return tuple(all_dims)
-
-    def _update_custom_op_kwargs(self, source_tensor: Tensor) -> dict[str, Any]:
-        return self.custom_op_kwargs
-
-    def _update_inv_op_kwargs(self, tensor: Tensor) -> dict[str, Any]:
-        return self.custom_op_kwargs
-
-    def _stack_onto_(
-        self,
-        list_item: list[CompatibleType],
-        dim: int,
-    ) -> Self:
-        trsp = self.custom_op_kwargs["dim0"], self.custom_op_kwargs["dim1"]
-        if dim == trsp[0]:
-            dim = trsp[1]
-        elif dim == trsp[1]:
-            dim = trsp[0]
-
-        list_permuted_items = []
-        for item in list_item:
-            list_permuted_items.append(item.transpose(*trsp))
-        self._source._stack_onto_(list_permuted_items, dim)
-        return self
-
-    # Override: the names come from the source.
-    @TensorDictBase.names.getter
-    def names(self):
-        names = list(self._source.names)
-        dim0 = self.custom_op_kwargs["dim0"]
-        dim1 = self.custom_op_kwargs["dim1"]
-        names = [
-            names[dim0] if i == dim1 else names[dim1] if i == dim0 else name
-            for i, name in enumerate(names)
-        ]
-        return names
-
-
-class _PermutedTensorDict(_CustomOpTensorDict):
-    """A lazy view on a TensorDict with the batch dimensions permuted.
-
-    When calling `tensordict.permute(dims_list, dim)`, a lazy view of this operation is
-    returned such that the following code snippet works without raising an
-    exception::
-
-        assert tensordict.permute(dims_list, dim).permute(dims_list, dim) is tensordict
-
-    Examples:
-        >>> from tensordict import TensorDict, set_lazy_legacy
-        >>> import torch
-        >>> td = TensorDict({'a': torch.randn(4, 5, 6, 9)}, batch_size=[4, 5, 6])
-        >>> with set_lazy_legacy(True):
-        ...     td_permute = td.permute(dims=(2, 1, 0))
-        ...     print(td_permute.shape)
-        ...     print(td_permute.permute(dims=(2, 1, 0)) is td)
-        torch.Size([6, 5, 4])
-        True
-
-    """
-
-    def _legacy_permute(
-        self,
-        *dims_list: int,
-        dims: Sequence[int] | None = None,
-    ) -> Self:
-        if len(dims_list) == 0:
-            dims_list = dims
-        elif len(dims_list) == 1 and not isinstance(dims_list[0], int):
-            dims_list = dims_list[0]
-        if len(dims_list) != len(self.shape):
-            raise RuntimeError(
-                f"number of dims don't match in permute (got {len(dims_list)}, expected {len(self.shape)}"
-            )
-        if not len(dims_list) and not self.batch_dims:
-            return self
-        if list(dims_list) == list(range(self.batch_dims)):
-            return self
-        if sorted(range(len(dims_list)), key=dims_list.__getitem__) == list(
-            self.inv_op_kwargs.get("dims")
-        ):
-            return self._source
-        return super()._legacy_permute(*dims_list)
-
-    def add_missing_dims(
-        self, num_dims: int, batch_dims: tuple[int, ...]
-    ) -> tuple[int, ...]:
-        # Adds the feature dimensions to the permute dims
-        dim_diff = num_dims - len(batch_dims)
-        all_dims = list(range(num_dims))
-        for i, x in enumerate(batch_dims):
-            if x < 0:
-                x = x - dim_diff
-            all_dims[i] = x
-        return tuple(all_dims)
-
-    def _update_custom_op_kwargs(self, source_tensor: Tensor) -> dict[str, Any]:
-        new_dims = self.add_missing_dims(
-            len(source_tensor.shape), self.custom_op_kwargs["dims"]
-        )
-        kwargs = dict(self.custom_op_kwargs)
-        kwargs.update({"dims": new_dims})
-        return kwargs
-
-    def _update_inv_op_kwargs(self, tensor: Tensor) -> dict[str, Any]:
-        new_dims = self.add_missing_dims(
-            self._source.batch_dims + len(_shape(tensor)[self.batch_dims :]),
-            self.custom_op_kwargs["dims"],
-        )
-        kwargs = deepcopy(self.custom_op_kwargs)
-        kwargs.update({"dims": tuple(np.argsort(new_dims))})
-        return kwargs
-
-    def _stack_onto_(
-        self,
-        list_item: list[CompatibleType],
-        dim: int,
-    ) -> Self:
-        permute_dims = self.custom_op_kwargs["dims"]
-        inv_permute_dims = np.argsort(permute_dims)
-        new_dim = [i for i, v in enumerate(inv_permute_dims) if v == dim][0]
-        inv_permute_dims = [p for p in inv_permute_dims if p != dim]
-        inv_permute_dims = np.argsort(np.argsort(inv_permute_dims))
-
-        list_permuted_items = []
-        for item in list_item:
-            # tolist(): Python ints, since permute takes a single non-int
-            # argument to be a list of dims
-            perm = inv_permute_dims.tolist() + list(
-                range(self.batch_dims - 1, item.ndimension())
-            )
-            list_permuted_items.append(item.permute(*perm))
-        self._source._stack_onto_(list_permuted_items, new_dim)
-        return self
-
-    # Override: the names come from the source.
-    @TensorDictBase.names.getter
-    def names(self):
-        names = list(self._source.names)
-        return [names[i] for i in self.custom_op_kwargs["dims"]]
-
-
 def _iter_items_lazystack(
     tensordict: LazyStackedTensorDict,
 ) -> Iterator[tuple[str, CompatibleType]]:
@@ -7852,10 +7466,16 @@ def _iter_items_lazystack(
             yield key, values
 
 
+_set_lazy_stack_type(LazyStackedTensorDict)
 _register_tensor_class(LazyStackedTensorDict)
-_register_tensor_class(_CustomOpTensorDict)
-_register_tensor_class(_PermutedTensorDict)
-_register_tensor_class(_SqueezedTensorDict)
-_register_tensor_class(_UnsqueezedTensorDict)
-_register_tensor_class(_TransposedTensorDict)
-_register_tensor_class(_ViewedTensorDict)
+
+
+# The classes that pickles of the lazy views of tensordict 0.16 and older name,
+# as plain names: a module __getattr__ would run at every import from this
+# module inside a function.
+_CustomOpTensorDict = _SavedView
+_UnsqueezedTensorDict = _SavedView
+_SqueezedTensorDict = _SavedView
+_ViewedTensorDict = _SavedView
+_TransposedTensorDict = _SavedView
+_PermutedTensorDict = _SavedView

@@ -135,13 +135,13 @@ class TensorCollection:
     @overload
     def amin(
         self,
-        dim: builtins.int | _NoDefault = ...,
+        dim: builtins.int | tuple[builtins.int, ...] | _NoDefault = ...,
         keepdim: builtins.bool = False,
     ) -> Self: ...
     @overload
     def amin(
         self,
-        dim: builtins.int | _NoDefault = ...,
+        dim: builtins.int | tuple[builtins.int, ...] | _NoDefault = ...,
         keepdim: builtins.bool = False,
         *,
         reduce: builtins.bool,
@@ -166,13 +166,13 @@ class TensorCollection:
     @overload
     def amax(
         self,
-        dim: builtins.int | _NoDefault = ...,
+        dim: builtins.int | tuple[builtins.int, ...] | _NoDefault = ...,
         keepdim: builtins.bool = False,
     ) -> Self: ...
     @overload
     def amax(
         self,
-        dim: builtins.int | _NoDefault = ...,
+        dim: builtins.int | tuple[builtins.int, ...] | _NoDefault = ...,
         keepdim: builtins.bool = False,
         *,
         reduce: builtins.bool,
@@ -265,7 +265,7 @@ class TensorCollection:
     @overload
     def prod(
         self,
-        dim: builtins.int | tuple[builtins.int] = ...,
+        dim: builtins.int = ...,
         keepdim: builtins.bool = ...,
         *,
         dtype: torch.dtype | None = None,
@@ -273,7 +273,7 @@ class TensorCollection:
     @overload
     def prod(
         self,
-        dim: builtins.int | tuple[builtins.int] = ...,
+        dim: builtins.int = ...,
         keepdim: builtins.bool = ...,
         *,
         dtype: torch.dtype | None = None,
@@ -381,7 +381,7 @@ class TensorCollection:
     def quantile(
         self,
         q: builtins.float | torch.Tensor,
-        dim: builtins.int | tuple[builtins.int] = ...,
+        dim: builtins.int = ...,
         keepdim: builtins.bool = ...,
         *,
         interpolation: str = "linear",
@@ -390,7 +390,7 @@ class TensorCollection:
     def quantile(
         self,
         q: builtins.float | torch.Tensor,
-        dim: builtins.int | tuple[builtins.int] = ...,
+        dim: builtins.int = ...,
         keepdim: builtins.bool = ...,
         *,
         interpolation: str = "linear",
@@ -400,7 +400,7 @@ class TensorCollection:
     def quantile(
         self,
         q: builtins.float | torch.Tensor,
-        dim: builtins.int | tuple[builtins.int] = ...,
+        dim: builtins.int = ...,
         keepdim: builtins.bool = ...,
         *,
         interpolation: str = "linear",
@@ -809,7 +809,6 @@ class TensorCollection:
     def pin_memory(
         self, num_threads: builtins.int | None = None, inplace: builtins.bool = False
     ) -> Self: ...
-    def pin_memory_(self, num_threads: builtins.int = 0) -> Self: ...
     def cpu(self, **kwargs) -> Self: ...
     def cuda(
         self, device: builtins.int | str | torch.device | None = None, **kwargs
@@ -952,13 +951,6 @@ class TensorCollection:
         robust_key: builtins.bool | None = True,
         **kwargs,
     ) -> Self: ...
-    def load_(
-        self,
-        prefix: str | Path,
-        *args,
-        robust_key: builtins.bool | None = True,
-        **kwargs,
-    ): ...
     @classmethod
     def load_memmap(
         cls,
@@ -988,7 +980,6 @@ class TensorCollection:
         inplace: builtins.bool = False,
         *,
         non_blocking: builtins.bool = False,
-        **kwargs: Any,
     ) -> Self: ...
     def set_non_tensor(self, key: NestedKey, value: Any): ...
     def get_non_tensor(self, key: NestedKey, default=...): ...
@@ -1029,7 +1020,6 @@ class TensorCollection:
         keys_to_update: Sequence[NestedKey] | None = None,
         is_leaf: Callable[[builtins.type], builtins.bool] | None = None,
         update_batch_size: builtins.bool = False,
-        ignore_lock: builtins.bool = False,
     ) -> Self: ...
     def update_(
         self,
@@ -1591,7 +1581,7 @@ class TensorCollection:
         out: str | tuple[str, str],
         columns: dict[str, str] | None = None,
         writer: MDSWriter | None = None,
-        finish_writer: builtins.bool | None = None,
+        finish_writer: builtins.bool = False,
     ) -> None: ...
     def to_dict(
         self,

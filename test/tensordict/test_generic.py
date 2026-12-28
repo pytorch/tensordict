@@ -56,8 +56,8 @@ from tensordict import (
     TensorDict,
     TypedTensorDict,
 )
+from tensordict._base import device as td_device, serialization as td_serialization
 from tensordict._indexing import convert_ellipsis_to_idx
-from tensordict._lazy import _CustomOpTensorDict
 from tensordict._td import _SubTensorDict, _TensorDictKeysView, is_tensor_collection
 from tensordict._torch_func import _stack as stack_td, TD_HANDLED_FUNCTIONS
 from tensordict.base import _NESTED_TENSORS_AS_LISTS, NO_DEFAULT, TensorDictBase
@@ -75,6 +75,7 @@ from tensordict.memmap import MemoryMappedTensor
 from tensordict.nn import TensorDictParams
 from tensordict.tensorclass import MetaData, NonTensorData, NonTensorStack
 from tensordict.utils import (
+    _cast_scalar,
     _getitem_batch_size,
     _LOCK_ERROR,
     _NUMPY_TO_TORCH_DTYPE_DICT,
@@ -103,7 +104,6 @@ if os.getenv("PYTORCH_TEST_FBCODE"):
         DummyPicklableClass,
         get_available_devices,
         is_npu_available,
-        legacy_lazy_mode,
         streaming_dataset,
         TestTensorDictsBase,
     )
@@ -114,7 +114,6 @@ else:
         DummyPicklableClass,
         get_available_devices,
         is_npu_available,
-        legacy_lazy_mode,
         streaming_dataset,
         TestTensorDictsBase,
     )
@@ -331,18 +330,6 @@ class TestGeneric:
         subtd.batch_size = [3, 2]
         subtd.to_tensordict(retain_none=True).batch_size = [3]
 
-        td = TensorDict({"a": torch.randn(3, 4)}, [3, 4])
-        with legacy_lazy_mode():
-            td_u = td.unsqueeze(0)
-            with pytest.raises(
-                RuntimeError,
-                match=re.escape(
-                    "Modifying the batch size of a lazy representation of a tensordict is not permitted. Consider instantiating the tensordict first by calling `td = td.to_tensordict()` before resetting the batch size."
-                ),
-            ):
-                td_u.batch_size = [1]
-            td_u.to_tensordict(retain_none=True).batch_size = [1]
-
     @pytest.mark.parametrize("count_duplicates", [False, True])
     def test_bytes(self, count_duplicates, device_fixture):
         tensor = torch.zeros(3)
@@ -436,6 +423,53 @@ class TestGeneric:
         assert (td_out["key1"] != 0).all()
         assert (td_out["key2"] != 0).all()
         assert (td_out["key3", "key4"] != 0).all()
+
+    @pytest.mark.parametrize("n", [1, 2, 5])
+    def test_cat_reads_exact_tensordicts_directly(self, n, monkeypatch):
+        # #3636: torch.cat made a method call per entry and input
+        def make(i):
+            entries = {
+                "a": torch.full((i + 1, 2, 3), i),
+                "n": TensorDict(b=torch.rand(i + 1, 2), batch_size=[i + 1, 2]),
+                "c": torch.rand(i + 1, 2),
+            }
+            # the result has the keys in the order of the first input
+            order = list(entries) if i == 0 else sorted(entries, reverse=True)
+            return TensorDict(
+                {key: entries[key] for key in order},
+                batch_size=[i + 1, 2],
+                names=["time", None],
+            )
+
+        tds = [make(i) for i in range(n)]
+        reads = []
+        get_str = TensorDict._get_str
+
+        def counting_get_str(self, key, *args, **kwargs):
+            reads.append(key)
+            return get_str(self, key, *args, **kwargs)
+
+        with monkeypatch.context() as m:
+            m.setattr(TensorDict, "_get_str", counting_get_str)
+            result = torch.cat(tds, 0)
+        assert not reads
+        assert type(result) is TensorDict
+        assert list(result.keys()) == ["a", "n", "c"]
+        assert result.batch_size == (n * (n + 1) // 2, 2)
+        assert result.names == ["time", None]
+        for key in ("a", "c", ("n", "b")):
+            assert (result[key] == torch.cat([td[key] for td in tds], 0)).all()
+
+    def test_cat_subclass_reads_through_get_str(self):
+        # #3636: only exact TensorDicts are read from their dicts
+        class Doubled(TensorDict):
+            def _get_str(self, key, default, **kwargs):
+                return 2 * super()._get_str(key, default, **kwargs)
+
+        td = TensorDict(a=torch.ones(2), batch_size=[2])
+        doubled = Doubled(a=torch.ones(2), batch_size=[2])
+        result = torch.cat([td, td, doubled], 0)
+        assert result["a"].tolist() == [1, 1, 1, 1, 2, 2]
 
     def test_cat_from_tensordict(self):
         td = TensorDict(
@@ -827,13 +861,13 @@ class TestGeneric:
                     warnings.simplefilter("error")
                     with pytest.raises(IndexError):
                         td[index]
-        # a tensor or list index on the ragged dim still indexes the leaves
+        # a tensor or list index on the ragged dim raises too, since
+        # TensorDict 0.17 (#3202)
         leaf = self._jagged("ragged_dim_1")
         td = TensorDict(ids=leaf, batch_size=[6])
         for idx in (torch.tensor([2, 0]), [0, 2]):
-            with pytest.warns(FutureWarning, match="past the batch dims"):
-                result = td[1, idx]
-            torch.testing.assert_close(result["ids"], leaf[1][idx])
+            with pytest.raises(IndexError, match="td.apply"):
+                td[1, idx]
 
     @pytest.mark.parametrize("recurse", [True, False])
     def test_clone_empty(self, recurse):
@@ -994,6 +1028,122 @@ class TestGeneric:
         tc_clone = tc.clone()
         assert tc_clone.x.dtype == dtype
         assert torch.equal(tc_clone.x.view(int_dtype), bits)
+
+    @pytest.mark.parametrize("others", [False, True])
+    @pytest.mark.parametrize(
+        "kind",
+        ["nested", "coo", "csr", "csc", "bsr", "bsc", "qtensor", "qchannel", "mkldnn"],
+    )
+    def test_clone_device_layouts_without_add(self, kind, others):
+        # #4149: the clone of a tensordict that has a device raised for a nested,
+        # sparse, quantized, or MKL-DNN leaf
+        eye = torch.eye(4)
+        with warnings.catch_warnings():
+            # torch warns that these kinds are in beta, unchecked, or deprecated
+            warnings.filterwarnings("ignore", category=UserWarning)
+            if kind == "nested":
+                x = torch.nested.nested_tensor([torch.ones(2), torch.ones(3)])
+            elif kind == "coo":
+                # not coalesced: the index 0 is there twice
+                x = torch.sparse_coo_tensor([[0, 0, 2]], [1.0, 2.0, 3.0], (4,))
+            elif kind == "mkldnn":
+                if not torch.backends.mkldnn.is_available():
+                    pytest.skip("this torch has no MKL-DNN")
+                x = eye.to_mkldnn()
+            elif kind in ("qtensor", "qchannel"):
+                if set(torch.backends.quantized.supported_engines) <= {"none"}:
+                    pytest.skip("this torch has no quantization")
+                if kind == "qtensor":
+                    x = torch.quantize_per_tensor(eye, 0.1, 3, torch.qint8)
+                else:
+                    scales = torch.tensor([0.1, 0.2, 0.3, 0.4], dtype=torch.float64)
+                    zeros = torch.zeros(4, dtype=torch.long)
+                    x = torch.quantize_per_channel(eye, scales, zeros, 0, torch.qint8)
+            else:
+                blocks = {"blocksize": (2, 2)} if kind.startswith("b") else {}
+                x = getattr(eye, f"to_sparse_{kind}")(**blocks)
+
+        def parts(value):
+            # the plain tensors that hold the data of value
+            if kind == "nested":
+                return value.unbind()
+            if kind == "coo":
+                return value._indices(), value._values()
+            if kind in ("csr", "bsr"):
+                return value.crow_indices(), value.col_indices(), value.values()
+            if kind in ("csc", "bsc"):
+                return value.ccol_indices(), value.row_indices(), value.values()
+            if kind == "mkldnn":
+                return (value.to_dense(),)
+            return (value.int_repr(),)
+
+        @tensorclass
+        class Data:
+            x: torch.Tensor
+
+        def make():
+            td = TensorDict(x=x, device="cpu")
+            if others:
+                td["f32"] = torch.tensor([-0.0, 1.0])
+                td["i64"] = torch.arange(3)
+            return td
+
+        for clone in (
+            make().clone(),
+            make().lock_().clone(),
+            deepcopy(make()),
+            TensorDict(n=make(), device="cpu").clone()["n"],
+            lazy_stack([make(), make()]).clone()[1],
+            Data(x=x, device="cpu").clone(),
+        ):
+            assert clone.device == torch.device("cpu")
+            assert not clone.is_locked
+            value = clone.get("x")
+            assert value is not x
+            assert value.dtype == x.dtype
+            assert value.layout == x.layout
+            assert value.is_nested == x.is_nested
+            for part, source in zip(parts(value), parts(x)):
+                assert torch.equal(part, source)
+                # the clone does not share memory with its source
+                assert part.data_ptr() != source.data_ptr()
+            if kind == "coo":
+                assert not value.is_coalesced()
+            elif kind == "qtensor":
+                assert (value.q_scale(), value.q_zero_point()) == (0.1, 3)
+            elif kind == "qchannel":
+                assert torch.equal(value.q_per_channel_scales(), scales)
+            if kind in ("qtensor", "qchannel"):
+                # int_repr() returns a copy
+                assert value.data_ptr() != x.data_ptr()
+            if others and not is_tensorclass(clone):
+                assert torch.signbit(clone["f32"]).tolist() == [True, False]
+                assert clone["i64"].tolist() == [0, 1, 2]
+
+    def test_clone_device_out_of_memory(self):
+        # #4149: if torch runs out of memory, clone() does not try again
+        td = TensorDict(x=torch.ones(3), device="cpu")
+        error = torch.OutOfMemoryError("simulated")
+        with (
+            mock.patch.object(torch, "_foreach_add", side_effect=error),
+            mock.patch.object(torch.Tensor, "clone") as clone,
+            pytest.raises(torch.OutOfMemoryError, match="simulated"),
+        ):
+            td.clone()
+        clone.assert_not_called()
+
+    def test_clone_device_jit_trace(self, monkeypatch):
+        # #4149: under torch.jit.trace the clone still raises: the failed add
+        # drops the state of the trace, so a trace that goes on crashes Python.
+        # The newest torch has no torch.jit.trace: patch the test for it.
+        td = TensorDict(x=torch.eye(3).to_sparse(), device="cpu")
+        assert td.clone()["x"].is_sparse
+        monkeypatch.setattr(tensordict_base, "_is_jit_tracing", lambda: True)
+        with pytest.raises(RuntimeError, match="sparse"):
+            td.clone()
+        # a clone that needs no second try works
+        td = TensorDict(x=torch.ones(3), device="cpu")
+        assert torch.equal(td.clone()["x"], td["x"])
 
     @pytest.mark.skipif(
         is_npu_available(), reason="torch.nested_tensor is not adapted on NPU currently"
@@ -1273,6 +1423,55 @@ class TestGeneric:
             for actual, leaf in zip(out.values(True, True), leaves, strict=True):
                 assert actual.dtype == leaf.dtype
                 assert torch.equal(actual, leaf)
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("use_buffer", [False, True])
+    def test_consolidate_complex128(self, num_threads, use_buffer, tmp_path):
+        # #3946: the byte view of a complex128 leaf must start at a multiple
+        # of 16, even when the leaves before it take 24 bytes.
+        a = torch.arange(3)
+        c = torch.tensor([1 + 2j, 3 + 4j], dtype=torch.complex128)
+        td = TensorDict(a=a, nested={"c": c}, d=c + 1)
+        expected = torch.cat(
+            [
+                a.view(torch.uint8),
+                torch.zeros(8, dtype=torch.uint8),
+                c.view(torch.uint8),
+                (c + 1).view(torch.uint8),
+            ]
+        )
+        path = tmp_path / "td.bin"
+        saved = td.consolidate(
+            filename=path, num_threads=num_threads, use_buffer=use_buffer
+        )
+        shared = td.consolidate(
+            share_memory=True, inplace=True, num_threads=num_threads
+        )
+        assert shared is td
+        for out in (shared, saved, TensorDict.from_consolidated(path)):
+            assert torch.equal(out._consolidated["storage"], expected)
+            assert torch.equal(out["a"], a)
+            assert torch.equal(out["nested", "c"], c)
+            assert torch.equal(out["d"], c + 1)
+
+    def test_consolidate_complex128_lazy_stack(self):
+        c = torch.tensor([1 + 2j], dtype=torch.complex128)
+        points = lazy_stack([_LazyStackPoint(x=c), _LazyStackPoint(x=c + 1)])
+        td = TensorDict(a=torch.ones(1, dtype=torch.uint8), points=points)
+        out = td.consolidate()
+        assert torch.equal(out["points"][0].x, c)
+        assert torch.equal(out["points"][1].x, c + 1)
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    def test_consolidate_complex128_njt(self, num_threads):
+        values = torch.tensor([1 + 2j, 3 + 4j, 5 + 6j], dtype=torch.complex128)
+        njt = torch.nested.nested_tensor_from_jagged(
+            values, offsets=torch.tensor([0, 1, 3])
+        )
+        td = TensorDict(a=torch.arange(3), njt=njt)
+        out = td.consolidate(num_threads=num_threads)
+        assert torch.equal(out["njt"].values(), values)
+        assert torch.equal(out["njt"].offsets(), njt.offsets())
 
     @pytest.mark.parametrize("num_threads", [0, 2, 4])
     @pytest.mark.parametrize("batch", [32, 33])
@@ -1569,6 +1768,32 @@ class TestGeneric:
         check(source.consolidate(filename=path))
         check(TensorDict.from_consolidated(path))
 
+    @pytest.mark.parametrize(
+        "value",
+        [
+            lambda: TensorDict(h=torch.arange(2), w=torch.ones(2), batch_size=[2]),
+            lambda: _LazyStackPoint(x=torch.arange(2.0), batch_size=[2]),
+            lambda: lazy_stack([TensorDict(h=torch.full((2,), n)) for n in (1, 2)]),
+            lambda: NonTensorStack("small", "large"),
+        ],
+        ids=["tensordict", "tensorclass", "lazy_stack", "strings"],
+    )
+    def test_consolidate_entry_named_size(self, value, tmp_path):
+        # #3616: each way back dropped the entry, without an error
+        td = TensorDict(a=torch.ones(2), size=value(), batch_size=[2])
+        td = TensorDict(nested=td, size=value(), batch_size=[2])
+        path = tmp_path / "td.bin"
+        td.consolidate(filename=path)
+        torch.save(td.consolidate(), tmp_path / "td.pt")
+        for result in (
+            pickle.loads(pickle.dumps(td.consolidate())),
+            torch.load(tmp_path / "td.pt", weights_only=False),
+            TensorDict.from_consolidated(path),
+        ):
+            for key in ("size", ("nested", "size")):
+                assert type(result.get(key)) is type(td.get(key))
+            assert (result == td).all()
+
     @staticmethod
     def _quantized_tensor():
         with warnings.catch_warnings():
@@ -1795,13 +2020,14 @@ class TestGeneric:
         assert pin_memory_args == [True]
         assert out.is_consolidated()
         assert (out == td).all()
-        # Without pin_memory, with inplace=True, return_early=True, an
-        # accelerator device or a filename, self is still returned
+        # Without pin_memory, with inplace=True, return_early=True or a
+        # filename, self is still returned; another device is honored (#3116)
         assert td.consolidate() is td
         assert td.consolidate(pin_memory=True, inplace=True) is td
         assert td.consolidate(pin_memory=True, num_threads=2, return_early=True) is td
-        with pytest.warns(FutureWarning, match="ignores device='cuda'"):
-            assert td.consolidate(pin_memory=True, device="cuda") is td
+        meta = td.consolidate(pin_memory=True, device="meta")
+        assert meta is not td
+        assert meta.is_consolidated() and meta["b", "c"].device.type == "meta"
         filename = Path(tmpdir) / "file.td"
         td_file = td.contiguous().consolidate(filename=filename)
         assert td_file.consolidate(filename=filename, pin_memory=True) is td_file
@@ -1810,16 +2036,18 @@ class TestGeneric:
         assert td.consolidate(pin_memory=True) is td
 
     def test_consolidate_consolidated_ignored_args_warn(self, tmpdir):
-        # An already consolidated tensordict returns self and ignores device,
-        # share_memory and another filename: it warns about them, and announces
-        # that device and share_memory are honoured from TensorDict 0.17 (#3116)
+        # An already consolidated tensordict honors device and share_memory
+        # as one that is not consolidated does (#3116), and returns self for
+        # another filename, with a warning
         td = TensorDict(a=torch.zeros(3), b={"c": torch.ones(3)}).consolidate()
-        with pytest.warns(
-            FutureWarning, match="ignores device='meta'.*TensorDict 0.17"
-        ):
-            assert td.consolidate(device="meta") is td
-        with pytest.warns(FutureWarning, match="ignores share_memory=True"):
-            assert td.consolidate(share_memory=True) is td
+        meta = td.consolidate(device="meta")
+        assert meta is not td and meta.is_consolidated()
+        assert meta._consolidated["storage"].device == torch.device("meta")
+        assert meta["b", "c"].device == torch.device("meta")
+        shared_td = td.consolidate(share_memory=True)
+        assert shared_td is not td and shared_td.is_consolidated()
+        assert shared_td._consolidated["storage"].is_shared()
+        assert (shared_td == td).all()
         filename = Path(tmpdir) / "file.td"
         td_file = td.contiguous().consolidate(filename=filename)
         other = Path(tmpdir) / "other.td"
@@ -1839,6 +2067,24 @@ class TestGeneric:
         assert shared.consolidate(share_memory=True) is shared
         assert td_file.consolidate(filename=filename, share_memory=True) is td_file
         assert td_file.consolidate(share_memory=True) is td_file
+
+    def test_consolidate_consolidated_inplace(self, tmpdir):
+        # #3116: with inplace=True, a new device or shared memory is honored
+        # as for a tensordict that is not consolidated: a locked one raises,
+        # an unlocked one is consolidated in place
+        td = TensorDict(a=torch.zeros(3), b={"c": torch.ones(3)}).consolidate()
+        for kwargs in ({"device": "meta"}, {"share_memory": True}):
+            with pytest.raises(RuntimeError, match="Cannot modify locked TensorDict"):
+                td.consolidate(inplace=True, **kwargs)
+        assert td.consolidate(inplace=True) is td
+        filename = Path(tmpdir) / "file.td"
+        td.contiguous().consolidate(filename=filename)
+        loaded = TensorDict.from_consolidated(filename)
+        assert not loaded.is_locked
+        assert loaded.consolidate(device="meta", inplace=True) is loaded
+        assert loaded.is_consolidated()
+        assert loaded["b", "c"].device == torch.device("meta")
+        assert loaded._consolidated["storage"].device == torch.device("meta")
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     def test_consolidate_pin_memory_consolidated_cuda(self):
@@ -2530,6 +2776,126 @@ class TestGeneric:
             assert len(result["ls"].tensordicts) == 3
             result.apply(lambda x: x + 1)
 
+    @pytest.mark.parametrize("kind", ["dense", "dense_inplace", "lazy", "tensorclass"])
+    @pytest.mark.parametrize("op", ["clear_to", "to"])
+    def test_consolidated_device_serialized(self, kind, op):
+        # #3860: after to(device), pickle and torch.save rebuilt a
+        # consolidated tensordict with the device of consolidate(), not the
+        # device of its storage. clear_device_() and auto_device_() still give
+        # copies with the old device: that part stays open.
+        if kind == "lazy":
+            td = LazyStackedTensorDict(
+                *[
+                    TensorDict(
+                        a=torch.zeros(3),
+                        b={"c": torch.zeros(3, 4)},
+                        d="a string",
+                        batch_size=[3],
+                        device="cpu",
+                    )
+                    for _ in range(2)
+                ],
+                stack_dim=0,
+            )
+        elif kind == "tensorclass":
+            td = _LazyStackPoint(x=torch.zeros(2, 3), batch_size=[2], device="cpu")
+        else:
+            td = TensorDict(
+                a=torch.zeros(2, 3),
+                b={"c": torch.zeros(2, 3, 4)},
+                d="a string",
+                batch_size=[2],
+                device="cpu",
+            )
+        td = td.consolidate(inplace=kind == "dense_inplace")
+        if op == "clear_to":
+            td = td.clear_device_().to("cpu")
+        else:
+            td = td.to("meta")
+        buffer = io.BytesIO()
+        torch.save(td, buffer)
+        buffer.seek(0)
+        for result in (
+            pickle.loads(pickle.dumps(td)),
+            torch.load(buffer, weights_only=False),
+        ):
+            assert type(result) is type(td)
+            assert result.device == td.device
+            if kind != "tensorclass":
+                assert result["b"].device == td["b"].device
+                assert result.get("d").device == td.get("d").device
+
+    @pytest.mark.parametrize("order", ["consolidate_to", "to_consolidate"])
+    def test_consolidated_device_from_storage(self, order):
+        # #3860: torch.load(map_location=...) rebuilds a consolidated
+        # tensordict over a storage of another device. Its device comes from
+        # the storage, not from the metadata. meta stands for an accelerator.
+        src = TensorDict(
+            a=torch.zeros(3), b={"c": torch.zeros(3)}, d="a string", batch_size=[3]
+        ).to("cpu")
+        if order == "consolidate_to":
+            src = src.consolidate()
+            moved = src.to("meta")
+            moved._consolidated["storage"] = src._consolidated["storage"]
+        else:
+            moved = src.to("meta").consolidate()
+            moved._consolidated["storage"] = torch.zeros(
+                moved._consolidated["storage"].shape, dtype=torch.uint8
+            )
+        buffer = io.BytesIO()
+        torch.save(moved, buffer)
+        buffer.seek(0)
+        result = torch.load(buffer, weights_only=False)
+        assert result.device == torch.device("cpu")
+        assert result["a"].device == torch.device("cpu")
+        assert result["b"].device == torch.device("cpu")
+        assert result.get("d").device == torch.device("cpu")
+        assert result.to("meta")["a"].device == torch.device("meta")
+
+    @pytest.mark.parametrize("how", ["pickle", "torch.load", "ForkingPickler"])
+    def test_consolidated_device_index_kept(self, how):
+        # #3860: a CPU storage reports no device index, so a rebuild keeps the
+        # cpu:0 that the record names
+        td = TensorDict(a=torch.zeros(3), s="x", batch_size=[3], device="cpu:0")
+        td = td.consolidate()
+        if how == "pickle":
+            result = pickle.loads(pickle.dumps(td))
+        elif how == "torch.load":
+            buffer = io.BytesIO()
+            torch.save(td, buffer)
+            buffer.seek(0)
+            result = torch.load(buffer, weights_only=False)
+        else:
+            buffer = io.BytesIO()
+            ForkingPickler(buffer, pickle.HIGHEST_PROTOCOL).dump(td)
+            result = pickle.loads(buffer.getvalue())
+        assert result.device == td.device == torch.device("cpu:0")
+        assert result.get("s").device == torch.device("cpu:0")
+
+    @pytest.mark.parametrize("where", ["root", "sub"])
+    def test_consolidated_device_non_tensor_elsewhere(self, where):
+        # #3860: a non-tensor entry of a tensordict with no device may sit on
+        # another device than the storage, which does not hold its data: a
+        # rebuild keeps its device. meta stands for an accelerator.
+        td = TensorDict(a=torch.zeros(2), batch_size=[2])
+        if where == "root":
+            td["s"] = NonTensorData("x", batch_size=[2], device="meta")
+            key = "s"
+        else:
+            td["sub"] = TensorDict(s=NonTensorData("x"), batch_size=[2], device="meta")
+            key = ("sub", "s")
+        td = td.consolidate()
+        assert td.get(key).device == torch.device("meta")
+        buffer = io.BytesIO()
+        torch.save(td, buffer)
+        buffer.seek(0)
+        for result in (
+            pickle.loads(pickle.dumps(td)),
+            torch.load(buffer, weights_only=False),
+        ):
+            assert result.get(key).device == torch.device("meta")
+            assert result["a"].device == torch.device("cpu")
+
     def test_consolidated_nested_batch_size_consolidate_again(self):
         td = TensorDict(
             a=torch.zeros(2, 3), b={"c": torch.ones(2, 3, 4)}, batch_size=[2]
@@ -2773,6 +3139,53 @@ class TestGeneric:
         saved.names = ["x"]
         assert saved.consolidate(filename=filename) is saved
         assert TensorDict.from_consolidated(filename).names == ["x"]
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "consolidate",
+            "from_consolidated",
+            "from_consolidated_nested",
+            "lazy_stack",
+            "lazy_stack_of_files",
+            "tensorclass",
+        ],
+    )
+    def test_consolidated_file_forking_pickler(self, source, tmp_path):
+        # #3950: under the file_descriptor sharing strategy (the default on
+        # Linux), the pickler of the multiprocessing queues raised OSError
+        # (bad file descriptor) for a tensordict that maps its file
+        filename = tmp_path / "td.bin"
+        td = TensorDict(a=torch.zeros(3), group=TensorDict(b=torch.ones(2)))
+        if source == "consolidate":
+            data = td.consolidate(filename=filename)
+        elif source.startswith("from_consolidated"):
+            td.consolidate(filename=filename)
+            data = TensorDict.from_consolidated(filename)
+            if source == "from_consolidated_nested":
+                data = data["group"]
+        elif source == "lazy_stack":
+            data = TensorDict.lazy_stack([td, td.clone()]).consolidate(
+                filename=filename
+            )
+        elif source == "lazy_stack_of_files":
+            data = TensorDict.lazy_stack(
+                [
+                    td.consolidate(filename=filename),
+                    td.consolidate(filename=tmp_path / "other.bin"),
+                ]
+            )
+        else:
+            data = _LazyStackHolder(held=td, batch_size=[]).consolidate(
+                filename=filename
+            )
+        # in-place writes after the file was written are sent too
+        data.apply_(lambda x: x + 1)
+        expected = data.clone()
+        copy = _save_and_load(data, "ForkingPickler")
+        assert type(copy) is type(data)
+        assert_allclose_td(copy, expected)
+        assert_allclose_td(data, expected)
 
     @pytest.mark.skipif(
         _IS_WINDOWS, reason="Windows cannot replace a file while a tensordict maps it"
@@ -3473,7 +3886,10 @@ print("done")
             # the leaves at the start and the metadata at the end
             assert len(written) == old_size > len(fresh)
             assert written[:72] == fresh[:72]
-            assert written[72 - len(fresh) :] == fresh[72:]
+            # without the spaces that round the size of a new file
+            metadata = fresh[72:-8].rstrip(b" ")
+            footer = metadata + len(metadata).to_bytes(8, sys.byteorder)
+            assert written[-len(footer) :] == footer
         else:
             assert (len(fresh) == old_size) == (old_file == "same_size")
             assert written == fresh
@@ -3920,6 +4336,119 @@ print("done")
         assert loaded.device == device
         assert (loaded == expected).all()
 
+    @pytest.mark.parametrize("source", ["consolidate", "from_consolidated", "old_file"])
+    def test_consolidated_file_unlocked_save_load(self, tmp_path, source):
+        # #3920: once unlocked, a tensordict that maps a consolidated file was
+        # saved leaf by leaf with the size of the file, which torch.load
+        # rejected when it is not a whole number of leaf elements.
+        expected = TensorDict(ab=torch.tensor([1.0, 2.0, 3.0]))
+        filename = tmp_path / "td.bin"
+        td = expected.consolidate(filename=filename)
+        if source == "from_consolidated":
+            td = TensorDict.from_consolidated(filename)
+        elif source == "old_file":
+            # the layout of older versions: the json is not padded
+            data = filename.read_bytes()
+            metadata_size = int.from_bytes(data[-8:], sys.byteorder)
+            metadata = data[-8 - metadata_size : -8].rstrip(b" ")
+            old_file = tmp_path / "old.bin"
+            old_file.write_bytes(
+                data[: -8 - metadata_size]
+                + metadata
+                + len(metadata).to_bytes(8, sys.byteorder)
+            )
+            assert old_file.stat().st_size % 4
+            td = TensorDict.from_consolidated(old_file)
+        td.unlock_()
+        torch.save(td, tmp_path / "td.pt")
+        assert_allclose_td(torch.load(tmp_path / "td.pt", weights_only=False), expected)
+
+    @pytest.mark.skipif(
+        _IS_WINDOWS, reason="simulates the in-place write of Windows with a mock"
+    )
+    @pytest.mark.parametrize("extra", range(1, 17))
+    def test_consolidated_file_inplace_unlocked_save_load(self, tmp_path, extra):
+        # #4003: a file that was written in place over a larger one has a gap
+        # of any size after its leaves. Read back and unlocked, the tensordict
+        # was saved with the size of this gap, which torch.load rejected.
+        expected = TensorDict(ab=torch.tensor([1.0, 2.0, 3.0]))
+        filename = tmp_path / "td.bin"
+        expected.consolidate(filename=filename)
+        size = filename.stat().st_size + extra
+        filename.write_bytes(b"\xff" * size)
+        with mock.patch("os.replace", side_effect=PermissionError):
+            expected.consolidate(filename=filename)
+        assert filename.stat().st_size == size
+        td = TensorDict.from_consolidated(filename).unlock_()
+        torch.save(td, tmp_path / "td.pt")
+        assert_allclose_td(torch.load(tmp_path / "td.pt", weights_only=False), expected)
+
+    @pytest.mark.skipif(
+        _IS_WINDOWS, reason="simulates the in-place write of Windows with a mock"
+    )
+    @pytest.mark.parametrize("new", ["row", "copy", "longer_key"])
+    def test_consolidated_file_inplace_keeps_source(self, tmp_path, new):
+        # #4003: the first row of a tensordict, a copy of it, or the row with a
+        # longer key is saved over the file that the tensordict maps, which
+        # cannot be replaced. The padding of the new metadata lay over the last
+        # rows if that file has no padding, as in older versions
+        filename = tmp_path / "td.bin"
+        for key in ("k" * n for n in range(1, 17)):
+            # 17 bytes, saved as 24. The row is saved as 8 zeros
+            x = (torch.arange(17) - 7).clamp(min=0).to(torch.uint8)
+            expected = TensorDict({key: x}, batch_size=[17])
+            expected.consolidate(filename=filename)
+            data = filename.read_bytes()
+            metadata_size = int.from_bytes(data[-8:], sys.byteorder)
+            metadata = data[-8 - metadata_size : -8].rstrip(b" ")
+            filename.unlink()
+            filename.write_bytes(
+                data[: -8 - metadata_size]
+                + metadata
+                + len(metadata).to_bytes(8, sys.byteorder)
+            )
+            source = TensorDict.from_consolidated(filename)
+            row = source[:1]
+            if new == "copy":
+                row = row.clone()
+            elif new == "longer_key":
+                row = TensorDict({key + 8 * "k": row[key]}, batch_size=[1])
+            expected_row = row.clone()
+            with mock.patch("os.replace", side_effect=PermissionError):
+                saved = row.consolidate(filename=filename)
+            assert_allclose_td(source, expected)
+            for result in (saved, TensorDict.from_consolidated(filename)):
+                assert_allclose_td(result, expected_row)
+                torch.save(result.unlock_(), tmp_path / "td.pt")
+                loaded = torch.load(tmp_path / "td.pt", weights_only=False)
+                assert_allclose_td(loaded, expected_row)
+            filename.unlink()
+
+    def test_consolidated_old_file_zero_numel_device(self, tmp_path):
+        # #3920: from_consolidated of an older file without tensor bytes keeps
+        # its leaves on the cpu under another default device.
+        filename = tmp_path / "td.bin"
+        TensorDict(a=torch.zeros(2, 0)).consolidate(filename=filename)
+        data = filename.read_bytes()
+        metadata_size = int.from_bytes(data[-8:], sys.byteorder)
+        metadata = data[-8 - metadata_size : -8].rstrip(b" ")
+        old_file = tmp_path / "old.bin"
+        old_file.write_bytes(
+            data[: -8 - metadata_size]
+            + metadata
+            + len(metadata).to_bytes(8, sys.byteorder)
+        )
+        assert old_file.stat().st_size % 16
+        with torch.device("meta"):
+            td = TensorDict.from_consolidated(old_file)
+        assert td["a"].device == torch.device("cpu")
+        assert td["a"].shape == (2, 0)
+        # its storage is shared, as a map of the file is
+        assert td["a"].is_shared()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert td.consolidate(share_memory=True) is td
+
     def test_consolidated_lazy_stack_names_serialized(self):
         td = lazy_stack(
             [
@@ -4059,10 +4588,9 @@ print("done")
             ),
             batch_size=[2],
         )
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            result = td.to("meta", batch_size=[2, 3])
-        assert result.batch_size == (2, 3)
-        assert result["nested"].batch_size == (2, 3)
+        # a nested lazy stack keeps its batch size, as with the setter (#2374)
+        with pytest.raises(RuntimeError, match="Modifying the batch size of a lazy"):
+            td.to("meta", batch_size=[2, 3])
 
     @pytest.mark.parametrize("dest", ["meta", torch.float64])
     def test_to_device_batch_size_inplace(self, dest):
@@ -4091,12 +4619,12 @@ print("done")
     @pytest.mark.parametrize(
         "names,nested_batch_size,batch_size,result_nested_batch_size,warns",
         [
-            # nested batch sizes that the setter would keep and names warn
-            (None, [2, 3, 4], [2, 3], [2, 3], True),
+            # the setter keeps these nested batch sizes and the names
+            (None, [2, 3, 4], [2, 3], [2, 3, 4], True),
             (["r"], [2], [2, 3], [2, 3], True),
             (["r"], [2], [2], [2], True),
-            (None, [2, 3], [2], [2], True),
-            # the result stays the same in 0.17
+            (None, [2, 3], [2], [2, 3], True),
+            # results that 0.17 did not change
             (None, [2], [2, 3], [2, 3], False),
             (None, [2, 3], [2, 3], [2, 3], False),
             (None, [2], [2], [2], False),
@@ -4112,24 +4640,21 @@ print("done")
         warns,
         dest,
     ):
-        # When the device or dtype changes, to(batch_size=...) will keep the
-        # nested batch sizes and the names in 0.17 (#2374)
+        # When the device or dtype changes, to(batch_size=...) keeps the
+        # nested batch sizes and the names, as the setter does (#2374)
         td = TensorDict(
             a=torch.zeros(2, 3, 4),
             nested=TensorDict(b=torch.zeros(2, 3, 4), batch_size=nested_batch_size),
             batch_size=[2],
             names=names,
         )
-        if warns:
-            with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-                result = td.to(dest, batch_size=batch_size)
-        else:
-            with warnings.catch_warnings():
-                warnings.simplefilter("error")
-                result = td.to(dest, batch_size=batch_size)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            result = td.to(dest, batch_size=batch_size)
         assert result.batch_size == torch.Size(batch_size)
         assert result["nested"].batch_size == torch.Size(result_nested_batch_size)
-        assert result.names == [None] * len(batch_size)
+        expected_names = (names or [None]) + [None] * (len(batch_size) - 1)
+        assert result.names == expected_names
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             td.to(dest)
@@ -4209,11 +4734,11 @@ print("done")
             (("meta", torch.float64), {"non_blocking": False}, False, False),
             (("meta", torch.float64), {}, True, True),
             (("meta", torch.float64), {"non_blocking": True}, True, False),
-            # A positional True is ignored (the 0.17 FutureWarning)
-            (("meta", torch.float64, True), {}, True, True),
+            # A positional True is honored as the keyword is (#2958)
+            (("meta", torch.float64, True), {}, True, False),
         ],
     )
-    @pytest.mark.parametrize("kind", ["td", "sub", "view"])
+    @pytest.mark.parametrize("kind", ["td", "sub"])
     def test_to_positional_non_blocking(
         self, monkeypatch, args, kwargs, leaf_non_blocking, synced, kind
     ):
@@ -4226,10 +4751,6 @@ print("done")
         )
         if kind == "sub":
             td = td._get_sub_tensordict(slice(None))
-        elif kind == "view":
-            with legacy_lazy_mode():
-                td = td.unsqueeze(0)
-            assert isinstance(td, _CustomOpTensorDict)
         calls = []
         tensor_to = torch.Tensor.to
 
@@ -4246,16 +4767,53 @@ print("done")
             warnings.simplefilter("always")
             result = td.to(*args, **kwargs)
         future = [x for x in w if issubclass(x.category, FutureWarning)]
-        if args[-1] is True:
-            assert len(future) == 1
-            assert "positional non_blocking=True" in str(future[0].message)
-            assert future[0].filename == __file__
-        else:
-            assert future == []
+        assert future == []
         assert calls and set(calls) == {leaf_non_blocking}
         assert bool(syncs) is synced
         assert result["a"].dtype == torch.float64
         assert result["nested", "c"].dtype == torch.float64
+
+    @pytest.mark.parametrize("non_blocking", [None, False, True])
+    @pytest.mark.parametrize("transfer", ["h2d", "d2h"])
+    @pytest.mark.parametrize("consolidated", [True, False])
+    def test_tpu_sync(self, monkeypatch, consolidated, transfer, non_blocking):
+        # torch.tpu.synchronize and torch.tpu.current_stream raise if they are
+        # called from outside of torch. Fake xpu tensors stand in for tpu ones,
+        # which need torch_tpu.
+        def not_allowed(*args, **kwargs):
+            raise RuntimeError("internal to TorchTPU")
+
+        tpu = mock.Mock(synchronize=not_allowed, current_stream=not_allowed)
+        syncs = []
+        for module in (td_device, td_serialization):
+            monkeypatch.setattr(module, "_get_available_device_type", lambda: "tpu")
+            monkeypatch.setattr(module, "_get_device_module", lambda device_type: tpu)
+        monkeypatch.setattr(
+            torch.accelerator, "synchronize", lambda: syncs.append("device")
+        )
+        monkeypatch.setattr(
+            torch.accelerator,
+            "current_stream",
+            lambda device: mock.Mock(
+                synchronize=lambda: syncs.append(("stream", device))
+            ),
+        )
+        with FakeTensorMode():
+            td = TensorDict(a=torch.zeros(3), b=torch.zeros(3, 2), batch_size=[3])
+            if consolidated:
+                td = td.consolidate()
+            if transfer == "d2h":
+                td = td.to("xpu:0", non_blocking=True)
+            td.to("xpu:0" if transfer == "h2d" else "cpu", non_blocking=non_blocking)
+        if consolidated:
+            synced = non_blocking is False or (
+                non_blocking is None and transfer == "d2h"
+            )
+            expected_device = torch.device("xpu", 0) if transfer == "h2d" else "xpu"
+            assert syncs == [("stream", expected_device)] * synced
+        else:
+            # non_blocking=False copies each leaf with a blocking call
+            assert syncs == ["device"] * (non_blocking is None)
 
     @pytest.mark.parametrize(
         "kind",
@@ -4391,7 +4949,7 @@ print("done")
     @pytest.mark.parametrize("dest", ["meta", torch.float64])
     def test_to_device_batch_size_nested_lazy(self, locked, batch_size, dest):
         # to(device_or_dtype, batch_size=...) moves the leaves of a nested
-        # lazy stack, locked or not (#2374)
+        # lazy stack, locked or not, and keeps it a lazy stack (#2374)
         td = TensorDict(
             lazy=lazy_stack(
                 [
@@ -4407,8 +4965,13 @@ print("done")
         )
         if locked:
             td.lock_()
-        with pytest.warns(FutureWarning, match="turns nested lazy stacks into"):
-            result = td.to(dest, batch_size=batch_size)
+        if batch_size == [2, 3]:
+            # the lazy stack would need more batch dims, as with the setter
+            with pytest.raises(RuntimeError, match="Modifying the batch size"):
+                td.to(dest, batch_size=batch_size)
+            return
+        result = td.to(dest, batch_size=batch_size)
+        assert isinstance(result["lazy"], LazyStackedTensorDict)
         assert result.batch_size == torch.Size(batch_size)
         assert result.is_locked is locked
         leaves = list(result.values(True, True))
@@ -4418,6 +4981,47 @@ print("done")
                 assert leaf.device == torch.device("meta")
             else:
                 assert leaf.dtype == torch.float64
+
+    @pytest.mark.parametrize("deep", [False, True])
+    @pytest.mark.parametrize("dest", ["meta", torch.float64, "cpu"])
+    def test_to_device_batch_size_nested_frozen(self, dest, deep):
+        # #2374: to(device_or_dtype, batch_size=...) gives a nested frozen
+        # tensorclass with fewer batch dims the batch size, as it builds the
+        # result, and leaves the input as it is
+        @tensorclass(frozen=True)
+        class Frozen:
+            x: torch.Tensor
+
+        inner = Frozen(x=torch.zeros(2, 3), batch_size=[2])
+        if deep:
+            inner = Frozen(x=inner, batch_size=[2])
+        td = TensorDict(t=inner, batch_size=[2])
+        result = td.to(dest, batch_size=[2, 3])
+        assert result.batch_size == (2, 3)
+        assert result["t"].batch_size == (2, 3)
+        assert td["t"].batch_size == (2,)
+        if deep:
+            assert result["t"].x.batch_size == (2, 3)
+            assert td["t"].x.batch_size == (2,)
+        # the setter of a frozen tensorclass still raises
+        with pytest.raises(AttributeError, match="cannot assign to field"):
+            td.batch_size = [2, 3]
+
+    def test_to_device_batch_size_root_setattr(self):
+        # #2374: to(device, batch_size=...) sets the batch size of the result
+        # through the __setattr__ of its class
+        seen = []
+
+        class Logged(TensorDict):
+            def __setattr__(self, key, value):
+                seen.append(key)
+                super().__setattr__(key, value)
+
+        td = Logged(a=torch.zeros(2, 3), batch_size=[2])
+        result = td.to("meta", batch_size=[2, 3])
+        assert type(result) is Logged
+        assert result.batch_size == (2, 3)
+        assert "batch_size" in seen
 
     @pytest.mark.skipif(not _has_h5py, reason="h5py needed for persistent tensordicts")
     def test_persistent_to_batch_size_same_device(self, tmp_path):
@@ -5231,6 +5835,27 @@ print("done")
         assert set(td[1, 0].keys(True)) == {"a", ("a", "x"), ("a", "b")}
         assert set(td[1, 1].keys(True)) == {"a", ("a", "b")}
 
+    @pytest.mark.parametrize("entry", [True, False])
+    def test_create_nested_lazy_stack_of_params(self, entry):
+        # #4123: a lazy stack of TensorDictParams created only the first level
+        # of the key
+        def make():
+            td = TensorDict(x=torch.zeros(3), batch_size=[3])
+            if entry:
+                td["a", "y"] = torch.ones(3)
+            return TensorDictParams(td)
+
+        members = [make() for _ in range(4)]
+        td = lazy_stack([lazy_stack(members[:2]), lazy_stack(members[2:])])
+        assert td.create_nested(("a", "b", "c")) is td
+        expected = {"x", "a", ("a", "b"), ("a", "b", "c")}
+        if entry:
+            expected.add(("a", "y"))
+        for member in members:
+            assert set(member.keys(True)) == expected
+            if entry:
+                assert isinstance(member["a", "y"], nn.Parameter)
+
     @pytest.mark.parametrize("idx", [0, (slice(None), 1)])
     def test_create_nested_sub_tensordict(self, idx):
         # A view keeps the entries of a plain TensorDict on the path, in every
@@ -5620,9 +6245,8 @@ print("done")
         assert not td.empty(batch_size=[3])._has_names()
 
     def test_empty_names_misfit_warns(self, monkeypatch):
-        # empty() keeps names that the names setter would reject or drop, with
-        # a FutureWarning: from 0.17 it applies them as the setter does (#2711)
-        # Those names do not fit the batch size, which TD_CHECK_INVARIANTS rejects.
+        # empty() applies the names as the names setter does, which raises for
+        # these (#2711, #2600)
         monkeypatch.setattr(tensordict._td, "_CHECK_INVARIANTS", False)
 
         @tensorclass
@@ -5634,8 +6258,8 @@ print("done")
 
         td = TensorDict(a=torch.zeros(3), batch_size=[3])
         lazy = lazy_stack([td, td])
-        for obj, kwargs, batch_size, names, future in (
-            (td, {"batch_size": [], "names": ["a"]}, [], ["a"], "drops"),
+        for obj, kwargs, _batch_size, _names, _future in (
+            (td, {"batch_size": [], "names": ["a"]}, [], ["a"], "raises"),
             (td, {"batch_size": [5, 3], "names": ["a"]}, [5, 3], ["a"], "raises"),
             (td, {"names": ["a", "b"]}, [3], ["a", "b"], "raises"),
             (
@@ -5661,7 +6285,7 @@ print("done")
                 "raises",
             ),
             # the empty stack of the members, kept for names of another length
-            (lazy, {"batch_size": [], "names": ["a"]}, [2], ["a"], "drops"),
+            (lazy, {"batch_size": [], "names": ["a"]}, [2], ["a"], "raises"),
             (
                 lazy,
                 {"recurse": True, "batch_size": [4], "names": ["x", "y"]},
@@ -5670,23 +6294,8 @@ print("done")
                 "raises",
             ),
         ):
-            # the members of a stack may also warn of their names, as before
-            with warnings.catch_warnings(record=True) as record:
-                warnings.simplefilter("always")
-                empty = obj.empty(**kwargs)
-            ours = [w for w in record if str(w.message).startswith("empty(")]
-            assert len(ours) == 1
-            assert ours[0].category is FutureWarning
-            assert re.search(
-                r"empty\(batch_size=.*\) returns a tensordict with the "
-                r"(batch size .* and the )?names .*Starting with TensorDict 0\.17, "
-                r"the default will change to (returning the batch size .* and )?"
-                rf"applying the names as the names setter does, which {future}",
-                str(ours[0].message),
-            )
-            assert ours[0].filename == __file__
-            assert empty.batch_size == torch.Size(batch_size)
-            assert empty.names == names
+            with pytest.raises(ValueError, match="dimension names"):
+                obj.empty(**kwargs)
         # names that fit do not warn
         params = TensorDictParams(TensorDict(a=torch.zeros(3), batch_size=[3]))
         typed = Typed(a=torch.zeros(3), batch_size=[3])
@@ -5704,13 +6313,49 @@ print("done")
             for obj, recurse in ((td, True), (params, False), (typed, False)):
                 with pytest.raises(ValueError, match="length of the dimension"):
                     obj.empty(recurse, names=["a", "b"])
-        # and on a 0-d batch, it drops the names as before, with the warning of
-        # the names setter only
+        # and on a 0-d batch too, as the names setter does
         for obj, recurse in ((td, True), (params, False), (typed, False)):
-            with pytest.warns(FutureWarning, match="Got the dimension names") as record:
-                empty = obj.empty(recurse, batch_size=[], names=["a"])
-            assert empty.names == []
-            assert not any(str(w.message).startswith("empty(") for w in record)
+            with pytest.raises(ValueError, match="length of the dimension names"):
+                obj.empty(recurse, batch_size=[], names=["a"])
+
+    @pytest.mark.parametrize("lock", [False, True])
+    def test_empty_recurse_without_tensors_is_new(self, lock):
+        # #4096: the result held the nested tensordicts of td that have no
+        # tensors, so a write into the result changed td
+        info = TensorDict(n=TensorDict(batch_size=[2]), s="s", batch_size=[2])
+        td = TensorDict(a=torch.ones(2), info=info, batch_size=[2], names=["t"])
+        info = td.get("info")
+        if lock:
+            td.lock_()
+        keys = list(td.keys(True))
+        td_empty = td.empty(recurse=True)
+        new = td_empty.get("info")
+        for key in ("info", ("info", "n")):
+            assert td_empty.get(key) is not td.get(key)
+            assert type(td_empty.get(key)) is TensorDict
+            assert td_empty.get(key).batch_size == (2,)
+            assert td_empty.get(key).names == ["t"]
+            assert not td_empty.get(key).is_locked
+        assert list(new.keys(True)) == list(info.keys(True))
+        assert new["s"] == "s"
+        assert info.is_locked is lock
+        td_empty["info", "x"] = torch.zeros(2)
+        td_empty["info", "n", "y"] = torch.zeros(2)
+        assert list(td.keys(True)) == keys
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_empty_recurse_params_without_tensors(self, nested):
+        # #4096: a nested TensorDictParams without tensors is not copied, as a
+        # copy would not turn the tensors that are written into it into parameters
+        key = ("k", "p") if nested else ("p",)
+        td = TensorDict(a=torch.ones(2), batch_size=[2])
+        td[key] = TensorDictParams(TensorDict(batch_size=[2]))
+        other = TensorDict({(*key, "x"): torch.ones(2)}, batch_size=[2])
+        out = merge_tensordicts(td, other)
+        assert type(out.get(key)) is TensorDictParams
+        assert isinstance(out[(*key, "x")], nn.Parameter)
+        assert len(list(out.get(key).parameters())) == 1
+        out[(*key, "x")].sum().backward()
 
     @pytest.mark.parametrize("shared", [None, "memory", "memmap"])
     def test_empty_recurse_kwargs(self, shared, tmpdir):
@@ -5932,10 +6577,6 @@ print("done")
         "td_type", ["tensordict", "view", "unsqueeze", "squeeze", "stack"]
     )
     @pytest.mark.parametrize("update", [True, False])
-    # getting values from lazy tensordicts in non-lazy contexts messes things up
-    # so we set it to True. When we'll deprecate lazy tensordicts, we will just
-    # remove this decorator
-    @legacy_lazy_mode()
     def test_filling_empty_tensordict(self, device, td_type, update):
         if td_type == "tensordict":
             td = TensorDict(batch_size=[16], device=device)
@@ -5965,12 +6606,10 @@ print("done")
         assert td.device == device
         assert td.get("a").device == device
         assert (td.get("b") == 1).all()
-        if td_type == "view":
-            assert td._source["a"].shape == torch.Size([4, 4, 10])
+        if td_type in ("view", "squeeze"):
+            assert td["a"].shape == torch.Size([16, 10])
         elif td_type == "unsqueeze":
-            assert td._source["a"].shape == torch.Size([16, 10])
-        elif td_type == "squeeze":
-            assert td._source["a"].shape == torch.Size([16, 1, 10])
+            assert td["a"].shape == torch.Size([16, 1, 10])
         elif td_type == "stack":
             assert (td[-1] == other_td.to(device)).all()
 
@@ -6217,9 +6856,9 @@ print("done")
         t[0][1].extend([0, 2])
         assert isinstance(TensorDict.from_any(t), NonTensorStack)
 
-    def test_from_any_structseq_warns(self):
-        # from_any converts a torch.return_types result like a tuple, with the
-        # keys "0", "1", and warns that 0.17 gives its field names instead
+    def test_from_any_structseq(self):
+        # from_any keys a torch.return_types result by its field names, like a
+        # namedtuple (#2139)
         t = torch.arange(12.0).reshape(3, 4)
         NT = namedtuple("NT", ["a", "b"])
         calls = [
@@ -6231,15 +6870,13 @@ print("done")
             (lambda: TensorDict.from_dict({"x": t.sort(1)}), ("x",)),
         ]
         for call, key in calls:
-            with pytest.warns(
-                FutureWarning, match="Starting with TensorDict 0.17"
-            ) as record:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
                 td = call()
-            assert [w.filename for w in record] == [__file__]
             sub = td[key] if key else td
-            assert set(sub.keys()) == {"0", "1"}
-            assert (sub["0"] == t.sort(1).values).all()
-            assert (sub["1"] == t.sort(1).indices).all()
+            assert set(sub.keys()) == {"values", "indices"}
+            assert (sub["values"] == t.sort(1).values).all()
+            assert (sub["indices"] == t.sort(1).indices).all()
         # other tuples, and the explicit from_namedtuple and from_tuple, do not warn
         with warnings.catch_warnings():
             warnings.simplefilter("error")
@@ -6249,6 +6886,23 @@ print("done")
             td = TensorDict.from_namedtuple(t.sort(1))
             assert set(td.keys()) == {"values", "indices"}
             assert set(TensorDict.from_tuple(t.sort(1)).keys()) == {"0", "1"}
+
+    def test_from_any_structseq_unnamed_fields(self):
+        # #2139: from_any keeps the tuple keys of a structseq with unnamed
+        # fields, so that none of the 10 values of an os.stat_result is lost
+        # small values: a file system's inode numbers can overflow int64
+        st = os.stat_result(tuple(range(10)))
+        assert type(st).n_unnamed_fields > 0
+        keys = {str(i) for i in range(len(st))}
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            for td in (
+                TensorDict.from_any(st),
+                from_any(st),
+                TensorDict.from_any({"x": st})["x"],
+            ):
+                assert set(td.keys()) == keys
+                assert [td[str(i)].item() for i in range(len(st))] == list(st)
 
     def test_from_any_userdict(self):
         class D(UserDict): ...
@@ -6349,6 +7003,186 @@ print("done")
         assert out.batch_size == (2, 3)
         assert out[0] is td0
         assert out[1] is td2
+
+    @pytest.mark.parametrize("batch_size", [[], [2]])
+    @pytest.mark.parametrize("where", ["root", "nested", "field"])
+    @pytest.mark.parametrize("other", ["data", "text", "None"])
+    def test_maybe_dense_stack_tensordict_and_other(self, other, where, batch_size):
+        # #4179: a tensordict next to a tensorclass or non-tensor data raised an
+        # AttributeError. It gives a lazy stack.
+        class Data(TensorClass):
+            x: torch.Tensor
+
+        class Holder(TensorClass):
+            n: Any
+
+        x = torch.ones(*batch_size, 3)
+        td = TensorDict(x=x, batch_size=batch_size)
+        other = {
+            "data": Data(x=x, batch_size=batch_size),
+            "text": NonTensorData("text", batch_size=batch_size),
+            "None": NonTensorData(None, batch_size=batch_size),
+        }[other]
+        wrap = {
+            "root": lambda item: item,
+            "nested": lambda item: TensorDict(n=item, batch_size=batch_size),
+            "field": lambda item: Holder(n=item, batch_size=batch_size),
+        }[where]
+        for items in ([td, other], [other, td], [td, td, other]):
+            samples = [wrap(item) for item in items]
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                out = TensorDict.maybe_dense_stack(samples)
+                if where == "nested":
+                    collated = torch.utils.data.default_collate(samples)
+                    assert type(collated.get("n")) is LazyStackedTensorDict
+            stack = out if where == "root" else out.get("n")
+            assert type(stack) is LazyStackedTensorDict
+            assert stack.batch_size == (len(items), *batch_size)
+            for item, expected in zip(stack.unbind(0), items):
+                assert type(item) is type(expected)
+                if is_non_tensor(item):
+                    assert item.data == expected.data
+                else:
+                    assert_allclose_td(item, expected)
+
+    def test_maybe_dense_stack_on_tensorclass(self):
+        # #4179: called on a tensorclass, it raised an AttributeError, too. A
+        # Data around both items would raise for repr(), [0], and unbind().
+        class Data(TensorClass):
+            x: torch.Tensor
+
+        data, td = Data(x=torch.ones(3)), TensorDict(x=torch.zeros(3))
+        for items in ([data, td], [td, data]):
+            out = Data.maybe_dense_stack(items)
+            assert type(out) is LazyStackedTensorDict
+            assert [type(item) for item in out.unbind(0)] == [type(i) for i in items]
+        # only tensordicts: still a Data, dense or lazy
+        for other in (td, TensorDict(x=torch.zeros(4))):
+            out = Data.maybe_dense_stack([td, other])
+            assert type(out) is Data
+            assert [type(item) for item in out.unbind(0)] == [Data, Data]
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_maybe_dense_stack_warns_lost_data(self, nested):
+        # #4179: next to a tensorclass, a string was lost without a warning, or
+        # the tensorclass could not be read. The stack stays as it was.
+        class Data(TensorClass):
+            x: torch.Tensor = None
+
+        def stack(items, func=TensorDict.maybe_dense_stack):
+            if nested:
+                items = [
+                    TensorDict(n=item, batch_size=item.batch_size) for item in items
+                ]
+            with warnings.catch_warnings(record=True) as record:
+                warnings.simplefilter("always")
+                out = func(items)
+            assert all(w.filename == __file__ for w in record)
+            assert all(w.category is UserWarning for w in record)
+            return out.get("n") if nested else out, [str(w.message) for w in record]
+
+        data, empty = Data(x=torch.ones(3)), Data()
+        text, none = NonTensorData("text"), NonTensorData(None)
+        empty_td = TensorDict(batch_size=[2])
+        x = torch.ones(2)
+        # a lazy stack whose members share no key, so that keys() is empty
+        no_key = lazy_stack([TensorDict(a=x), TensorDict(b=x)])
+        for items, names in (
+            ([data, text], "Data, str"),
+            ([data, data, text], "Data, str"),
+            ([data, none, text], "Data, NoneType, str"),
+            ([data, MetaData(1)], "Data, int"),
+            ([empty, text], "Data, str"),
+            ([text, data], "str, Data"),
+            ([text, empty], "str, Data"),
+            ([none, data], "NoneType, Data"),
+            ([empty_td, NonTensorStack("a", "b")], "TensorDict, NonTensorStack"),
+            ([empty_td, no_key], "TensorDict, LazyStackedTensorDict"),
+        ):
+            out, messages = stack(items)
+            assert type(out) is type(items[0])
+            assert len(messages) == 1
+            assert f"({names})" in messages[0]
+            assert "lazy_stack()" in messages[0]
+            # lazy_stack() keeps each item, as the warning says
+            out, messages = stack(items, lazy_stack)
+            assert not messages
+            assert [type(item) for item in out.unbind(0)] == [type(i) for i in items]
+        # the string is lost, but the entry keeps its fields
+        out, _ = stack([data, text])
+        assert out[1].x is None
+        out.x = torch.zeros(2, 3)
+        assert (out[0].x == 0).all()
+
+        # nothing is lost, or reading the other item raises
+        class Sub(Data):
+            y: torch.Tensor = None
+
+        for items in (
+            [data, none],
+            [none, empty],
+            [data, empty],
+            [data, Sub(x=data.x)],
+            [data, Sub(x=data.x, y=data.x)],
+            [Sub(x=data.x, y=data.x), data],
+            [text, none, MetaData("b")],
+            [empty_td, NonTensorStack(None, None)],
+            [empty_td, lazy_stack([TensorDict(), TensorDict()])],
+            [no_key, no_key],
+            [TensorDict(x=torch.ones(2), batch_size=[2]), NonTensorStack("a", "b")],
+        ):
+            assert not stack(items)[1]
+
+    @pytest.mark.parametrize("call", ["collate", "default_collate", "loader", "expand"])
+    def test_maybe_dense_stack_warns_lost_data_callers(self, call):
+        # #4179: the warning points at the line that calls the library.
+        class Data(TensorClass):
+            x: torch.Tensor
+
+        samples = [
+            TensorDict(n=Data(x=torch.ones(1, 3), batch_size=[1]), batch_size=[1]),
+            TensorDict(n=NonTensorData("text", batch_size=[1]), batch_size=[1]),
+        ]
+        func = {
+            "collate": lambda: tensordict.collate(samples),
+            "default_collate": lambda: torch.utils.data.default_collate(samples),
+            "loader": lambda: next(
+                iter(torch.utils.data.DataLoader(samples, batch_size=2))  # noqa: TOR401
+            ),
+            "expand": lambda: lazy_stack(samples).expand(2, 1),
+        }[call]
+        with pytest.warns(UserWarning, match=r"\(Data, str\)") as record:
+            out = func()
+        assert type(out.get("n")) is Data
+        assert [w.filename for w in record] == [__file__]
+
+    def test_maybe_dense_stack_different_classes_unchanged(self):
+        # #4179: these calls do what they did before, without a warning.
+        class Data(TensorClass):
+            x: torch.Tensor = None
+
+            def twice(self):
+                return self.x * 2
+
+        class Sub(Data):
+            y: torch.Tensor = None
+
+        x = torch.ones(3)
+        for items in ([Data(x=x), Sub(x=x, y=x)], [Sub(x=x, y=x), Data(x=x)]):
+            out = TensorDict.maybe_dense_stack([TensorDict(n=item) for item in items])
+            assert type(out["n"]) is type(items[0])
+            assert (out["n"].twice() == 2).all()
+            out["n"].x = torch.zeros(2, 3)
+            assert (out["n", "x"] == 0).all()
+        # torch.stack refuses a tensorclass next to a tensordict
+        with pytest.raises(AttributeError):
+            torch.stack([TensorDict(n=Data(x=x)), TensorDict(n=TensorDict(x=x))])
+        # different numbers of batch dims
+        with pytest.raises(AttributeError):
+            TensorDict.maybe_dense_stack(
+                [Data(x=x), TensorDict(x=x[None], batch_size=[1])]
+            )
 
     def test_module_level_save_load_memmap(self, tmp_path):
         td = TensorDict(a=torch.zeros(3), b={"c": torch.ones(3, 2)}, batch_size=[3])
@@ -6832,8 +7666,7 @@ print("done")
 
         obj = MyClass(a=0, b=1)
         obj_td = TensorDict.from_dataclass(obj)
-        with pytest.warns(FutureWarning, match="keeping the Python value"):
-            obj_tc = TensorDict.from_dataclass(obj, as_tensorclass=True)
+        obj_tc = TensorDict.from_dataclass(obj, as_tensorclass=True)
         assert is_tensorclass(obj_tc)
         assert not is_tensorclass(obj_td)
 
@@ -6865,7 +7698,7 @@ print("done")
                 TensorDict.from_dict({"c": cls})
             assert is_tensorclass(TensorDict.from_dataclass(cls, as_tensorclass=True))
 
-    def test_from_dataclass_type_defaults_warns(self):
+    def test_from_dataclass_type_defaults(self):
         # https://github.com/pytorch/tensordict/issues/2960
         @dataclass
         class Defaults:
@@ -6875,17 +7708,13 @@ print("done")
         class Holder:
             cfg: type = Defaults
 
-        # A type whose fields all have defaults gives a tensordict of them,
-        # with a warning: from 0.17 from_dataclass raises and the others keep
-        # the type.
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            assert TensorDict.from_dataclass(Defaults)["n"] == 3
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            assert TensorDict.from_any(Defaults)["n"] == 3
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            assert TensorDict.from_dict({"c": Defaults})["c", "n"] == 3
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            assert TensorDict.from_dataclass(Holder())["cfg", "n"] == 3
+        # A type whose fields all have defaults: from_dataclass raises and the
+        # others keep the type.
+        with pytest.raises(TypeError, match="Pass an instance"):
+            TensorDict.from_dataclass(Defaults)
+        assert TensorDict.from_any(Defaults) is Defaults
+        assert TensorDict.from_dict({"c": Defaults})["c"] is Defaults
+        assert TensorDict.from_dataclass(Holder())["cfg"] is Defaults
         # Instances, as_tensorclass=True and the constructor stay silent.
         with warnings.catch_warnings(record=True) as record:
             warnings.simplefilter("always")
@@ -6928,6 +7757,20 @@ print("done")
         td = TensorDict.from_any(obj, auto_batch_size=True, batch_dims=1)
         assert td.batch_size == (3,)
         assert td.get("b").batch_size == (3, 2)
+
+    @pytest.mark.parametrize("batch_dims", [False, 0.0, True])
+    def test_from_any_dataclass_batch_dims_not_int(self, batch_dims):
+        # #2979: batch_dims alone turns auto_batch_size on and applies as given,
+        # where auto_batch_size=True ignores a batch_dims that is not an int
+        @dataclass
+        class MyClass:
+            a: torch.Tensor
+
+        obj = MyClass(a=torch.zeros(3, 4))
+        expected = torch.Size([3, 4][: int(batch_dims)])
+        assert TensorDict.from_any(obj, batch_dims=batch_dims).batch_size == expected
+        td = TensorDict.from_any(obj, auto_batch_size=True, batch_dims=batch_dims)
+        assert td.batch_size == (3, 4)
 
     @pytest.mark.parametrize("batch_size", [None, [3, 4]])
     @pytest.mark.parametrize("batch_dims", [None, 1, 2])
@@ -7442,6 +8285,63 @@ print("done")
         monkeypatch.undo()
         assert not calls
 
+    @pytest.mark.parametrize("kind", ["tensordict", "tensorclass"])
+    @pytest.mark.parametrize(
+        "call",
+        [
+            pytest.param(lambda x, y: x.__setitem__(0, y[0]), id="x[0] = y"),
+            pytest.param(lambda x, y: x.__setitem__([0, 1], y[:2]), id="x[[0, 1]] = y"),
+            pytest.param(lambda x, y: torch.stack([x, y]), id="stack"),
+            pytest.param(lambda x, y: torch.cat([x, y]), id="cat"),
+            pytest.param(
+                lambda x, y: torch.gather(x, 0, torch.tensor([0, 1])), id="gather"
+            ),
+            pytest.param(lambda x, y: x[0], id="x[0]"),
+            pytest.param(lambda x, y: x.unbind(0), id="unbind"),
+            pytest.param(lambda x, y: x.unsqueeze(0), id="unsqueeze"),
+            pytest.param(lambda x, y: x.reshape(2, 2), id="reshape"),
+            pytest.param(lambda x, y: x.view(-1), id="view"),
+            pytest.param(lambda x, y: x.expand(3, 4), id="expand"),
+            pytest.param(lambda x, y: x.clone(), id="clone"),
+            pytest.param(lambda x, y: x + 1, id="x + 1"),
+        ],
+    )
+    def test_common_calls_check_no_abstract_class(self, call, kind, monkeypatch):
+        # isinstance(x, TensorDictBase) asks ABCMeta, which looks in a cache that
+        # all threads share: without the GIL, threads that make such calls wait
+        # for each other there. If this fails, ask type(x) is TensorDict before
+        # the isinstance().
+        def make():
+            td = TensorDict(
+                a=torch.zeros(4),
+                n=TensorDict(b=torch.zeros(4), batch_size=[4]),
+                batch_size=[4],
+            )
+            if kind == "tensorclass":
+                return _LazyStackHolder(held=td, batch_size=[4])
+            return td
+
+        checks = []
+
+        def record(name):
+            check = getattr(abc.ABCMeta, name)
+
+            def recorded(cls, obj):
+                # numbers.Number is an abstract class too
+                if cls.__module__.startswith(("tensordict", "numbers")):
+                    checks.append((name, cls, obj))
+                return check(cls, obj)
+
+            monkeypatch.setattr(abc.ABCMeta, name, recorded)
+
+        x, y = make(), make()
+        call(x, y)
+        record("__instancecheck__")
+        record("__subclasscheck__")
+        call(x, y)
+        monkeypatch.undo()
+        assert not checks
+
     def test_write_scalar_array_and_row_values(self):
         # #3569: the values that these writes store, which the memo of
         # _is_accepted_class must not change.
@@ -7511,27 +8411,24 @@ print("done")
 
     def test_from_list_names_mismatch(self):
         data = [{"a": torch.zeros(3)}, {"a": torch.zeros(3)}]
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            td = TensorDict.from_list(data, batch_dims=1, names=["x", "y"])
-        assert td.names == [None]
+        with pytest.raises(ValueError, match="2 names for a result with 1 batch"):
+            TensorDict.from_list(data, batch_dims=1, names=["x", "y"])
         with pytest.raises(ValueError):
             TensorDict.from_list(data, batch_size=[2, 3], names=["x"])
 
-    def test_from_list_tensor_collections_warn(self):
+    def test_from_list_tensor_collections(self):
         # https://github.com/pytorch/tensordict/issues/2979
+        # batch_size and device apply to the tensor collections of the list
         td = TensorDict(a=torch.zeros(3))
         td3 = TensorDict(a=torch.zeros(3), batch_size=[3])
-        with pytest.warns(FutureWarning, match="batch_size.* for the tensor"):
-            assert TensorDict.from_list([td, td], batch_size=[2, 3]).batch_size == (2,)
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            out = TensorDict.from_list([td3, td3], batch_size=[2])
-        assert out.batch_size == (2, 3)
-        with pytest.warns(FutureWarning, match="device.* for the tensor"):
-            assert TensorDict.from_list([td, td], device="meta").device is None
-        # silent when the result has the batch size and device asked for
         data = [{"a": torch.zeros(3)}, {"a": torch.zeros(3)}]
         with warnings.catch_warnings():
             warnings.simplefilter("error")
+            out = TensorDict.from_list([td, td], batch_size=[2, 3])
+            assert out.batch_size == (2, 3)
+            assert TensorDict.from_list([td3, td3], batch_size=[2]).batch_size == (2,)
+            out = TensorDict.from_list([td, td], device="meta")
+            assert out.device == torch.device("meta")
             out = TensorDict.from_list([td3, td3], batch_size=[2, 3])
             assert out.batch_size == (2, 3)
             assert TensorDict.from_list([td, td], batch_size=2).batch_size == (2,)
@@ -7541,8 +8438,26 @@ print("done")
             assert out.batch_size == (2, 3) and out.device == torch.device("meta")
             assert TensorDict.from_list([td, td], batch_dims=2).batch_size == (2,)
 
-    def test_from_batch_dims_without_auto_batch_size_warns(self):
+    @pytest.mark.parametrize("lazy", [None, True])
+    def test_from_list_mixed_nested_batch_size(self, lazy):
+        # #2979: a nested tensordict keeps its batch size when from_list
+        # applies the batch size to a tensor collection of the list, so a lazy
+        # stack that could not read it raises at the call.
+        nested = TensorDict(c=torch.zeros(3), batch_size=[3])
+        data = [
+            {"a": torch.zeros(3), "b": {"c": torch.zeros(3)}},
+            TensorDict(a=torch.zeros(3), b=nested, batch_size=[3]),
+        ]
+        with pytest.raises(RuntimeError, match="batch sizes in tensordicts differs"):
+            TensorDict.from_list(data, batch_size=[2], lazy=lazy)
+        data = [{"a": torch.zeros(3)}, TensorDict(a=torch.zeros(3), batch_size=[3])]
+        out = TensorDict.from_list(data, batch_size=[2], lazy=lazy)
+        assert out.batch_size == (2,)
+        assert (out["a"] == 0).all()
+
+    def test_from_batch_dims_without_auto_batch_size(self):
         # https://github.com/pytorch/tensordict/issues/2979
+        # batch_dims turns auto_batch_size on
         @dataclass
         class Data:
             a: torch.Tensor
@@ -7565,16 +8480,14 @@ print("done")
         ]
         for call in calls:
             expected = call(auto_batch_size=True, batch_dims=1)
-            with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
                 td = call(batch_dims=1)
-            # the result is the one without batch_dims, until 0.17
-            assert td.batch_size == call().batch_size != expected.batch_size
-        with pytest.warns(FutureWarning, match="from_tuple ignores batch_dims=1") as w:
-            td = TensorDict.from_tuple((x,), batch_dims=1, batch_size=[3])
-        assert td.batch_size == (3,)
-        # auto_batch_size=True with batch_size raises: the message does not advise it
-        assert not any("Pass auto_batch_size=True" in str(m.message) for m in w)
-        # silent where turning auto_batch_size on gives the same result
+            assert td.batch_size == expected.batch_size != call().batch_size
+        # as auto_batch_size=True, it raises with a batch_size
+        with pytest.raises(TypeError, match="Conflicting batch sizes"):
+            TensorDict.from_tuple((x,), batch_dims=1, batch_size=[3])
+        # the calls whose result does not change
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             assert TensorDict.from_tuple((1, 2), batch_dims=1).batch_size == ()
@@ -7913,9 +8826,8 @@ print("done")
         assert type(pytree_recon) is NT
         assert (pytree_recon.a == nt.a).all()
         assert (pytree_recon.b == nt.b).all()
-        # without auto_batch_size, batch_dims is ignored until TensorDict 0.17
-        with pytest.warns(FutureWarning, match="from_pytree ignores batch_dims"):
-            assert TensorDict.from_pytree(nt, batch_dims=1).batch_size == ()
+        # batch_dims turns auto_batch_size on
+        assert TensorDict.from_pytree(nt, batch_dims=1).batch_size == (3,)
         # an int batch_size with batch_dims gives the same batch size as for lists
         td = TensorDict.from_pytree(nt, batch_size=3, batch_dims=1)
         assert td.batch_size == (3,)
@@ -8341,6 +9253,45 @@ print("done")
         assert tensordict_base._TD_HANDLED_FUNCTIONS is TD_HANDLED_FUNCTIONS
         assert torch.stack in TD_HANDLED_FUNCTIONS
 
+    @pytest.mark.parametrize(
+        "loss, kwargs",
+        [
+            (torch.nn.functional.smooth_l1_loss, {"beta": 0.1}),
+            (torch.nn.functional.smooth_l1_loss, {"beta": 0.1, "reduction": "none"}),
+            (torch.nn.functional.mse_loss, {"weight": "tensor"}),
+            (torch.nn.functional.mse_loss, {"weight": "tensordict"}),
+            (torch.nn.functional.mse_loss, {"reduce": False}),
+            (torch.nn.functional.mse_loss, {"reduce": 0}),
+            (torch.nn.functional.l1_loss, {"size_average": False}),
+        ],
+    )
+    def test_loss_keywords(self, loss, kwargs):
+        # #3599: the loss keywords other than reduction were ignored
+        pred = torch.tensor([[0.0, 0.3, 2.0], [1.0, -0.5, 0.05]])
+        target = torch.zeros(2, 3)
+        pred_td = TensorDict(a=pred, b=TensorDict(c=pred * 2), batch_size=[2])
+        target_td = TensorDict(a=target, b=TensorDict(c=target), batch_size=[2])
+        w = torch.tensor([[1.0, 0.0, 0.5], [2.0, 1.0, 0.0]])
+        # the weight of each leaf, and the weight passed with the tensordicts
+        weight_a = weight_c = td_weight = w
+        if kwargs.get("weight") == "tensordict":
+            weight_c = w.flip(0)
+            td_weight = TensorDict(a=w, b=TensorDict(c=weight_c), batch_size=[2])
+        kw = {k: v for k, v in kwargs.items() if k != "weight"}
+        if "weight" in kwargs:
+            kw_a, kw_c = dict(kw, weight=weight_a), dict(kw, weight=weight_c)
+            kw_td = dict(kw, weight=td_weight)
+        else:
+            kw_a = kw_c = kw_td = kw
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "size_average and reduce", UserWarning)
+            out = loss(pred_td, target_td, **kw_td)
+            expected_a = loss(pred, target, **kw_a)
+            expected_c = loss(pred * 2, target, **kw_c)
+        torch.testing.assert_close(out["a"], expected_a)
+        torch.testing.assert_close(out["b", "c"], expected_c)
+        assert out.batch_size == expected_a.shape[:1]
+
     @pytest.mark.parametrize("idx", [(10, 0), (0, -8), (0, 7), (0, 0, 0, 0, 0)])
     def test_getitem_batch_size_int_tuple_error(self, idx):
         # an int out of range, or too many ints, raise the IndexError of torch
@@ -8558,10 +9509,26 @@ print("done")
             with pytest.raises(IndexError):
                 td[index] = TensorDict()
 
-    def test_getitem_past_batch_dims_deprecated(self):
-        # TensorDict 0.14 indexed the leaves with an index that runs past the
-        # batch dims, 0.15 raised an IndexError without a warning first: the
-        # result of 0.14 comes back with a FutureWarning, until 0.17 (#3202)
+    @pytest.mark.parametrize(
+        "index",
+        [5, -5, (0, 0), (slice(None), 5), torch.tensor([True, False, True])],
+        ids=["int", "negative", "tuple", "past-batch-dims", "mask"],
+    )
+    def test_getitem_out_of_range_ragged_lazy_stack(self, index):
+        # #3202: an index out of range of a tensordict that holds a lazy stack
+        # of members of different shapes raises the IndexError of the index,
+        # as before TensorDict 0.17, not the error of stacking the members
+        td = TensorDict(
+            n=lazy_stack([TensorDict(x=torch.zeros(3)), TensorDict(x=torch.zeros(4))]),
+            batch_size=[2],
+        )
+        with pytest.raises(IndexError):
+            td[index]
+
+    def test_getitem_past_batch_dims_raises(self):
+        # An index that runs past the batch dims raises an IndexError, which
+        # names the spelling that indexes the leaves, since TensorDict 0.17
+        # (#3202)
         @tensorclass
         class _Leaves:
             a: torch.Tensor
@@ -8576,43 +9543,27 @@ print("done")
             batch_size=[4],
         )
         tc = _Leaves(a=leaf, s="x", batch_size=[4])
-        for index, batch_size in [
-            ((slice(None), [0, 1]), (4, 2)),
-            ((slice(None), ids), (4, 2)),
-            ((slice(None), 1), (4,)),
-            ((slice(None), -1), (4,)),
-            ((slice(None), torch.tensor([True, False])), (4, 1)),
-            ((0, [1, 0]), (2,)),
-            ((None, slice(None), 1), (1, 4)),
+        for index in [
+            (slice(None), [0, 1]),
+            (slice(None), ids),
+            (slice(None), 1),
+            (slice(None), -1),
+            (slice(None), torch.tensor([True, False])),
+            (0, [1, 0]),
+            (None, slice(None), 1),
         ]:
             for data in (tc, td):
-                with warnings.catch_warnings(record=True) as record:
-                    warnings.simplefilter("always")
-                    result = data[index]
-                messages = [
-                    w for w in record if "runs past the batch dims" in str(w.message)
-                ]
-                assert len(messages) == 1
-                assert messages[0].category is FutureWarning
-                assert messages[0].filename == __file__
-                assert "td.apply(lambda x: x[:, idx])" in str(messages[0].message)
-                assert type(result) is type(data)
-                assert result.batch_size == batch_size
-                assert (result.get("a") == leaf[index]).all()
-                entries = result.to_tensordict(retain_none=True)
-                assert entries.get("s").batch_size == batch_size
-                assert entries["s"] == "x"
-            # the tensordict comes last
-            assert (result["n", "b"] == td["n", "b"][index]).all()
-            assert result["n"].batch_size == batch_size
-        # an int keeps the views of a shared tensordict, which stays locked
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error")
+                    with pytest.raises(
+                        IndexError, match=r"td\.apply\(lambda x: x\[:, idx\]\)"
+                    ):
+                        data[index]
         shared = td.exclude("s").clone().share_memory_()
-        with pytest.warns(FutureWarning, match="runs past the batch dims"):
-            result = shared[:, 1]
-        assert result._is_shared and result.is_locked
-        assert result["n"]._is_shared
-        # 0.14 gave nothing to keep for a tensordict without entries, a slice
-        # past the batch dims, a leaf too short for the index, and a lazy stack
+        with pytest.raises(IndexError, match="td.apply"):
+            shared[:, 1]
+        # a tensordict without entries, a slice past the batch dims, a leaf too
+        # short for the index, and a lazy stack raise too
         lazy = LazyStackedTensorDict.lazy_stack(
             [TensorDict(a=torch.zeros(2)) for _ in range(4)]
         )
@@ -8632,27 +9583,16 @@ print("done")
     def test_getitem_past_batch_dims_joint_axis(self, as_tensor):
         # #3202: indexing the joint axis of a proprioception TensorDict, as
         # EmbodiChain does with get_proprioception()[:, active_joint_ids],
-        # worked on 0.14 and raised an IndexError on 0.15.0: it returns the
-        # 0.14 result, with a FutureWarning, until 0.17
+        # worked on 0.14 and warned on 0.15 and 0.16. It raises an IndexError
+        # since TensorDict 0.17, which names the spelling that works.
         num_envs, dof = 4, 3
         qpos = torch.arange(num_envs * dof, dtype=torch.float).reshape(num_envs, dof)
         proprio = TensorDict(
             qpos=qpos, qvel=qpos + 100, qf=qpos + 200, batch_size=[num_envs]
         )
         ids = torch.tensor([0, 2]) if as_tensor else [0, 2]
-        with warnings.catch_warnings(record=True) as record:
-            warnings.simplefilter("always")
-            robot = proprio[:, ids]
-        messages = [w for w in record if "runs past the batch dims" in str(w.message)]
-        assert len(messages) == 1
-        assert messages[0].category is FutureWarning
-        assert robot.batch_size == (num_envs, 2)
-        for key in ("qpos", "qvel", "qf"):
-            assert torch.equal(robot[key], proprio[key][:, ids])
-        obs = TensorDict({"robot": robot}, batch_size=[num_envs])
-        assert obs.batch_size == (num_envs,)
-        assert obs["robot"].batch_size == (num_envs, 2)
-        assert torch.equal(obs["robot", "qpos"], qpos[:, ids])
+        with pytest.raises(IndexError, match=r"td\.apply\(lambda x: x\[:, idx\]\)"):
+            proprio[:, ids]
 
     @pytest.mark.parametrize("as_tensor", [False, True])
     def test_getitem_past_batch_dims_apply_spelling(self, as_tensor):
@@ -8673,10 +9613,10 @@ print("done")
 
     @pytest.mark.parametrize("as_tensor", [False, True])
     @pytest.mark.parametrize("scalar", [False, True])
-    def test_setitem_past_batch_dims_deprecated(self, as_tensor, scalar):
+    def test_setitem_past_batch_dims_raises(self, as_tensor, scalar):
         # #3202: writing the joint axis of a proprioception TensorDict, as in
-        # td[:, active_joint_ids] = value, writes into the leaves, and warns
-        # that it raises from 0.17, like the read
+        # td[:, active_joint_ids] = value, raises an IndexError before it
+        # writes anything, like the read, since TensorDict 0.17
         @tensorclass
         class _Robot:
             qpos: torch.Tensor
@@ -8704,21 +9644,12 @@ print("done")
             }
 
         for name, data in make().items():
-            with warnings.catch_warnings(record=True) as record:
-                warnings.simplefilter("always")
+            with pytest.raises(IndexError, match=r"leaf\[:, idx\] = value"):
                 data[:, ids] = value
-            messages = [
-                w for w in record if "runs past the batch dims" in str(w.message)
-            ]
-            assert len(messages) == 1, name
-            assert messages[0].category is FutureWarning
-            assert messages[0].filename == __file__
-            assert "leaf[:, idx] = value" in str(messages[0].message)
             robot = data["robot"] if name == "nested" else data
-            assert torch.equal(robot.get("qpos"), expected)
-            assert torch.equal(robot.get("qvel"), expected_qvel)
-        # the spelling that the warning names writes the same leaves, without
-        # a warning
+            assert torch.equal(robot.get("qpos"), qpos), name
+            assert torch.equal(robot.get("qvel"), qpos + 100), name
+        # the spelling that the error names writes into the leaves
         for name, data in make().items():
             with warnings.catch_warnings():
                 warnings.simplefilter("error")
@@ -8727,8 +9658,7 @@ print("done")
             robot = data["robot"] if name == "nested" else data
             assert torch.equal(robot.get("qpos"), expected)
             assert torch.equal(robot.get("qvel"), expected_qvel)
-        # the writes within the batch dims do not warn, nor do the writes that
-        # raise
+        # the writes within the batch dims do not warn
         data = make()["td"]
         with warnings.catch_warnings():
             warnings.simplefilter("error")
@@ -8745,43 +9675,28 @@ print("done")
                 data[:, :, 0] = 1.0
 
     def test_setitem_past_batch_dims_no_batch_dims(self):
-        # #3202: on a tensordict without batch dims, a write with an index
-        # runs past them, as the reads that raise a RuntimeError do. It still
-        # writes into the leaves, and warns once that it raises from 0.17.
+        # #3202, #3221: on a tensordict without batch dims, a write with an
+        # index runs past them, as the reads that raise a RuntimeError do. It
+        # raises an IndexError before it writes anything, since TensorDict 0.17.
         def make():
             return TensorDict(a=torch.zeros(3), b=TensorDict(c=torch.zeros(3, 2)))
 
-        for index, value, expected in [
-            (0, 1.0, [1.0, 0.0, 0.0]),
-            (slice(None), 1.0, [1.0, 1.0, 1.0]),
-            ([0, 2], 2.0, [2.0, 0.0, 2.0]),
-            (torch.tensor([0, 2]), 2.0, [2.0, 0.0, 2.0]),
-            (torch.tensor([True, False, True]), 2.0, [2.0, 0.0, 2.0]),
-            (slice(1, 3), 3.0, [0.0, 3.0, 3.0]),
+        for index, value in [
+            (0, 1.0),
+            (slice(None), 1.0),
+            ([0, 2], 2.0),
+            (torch.tensor([0, 2]), 2.0),
+            (torch.tensor([True, False, True]), 2.0),
+            (slice(1, 3), 3.0),
+            (slice(None), make().apply(lambda x: x + 1)),
         ]:
             td = make()
-            with warnings.catch_warnings(record=True) as record:
-                warnings.simplefilter("always")
+            with pytest.raises(IndexError) as error:
                 td[index] = value
-            messages = [
-                w for w in record if "runs past the batch dims" in str(w.message)
-            ]
-            assert len(messages) == 1, index
-            assert messages[0].category is FutureWarning
-            assert messages[0].filename == __file__
-            assert "TensorDict 0.17" in str(messages[0].message)
-            assert "leaf[idx] = value" in str(messages[0].message)
-            assert "td[...] = value" in str(messages[0].message)
-            expected = torch.tensor(expected)
-            assert (td["a"] == expected).all(), index
-            assert (td["b", "c"] == expected[:, None]).all(), index
-        # a tensordict value, as in td[:] = other
-        td = make()
-        with pytest.warns(FutureWarning, match="runs past the batch dims"):
-            td[:] = make().apply(lambda x: x + 1)
-        assert (td["a"] == 1).all() and (td["b", "c"] == 1).all()
-        # the spellings that the warning names write the same leaves, without
-        # a warning
+            assert "leaf[idx] = value" in str(error.value)
+            assert "td[...] = value" in str(error.value)
+            assert (td["a"] == 0).all() and (td["b", "c"] == 0).all(), index
+        # the spellings that the error names write into the leaves
         td = make()
         with warnings.catch_warnings():
             warnings.simplefilter("error")
@@ -8797,18 +9712,17 @@ print("done")
             td["a"] = torch.zeros(3)
             td["b", "c"] = torch.zeros(3, 2)
             assert (td["a"] == 0).all() and (td["b", "c"] == 0).all()
-        # a write that raises does not warn: a 0-dim leaf has no dim to index
+        # a 0-dim leaf has no dim to index
         td = TensorDict(s=torch.zeros(()), a=torch.zeros(3))
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             with pytest.raises(IndexError):
                 td[0] = 1.0
 
-    def test_past_batch_dims_warning_once_per_call_site(self, monkeypatch):
+    def test_past_batch_dims_error_does_not_format_index(self, monkeypatch):
         # #3232: the FutureWarning of an index past the batch dims held the
-        # index, so that it formatted every mask, even when filtered out, and
-        # warned once per distinct mask. Its text is fixed: it warns once per
-        # call site, and never formats the index.
+        # index, so that it formatted every mask. The IndexError that replaces
+        # it since TensorDict 0.17 does not format the index either.
         formatted = []
         tensor_repr = torch.Tensor.__repr__
 
@@ -8821,24 +9735,15 @@ print("done")
         masks = [(i >> torch.arange(16)) % 2 == 1 for i in range(1, 51)]
         td = TensorDict(a=torch.zeros(8, 16), b=torch.zeros(8, 16), batch_size=[8])
         no_batch_dims = TensorDict(a=torch.zeros(16), b=torch.zeros(16))
-        for action in ("default", "ignore"):
-            with warnings.catch_warnings(record=True) as record:
-                warnings.simplefilter(action)
-                for mask in masks:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            for mask in masks:
+                with pytest.raises(IndexError, match="td.apply"):
                     td[:, mask]
-                for mask in masks:
+                with pytest.raises(IndexError, match="leaf\\[:, idx\\] = value"):
                     td[:, mask] = 0.0
-                for mask in masks:
+                with pytest.raises(IndexError, match="td\\[...\\] = value"):
                     no_batch_dims[mask] = 0.0
-            messages = [str(w.message) for w in record]
-            if action == "default":
-                assert len(messages) == 3, messages
-                assert all("runs past the batch dims" in m for m in messages)
-                assert "td.apply(lambda x: x[:, idx])" in messages[0]
-                assert "leaf[:, idx] = value" in messages[1]
-                assert "td[...] = value" in messages[2]
-            else:
-                assert not messages
         assert not formatted
 
     def test_getitem_slice_no_batch_dims_raises(self):
@@ -8880,6 +9785,109 @@ print("done")
         td.set_at_("c", 7.5, index)
         expected_c[index] = 7.5
         assert (td["c"] == expected_c).all()
+
+    @pytest.mark.parametrize("value", [2, 1.5, True])
+    @pytest.mark.parametrize("tracing", [False, True])
+    def test_python_scalar_cast_cuda_leaf_no_copy(self, value, tracing, monkeypatch):
+        # #3637: a number for a CUDA entry is cast on the CPU and filled on the
+        # device: a copy to the device waits for the GPU. The entry is a fake
+        # tensor, so that this runs without a GPU. torch.jit.trace records the
+        # same graph as before (the newest torch has none: patch the test for it)
+        monkeypatch.setattr(tensordict._indexing, "_is_jit_tracing", lambda: tracing)
+        ops = []
+
+        class RecordOps(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                ops.append(str(func))
+                return func(*args, **(kwargs or {}))
+
+        with FakeTensorMode():
+            leaf = torch.empty(3, 2, dtype=torch.long, device="cuda")
+            with RecordOps():
+                cast = _cast_scalar(value, leaf)
+        assert cast.device.type == "cuda"
+        assert cast.dtype == torch.long
+        assert cast.shape == ()
+        assert ("aten.full.default" in ops) is not tracing
+        # with a GPU, the copy that torch.tensor makes is not recorded
+        assert tracing or not any("copy" in op for op in ops)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.parametrize("write", ["setitem", "set_at_"])
+    @pytest.mark.parametrize("index", [1, slice(0, 2), torch.tensor([0, 2])])
+    def test_setitem_python_scalar_cuda_no_sync(self, index, write):
+        # #3637: the number was copied to the device once per entry, and each
+        # copy waited for the GPU
+        if isinstance(index, torch.Tensor):
+            index = index.cuda()
+        td = TensorDict(
+            a=torch.ones(3, 2),
+            b=torch.ones(3, dtype=torch.long),
+            n={"c": torch.ones(3, 1, dtype=torch.bool)},
+            batch_size=[3],
+            device="cuda",
+        )
+        torch.cuda.synchronize()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            torch.cuda.set_sync_debug_mode("warn")
+            try:
+                if write == "setitem":
+                    td[index] = 0
+                else:
+                    for key in ("a", "b", ("n", "c")):
+                        td.set_at_(key, 0, index)
+            finally:
+                torch.cuda.set_sync_debug_mode(0)
+        assert not [w for w in caught if "called a synchronizing" in str(w.message)]
+        for leaf in td.values(True, True):
+            expected = torch.ones_like(leaf, device="cpu")
+            expected[index.cpu() if isinstance(index, torch.Tensor) else index] = 0
+            assert torch.equal(leaf.cpu(), expected)
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    @pytest.mark.parametrize(
+        "dtype",
+        [
+            torch.bool,
+            torch.uint8,
+            torch.int64,
+            torch.uint64,
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.float64,
+            torch.complex64,
+            torch.float8_e4m3fn,
+        ],
+    )
+    def test_python_scalar_cast_cuda_matches_torch(self, dtype):
+        # #3637: the same bits, or the same error, as torch.tensor on the device
+        def cast(fn, value):
+            try:
+                result = fn(value)
+            except (RuntimeError, ValueError, OverflowError, TypeError) as err:
+                return type(err), str(err)
+            assert result.device == leaf.device
+            assert result.dtype == dtype
+            return bytes(result.cpu()[None].view(torch.uint8).tolist())
+
+        leaf = torch.zeros(3, 2, dtype=dtype, device="cuda")
+        values = [0, -1, 300, 2**63 - 1, 2**64 - 1, 2**70, True, 1 + 2j]
+        values += [-0.0, 0.1, 1.5, 65520.0, 1e39, float("nan"), -float("inf")]
+        for value in values:
+            assert cast(lambda v: _cast_scalar(v, leaf), value) == cast(
+                lambda v: torch.tensor(v, dtype=dtype, device="cuda"), value
+            ), value
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_setitem_python_scalar_cuda_expanded_entry(self):
+        # #3637: the write stays the write of a 0-dim tensor, which torch
+        # refuses where the elements of the entry share memory
+        td = TensorDict(a=torch.ones(3, 1, device="cuda").expand(3, 2), batch_size=[3])
+        with pytest.raises(RuntimeError, match="more than one element"):
+            td[1] = 0
+        assert (td["a"] == 1).all()
 
     @pytest.mark.parametrize("write", ["setitem", "sub_setitem", "mask"])
     def test_setitem_tensorclass_value(self, write):
@@ -9406,22 +10414,19 @@ print("done")
         ):
             td.get(("t", "y", "z"))
 
-    @legacy_lazy_mode()
     def test_inferred_view_size(self):
         td = TensorDict({"a": torch.randn(3, 4)}, [3, 4])
-        assert td.view(-1).view(-1, 4) is td
-
-        assert td.view(-1, 4) is td
-        assert td.view(3, -1) is td
+        for view in (td.view(-1).view(-1, 4), td.view(-1, 4), td.view(3, -1)):
+            assert view.batch_size == td.batch_size
+            assert (view == td).all()
         assert td.view(3, 4) is td
         assert td.view(-1, 12).shape == torch.Size([1, 12])
 
-    @legacy_lazy_mode()
     def test_inferred_view_size_zero_size_dim(self):
         td = TensorDict({"a": torch.zeros(0, 3, 4)}, [0, 3])
         assert td.view(-1).batch_size == torch.Size([0])
         assert td.view(-1)["a"].shape == torch.Size([0, 4])
-        assert td.view(-1).view(-1, 3) is td
+        assert td.view(-1).view(-1, 3).batch_size == td.batch_size
         assert td.view(0, 3) is td
         assert td.view(3, 0).view(-1).batch_size == torch.Size([0])
 
@@ -9435,11 +10440,10 @@ print("done")
     def test_is_empty_non_tensor_only(self):
         # a non-tensor counts as a leaf on a dense tensordict; the lazy stack
         # and the sub-tensordict, which use TensorDictBase.is_empty, do not
-        # count it, and the lazy stack warns that it counts it from 0.17
+        # count it; the lazy stack counts it in its members (#2807)
         td = TensorDict(x=NonTensorData("a", batch_size=[2]), batch_size=[2])
         assert not td.is_empty()
-        with pytest.warns(FutureWarning, match="returning True only if every"):
-            assert lazy_stack([td[0], td[1]]).is_empty()
+        assert not lazy_stack([td[0], td[1]]).is_empty()
         assert td._get_sub_tensordict(0).is_empty()
 
     @pytest.mark.parametrize(
@@ -9455,14 +10459,12 @@ print("done")
     )
     def test_is_empty_lazy_members_hold_leaves(self, make):
         # gh-2807: a lazy stack lists only the leaves that its members share.
-        # is_empty() keeps returning True when they share none, and warns that
-        # it returns False from 0.17.
+        # is_empty() returns False when its members hold leaves.
         s = lazy_stack([TensorDict(a=torch.ones(())), TensorDict(b=torch.ones(()))])
         td = make(s)
-        with pytest.warns(FutureWarning, match="returning True only if every") as w:
-            assert td.is_empty()
-        assert len(w) == 1
-        assert w[0].filename == __file__
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            assert not td.is_empty()
 
     def test_is_empty_lazy_wrappers(self):
         @tensorclass
@@ -9474,12 +10476,8 @@ print("done")
 
         s = lazy_stack([TensorDict(a=torch.ones(())), TensorDict(b=torch.ones(()))])
         tc = lazy_stack([TC(x=s[0]), TC(x=s[1])])
-        with legacy_lazy_mode():
-            view = TensorDict(x=s, batch_size=[2]).unsqueeze(0)
-        assert isinstance(view, _CustomOpTensorDict)
-        for td in (tc, Typed.from_tensordict(s), view):
-            with pytest.warns(FutureWarning, match="returning True only if every"):
-                assert td.is_empty()
+        for td in (tc, Typed.from_tensordict(s)):
+            assert not td.is_empty()
 
     @pytest.mark.parametrize(
         "make,expected",
@@ -9516,6 +10514,23 @@ print("done")
         with warnings.catch_warnings():
             warnings.simplefilter("error", FutureWarning)
             assert td.is_empty() is expected
+
+    def test_is_empty_typed_over_tensorclass_of_lazy_no_warning(self):
+        # #2807: a shared key answers is_empty() before the members are
+        # read, so a wrapper chain gives no new warning.
+        @tensorclass
+        class TC:
+            a: torch.Tensor
+
+        class Typed(TypedTensorDict):
+            a: torch.Tensor
+
+        s = lazy_stack([TensorDict(a=torch.zeros(3), batch_size=[3])] * 4)
+        typed = Typed.from_tensordict(TC.from_tensordict(s))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert not typed.is_empty()
+            assert not TensorDict(t=typed, batch_size=[4]).is_empty()
 
     def test_items_values_sort_flat(self):
         td = TensorDict(b=torch.ones(()), a=torch.zeros(()))
@@ -10164,41 +11179,16 @@ print("done")
 
             fake_state_dict.apply(assert_fake, filter_empty=True)
 
-    def test_load_underscore_deprecated(self, tmpdir):
-        td = TensorDict({"a": torch.arange(3), "b": {"c": torch.ones(3)}}, [3])
-        td.memmap(tmpdir)
-        dest = td.clone().zero_()
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^TensorDictBase\.load_\(\) is deprecated and will be removed in "
-            r"TensorDict 0\.17\. Use load_memmap_\(\) instead\.$",
-        ) as record:
-            out = dest.load_(tmpdir)
-        assert record[0].filename == __file__
-        assert out is dest
-        assert (dest == td).all()
-
-    def test_pin_memory_underscore_deprecated(self, monkeypatch):
-        td = TensorDict({"a": torch.arange(3)}, [3])
-        calls = []
-
-        def pin_memory(self, num_threads=None, inplace=False):
-            calls.append((num_threads, inplace))
-            return self
-
-        # pinning needs an accelerator, so check what pin_memory_ forwards
-        monkeypatch.setattr(TensorDict, "pin_memory", pin_memory)
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^TensorDictBase\.pin_memory_\(\) is deprecated and will be "
-            r"removed in TensorDict 0\.17\. Use pin_memory\(inplace=True\) instead\.$",
-        ) as record:
-            assert td.pin_memory_() is td
-        assert record[0].filename == __file__
-        assert calls == [(0, True)]
-        with pytest.warns(DeprecationWarning, match="pin_memory_"):
-            td.pin_memory_(num_threads=2)
-        assert calls[-1] == (2, True)
+    @pytest.mark.parametrize("name", ["load_", "pin_memory_"])
+    def test_removed_methods(self, name):
+        for obj in (
+            TensorDict(),
+            lazy_stack([TensorDict()]),
+            NonTensorData("a"),
+            TensorDictParams(TensorDict()),
+        ):
+            with pytest.raises(AttributeError, match=name):
+                getattr(obj, name)
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     @pytest.mark.parametrize("num_threads", [None, 0, 2])
@@ -10351,16 +11341,6 @@ print("done")
             assert td.pin_memory(num_threads=num_threads, inplace=True) is td
             assert td["p"] is persistent
             assert not td["c"].is_pinned()
-
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
-    def test_pin_memory_underscore_pins(self):
-        td = TensorDict(a=torch.ones(3), nested=TensorDict(b=torch.ones(3)))
-        nested = td["nested"]
-        with pytest.warns(DeprecationWarning, match="pin_memory_"):
-            assert td.pin_memory_() is td
-        assert td["nested"] is nested
-        assert td["a"].is_pinned()
-        assert nested["b"].is_pinned()
 
     @pytest.mark.parametrize(
         "device",
@@ -10608,10 +11588,9 @@ print("done")
 
     @pytest.mark.parametrize("flatten", [True, False])
     @pytest.mark.parametrize("keep_vars", [True, False])
-    def test_state_dict_non_tensor_stack_warns(self, flatten, keep_vars):
-        # #3721: state_dict() leaves out the values of a NonTensorStack, and
-        # warns at the caller's line, once for each level that holds one,
-        # that 0.17 stores them
+    def test_state_dict_non_tensor_stack(self, flatten, keep_vars):
+        # #3721: state_dict() stores the values of a NonTensorStack, without a
+        # warning, and load_state_dict() writes them
         def make(texts):
             return TensorDict(
                 obs=torch.arange(3.0),
@@ -10621,31 +11600,22 @@ print("done")
             )
 
         src = make("abc")
-        with warnings.catch_warnings(record=True) as record:
-            warnings.simplefilter("always")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
             sd = src.state_dict(flatten=flatten, keep_vars=keep_vars)
-        # one warning for the top level, one for the level of ("n", "m")
-        assert [type(w.message) for w in record] == [FutureWarning, FutureWarning]
-        for w in record:
-            assert w.filename == __file__
-            assert "Starting with TensorDict 0.17, the default will change to" in str(
-                w.message
-            )
-        with pytest.warns(FutureWarning, match="leaves out the values"):
-            src.state_dict(flatten=flatten, keep_vars=keep_vars)
-        # The result is unchanged: the strings are not in the state dict
+        # the strings are in the metadata, not in the keys
         if flatten:
             assert list(sd.keys()) == ["obs"]
             assert set(sd._metadata) == {"", "text", "n", "n.m", "n.m.u"}
-            assert "_non_tensor" not in sd._metadata["text"]
+            assert sd._metadata["text"]["_non_tensor_stack"] == ["a", "b", "c"]
         else:
             assert list(sd.keys()) == ["obs", "text", "n"]
             assert list(sd["text"].keys()) == []
         dst = make("xyz")
         dst.load_state_dict(sd)
         assert dst["obs"].tolist() == [0.0, 1.0, 2.0]
-        assert dst.get("text").tolist() == ["x", "y", "z"]
-        assert dst.get(("n", "m", "u")).tolist() == ["x", "y", "z"]
+        assert dst.get("text").tolist() == ["a", "b", "c"]
+        assert dst.get(("n", "m", "u")).tolist() == ["a", "b", "c"]
 
     @pytest.mark.parametrize(
         "make",
@@ -10672,7 +11642,7 @@ print("done")
 
     def test_state_dict_non_tensor_stack_raise_does_not_warn(self):
         # #3721: a state_dict() call that raises does not warn, and the
-        # next call warns again
+        # next call stores the values
         td = TensorDict(
             {
                 "a.b": torch.zeros(3),
@@ -10685,8 +11655,65 @@ print("done")
             warnings.simplefilter("error", FutureWarning)
             with pytest.raises(KeyError, match="collide"):
                 td.state_dict()
-        with pytest.warns(FutureWarning, match="leaves out the values"):
-            td.state_dict(flatten=False)
+            sd = td.state_dict(flatten=False)
+        assert sd["text"]._metadata[""]["_non_tensor_stack"] == ["a", "b", "c"]
+
+    @pytest.mark.parametrize("flatten", [True, False])
+    def test_state_dict_non_tensor_stack_old_state_dict(self, flatten):
+        # #3721: a state dict without the values of a NonTensorStack, as
+        # TensorDict 0.16 wrote it, still loads, strict or not, and keeps the
+        # values of the destination
+        src = TensorDict(
+            obs=torch.arange(3.0), text=NonTensorStack("a", "b", "c"), batch_size=[3]
+        )
+        sd = src.state_dict(flatten=flatten)
+        metadata = sd._metadata["text"] if flatten else sd["text"]._metadata[""]
+        assert metadata.pop("_non_tensor_stack") == ["a", "b", "c"]
+        for strict in (True, False):
+            dst = TensorDict(
+                obs=torch.zeros(3), text=NonTensorStack("x", "y", "z"), batch_size=[3]
+            )
+            dst.load_state_dict(sd, strict=strict)
+            assert dst["obs"].tolist() == [0.0, 1.0, 2.0]
+            assert dst.get("text").tolist() == ["x", "y", "z"]
+
+    def test_state_dict_non_tensor_stack_weights_only(self):
+        # #3721: the values of a NonTensorStack survive torch.load with
+        # weights_only=True, and load into a NonTensorData entry
+        src = TensorDict(
+            obs=torch.arange(3.0),
+            text=NonTensorStack("a", "b", "c"),
+            n={"m": NonTensorStack.from_list([[1, 2], [3, 4], [5, 6]])},
+            batch_size=[3],
+        )
+        buffer = io.BytesIO()
+        torch.save(src.state_dict(), buffer)
+        buffer.seek(0)
+        sd = torch.load(buffer, weights_only=True)
+        dst = TensorDict(
+            obs=torch.zeros(3),
+            text="x",
+            n={"m": NonTensorData(0, batch_size=[3, 2])},
+            batch_size=[3],
+        ).lock_()
+        dst.load_state_dict(sd)
+        assert dst.get("text").tolist() == ["a", "b", "c"]
+        assert dst.get(("n", "m")).tolist() == [[1, 2], [3, 4], [5, 6]]
+        assert TensorDict().load_state_dict(sd, strict=False).get(
+            "text"
+        ).tolist() == list("abc")
+
+    @pytest.mark.parametrize("strict", [True, False])
+    def test_state_dict_non_tensor_stack_dotted_key(self, strict):
+        # #3721: a flat state dict with a dotted key loads into a destination
+        # without the NonTensorStack as before, with the dotted key kept whole
+        src = TensorDict(
+            {"a.b": torch.ones(2), "s": NonTensorStack("p", "q")}, batch_size=[2]
+        )
+        dst = TensorDict({"a.b": torch.zeros(2)}, batch_size=[2])
+        dst.load_state_dict(src.state_dict(), strict=strict)
+        assert list(dst.keys(True, True)) == ["a.b"]
+        assert dst["a.b"].tolist() == [1.0, 1.0]
 
     def test_state_dict_non_tensor_stack_017_spellings(self, tmp_path):
         # #3721: the ways that the warning names to keep the values run
@@ -11103,24 +12130,22 @@ print("done")
                 dtype=torch.float32,
             )
 
-    def test_make_memmap_from_storage_no_file_warns(self, tmpdir):
-        # #2952: load_memmap and memmap_refresh_ drop an entry made from a
-        # storage without a file in a tensordict with a directory.
+    def test_make_memmap_from_storage_no_file_raises(self, tmpdir):
+        # #2952: load_memmap and memmap_refresh_ would drop an entry made from
+        # a storage without a file in a tensordict with a directory.
         td_base = TensorDict({"a": torch.zeros(3)}).memmap_(Path(tmpdir) / "base")
         td = TensorDict().memmap_(Path(tmpdir) / "base")
         src = torch.arange(4.0)
-        with pytest.warns(FutureWarning, match="TensorDict 0.17, the default"):
-            entry = td.make_memmap_from_storage(
+        with pytest.raises(RuntimeError, match="storage without a file"):
+            td.make_memmap_from_storage(
                 "b", src.untyped_storage(), shape=[4], dtype=torch.float32
             )
-        # The entry still shares the storage of the caller.
-        src[0] = 10
-        assert entry[0] == 10
-        assert td["b"][0] == 10
-        with pytest.warns(FutureWarning, match="make_memmap_from_tensor"):
+        with pytest.raises(RuntimeError, match="make_memmap_from_tensor"):
             td.make_memmap_from_storage(
                 ("n", "c"), torch.ones(2).untyped_storage(), shape=[2]
             )
+        assert "b" not in td.keys()
+        assert ("n", "c") not in td.keys(True)
 
         with warnings.catch_warnings(record=True) as record:
             warnings.simplefilter("always")
@@ -11366,6 +12391,37 @@ print("done")
             TensorDict(s=NonTensorStack("x", "y"), batch_size=[2]),
         )
         assert "s" not in td.keys()
+
+    @pytest.mark.parametrize("lock", [False, True])
+    def test_merge_tensordicts_keeps_inputs(self, lock):
+        # #4096: the entries of the other tensordicts were written into the
+        # nested tensordicts of the first one that have no tensors
+        td0 = TensorDict(
+            a=torch.ones(2),
+            info=TensorDict(n=TensorDict(batch_size=[2]), batch_size=[2]),
+            batch_size=[2],
+        )
+        td1 = TensorDict(
+            info=TensorDict(
+                x=torch.ones(2),
+                s="s",
+                n=TensorDict(y=torch.zeros(2), t="t", batch_size=[2]),
+                batch_size=[2],
+            ),
+            batch_size=[2],
+        )
+        if lock:
+            td0.lock_()
+        keys = [list(td.keys(True)) for td in (td0, td1)]
+        td = merge_tensordicts(td0, td1)
+        assert [list(td.keys(True)) for td in (td0, td1)] == keys
+        assert set(td.keys(True, True, is_leaf=is_leaf_nontensor)) == {
+            "a",
+            ("info", "x"),
+            ("info", "s"),
+            ("info", "n", "y"),
+            ("info", "n", "t"),
+        }
 
     def test_no_batch_size(self):
         td = TensorDict({"a": torch.zeros(3, 4)})
@@ -12017,6 +13073,102 @@ print("done")
         with pytest.raises(RuntimeError, match="Failed to stack tensors"):
             stack["x"]
 
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    @pytest.mark.parametrize(
+        "stack_pad", [[-1, 0], [0, -1], [-1, -1], [1, -1], [-2, 1], [2, -2]]
+    )
+    @pytest.mark.parametrize("other_pad", [[0, 1], [1, -1], [0, -2]])
+    @pytest.mark.parametrize("repeated", [False, True])
+    @pytest.mark.parametrize("form", ["function", "method"])
+    def test_pad_inplace_lazy_stack_mixed_crop(
+        self, stack_dim, stack_pad, other_pad, repeated, form
+    ):
+        # #3862: a negative side along the stack dim, with a pad of another
+        # dim, changed the batch size but kept the members it should crop.
+        # #3880: a repeated member was padded once per place
+        members = [
+            TensorDict(
+                x=torch.arange(3.0) + 10 * i, z=torch.ones(3, 2) * i, batch_size=[3]
+            )
+            for i in range(3)
+        ]
+        if repeated:
+            members = [members[0], members[1], members[1], members[2]]
+        twin = lazy_stack([m.clone() for m in members], dim=stack_dim)
+        stack = lazy_stack(members, dim=stack_dim)
+        if stack_dim == 0:
+            pad_size = stack_pad + other_pad
+        else:
+            pad_size = other_pad + stack_pad
+        ref = pad(twin, pad_size, value=-1.0)
+        start = max(-stack_pad[0], 0)
+        stop = len(members) + min(stack_pad[1], 0)
+        kept = members[start:stop]
+        dropped = [
+            m for m in members[:start] + members[stop:] if all(m is not k for k in kept)
+        ]
+        if form == "function":
+            out = pad(stack, pad_size, value=-1.0, inplace=True)
+        else:
+            out = stack.pad(pad_size, value=-1.0, inplace=True)
+        assert out is stack
+        assert stack.batch_size == ref.batch_size
+        assert len(stack.tensordicts) == ref.batch_size[stack_dim]
+        left = max(stack_pad[0], 0)
+        assert all(
+            a is b for a, b in zip(stack.tensordicts[left : left + len(kept)], kept)
+        )
+        # The members that the crop drops are left as they were
+        assert all(m.batch_size == torch.Size([3]) for m in dropped)
+        assert all(m["x"].shape == torch.Size([3]) for m in dropped)
+        dense = stack.to_tensordict()
+        assert set(dense.keys(True, True)) == set(ref.keys(True, True))
+        for key in ref.keys(True, True):
+            assert torch.equal(dense[key], ref[key]), key
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "locked",
+            "safe_false",
+            "all_original",
+            "nested",
+            "repeated_nested",
+            "non_tensor",
+        ],
+    )
+    def test_pad_inplace_lazy_stack_mixed_crop_kept_members(self, case):
+        # #3862: a mixed pad crops only an unlocked stack of TensorDicts that
+        # hold only tensors, with safe=True, that keeps one of its members.
+        # Every other call keeps the result of the pad without the crop: the
+        # cases below check only which objects the stack holds, not the
+        # values of the members it should have dropped.
+        members = [
+            TensorDict(x=torch.arange(3.0) + 10 * i, batch_size=[3]) for i in range(3)
+        ]
+        if case in ("nested", "repeated_nested"):
+            for i, m in enumerate(members):
+                m["y"] = TensorDict(w=torch.ones(3) * i, batch_size=[3])
+            if case == "repeated_nested":
+                members = [members[0], members[1], members[1]]
+        elif case == "non_tensor":
+            for m in members:
+                m["s"] = NonTensorData("a", batch_size=[3])
+        stack = lazy_stack(members)
+        pad_size = [-3, 1, 0, 1] if case == "all_original" else [-1, 0, 0, 1]
+        if case == "locked":
+            stack.lock_()
+            with pytest.raises(RuntimeError, match="locked"):
+                pad(stack, pad_size, value=-1.0, inplace=True)
+            assert all(a is b for a, b in zip(stack.tensordicts, members, strict=True))
+            return
+        out = pad(stack, pad_size, value=-1.0, inplace=True, safe=case != "safe_false")
+        assert out is stack
+        assert all(a is b for a, b in zip(stack.tensordicts[:3], members, strict=True))
+        if case == "safe_false":
+            # safe=False pads every member once per place, as documented
+            assert all(m["x"].shape == torch.Size([4]) for m in members)
+
     def test_pad_safe_catches_bad_pad_before_mutation(self):
         td = TensorDict(
             {"a": torch.ones(3, 4), "b": torch.zeros(3, 4, 2)},
@@ -12616,80 +13768,56 @@ print("done")
             "lazy_stack",
         ],
     )
-    def test_dim_past_batch_dims_warns(self, op):
-        # A dim outside the batch dims is used on the dims of the leaves. It
-        # warns, and will raise an IndexError in 0.17, as for a tensor (#2148).
+    def test_dim_past_batch_dims_raises(self, op):
+        # A dim outside the batch dims raises an IndexError, as for a tensor,
+        # since TensorDict 0.17 (#2148).
         td = TensorDict({"a": torch.arange(24.0).view(2, 3, 4)}, [2, 3])
-        x = td["a"]
         tds = list(td.unbind(0))  # batch size [3], leaves [3, 4]
         lazy = lazy_stack(tds)
-        # leaves that make valid results, which TD_CHECK_INVARIANTS accepts
+        # leaves that made valid results when the dim was used on them
         y = torch.arange(12.0).view(2, 3, 2)
         tds_y = list(TensorDict({"a": y}, [2, 3]).unbind(0))  # leaves [3, 2]
         z = torch.arange(6.0).view(2, 3)
         tds_z = list(TensorDict({"a": z}, [2, 3]).unbind(0))  # leaves [3]
-        # op: (call with a dim outside the batch dims, its batch size and leaf
-        # today, the same op with dims inside the batch dims)
+        # op: (call with a dim outside the batch dims, the same op with dims
+        # inside the batch dims)
         calls = {
             "repeat_interleave": (
                 lambda: td.repeat_interleave(2, dim=2),
-                (2, 3),
-                x.repeat_interleave(2, dim=2),
                 lambda: td.repeat_interleave(2, dim=-2),
             ),
             "flatten": (
                 lambda: td.flatten(0, 2),
-                (6,),
-                x.flatten(0, 2),
                 lambda: td.flatten(-2, -1),
             ),
             "stack": (
                 lambda: torch.stack(tds_y, 2),
-                (3, 2),
-                torch.stack([y[0], y[1]], 2),
                 lambda: torch.stack(tds_y, -2),
             ),
             "stack_wraps": (
                 lambda: torch.stack(tds, -5),
-                (2, 3),
-                x,
                 lambda: torch.stack(tds, 1),
             ),
             "maybe_dense_stack": (
                 lambda: LazyStackedTensorDict.maybe_dense_stack(tds, -5),
-                (2, 3),
-                x,
                 lambda: LazyStackedTensorDict.maybe_dense_stack(tds, -1),
             ),
             "cat": (
                 lambda: torch.cat(tds_z, -2),
-                (6,),
-                torch.cat([z[0], z[1]]),
                 lambda: torch.cat(tds_z, -1),
             ),
             "cat_lazy": (
                 lambda: torch.cat([lazy, lazy], -3),
-                (2, 6),
-                torch.cat([x, x], 1),
                 lambda: torch.cat([lazy, lazy], -1),
             ),
             "lazy_stack": (
                 lambda: lazy_stack(tds, -3),
-                (3, 2),
-                torch.stack([x[0], x[1]], 1),
                 lambda: lazy_stack(tds, -2),
             ),
         }
-        call, batch_size, leaf, in_range = calls[op]
-        with pytest.warns(
-            FutureWarning,
-            match="Starting with TensorDict 0.17, the default will change to "
-            "raising an IndexError",
-        ) as record:
-            out = call()
-        assert record[0].filename == __file__
-        assert out.batch_size == batch_size
-        assert torch.equal(out["a"], leaf)
+        call, in_range = calls[op]
+        with pytest.raises(IndexError, match="Dimension out of range"):
+            call()
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             in_range()
@@ -13132,6 +14260,125 @@ print("done")
         for key in expected.keys(include_nested=True, leaves_only=True):
             assert torch.equal(result[key], expected[key]), key
 
+    @staticmethod
+    def _gather_out_case(b, s):
+        # integers, a nested tensordict, and strings that follow the integers
+        return TensorDict(
+            a=b.clone(),
+            n=TensorDict(b=b.unsqueeze(-1).repeat(1, 1, 2), batch_size=b.shape),
+            s=NonTensorStack.from_list([[f"{s}{i}" for i in r] for r in b.tolist()]),
+            batch_size=b.shape,
+        )
+
+    @pytest.mark.parametrize("locked", [False, True])
+    @pytest.mark.parametrize("method", ["torch.gather", "td.gather"])
+    @pytest.mark.parametrize(
+        "kind", ["dim0", "dim1", "stack_of_stacks", "typed", "nested", "view"]
+    )
+    def test_gather_out_lazy_stack(self, kind, method, locked):
+        # #4155: a lazy stack reads its tensors as copies, and the result was
+        # written into the copies only: out kept its old tensors
+        class Typed(TypedTensorDict):
+            a: torch.Tensor
+            n: TensorDict
+            s: Any
+
+        def stack(td, dim=0):
+            return lazy_stack([row.clone() for row in td.unbind(dim)], dim)
+
+        td = self._gather_out_case(torch.arange(6).view(2, 3), "new")
+        old = self._gather_out_case(torch.arange(6).view(2, 3) - 9, "old")
+        index = torch.tensor([[2, 0, 1], [1, 1, 0]])
+        if kind == "stack_of_stacks":
+            stacked = lazy_stack([stack(row) for row in old.unbind(0)])
+        elif kind == "view":
+            stacked = stack(torch.cat([old[:1], old]))
+        else:
+            stacked = stack(old, 1 if kind == "dim1" else 0)
+        out = stacked
+        if kind == "typed":
+            out = Typed.from_tensordict(stacked)
+        elif kind == "nested":
+            td = TensorDict(a=td["a"], m=td, batch_size=[2, 3])
+            out = TensorDict(a=old["a"], m=stacked, batch_size=[2, 3])
+        elif kind == "view":
+            out = stacked._get_sub_tensordict(slice(1, None))
+        if locked and kind != "view":
+            out.lock_()
+        members = stacked.tensordicts
+        if kind == "stack_of_stacks":
+            members = [td for member in members for td in member.tensordicts]
+        pointers = [
+            (member["a"].data_ptr(), member["n", "b"].data_ptr()) for member in members
+        ]
+
+        if method == "torch.gather":
+            result = torch.gather(td, 1, index, out=out)
+        else:
+            result = td.gather(1, index, out=out)
+
+        assert result is out
+        expected = td.gather(1, index)
+        for key in expected.keys(True, True, is_leaf=is_leaf_nontensor):
+            assert out.get(key).tolist() == expected.get(key).tolist(), key
+        # the tensors are written into the storage of the members
+        assert pointers == [
+            (member["a"].data_ptr(), member["n", "b"].data_ptr()) for member in members
+        ]
+        if kind == "view":
+            assert stacked[0]["a"].tolist() == [-9, -8, -7]
+
+    def test_gather_out_lazy_stack_shares_members(self):
+        # #4155: each entry is read as a whole before it is written
+        td = self._gather_out_case(torch.arange(6).view(2, 3), "new")
+        index = torch.tensor([[1, 0, 1], [0, 1, 0]])
+        expected = td.gather(0, index)
+        source = lazy_stack([row.clone() for row in td.unbind(0)])
+        rows = td.clone()
+        for input, out in (
+            (source.clone(), None),
+            (source, lazy_stack(source.tensordicts[::-1])),
+            (rows, lazy_stack(list(rows.unbind(0)))),
+        ):
+            out = input if out is None else out
+            assert torch.gather(input, 0, index, out=out) is out
+            for key in expected.keys(True, True, is_leaf=is_leaf_nontensor):
+                assert out.get(key).tolist() == expected.get(key).tolist(), key
+
+    def test_gather_out_lazy_stack_raises(self):
+        # #4155: a lazy out raises as a dense one for another dtype and for a
+        # missing key, and for another batch size, and keeps its values
+        td = TensorDict(a=torch.arange(3.0), batch_size=[3])
+        index = torch.tensor([2, 0, 1])
+
+        def check(error, match, **entries):
+            old = TensorDict(entries, batch_size=[len(next(iter(entries.values())))])
+            out = lazy_stack([row.clone() for row in old.unbind(0)])
+            with pytest.raises(error, match=match):
+                torch.gather(td, 0, index, out=out)
+            assert (out == old).all()
+
+        check(RuntimeError, "dtype", a=torch.full((3,), -1))
+        check(KeyError, '"a" not found', b=-torch.ones(3))
+        with warnings.catch_warnings():
+            # torch resizes the copy that the lazy stack reads, and warns
+            warnings.filterwarnings("ignore", "An output with one or more elements")
+            check(RuntimeError, "batch dimension mismatch", a=-torch.ones(4))
+
+    def test_gather_out_view_of_index(self):
+        # #4155: the entries of a view at an index tensor are copies too, and a
+        # view of a slice still writes straight into its source
+        td = TensorDict(a=torch.arange(3.0), batch_size=[3])
+        source = TensorDict(a=-torch.ones(5), batch_size=[5])
+        out = source._get_sub_tensordict(torch.tensor([4, 0, 2]))
+        torch.gather(td, 0, torch.tensor([2, 0, 1]), out=out)
+        assert source["a"].tolist() == [0.0, -1.0, 1.0, -1.0, 2.0]
+        pointer = source["a"].data_ptr()
+        out = source._get_sub_tensordict(slice(1, 4))
+        torch.gather(td, 0, torch.tensor([2, 0, 1]), out=out)
+        assert source["a"].tolist() == [0.0, 2.0, 0.0, 1.0, 2.0]
+        assert source["a"].data_ptr() == pointer
+
     @pytest.mark.parametrize("inplace", [True, False])
     def test_reshape_inplace(self, inplace):
         td = self._build_nested_td(batch_size=(3, 4))
@@ -13291,124 +14538,6 @@ print("done")
             assert torch.equal(s["y"], torch.tensor([[0, 1, 2], [10, 11, 12]]))
         assert f"found a {type(s).__name__} at key {key!r}" in str(err.value)
         assert "inplace=False" in str(err.value)
-
-    @legacy_lazy_mode()
-    @pytest.mark.parametrize(
-        "op,call",
-        [
-            ("reshape", lambda td: td.reshape(3, 2, inplace=True)),
-            ("flatten", lambda td: td.flatten(inplace=True)),
-            ("unflatten", lambda td: td.unflatten(1, (3, 1), inplace=True)),
-            ("repeat", lambda td: td.repeat(2, 1, inplace=True)),
-            (
-                "repeat_interleave",
-                lambda td: td.repeat_interleave(2, dim=0, inplace=True),
-            ),
-            (
-                "gather",
-                lambda td: td.gather(
-                    1, torch.tensor([[2, 1, 0], [0, 2, 1]]), inplace=True
-                ),
-            ),
-            (
-                "masked_select",
-                lambda td: td.masked_select(
-                    torch.tensor([[True, False, True], [False, True, True]]),
-                    inplace=True,
-                ),
-            ),
-        ],
-    )
-    @pytest.mark.parametrize("view", ["permute", "transpose"])
-    def test_inplace_shape_op_nested_legacy_lazy_view(self, op, call, view):
-        # The legacy lazy views refuse these ops before anything is rewritten.
-        src = TensorDict(y=torch.arange(6).view(3, 2), batch_size=[3, 2])
-        x = torch.arange(6).view(2, 3)
-        td = TensorDict(x=x, batch_size=[2, 3])
-        td["s"] = src.permute(1, 0) if view == "permute" else src.transpose(1, 0)
-        ref = td.to_tensordict()
-        with pytest.raises(NotImplementedError, match=rf"{op}\(inplace=True\)"):
-            call(td)
-        assert td.batch_size == torch.Size([2, 3])
-        assert torch.equal(td["x"], x)
-        assert torch.equal(td["s", "y"], ref["s", "y"])
-
-    @pytest.mark.parametrize("op", ["reshape", "repeat_interleave"])
-    @pytest.mark.parametrize("view", ["permute", "unsqueeze", "nested_permute"])
-    def test_inplace_reshape_legacy_lazy_view_keeps_source(self, op, view):
-        # Found while fixing #3371: the in-place call writes the reshaped leaves
-        # into the view's source, whose batch size stays.
-        src = TensorDict(y=torch.arange(24).view(3, 2, 4), batch_size=[3, 2])
-        with legacy_lazy_mode():
-            td = src.unsqueeze(0) if view == "unsqueeze" else src.permute(1, 0)
-        if view == "nested_permute":
-            td = TensorDict(s=td, batch_size=[2, 3])
-        args = {"reshape": (-1,), "repeat_interleave": (2, 0)}[op]
-        try:
-            getattr(td, op)(*args, inplace=True)
-        except NotImplementedError:
-            pass
-        assert src.batch_size == (3, 2)
-        assert src["y"].shape == (3, 2, 4)
-        assert src.to_tensordict()["y"].shape == (3, 2, 4)
-
-    @pytest.mark.parametrize("op", ["reshape", "repeat_interleave"])
-    @pytest.mark.parametrize(
-        "view", ["permute", "transpose", "unsqueeze", "squeeze", "view"]
-    )
-    @pytest.mark.parametrize("container", ["view", "tensordict", "tensorclass"])
-    def test_inplace_reshape_repeat_interleave_legacy_lazy_view_raises(
-        self, op, view, container
-    ):
-        # #3406: on a legacy lazy view these wrote the reshaped leaves into the
-        # view's source, whose batch size stayed. They now raise
-        # NotImplementedError before any write, as flatten and repeat do, on
-        # the view and on a tensordict or tensorclass that holds it.
-        @tensorclass
-        class Holder:
-            s: Any
-
-        if view == "squeeze":
-            src = TensorDict(y=torch.arange(24).view(3, 1, 2, 4), batch_size=[3, 1, 2])
-        else:
-            src = TensorDict(y=torch.arange(24).view(3, 2, 4), batch_size=[3, 2])
-        src_batch_size = src.batch_size
-        src_y = src["y"].clone()
-        with legacy_lazy_mode():
-            s = {
-                "permute": lambda: src.permute(1, 0),
-                "transpose": lambda: src.transpose(0, 1),
-                "unsqueeze": lambda: src.unsqueeze(0),
-                "squeeze": lambda: src.squeeze(1),
-                "view": lambda: src.view(6),
-            }[view]()
-        assert isinstance(s, _CustomOpTensorDict)
-        if container == "view":
-            td = s
-            match = f"{op}.inplace=True. is not supported on {type(s).__name__};"
-        else:
-            cls = TensorDict if container == "tensordict" else Holder
-            td = cls(s=s, batch_size=s.batch_size)
-            match = (
-                f"{op}.inplace=True. is not supported on a tensordict that holds "
-                f"a lazy tensordict .*found a {type(s).__name__} at key 's'"
-            )
-        batch_size = td.batch_size
-        args = {"reshape": (batch_size.numel(), 1), "repeat_interleave": (2, 0)}[op]
-        with pytest.raises(NotImplementedError, match=match):
-            getattr(td, op)(*args, inplace=True)
-        assert td.batch_size == batch_size
-        assert s.batch_size == batch_size
-        assert src.batch_size == src_batch_size
-        assert torch.equal(src["y"], src_y)
-        assert torch.equal(src.to_tensordict()["y"], src_y)
-        if container == "view" and op == "reshape":
-            # an invalid shape raises the in-place error too
-            for shape in [(7,), (-1, -1), (-2,), (2.5,), ({"a": 1},), ("ab",)]:
-                with pytest.raises(NotImplementedError, match=match):
-                    td.reshape(*shape, inplace=True)
-        # a reshape that keeps the batch size still returns self
-        assert td.reshape(batch_size, inplace=True) is td
 
     @pytest.mark.parametrize("inplace", [True, False])
     def test_unflatten_minus_one(self, inplace):
@@ -14306,6 +15435,28 @@ print("done")
             [True] * n + [False] * (5 - n) for n in range(1, 6)
         ]
 
+    def test_pad_sequence_ops_per_sample(self):
+        # A mask is a view of one value until it is padded, and only an entry
+        # whose pad_dim is not its first dim is transposed
+        class CountOps(TorchDispatchMode):
+            def __init__(self):
+                super().__init__()
+                self.count = defaultdict(int)
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                self.count[func.overloadpacket.__name__] += 1
+                return func(*args, **(kwargs or {}))
+
+        def count_ops(n):
+            samples = [
+                TensorDict(a=torch.ones(i, 2), b=torch.ones(i)) for i in range(n)
+            ]
+            with CountOps() as mode:
+                pad_sequence(samples, return_mask=True)
+            return mode.count["ones"], mode.count["transpose"]
+
+        assert count_ops(5) == count_ops(2)
+
     def test_pad_sequence_padding_side(self):
         # https://github.com/pytorch/tensordict/issues/2808
         d1 = TensorDict(
@@ -14635,7 +15786,6 @@ print("done")
         assert td2["a"].shape == torch.Size((4, 5, 6, 9))
 
     @pytest.mark.parametrize("device", get_available_devices())
-    @legacy_lazy_mode()
     def test_permute_applied_twice(self, device):
         torch.manual_seed(1)
         d = {
@@ -14646,45 +15796,12 @@ print("done")
         td1 = TensorDict(batch_size=(4, 5, 6), source=d)
         td2 = torch.permute(td1, dims=(2, 1, 0))
         td3 = torch.permute(td2, dims=(2, 1, 0))
-        assert td3 is td1
+        assert td3.batch_size == td1.batch_size
+        assert (td3 == td1).all()
         td1 = TensorDict(batch_size=(4, 5, 6), source=d)
         td2 = torch.permute(td1, dims=(2, 1, 0))
         td3 = torch.permute(td2, dims=(0, 1, 2))
         assert td3 is not td1
-
-    @pytest.mark.parametrize("device", get_available_devices())
-    @legacy_lazy_mode()
-    def test_permute_exceptions_legacy(self, device):
-        torch.manual_seed(1)
-        d = {
-            "a": torch.randn(4, 5, 6, 7, device=device),
-            "b": torch.randn(4, 5, 6, 8, 9, device=device),
-        }
-        td1 = TensorDict(batch_size=(4, 5, 6), source=d)
-
-        with pytest.raises(RuntimeError):
-            td2 = td1.permute(1, 1, 0)
-            _ = td2.shape
-
-        with pytest.raises(RuntimeError):
-            td2 = td1.permute(3, 2, 1, 0)
-            _ = td2.shape
-
-        with pytest.raises(RuntimeError):
-            td2 = td1.permute(2, -1, 0)
-            _ = td2.shape
-
-        with pytest.raises(IndexError):
-            td2 = td1.permute(2, 3, 0)
-            _ = td2.shape
-
-        with pytest.raises(IndexError):
-            td2 = td1.permute(2, -4, 0)
-            _ = td2.shape
-
-        with pytest.raises(RuntimeError):
-            td2 = td1.permute(2, 1)
-            _ = td2.shape
 
     @pytest.mark.parametrize("device", get_available_devices())
     @set_lazy_legacy(False)
@@ -14743,7 +15860,6 @@ print("done")
         td1 = stack_td(
             [TensorDict(batch_size=(4, 5), source=d).clone() for _ in range(6)],
             2,
-            contiguous=False,
         ).permute(2, 1, 0)
         assert td1.shape == torch.Size((6, 5, 4))
 
@@ -14840,7 +15956,6 @@ print("done")
         td2 = stack_td(
             [TensorDict(batch_size=(4, 5), source=d2).clone() for _ in range(6)],
             2,
-            contiguous=False,
         ).movedim(0, 2)
         assert td2.shape == torch.Size((5, 6, 4))
 
@@ -15541,8 +16656,8 @@ print("done")
     @pytest.mark.parametrize("num_threads", [0, 2])
     def test_memmap_like_existing_file_size(self, tmpdir, num_threads):
         # https://github.com/pytorch/tensordict/issues/2968
-        # memmap_like maps an existing file as it is, and warns when its size
-        # is not that of the new leaf, which raises from TensorDict 0.17.
+        # memmap_like maps an existing file as it is, and raises when it is
+        # smaller than the new leaf.
         def memmap_like(prefix, **kwargs):
             with warnings.catch_warnings(record=True) as record:
                 warnings.simplefilter("always")
@@ -15568,13 +16683,10 @@ print("done")
         assert out["a"].tolist() == [1.0, 2.0]
         assert out["b"].tolist() == [1.0]
         assert messages == []
-        # a larger leaf grows the file with zeros, and warns
-        out, messages = memmap_like(prefix, a=torch.zeros(5), b=torch.zeros(2))
-        assert out["a"].tolist() == [1.0, 2.0, 3.0, 0.0, 0.0]
-        assert out["b"].tolist() == [1.0, 1.0]
-        assert len(messages) == 1
-        assert "TensorDict 0.17" in messages[0]
-        assert "a.memmap from 12 to 20 bytes" in messages[0]
+        # a larger leaf raises, and leaves the file as it is
+        with pytest.raises(RuntimeError, match=r"a\.memmap of 12 bytes, smaller"):
+            memmap_like(prefix, a=torch.zeros(5), b=torch.zeros(2))
+        assert (prefix / "a.memmap").stat().st_size == 12
         # new files are zero-filled, silently
         out, messages = memmap_like(Path(tmpdir) / "new", a=torch.ones(3))
         assert out["a"].tolist() == [0.0, 0.0, 0.0]
@@ -16351,13 +17463,8 @@ print("done")
         if container != "tensorclass":
             # a tensorclass is indexed by batch index only
             reads.append(lambda: td[key])
-        if container != "tensorclass" or key[0] != "x":
-            reads.append(lambda: td.get(key))
-        else:
-            # a tensorclass returns None for a field that is a tensor, and
-            # raises from 0.17 (#2979)
-            with pytest.warns(FutureWarning, match="TensorDict 0.17"):
-                assert td.get(key) is None
+        # a tensorclass raises too, since TensorDict 0.17 (#2979)
+        reads.append(lambda: td.get(key))
         match = f"'{'x' if 'x' in key else 'y'}' is a Tensor, not a tensordict"
         for read in reads:
             with pytest.raises(ValueError, match=match):
@@ -16687,6 +17794,15 @@ print("done")
         assert "unique" in td
         assert "unique" in td_sep
 
+    def test_separates_default_keeps_source(self):
+        # #4096: the default was written into the nested tensordict of td too
+        td = TensorDict(
+            a=torch.ones(2), info=TensorDict(batch_size=[2]), batch_size=[2]
+        )
+        out = td.separates(("info", "m"), default=torch.zeros(2), filter_empty=False)
+        assert (out["info", "m"] == 0).all()
+        assert list(td.keys(True)) == ["a", "info"]
+
     def test_separates_default(self):
         # A missing key gets the default, as with split_keys (#2948)
         with warnings.catch_warnings():
@@ -16701,23 +17817,46 @@ print("done")
             assert out["zz"] is None
             # a scalar fits an empty batch size
             assert TensorDict().separates("zz", default=0)["zz"] == 0
-        # a default that does not fit the batch size gives a None entry until 0.17
+        # a default that does not fit the batch size raises the error of
+        # split_keys since TensorDict 0.17
         for default in (0, torch.ones(2)):
             td = TensorDict(a=torch.zeros(3), batch_size=[3])
-            with pytest.warns(FutureWarning, match="TensorDict 0.17"):
-                out = td.separates("a", "zz", default=default)
-            assert out["zz"] is None
-            assert (out["a"] == 0).all()
-            assert "a" not in td
+            with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+                td.separates("a", "zz", default=default)
+            assert "a" in td
         # the same for a lazy stack and a TensorDictParams
         td = lazy_stack([TensorDict(a=torch.zeros(2), batch_size=[2])] * 3)
-        with pytest.warns(FutureWarning, match="TensorDict 0.17"):
-            out = td.separates("zz", default=[1, 2])
-        assert out.get("zz").tolist() == [[None, None]] * 3
+        with pytest.raises(Exception) as split_error:
+            td.split_keys(["zz"], default=[1, 2], strict=False, inplace=True)
+        with pytest.raises(type(split_error.value)):
+            td.separates("zz", default=[1, 2])
         td = TensorDictParams(TensorDict(a=torch.zeros(3), batch_size=[3]))
-        with pytest.warns(FutureWarning, match="TensorDict 0.17"):
-            out = td.separates("zz", default=torch.ones(2))
-        assert out["zz"] is None
+        with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+            td.separates("zz", default=torch.ones(2))
+
+    def test_separates_default_misfit_keeps_entries(self):
+        # #2948: a default that does not fit the batch size raises the error of
+        # split_keys, and the tensordict keeps the entries removed before it
+        td = TensorDict(
+            a=torch.zeros(3),
+            n=TensorDict(b=torch.zeros(3, 2), batch_size=[3, 2]),
+            batch_size=[3],
+        )
+        with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+            td.split_keys(["a", "zz"], default=0, strict=False, inplace=True)
+        with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+            td.separates("a", ("n", "b"), "zz", default=0)
+        assert set(td.keys(True, True)) == {"a", ("n", "b")}
+        # an entry removed after a key under it gets that key back
+        a, b = td["a"], td["n", "b"]
+        with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+            td.separates(("n", "b"), "n", "a", "zz", default=0)
+        assert td["a"] is a
+        assert td["n", "b"] is b
+        stack = lazy_stack([TensorDict(a=torch.zeros(2), batch_size=[2])] * 3)
+        with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+            stack.separates("a", "zz", default=torch.ones(4))
+        assert "a" in stack.keys()
 
     @set_list_to_stack(True)
     def test_set_list_nontensor(self):
@@ -16761,9 +17900,7 @@ print("done")
         ],
     )
     def test_set_tuple_of_numbers_dtype(self, value, default_dtype):
-        # A tuple of numbers keeps NumPy's dtype until 0.17, with a
-        # FutureWarning where torch.tensor gives another dtype (#2679)
-        old = torch.as_tensor(np.asarray(value)).dtype
+        # A tuple of numbers gets the dtype that torch.tensor gives (#2679)
         default = torch.get_default_dtype()
         torch.set_default_dtype(default_dtype)
         try:
@@ -16774,38 +17911,29 @@ print("done")
                 td["b"] = value
         finally:
             torch.set_default_dtype(default)
-        assert td["a"].dtype == td["b"].dtype == old
+        assert td["a"].dtype == td["b"].dtype == new
         assert (td["a"] == torch.tensor(value)).all()
-        record = [w for w in record if issubclass(w.category, FutureWarning)]
-        if default_dtype == torch.float64 or old in (torch.int64, torch.bool):
-            assert old == new
-            assert not record
-        else:
-            assert old != new
-            assert len(record) == 2
-            for w in record:
-                assert w.filename == __file__
-                assert (
-                    f"stored as a {old} tensor today. Starting with TensorDict "
-                    f"0.17, the default will change to the tensor that "
-                    f"torch.tensor(value) gives ({new})"
-                ) in str(w.message)
+        assert not [w for w in record if issubclass(w.category, FutureWarning)]
 
-    def test_set_unknown_kwargs_warn(self):
-        # set ignores unknown keywords with a FutureWarning, which raises a
-        # TypeError from 0.17, as set_ does (#2979)
+    def test_set_unknown_kwargs_raises(self):
+        # set raises a TypeError for unknown keywords, as set_ does (#2979)
         x = torch.ones(3)
         params = TensorDictParams(TensorDict(a=torch.zeros(3)))
         for td in (TensorDict(), lazy_stack([TensorDict(), TensorDict()]), params):
             value = x if td.batch_dims == 0 else torch.ones(2, 3)
-            with pytest.warns(FutureWarning, match="'inplcae'"):
-                assert td.set("a", value, inplcae=True) is td
-            assert (td["a"] == 1).all()
+            with pytest.raises(TypeError, match="'inplcae'"):
+                td.set("a", value, inplcae=True)
         td = TensorDict(a=torch.zeros(3))
         with warnings.catch_warnings():
             warnings.simplefilter("error", FutureWarning)
             td.set("a", x, inplace=True, non_blocking=False)
             td.set("b", x)
+
+    def test_set_tuple_of_numbers_overflow(self):
+        # #2679: a tuple with an int that torch.tensor cannot hold keeps the
+        # dtype that NumPy gives it
+        td = TensorDict(a=(2**63, 1))
+        assert td["a"].dtype == torch.float64
 
     def test_set_tuple_no_warning(self):
         # Tuples that do not hold only Python numbers, and lists, do not warn (#2679)
@@ -16832,15 +17960,6 @@ print("done")
         finally:
             torch.set_default_dtype(default)
         assert td["i"].dtype == torch.complex128
-
-    @pytest.fixture
-    def _set_list_none(self):
-        import tensordict.utils
-
-        v = tensordict.utils._LIST_TO_STACK
-        tensordict.utils._LIST_TO_STACK = None
-        yield
-        tensordict.utils._LIST_TO_STACK = v
 
     def test_set_nested_keys(self):
         tensor = torch.randn(4, 5, 6, 7)
@@ -16976,92 +18095,90 @@ print("done")
         assert (tensordict["a", "b", "d"] == 1).all()
         assert tensordict.get(("a", "b", "d")) is tensor2
 
-    @pytest.mark.parametrize("lazy_leg", [True, False])
     @pytest.mark.parametrize("shared", [True, False])
-    def test_shared_inheritance(self, shared, lazy_leg):
-        with legacy_lazy_mode() if lazy_leg else set_lazy_legacy(False):
-            if shared:
+    def test_shared_inheritance(self, shared):
+        if shared:
 
-                def assert_not_shared(td0):
-                    assert not td0.is_shared()
-                    assert not td0.is_locked
-
-                def assert_shared(td0):
-                    assert td0.is_shared()
-                    assert td0.is_locked
-
-            else:
-
-                def assert_not_shared(td0):
-                    assert not td0.is_memmap()
-                    assert not td0.is_locked
-
-                def assert_shared(td0):
-                    assert td0.is_memmap()
-                    assert td0.is_locked
-
-            td = TensorDict({"a": torch.randn(3, 4)}, [3, 4])
-            if shared:
-                td.share_memory_()
-            else:
-                td.memmap_()
-
-            # Key-based operations propagate the shared status
-            td0 = td.exclude("a")
-            assert_not_shared(td0)
-
-            td0 = td.select("a")
-            assert_not_shared(td0)
-
-            with td.unlock_():
-                td0 = td.rename_key_("a", "a.a")
-            if not shared:
-                assert not td0.is_memmap()
-            else:
+            def assert_not_shared(td0):
                 assert not td0.is_shared()
-            assert td.is_locked
-            if not shared:
-                assert not td.is_memmap()
-            else:
-                assert not td.is_shared()
-            if shared:
-                td.share_memory_()
-            else:
-                td.memmap_()
+                assert not td0.is_locked
 
-            td0 = td.unflatten_keys(".")
+            def assert_shared(td0):
+                assert td0.is_shared()
+                assert td0.is_locked
+
+        else:
+
+            def assert_not_shared(td0):
+                assert not td0.is_memmap()
+                assert not td0.is_locked
+
+            def assert_shared(td0):
+                assert td0.is_memmap()
+                assert td0.is_locked
+
+        td = TensorDict({"a": torch.randn(3, 4)}, [3, 4])
+        if shared:
+            td.share_memory_()
+        else:
+            td.memmap_()
+
+        # Key-based operations propagate the shared status
+        td0 = td.exclude("a")
+        assert_not_shared(td0)
+
+        td0 = td.select("a")
+        assert_not_shared(td0)
+
+        with td.unlock_():
+            td0 = td.rename_key_("a", "a.a")
+        if not shared:
+            assert not td0.is_memmap()
+        else:
+            assert not td0.is_shared()
+        assert td.is_locked
+        if not shared:
+            assert not td.is_memmap()
+        else:
+            assert not td.is_shared()
+        if shared:
+            td.share_memory_()
+        else:
+            td.memmap_()
+
+        td0 = td.unflatten_keys(".")
+        assert_not_shared(td0)
+
+        td0 = td.flatten_keys(".")
+        assert_not_shared(td0)
+
+        # Shape operations propagate the shared status
+        td0, *_ = td.unbind(1)
+        assert_shared(td0)
+
+        td0, *_ = td.split(1, 0)
+        assert_shared(td0)
+
+        td0 = td.view(-1)
+        assert_shared(td0)
+
+        td0 = td.permute(1, 0)
+        assert_shared(td0)
+
+        td0 = td.unsqueeze(0)
+        assert_shared(td0)
+
+        td0 = td0.squeeze(0)
+        assert_shared(td0)
+
+        # Indexing propagates the shared status if it gives a view
+        td0 = td[0]
+        assert_shared(td0)
+
+        # torch reads a bool as a 0-d mask, which copies
+        for index in (True, False, (0, True), torch.tensor(True)):
+            td0 = td[index]
             assert_not_shared(td0)
-
-            td0 = td.flatten_keys(".")
-            assert_not_shared(td0)
-
-            # Shape operations propagate the shared status
-            td0, *_ = td.unbind(1)
-            assert_shared(td0)
-
-            td0, *_ = td.split(1, 0)
-            assert_shared(td0)
-
-            td0 = td.view(-1)
-            assert_shared(td0)
-
-            td0 = td.permute(1, 0)
-            assert_shared(td0)
-
-            td0 = td.unsqueeze(0)
-            assert_shared(td0)
-
-            td0 = td0.squeeze(0)
-            assert_shared(td0)
-
-            # Indexing propagates the shared status if it gives a view
-            td0 = td[0]
-            assert_shared(td0)
-
-            # torch reads a bool as a 0-d mask, which copies
-            for index in (True, False, (0, True), torch.tensor(True)):
-                td0 = td[index]
-                assert_not_shared(td0)
 
     def test_sorted_keys(self):
         td = TensorDict(
@@ -17548,24 +18665,19 @@ print("done")
             td.split([], 1)
 
     def test_chunk_zero_size_dim_views(self, tmp_path):
-        # sub-tensordicts, legacy lazy views and h5 tensordicts have their own
-        # chunk, which must give `chunks` empty pieces like torch.chunk
+        # sub-tensordicts and h5 tensordicts have their own chunk, which must give `chunks` empty pieces like torch.chunk
         big = TensorDict({"a": torch.zeros(2, 0, 4)}, [2, 0])
         cases = [(big._get_sub_tensordict(0), 0)]
-        with legacy_lazy_mode():
-            cases += [(big.unsqueeze(0), 2), (big.permute(1, 0), 0)]
-            if _has_h5py:
-                h5 = PersistentTensorDict.from_dict(big, filename=tmp_path / "file.h5")
-                cases.append((h5, 1))
-            for td, dim in cases:
-                for chunks in (2, 3):
-                    pieces = td.chunk(chunks, dim)
-                    ref_pieces = torch.zeros(td.batch_size).chunk(chunks, dim)
-                    assert [p.batch_size for p in pieces] == [
-                        r.shape for r in ref_pieces
-                    ]
-                    for piece in pieces:
-                        assert piece["a"].shape == (*piece.batch_size, 4)
+        if _has_h5py:
+            h5 = PersistentTensorDict.from_dict(big, filename=tmp_path / "file.h5")
+            cases.append((h5, 1))
+        for td, dim in cases:
+            for chunks in (2, 3):
+                pieces = td.chunk(chunks, dim)
+                ref_pieces = torch.zeros(td.batch_size).chunk(chunks, dim)
+                assert [p.batch_size for p in pieces] == [r.shape for r in ref_pieces]
+                for piece in pieces:
+                    assert piece["a"].shape == (*piece.batch_size, 4)
 
     def test_chunk_arguments(self):
         # every class shares one chunk: same checks, and numpy integers work
@@ -17631,6 +18743,70 @@ print("done")
         assert out.batch_size == torch.Size([])
         assert out.a.shape == torch.Size([])
 
+    @pytest.mark.parametrize(
+        "batch_size,extra,stack_dim",
+        [
+            ([1, 1, 3], [], 0),
+            ([1, 1, 3], [], 1),
+            ([1, 3], [1], 2),
+            ([1, 2, 1], [2], 2),
+            ([3, 1], [1], 1),
+        ],
+    )
+    def test_squeeze_nested_lazy_stack_of_one(self, batch_size, extra, stack_dim):
+        # #3631: squeeze() returned the only member of a nested lazy stack as
+        # it was, with the other size-1 batch dims of the entry left in place
+        shape = [*batch_size, *extra]
+        full = TensorDict(
+            c=torch.arange(float(torch.Size(shape).numel())).view(*shape, 1),
+            batch_size=shape,
+        )
+        td = TensorDict(
+            a=torch.zeros(batch_size),
+            n=lazy_stack(list(full.unbind(stack_dim)), stack_dim),
+            batch_size=batch_size,
+        )
+        out = td.squeeze()
+        ref = td.to_tensordict().squeeze()
+        assert out["n"].batch_size == ref["n"].batch_size
+        assert out["n", "c"].shape == ref["n", "c"].shape
+        assert (out.to_tensordict() == ref).all()
+        assert out["n", "c"].data_ptr() == full["c"].data_ptr()
+
+        # Where the member already has the squeezed shape, it is returned as is
+        member = TensorDict(c=torch.zeros(3), batch_size=[3])
+        td = TensorDict(n=lazy_stack([member], 0), batch_size=[1, 3])
+        assert td.squeeze()["n"] is member
+
+    @pytest.mark.parametrize("kind", ["lazy", "nontensor_stack", "jagged", "h5"])
+    def test_squeeze_nested_lazy_stack_of_one_other_members(self, kind, tmp_path):
+        # #3631: members whose view can raise keep their batch size, so that
+        # squeeze() still returns
+        if kind == "lazy":
+            member = lazy_stack(
+                [TensorDict(c=torch.zeros(1, 5), batch_size=[1]) for _ in range(3)], 1
+            )
+            td = TensorDict(n=lazy_stack([member], 2), batch_size=[1, 3])
+        elif kind == "nontensor_stack":
+            member = NonTensorStack(
+                *[NonTensorData("x", batch_size=[1]) for _ in range(3)], stack_dim=1
+            )
+            td = TensorDict(n=lazy_stack([member], 0), batch_size=[1, 1, 3])
+        elif kind == "jagged":
+            leaf = torch.nested.nested_tensor([torch.zeros(2, 3)], layout=torch.jagged)
+            member = TensorDict(c=leaf, batch_size=[1])
+            td = TensorDict(n=lazy_stack([member], 0), batch_size=[1, 1])
+        else:
+            if not _has_h5py:
+                pytest.skip("h5py not found.")
+            member = PersistentTensorDict.from_dict(
+                TensorDict(c=torch.zeros(1, 3, 5), batch_size=[1, 3]),
+                filename=tmp_path / "member.h5",
+            )
+            td = TensorDict(n=lazy_stack([member], 0), batch_size=[1, 1, 3])
+        out = td.squeeze()
+        assert out.batch_size == torch.Size([s for s in td.batch_size if s != 1])
+
     def test_stack_from_tensordict(self):
         td = TensorDict(
             {"a": torch.zeros(3, 4), "b": {"c": torch.ones(3, 4)}}, batch_size=[3, 4]
@@ -17671,10 +18847,6 @@ print("done")
             result = stack(sub_tds, dim)
             assert type(result) is TensorDict
             assert (result == expected).all()
-        with legacy_lazy_mode():
-            unsqueezed = [td[0].unsqueeze(0), td[1].unsqueeze(0)]
-        expected = torch.stack([td[0].unsqueeze(0), td[1].unsqueeze(0)], dim)
-        assert (torch.stack(unsqueezed, dim) == expected).all()
 
     class _StackSlowPathTensorDict(TensorDict):
         """A TensorDict subclass: torch.stack never takes the fast path of TensorDict."""
@@ -18084,26 +19256,30 @@ print("done")
     @pytest.mark.parametrize(
         "reduction", ["sum", "mean", "std", "amax", "prod", "quantile"]
     )
-    def test_reduction_negative_dim_reduce_warns(self, reduction):
-        # With reduce=True, a negative dim counts from the end of the leaves. It
-        # warns, and will count from the end of the batch dims in 0.17 (#2044).
+    def test_reduction_negative_dim_reduce(self, reduction):
+        # With reduce=True, a negative dim counts from the end of the batch
+        # dims, as with reduce=False, since TensorDict 0.17 (#2044).
         x = torch.rand(3, 4, 5)
         td = TensorDict(
             a=x, b=TensorDict(c=x + 1, batch_size=(3, 4)), batch_size=(3, 4)
         )
         args = (0.5,) if reduction == "quantile" else ()
-        leaves = torch.cat([x, x + 1], -1)
-        for dim in (-1, (0, -1)) if reduction in ("sum", "mean", "std") else (-1,):
-            with pytest.warns(
-                FutureWarning,
-                match="Starting with TensorDict 0.17, the default will change to "
-                "counting it from the end of the batch dims",
-            ) as record:
-                result = getattr(td, reduction)(*args, dim=dim, reduce=True)
-            assert record[0].filename == __file__
-            torch.testing.assert_close(
-                result, getattr(torch, reduction)(leaves, *args, dim=dim)
+        for dim, batch_dim in (
+            ((-1, 1), ((0, -1), (0, 1)))
+            if reduction in ("sum", "mean", "std")
+            else ((-1, 1),)
+        ):
+            leaves = torch.cat(
+                [x, x + 1], batch_dim[0] if isinstance(batch_dim, tuple) else batch_dim
             )
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                result = getattr(td, reduction)(*args, dim=dim, reduce=True)
+            torch.testing.assert_close(
+                result, getattr(torch, reduction)(leaves, *args, dim=batch_dim)
+            )
+        with pytest.raises(IndexError):
+            getattr(td, reduction)(*args, dim=-3, reduce=True)
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             # a non-negative dim, and a negative dim without feature dims
@@ -18115,17 +19291,12 @@ print("done")
     @pytest.mark.parametrize(
         "reduction", ["amax", "amin", "max", "min", "prod", "cummax", "cummin"]
     )
-    def test_reduction_tuple_dim_warns(self, reduction):
-        # amax, amin, max, min, prod, cummax and cummin use only the first dim of
-        # a tuple. amax and amin will reduce every dim in 0.17, the others reject
-        # a tuple, as torch does (#2044).
+    def test_reduction_tuple_dim(self, reduction):
+        # amax and amin reduce every dim of a tuple, counted from the batch
+        # dims, and max, min, prod, cummax and cummin raise a TypeError, as
+        # torch does, since TensorDict 0.17 (#2044).
         x = torch.rand(3, 4, 5)
         td = TensorDict(a=x, batch_size=(3, 4))
-        category, match = (
-            (FutureWarning, "the default will change to reducing every dim")
-            if reduction in ("amax", "amin")
-            else (DeprecationWarning, "will be removed in TensorDict 0.17")
-        )
         kwargs = (
             {"return_indices": False}
             if reduction in ("max", "min", "cummax", "cummin")
@@ -18135,15 +19306,18 @@ print("done")
         if reduction not in ("amax", "amin"):
             tuples.append((1,))
         for dim in tuples:
-            with pytest.warns(category, match=match) as record:
-                result = getattr(td, reduction)(dim=dim, **kwargs)
-            assert record[0].filename == __file__
-            torch_reduction = {"max": "amax", "min": "amin"}.get(reduction, reduction)
-            expected = getattr(torch, torch_reduction)(x, dim=dim[0])
-            if reduction in ("cummax", "cummin"):
-                expected = expected.values
-            # the first dim of the tuple, not checked against the batch dims
-            torch.testing.assert_close(result["a"], expected)
+            if reduction in ("amax", "amin"):
+                result = getattr(td, reduction)(dim=dim)
+                batch_dims = tuple(d % 2 for d in dim)
+                torch.testing.assert_close(
+                    result["a"], getattr(torch, reduction)(x, dim=batch_dims)
+                )
+                assert result.batch_size == torch.Size(
+                    [s for i, s in enumerate(td.batch_size) if i not in batch_dims]
+                )
+            else:
+                with pytest.raises(TypeError, match="takes an int dim"):
+                    getattr(td, reduction)(dim=dim, **kwargs)
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             getattr(td, reduction)(dim=1, **kwargs)
@@ -18151,6 +19325,8 @@ print("done")
             if reduction in ("amax", "amin"):
                 # one dim inside the batch dims: the same result as torch
                 assert getattr(td, reduction)(dim=(1,)).batch_size == (3,)
+                with pytest.raises(IndexError):
+                    getattr(td, reduction)(dim=(2,))
 
     @pytest.mark.parametrize("dim", [0, 1, -2, -1])
     def test_prod_keepdim(self, dim):
@@ -18177,6 +19353,20 @@ print("done")
         torch.testing.assert_close(
             td.prod(dim, keepdim=True, reduce=True),
             torch.cat([td["a"], td["b"]], dim).prod(dim, keepdim=True),
+        )
+
+    @pytest.mark.parametrize("dim", [-1, -2])
+    def test_prod_keepdim_reduce_negative_dim(self, dim):
+        # #2044: with feature dims, keepdim=True keeps the batch dim that a
+        # negative dim names, not a dim counted from the end of the leaves
+        x = torch.rand(3, 4, 5)
+        td = TensorDict(
+            a=x, b=TensorDict(c=x + 1, batch_size=(3, 4)), batch_size=(3, 4)
+        )
+        batch_dim = dim % td.batch_dims
+        torch.testing.assert_close(
+            td.prod(dim, keepdim=True, reduce=True),
+            torch.cat([x, x + 1], batch_dim).prod(batch_dim, keepdim=True),
         )
 
     def test_quantile(self):
@@ -18262,22 +19452,13 @@ print("done")
     @pytest.mark.parametrize("keepdim", [False, True])
     @pytest.mark.parametrize("batch_size", [(3, 4), (3, 4, 5)])
     def test_quantile_tuple_dim(self, batch_size, keepdim):
-        # torch.quantile takes one dim: a tuple reduces the leaves and the batch
-        # size over its first dim only. Passing one is deprecated, and will be
-        # rejected in 0.17, as torch does (#2044).
+        # torch.quantile takes one dim: a tuple raises a TypeError, as torch
+        # does, since TensorDict 0.17 (#2044).
         x = torch.rand(3, 4, 5)
         td = TensorDict(a=x, batch_size=batch_size)
         for dim in [(0, 1), (-1,)]:
-            with pytest.warns(
-                DeprecationWarning, match="will be removed in TensorDict 0.17"
-            ) as record:
-                result = td.quantile(0.5, dim=dim, keepdim=keepdim)
-            assert record[0].filename == __file__
-            expected = td.quantile(0.5, dim=dim[0], keepdim=keepdim)
-            assert result.batch_size == expected.batch_size
-            assert_allclose_td(result, expected)
-            assert result["a"].shape[: result.batch_dims] == result.batch_size
-            result.unbind(0)
+            with pytest.raises(TypeError, match="takes an int dim"):
+                td.quantile(0.5, dim=dim, keepdim=keepdim)
 
     def test_subclassing(self):
         class SubTD(TensorDict): ...
@@ -18458,13 +19639,13 @@ print("done")
         td_select = td[None, :2]
         td_select._check_batch_size()
 
-        td_reconstruct = stack_td(list(td), 0, contiguous=False)
+        td_reconstruct = stack_td(list(td), 0)
         assert (td_reconstruct == td).all(), (
             f"td and td_reconstruct differ, got {td} and {td_reconstruct}"
         )
 
-        superlist = [stack_td(list(_td), 0, contiguous=False) for _td in td]
-        td_reconstruct = stack_td(superlist, 0, contiguous=False)
+        superlist = [stack_td(list(_td), 0) for _td in td]
+        td_reconstruct = stack_td(superlist, 0)
         assert (td_reconstruct == td).all(), (
             f"td and td_reconstruct differ, got {td == td_reconstruct}"
         )
@@ -18658,12 +19839,7 @@ print("done")
             return tensordict.is_inexact(value)
 
         name, args, kwargs = call
-        with (
-            pytest.warns(FutureWarning, match="type\\(\\) returns an unlocked")
-            if name == "type" and td_type == "locked"
-            else contextlib.nullcontext()
-        ):
-            out = getattr(td, name)(*args, cast_filter=cast_filter, **kwargs)
+        out = getattr(td, name)(*args, cast_filter=cast_filter, **kwargs)
         assert set(seen) == {
             ("x",),
             ("cells",),
@@ -18681,9 +19857,9 @@ print("done")
             # The leaves left out are not copied
             assert out["cells"] is td["cells"]
             assert out.get_non_tensor("info") == "info"
-        if td_type == "locked" and name != "type":
-            # type() does not propagate the lock until 0.17 (#2959), with or
-            # without cast_filter
+        if td_type == "locked":
+            # type() propagates the lock too (#2959), with or without
+            # cast_filter
             assert out.is_locked
         elif td_type == "lazy":
             assert isinstance(out, LazyStackedTensorDict)
@@ -19108,8 +20284,7 @@ print("done")
     @pytest.mark.parametrize("finish_writer", [None, True, False])
     def test_to_mds_writer_finish(self, tmpdir, finish_writer):
         # after a tensordict with batch dims, a writer passed by the caller is
-        # finished unless finish_writer=False; the default warns that it stays
-        # open from 0.17 (#2967)
+        # left open unless finish_writer=True (#2967)
         from streaming import MDSWriter
 
         td = TensorDict(a=torch.arange(4), batch_size=[4])
@@ -19119,19 +20294,15 @@ print("done")
         with warnings.catch_warnings(record=True) as record:
             warnings.simplefilter("always")
             td[:2].to_mds(out=tmpdir, writer=writer, finish_writer=finish_writer)
-        record = [w for w in record if "finish_writer" in str(w.message)]
-        assert len(record) == (finish_writer is None)
-        if record:
-            assert record[0].category is FutureWarning
-            assert record[0].filename == __file__
+        assert not [w for w in record if "finish_writer" in str(w.message)]
         index = os.path.join(tmpdir, "index.json")
-        assert os.path.exists(index) == (finish_writer is not False)
-        if finish_writer is False:
+        assert os.path.exists(index) == (finish_writer is True)
+        if finish_writer is not True:
             td[2:].to_mds(out=tmpdir, writer=writer, finish_writer=False)
             writer.finish()
 
         dataset = streaming_dataset(local=tmpdir, remote=None, batch_size=1)
-        n = 4 if finish_writer is False else 2
+        n = 2 if finish_writer is True else 4
         assert len(dataset) == n
         test_td = TensorDict.from_list([dataset[i] for i in range(n)])
         assert (test_td["a"] == td["a"][:n]).all()
@@ -19891,35 +21062,51 @@ print("done")
         with pytest.raises(RuntimeError, match="keys_to_update"):
             td0.update(td1, update_batch_size=True, keys_to_update=[("a",)])
 
-    def test_update_batch_size_prefix_deprecated(self):
+    def test_update_batch_size_names(self):
+        # #4236: the fix for h5 and zarr files leaves this as it was: a new
+        # batch size drops the old names, and takes those of a named
+        # sub-tensordict of the source
+        td = TensorDict(a=torch.zeros(3, 2), batch_size=[3], names=["time"])
+        td.update(
+            TensorDict(a=torch.ones(4, 2), batch_size=[4]), update_batch_size=True
+        )
+        assert td.names == [None]
+        td = TensorDict(a=torch.zeros(3, 2), batch_size=[3], names=["time"])
+        src = TensorDict(
+            a=torch.ones(4, 2),
+            sub=TensorDict(b=torch.ones(4), batch_size=[4], names=["env"]),
+            batch_size=[4],
+        )
+        td.update(src, update_batch_size=True)
+        assert td.names == ["env"]
+        assert (td["a"] == 1).all()
+
+    def test_update_batch_size_prefix(self):
         # #2957: a destination batch size that is a prefix of the source's is
-        # kept with a FutureWarning, until 0.17. More batch dims than the
-        # source stays silent: TorchRL's Minari loader relies on it.
+        # replaced, as for any other mismatch, since TensorDict 0.17. More
+        # batch dims than the source stays: TorchRL's Minari loader relies on
+        # it.
         def source():
             return TensorDict(x=torch.zeros(2, 3), batch_size=[2])
 
-        match = (
-            r"^update\(update_batch_size=True\) got a source with batch size "
-            r".*, a prefix of it, .*Starting with TensorDict "
-            r"0\.17, the default will change"
-        )
+        # the destination has keys that the source lacks
         td = TensorDict(x=torch.ones(2, 3), y=torch.ones(5))
-        with pytest.warns(FutureWarning, match=match) as record:
+        with pytest.raises(RuntimeError, match="not present in the source"):
             td.update(source(), update_batch_size=True)
-        assert record[0].filename == __file__
         assert td.batch_size == ()
-        assert (td["x"] == 0).all()
         assert set(td.keys()) == {"x", "y"}
+        td = TensorDict(x=torch.ones(2, 3))
+        td.update(source(), update_batch_size=True)
+        assert td.batch_size == (2,)
+        assert (td["x"] == 0).all()
         nested = TensorDict(n=TensorDict(x=torch.ones(2, 3)))
-        with pytest.warns(FutureWarning, match=match):
-            nested.update(TensorDict(n=source()), update_batch_size=True)
-        assert nested["n"].batch_size == ()
+        nested.update(TensorDict(n=source()), update_batch_size=True)
+        assert nested["n"].batch_size == (2,)
         out = TensorDict(x=torch.ones(2, 3))
-        with pytest.warns(FutureWarning, match=match):
-            source().where(
-                torch.tensor([True, False]), 0.0, out=out, update_batch_size=True
-            )
-        assert out.batch_size == ()
+        source().where(
+            torch.tensor([True, False]), 0.0, out=out, update_batch_size=True
+        )
+        assert out.batch_size == (2,)
         with warnings.catch_warnings(record=True) as record:
             warnings.simplefilter("always")
             td = TensorDict(x=torch.ones(2, 3))
@@ -19959,50 +21146,42 @@ print("done")
         t.update({"a": {"d": [[[1]] * 3] * 2}})
 
     @pytest.mark.parametrize("lazy", [False, True])
-    def test_update_ignore_lock_deprecated(self, lazy):
-        # #2260: ignore_lock=True warns once per call, not once per nested
-        # tensordict, and otherwise behaves as before.
+    @pytest.mark.parametrize("ignore_lock", [False, True])
+    def test_update_ignore_lock_raises(self, lazy, ignore_lock):
+        # TensorDict 0.17 removed the argument: update() does not write it as an
+        # entry, which a dictionary still does.
         td = TensorDict({"a": torch.zeros(3), "n": {"b": {"c": torch.zeros(3)}}}, [3])
         if lazy:
             td = LazyStackedTensorDict(*td.unbind(0))
+        expected = td.clone()
         source = TensorDict({"a": torch.ones(3), "n": {"b": {"c": torch.ones(3)}}}, [3])
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^update\(ignore_lock=True\) is deprecated and will be removed in "
-            r"TensorDict 0\.17\. Use 'with td\.unlock_\(\): td\.update\(\.\.\.\)' instead\.$",
-        ) as record:
-            assert td.update(source, ignore_lock=True) is td
-        assert len(record) == 1
-        assert record[0].filename == __file__
-        assert (td == source).all()
-
-        # On a locked tensordict, the call still raises for a new entry
-        td.lock_()
-        with (
-            pytest.warns(DeprecationWarning, match=r"ignore_lock=True") as record,
-            pytest.raises(RuntimeError, match="Cannot modify locked TensorDict"),
-        ):
-            td.update({"d": torch.ones(3)}, ignore_lock=True)
-        assert len(record) == 1
-        with pytest.warns(DeprecationWarning, match=r"ignore_lock=True") as record:
-            td.update(source.zero_(), inplace=True, ignore_lock=True)
-        assert len(record) == 1
-        assert (td == 0).all()
-
-    @pytest.mark.parametrize("lazy", [False, True])
-    @pytest.mark.parametrize("ignore_lock", [None, False])
-    def test_update_ignore_lock_not_deprecated(self, lazy, ignore_lock):
-        td = TensorDict({"a": torch.zeros(3), "n": {"b": {"c": torch.zeros(3)}}}, [3])
-        if lazy:
-            td = LazyStackedTensorDict(*td.unbind(0))
-        source = TensorDict({"a": torch.ones(3), "n": {"b": {"c": torch.ones(3)}}}, [3])
-        kwargs = {} if ignore_lock is None else {"ignore_lock": ignore_lock}
+        for lock in (False, True):
+            if lock:
+                td.lock_()
+            for args, kwargs in (
+                ((source,), {}),
+                ((source,), {"inplace": True}),
+                (({"a": torch.ones(3)},), {"clone": True}),
+                ((), {"a": torch.ones(3)}),
+                ((), {}),
+            ):
+                with pytest.raises(
+                    TypeError, match="unexpected keyword argument 'ignore_lock'"
+                ):
+                    td.update(*args, **kwargs, ignore_lock=ignore_lock)
+                assert set(td.keys()) == {"a", "n"} and (td == expected).all()
+        td.unlock_()
+        # without the argument, update works as before, locked too
         with warnings.catch_warnings():
             warnings.simplefilter("error", DeprecationWarning)
-            td.update(source, **kwargs)
+            td.update(source)
             td.lock_()
-            td.update(source.zero_(), inplace=True, **kwargs)
+            td.update(source.zero_(), inplace=True)
         assert (td == 0).all()
+        td.unlock_()
+        td.update({"ignore_lock": torch.ones(3)})
+        assert (td["ignore_lock"] == 1).all()
+        assert "ignore_lock" in TensorDict(ignore_lock=torch.ones(3)).keys()
 
     @pytest.mark.parametrize("method", ["set", "update", "update_td", "update_kwargs"])
     @pytest.mark.parametrize("nested", [False, True])
@@ -20331,12 +21510,6 @@ print("done")
         ),
         "update_batch_size": lambda td, t: td.update(
             TensorDict(a=t(2, 4), batch_size=[2]), update_batch_size=True
-        ),
-        "ignore_lock": lambda td, t: td.update(
-            {"a": t(*td["a"].shape)}, ignore_lock=True
-        ),
-        "ignore_lock, inplace": lambda td, t: td.update(
-            {"a": t(*td["a"].shape)}, inplace=True, ignore_lock=True
         ),
         "is_leaf": lambda td, t: td.update(
             {"n": {"y": t(*td.batch_size)}}, is_leaf=lambda cls: True
@@ -20684,7 +21857,7 @@ print("done")
 
     # #3333
     @pytest.mark.parametrize(
-        "keys, checked, warns",
+        "keys, checked, narrows",
         [
             # every listed key names a leaf
             (["a", ("n", "x"), ("n", "y")], False, False),
@@ -20694,26 +21867,26 @@ print("done")
             # a sub-tensordict and some of its leaves
             (["n", ("n", "x")], True, True),
             # a listed key under a leaf, which the source lacks
-            (["n", ("n", "x"), ("n", "x", "z"), ("n", "y")], True, True),
+            (["n", ("n", "x"), ("n", "x", "z"), ("n", "y")], True, False),
             # a sub-tensordict alone
             (["a", "n"], True, False),
         ],
     )
     def test_update__keys_to_update_skip_narrowed_check(
-        self, keys, checked, warns, monkeypatch
+        self, keys, checked, narrows, monkeypatch
     ):
         # Between exact TensorDicts, update_ skips the narrowed-keys check
-        # where it cannot warn: every listed key names a leaf or a
+        # where it cannot narrow: every listed key names a leaf or a
         # sub-tensordict of the source, and every leaf it writes is listed.
         # Batched environments call update_ at every step.
         calls = []
-        check = tensordict_base._warn_update_keys_narrowed
+        check = tensordict_base._narrow_update_keys
 
         def counting(*args, **kwargs):
-            calls.append(args[2])
+            calls.append(args[1])
             return check(*args, **kwargs)
 
-        monkeypatch.setattr(tensordict_base, "_warn_update_keys_narrowed", counting)
+        monkeypatch.setattr(tensordict_base, "_narrow_update_keys", counting)
         td = TensorDict(
             a=torch.zeros(3),
             n=TensorDict(x=torch.zeros(3), y=torch.zeros(3), batch_size=[3]),
@@ -20725,11 +21898,12 @@ print("done")
         with warnings.catch_warnings(record=True) as record:
             warnings.simplefilter("always")
             td.update_(source, keys_to_update=keys)
-        warned = any("keep only the deeper keys" in str(w.message) for w in record)
+        assert not record
         assert bool(calls) == checked
-        assert warned == warns
-        # every list writes all of "n", and "a" only where it lists it
-        assert (td["n"] == 1).all()
+        # since TensorDict 0.17, a narrowed list writes only the deeper keys
+        # under "n" (#3217), and every other list all of "n"
+        assert (td["n", "x"] == 1).all()
+        assert bool((td["n", "y"] == 1).all()) != narrows
         assert bool((td["a"] == 1).all()) == ("a" in keys)
 
     @pytest.mark.parametrize("method", ["update_", "copy_"])
@@ -21096,41 +22270,34 @@ print("done")
 
     def test_sub_td_update_at_arguments(self):
         # _SubTensorDict.update_at_ and update_ take the arguments of
-        # TensorDictBase, and still discard_idx_attr and input_dict
+        # TensorDictBase, and no longer discard_idx_attr and input_dict
         source = TensorDict(a=torch.zeros(2, 3), batch_size=[2, 3])
         sub = source._get_sub_tensordict(0)
         assert sub.update_at_({"a": torch.ones(())}, 0, True) is sub
         assert sub.update_at_({"a": torch.ones(())}, 0, clone=True) is sub
         assert source["a"][0, 0] == 1 and source["a"][0, 1] == 0
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"discard_idx_attr=.*removed in TensorDict 0\.17.*get_parent_tensordict",
-        ) as record:
-            assert (
-                sub.update_at_({"a": torch.ones(())}, 1, discard_idx_attr=True) is sub
-            )
-        assert record[0].filename == __file__
-        assert (source["a"][1] == 1).all()
-        with pytest.warns(DeprecationWarning, match="discard_idx_attr"):
-            sub.update_at_({"a": torch.ones(())}, 0, discard_idx_attr=False)
-        assert source["a"][0, 0] == 1 and source["a"][0, 1] == 0
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"update_at_\(input_dict=.*0\.17.*update_at_\(input_dict_or_td=",
-        ) as record:
-            sub.update_at_(input_dict={"a": torch.ones(())}, idx=0)
-        assert record[0].filename == __file__
+        for kwargs in (
+            {"idx": 1, "discard_idx_attr": True},
+            {"idx": 1, "discard_idx_attr": False},
+            {"index": 1},
+        ):
+            with pytest.raises(TypeError, match="unexpected keyword argument"):
+                sub.update_at_({"a": torch.ones(())}, **kwargs)
+        with pytest.raises(TypeError, match="input_dict"):
+            sub.update_at_(input_dict={"a": torch.ones(())}, idx=1)
+        assert source["a"].sum() == 1
         assert sub.update_at_({"a": torch.zeros(())}, 0, keys_to_update=[]) is sub
         assert source["a"][0, 0] == 1
         with pytest.raises(TypeError, match="Expected value"):
             sub.update_at_({"a": "text"}, 0)
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"update_\(input_dict=.*0\.17.*update_\(input_dict_or_td=",
-        ) as record:
-            assert sub.update_(input_dict={"a": torch.full((3,), 2.0)}) is sub
-        assert record[0].filename == __file__
-        assert (source["a"][0] == 2).all()
+        # raises, also where update_ skips a key that is missing
+        for kwargs in ({}, {"a": torch.full((3,), 2.0)}):
+            with pytest.raises(TypeError, match="argument 'input_dict'"):
+                sub.update_(input_dict={"a": torch.full((3,), 2.0)}, **kwargs)
+        assert source["a"].sum() == 1
+        # an entry of that name is written
+        td = TensorDict(input_dict=torch.zeros(3))
+        assert (td.update_(input_dict=torch.ones(3))["input_dict"] == 1).all()
         assert sub.update_(a=torch.full((3,), 3.0)) is sub
         assert (source["a"][0] == 3).all()
         assert sub.update_({"a": torch.full((3,), 4.0)}, a=torch.full((3,), 5.0)) is sub
@@ -21150,15 +22317,10 @@ print("done")
             assert sub.update_at_({"a": torch.ones(())}, np.array([0, 1])) is sub
             assert sub.update_at_({"a": torch.ones(())}, np.int64(2)) is sub
         assert (source["a"][0] == 1).all()
-        # discard_idx_attr writes leaf by leaf, so a lazy source broadcasts
         lazy = lazy_stack(
             [TensorDict(a=torch.zeros(3, 2), batch_size=[3]) for _ in range(2)], 1
         )
-        sub = lazy._get_sub_tensordict((slice(None), 0))
-        with pytest.warns(DeprecationWarning, match="discard_idx_attr"):
-            sub.update_at_({"a": torch.tensor(4.0)}, 0, discard_idx_attr=True)
-        assert (lazy["a"][0] == 4).all() and (lazy["a"][1:] == 0).all()
-        # only a _SubTensorDict takes discard_idx_attr
+        # nor do the other containers take discard_idx_attr
         for td in (source, lazy, source.permute(1, 0)):
             with pytest.raises(TypeError, match="discard_idx_attr"):
                 td.update_at_({"a": torch.ones(())}, 0, discard_idx_attr=True)
@@ -21209,36 +22371,27 @@ print("done")
     @pytest.mark.parametrize("operand", [None, "abc"])
     def test_comparison_unsupported_operand(self, operand):
         # An operand that is not a tensor, number, dict or tensor collection
-        # gives a bool: True for != and ^, False for the other ops. All but
-        # == and != warn that they return NotImplemented from 0.17 (#2979).
+        # gives NotImplemented, so Python raises a TypeError, except for == and
+        # !=, which give False and True, as for torch tensors (#2979).
         td = TensorDict(a=torch.zeros(3, dtype=torch.long), batch_size=[3])
         for op, result in (
             ("__eq__", False),
             ("__ne__", True),
-            ("__lt__", False),
-            ("__le__", False),
-            ("__gt__", False),
-            ("__ge__", False),
-            ("__or__", False),
-            ("__xor__", True),
+            ("__lt__", NotImplemented),
+            ("__le__", NotImplemented),
+            ("__gt__", NotImplemented),
+            ("__ge__", NotImplemented),
+            ("__or__", NotImplemented),
+            ("__xor__", NotImplemented),
         ):
-            with warnings.catch_warnings(record=True) as record:
-                warnings.simplefilter("always")
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
                 assert getattr(td, op)(operand) is result
-            record = [w for w in record if "NotImplemented" in str(w.message)]
-            if op in ("__eq__", "__ne__"):
-                assert not record, op
-                continue
-            assert len(record) == 1, op
-            assert record[0].category is FutureWarning
-            assert f"{op} got an operand of type {type(operand).__name__}" in str(
-                record[0].message
-            )
-            assert "Starting with TensorDict 0.17" in str(record[0].message)
-        with pytest.warns(FutureWarning, match="__xor__ got an operand") as record:
-            assert (operand ^ td) is True
-        assert record[0].filename == __file__
-        # the operands that keep their result in 0.17 stay silent
+        with pytest.raises(TypeError):
+            _ = td < operand
+        with pytest.raises(TypeError):
+            operand ^ td
+        # the other operands keep their result
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             zeros = torch.zeros(3, dtype=torch.long)
@@ -21668,9 +22821,9 @@ print("done")
                 data.apply(lambda x: seen.append(type(x).__name__), is_leaf=is_leaf)
             assert seen == expected
 
-    def test_apply_unknown_kwargs_warn(self):
-        # apply, named_apply and apply_ ignore unknown keywords with a
-        # FutureWarning, which raises a TypeError from 0.17 (#2979)
+    def test_apply_unknown_kwargs_raises(self):
+        # apply, named_apply and apply_ raise a TypeError for unknown
+        # keywords (#2979)
         td = TensorDict(a=torch.zeros(3), b={"c": torch.zeros(3)}, batch_size=[3])
         calls = [
             lambda: td.apply(lambda x: x + 1, batch_sise=[]),
@@ -21679,9 +22832,8 @@ print("done")
             lambda: lazy_stack([td, td]).apply(lambda x: x + 1, foo=1),
         ]
         for call in calls:
-            with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-                result = call()
-            assert result.batch_size[-1:] == torch.Size([3])
+            with pytest.raises(TypeError, match="unexpected keyword argument"):
+                call()
         # keywords that apply passes to its implementation stay silent
         with warnings.catch_warnings():
             warnings.simplefilter("error", FutureWarning)
@@ -22081,11 +23233,124 @@ print("done")
         assert self._apply_nested().apply(calls.append, device="foo") is None
         assert len(calls) == len(self._apply_nested().keys(True, True))
 
+    _SHAPE_OPS = {
+        "unsqueeze": lambda td: td.unsqueeze(0),
+        "squeeze": lambda td: td.squeeze(1),
+        "squeeze all": lambda td: td.squeeze(),
+        "expand": lambda td: td.expand(2, *td.batch_size),
+        "reshape": lambda td: td.reshape(-1, 1, 1),
+        "view": lambda td: td.view(-1, 1, 1),
+        "permute": lambda td: td.permute(1, 0),
+        "transpose": lambda td: td.transpose(0, 1),
+        "flatten": lambda td: td.flatten(0, 1),
+        "unflatten": lambda td: td.unflatten(0, (-1, 1)),
+        "sum dim": lambda td: td.sum(0),
+        "sum": lambda td: td.sum(),
+        "sum keepdim": lambda td: td.sum(0, keepdim=True),
+        "mean dim": lambda td: td.float().mean(0),
+        "new_zeros": lambda td: td.new_zeros(2, 0, device="cpu"),
+    }
+
+    @pytest.mark.parametrize("td_case", list(_APPLY_DENSE_TDS))
+    def test_shape_ops_and_reductions_match_general_path(self, td_case, monkeypatch):
+        # #3635: shape ops and reductions of a TensorDict take
+        # _dense_apply_entries, with the results, errors, and warnings of
+        # _apply_nest.
+        def outcome(op):
+            torch.manual_seed(0)
+            td = self._APPLY_DENSE_TDS[td_case]()
+            if td.batch_dims == 1:
+                lock = td.is_locked
+                td = td.unsqueeze(1)
+                td = td.lock_() if lock else td
+            leaves = [
+                leaf
+                for leaf in td.values(True, True, is_leaf=is_leaf_nontensor)
+                if isinstance(leaf, torch.Tensor) and not leaf.is_nested
+            ]
+            ptrs = {leaf.untyped_storage().data_ptr() for leaf in leaves}
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                try:
+                    result = self._apply_describe(self._SHAPE_OPS[op](td), ptrs)
+                except Exception as err:
+                    # the size of a jagged dim is a symbol numbered at each call
+                    result = (type(err), re.sub(r"\bj\d+", "j", str(err)))
+            return result, [(w.category, str(w.message)) for w in caught]
+
+        fast = {op: outcome(op) for op in self._SHAPE_OPS}
+        # as in a frame that Dynamo runs: _fast_apply takes _apply_nest
+        monkeypatch.setattr(tensordict.base, "_get_eval_frame_callback", None)
+        for op, result in fast.items():
+            assert result == outcome(op), op
+
+    @pytest.mark.parametrize("op", _SHAPE_OPS)
+    def test_shape_ops_and_reductions_dense_path(self, op, monkeypatch):
+        # #3635: they build the result directly, not with _apply_nest
+        td = self._apply_nested().unsqueeze(1).lock_()
+        expected = self._SHAPE_OPS[op](td)
+
+        def apply_nest(self, *args, **kwargs):
+            raise AssertionError("_apply_nest was called")
+
+        monkeypatch.setattr(TensorDictBase, "_apply_nest", apply_nest)
+        result = self._SHAPE_OPS[op](td)
+        assert_allclose_td(result, expected)
+        assert result.is_locked is expected.is_locked
+
+    def test_shape_ops_and_reductions_of_subclass_write_through_hooks(self):
+        # #3635: a subclass keeps the general path, which writes each entry
+        # with _set_str, also when a plain TensorDict holds it
+        class Hooked(TensorDict):
+            def _set_str(self, key, value, **kwargs):
+                writes.append(key)
+                return super()._set_str(key, value, **kwargs)
+
+        writes = []
+        td = Hooked(a=torch.ones(3), batch_size=[3])
+        td = TensorDict(h=td, b=torch.ones(3), batch_size=[3])
+        for op in ("unsqueeze", "expand", "reshape", "view", "unflatten", "sum dim"):
+            writes.clear()
+            result = self._SHAPE_OPS[op](td)
+            assert writes == ["a"], op
+            assert type(result["h"]) is Hooked, op
+
     def test_norm_out(self):
         td = TensorDict(a=torch.ones(3), b={"c": torch.ones(3, 2)}, batch_size=[3])
         out = td.norm().zero_()
         assert td.norm(out=out) is out
         assert_allclose_td(out, td.norm())
+
+    @pytest.mark.parametrize("position", range(3))
+    def test_norm_some_on_meta(self, position):
+        # #4135: with one tensor on meta, the norms of all the others were
+        # uninitialized memory
+        keys = ["a", ("b", "c"), ("b", "d", "e")]
+        td = TensorDict(batch_size=[2])
+        for i, key in enumerate(keys):
+            td[key] = torch.full((2, 2), i + 1.5)
+        td[keys[position]] = torch.ones(2, 2, device="meta")
+        for dtype in (None, torch.float64):
+            norms = td.norm(dtype=dtype)
+            for i, key in enumerate(keys):
+                assert norms[key].shape == ()
+                assert norms[key].dtype is (dtype or torch.float32)
+                if i == position:
+                    assert norms[key].is_meta
+                else:
+                    assert norms[key].item() == 2 * (i + 1.5)
+
+    @pytest.mark.parametrize("device", ["cpu", "meta"])
+    def test_norm_one_torch_call(self, device):
+        # #4135: one call for all the tensors, unless only some are on meta
+        td = TensorDict(a=torch.ones(3, device=device), b={"c": torch.ones(2)})
+        td["b", "c"] = td["b", "c"].to(device)
+        with mock.patch.object(
+            torch, "_foreach_norm", wraps=torch._foreach_norm
+        ) as foreach_norm:
+            norms = td.norm()
+        assert foreach_norm.call_count == 1
+        assert norms["a"].device.type == norms["b", "c"].device.type == device
 
     def test_zero_grad_module(self):
         x = torch.randn(3, 3)
@@ -22327,7 +23592,7 @@ print("done")
     @staticmethod
     def _nontensor_stack_names_taken():
         # a 3-D stack whose stack dim name is also used by its members, which
-        # is deprecated but still accepted
+        # raises since 0.17 (#2690)
         mids = [
             NonTensorStack(
                 *[
@@ -22338,18 +23603,13 @@ print("done")
             )
             for i in range(2)
         ]
-        with pytest.warns(FutureWarning, match="is also the name of a dim"):
-            return NonTensorStack(*mids, stack_dim_name="x")
+        with pytest.raises(ValueError, match="already taken"):
+            NonTensorStack(*mids, stack_dim_name="x")
 
     def test_pad_nontensor_stack_inplace_names_taken(self):
-        # #2187: on a stack whose stack dim name is also used by its members,
-        # an in-place pad of the stack dim left .names raising
-        stack = self._nontensor_stack_names_taken()
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            pad(stack, [0, 1], inplace=True)
-        assert stack.batch_size == (3, 3, 2)
-        assert stack.names == ["x", "x", "z"]
+        # #2187, #2690: a stack whose stack dim name is also used by its
+        # members raises when it is built
+        self._nontensor_stack_names_taken()
         members = [
             NonTensorStack(NonTensorData(f"{i}0"), NonTensorData(f"{i}1"))
             for i in range(3)
@@ -22363,41 +23623,20 @@ print("done")
         assert stack.names == ["x", "x"]
 
     def test_pad_nontensor_stack_inplace_names_taken_unchanged(self):
-        # #2187 changes nothing where the names are already right: the inner
-        # pad returns with the same names and the same single warning
-        stack = self._nontensor_stack_names_taken()
-        with pytest.warns(FutureWarning, match="is also the name of a dim") as record:
-            pad(stack, [0, 0, 0, 1], inplace=True)
-        assert len(record) == 1
-        assert stack.batch_size == (2, 4, 2)
-        assert stack.names == ["x", "x", "z"]
+        # #2690: the stack of this test cannot be built since 0.17
+        self._nontensor_stack_names_taken()
 
     def test_pad_nontensor_stack_inplace_names_member_dup_unchanged(self):
-        # #2187 leaves alone a stack whose members use a name twice (their
-        # stack dim name is also their leaves' name, which is deprecated):
-        # the in-place pad adds no warning and keeps the values. Its names
-        # are not checked: they are still wrong, as before this fix
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            mids = [
-                NonTensorStack(
-                    *[
-                        NonTensorData(f"{i}{j}", batch_size=[2], names=["z"])
-                        for j in range(3)
-                    ],
-                    stack_dim_name="z",
-                )
-                for i in range(2)
-            ]
-            stack = NonTensorStack(*mids, stack_dim_name="x")
-        assert stack.names == ["x", "z", "z"]
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            pad(stack, [1, 0, 1, 0, 1, 0], inplace=True)
-        assert stack.batch_size == (3, 4, 3)
-        assert stack[1:, 1:, 1:].tolist() == [
-            [[f"{i}{j}"] * 2 for j in range(3)] for i in range(2)
-        ]
+        # #2187, #2690: members whose stack dim name is also their leaves'
+        # name raise when they are built
+        with pytest.raises(ValueError, match="already taken"):
+            NonTensorStack(
+                *[
+                    NonTensorData(f"0{j}", batch_size=[2], names=["z"])
+                    for j in range(3)
+                ],
+                stack_dim_name="z",
+            )
 
 
 class TestPRClaims:

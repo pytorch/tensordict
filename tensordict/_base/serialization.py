@@ -13,8 +13,10 @@ mixin imports in ``tensordict/base.py`` gives the other rules.
 
 from __future__ import annotations
 
+import bisect
 import collections
 import concurrent.futures
+import contextvars
 import itertools
 import json
 import os.path
@@ -22,10 +24,11 @@ import shutil
 import sys
 import tempfile
 import warnings
+import weakref
 from concurrent.futures import wait
 from copy import copy
 from pathlib import Path
-from typing import Any, OrderedDict, TYPE_CHECKING
+from typing import Any, Iterator, OrderedDict, TYPE_CHECKING
 
 import torch
 from tensordict._archive import (
@@ -36,21 +39,24 @@ from tensordict._archive import (
     is_memmap_archive,
     TENSORDICT_ARCHIVE_SUFFIX,
 )
-from tensordict._deprecation import deprecated
+from tensordict._base.unsupported import _NoShapeOps
 from tensordict._nestedkey import NestedKey
 from tensordict._td_memmap import (
     _class_id,
     _complete_save,
+    _finish_threaded_save,
     _LOAD_COMPLETED_SAVE,
     _memmap_top_level,
 )
 from tensordict.base import (
     _default_is_leaf,
     _is_leaf_nontensor,
+    _is_packed,
     _is_tensor_collection,
     _load_metadata,
     _NESTED_TENSORS_AS_LISTS_NONTENSOR,
     _raise_on_exclusive_keys,
+    _refuse_packed,
     _sync_cuda_transfer,
     _unflatten_state_dict,
     is_compiling,
@@ -61,6 +67,7 @@ from tensordict.base import (
 )
 from tensordict.memmap import _raise_if_jagged, MemoryMappedTensor
 from tensordict.utils import (
+    _disable_compile,
     _DTYPE_TO_STR_DTYPE,
     _encode_key_for_filesystem,
     _get_robust_key_setting_with_warning,
@@ -95,6 +102,241 @@ def _is_saved_tensorclass(prefix: Path) -> bool:
         str(cls) == type_name and _is_tensorclass(cls)
         for cls in tensordict.base._ACCEPTED_CLASSES
     )
+
+
+# The classes of the lazy views, which unsqueeze, permute and other shape
+# operations returned in tensordict 0.3 to 0.16, and the "_type" of their saves.
+_SAVED_VIEW_NAMES = frozenset(
+    f"_{op}TensorDict"
+    for op in (
+        "CustomOp",
+        "Unsqueezed",
+        "Squeezed",
+        "Viewed",
+        "Transposed",
+        "Permuted",
+    )
+)
+_SAVED_VIEW_TYPES = frozenset(
+    f"<class 'tensordict._lazy.{name}'>" for name in _SAVED_VIEW_NAMES
+)
+
+# Only shape operations run: the operation is read from a file.
+_SAVED_VIEW_KWARGS = {
+    "squeeze": {"dim"},
+    "unsqueeze": {"dim"},
+    "view": {"size"},
+    "transpose": {"dim0", "dim1"},
+    "permute": {"dims"},
+}
+
+
+# The load_memmap that runs, as [whether it warned about a lazy view], so that it
+# warns once: a lazy stack holds a view of each member. A pickle warns at each view.
+_SAVED_VIEW_LOAD: contextvars.ContextVar[list[bool] | None] = contextvars.ContextVar(
+    "_SAVED_VIEW_LOAD", default=None
+)
+
+
+_VALUES_LAYOUTS = (
+    torch.jagged,
+    torch.sparse_csr,
+    torch.sparse_csc,
+    torch.sparse_bsr,
+    torch.sparse_bsc,
+)
+
+
+def _storages(td) -> Iterator[int]:
+    """Yields the address of the storage of each tensor leaf of ``td`` that has one.
+
+    It walks into the members of lazy stacks, whose ``values()`` are stacked copies.
+    """
+    from tensordict._lazy import LazyStackedTensorDict
+
+    if isinstance(td, LazyStackedTensorDict):
+        for member in td.tensordicts:
+            yield from _storages(member)
+        return
+    for value in td.values():
+        if is_tensor_collection(value):
+            yield from _storages(value)
+        elif isinstance(value, torch.Tensor):
+            # sparse and jagged tensors have no storage of their own, but their values do
+            if value.layout is torch.sparse_coo:
+                value = value._values()
+            elif value.layout in _VALUES_LAYOUTS:
+                value = value.values()
+            elif value.layout is not torch.strided:
+                # nothing to compare, such as mkldnn
+                continue
+            try:
+                yield value.untyped_storage().data_ptr()
+            except RuntimeError:
+                # a wrapper subclass (MaskedTensor, TwoTensor) has no storage
+                continue
+
+
+def _shares_storage(result, source) -> bool:
+    """Whether every tensor leaf of ``result`` is in the storage of a leaf of ``source``."""
+    storages = set(_storages(source))
+    return all(storage in storages for storage in _storages(result))
+
+
+class _SavedView:
+    """Loads the save or the pickle of a lazy view as the shape operation applied to its source.
+
+    ``tensordict._lazy`` gives the names of the removed view classes, which
+    pickles name, to this class.
+    """
+
+    @staticmethod
+    def _with_views(source) -> tuple[TensorDictBase, bool]:
+        """Returns ``source`` as a tensordict with shape operations, and whether writes to it still reach ``source``."""
+        from tensordict._lazy import LazyStackedTensorDict
+        from tensordict._td import _SubTensorDict
+
+        if isinstance(source, LazyStackedTensorDict):
+            members = [_SavedView._with_views(td) for td in source.tensordicts]
+            if all(td is old for (td, _), old in zip(members, source.tensordicts)):
+                return source, True
+            result = source._new_lazy_unsafe(
+                *(td for td, _ in members),
+                stack_dim=source.stack_dim,
+                stack_dim_name=source._td_dim_name,
+            )
+            if source.is_locked:
+                result.lock_()
+            return result, all(reaches for _, reaches in members)
+        if isinstance(source, _SubTensorDict):
+            parent, reaches = _SavedView._with_views(source._source)
+            result = parent[source.idx]
+            # an index that is not basic copies
+            return result, reaches and _shares_storage(result, parent)
+        if isinstance(source, _NoShapeOps):
+            return source.to_tensordict(), False
+        return source, True
+
+    @staticmethod
+    def _apply_at_read(source, view, what: str, err: Exception) -> TensorDictBase:
+        """Applies the op that ``view`` failed to apply to ``source`` as the lazy view did: to each entry, at its read."""
+
+        def error(get, *args):
+            try:
+                return view(get(*args))[2], None
+            except Exception as err:
+                return None, err
+
+        # an op that fails without entries is invalid for the tensordict
+        if error(source.select)[1] is not None:
+            raise err
+        # the lazy view read the stacked entries of a lazy stack, which it
+        # cannot regroup for some leaves (MaskedTensor), and then applied the op
+        try:
+            dense = source.to_tensordict()
+        except Exception:
+            dense = source
+        if set(dense.keys(True, True)) != set(source.keys(True, True)):
+            dense = source
+        if dense is not source:
+            result, _ = error(lambda: dense)
+            if result is not None:
+                return result
+        for key in source.keys(True, True):
+            # the lazy view read the entry as a dense stack, then applied the op
+            _, cause = error(lambda k: source.select(k).to_tensordict(), key)
+            if cause is not None:
+                raise RuntimeError(
+                    f"This {what} holds a lazy view of a {type(source).__name__}, "
+                    f"which TensorDict 0.17 removed. torch cannot apply the view to "
+                    f"the entry {key!r}. Load the {what} with TensorDict 0.16 and "
+                    f"save the entries that you need, or the source of the view (its "
+                    f"_source attribute)."
+                ) from cause
+        raise err
+
+    @staticmethod
+    def _apply(
+        source: TensorDictBase, op: str, op_kwargs: dict, what: str
+    ) -> TensorDictBase:
+        source_type = type(source).__name__
+        locked = source.is_locked
+
+        def view(td):
+            td, reaches = _SavedView._with_views(td)
+            if op == "view":
+                # copies the leaves of a permuted source, which torch.Tensor.view rejects
+                return td, reaches, td.reshape(op_kwargs["size"])
+            return td, reaches, getattr(td, op)(**op_kwargs)
+
+        try:
+            source, reaches, result = view(source)
+        except Exception as err:
+            result = _SavedView._apply_at_read(source, view, what, err)
+            reaches = False
+        # the lazy view had the lock of its source, which an index or a copy drops
+        if locked and not result.is_locked:
+            result.lock_()
+        load = _SAVED_VIEW_LOAD.get()
+        if not (reaches and _shares_storage(result, source)) and not (load and load[0]):
+            if load is not None:
+                load[0] = True
+            warnings.warn(
+                f"This {what} holds a lazy view of a {source_type}, which TensorDict "
+                f"0.17 removed. It loads as a copy in memory, so writes to it do not "
+                f"reach the {source_type}.",
+                UserWarning,
+                stacklevel=_user_stacklevel(),
+            )
+        return result
+
+    def __setstate__(self, state: dict) -> None:
+        result = self._apply(
+            state["_source"], state["custom_op"], state["custom_op_kwargs"], "pickle"
+        )
+        # self becomes the result, as if the result had been pickled
+        self.__class__ = type(result)  # ty: ignore[invalid-assignment]
+        self.__setstate__(result.__getstate__())
+
+    @staticmethod
+    def _load_memmap(
+        prefix: Path, metadata: dict, device=None, out=None, **kwargs
+    ) -> Any:
+        from tensordict._td import TensorDict
+
+        op = metadata["custom_op"]
+        op_kwargs = metadata["custom_op_kwargs"]
+        if (
+            not isinstance(op, str)
+            or op not in _SAVED_VIEW_KWARGS
+            or not isinstance(op_kwargs, dict)
+            or (set(op_kwargs) != _SAVED_VIEW_KWARGS[op])
+            and not (op == "squeeze" and not op_kwargs)
+            or any(
+                not isinstance(value, list)
+                or any(type(dim) is not int for dim in value)
+                if key in ("size", "dims")
+                else type(value) is not int
+                for key, value in op_kwargs.items()
+            )
+        ):
+            raise ValueError(
+                "Invalid saved view operation in custom_op or custom_op_kwargs."
+            )
+        if out is not None and out.device is not None:
+            device = out.device
+        source = TensorDict.load_memmap(
+            prefix / "_source", device=device, non_blocking=True, **kwargs
+        )
+        result = _SavedView._apply(source, op, op_kwargs, "save")
+        if out is None:
+            return result
+        # as TensorDict._load_memmap: out keeps its identity, not its leaves
+        for key in set(out.keys()).difference(result.keys()):
+            out.del_(key)
+        for key, value in result.items():
+            out._set_str(key, value, inplace=False, validated=False)
+        return out
 
 
 # Windows cannot rename a directory that holds open (memory-mapped) files.
@@ -189,7 +431,7 @@ def _rebase_memmap_paths(data, old: Path, new: Path) -> None:
         node = _unwrap(node)
         if isinstance(node, LazyStackedTensorDict):
             nodes.extend(node.tensordicts)
-        elif isinstance(node, TensorDict):
+        elif isinstance(node, TensorDict) or _is_packed(type(node)):
             node._memmap_prefix = rebase(node._memmap_prefix)
             nodes.extend(node._tensordict.values())
 
@@ -198,7 +440,7 @@ def _rebase_memmap_paths(data, old: Path, new: Path) -> None:
 # _memmap_ it was computed from, so that a class whose _memmap_ changes is
 # looked at again (#3896). The kinds from _WALK_ENTRIES on are containers.
 # The types of kind _WALK_STOP that have no _memmap_ or are tensors, whose
-# kind cannot change, are also kept in a set, so the walk skips these
+# kind cannot change, are kept in a set instead, so the walk skips these
 # entries at once.
 _MEMMAP_WALK_KIND: dict[type, tuple[int, object]] = {}
 _MEMMAP_WALK_LEAVES: set[type] = set()
@@ -238,6 +480,8 @@ def _memmap_walk_kind(cls: type) -> int:
         kind = _WALK_REFUSED
     elif issubclass(cls, TensorDict) and cls._memmap_ is TensorDict._memmap_:
         kind = _WALK_ENTRIES
+    elif _is_packed(cls):
+        kind = _WALK_ENTRIES
     elif (
         issubclass(cls, LazyStackedTensorDict)
         and cls._memmap_ is LazyStackedTensorDict._memmap_
@@ -253,9 +497,12 @@ def _memmap_walk_kind(cls: type) -> int:
         memmap_impl = cls._memmap_
     except AttributeError:  # a tensor, or another type with no _memmap_
         memmap_impl = None
-    _MEMMAP_WALK_KIND[cls] = (kind, memmap_impl)
+    # Not in both: the walk can have queued more entries of this type before it
+    # was in the set, and reads the _memmap_ of a type that is in the dict
     if kind == _WALK_STOP and (memmap_impl is None or issubclass(cls, torch.Tensor)):
         _MEMMAP_WALK_LEAVES.add(cls)
+    else:
+        _MEMMAP_WALK_KIND[cls] = (kind, memmap_impl)
     return kind
 
 
@@ -409,9 +656,7 @@ def _check_flat_state_dict_keys(td, prefix: str) -> None:
     end with ``"."``, a ``""`` level gets the ``_metadata`` key of ``td``.
     The check reads keys and entry classes only, no values: it lists the
     entries of a lazy stack from its members (see :func:`_members`), so that
-    a lazy stack of files reads no data (#3204), unless it is wrapped in a
-    lazy view such as a permuted tensordict, whose ``entry_class`` gets the
-    entry.
+    a lazy stack of files reads no data (#3204).
     """
     # iter() skips the len() of the key view, which is slow
     keys = sorted(iter(td.keys()))
@@ -470,6 +715,146 @@ def _check_flat_state_dict_keys(td, prefix: str) -> None:
         )
 
 
+def _build_non_tensor_stack(
+    values: list, ndim: int, device: torch.device | None
+) -> TensorDictBase:
+    """The ``NonTensorStack`` with ``ndim`` batch dims whose ``tolist()`` is ``values``."""
+    from tensordict.tensorclass import NonTensorData, NonTensorStack
+
+    if ndim > 1:
+        members = [_build_non_tensor_stack(item, ndim - 1, device) for item in values]
+    else:
+        members = [NonTensorData(data=item, device=device) for item in values]
+    return NonTensorStack(*members)
+
+
+def _load_non_tensor_stack(
+    td: TensorDictBase, key: str, metadata: dict[str, Any], assign: bool
+) -> None:
+    """Writes the ``NonTensorStack`` that ``state_dict`` stored as ``metadata`` under ``key`` of ``td``, for ``load_state_dict``."""
+    stack = _build_non_tensor_stack(
+        metadata["_non_tensor_stack"], len(metadata["batch_size"]), td.device
+    )
+    try:
+        td.set(key, stack, inplace=not assign)
+    except (RuntimeError, ValueError):
+        dest = td.get(key, None)
+        if assign or td._is_shared or td._is_memmap or not _is_non_tensor(type(dest)):
+            raise
+        # A NonTensorData holds one value for all its elements: put the stack in
+        # its place, also in a locked tensordict, as set_at_ does.
+        if td.is_locked:
+            stack.lock_()
+        td._set_str(key, stack, inplace=False, validated=False, ignore_lock=True)
+
+
+class _SavedFolder(weakref.ref):
+    """A weakref to the tensordict of a tensorclass loaded from ``folder``."""
+
+    __slots__ = ("folder", "key")
+
+
+def _forget_saved_folder(ref: _SavedFolder) -> None:
+    if _SAVED_FOLDERS.get(ref.key) is ref:
+        _SAVED_FOLDERS.pop(ref.key, None)
+
+
+# The folder that a tensorclass was loaded from, by the id() of its tensordict:
+# kept out of both objects, so that no call of either sees it (#4174)
+_SAVED_FOLDERS: dict[int, _SavedFolder] = {}
+
+
+def _record_saved_folder(td, folder) -> None:
+    ref = _SavedFolder(td, _forget_saved_folder)
+    ref.folder, ref.key = folder, id(td)
+    _SAVED_FOLDERS[ref.key] = ref
+
+
+# The data of a non-tensor entry that memmap_() without a path saves into the
+# folder: plain values, by exact type, which map no file
+_PLAIN_DATA_TYPES = frozenset({str, bytes, int, float, bool, complex, type(None)})
+
+
+def _maps_files(kept: list) -> bool:
+    """Whether each ``(filename, address)`` of ``kept`` maps the file that is at ``filename`` now (Linux only)."""
+    try:
+        with open("/proc/self/maps") as maps:
+            lines = [line.split(maxsplit=5) for line in maps]
+        starts = [int(fields[0].split("-")[0], 16) for fields in lines]
+        for filename, address in kept:
+            fields = lines[bisect.bisect_right(starts, address) - 1]
+            start, end = (int(x, 16) for x in fields[0].split("-"))
+            major, minor = (int(x, 16) for x in fields[3].split(":"))
+            st = os.stat(filename)
+            if not start <= address < end or (
+                os.makedev(major, minor),
+                int(fields[4]),
+            ) != (st.st_dev, st.st_ino):
+                return False
+    except Exception:  # no /proc (macOS, Windows), or a file is gone
+        return False
+    return True
+
+
+def _saved_folder(td, copy_existing: bool, return_early: bool):
+    """The directory that memmap_() writes to without a path."""
+    prefix = td._memmap_prefix
+    if copy_existing or return_early or not _is_tensorclass(type(td)):
+        return prefix
+    # #4174: a tensorclass loaded from a folder keeps its tensors in
+    # folder/_tensordict, its _memmap_prefix. A save there raises if a tensor
+    # is mapped to a file of the folder: save into the folder, as
+    # memmap_(folder) does, if each such tensor maps the file at its path
+    inner = td._tensordict
+    ref = _SAVED_FOLDERS.get(id(inner))
+    if ref is None or ref() is not inner:
+        return prefix
+    folder = ref.folder
+    if prefix != folder / "_tensordict":
+        return prefix
+    files = os.path.join(os.path.abspath(prefix), "")
+    # main's route writes into this folder: a tensor mapped there may be in
+    # its place already
+    second = os.path.join(files, "_tensordict", "")
+    # Imported here: these modules import this one.
+    from tensordict._td import TensorDict
+    from tensordict.tensorclass import NonTensorStack
+
+    # Only TensorDicts, tensorclasses over one, and non-tensor entries of
+    # plain values, opened leaf by leaf; any other container (a lazy stack,
+    # a view, a subclass) takes main's route
+    kept = []
+    nodes = [td]
+    for value in nodes:
+        cls = type(value)
+        if isinstance(value, torch.Tensor):
+            if (
+                isinstance(value, MemoryMappedTensor)
+                and value._filename is not None
+                and not value.requires_grad
+            ):
+                filename = os.path.abspath(value._filename)
+                if filename.startswith(files) and not filename.startswith(second):
+                    kept.append((filename, value.untyped_storage().data_ptr()))
+        elif cls is TensorDict:
+            nodes += value._tensordict.values()
+        elif cls is NonTensorStack:
+            nodes += value.tensordicts
+        elif not _is_tensorclass(cls) or type(value._tensordict) is not TensorDict:
+            return prefix
+        elif not cls._is_non_tensor:
+            nodes.append(value._tensordict)
+        elif value._tensordict._tensordict or any(
+            type(data) not in _PLAIN_DATA_TYPES
+            for key, data in value._non_tensordict.items()
+            if key != "_metadata"
+        ):  # a non-tensor entry whose data can map a file
+            return prefix
+    if kept and _maps_files(kept):
+        return folder
+    return prefix
+
+
 class _Serialization:
     """TensorDict's own storage formats: memory-mapping, saving, loading, consolidation and state dicts."""
 
@@ -496,15 +881,12 @@ class _Serialization:
         ``"n"`` for the nested tensordict ``"n"``). In a nested state dict,
         each nested ``OrderedDict`` has its own ``_metadata``.
 
-        A :class:`~tensordict.NonTensorStack` entry, which holds one
-        non-tensor value per batch element, is left out except for its
-        metadata, and the call emits a ``FutureWarning``. Starting with
-        TensorDict 0.17, the default will change to storing these values in
-        the state dict, and :meth:`~.load_state_dict` will write them.
-        Excluding such entries before calling ``state_dict()``, and loading
-        with ``strict=False`` into a tensordict that already holds them,
-        gives the same result on both releases. :meth:`~.memmap` and
-        :meth:`~.load_memmap` save and read their values.
+        Non-tensor values are stored in ``_metadata`` too, and are not keys of
+        the state dict. A :class:`~tensordict.NonTensorStack` entry, which
+        holds one value per batch element, stores the list of its values
+        (since TensorDict 0.17), and :meth:`~.load_state_dict` writes them. To
+        keep the values of the destination, exclude such entries before
+        calling ``state_dict()``, and load with ``strict=False``.
 
         Args:
             destination (OrderedDict, optional): an ``OrderedDict`` to write the
@@ -540,7 +922,7 @@ class _Serialization:
 
         """
         if self._has_exclusive_keys:
-            _raise_on_exclusive_keys("state_dict")
+            _raise_on_exclusive_keys(self, "state_dict")
         if destination is None:
             destination = collections.OrderedDict()
             destination._metadata = collections.OrderedDict()
@@ -552,27 +934,20 @@ class _Serialization:
             "batch_size": self.batch_size,
             "device": self.device,
         }
+        if self._is_non_tensor and (values := self.tolist()):
+            # a NonTensorStack has no keys: its values are part of the metadata
+            destination._metadata[metadata_key]["_non_tensor_stack"] = values
 
         dotted = False
-        # Set when this level leaves out the values of a NonTensorStack (#3721)
-        dropped = False
         for key, item in self.items():
             if "." in key:
                 dotted = True
-            cls = type(item)
-            if not _is_tensor_collection(cls):
+            if not _is_tensor_collection(type(item)):
                 if not keep_vars:
                     destination[prefix + key] = item.detach()
                 else:
                     destination[prefix + key] = item
                 continue
-            # A NonTensorStack writes its metadata but not its values. These
-            # are the reads of _is_non_tensor and _is_tensorclass, without
-            # their memo.
-            if getattr(cls, "_is_non_tensor", False) and not getattr(
-                cls, "_is_tensorclass", False
-            ):
-                dropped = True
             if flatten:
                 item.state_dict(
                     destination=destination,
@@ -586,27 +961,6 @@ class _Serialization:
                 )
         if flatten and (dotted or (not prefix.endswith(".") and "" in self.keys())):
             _check_flat_state_dict_keys(self, prefix)
-        # Dynamo can trace neither the frame walk of _user_stacklevel nor
-        # warnings.warn, so compiled calls skip the warning, as torch.var's
-        # does (#3720)
-        if dropped and not is_dynamo_compiling():
-            warnings.warn(
-                "state_dict() leaves out the values of NonTensorStack entries, "
-                "which hold one non-tensor value per batch element (as "
-                "td['text'] = ['a', 'b'] does), so load_state_dict() keeps the "
-                "values that the tensordict already holds. Starting with "
-                "TensorDict 0.17, the default will change to storing these "
-                "values in the state dict, and load_state_dict() will write "
-                "them. To get today's result when loading into a tensordict "
-                "that already holds these entries, without this warning, "
-                "exclude them before calling state_dict(), and pass "
-                "strict=False to load_state_dict(). To keep their "
-                "values, save with memmap() and read with load_memmap(), or "
-                "save their tolist() beside the state dict and set them after "
-                "load_state_dict().",
-                FutureWarning,
-                stacklevel=_user_stacklevel(),
-            )
         return destination
 
     def load_state_dict(
@@ -658,12 +1012,30 @@ class _Serialization:
             tensor(3)
 
         """
+        _refuse_packed(self, "load_state_dict")
         if from_flatten is None:
             _metadata = getattr(state_dict, "_metadata", None)
             if _metadata is not None:
                 sd_keys = set(state_dict.keys())
                 self_keys = set(self.keys())
-                from_flatten = sd_keys != self_keys
+                from_flatten = sd_keys != self_keys or (
+                    # the values of a NonTensorStack that self does not have
+                    # are in no key: only a flat state dict has them here.
+                    # Unflattening would split a dotted key of self (#3133).
+                    # Compiled code can't load them and would add an empty
+                    # tensordict, so it leaves the entry out, as 0.16 did.
+                    not is_compiling()
+                    # perf: skip the any() below, False when "" is the only
+                    # level, as for a tensordict without nested entries
+                    and (len(_metadata) > 1 or "" not in _metadata)
+                    and any(
+                        level
+                        and isinstance(level_metadata, dict)
+                        and "_non_tensor_stack" in level_metadata
+                        for level, level_metadata in _metadata.items()
+                    )
+                    and not any("." in key for key in sd_keys)
+                )
             else:
                 from_flatten = False
 
@@ -733,8 +1105,24 @@ class _Serialization:
         if device is not None and self.device is not None and device != self.device:
             raise RuntimeError("Loading data from another device is not yet supported.")
 
+        if (
+            self._is_non_tensor
+            and _metadata is not None
+            and "_non_tensor_stack" in local_metadata
+        ):
+            self.update_(
+                _build_non_tensor_stack(
+                    local_metadata["_non_tensor_stack"], len(batch_size), self.device
+                )
+            )
+            return self
+
         for key, item in state_dict.items():
             if isinstance(item, dict):
+                item_metadata = getattr(item, "_metadata", {}).get("", {})
+                if "_non_tensor_stack" in item_metadata:
+                    _load_non_tensor_stack(self, key, item_metadata, assign)
+                    continue
                 dest = self.get(key, None)
                 if dest is None:
                     dest = self.empty()
@@ -839,8 +1227,17 @@ class _Serialization:
             value, key, metadata_dict, dtype, shape, flat_size, ragged_idx=None
         ):
             nonlocal start
-            n = value.element_size() * value.numel()
+            element_size = value.element_size()
+            n = element_size * value.numel()
             if need_padding:
+                # #3946: view(dtype) needs the byte offset to be a multiple
+                # of the element size, which is 16 for complex128. Zero-fill
+                # the gap as part of the preceding leaf's copy.
+                if element_size > 8:
+                    gap = -start % element_size
+                    if gap:
+                        flat_size[-1] += gap
+                        start += gap
                 pad = n % 8
                 if pad != 0:
                     pad = 8 - pad
@@ -946,7 +1343,6 @@ class _Serialization:
                     # (since python 3.7). Later, we will read the NJT then the NJT offset in that order
                     # to do the allocation.
                     flat_key_values[_prefix_last_key(total_key, "<NJT>")] = value
-                    flat_size.append(0)
                     flat_key_values[_prefix_last_key(total_key, "<NJT_VALUES>")] = (
                         values
                     )
@@ -958,6 +1354,9 @@ class _Serialization:
                         shape,
                         flat_size,
                     )
+                    # Insert the empty NJT entry only after the values have
+                    # aligned their start against the preceding leaf.
+                    flat_size.insert(-1, 0)
                     # Lengths
                     if lengths is not None:
                         flat_key_values[
@@ -1045,22 +1444,20 @@ class _Serialization:
         ``consolidate()`` on it first
         (see :ref:`Consolidated files <saving-torch-save-views>`).
 
-        If the tensordict is already consolidated, ``self`` is returned and
-        the other arguments are ignored, except ``pin_memory=True``: a
+        If the tensordict is already consolidated, a ``device`` other than
+        the one of its storage, and ``share_memory=True`` with a storage that
+        is not in shared memory, are honored as for a tensordict that is not
+        consolidated (since TensorDict 0.17): the call returns a new
+        consolidated tensordict, or with ``inplace=True`` consolidates it in
+        place, which raises if it is locked. Otherwise ``self`` is returned
+        and the other arguments are ignored, except ``pin_memory=True``: a
         storage on the CPU that is not pinned is then copied into a pinned
         one, and a new tensordict is returned, unless ``filename``,
         ``inplace=True``, ``return_early=True`` with ``num_threads > 1`` or a
         ``device`` other than the CPU is given, or no accelerator is
         available. A ``filename`` other than its own
         file writes nothing and emits a :class:`UserWarning`:
-        ``td.contiguous().consolidate(filename=other)`` writes a new file. A
-        ``device`` other than the one of the storage, and
-        ``share_memory=True`` with a storage that is not in shared memory,
-        are ignored with a :class:`FutureWarning`. Starting with TensorDict
-        0.17, the default will change to honouring them, as for a tensordict
-        that is not consolidated: the call will return a new consolidated
-        tensordict. ``td.contiguous().consolidate(...)`` gives that result
-        now.
+        ``td.contiguous().consolidate(filename=other)`` writes a new file.
 
         Args:
             filename (str or Path, optional): a file to use as the storage. The
@@ -1192,68 +1589,55 @@ class _Serialization:
             self._update_consolidated_metadata()
             consolidated = self._consolidated
             storage = consolidated["storage"]
-            if (
-                filename is not None
-                and consolidated.get("filename") == Path(filename).resolve()
-                and consolidated["file_id"] == _file_id(filename)
-            ):
-                _write_consolidated_metadata(
-                    filename,
-                    consolidated["metadata"],
-                    data_size=consolidated["storage"].numel(),
-                )
-                consolidated["file_id"] = _file_id(filename)
-            elif filename is not None:
-                if consolidated.get("filename") is None:
-                    reason = (
-                        "it has no file of its own to rewrite (it was "
-                        "consolidated in memory or loaded with "
-                        "from_consolidated)"
-                    )
-                else:
-                    reason = "only the file it was consolidated into is rewritten"
-                warnings.warn(
-                    f"consolidate(filename={str(filename)!r}) writes nothing: "
-                    f"the tensordict is already consolidated, and {reason}. "
-                    "Call td.contiguous().consolidate(filename=...) to write a "
-                    "new file.",
-                    UserWarning,
-                    stacklevel=_user_stacklevel(),
-                )
-            ignored = []
-            if device is not None:
-                try:
-                    device = torch.device(device)
-                except (RuntimeError, TypeError):
-                    # An invalid device is ignored as well, as before
-                    device = storage.device
-                if device.type != storage.device.type or (
-                    device.type != "cpu"
-                    and device.index is not None
-                    and device.index != storage.device.index
-                ):
-                    ignored.append(f"device={str(device)!r}")
-            if (
+            # A new device, or shared memory, is honored as for a tensordict
+            # that is not consolidated
+            moves = (
                 share_memory
                 and filename is None
                 and storage.device.type == "cpu"
                 and not storage.is_shared()
-            ):
-                ignored.append("share_memory=True")
-            if ignored:
-                warnings.warn(
-                    f"consolidate() ignores {' and '.join(ignored)} on a "
-                    "tensordict that is already consolidated, and returns it "
-                    "as is. Starting with TensorDict 0.17, the default will "
-                    "change to honouring "
-                    f"{'them' if len(ignored) > 1 else 'it'}, as for a "
-                    "tensordict that is not consolidated, and returning a new "
-                    "consolidated tensordict. Call "
-                    "td.contiguous().consolidate(...) to get that result now.",
-                    FutureWarning,
-                    stacklevel=_user_stacklevel(),
+            )
+            if device is not None and not moves:
+                try:
+                    target = torch.device(device)
+                except (RuntimeError, TypeError):
+                    # An invalid device is ignored, as before
+                    target = storage.device
+                moves = target.type != storage.device.type or (
+                    target.type != "cpu"
+                    and target.index is not None
+                    and target.index != storage.device.index
                 )
-            return self
+            if not moves:
+                if (
+                    filename is not None
+                    and consolidated.get("filename") == Path(filename).resolve()
+                    and consolidated["file_id"] == _file_id(filename)
+                ):
+                    _write_consolidated_metadata(
+                        filename,
+                        consolidated["metadata"],
+                        data_size=consolidated["storage"].numel(),
+                    )
+                    consolidated["file_id"] = _file_id(filename)
+                elif filename is not None:
+                    if consolidated.get("filename") is None:
+                        reason = (
+                            "it has no file of its own to rewrite (it was "
+                            "consolidated in memory or loaded with "
+                            "from_consolidated)"
+                        )
+                    else:
+                        reason = "only the file it was consolidated into is rewritten"
+                    warnings.warn(
+                        f"consolidate(filename={str(filename)!r}) writes nothing: "
+                        f"the tensordict is already consolidated, and {reason}. "
+                        "Call td.contiguous().consolidate(filename=...) to write a "
+                        "new file.",
+                        UserWarning,
+                        stacklevel=_user_stacklevel(),
+                    )
+                return self
 
         (
             metadata_dict,
@@ -1282,8 +1666,15 @@ class _Serialization:
                 storage.share_memory_()
         else:
             # Represent the json metadata as a tensor
+            metadata_json = _consolidated_metadata_json(metadata_dict)
+            json_size = len(metadata_json)
+            # #3920: trailing spaces, which json reads past, make the file
+            # size a multiple of 16 bytes, the largest element size. The
+            # leaves view the whole file, and torch.save stores the size of
+            # their storage as a whole number of elements.
+            metadata_json += b" " * (-(filesize + len(metadata_json) + 8) % 16)
             metadata_dict_json = torch.as_tensor(
-                bytearray(_consolidated_metadata_json(metadata_dict)), dtype=torch.uint8
+                bytearray(metadata_json), dtype=torch.uint8
             )
             len_metadata = torch.tensor(
                 [metadata_dict_json.numel()], dtype=torch.int64
@@ -1309,6 +1700,23 @@ class _Serialization:
                     _replace_existing_file(filename)
                 else:
                     inplace_filesize = _replace_existing_file(filename)
+                    if (
+                        inplace_filesize > filesize + json_size + 8
+                        and 0
+                        < _consolidated_metadata_size(filename)
+                        < metadata_dict_json.numel()
+                    ):
+                        # The file keeps its size, with the metadata at its
+                        # end. With the padding, the metadata would start
+                        # before the old metadata did, and overwrite more of
+                        # the old leaves, which a tensordict may still map.
+                        metadata_dict_json = metadata_dict_json[:json_size]
+                        len_metadata = torch.tensor(
+                            [json_size], dtype=torch.int64
+                        ).view(torch.uint8)
+                        # the result still maps a multiple of 16 bytes
+                        if filesize + suffix > inplace_filesize:
+                            suffix -= 16
                     if _IS_LINUX and 0 < inplace_filesize < filesize + suffix:
                         # #3697: torch.from_file writes a zero at the first byte
                         # of a file that it has to grow, and the source can be a
@@ -1550,26 +1958,21 @@ class _Serialization:
                     self._sync_all()
         else:
 
-            def _view_and_pad(tensor):
+            def _view_and_pad(tensor, size):
                 result = tensor.reshape(-1).view(torch.uint8)
-                # each leaf must take a multiple of 8 bytes of the storage
-                pad = 0
-                if need_padding:
-                    pad = result.numel() % 8
-                    if pad != 0:
-                        pad = 8 - pad
-                        if filename is not None or is_compiling():
-                            # A leaf can be a view of the file that is being
-                            # written. If that file could not be replaced, it
-                            # changes during the final copy: this copy of the
-                            # leaf is made before. Compiled calls keep their
-                            # graph.
-                            result = torch.cat([result, result.new_zeros(pad)])
-                            pad = 0
+                pad = size - result.numel() if need_padding else 0
+                if pad and (filename is not None or is_compiling()):
+                    # A leaf can be a view of the file that is being
+                    # written. If that file could not be replaced, it
+                    # changes during the final copy: this copy of the
+                    # leaf is made before. Compiled calls keep their
+                    # graph.
+                    result = torch.cat([result, result.new_zeros(pad)])
+                    pad = 0
                 return result, pad
 
             items = []
-            for v in flat_dict.values():
+            for v, size in _zip_strict(flat_dict.values(), flat_size):
                 if v.is_nested:
                     continue
                 if v.device != storage.device:
@@ -1592,12 +1995,12 @@ class _Serialization:
                 ):
                     v = v.clone(memory_format=torch.contiguous_format)
                 try:
-                    v, pad = _view_and_pad(v)
+                    v, pad = _view_and_pad(v, size)
                 except RuntimeError:
                     # a conjugate or negative view cannot be viewed as bytes
                     if not (v.is_conj() or v.is_neg()):
                         raise
-                    v, pad = _view_and_pad(v.resolve_conj().resolve_neg())
+                    v, pad = _view_and_pad(v.resolve_conj().resolve_neg(), size)
                 items.append(v)
                 if pad:
                     # the padding is its own item: concatenating it to the
@@ -1730,6 +2133,9 @@ class _Serialization:
             result._consolidated["file_id"] = (
                 file_id if inplace_filesize else _file_id(filename)
             )
+            if not use_buffer:
+                # #3950: the storage maps the file (see _reduce_td)
+                result._consolidated["from_file"] = True
         if consolidate_futures is not None:
             return TensorDictFuture(consolidate_futures, result)
         return result
@@ -1758,10 +2164,23 @@ class _Serialization:
             ...     print(loaded["b", "c"], loaded.is_consolidated())
             tensor([1., 1., 1.]) True
         """
+        size = os.path.getsize(filename)
+        if size % 16:
+            # #3920: consolidate() pads its files to 16 bytes; for other
+            # files, such as those of older versions, map the data alone.
+            loaded = _consolidated_data_region(filename)
+            if loaded is not None:
+                from tensordict._reductions import (
+                    _rebuild_tensordict_files_consolidated,
+                )
+
+                return _rebuild_tensordict_files_consolidated(*loaded, from_file=True)
+            # the file may have changed: map it as it is now
+            size = os.path.getsize(filename)
         file = torch.from_file(
             str(filename),
             dtype=torch.uint8,
-            size=os.path.getsize(filename),
+            size=size,
             # needed when device ctx differs
             device=torch.device("cpu"),
         )
@@ -1772,7 +2191,7 @@ class _Serialization:
         from tensordict._reductions import _rebuild_tensordict_files_consolidated
 
         return _rebuild_tensordict_files_consolidated(
-            metadata, file[: -metadata_size - 8]
+            metadata, file[: -metadata_size - 8], from_file=True
         )
 
     def is_consolidated(self):
@@ -1844,11 +2263,16 @@ class _Serialization:
         is not restored by :meth:`~.load_memmap`, and writing it to a
         directory warns (see :meth:`~.memmap`).
 
-        A view of a memory-mapped tensordict, such as a slice or a transpose,
-        written back to the directory that it maps can leave wrong data in
-        that directory, without an error. Pass ``atomic=True`` and
-        ``copy_existing=True``, which write a new directory first (not on
-        Windows), or write to another directory (see :meth:`~.memmap`).
+        A view of a memory-mapped tensordict that does not start at the first
+        row, such as ``td[1:]``, or that skips values, such as ``td[::2]``,
+        cannot be written back to the directory that it maps: this raises an
+        error before a file is written. Save a copy instead, such as
+        ``td[1:].clone()``. Or pass ``copy_existing=True`` and write to another
+        directory, or pass ``atomic=True`` too, which writes a new directory
+        first (not on Windows). If the tensordict was loaded with
+        ``mode="r"``, such a view is written back, but a transpose can leave
+        wrong data in the directory, without an error, unless you pass
+        ``atomic=True``.
 
         Args:
             prefix (str or Path, optional): the directory to write to.
@@ -1944,7 +2368,11 @@ class _Serialization:
             raise RuntimeError(
                 "Converting a sub-tensordict values to memmap cannot be done."
             )
-        prefix = Path(prefix) if prefix is not None else self._memmap_prefix
+        prefix = (
+            Path(prefix)
+            if prefix is not None
+            else _saved_folder(self, copy_existing, return_early and num_threads > 1)
+        )
         if atomic:
             if return_early:
                 raise NotImplementedError(
@@ -2015,6 +2443,7 @@ class _Serialization:
                 result, save = _memmap_top_level(
                     self,
                     prefix,
+                    return_early=return_early,
                     copy_existing=copy_existing,
                     executor=executor,
                     futures=futures,
@@ -2031,14 +2460,10 @@ class _Serialization:
                 concurrent.futures.wait(futures)
                 raise
             if not return_early:
-                concurrent.futures.wait(futures)
-                # re-raise the first error of the workers
-                for future in futures:
-                    future.result()
-                _complete_save(self, prefix, save)
+                _finish_threaded_save(save, futures)
                 return result
             future = TensorDictFuture(futures, result)
-            future._on_result = lambda: _complete_save(self, prefix, save)
+            future._on_result = lambda: _complete_save(save)
             return future
         result, save = _memmap_top_level(
             self,
@@ -2052,7 +2477,7 @@ class _Serialization:
             existsok=existsok,
             robust_key=robust_key,
         )
-        _complete_save(self, prefix, save)
+        _complete_save(save)
         return _td_method(result, "lock_")()
 
     def save(
@@ -2284,11 +2709,16 @@ class _Serialization:
             entry before saving to keep it.
 
         .. note::
-            A view of a memory-mapped tensordict, such as ``td[1:]`` or a
-            transpose, written back to the directory that it maps can leave
-            wrong data in that directory, without an error. Pass
-            ``atomic=True`` and ``copy_existing=True``, which write a new
-            directory first (not on Windows), or write to another directory.
+            A view of a memory-mapped tensordict that does not start at the
+            first row, such as ``td[1:]``, or that skips values, such as
+            ``td[::2]``, cannot be written back to the directory that it maps:
+            this raises an error before a file is written. Save a copy
+            instead, such as ``td[1:].clone()``. Or pass
+            ``copy_existing=True`` and write to another directory, or pass
+            ``atomic=True`` too, which writes a new directory first (not on
+            Windows). If the tensordict was loaded with ``mode="r"``, such a
+            view is written back, but a transpose can leave wrong data in the
+            directory, without an error, unless you pass ``atomic=True``.
 
         Examples:
             >>> import os
@@ -2369,6 +2799,7 @@ class _Serialization:
                 result, save = _memmap_top_level(
                     self,
                     prefix,
+                    return_early=return_early,
                     copy_existing=copy_existing,
                     executor=executor,
                     futures=futures,
@@ -2385,14 +2816,10 @@ class _Serialization:
                 concurrent.futures.wait(futures)
                 raise
             if not return_early:
-                concurrent.futures.wait(futures)
-                # re-raise the first error of the workers
-                for future in futures:
-                    future.result()
-                _complete_save(self, prefix, save)
+                _finish_threaded_save(save, futures)
                 return result
             future = TensorDictFuture(futures, result)
-            future._on_result = lambda: _complete_save(self, prefix, save)
+            future._on_result = lambda: _complete_save(save)
             return future
 
         result, save = _memmap_top_level(
@@ -2407,7 +2834,7 @@ class _Serialization:
             existsok=existsok,
             robust_key=robust_key,
         )
-        _complete_save(self, prefix, save)
+        _complete_save(save)
         return _td_method(result, "lock_")()
 
     def memmap_like(
@@ -2429,10 +2856,9 @@ class _Serialization:
         value first. New files are filled with zeros. A file that already
         exists at the path of a leaf (with ``existsok=True``) is mapped as it
         is and keeps its content, which lets you reopen a buffer, or its
-        start with a smaller leaf. If the file is smaller than the leaf, it
-        is grown with zeros and a ``FutureWarning`` is emitted. Starting with
-        TensorDict 0.17, the default will change to raising a
-        ``RuntimeError`` in that case. A file written with another dtype or
+        start with a smaller leaf. If the file is smaller than the leaf, the
+        call raises a ``RuntimeError`` (since TensorDict 0.17). A file
+        written with another dtype or
         shape is not detected otherwise, and its bytes are read as the new
         dtype. An archive (``".tdz"``) is always
         rebuilt with zeros. The tensordict is not changed. See
@@ -2555,6 +2981,7 @@ class _Serialization:
                 result, save = _memmap_top_level(
                     input,
                     prefix,
+                    return_early=return_early,
                     copy_existing=copy_existing,
                     executor=executor,
                     futures=futures,
@@ -2571,14 +2998,10 @@ class _Serialization:
                 concurrent.futures.wait(futures)
                 raise
             if not return_early:
-                concurrent.futures.wait(futures)
-                # re-raise the first error of the workers
-                for future in futures:
-                    future.result()
-                _complete_save(input, prefix, save)
+                _finish_threaded_save(save, futures)
                 return result
             future = TensorDictFuture(futures, result)
-            future._on_result = lambda: _complete_save(input, prefix, save)
+            future._on_result = lambda: _complete_save(save)
             return future
 
         input = _td_method(self, "apply")(
@@ -2596,7 +3019,7 @@ class _Serialization:
             existsok=existsok,
             robust_key=robust_key,
         )
-        _complete_save(input, prefix, save)
+        _complete_save(save)
         return _td_method(result, "lock_")()
 
     def _wrap_archive_result(self, result: TensorDictBase) -> TensorDictBase:
@@ -2637,23 +3060,6 @@ class _Serialization:
             MemoryMappedTensor([0, 1, 2]) torch.Size([3])
         """
         return cls.load_memmap(prefix, *args, **kwargs)
-
-    @deprecated("TensorDictBase.load_()", removal="0.17", replacement="load_memmap_()")
-    def load_(self, prefix: str | Path, *args, **kwargs):
-        """Loads a saved tensordict into the tensordict.
-
-        Calls :meth:`~.load_memmap_` with the same arguments.
-
-        .. deprecated:: 0.15
-            Use :meth:`~.load_memmap_` instead. It will be removed in
-            TensorDict 0.17.
-
-        Args:
-            prefix (str or Path): the directory, or the archive file, to read.
-            *args: passed to :meth:`~.load_memmap_`.
-            **kwargs: passed to :meth:`~.load_memmap_`.
-        """
-        return self.load_memmap_(prefix, *args, **kwargs)
 
     @classmethod
     def load_memmap(
@@ -2702,6 +3108,8 @@ class _Serialization:
                 a ``ValueError``. To write the data into the storage of
                 ``out``, use
                 ``out.update_(TensorDict.load_memmap(prefix, device=device))``.
+                A saved lazy stack is returned as a new lazy stack, and only
+                the rows that ``out`` holds as tensordicts are loaded in place.
                 Defaults to ``None``.
             robust_key (bool, optional): if ``True``, reads the
                 percent-encoded file names that :meth:`~.memmap` writes by
@@ -2873,7 +3281,10 @@ class _Serialization:
         class_id = metadata.get("_class")
         if device is not None:
             device = torch.device(device)
-        if type_name != str(cls) and class_id != _class_id(cls):
+        current_definition = False
+        if type_name in _SAVED_VIEW_TYPES:
+            other_cls = _SavedView
+        elif type_name != str(cls) and class_id != _class_id(cls):
             import tensordict
 
             accepted_classes = tensordict.base._ACCEPTED_CLASSES
@@ -2921,7 +3332,6 @@ class _Serialization:
                 other_cls = cls
         else:
             other_cls = cls
-            current_definition = False
         load_kwargs = {
             "device": device,
             "out": out,
@@ -2946,11 +3356,13 @@ class _Serialization:
             token = _LOAD_COMPLETED_SAVE.set(
                 completed_save if isinstance(completed_save, str) else ""
             )
+            view_token = _SAVED_VIEW_LOAD.set([False])
         try:
             out = other_cls._load_memmap(prefix, metadata, **load_kwargs)
         finally:
             if token is not None:
                 _LOAD_COMPLETED_SAVE.reset(token)
+                _SAVED_VIEW_LOAD.reset(view_token)
         if (
             not non_blocking
             and device is not None
@@ -3022,6 +3434,19 @@ class _Serialization:
             mode (str, optional): how the files are mapped: ``"r"``, ``"r+"``
                 or ``None``. See :meth:`~.load_memmap`. Defaults to ``None``.
 
+        Raises:
+            RuntimeError: if the files of a dense save are loaded into a lazy
+                stack, and the tensordict that is or holds it is memory-mapped.
+                The data is loaded and the saved files do not change, but the
+                tensordict is left unlocked.
+                Call :meth:`~.unlock_` before the load to avoid the error.
+            RuntimeError: if a lazy stack was saved, and the tensordict does
+                not hold its rows, as a lazy stack along the same dim does.
+                The saved files do not change. A memory-mapped tensordict is
+                unlocked, and no longer memory-mapped, but :meth:`~.memmap_`
+                without a prefix still saves its old entries into its own
+                directory.
+
         Examples:
             >>> import tempfile
             >>> import torch
@@ -3036,7 +3461,7 @@ class _Serialization:
         is_memmap = self.is_memmap()
         if is_memmap:
             self.unlock_()
-        self.load_memmap(
+        loaded = self.load_memmap(
             prefix=prefix,
             device=self.device,
             out=self,
@@ -3044,9 +3469,22 @@ class _Serialization:
             allow_pickle=allow_pickle,
             mode=mode,
         )
+        if loaded is not self:
+            from tensordict.tensorclass import _holds_loaded
+
+            if not _holds_loaded(self, loaded):
+                # #4128: memmap_() would save the old entries over the loaded ones
+                raise RuntimeError(
+                    f"The {type(loaded).__name__} saved in {os.fspath(prefix)!r} can't "
+                    f"be loaded in place into this {type(self).__name__}. "
+                    "TensorDict.load_memmap(path) returns the saved data."
+                )
         # Without a directory (archive, lazy stack, mode="r"), memmap_() would
         # copy every leaf into memory: leave the tensordict unlocked instead.
         if is_memmap and self._memmap_prefix is not None:
+            from tensordict._lazy import _raise_if_loaded_from_dense
+
+            _raise_if_loaded_from_dense(self, self._memmap_prefix)
             self.memmap_()
         return self
 
@@ -3066,7 +3504,8 @@ class _Serialization:
             RuntimeError: if the tensordict is not memory-mapped in a
                 directory, for example a tensordict returned by
                 :meth:`~.load_memmap` (for which :meth:`~.is_memmap` returns
-                ``False``) or by ``memmap()`` without a prefix.
+                ``False``) or by ``memmap()`` without a prefix. Also if a lazy
+                stack was saved there since, as in :meth:`~.load_memmap_`.
 
         Examples:
             >>> import tempfile
@@ -3210,6 +3649,10 @@ class _Serialization:
                 if device_type == "cuda" and hasattr(device_module, "current_stream"):
                     stream = device_module.current_stream(non_cpu_device)
                     _sync_cuda_transfer(stream)
+                elif device_type == "tpu":
+                    # torch.tpu.current_stream raises if it is called from outside
+                    # of torch
+                    torch.accelerator.current_stream(non_cpu_device).synchronize()
                 elif hasattr(device_module, "current_stream"):
                     device_module.current_stream(non_cpu_device).synchronize()
                 else:
@@ -3222,9 +3665,7 @@ class _Serialization:
 def _consolidated_metadata_json(metadata: dict) -> bytes:
     """Encodes the metadata of a consolidated tensordict as the json bytes of its file."""
     try:
-        from tensordict._utils_key_json import json_dumps
-
-        metadata_json = json_dumps(_tensorclass_names_in_metadata(metadata))
+        metadata_json = json.dumps(_tensorclass_names_in_metadata(metadata))
     except TypeError as e:
         raise RuntimeError(
             "Failed to convert the metadata to json. "
@@ -3232,12 +3673,10 @@ def _consolidated_metadata_json(metadata: dict) -> bytes:
             "such as custom TensorClass. "
             "If you encounter this error, please file an issue on github."
         ) from e
-    if isinstance(metadata_json, str):
-        metadata_json = metadata_json.encode("utf-8")
-    return metadata_json
+    return metadata_json.encode("utf-8")
 
 
-@torch.compiler.disable
+@_disable_compile
 def _consolidate_eager(td, filename, **kwargs):
     """Runs ``consolidate(filename, **kwargs)`` on ``td`` outside of ``torch.compile``.
 
@@ -3251,7 +3690,7 @@ def _tensorclass_names_in_metadata(metadata: dict) -> dict:
     """Returns a copy of consolidated ``metadata`` that records each tensorclass type as ``str(cls)``, as ``meta.json`` does."""
     result = dict(metadata)
     cls = result["cls"]
-    if isinstance(cls, type) and _is_tensorclass(cls):
+    if isinstance(cls, type) and (_is_tensorclass(cls) or _is_packed(cls)):
         result["cls"] = str(cls)
     for key, value in metadata.items():
         if key not in ("cls_metadata", "non_tensors", "leaves") and isinstance(
@@ -3272,6 +3711,75 @@ def _file_id(filename) -> tuple[int, int, int] | None:
     except OSError:
         return None
     return stat.st_dev, stat.st_ino, stat.st_size
+
+
+# #3920: a folder whose entry N opens the file of descriptor N, if the platform
+# has one. Not on Windows, where "/dev/fd" would be an ordinary folder.
+_FD_DIR = (
+    None
+    if os.name == "nt"
+    else next((d for d in ("/proc/self/fd", "/dev/fd") if os.path.isdir(d)), None)
+)
+
+
+def _consolidated_data_region(filename) -> tuple[dict, torch.Tensor] | None:
+    """Reads the metadata of a consolidated file and maps its data region alone.
+
+    torch.save stores the size of a leaf's storage as a whole number of
+    elements, so the leaves of a file whose size is not a multiple of 16
+    bytes must not view a map of the whole file (#3920).
+
+    The footer is read from the open file and the data region is mapped
+    through its descriptor, so both come from one file even if the path is
+    replaced meanwhile. On Windows, which has no such path but where an open
+    file cannot be replaced, the path is mapped and checked again. Elsewhere
+    without such a path, the path could name another file by the time it is
+    mapped, so ``None`` is returned at once.
+
+    Returns ``None``, for the caller to map the whole file as before and
+    raise its errors, if the file cannot be read, its footer is not valid, or
+    the path stops naming the file that was opened.
+    """
+    if _FD_DIR is None and os.name != "nt":
+        return None
+    filename = str(filename)
+    try:
+        stat = os.stat(filename)
+        file_id = stat.st_dev, stat.st_ino, stat.st_size
+        with open(filename, "rb") as f:
+            fstat = os.fstat(f.fileno())
+            if (fstat.st_dev, fstat.st_ino, fstat.st_size) != file_id:
+                return None
+            if stat.st_size < 8:
+                return None
+            f.seek(stat.st_size - 8)
+            metadata_size = int.from_bytes(f.read(8), sys.byteorder, signed=True)
+            if not 0 <= metadata_size <= stat.st_size - 8:
+                return None
+            data_size = stat.st_size - 8 - metadata_size
+            if data_size:
+                # The map ends in the footer, at a multiple of 16 bytes: a file
+                # written in place over a larger one has a gap of any size
+                # between its leaves and its footer.
+                data = torch.from_file(
+                    filename if _FD_DIR is None else f"{_FD_DIR}/{f.fileno()}",
+                    dtype=torch.uint8,
+                    size=data_size + -data_size % 16,
+                    device=torch.device("cpu"),
+                )[:data_size]
+            else:
+                # shared, as a view of a file map is
+                data = torch.empty(
+                    0, dtype=torch.uint8, device=torch.device("cpu")
+                ).share_memory_()
+            if _FD_DIR is None and _file_id(filename) != file_id:
+                return None
+            f.seek(data_size)
+            metadata = json.loads(f.read(metadata_size))
+    except (OSError, RuntimeError, ValueError):
+        # UnicodeDecodeError and JSONDecodeError are ValueErrors
+        return None
+    return metadata, data
 
 
 def _replace_existing_file(filename) -> int:
@@ -3340,6 +3848,19 @@ def _may_map_file(
         else:
             return (stat.st_dev, stat.st_ino) == file_id[:2]
     return True
+
+
+def _consolidated_metadata_size(filename) -> int:
+    """Reads the size of the metadata from the last 8 bytes of a consolidated file.
+
+    Returns 0 if the file cannot be read, and any number for another kind of file.
+    """
+    try:
+        with open(filename, "rb", buffering=0) as f:
+            f.seek(-8, os.SEEK_END)
+            return int.from_bytes(f.read(8), sys.byteorder, signed=True)
+    except OSError:
+        return 0
 
 
 def _write_consolidated_metadata(filename, metadata: dict, data_size: int) -> None:

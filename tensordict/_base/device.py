@@ -22,6 +22,7 @@ from typing import Callable, overload
 
 import torch
 from tensordict._deprecation import deprecated
+from tensordict._unbatched import _unbatched_with_batch_size
 from tensordict.base import (
     _default_is_leaf,
     _is_tensor_collection,
@@ -43,7 +44,6 @@ from tensordict.utils import (
     _pin_mem,
     _PIN_MEM_TIMEOUT,
     _positional_non_blocking,
-    _user_stacklevel,
     _zip_strict,
     DeviceType,
     is_non_tensor,
@@ -54,41 +54,82 @@ from torch._utils import _get_available_device_type, _get_device_module
 from torch.nn.parameter import Parameter
 
 
-def _check_nested_batch_size(td) -> None:
-    # Checks the leaves of td and of its nested tensordicts against their batch
-    # sizes. Lazy stacks take their batch size from their parts.
-    if is_tensorclass(td):
-        td = td._tensordict
-    if td._lazy:
+def _has_library_setattr(cls: type) -> bool:
+    """Whether ``obj.batch_size = ...`` reaches the ``batch_size`` property of ``cls``: its ``__setattr__`` is ``object.__setattr__`` or the tensorclass one."""
+    from tensordict.tensorclass import _setattr, _setattr_tensor_only
+
+    return cls.__setattr__ is object.__setattr__ or getattr(
+        cls.__setattr__, "__code__", None
+    ) in (_setattr.__code__, _setattr_tensor_only.__code__)
+
+
+def _set_built_batch_size(
+    td, batch_size: torch.Size, root: bool = True, keep: bool = False
+) -> None:
+    # Gives a result that to() built, and its nested tensor collections with
+    # fewer batch dims, the new batch size through their property, called as a
+    # function, as the result was built with it before 0.17. The setter would
+    # use the attribute store of the nested ones: a frozen tensorclass raises
+    # there, and the Dynamo of torch 2.11 raises on it for an object made in
+    # the graph. Deepest first, so that no setter reaches such a store. The
+    # root gets it here only when its class has its own __setattr__: _to sets
+    # it after this. Lazy stacks are left to the setter. A tensorclass with a
+    # field named batch_size has no such property: the walk reads and sets the
+    # batch size of the tensordict it wraps, never the field.
+    # Nested collections with as many or more batch dims keep their batch
+    # size (keep=True): only their UnbatchedTensor leaves get it, as compiled
+    # Tensor.to drops it (#2790).
+    inner = td._tensordict if is_tensorclass(td) else td
+    if inner._lazy:
         return
-    td._check_new_batch_size(td.batch_size)
-    for value in td.values():
-        if _is_tensor_collection(type(value)) and not is_non_tensor(value):
-            _check_nested_batch_size(value)
-
-
-def _to_batch_size_will_change(td, batch_size, root=True) -> bool:
-    # Whether to(device, batch_size=batch_size) on td gives a different result
-    # from to(device) followed by the batch-size setter, as it will in 0.17.
-    # Today every nested tensordict gets exactly batch_size, nested lazy stacks
-    # become TensorDicts and all names are erased.
-    if is_tensorclass(td):
-        td = td._tensordict
-    if not root:
-        if td._lazy:
-            return True
-        # the setter only changes nested batch sizes with fewer dims
-        if len(td.batch_size) >= len(batch_size) and td.batch_size != batch_size:
-            return True
-    if td._has_names() and any(
-        name is not None for name in td.names[: len(batch_size)]
-    ):
-        return True
-    return any(
-        _to_batch_size_will_change(value, batch_size, root=False)
-        for value in td.values()
-        if _is_tensor_collection(type(value))
-    )
+    shadow = False
+    for key, value in inner.items():
+        if type(value) is Tensor:
+            continue
+        if _is_tensor_collection(type(value)):
+            if is_tensorclass(value):
+                # a field named batch_size hides the property: the setter of
+                # inner would read and write that field (#4138)
+                shadow |= not isinstance(
+                    getattr(type(value), "batch_size", None), property
+                )
+                value_batch_size = value._tensordict.batch_size
+            else:
+                value_batch_size = value.batch_size
+            if len(value_batch_size) < len(batch_size):
+                _set_built_batch_size(value, batch_size, root=False, keep=False)
+            else:
+                _set_built_batch_size(value, value_batch_size, root=False, keep=True)
+        elif _is_unbatched(value):
+            # Each UnbatchedTensor leaf takes the batch size of the tensordict
+            # that holds it: those that keep their batch size keep their leaves
+            inner._set_str(
+                key,
+                _unbatched_with_batch_size(value, batch_size),
+                inplace=False,
+                validated=True,
+                ignore_lock=True,
+            )
+    if keep:
+        return
+    if shadow and inner.batch_size != batch_size:
+        # Its children have their batch size: set it as the setter does,
+        # without the setter's loop, which reads the field. _to's setter then
+        # finds it equal.
+        inner._check_new_batch_size(batch_size)
+        names = inner.names if inner._has_names() else None
+        inner._erase_names()
+        inner._change_batch_size(batch_size)
+        if names is not None:
+            inner._set_names((names + [None] * len(batch_size))[: len(batch_size)])
+        return
+    cls = type(td)
+    prop = getattr(cls, "batch_size", None)
+    if not root and is_tensorclass(td) and not isinstance(prop, property):
+        td, cls = inner, type(inner)
+        prop = cls.batch_size
+    if isinstance(prop, property) and not (root and _has_library_setattr(cls)):
+        prop.fset(td, batch_size)
 
 
 def _pin_memory(x):
@@ -484,28 +525,6 @@ class _DeviceOps:
             propagate_lock=True,
         )
 
-    @deprecated(
-        "TensorDictBase.pin_memory_()",
-        removal="0.17",
-        replacement="pin_memory(inplace=True)",
-    )
-    def pin_memory_(self, num_threads: int = 0) -> Self:
-        """Pins the tensor leaves of the tensordict and returns ``self``.
-
-        .. deprecated:: 0.15
-            Use ``pin_memory(inplace=True)`` instead. Pinning allocates new
-            storage, so it does not fit the trailing-underscore convention
-            (see :ref:`inplace-conventions`). ``pin_memory_`` will be removed
-            in TensorDict 0.17.
-
-        Args:
-            num_threads (int, optional): the number of threads that pin the
-                leaves, as in :meth:`pin_memory`. Defaults to ``0``, which
-                pins them on the calling thread.
-
-        """
-        return self.pin_memory(num_threads=num_threads, inplace=True)
-
     def cpu(self, **kwargs) -> Self:
         """Returns the tensordict on the CPU, as ``to("cpu", **kwargs)`` does.
 
@@ -774,25 +793,20 @@ class _DeviceOps:
                 ``True`` copies without synchronizing: synchronize before you
                 read the results. ``False`` makes blocking copies. Defaults to
                 ``None``. It can also follow the device, dtype or tensor
-                positionally, as in ``to("cpu", torch.float64, False)``. A
-                positional ``True`` is ignored for now, with a
-                ``FutureWarning``: the copies synchronize as for ``None``.
-                Starting with TensorDict 0.17, the default will change to
-                honoring it as the keyword ``True`` is.
+                positionally, as in ``to("cpu", torch.float64, False)``.
+                Since TensorDict 0.17, a positional ``True`` is honored as
+                the keyword ``True`` is.
             memory_format (torch.memory_format, optional): the memory format of
                 the 4D and 5D tensors of the result, as in
                 :meth:`torch.nn.Module.to`. Defaults to ``None``, which keeps
                 the memory format.
-            batch_size (torch.Size, optional): the batch size of the result.
-                When the device or dtype changes, every nested tensordict gets
-                exactly this batch size and the names are erased. Starting with
-                TensorDict 0.17, the default will change to setting the batch
-                size as ``to(batch_size=...)`` does without a device: nested
-                tensordicts with more batch dimensions keep their batch size,
-                nested lazy stacks stay lazy stacks (or raise, as there, if
-                they need more batch dimensions) and the names are kept. A
-                ``FutureWarning`` is emitted when the result will change.
-                Defaults to ``None``, which keeps the batch size.
+            batch_size (torch.Size, optional): the batch size of the result,
+                set as ``to(batch_size=...)`` sets it: nested tensordicts with
+                more batch dimensions keep their batch size, nested lazy
+                stacks stay lazy stacks (or raise, if they need more batch
+                dimensions) and the names are kept. Since TensorDict 0.17,
+                this holds when the device or dtype changes too. Defaults to
+                ``None``, which keeps the batch size.
             other (TensorDictBase, optional): a tensordict whose device, and
                 dtype if all its leaves share one, are those of the result.
                 Defaults to ``None``.
@@ -1072,15 +1086,15 @@ class _DeviceOps:
             # The pin_memory threads walk the members of lazy stacks with keys
             # that hold the member index: cast_filter takes the sequential path
             if non_blocking_pin and num_threads != 0 and not named:
-                # num_threads=None pins on the calling thread, in this walk:
-                # the num_threads=0 branch below handles batch_size differently
+                # num_threads=None pins on the calling thread, in this walk
                 result = self._to_cuda_with_pin_mem(
                     num_threads=num_threads or 0, to=to, device=device, inplace=inplace
                 )
             else:
                 apply_kwargs["device"] = device if device is not None else self.device
-                # With inplace=True, the setter below sets the batch size
-                apply_kwargs["batch_size"] = None if inplace else batch_size
+                # passed although it is the default: Dynamo guards on a
+                # default that it reads
+                apply_kwargs["batch_size"] = None
                 apply_kwargs["out"] = self if inplace else None
                 apply_kwargs["checked"] = True
                 apply_kwargs["call_on_unbatched"] = True
@@ -1106,8 +1120,7 @@ class _DeviceOps:
                     # A locked tensordict caches its leaves, so the first walk
                     # is nearly free: keep the two-pass form, which is faster
                     # there than one walk that calls to() on each leaf. With a
-                    # batch_size, _fast_apply renames the leaves of nested lazy
-                    # stacks, which the keys of _items_list would then miss.
+                    # batch_size, the walk below skips the CPU leaves.
                     # The keys of _items_list hold the member index of lazy
                     # stacks, which cast_filter must not see.
                     keys, tensors = self._items_list(True, True)
@@ -1153,32 +1166,20 @@ class _DeviceOps:
                         **apply_kwargs,
                     )
                 if batch_size is not None and not inplace:
-                    # _fast_apply gives every nested tensordict the new batch
-                    # size without checking its leaves
-                    _check_nested_batch_size(result)
-                    if not is_compiling() and _to_batch_size_will_change(
-                        self, torch.Size(batch_size)
-                    ):
-                        warnings.warn(
-                            "to() with a batch_size and a new device or dtype "
-                            "gives every nested tensordict exactly that batch "
-                            "size, turns nested lazy stacks into TensorDicts "
-                            "and erases the names. Starting with TensorDict "
-                            "0.17, the default will change to setting the "
-                            "batch size as to(batch_size=...) does without a "
-                            "device, which keeps the nested batch sizes, lazy "
-                            "stacks and names. Call to(...) and then set the "
-                            "batch_size to get the new behaviour now.",
-                            FutureWarning,
-                            # skip to() and the _as_context_manager wrapper
-                            stacklevel=4,
-                        )
+                    _set_built_batch_size(
+                        result, torch.Size(batch_size), root=True, keep=False
+                    )
 
         if inplace:
             # For a lazy stack, _fast_apply returns a new stack of its members (#3702)
             result = self
         if batch_size is not None:
-            result.batch_size = batch_size
+            if result is not self and _has_library_setattr(type(result)):
+                # Calls the setter as a function: the Dynamo of torch 2.11 raises
+                # on `result.batch_size = ...` for a tensordict made in the graph
+                type(result).batch_size.fset(result, batch_size)
+            else:
+                result.batch_size = batch_size
         if (
             device is not None
             and sub_non_blocking
@@ -1198,6 +1199,9 @@ class _DeviceOps:
             # TODO: dynamo doesn't like torch.cuda.is_initialized
             if not is_compiling() and torch.cuda.is_initialized():
                 _sync_cuda_transfer()
+        elif device_type == "tpu":
+            # torch.tpu.synchronize raises if it is called from outside of torch
+            torch.accelerator.synchronize()
         else:
             device_module = _get_device_module(device_type)
             device_module.synchronize()
@@ -1299,10 +1303,8 @@ class _DeviceOps:
 
         Each leaf is cast with :meth:`torch.Tensor.type`.
 
-        Unlike :meth:`int`, :meth:`float` and ``to(dtype)``, it returns an
-        unlocked tensordict for a locked one, with a ``FutureWarning``.
-        Starting with TensorDict 0.17, the default will change to a locked
-        result, as these casts return.
+        A locked tensordict gives a locked result, as with :meth:`int`,
+        :meth:`float` and ``to(dtype)``, since TensorDict 0.17.
 
         Args:
             dst_type (torch.dtype or str): the dtype, or the name of a tensor
@@ -1315,22 +1317,13 @@ class _DeviceOps:
                 tensor leaf (a tensorclass uses its own ``cast_filter``, if it
                 declares one).
         """
-        if self.is_locked and not is_compiling():
-            warnings.warn(
-                "type() returns an unlocked tensordict for a locked one. "
-                "Starting with TensorDict 0.17, the default will change to a "
-                "locked result, as int(), float() and to(dtype) return. Call "
-                "unlock_() on the result if you write into it.",
-                FutureWarning,
-                stacklevel=_user_stacklevel(),
-            )
 
         def totype(x):
             return x.type(dst_type)
 
         if cast_filter is None:
-            return self._fast_apply(totype)
-        return _cast_filtered(self, totype, cast_filter)
+            return self._fast_apply(totype, propagate_lock=True)
+        return _cast_filtered(self, totype, cast_filter, propagate_lock=True)
 
     @_make_dtype_promotion
     def bfloat16(self, *, cast_filter: Callable | None = None) -> Self: ...

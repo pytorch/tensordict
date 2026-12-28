@@ -127,7 +127,12 @@ shape must broadcast with the batch size:
     RuntimeError: Attempting to broadcast a dimension of length 2 at -1! ...
 
 To scale the feature dimensions, use ``td.apply(lambda x: x * w)``.
-In-place operators, such as ``td *= t``, follow the same rules.
+In-place operators, such as ``td *= t``, follow the same rules, but they can't
+write a larger result into ``td``. If ``t`` has a larger batch size, a lazy stack
+(see :ref:`stacking`) keeps its values, and only the result, a copy, has the new
+ones. So does an h5 or zarr file, if ``t`` only adds dimensions of size 1. This
+gives a ``FutureWarning``. Starting with TensorDict 0.18, the default will change
+to raising a ``RuntimeError``. Use ``td = td * t`` to get the larger tensordict.
 
 Broadcasting between tensordicts
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -353,9 +358,7 @@ These methods follow neither of the two kinds:
   :meth:`~tensordict.TensorDict.share_memory_` have a trailing underscore,
   but they move each leaf to new storage: memory-mapped files, or shared
   memory. The ``data_ptr`` of each leaf changes, and the tensordict gets
-  locked (see :ref:`keys-locking`). For the same reason,
-  :meth:`~tensordict.TensorDict.pin_memory_` is deprecated: use
-  ``pin_memory(inplace=True)``.
+  locked (see :ref:`keys-locking`).
 - :meth:`~tensordict.TensorDict.lock_`, :meth:`~tensordict.TensorDict.unlock_`,
   :meth:`~tensordict.TensorDict.rename_key_`, :meth:`~tensordict.TensorDict.del_`,
   :meth:`~tensordict.TensorDict.auto_batch_size_`,

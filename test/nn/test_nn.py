@@ -4,16 +4,21 @@
 # LICENSE file in the root directory of this source tree.
 
 import argparse
+import asyncio
 import contextlib
 import copy
 import functools
 import gc
 import importlib
 import inspect
+import math
 import os
 import pathlib
 import pickle
+import queue
 import re
+import signal
+import subprocess
 import sys
 import threading
 import typing
@@ -22,8 +27,9 @@ import warnings
 import weakref
 from collections import OrderedDict
 from collections.abc import MutableSequence
+from concurrent.futures import ThreadPoolExecutor
 
-import functorch
+import numpy as np
 import pytest
 import tensordict.nn.common
 import tensordict.nn.distributions
@@ -38,6 +44,7 @@ from tensordict import (
     is_leaf_nontensor,
     is_tensor_collection,
     lazy_stack,
+    MemoryMappedTensor,
     NonTensorData,
     NonTensorStack,
     PersistentTensorDict,
@@ -52,6 +59,8 @@ from tensordict import (
 from tensordict.nn import (
     as_tensordict_module,
     dispatch,
+    inv_softplus,
+    mappings,
     ProbabilisticTensorDictModule,
     ProbabilisticTensorDictSequential,
     TensorClassModuleBase,
@@ -72,20 +81,30 @@ from tensordict.nn.distributions.composite import CompositeDistribution
 from tensordict.nn.distributions.truncated_normal import TruncatedStandardNormal
 from tensordict.nn.ensemble import EnsembleModule, functional_vmap
 from tensordict.nn.probabilistic import (
+    _interaction_type,
     interaction_type,
     InteractionType,
     set_interaction_type,
 )
 from tensordict.nn.tensorclass_module import InputClass, OutputClass
 from tensordict.nn.utils import (
+    _composite_lp_aggregate,
     _dispatch_td_nn_modules,
     _set_dispatch_td_nn_modules,
+    _set_dispatch_td_nn_modules_thread_local,
+    _skip_existing,
     composite_lp_aggregate,
     set_composite_lp_aggregate,
     set_skip_existing,
     skip_existing,
 )
 from tensordict.tensorclass import TensorClass
+from tensordict.utils import (
+    _CONTEXT_MANAGERS,
+    _ContextManager,
+    _MAX_OPEN_BLOCKS,
+    _OwnModeBlock,
+)
 from torch import distributions, nn, vmap
 from torch.distributions import Categorical, Normal
 from torch.nn.parameter import Buffer
@@ -98,6 +117,10 @@ IS_FB = os.getenv("PYTORCH_TEST_FBCODE")
 # Capture all warnings
 pytestmark = [
     pytest.mark.filterwarnings("error"),
+    # #3815: their tests wrap tensorclasses with float tensors
+    pytest.mark.filterwarnings(
+        "ignore:TensorDictParams keeps the float tensors inside a tensorclass"
+    ),
     pytest.mark.filterwarnings(
         "ignore:You are using `torch.load` with `weights_only=False`"
     ),
@@ -132,6 +155,61 @@ def get_device():
     elif torch.mps.is_available():
         device = torch.device("mps:0")
     return device
+
+
+def _run_in_fork_while_held(lock, action):
+    # Forks while another thread holds lock, and runs action in the child under
+    # a time limit: the child exits 0 if action returns, and is killed if it
+    # waits for the thread that holds the lock, which the child does not have.
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with lock:
+            held.set()
+            release.wait(30)
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    try:
+        assert held.wait(30)
+        with warnings.catch_warnings():
+            # Python 3.12+ warns that fork() in a process with threads may
+            # deadlock in the child: the case this checks
+            warnings.simplefilter("ignore", DeprecationWarning)
+            pid = os.fork()
+        if pid == 0:
+            code = 1
+            try:
+                signal.alarm(10)
+                action()
+                code = 0
+            finally:
+                os._exit(code)
+    finally:
+        release.set()
+        thread.join(30)
+    assert not thread.is_alive()
+    _, status = os.waitpid(pid, 0)
+    return status
+
+
+@pytest.fixture
+def _isolated_modes():
+    # For the per-thread mode tests: hides the default blocks that earlier
+    # tests left open in this thread, and the warnings that an earlier test
+    # stopped for good (_ModeManager.give_up), then puts all back as it was
+    managers = (_interaction_type, _skip_existing, _composite_lp_aggregate)
+    names = ("_open_default", "_gave_up", "_base_mode")
+    saved = [[getattr(m, name) for name in names] for m in managers]
+    stacks = [m._local.stack for m in managers]
+    for m in managers:
+        m._open_default, m._gave_up, m._base_mode = [], False, m._mode
+        m._local.stack = []
+    yield
+    for m, values, stack in zip(managers, saved, stacks):
+        for name, value in zip(names, values):
+            setattr(m, name, value)
+        m._local.stack = stack
 
 
 class TestInteractionType:
@@ -268,10 +346,1631 @@ class TestInteractionType:
 
         with switch(first[0]):
             thread = threading.Thread(target=other_thread)
-            thread.start()
-            thread.join(10)
+            with pytest.warns(FutureWarning, match="Starting with TensorDict 0.18"):
+                thread.start()
+                thread.join(10)
         assert seen == {"thread": first[1]}
         assert read() == base
+
+    _ALL_SWITCHES = [s[:3] for s in _SWITCHES]
+
+    class _Seen(list):
+        # The modes that a thread read, and the warnings that it got
+        warnings = 0
+
+    @staticmethod
+    def _counted_read(read, seen):
+        # One read, which records its warnings. Without free threading,
+        # catch_warnings changes the warning state of all threads: the test
+        # holds the other threads still while a thread reads.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            value = read()
+        seen.warnings += sum(
+            issubclass(w.category, FutureWarning)
+            and "TensorDict 0.18" in str(w.message)
+            for w in caught
+        )
+        return value
+
+    def _hold_block_in_thread(self, block, read):
+        # Opens the block in another thread and keeps it open until released
+        in_block, release = threading.Event(), threading.Event()
+        seen = self._Seen()
+
+        def other():
+            with block:
+                seen.append(self._counted_read(read, seen))
+                in_block.set()
+                release.wait(10)
+                seen.append(self._counted_read(read, seen))
+
+        thread = threading.Thread(target=other, name="owner")
+        thread.start()
+        assert in_block.wait(10)
+        return thread, release, seen
+
+    @staticmethod
+    def _read_in_thread(read, times=1):
+        # Reads the mode in a new thread, which opened no block, and counts
+        # the warnings of the change in TensorDict 0.18 that the reads give
+        seen = {}
+
+        def reader():
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                for _ in range(times):
+                    seen["value"] = read()
+            seen["warnings"] = sum(
+                issubclass(w.category, FutureWarning)
+                and "TensorDict 0.18" in str(w.message)
+                for w in caught
+            )
+
+        thread = threading.Thread(target=reader)
+        thread.start()
+        thread.join(10)
+        assert not thread.is_alive()
+        return seen["value"], seen["warnings"]
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first", _ALL_SWITCHES)
+    def test_default_block_read_warns_threads(self, switch, read, first):
+        # A thread that reads a mode which another thread's still-open block
+        # set, with thread_local unspecified, gets one FutureWarning however
+        # often it reads; the block's own thread gets none.
+        base = read()
+        thread, release, seen = self._hold_block_in_thread(switch(first[0]), read)
+        try:
+            assert self._read_in_thread(read, times=3) == (first[1], 1)
+            assert self._read_in_thread(read) == (first[1], 1)
+        finally:
+            release.set()
+            thread.join(10)
+        assert not thread.is_alive()
+        assert seen == [first[1], first[1]]
+        assert seen.warnings == 0
+        assert self._read_in_thread(read) == (base, 0)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("thread_local", [False, True])
+    @pytest.mark.parametrize("switch, read, first", _ALL_SWITCHES)
+    def test_explicit_block_read_no_warning_threads(
+        self, switch, read, first, thread_local
+    ):
+        # A block that passes thread_local does not warn other threads.
+        base = read()
+        thread, release, seen = self._hold_block_in_thread(
+            switch(first[0], thread_local=thread_local), read
+        )
+        try:
+            expected = base if thread_local else first[1]
+            assert self._read_in_thread(read) == (expected, 0)
+        finally:
+            release.set()
+            thread.join(10)
+        assert not thread.is_alive()
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_set_read_no_warning_threads(self):
+        # .set() sets a process-wide default that other threads are meant to
+        # read: no warning.
+        base = composite_lp_aggregate()
+        setter = set_composite_lp_aggregate(not base)
+        setter.set()
+        try:
+            assert self._read_in_thread(composite_lp_aggregate) == (not base, 0)
+        finally:
+            setter.unset()
+        assert composite_lp_aggregate() == base
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_default_block_pool_worker_no_warning_threads(self):
+        # A worker of tensordict's own thread pool reads the mode of the
+        # thread that submitted the task, and gets no warning.
+        td = TensorDict(a=torch.zeros(()), b=torch.zeros(()))
+        caught = []
+
+        def fn(x):
+            with warnings.catch_warnings(record=True) as w:
+                warnings.simplefilter("always")
+                is_random = interaction_type() is InteractionType.RANDOM
+            caught.extend(w)
+            return x + is_random
+
+        with set_interaction_type("random"):
+            out = td._fast_apply(fn, num_threads=2)
+        assert (out == 1).all()
+        assert caught == []
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_default_blocks_two_modes_pool_worker_no_warning_threads(self):
+        # A caller in default blocks of two modes: the workers of tensordict's
+        # thread pool read both of the caller's modes, without a warning, and
+        # end each task with no block of their own.
+        td = TensorDict(a=torch.zeros(()), b=torch.zeros(()), c=torch.zeros(()))
+        caught, stacks = [], []
+        aggregate = not composite_lp_aggregate()
+
+        def fn(x):
+            with warnings.catch_warnings(record=True) as w:
+                warnings.simplefilter("always")
+                ok = interaction_type() is InteractionType.RANDOM and (
+                    composite_lp_aggregate() is aggregate
+                )
+            caught.extend(w)
+            stacks.append(len(_interaction_type._local.stack))
+            return x + ok
+
+        with set_interaction_type("random"), set_composite_lp_aggregate(aggregate):
+            out = td._fast_apply(fn, num_threads=2)
+        assert (out == 1).all()
+        assert caught == []
+        assert stacks == [1, 1, 1]
+        assert not _interaction_type._open_default
+        assert not _composite_lp_aggregate._open_default
+
+    # set_composite_lp_aggregate is left out: its default mode, None, reads
+    # as False, so no block keeps it
+    @pytest.mark.parametrize(
+        "switch, read, first",
+        [s for s in _ALL_SWITCHES if s[0] is not set_composite_lp_aggregate],
+    )
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_default_block_keeps_mode_no_warning_threads(self, switch, read, first):
+        # A default block that keeps the mode changes nothing that other
+        # threads read: no warning.
+        value = read()
+        thread, release, seen = self._hold_block_in_thread(switch(value), read)
+        try:
+            assert self._read_in_thread(read) == (value, 0)
+        finally:
+            release.set()
+            thread.join(10)
+        assert not thread.is_alive()
+        assert seen == [value, value]
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_default_blocks_same_mode_no_warning_threads(self):
+        # Two threads each hold a default block with the same mode: each reads
+        # its own block's mode, as it will in TensorDict 0.18, without a
+        # warning.
+        entered = [threading.Event(), threading.Event()]
+        go = threading.Event()
+        both_read = threading.Barrier(2, timeout=10)
+        seen = []
+
+        def holder(i):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                with set_interaction_type("random"):
+                    entered[i].set()
+                    go.wait(10)
+                    # Both blocks are open here
+                    seen.append(interaction_type())
+                    both_read.wait()
+            seen.append(len(caught))
+
+        threads = [threading.Thread(target=holder, args=(i,)) for i in range(2)]
+        threads[0].start()
+        try:
+            assert entered[0].wait(10)
+            threads[1].start()
+            assert entered[1].wait(10)
+            go.set()
+        finally:
+            go.set()
+            for thread in threads:
+                if thread.is_alive() or thread.ident is not None:
+                    thread.join(10)
+        assert not any(thread.is_alive() for thread in threads)
+        assert seen.count(InteractionType.RANDOM) == 2
+        assert seen.count(0) == 2
+        # The second block restores the mode that the first one set, as
+        # process-wide blocks did before: put the default back
+        _interaction_type.set_mode(None)
+
+    class _Holder:
+        # A thread that holds a block open and reads the mode when asked, and
+        # counts the warnings of the change in TensorDict 0.18 that it gets
+        def __init__(self, block, read):
+            self.block, self.read = block, read
+            self.ask, self.answered = threading.Event(), threading.Event()
+            self.entered, self.leave = threading.Event(), threading.Event()
+            self.value, self.warnings = None, 0
+            self.thread = threading.Thread(target=self._run)
+            self.thread.start()
+            assert self.entered.wait(10)
+
+        def _run(self):
+            with self.block:
+                self.entered.set()
+                while True:
+                    self.ask.wait(10)
+                    self.ask.clear()
+                    if self.leave.is_set():
+                        break
+                    self.value = TestInteractionType._counted_read(self.read, self)
+                    self.answered.set()
+
+        def read_now(self):
+            self.answered.clear()
+            self.ask.set()
+            assert self.answered.wait(10)
+            return self.value
+
+        def exit(self):
+            self.leave.set()
+            self.ask.set()
+            self.thread.join(10)
+            assert not self.thread.is_alive()
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("thread_local", [None, False])
+    def test_own_block_exit_back_to_other_thread_mode_threads(self, thread_local):
+        # A thread enters and exits a block of its own while another thread's
+        # default block is open, then reads the other thread's mode, which it
+        # will not read in TensorDict 0.18: a warning.
+        a = self._Holder(set_interaction_type("random"), lambda: None)
+        try:
+
+            def read_after_block():
+                with set_interaction_type("mean", thread_local=thread_local):
+                    pass
+                return interaction_type()
+
+            assert self._read_in_thread(read_after_block) == (
+                InteractionType.RANDOM,
+                1,
+            )
+        finally:
+            a.exit()
+        assert interaction_type() is None
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_set_while_default_block_open_threads(self):
+        # .set() while another thread holds a default block: a thread outside
+        # of any block reads the set mode without a warning, the block's thread
+        # reads it with one, since in TensorDict 0.18 it reads its block's.
+        base = composite_lp_aggregate()
+        a = self._Holder(set_composite_lp_aggregate(base), composite_lp_aggregate)
+        setter = set_composite_lp_aggregate(not base)
+        try:
+            setter.set()
+            try:
+                assert self._read_in_thread(composite_lp_aggregate) == (not base, 0)
+                assert a.read_now() is (not base)
+            finally:
+                setter.unset()
+        finally:
+            a.exit()
+        assert a.warnings == 1
+        assert composite_lp_aggregate() is base
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_set_and_block_methods_mixed(self):
+        # .set() then __exit__ restores the mode, and __enter__ then unset()
+        # ends the block, as each pair did before.
+        base = composite_lp_aggregate()
+        setter = set_composite_lp_aggregate(not base)
+        setter.set()
+        assert composite_lp_aggregate() is (not base)
+        setter.__exit__(None, None, None)
+        assert composite_lp_aggregate() is base
+        setter.__enter__()
+        assert composite_lp_aggregate() is (not base)
+        setter.unset()
+        assert composite_lp_aggregate() is base
+        assert not _composite_lp_aggregate._open_default
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_default_block_back_to_base_no_warning_threads(self):
+        # A default block that sets the mode back to the base, while another
+        # thread's default block is open: a thread in no block reads the base,
+        # as it will in TensorDict 0.18, without a warning.
+        a, release_a, _ = self._hold_block_in_thread(
+            set_interaction_type("random"), interaction_type
+        )
+        b = None
+        try:
+            b, release_b, _ = self._hold_block_in_thread(
+                set_interaction_type(None), interaction_type
+            )
+            assert self._read_in_thread(interaction_type) == (None, 0)
+        finally:
+            if b is not None:
+                release_b.set()
+                b.join(10)
+                assert not b.is_alive()
+            release_a.set()
+            a.join(10)
+        assert not a.is_alive()
+        assert interaction_type() is None
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_default_blocks_exit_out_of_order_threads(self):
+        # Two threads' default blocks that exit out of order: the mode that
+        # the first one restores at its exit is the base, which a thread in
+        # no block reads without a warning.
+        a, release_a, _ = self._hold_block_in_thread(
+            set_interaction_type("random"), interaction_type
+        )
+        b = None
+        try:
+            b, release_b, seen_b = self._hold_block_in_thread(
+                set_interaction_type("mean"), interaction_type
+            )
+            assert self._read_in_thread(interaction_type) == (
+                InteractionType.MEAN,
+                1,
+            )
+            release_a.set()
+            a.join(10)
+            assert not a.is_alive()
+            assert self._read_in_thread(interaction_type) == (None, 0)
+        finally:
+            release_a.set()
+            a.join(10)
+            if b is not None:
+                release_b.set()
+                b.join(10)
+                assert not b.is_alive()
+            # The second block restores the mode that the first one set, as
+            # process-wide blocks did before: put the default back
+            _interaction_type.set_mode(None)
+        assert interaction_type() is None
+        # The second thread read None after the first thread's exit, while in
+        # TensorDict 0.18 it reads its own block's mode: it was warned
+        assert seen_b == [InteractionType.MEAN, None]
+        assert seen_b.warnings == 1
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_explicit_block_inside_default_block_threads(self):
+        # A thread_local=False block, entered while another thread's default
+        # block is open, sets a mode that other threads read without a
+        # warning; once it exits, the default block's mode is back, and
+        # reading it warns.
+        a, release_a, _ = self._hold_block_in_thread(
+            set_interaction_type("random"), interaction_type
+        )
+        try:
+            b, release_b, _ = self._hold_block_in_thread(
+                set_interaction_type("mean", thread_local=False), interaction_type
+            )
+            try:
+                assert self._read_in_thread(interaction_type) == (
+                    InteractionType.MEAN,
+                    0,
+                )
+            finally:
+                release_b.set()
+                b.join(10)
+            assert not b.is_alive()
+            assert self._read_in_thread(interaction_type) == (
+                InteractionType.RANDOM,
+                1,
+            )
+        finally:
+            release_a.set()
+            a.join(10)
+        assert not a.is_alive()
+        assert interaction_type() is None
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_explicit_block_inside_own_default_block_threads(self):
+        # A thread_local=False block inside a thread's own default block: the
+        # thread reads both modes without a warning, and a thread in no block
+        # that reads the default block's mode gets one.
+        entered, release = threading.Event(), threading.Event()
+        seen = []
+
+        def owner():
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                with set_interaction_type("random"):
+                    with set_interaction_type("mean", thread_local=False):
+                        seen.append(interaction_type())
+                    seen.append(interaction_type())
+                    entered.set()
+                    release.wait(10)
+            seen.append(len(caught))
+
+        thread = threading.Thread(target=owner)
+        thread.start()
+        try:
+            assert entered.wait(10)
+            assert self._read_in_thread(interaction_type) == (
+                InteractionType.RANDOM,
+                1,
+            )
+        finally:
+            release.set()
+            thread.join(10)
+        assert not thread.is_alive()
+        assert seen == [InteractionType.MEAN, InteractionType.RANDOM, 0]
+        assert self._read_in_thread(interaction_type) == (None, 0)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_default_block_nested_in_itself_threads(self):
+        # One default block instance nested in itself closes both of its
+        # blocks: afterwards, no block is open for the warning.
+        block = set_interaction_type("random")
+        with block:
+            with block:
+                pass
+        assert not _interaction_type._open_default
+        # The mode stays as the inner block found it, as before
+        _interaction_type.set_mode(None)
+        assert self._read_in_thread(interaction_type) == (None, 0)
+
+    _MANAGERS = {
+        set_interaction_type: _interaction_type,
+        set_skip_existing: _skip_existing,
+        set_composite_lp_aggregate: _composite_lp_aggregate,
+    }
+
+    @classmethod
+    def _in_one_thread(cls, switch, fn):
+        # Runs fn in a new thread, the only one with blocks, so that the test
+        # thread keeps its warning state; returns what fn returns and the
+        # warnings of the change in TensorDict 0.18. Puts the mode back after.
+        manager = cls._MANAGERS[switch]
+        before = manager._mode
+        open_before = len(manager._open_default)
+        out = {}
+
+        def run():
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                warnings.simplefilter("error", FutureWarning)
+                try:
+                    out["value"] = fn()
+                except FutureWarning as warning:
+                    caught.append(warning)
+            out["warnings"] = sum("TensorDict 0.18" in str(w) for w in caught)
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        thread.join(10)
+        manager.set_mode(before)
+        assert len(manager._open_default) == open_before
+        return out.get("value"), out["warnings"]
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_out_of_order_exits_in_one_thread_do_not_warn(
+        self, switch, read, first, second
+    ):
+        # Three default blocks c, a, b; a exits, then b. The mode is the one
+        # that b found, as before, and that this thread reads in 0.18 too.
+        def run():
+            c, a, b = switch(first[0]), switch(second[0]), switch(first[0])
+            c.__enter__()
+            a.__enter__()
+            b.__enter__()
+            a.__exit__(None, None, None)
+            b.__exit__(None, None, None)
+            inside = read()
+            c.__exit__(None, None, None)
+            return inside, read()
+
+        base = read()
+        assert self._in_one_thread(switch, run) == ((second[1], base), 0)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_out_of_order_async_tasks_in_one_thread_do_not_warn(self):
+        # asyncio tasks of one thread hold default blocks across awaits and
+        # end in the order 2, 3, 1: they read the modes they read before.
+        async def task(mode, start, stop, log):
+            await start.wait()
+            with set_interaction_type(mode):
+                log.append((mode, "in", interaction_type()))
+                await stop.wait()
+                log.append((mode, "end", interaction_type()))
+            log.append((mode, "out", interaction_type()))
+
+        async def main():
+            log = []
+            events = {k: asyncio.Event() for k in "s1 s2 s3 e1 e2 e3".split()}
+            tasks = [
+                asyncio.create_task(task(mode, events[f"s{i}"], events[f"e{i}"], log))
+                for i, mode in [(1, "mean"), (2, "random"), (3, "mode")]
+            ]
+            for k in ["s1", "s2", "s3", "e2", "e3", "e1"]:
+                events[k].set()
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+            await asyncio.gather(*tasks)
+            return log
+
+        log, n_warnings = self._in_one_thread(
+            set_interaction_type, lambda: asyncio.run(main())
+        )
+        mean, rand, mode = (
+            InteractionType.MEAN,
+            InteractionType.RANDOM,
+            InteractionType.MODE,
+        )
+        assert log == [
+            ("mean", "in", mean),
+            ("random", "in", rand),
+            ("mode", "in", mode),
+            ("random", "end", mode),
+            ("random", "out", mean),
+            ("mode", "end", mean),
+            ("mode", "out", rand),
+            ("mean", "end", rand),
+            ("mean", "out", None),
+        ]
+        assert n_warnings == 0
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_generator_blocks_in_one_thread_do_not_warn(
+        self, switch, read, first, second
+    ):
+        # Two generators of one thread hold default blocks across yield and
+        # end out of order, inside a third block.
+        def gen(mode):
+            with switch(mode):
+                yield read()
+                yield read()
+            yield read()
+
+        def run():
+            seen = []
+            with switch(first[0]):
+                g1, g2 = gen(second[0]), gen(first[0])
+                seen += [next(g1), next(g2), next(g1), next(g1)]
+                seen += [read(), next(g2), next(g2), read()]
+            return seen
+
+        base = read()
+        assert self._in_one_thread(switch, run) == (
+            [second[1], first[1], first[1], first[1]]
+            + [first[1], first[1], second[1], second[1]],
+            0,
+        )
+        assert read() == base
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("thread_local", [None, False])
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_block_nested_in_itself_in_one_thread_does_not_warn(
+        self, switch, read, first, second, thread_local
+    ):
+        # An instance nested in itself, inside another default block: both of
+        # its exits restore the mode from before its last entry, as before.
+        def run():
+            block = switch(second[0], thread_local=thread_local)
+            with switch(first[0]):
+                with block:
+                    with block:
+                        pass
+                    inside = read()
+                after = read()
+            with switch(first[0]):
+                return inside, after, read()
+
+        assert self._in_one_thread(switch, run) == (
+            (second[1], second[1], first[1]),
+            0,
+        )
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_default_exit_in_thread_local_block_in_one_thread_does_not_warn(
+        self, switch, read, first, second
+    ):
+        # A default block that exits inside a later thread_local=True block of
+        # its thread, inside a third default block.
+        def run():
+            with switch(first[0]):
+                a = switch(second[0])
+                a.__enter__()
+                with switch(first[0], thread_local=True):
+                    a.__exit__(None, None, None)
+                    inside = read()
+                return inside, read()
+
+        assert self._in_one_thread(switch, run) == ((first[1], second[1]), 0)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("use_set", [False, True])
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_explicit_exit_in_thread_local_block_in_one_thread_does_not_warn(
+        self, switch, read, first, second, use_set
+    ):
+        # A thread_local=False block entered inside a default block, that
+        # exits inside a later thread_local=True block of its thread.
+        if use_set and switch is not set_composite_lp_aggregate:
+            pytest.skip("only set_composite_lp_aggregate has set()")
+
+        def run():
+            with switch(first[0]):
+                block = switch(second[0], thread_local=False)
+                if use_set:
+                    block.set()
+                else:
+                    block.__enter__()
+                with switch(first[0], thread_local=True):
+                    if use_set:
+                        block.unset()
+                    else:
+                        block.__exit__(None, None, None)
+                    inside = read()
+                return inside, read()
+
+        assert self._in_one_thread(switch, run) == ((first[1], second[1]), 0)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_explicit_exit_in_thread_local_block_other_thread_threads(self):
+        # The same, and another thread that reads outside any block: it reads
+        # the explicit block's mode, which it does not read in 0.18 (the base),
+        # so it is warned, and the thread with the blocks is not.
+        block = set_interaction_type("random", thread_local=False)
+
+        def run():
+            with set_interaction_type("mean"):
+                block.__enter__()
+                with set_interaction_type("mode", thread_local=True):
+                    block.__exit__(None, None, None)
+                return interaction_type(), self._read_in_thread(interaction_type)
+
+        assert self._in_one_thread(set_interaction_type, run) == (
+            (InteractionType.RANDOM, (InteractionType.RANDOM, 1)),
+            0,
+        )
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("read_between", [False, True])
+    def test_other_thread_block_open_across_exit_threads(self, read_between):
+        # T1 enters c; T2 enters e; T1 enters and exits d; T2 exits e. T1 then
+        # reads c's mode, today and in 0.18: no warning. A read of T1 between
+        # the two exits gets e's mode, which T1 does not read in 0.18: warned.
+        steps = [threading.Event() for _ in range(4)]
+        seen = self._Seen()
+
+        def t1():
+            with set_interaction_type("mean"):
+                seen.append(self._counted_read(interaction_type, seen))
+                steps[0].set()
+                assert steps[1].wait(10)
+                with set_interaction_type("mode"):
+                    seen.append(self._counted_read(interaction_type, seen))
+                if read_between:
+                    seen.append(self._counted_read(interaction_type, seen))
+                steps[2].set()
+                assert steps[3].wait(10)
+                seen.append(self._counted_read(interaction_type, seen))
+
+        def t2():
+            assert steps[0].wait(10)
+            with set_interaction_type("random"):
+                steps[1].set()
+                assert steps[2].wait(10)
+            steps[3].set()
+
+        threads = [threading.Thread(target=t1), threading.Thread(target=t2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        _interaction_type.set_mode(None)
+        mean, mode = InteractionType.MEAN, InteractionType.MODE
+        if read_between:
+            assert seen == [mean, mode, InteractionType.RANDOM, mean]
+            assert seen.warnings == 1
+        else:
+            assert seen == [mean, mode, mean]
+            assert seen.warnings == 0
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_thread_local_block_while_other_thread_block_open_threads(self):
+        # T1, inside c, enters and leaves a thread_local=True block while T2's
+        # default block is open; after T2's exit, T1 reads c's mode with no
+        # warning, as in 0.18.
+        steps = [threading.Event() for _ in range(3)]
+        seen = self._Seen()
+
+        def t1():
+            with set_interaction_type("mean"):
+                steps[0].set()
+                assert steps[1].wait(10)
+                with set_interaction_type("mode", thread_local=True):
+                    seen.append(self._counted_read(interaction_type, seen))
+                steps[2].set()
+                thread2.join(10)
+                seen.append(self._counted_read(interaction_type, seen))
+
+        def t2():
+            assert steps[0].wait(10)
+            with set_interaction_type("random"):
+                steps[1].set()
+                assert steps[2].wait(10)
+
+        thread1 = threading.Thread(target=t1)
+        thread2 = threading.Thread(target=t2)
+        thread1.start()
+        thread2.start()
+        thread1.join(10)
+        thread2.join(10)
+        _interaction_type.set_mode(None)
+        assert seen == [InteractionType.MODE, InteractionType.MEAN]
+        assert seen.warnings == 0
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("thread_local", [None, False])
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_extra_exit_returns(self, switch, read, first, second, thread_local):
+        # An exit more than the entries returns, and restores the mode from
+        # before the last entry, as before.
+        def run():
+            block = switch(first[0], thread_local=thread_local)
+            with switch(second[0]):
+                with block:
+                    pass
+                block.__exit__(None, None, None)
+                return read()
+
+        assert self._in_one_thread(switch, run) == (second[1], 0)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("thread_local", [None, False])
+    def test_extra_unset_returns(self, thread_local):
+        # .set(), .unset(), .unset(): the second unset() returns, as before
+        def run():
+            block = set_composite_lp_aggregate(True, thread_local=thread_local)
+            with set_composite_lp_aggregate(False):
+                block.set()
+                block.unset()
+                block.unset()
+                return composite_lp_aggregate()
+
+        assert self._in_one_thread(set_composite_lp_aggregate, run) == (False, 0)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("other", [False, True])
+    def test_log_prob_false_block_other_thread_threads(self, other):
+        # With the default None, a thread that reads while another thread holds
+        # set_composite_lp_aggregate(False) reads False, as in 0.18: no
+        # warning. A True block is a change of 0.18, which warns.
+        before = _composite_lp_aggregate._mode
+        _composite_lp_aggregate.set_mode(None)
+        try:
+            a, release, _ = self._hold_block_in_thread(
+                set_composite_lp_aggregate(other), composite_lp_aggregate
+            )
+            try:
+                assert self._read_in_thread(composite_lp_aggregate) == (
+                    other,
+                    int(other),
+                )
+            finally:
+                release.set()
+                a.join(10)
+            assert not a.is_alive()
+        finally:
+            _composite_lp_aggregate.set_mode(before)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_log_prob_false_block_other_thread_module_threads(self):
+        # The same through a module that writes its log-probability, while
+        # another thread holds set_composite_lp_aggregate(False), as a loss
+        # does: the module reads False and warns not.
+        policy = ProbabilisticTensorDictModule(
+            in_keys=["loc", "scale"],
+            out_keys=["action"],
+            distribution_class=Normal,
+            return_log_prob=True,
+        )
+        obs = TensorDict(loc=torch.zeros(3), scale=torch.ones(3))
+        before = _composite_lp_aggregate._mode
+        _composite_lp_aggregate.set_mode(None)
+        try:
+            a, release, _ = self._hold_block_in_thread(
+                set_composite_lp_aggregate(False), composite_lp_aggregate
+            )
+            try:
+                keys, n_warnings = self._read_in_thread(
+                    lambda: sorted(policy(obs.copy()).keys())
+                )
+            finally:
+                release.set()
+                a.join(10)
+            assert not a.is_alive()
+        finally:
+            _composite_lp_aggregate.set_mode(before)
+        assert keys == ["action", "action_log_prob", "loc", "scale"]
+        assert n_warnings == 0
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_default_block_ends_after_thread_local_block_threads(
+        self, switch, read, first, second
+    ):
+        # A default block entered inside a thread_local=True block of its
+        # thread, which ends first: its exit writes the mode of all threads, as
+        # before, but in 0.18 only its own thread's. Afterwards, the thread
+        # holds a default block with the base mode, which another thread reads
+        # without a warning, as in 0.18.
+        manager = self._MANAGERS[switch]
+        base = manager._base_mode
+
+        def run():
+            a = switch(first[0], thread_local=True)
+            b = switch(second[0])
+            a.__enter__()
+            b.__enter__()
+            a.__exit__(None, None, None)
+            b.__exit__(None, None, None)
+            leaked = read()
+            with switch(base):
+                return leaked, self._read_in_thread(read)
+
+        assert self._in_one_thread(switch, run) == (
+            (first[1], (read(), 0)),
+            0,
+        )
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_extra_exit_other_thread_threads(self, switch, read, first, second):
+        # An extra exit of a default block restores, as before, the mode from
+        # before its last entry for all threads, and in 0.18 for its own thread
+        # only. Another thread then reads the base inside the thread's default
+        # block with the base mode, without a warning, as in 0.18.
+        manager = self._MANAGERS[switch]
+        base = manager._base_mode
+
+        def run():
+            block = switch(first[0])
+            with switch(second[0], thread_local=False):
+                with block:
+                    pass
+            block.__exit__(None, None, None)
+            leaked = read()
+            with switch(base):
+                return leaked, self._read_in_thread(read)
+
+        assert self._in_one_thread(switch, run) == (
+            (second[1], (read(), 0)),
+            0,
+        )
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_explicit_block_nested_in_itself_other_thread_threads(
+        self, switch, read, first, second
+    ):
+        # A thread_local=False instance nested in itself leaves, as before and
+        # in 0.18, the mode of its last entry for all threads. Another thread
+        # reads it inside a default block of the same mode without a warning.
+        def run():
+            block = switch(second[0], thread_local=False)
+            with block:
+                with block:
+                    pass
+            with switch(second[0]):
+                return self._read_in_thread(read)
+
+        assert self._in_one_thread(switch, run) == ((second[1], 0), 0)
+
+    def _other_thread_after(self, switch, read, first, trigger):
+        # Runs trigger in a thread, then a thread_local=False block, as a
+        # module write-back or .set() would write, then a default block with
+        # the base mode: another thread reads the base there, now and in 0.18.
+        # After the trigger, in 0.18 the thread keeps a mode of its own, which
+        # the later writes change, so the record that the warning uses cannot
+        # follow: no thread gets a warning for that mode any more.
+        manager = self._MANAGERS[switch]
+        base, base_read = manager._base_mode, read()
+
+        def run():
+            trigger()
+            with switch(first[0], thread_local=False):
+                with switch(base):
+                    return self._read_in_thread(read)
+
+        assert self._in_one_thread(switch, run) == ((base_read, 0), 0)
+        assert manager._gave_up
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_reentry_stops_warnings_threads(self, switch, read, first, second):
+        # A default block object entered again while it is open
+        def trigger():
+            block = switch(second[0])
+            with block:
+                with block:
+                    pass
+
+        self._other_thread_after(switch, read, first, trigger)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_default_block_ends_after_thread_local_block_stops_warnings_threads(
+        self, switch, read, first, second
+    ):
+        # A default block entered inside a thread_local=True block, which ends
+        # first
+        def trigger():
+            a = switch(second[0], thread_local=True)
+            b = switch(second[0])
+            a.__enter__()
+            b.__enter__()
+            a.__exit__(None, None, None)
+            b.__exit__(None, None, None)
+
+        self._other_thread_after(switch, read, first, trigger)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_default_block_ends_inside_thread_local_block_stops_warnings_threads(
+        self, switch, read, first, second
+    ):
+        # A default block that ends inside a later thread_local=True block
+        def trigger():
+            a = switch(second[0])
+            a.__enter__()
+            with switch(second[0], thread_local=True):
+                a.__exit__(None, None, None)
+
+        self._other_thread_after(switch, read, first, trigger)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_extra_exit_after_thread_local_block_stops_warnings_threads(
+        self, switch, read, first, second
+    ):
+        # An exit more than the entries of a default block entered inside a
+        # thread_local=True block
+        def trigger():
+            b = switch(second[0])
+            with switch(second[0], thread_local=True):
+                with b:
+                    pass
+            b.__exit__(None, None, None)
+
+        self._other_thread_after(switch, read, first, trigger)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_first_block_ends_first_stops_warnings_threads(
+        self, switch, read, first, second
+    ):
+        # The first of a thread's open default blocks ends before a block it
+        # entered later, as asyncio tasks that finish in the order they
+        # started can
+        def trigger():
+            c, b = switch(second[0]), switch(first[0])
+            c.__enter__()
+            b.__enter__()
+            c.__exit__(None, None, None)
+            b.__exit__(None, None, None)
+
+        self._other_thread_after(switch, read, first, trigger)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_skip_existing_none_block_ends_after_thread_local_block_threads(self):
+        # A set_skip_existing(None) block, which keeps the mode, entered inside
+        # a thread_local=True block, which ends first
+        def trigger():
+            a = set_skip_existing(True, thread_local=True)
+            b = set_skip_existing(None)
+            b._called = True
+            a.__enter__()
+            b.__enter__()
+            a.__exit__(None, None, None)
+            b.__exit__(None, None, None)
+
+        self._other_thread_after(
+            set_skip_existing, skip_existing, (["out"], ["out"]), trigger
+        )
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_out_of_order_exits_other_thread_block_open_threads(self):
+        # T1 enters c and a; T2 enters e; T1 enters b, whose prev is e's mode
+        # today and a's in 0.18; a exits, ending b with it; b exits; T2 exits
+        # e. T1 then reads a's mode, now and in 0.18: no warning.
+        steps = [threading.Event() for _ in range(4)]
+        seen = self._Seen()
+
+        def t1():
+            with set_interaction_type("mean"):
+                a = set_interaction_type("mode")
+                b = set_interaction_type("deterministic")
+                a.__enter__()
+                steps[0].set()
+                assert steps[1].wait(10)
+                b.__enter__()
+                a.__exit__(None, None, None)
+                b.__exit__(None, None, None)
+                steps[2].set()
+                assert steps[3].wait(10)
+                seen.append(self._counted_read(interaction_type, seen))
+
+        def t2():
+            assert steps[0].wait(10)
+            with set_interaction_type("random"):
+                steps[1].set()
+                assert steps[2].wait(10)
+            steps[3].set()
+
+        threads = [threading.Thread(target=t1), threading.Thread(target=t2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        _interaction_type.set_mode(None)
+        assert seen == [InteractionType.MODE]
+        assert seen.warnings == 0
+        assert not _interaction_type._open_default
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_default_block_exited_in_other_thread_threads(self):
+        # A default block entered in one thread and exited in another returns
+        # as on main. tensordict stops warning about the mode, so a third
+        # thread gets no false warning, and no block counts as open.
+        block = set_interaction_type("random")
+        errors = []
+
+        def exit_block():
+            try:
+                block.__exit__(None, None, None)
+            except Exception as error:
+                errors.append(error)
+
+        for target in (block.__enter__, exit_block):
+            thread = threading.Thread(target=target)
+            thread.start()
+            thread.join(10)
+        assert errors == []
+        assert interaction_type() is None
+        assert _interaction_type._gave_up
+        assert not _interaction_type._open_default
+        with set_interaction_type(None):
+            assert self._read_in_thread(interaction_type) == (None, 0)
+
+    @staticmethod
+    def _in_threads(num_threads, steps):
+        # Runs steps, (thread number, function) pairs, one after the other, each
+        # in the thread of its number; then returns the depth of each thread's
+        # stack in each manager
+        todo = [queue.Queue() for _ in range(num_threads)]
+        done = queue.Queue()
+
+        def work(tasks):
+            while (task := tasks.get(timeout=60)) is not None:
+                try:
+                    done.put(task())
+                except Exception as error:
+                    done.put(error)
+
+        def depths():
+            managers = (_interaction_type, _skip_existing, _composite_lp_aggregate)
+            return max(len(manager._local.stack) for manager in managers)
+
+        threads = [threading.Thread(target=work, args=(tasks,)) for tasks in todo]
+        for thread in threads:
+            thread.start()
+        try:
+            for i, function in steps:
+                todo[i].put(function)
+                result = done.get(timeout=60)
+                if isinstance(result, Exception):
+                    raise result
+            for tasks in todo:
+                tasks.put(depths)
+            return [done.get(timeout=60) for _ in todo]
+        finally:
+            for tasks in todo:
+                tasks.put(None)
+            for thread in threads:
+                thread.join(60)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("thread_local", [None, False])
+    @pytest.mark.parametrize("first_out", [0, 1])
+    @pytest.mark.parametrize(
+        "switch,mode",
+        [
+            (set_interaction_type, "mean"),
+            (set_skip_existing, True),
+            (set_composite_lp_aggregate, True),
+        ],
+    )
+    def test_block_shared_by_threads_leaves_nothing_open_threads(
+        self, switch, mode, first_out, thread_local
+    ):
+        # Two threads that hold one block object at a time, over and over: no
+        # block stays counted as open, and no cell stays on a thread's stack but
+        # the last ones, which its next entry drops
+        manager = self._MANAGERS[switch]
+        before = manager._mode
+        block = switch(mode, thread_local=thread_local)
+
+        def leave():
+            block.__exit__(None, None, None)
+
+        round_ = [
+            (0, block.__enter__),
+            (1, block.__enter__),
+            (first_out, leave),
+            (1 - first_out, leave),
+        ]
+        try:
+            assert max(self._in_threads(2, round_ * 20)) <= 1
+            assert not manager._open_default
+        finally:
+            manager.set_mode(before)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_blocks_handed_to_another_thread_leave_nothing_open_threads(self):
+        # Generators that a thread pool starts in one thread and finishes in
+        # another, as a streaming server does
+        def stream():
+            with set_interaction_type("mean"):
+                yield
+
+        steps = []
+        for _ in range(20):
+            generator = stream()
+            steps += [
+                (0, functools.partial(next, generator)),
+                (1, functools.partial(next, generator, None)),
+            ]
+        assert max(self._in_threads(2, steps)) <= 1
+        assert not _interaction_type._open_default
+        assert interaction_type() is None
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_blocks_never_left_stay_bounded_threads(self):
+        # A block entered and never left on each call sets the mode, as on main,
+        # and does not fill the memory with cells
+        def enter():
+            for _ in range(2 * _MAX_OPEN_BLOCKS + 10):
+                set_interaction_type("mean").__enter__()
+            assert interaction_type() is InteractionType.MEAN
+
+        before = _interaction_type._mode
+        try:
+            (depth,) = self._in_threads(1, [(0, enter)])
+        finally:
+            _interaction_type.set_mode(before)
+        assert depth <= _MAX_OPEN_BLOCKS
+        assert len(_interaction_type._open_default) <= _MAX_OPEN_BLOCKS
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_blocks_left_open_by_ended_threads_stay_bounded(self, monkeypatch):
+        # A thread for each task, which enters a block and never leaves it
+        monkeypatch.setattr(tensordict.utils, "_MAX_OPEN_BLOCKS", 10)
+        before = _interaction_type._mode
+        try:
+            for _ in range(30):
+                thread = threading.Thread(target=set_interaction_type("mean").__enter__)
+                thread.start()
+                thread.join(10)
+            assert _interaction_type._mode is InteractionType.MEAN
+        finally:
+            _interaction_type.set_mode(before)
+        assert len(_interaction_type._open_default) <= 10
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_skip_existing_none_block_outlives_default_block_threads(self):
+        # A set_skip_existing(None) block, which keeps the mode, entered inside
+        # a default block that ends first
+        def trigger():
+            c = set_skip_existing(True)
+            b = set_skip_existing(None)
+            b._called = True
+            c.__enter__()
+            b.__enter__()
+            c.__exit__(None, None, None)
+            b.__exit__(None, None, None)
+
+        self._other_thread_after(
+            set_skip_existing, skip_existing, (["out"], ["out"]), trigger
+        )
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_skip_existing_none_block_nested_in_itself_in_one_thread_does_not_warn(
+        self,
+    ):
+        # A set_skip_existing(None) block object entered again while open,
+        # around an explicit block: both of its exits restore the mode from
+        # before its last entry, now and in 0.18
+        def run():
+            b = set_skip_existing(None)
+            b._called = True
+            with set_skip_existing(False):
+                b.__enter__()
+                with set_skip_existing(True, thread_local=False):
+                    b.__enter__()
+                    b.__exit__(None, None, None)
+                    b.__exit__(None, None, None)
+                    return skip_existing()
+
+        assert self._in_one_thread(set_skip_existing, run) == (True, 0)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_failed_skip_existing_none_entry_leaves_no_trace_threads(self):
+        # set_skip_existing(None) entered as a context manager raises, as on
+        # main, and leaves no block open: the warnings keep firing
+        block = set_skip_existing(None)
+        with pytest.raises(RuntimeError, match="It seems"):
+            with block:
+                pass
+        assert block._block is None
+        assert not _skip_existing._gave_up
+        a, release, _ = self._hold_block_in_thread(
+            set_skip_existing(True), skip_existing
+        )
+        try:
+            assert self._read_in_thread(skip_existing) == (True, 1)
+        finally:
+            release.set()
+            a.join(10)
+        assert not a.is_alive()
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_extra_thread_local_exit_in_default_block_threads(
+        self, switch, read, first, second
+    ):
+        # An extra exit of a thread_local=True block object, while a default
+        # block is open: in 0.18 it ends that block, so the thread's next
+        # thread_local=False block writes the mode of all threads, as today.
+        # Another thread reads it without a warning.
+        def run():
+            tl = switch(second[0], thread_local=True)
+            tl.__enter__()
+            tl.__exit__(None, None, None)
+            with switch(second[0]):
+                tl.__exit__(None, None, None)
+                with switch(first[0], thread_local=False):
+                    return self._read_in_thread(read)
+
+        assert self._in_one_thread(switch, run) == ((first[1], 0), 0)
+        assert self._MANAGERS[switch]._gave_up
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_thread_local_block_in_generator_resumed_in_other_thread_threads(
+        self, switch, read, first, second
+    ):
+        # A generator that holds a thread_local=True block, started in thread A
+        # and finished in thread B, which holds a default block: in 0.18 the
+        # block's exit ends B's default block, so B's thread_local=False block
+        # then writes the mode of all threads, as today. Thread C reads it
+        # without a warning.
+        def gen():
+            with switch(second[0], thread_local=True):
+                yield
+
+        g = gen()
+        out = {}
+
+        def thread_a():
+            next(g)
+
+        def thread_b():
+            with switch(second[0]):
+                next(g, None)
+                with switch(first[0], thread_local=False):
+                    out["read"] = self._read_in_thread(read)
+
+        manager = self._MANAGERS[switch]
+        before = manager._mode
+        for target in (thread_a, thread_b):
+            thread = threading.Thread(target=target)
+            thread.start()
+            thread.join(10)
+        manager.set_mode(before)
+        assert out["read"] == (first[1], 0)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, first, second", _SWITCHES)
+    def test_thread_local_block_inside_default_block_keeps_warnings_threads(
+        self, switch, read, first, second
+    ):
+        # A thread_local=True block inside a default block, in order, does not
+        # stop the warnings: another thread's default block still warns a
+        # reader whose value 0.18 changes.
+        def run():
+            with switch(second[0]):
+                with switch(first[0], thread_local=True):
+                    pass
+
+        self._in_one_thread(switch, run)
+        assert not self._MANAGERS[switch]._gave_up
+        a, release, _ = self._hold_block_in_thread(switch(first[0]), read)
+        try:
+            assert self._read_in_thread(read) == (first[1], 1)
+        finally:
+            release.set()
+            a.join(10)
+        assert not a.is_alive()
+
+    class _Keys:
+        in_keys = ["in"]
+        out_keys = ["zz"]
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_skip_existing_none_function_leaves_blocks_open_in_one_thread_does_not_warn(
+        self,
+    ):
+        # Two calls of a set_skip_existing(None) function, each leaving a
+        # thread_local=False block open, then a default block and an exit of the
+        # second block: the thread reads main's value, without a warning
+        td = TensorDict({"in": torch.zeros(())}, [])
+        f0 = set_skip_existing(True, thread_local=False)
+        f1 = set_skip_existing(["out"], thread_local=False)
+
+        def call(block):
+            @set_skip_existing(None)
+            def forward(self, tensordict):
+                block.__enter__()
+
+            forward(self._Keys(), td)
+
+        def run():
+            call(f0)
+            call(f1)
+            with set_skip_existing(False):
+                f1.__exit__(None, None, None)
+                inside = skip_existing()
+            f0.__exit__(None, None, None)
+            return inside
+
+        assert self._in_one_thread(set_skip_existing, run) == (False, 0)
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("thread_local", [None, True])
+    def test_skip_existing_none_function_keeps_warnings_threads(self, thread_local):
+        # A set_skip_existing(None) function that changes no mode, called
+        # outside any default block, does not stop the warnings
+        td = TensorDict({"in": torch.zeros(())}, [])
+
+        @set_skip_existing(None, thread_local=thread_local)
+        def forward(self, tensordict):
+            return tensordict
+
+        def run():
+            forward(self._Keys(), td)
+            with set_skip_existing(True):
+                forward(self._Keys(), td)
+
+        self._in_one_thread(set_skip_existing, run)
+        assert _skip_existing._gave_up is (thread_local is True)
+        if thread_local:
+            return
+        a, release, _ = self._hold_block_in_thread(
+            set_skip_existing(True), skip_existing
+        )
+        try:
+            assert self._read_in_thread(skip_existing) == (True, 1)
+        finally:
+            release.set()
+            a.join(10)
+        assert not a.is_alive()
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_skip_existing_none_function_while_other_thread_holds_block_threads(
+        self,
+    ):
+        # A set_skip_existing(None) function that changes no mode, called while
+        # another thread holds a default block, does not stop the warnings: a
+        # thread that reads the other thread's mode still gets its warning
+        td = TensorDict({"in": torch.zeros(())}, [])
+
+        @set_skip_existing(None)
+        def forward(self, tensordict):
+            return tensordict
+
+        owner, release, _ = self._hold_block_in_thread(
+            set_skip_existing(True), skip_existing
+        )
+        try:
+            self._read_in_thread(lambda: forward(self._Keys(), td))
+            assert not _skip_existing._gave_up
+            assert self._read_in_thread(skip_existing) == (True, 1)
+        finally:
+            release.set()
+            owner.join(10)
+        assert not owner.is_alive()
+
+    def test_one_thread_program_never_warns(self):
+        # The warning blames another thread, so a program that runs none gets
+        # no warning: not even when compiled code, whose writes the record of
+        # 0.18 leaves out, leaves a mode set inside an eager block of that mode.
+        # In a new process, as pytest can run other threads.
+        script = """
+import threading
+import warnings
+
+import torch
+from tensordict.nn import (
+    composite_lp_aggregate,
+    interaction_type,
+    InteractionType,
+    set_composite_lp_aggregate,
+    set_interaction_type,
+    set_skip_existing,
+    skip_existing,
+)
+
+warnings.filterwarnings("error", message="This thread read")
+
+
+def run_compiled(enter):
+    def fn(x):
+        enter()
+        return x + 1
+
+    torch.compile(fn, backend="eager", fullgraph=True)(torch.zeros(3))
+
+
+with set_interaction_type("random"):
+    run_compiled(lambda: set_interaction_type("mean").__enter__())
+    assert interaction_type() is InteractionType.MEAN
+with set_skip_existing(True):
+    run_compiled(lambda: set_skip_existing(False).__enter__())
+    assert skip_existing() is False
+with set_composite_lp_aggregate(True):
+    run_compiled(lambda: set_composite_lp_aggregate(False).__enter__())
+    assert composite_lp_aggregate() is False
+assert threading.active_count() == 1
+print("done")
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, timeout=120
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "done"
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_compiled_set_then_block_of_same_mode_threads(self):
+        # .set() makes True the process-wide mode, now and in 0.18, in compiled
+        # code too: a thread that reads True while another thread holds a True
+        # block gets no warning
+        default = set_composite_lp_aggregate(True)
+
+        def fn(x):
+            default.set()
+            return x + 1
+
+        torch.compile(fn, backend="eager", fullgraph=True)(torch.zeros(3))
+        try:
+            owner, release, _ = self._hold_block_in_thread(
+                set_composite_lp_aggregate(True), composite_lp_aggregate
+            )
+            try:
+                assert self._read_in_thread(composite_lp_aggregate) == (True, 0)
+            finally:
+                release.set()
+                owner.join(10)
+            assert not owner.is_alive()
+        finally:
+            default.unset()
+
+    # switch, reader, the mode of a program without blocks, a block's mode, the
+    # value it reads, and a mode for a block that compiled code can enter
+    _COMPILED = [
+        (
+            set_interaction_type,
+            interaction_type,
+            None,
+            "random",
+            InteractionType.RANDOM,
+            "mean",
+        ),
+        (set_skip_existing, skip_existing, False, True, True, False),
+        (set_composite_lp_aggregate, composite_lp_aggregate, False, True, True, False),
+    ]
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("switch, read, base, mode, value, inner", _COMPILED)
+    def test_eager_exit_of_block_that_compiled_code_entered_threads(
+        self, switch, read, base, mode, value, inner
+    ):
+        # Compiled code enters a block while another thread holds one, and eager
+        # code ends it: the other thread's mode is back, and a new thread, which
+        # reads its own mode in 0.18, gets the warning. When that block has ended
+        # too, a block with the first mode gives no warning.
+        block = switch(inner)
+
+        def fn(x):
+            block.__enter__()
+            return x + 1
+
+        for held, expected in ((mode, (value, 1)), (base, (base, 0))):
+            owner, release, _ = self._hold_block_in_thread(switch(held), read)
+            try:
+                if held is mode:
+                    torch.compile(fn, backend="eager", fullgraph=True)(torch.zeros(3))
+                    block.__exit__(None, None, None)
+                assert self._read_in_thread(read) == expected
+            finally:
+                release.set()
+                owner.join(10)
+            assert not owner.is_alive()
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("state", ["newest", "not_newest", "gave_up"])
+    @pytest.mark.parametrize("thread_local", [None, False])
+    @pytest.mark.parametrize("switch, read, base, mode, value, inner", _COMPILED)
+    def test_compiled_exit_of_block_that_eager_code_entered_threads(
+        self, monkeypatch, switch, read, base, mode, value, inner, thread_local, state
+    ):
+        # Compiled code that ends a block which eager code entered: the block is
+        # the thread's newest or not, or this mode's warnings stopped before. The
+        # record of 0.18 stays as the entry made it, so no thread gets a warning
+        # for this mode any more, and later blocks are not counted. In the test's
+        # own thread: Python without the GIL can crash where compiled code runs in
+        # another one.
+        manager = self._MANAGERS[switch]
+        monkeypatch.setattr(manager._local, "warned", False)
+        before = manager._mode
+        block = switch(mode, thread_local=thread_local)
+        other = switch(mode)
+
+        def fn(x):
+            block.__exit__(None, None, None)
+            return x + 1
+
+        if state == "gave_up":
+            with other:
+                pass
+            other.__exit__(None, None, None)
+        block.__enter__()
+        if state == "not_newest":
+            other.__enter__()
+        torch.compile(fn, backend="eager", fullgraph=True)(torch.zeros(3))
+        owner, release, _ = self._hold_block_in_thread(switch(base), read)
+        try:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                assert read() == base
+            assert not caught
+            assert self._read_in_thread(read) == (base, 0)
+        finally:
+            release.set()
+            owner.join(10)
+            manager.set_mode(before)
+        assert not owner.is_alive()
+        assert not manager._open_default
+
+    @pytest.mark.usefixtures("_isolated_modes")
+    @pytest.mark.parametrize("leave", ["open", "close"])
+    def test_thread_local_skip_existing_none_function_in_default_block_threads(
+        self, leave
+    ):
+        # A set_skip_existing(None, thread_local=True) function whose body
+        # leaves a default block open, or ends the one open at its call, then
+        # a thread_local=False block: another thread reads main's value,
+        # without a warning
+        td = TensorDict({"in": torch.zeros(())}, [])
+        b = set_skip_existing(True)
+
+        @set_skip_existing(None, thread_local=True)
+        def forward(self, tensordict):
+            if leave == "open":
+                b.__enter__()
+            else:
+                b.__exit__(None, None, None)
+
+        def run():
+            if leave == "close":
+                b.__enter__()
+            forward(self._Keys(), td)
+            with set_skip_existing(["out"], thread_local=False):
+                read = self._read_in_thread(skip_existing)
+            if leave == "open":
+                b.__exit__(None, None, None)
+            return read
+
+        assert self._in_one_thread(set_skip_existing, run) == ((["out"], 0), 0)
 
     def test_thread_local_module(self):
         # The policy of a thread outside the block returns the mean while
@@ -299,6 +1998,224 @@ class TestInteractionType:
             release.set()
             thread.join(10)
 
+    def test_modules_shared_by_threads(self):
+        # Several threads call the same two policies, each with its own
+        # tensordict, as docs/source/thread_safety.rst allows without a lock: the
+        # deterministic one always returns what one thread gets, the other one
+        # samples, and the interaction type is unset at the end (#3622)
+        def policy(default):
+            return ProbabilisticTensorDictSequential(
+                TensorDictModule(nn.Linear(4, 3), in_keys=["obs"], out_keys=["loc"]),
+                ProbabilisticTensorDictModule(
+                    ["loc", "scale"],
+                    ["action"],
+                    distribution_class=Normal,
+                    default_interaction_type=default,
+                    return_log_prob=True,
+                ),
+            )
+
+        greedy, sampling = policy("deterministic"), policy("random")
+        inputs = [
+            TensorDict(obs=torch.randn(5, 4), scale=torch.ones(5, 3)) for _ in range(4)
+        ]
+        expected = [greedy(td.copy()) for td in inputs]
+        start = threading.Barrier(4)
+
+        def call(thread):
+            start.wait(60)
+            for i in range(thread, thread + 40):
+                td = inputs[i % 4]
+                assert (greedy(td.copy()) == expected[i % 4]).all()
+                sample = sampling(td.copy())
+                assert (sample["action"] != sample["loc"]).any()
+
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(call, range(4)))
+        assert interaction_type() is None
+
+    def test_sequence_default_type_threads(self):
+        # #3622: two sequences that run at the same time in two threads, with
+        # different default interaction types, each see their own, and leave
+        # the interaction type as it was.
+        def policy(default, net):
+            return ProbabilisticTensorDictSequential(
+                TensorDictModule(net, in_keys=["obs"], out_keys=["loc"]),
+                ProbabilisticTensorDictModule(
+                    ["loc", "scale"],
+                    ["action"],
+                    distribution_class=Normal,
+                    default_interaction_type=default,
+                ),
+            )
+
+        def slow_net(inside, release, seen):
+            def net(obs):
+                inside.set()
+                release.wait(10)
+                seen.append(interaction_type())
+                return obs
+
+            return net
+
+        in_a, out_a, in_b, out_b = (threading.Event() for _ in range(4))
+        seen_a, seen_b = [], []
+        td = TensorDict(obs=torch.zeros(3), scale=torch.ones(3))
+        a = threading.Thread(
+            target=policy("random", slow_net(in_a, out_a, seen_a)), args=(td.copy(),)
+        )
+        b = threading.Thread(
+            target=policy("deterministic", slow_net(in_b, out_b, seen_b)),
+            args=(td.copy(),),
+        )
+        try:
+            a.start()
+            assert in_a.wait(10)
+            b.start()
+            assert in_b.wait(10)
+            out_a.set()
+            a.join(10)
+            assert not a.is_alive()
+            out_b.set()
+            b.join(10)
+            assert not b.is_alive()
+        finally:
+            out_a.set()
+            out_b.set()
+            a.join(10)
+            b.join(10)
+        assert seen_a == [InteractionType.RANDOM]
+        assert seen_b == [InteractionType.DETERMINISTIC]
+        assert interaction_type() is None
+        greedy = policy("deterministic", lambda obs: obs)
+        assert (greedy(td.copy())["action"] == 0).all()
+
+    @pytest.mark.parametrize(
+        "default, expected",
+        [
+            ("random", InteractionType.RANDOM),
+            ("deterministic", InteractionType.DETERMINISTIC),
+            ("MODE", InteractionType.MODE),
+            (5, None),
+        ],
+    )
+    def test_sequence_default_type_str(self, default, expected):
+        # #3622: get_dist_params converts a default that is a string into an
+        # InteractionType for the modules it runs, and rejects other values.
+        seen = []
+
+        def net(obs):
+            seen.append(interaction_type())
+            return obs
+
+        prob = ProbabilisticTensorDictModule(
+            ["loc", "scale"], ["action"], distribution_class=Normal
+        )
+        prob.default_interaction_type = default
+        seq = ProbabilisticTensorDictSequential(
+            TensorDictModule(net, in_keys=["obs"], out_keys=["loc"]), prob
+        )
+        td = TensorDict(obs=torch.zeros(3), scale=torch.ones(3))
+        if expected is None:
+            with pytest.raises(ValueError, match="5 is not a valid InteractionType"):
+                seq.get_dist_params(td)
+            assert seen == []
+        else:
+            seq.get_dist_params(td)
+            assert len(seen) == 1 and seen[0] is expected
+        assert interaction_type() is None
+
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+    def test_own_block_after_fork_threads(self):
+        # #3622: a child forked while another thread holds the lock of a mode
+        # enters an internal block of that mode without waiting.
+        cm = _ContextManager()
+        assert cm in _CONTEXT_MANAGERS
+
+        def enter():
+            with _OwnModeBlock(cm, "own"):
+                assert cm.get_mode() == "own"
+
+        status = _run_in_fork_while_held(cm._lock, enter)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+
+    def test_own_block_exit_first_thread_mode_threads(self):
+        # #3622: a thread that sets its own mode for the first time while an
+        # internal block of another thread exits reads its own mode.
+        a_checked, a_after, d_progress = (threading.Event() for _ in range(3))
+        go_a, go_a2, go_d = (threading.Event() for _ in range(3))
+        events = (a_checked, a_after, d_progress, go_a, go_a2, go_d)
+        reads = []
+
+        class Lock:
+            def __init__(self):
+                self.lock = threading.Lock()
+
+            def __enter__(self):
+                if threading.current_thread().name == "d":
+                    d_progress.set()
+                self.lock.acquire()
+
+            def __exit__(self, *exc):
+                self.lock.release()
+
+        class Manager(_ContextManager):
+            @property
+            def _thread_modes_set(self):
+                value = self.__dict__["thread_modes_set"]
+                if threading.current_thread().name == "a":
+                    # Pause on the first and second reads of the exit
+                    reads.append(value)
+                    done, go = (
+                        (a_checked, go_a) if len(reads) == 1 else (a_after, go_a2)
+                    )
+                    done.set()
+                    go.wait(10)
+                return value
+
+            @_thread_modes_set.setter
+            def _thread_modes_set(self, value):
+                self.__dict__["thread_modes_set"] = value
+
+        cm = Manager()
+        cm._lock = Lock()
+        seen = []
+
+        def block():
+            with _OwnModeBlock(cm, "own"):
+                pass
+            a_after.set()
+
+        def first_thread_mode():
+            cm.set_thread_mode("mine")
+            d_progress.set()
+            go_d.wait(10)
+            seen.append(cm.get_mode())
+
+        a = threading.Thread(target=block, name="a")
+        d = threading.Thread(target=first_thread_mode, name="d")
+        try:
+            a.start()
+            assert a_checked.wait(10)
+            d.start()
+            # d set its mode, or waits for the lock that a holds
+            assert d_progress.wait(10)
+            go_a.set()
+            assert a_after.wait(10)
+            go_d.set()
+            d.join(10)
+            assert not d.is_alive()
+            go_a2.set()
+            a.join(10)
+            assert not a.is_alive()
+        finally:
+            for event in events:
+                event.set()
+            a.join(10)
+            d.join(10)
+        assert seen == ["mine"]
+        assert cm.get_mode() is None
+
     def test_str_enum(self):
         # InteractionType derives from enum.StrEnum, or from the backport
         # tensordict.nn.utils._StrEnum before Python 3.11.
@@ -311,13 +2228,6 @@ class TestInteractionType:
 
         assert Backported.MODE == "mode"
         assert isinstance(Backported.MODE, str)
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^tensordict\.nn\.utils\.StrEnum is deprecated and will be "
-            r"removed in TensorDict 0\.17\.$",
-        ) as record:
-            assert tensordict.nn.utils.StrEnum is tensordict.nn.utils._StrEnum
-        assert record[0].filename == __file__
 
     def test_str_enum_str(self):
         # str() and format() give the value, as with enum.StrEnum, on every
@@ -458,6 +2368,99 @@ class TestInteractionType:
 
 
 class TestTDModule:
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork()")
+    def test_class_keys_after_fork_threads(self):
+        # #3622: a child forked while another thread holds the lock of the
+        # class-level keys makes the first instance of such a class without
+        # waiting.
+        from tensordict.nn import common
+
+        def first_instance():
+            class Mod(TensorDictModuleBase):
+                in_keys = ["a"]
+                out_keys = ["b"]
+
+                def forward(self, td):
+                    return td
+
+            assert Mod().in_keys == ["a"]
+
+        status = _run_in_fork_while_held(common._CLASS_KEYS_LOCK, first_instance)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+
+    def test_class_keys_first_instances_threads(self, monkeypatch):
+        # #3622: two threads that build the first instances of a class with
+        # class-level keys both get modules with these keys.
+        paused, release, second = (threading.Event() for _ in range(3))
+        unravel = tensordict.nn.common.unravel_key_list
+        calls = []
+
+        def slow_unravel(keys):
+            calls.append(keys)
+            if len(calls) == 1:
+                paused.set()
+                release.wait(10)
+            return unravel(keys)
+
+        class CountingLock:
+            # Tells the test when a second thread waits for the lock
+            def __init__(self):
+                self.lock, self.entries = threading.Lock(), 0
+
+            def __enter__(self):
+                self.entries += 1
+                if self.entries > 1:
+                    second.set()
+                self.lock.acquire()
+
+            def __exit__(self, *exc):
+                self.lock.release()
+
+        monkeypatch.setattr(tensordict.nn.common, "unravel_key_list", slow_unravel)
+        monkeypatch.setattr(
+            tensordict.nn.common, "_CLASS_KEYS_LOCK", CountingLock(), raising=False
+        )
+
+        class Mod(TensorDictModuleBase):
+            in_keys = ["a"]
+
+            def __init__(self):
+                super().__init__()
+                self.out_keys = ["b"]
+                try:
+                    self.seen = list(self.in_keys)
+                finally:
+                    second.set()
+
+            def forward(self, tensordict):
+                return tensordict
+
+        results = [None, None]
+
+        def build(i):
+            try:
+                results[i] = Mod().seen
+            except Exception as err:
+                results[i] = err
+
+        first = threading.Thread(target=build, args=(0,))
+        other = threading.Thread(target=build, args=(1,))
+        try:
+            first.start()
+            assert paused.wait(10)
+            other.start()
+            assert second.wait(10)
+            release.set()
+            first.join(10)
+            other.join(10)
+        finally:
+            release.set()
+            first.join(10)
+            other.join(10)
+        assert not first.is_alive() and not other.is_alive()
+        assert results == [["a"], ["a"]]
+        assert Mod().in_keys == ["a"]
+
     class MyMutableSequence(MutableSequence):
         def __init__(self, initial_data=None):
             self._data = [] if initial_data is None else list(initial_data)
@@ -549,56 +2552,14 @@ class TestTDModule:
         assert string.count("module=") == 1
         assert "module=<function" in string
 
-    def test_device_deprecation(self):
-        mod = TensorDictModule(nn.Linear(3, 4), in_keys=["a"], out_keys=["b"])
-        with pytest.warns(DeprecationWarning, match=r"removed in TensorDict 0\.17"):
-            assert mod.device == torch.device("cpu")
-
-    def test_is_functional_deprecation(self):
-        mod = TensorDictModule(nn.Linear(3, 4), in_keys=["a"], out_keys=["b"])
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^TensorDictModule\.is_functional is deprecated and will be "
-            r"removed in TensorDict 0\.17\.$",
-        ) as record:
-            assert mod.is_functional is False
-        assert record[0].filename == __file__
-
-        with pytest.warns(FutureWarning, match="integrated functorch"):
-            fmodule, _, _ = make_functional_functorch(nn.Linear(3, 4))
-        mod = TensorDictModule(fmodule, in_keys=["a"], out_keys=["b"])
-        with pytest.warns(DeprecationWarning, match="is_functional"):
-            assert mod.is_functional is True
-        seq = TensorDictSequential(mod)
-        with pytest.warns(DeprecationWarning, match="is_functional"):
-            assert seq.is_functional is False
-
-    @pytest.mark.parametrize(
-        "name", ["FunctionalModule", "FunctionalModuleWithBuffers"]
-    )
-    def test_functional_module_classes_deprecation(self, name):
-        with pytest.warns(
-            DeprecationWarning,
-            match=rf"^tensordict\.nn\.common\.{name} is deprecated and will be "
-            rf"removed in TensorDict 0\.17\. Use functorch\.{name} instead\.$",
-        ) as record:
-            cls = getattr(tensordict.nn.common, name)
-        assert record[0].filename == __file__
-        assert cls is getattr(functorch, name)
-
-    def test_dispatch_get_source_deprecation(self):
-        class Module(nn.Module):
-            in_keys = ["a"]
-
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^dispatch\.get_source\(\) is deprecated and will be removed "
-            r"in TensorDict 0\.17\.$",
-        ) as record:
-            assert dispatch().get_source(None, Module()) == ["a"]
-        assert record[0].filename == __file__
-        with pytest.warns(DeprecationWarning, match="get_source"):
-            assert dispatch(source=["b"]).get_source(None, Module()) == ["b"]
+    def test_device_is_that_of_the_wrapped_module(self):
+        # device is read from the wrapped module, as any missing attribute is
+        linear = nn.Linear(3, 4)
+        mod = TensorDictModule(linear, in_keys=["a"], out_keys=["b"])
+        with pytest.raises(AttributeError, match="'Linear' object has no attribute"):
+            mod.device
+        linear.device = "of the wrapped module"
+        assert mod.device == "of the wrapped module"
 
     def test_mutable_sequence(self):
         in_keys = self.MyMutableSequence(["a", "b", "c"])
@@ -1365,6 +3326,76 @@ class TestTDModule:
             assert _dispatch_td_nn_modules()
         assert _dispatch_td_nn_modules() == mode
 
+    def test_dispatch_thread_local_threads(self):
+        # Two threads in per-thread blocks of opposite modes each see their
+        # own mode, and leave the process-wide mode as it was.
+        base = _dispatch_td_nn_modules()
+        both_in = threading.Barrier(2, timeout=10)
+        first_out = threading.Barrier(2, timeout=10)
+        seen = {}
+
+        def worker(name, mode, exits_first):
+            with _set_dispatch_td_nn_modules_thread_local(mode):
+                both_in.wait()
+                seen[name, "inside"] = _dispatch_td_nn_modules()
+                if not exits_first:
+                    first_out.wait()
+                    seen[name, "other_out"] = _dispatch_td_nn_modules()
+            if exits_first:
+                first_out.wait()
+            seen[name, "after"] = _dispatch_td_nn_modules()
+
+        threads = [
+            threading.Thread(target=worker, args=("on", True, True)),
+            threading.Thread(target=worker, args=("off", False, False)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+            assert not thread.is_alive()
+        assert seen == {
+            ("on", "inside"): True,
+            ("on", "after"): base,
+            ("off", "inside"): False,
+            ("off", "other_out"): False,
+            ("off", "after"): base,
+        }
+        assert _dispatch_td_nn_modules() == base
+        assert (
+            type(_set_dispatch_td_nn_modules_thread_local(True).clone())
+            is _set_dispatch_td_nn_modules_thread_local
+        )
+
+    def test_dispatch_thread_local_other_thread(self):
+        # A per-thread block, and the process-wide blocks nested in it,
+        # do not change the mode that another thread reads.
+        base = _dispatch_td_nn_modules()
+        in_block, release = threading.Event(), threading.Event()
+        seen = {}
+
+        def other_thread():
+            with _set_dispatch_td_nn_modules_thread_local(not base):
+                with _set_dispatch_td_nn_modules(base):
+                    with _set_dispatch_td_nn_modules(not base):
+                        seen["nested"] = _dispatch_td_nn_modules()
+                        in_block.set()
+                        release.wait(10)
+                seen["inside"] = _dispatch_td_nn_modules()
+            seen["after"] = _dispatch_td_nn_modules()
+
+        thread = threading.Thread(target=other_thread)
+        thread.start()
+        try:
+            assert in_block.wait(10)
+            assert _dispatch_td_nn_modules() == base
+        finally:
+            release.set()
+            thread.join(10)
+        assert not thread.is_alive()
+        assert seen == {"nested": not base, "inside": not base, "after": base}
+        assert _dispatch_td_nn_modules() == base
+
     def test_dispatch_deactivate_function(self):
         @dispatch(source=["a"], dest=["b"])
         def func(tensordict):
@@ -1860,19 +3891,16 @@ class TestTDSequence:
             nested=TensorDict(a=torch.zeros(2), batch_size=[2]),
             batch_size=[2],
         )
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            output = model(input)
+        output = model(input)
         assert output is not input
         assert set(input.keys(True, True)) == {"x", ("nested", "a")}
+        assert set(output.keys(True, True)) == {("nested", "y"), "z"}
         assert (output["nested", "y"] == 1).all()
         assert (output["z"] == 2).all()
 
-    def test_tdseq_nested_out_keys_keep_outputs(self):
-        # #3360: the sequences write their nested out_keys into a tensordict
-        # that lacks the sub-tensordict with update(keys_to_update=...), which
-        # warns there since its result changes in TensorDict 0.17. They keep
-        # today's outputs, unlisted nested entries included, and warn with
-        # their own message instead, as these outputs change in 0.17 (#3367).
+    def test_tdseq_nested_out_keys_write_only_out_keys(self):
+        # #3367: the sequences write only their nested out_keys into a
+        # tensordict that lacks the sub-tensordict, without a warning
         def modules():
             return [
                 TensorDictModule(lambda x: x + 1, ["x"], [("nested", "y")]),
@@ -1900,13 +3928,10 @@ class TestTDSequence:
                     output = model(input)
                 else:
                     output = model(input, tensordict_out=tensordict_out)
-            # each of these outputs holds entries that are not out keys
-            future = [w for w in record if issubclass(w.category, FutureWarning)]
-            assert [str(w.message)[:24] for w in future] == ["A tensordict.nn module w"]
+            assert not record
             return set(output.keys(True, True))
 
-        everything = {"loc", ("nested", "a"), ("nested", "y")}
-        everything |= {("next", "h"), ("next", "z")}
+        everything = {"loc", ("nested", "y"), ("next", "h"), ("next", "z")}
         for inplace in (False, "empty"):
             assert run(TensorDictSequential(*modules(), inplace=inplace)) == everything
         has_next = TensorDict(next={"q": torch.zeros(2)}, batch_size=[2])
@@ -1915,27 +3940,16 @@ class TestTDSequence:
             ("next", "q"),
         }
         selected = TensorDictSequential(*modules(), selected_out_keys=[("next", "z")])
-        assert run(selected) == {"x", ("nested", "a"), ("next", "h"), ("next", "z")}
-        assert run(selected, TensorDict(batch_size=[2])) == {
-            ("next", "h"),
-            ("next", "z"),
-        }
+        assert run(selected) == {"x", ("nested", "a"), ("next", "z")}
+        assert run(selected, TensorDict(batch_size=[2])) == {("next", "z")}
         model = ProbabilisticTensorDictSequential(*modules(), sample(), inplace=False)
         assert run(model) == {*everything, ("next", "s")}
         model = ProbabilisticTensorDictSequential(
             *modules(), sample(), selected_out_keys=[("next", "s")]
         )
-        assert run(model) == {
-            "x",
-            ("nested", "a"),
-            ("next", "h"),
-            ("next", "s"),
-            ("next", "z"),
-        }
+        assert run(model) == {"x", ("nested", "a"), ("next", "s")}
 
-        # Lazy stacks whose members differ in holding "next": as on main, a
-        # member that holds it gets only the listed keys there, the other one
-        # all of it.
+        # Lazy stacks whose members differ in holding "next"
         def dump(tensordict):
             return [
                 {k: v.tolist() for k, v in member.items(True, True)}
@@ -1970,18 +3984,14 @@ class TestTDSequence:
             ),
             ({}, lazy_out, into_out),
             ({"inplace": False}, lazy_out, into_out),
-            (
-                {"inplace": "empty"},
-                None,
-                [{("next", "q"): 1.0, **everything}, everything],
-            ),
+            ({"inplace": "empty"}, None, [everything, everything]),
             ({"inplace": "empty"}, lazy_out, into_out),
             (
                 selected_keys,
                 None,
                 [
                     {"x": 0.0, ("next", "q"): 1.0, ("next", "z"): 8.0},
-                    {"x": 0.0, ("next", "h"): 2.0, ("next", "z"): 8.0},
+                    {"x": 0.0, ("next", "z"): 8.0},
                 ],
             ),
             (
@@ -1989,7 +3999,7 @@ class TestTDSequence:
                 lazy_out,
                 [
                     {("next", "q"): 5.0, ("next", "z"): 8.0},
-                    {("next", "h"): 2.0, ("next", "z"): 8.0},
+                    {("next", "z"): 8.0},
                 ],
             ),
         ]
@@ -2001,27 +4011,57 @@ class TestTDSequence:
                     output = model(lazy_input())
                 else:
                     output = model(lazy_input(), tensordict_out=tensordict_out())
-            # warns where a member gets ("next", "q") or ("next", "h"), which
-            # are not out keys, into a "next" it lacked
-            warns = kwargs == selected_keys or bool(kwargs and tensordict_out is None)
-            future = [w for w in record if issubclass(w.category, FutureWarning)]
-            assert len(future) == warns, kwargs
-            assert all("tensordict.nn module" in str(w.message) for w in future)
+            assert not record, kwargs
             assert dump(output) == expected, kwargs
         input = TensorDict(x=torch.zeros(2), next={"q": torch.ones(2)}, batch_size=[2])
-        with pytest.warns(FutureWarning, match="tensordict.nn module") as record:
-            output = TensorDictSequential(*modules())(input, tensordict_out=lazy_out())
-        assert len([w for w in record if issubclass(w.category, FutureWarning)]) == 1
-        assert dump(output) == [
-            {**everything, ("next", "q"): 5.0},
-            {**everything, ("next", "q"): 1.0},
-        ]
+        output = TensorDictSequential(*modules())(input, tensordict_out=lazy_out())
+        assert dump(output) == [{**everything, ("next", "q"): 5.0}, everything]
 
-    def test_tdseq_nested_out_keys_warn_before_narrowing(self):
+    @pytest.mark.parametrize("backend", ["h5", "zarr"])
+    def test_tdseq_nested_out_keys_of_file_input(self, tmp_path, backend):
+        # #3367: a file input, which cannot exclude or select entries, gets
+        # only the nested out keys written into an output that lacks them
+        pytest.importorskip("h5py" if backend == "h5" else "zarr")
+        modules = [
+            TensorDictModule(lambda x: x + 1, ["x"], [("nested", "y")]),
+            TensorDictModule(lambda y: y * 2, [("nested", "y")], [("nested", "z")]),
+        ]
+        calls = [
+            lambda input: TensorDictSequential(*modules, inplace=False)(input),
+            lambda input: TensorDictSequential(*modules)(
+                input, tensordict_out=TensorDict(batch_size=[2])
+            ),
+            lambda input: TensorDictSequential(
+                *modules, selected_out_keys=[("nested", "z")]
+            )(input, tensordict_out=TensorDict(batch_size=[2])),
+        ]
+        expected = [
+            {("nested", "y"): [1.0, 1.0], ("nested", "z"): [2.0, 2.0]},
+            {("nested", "y"): [1.0, 1.0], ("nested", "z"): [2.0, 2.0]},
+            {("nested", "z"): [2.0, 2.0]},
+        ]
+        for i, (call, values) in enumerate(zip(calls, expected)):
+            input = PersistentTensorDict.from_dict(
+                TensorDict(
+                    x=torch.zeros(2), nested={"a": torch.ones(2)}, batch_size=[2]
+                ),
+                filename=tmp_path / f"file{i}.{backend}",
+                backend=backend,
+            )
+            with warnings.catch_warnings(record=True) as record:
+                warnings.simplefilter("always")
+                output = call(input)
+            assert not record
+            assert {k: v.tolist() for k, v in output.items(True, True)} == values
+            # the narrowed sub-tensordict is read entry by entry, as from memory
+            assert type(output["nested"]) is TensorDict
+            assert (output == call(input.to_tensordict())).all()
+            input.close()
+
+    def test_tdseq_nested_out_keys_with_and_without_other_entries(self):
         # #3367: a sequence whose output lacks the sub-tensordict of a nested
-        # out key writes all of it, entries that are not out keys included.
-        # It warns where TensorDict 0.17 will write only the out_keys, keeps
-        # today's output, and stays silent where 0.17 writes the same output.
+        # out key writes only the out key, whatever else the sub-tensordict
+        # holds, and never warns.
         def modules():
             return [
                 TensorDictModule(lambda x: x + 1, ["x"], [("nested", "y")]),
@@ -2043,9 +4083,8 @@ class TestTDSequence:
             with warnings.catch_warnings(record=True) as record:
                 warnings.simplefilter("always")
                 output = model(input, **kwargs)
-            record = [w for w in record if "0.17" in str(w.message)]
-            assert all(w.filename == __file__ for w in record)
-            return set(output.keys(True, True)), len(record)
+            assert not record
+            return set(output.keys(True, True))
 
         def with_a():
             return TensorDict(
@@ -2058,48 +4097,76 @@ class TestTDSequence:
         outputs = {("nested", "y"), ("next", "h"), "loc", ("next", "z")}
         for inplace in (False, "empty"):
             model = TensorDictSequential(*modules(), inplace=inplace)
-            assert run(model, with_a()) == ({*outputs, ("nested", "a")}, 1)
-            assert run(model, plain()) == (outputs, 0)
+            assert run(model, with_a()) == outputs
+            assert run(model, plain()) == outputs
         model = TensorDictSequential(*modules())
         out = TensorDict(batch_size=[2])
-        assert run(model, with_a(), tensordict_out=out) == (
-            {*outputs, ("nested", "a")},
-            1,
-        )
+        assert run(model, with_a(), tensordict_out=out) == outputs
         # the output already holds the sub-tensordict: only the out key is written
         out = TensorDict(nested={"b": torch.zeros(2)}, batch_size=[2])
-        assert run(model, with_a(), tensordict_out=out) == (
-            {*outputs, ("nested", "b")},
-            0,
-        )
-        # the default writes in place: no update, no warning
-        assert run(model, with_a()) == ({*outputs, "x", ("nested", "a")}, 0)
+        assert run(model, with_a(), tensordict_out=out) == {*outputs, ("nested", "b")}
+        # the default writes in place
+        assert run(model, with_a()) == {*outputs, "x", ("nested", "a")}
 
         selected = TensorDictSequential(*modules(), selected_out_keys=[("next", "z")])
-        assert run(selected, plain()) == ({"x", ("next", "h"), ("next", "z")}, 1)
+        assert run(selected, plain()) == {"x", ("next", "z")}
         # the input already holds "next": only the out key is written
         input = TensorDict(x=torch.zeros(2), next={}, batch_size=[2])
-        assert run(selected, input) == ({"x", ("next", "z")}, 0)
+        assert run(selected, input) == {"x", ("next", "z")}
         selected = TensorDictSequential(*modules(), selected_out_keys=["loc"])
-        assert run(selected, plain()) == ({"x", "loc"}, 0)
+        assert run(selected, plain()) == {"x", "loc"}
         selected = TensorDictSequential(
             *modules(), selected_out_keys=[("next", "h"), ("next", "z")]
         )
-        assert run(selected, plain()) == ({"x", ("next", "h"), ("next", "z")}, 0)
+        assert run(selected, plain()) == {"x", ("next", "h"), ("next", "z")}
 
         model = ProbabilisticTensorDictSequential(*modules(), sample(), inplace=False)
-        assert run(model, with_a()) == (
-            {*outputs, ("nested", "a"), ("next", "s")},
-            1,
-        )
-        assert run(model, plain()) == ({*outputs, ("next", "s")}, 0)
+        assert run(model, with_a()) == {*outputs, ("next", "s")}
+        assert run(model, plain()) == {*outputs, ("next", "s")}
         model = ProbabilisticTensorDictSequential(
             *modules(), sample(), selected_out_keys=[("next", "s")]
         )
-        assert run(model, plain()) == (
-            {"x", ("next", "h"), ("next", "s"), ("next", "z")},
-            1,
-        )
+        assert run(model, plain()) == {"x", ("next", "s")}
+
+    @pytest.mark.parametrize("inplace", [False, "empty"])
+    def test_tdseq_out_key_of_sub_tensordict_and_under_it(self, inplace):
+        # #3367: out keys that name a sub-tensordict and a key under it write
+        # what select() keeps: the deeper key, also where the output lacks
+        # the sub-tensordict, as an output that already holds it gets
+        def modules(first_key):
+            return [
+                TensorDictModule(
+                    lambda x: TensorDict(a=x, b=TensorDict(c=x, d=x)),
+                    in_keys=["x"],
+                    out_keys=[first_key],
+                ),
+                TensorDictModule(
+                    lambda c: c + 1,
+                    in_keys=[(*first_key, "b", "c")],
+                    out_keys=[(*first_key, "b", "e")],
+                ),
+            ]
+
+        td = TensorDict(x=torch.zeros(2), n={"other": torch.zeros(2)})
+        for first_key in (("m",), ("n", "m")):
+            seq = TensorDictSequential(*modules(first_key), inplace=inplace)
+            full = TensorDictSequential(*modules(first_key))(td.clone())
+            selected = set(full.select(*seq.out_keys).keys(True, True))
+            assert selected == {(*first_key, "b", "e")}
+            assert set(seq(td).keys(True, True)) == selected
+            out = TensorDict({(*first_key, "b"): {}})
+            out = TensorDictSequential(*modules(first_key))(td, tensordict_out=out)
+            assert set(out.keys(True, True)) == selected
+            seq = TensorDictSequential(
+                *modules(first_key), selected_out_keys=[(*first_key, "b", "e")]
+            )
+            out = seq(td, tensordict_out=TensorDict())
+            assert set(out.keys(True)) == {
+                "".join(first_key[:1]),
+                *(first_key[:i] for i in range(2, len(first_key) + 1)),
+                (*first_key, "b"),
+                (*first_key, "b", "e"),
+            }
 
     @pytest.mark.parametrize("stack_dim", [0, 1])
     @pytest.mark.parametrize("module_inplace", [True, False, "empty"])
@@ -2689,26 +4756,6 @@ class TestTDSequence:
         assert "key2" in out
         assert "key3" in out
         assert "foo1" not in out
-
-    def test_prob_seq_det_part_deprecation(self):
-        seq = ProbabilisticTensorDictSequential(
-            TensorDictModule(lambda x: x + 1, in_keys=["x"], out_keys=["loc"]),
-            ProbabilisticTensorDictModule(
-                in_keys=["loc"], out_keys=["sample"], distribution_class=Delta
-            ),
-        )
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^ProbabilisticTensorDictSequential\.det_part is deprecated and "
-            r"will be removed in TensorDict 0\.17\. Use "
-            r"ProbabilisticTensorDictSequential\.get_dist_params\(\) instead\.$",
-        ) as record:
-            det_part = seq.det_part
-        assert record[0].filename == __file__
-        assert det_part is seq._det_part
-        assert isinstance(det_part, TensorDictSequential)
-        params = seq.get_dist_params(TensorDict(x=torch.zeros(3)))
-        assert (params["loc"] == 1).all()
 
     def test_prob_seq_get_dist_params_return_hint(self):
         # get_dist_params returns the tensordict, not a (distribution, td) tuple
@@ -4129,6 +6176,48 @@ class TestSkipExisting:
         assert calls == [True, False]
         assert skip_existing() is False
 
+    @pytest.mark.usefixtures("_isolated_modes")
+    def test_leaked_block_written_back_no_warning_threads(self):
+        # A forward that leaves a block open, whose mode the module call
+        # restores: other threads read the restored mode, as they will in
+        # TensorDict 0.18, so they get no warning.
+        leaked = []
+
+        def leak(x):
+            leaked.append(set_skip_existing(True))
+            leaked[-1].__enter__()
+            return x + 1
+
+        leaky = TensorDictModule(leak, in_keys=["in"], out_keys=["out"])
+        try:
+            leaky(TensorDict({"in": torch.zeros(())}, []))
+            assert TestInteractionType._read_in_thread(skip_existing) == (False, 0)
+            # Another thread's default block that keeps the restored mode
+            # does not make this thread's read warn either
+            entered, release = threading.Event(), threading.Event()
+
+            def hold():
+                with set_skip_existing(False):
+                    entered.set()
+                    release.wait(10)
+
+            thread = threading.Thread(target=hold)
+            thread.start()
+            try:
+                assert entered.wait(10)
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    assert skip_existing() is False
+                assert caught == []
+            finally:
+                release.set()
+                thread.join(10)
+            assert not thread.is_alive()
+        finally:
+            for block in reversed(leaked):
+                block.__exit__(None, None, None)
+        assert skip_existing() is False
+
 
 @pytest.mark.parametrize("out_d_key", [("d", "e"), ["d"], ["d", "e"]])
 @pytest.mark.parametrize("unpack", [True, False])
@@ -4627,27 +6716,21 @@ class _TanhNormalJointNoRsample(_TanhNormalJoint):
 
 
 class TestProbabilisticTensorDictModule:
-    def test_cache_dist_deprecation(self):
+    def test_cache_dist_true_raises(self):
         with warnings.catch_warnings():
             warnings.simplefilter("error", DeprecationWarning)
             ProbabilisticTensorDictModule(
                 in_keys=["loc"], out_keys=["sample"], cache_dist=False
             )
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^ProbabilisticTensorDictModule\(cache_dist=True\) is deprecated "
-            r"and will be removed in TensorDict 0\.17\.$",
-        ) as record:
-            module = ProbabilisticTensorDictModule(
+        with pytest.raises(ValueError, match="cache_dist=True has no effect"):
+            ProbabilisticTensorDictModule(
                 in_keys=["loc"], out_keys=["sample"], cache_dist=True
             )
-        assert record[0].filename == __file__
-        assert module.cache_dist is hasattr(Delta, "update")
 
     def test_cache_dist_false_forwarded(self):
-        # Only cache_dist=True goes in TensorDict 0.17. A wrapper that passes
-        # the default on explicitly, as TorchRL's SafeProbabilisticModule does,
-        # must keep working without a warning.
+        # Only cache_dist=True raises. A wrapper that passes the default on
+        # explicitly, as TorchRL's SafeProbabilisticModule does, must keep
+        # working without a warning.
         class Wrapper(ProbabilisticTensorDictModule):
             def __init__(self, in_keys, out_keys, cache_dist: bool = False):
                 super().__init__(
@@ -4666,60 +6749,22 @@ class TestProbabilisticTensorDictModule:
             in_keys=["param"], out_keys=["sample"], distribution_class="Delta"
         )
         assert module.distribution_class is Delta
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^tensordict\.nn\.distributions\.distributions_maps is "
-            r"deprecated and will be removed in TensorDict 0\.17\.$",
-        ) as record:
-            distributions_maps = tensordict.nn.distributions.distributions_maps
-        assert record[0].filename == __file__
-        assert distributions_maps is tensordict.nn.distributions._distributions_maps
-        assert distributions_maps == {
+        assert tensordict.nn.distributions._distributions_maps == {
             "normalparamextractor": NormalParamExtractor,
             "addstateindependentnormalscale": AddStateIndependentNormalScale,
             "delta": Delta,
             "onehotcategorical": OneHotCategorical,
         }
-        assert "distributions_maps" not in tensordict.nn.distributions.__all__
 
-    def test_deterministic_register_deprecation(self):
+    def test_deterministic_register(self):
         probabilistic = tensordict.nn.probabilistic
         for name in ("dist_name", "dist_cls", "dist_has_enum_support"):
             assert not hasattr(probabilistic, name)
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^tensordict\.nn\.probabilistic\.DETERMINISTIC_REGISTER is "
-            r"deprecated and will be removed in TensorDict 0\.17\. Use a "
-            r"deterministic_sample attribute on the distribution instead\.$",
-        ) as record:
-            register = probabilistic.DETERMINISTIC_REGISTER
-        assert record[0].filename == __file__
-        assert register is probabilistic._DETERMINISTIC_REGISTER
+        register = probabilistic._DETERMINISTIC_REGISTER
         assert register[Normal] is InteractionType.MEAN
         assert register[Categorical] is InteractionType.MODE
         assert register[distributions.LogisticNormal] is InteractionType.DETERMINISTIC
         assert register[Delta] is InteractionType.DETERMINISTIC
-
-    @pytest.mark.parametrize(
-        "name",
-        [
-            "CONST_SQRT_2",
-            "CONST_INV_SQRT_2PI",
-            "CONST_INV_SQRT_2",
-            "CONST_LOG_INV_SQRT_2PI",
-            "CONST_LOG_SQRT_2PI_E",
-        ],
-    )
-    def test_truncated_normal_constants_deprecation(self, name):
-        truncated_normal = tensordict.nn.distributions.truncated_normal
-        with pytest.warns(
-            DeprecationWarning,
-            match=rf"^tensordict\.nn\.distributions\.truncated_normal\.{name} is "
-            rf"deprecated and will be removed in TensorDict 0\.17\.$",
-        ) as record:
-            value = getattr(truncated_normal, name)
-        assert record[0].filename == __file__
-        assert value == getattr(truncated_normal, f"_{name}")
 
     def test_truncated_normal_support(self):
         a, b = torch.tensor([8.0]), torch.tensor([12.0])
@@ -5629,8 +7674,8 @@ class TestProbabilisticTensorDictModule:
         s2 = seq2(td.copy())["sample"].clone()
         assert torch.equal(s1, s2)
 
-    def test_default_out_key_warns(self):
-        # Without out_keys, the sample is written at "_"; from 0.17 it is not (#2971)
+    def test_default_out_key_is_not_written(self):
+        # Without out_keys, the sample is not written at "_" (#2971)
         td = TensorDict(loc=torch.zeros(3), scale=torch.ones(3))
         with warnings.catch_warnings(record=True) as record:
             warnings.simplefilter("always")
@@ -5642,19 +7687,9 @@ class TestProbabilisticTensorDictModule:
                 in_keys=["loc", "scale"], out_keys=["_"], distribution_class=Normal
             )
             assert "_" in explicit(td.clone()).keys()
-        assert not [w for w in record if issubclass(w.category, FutureWarning)]
-        assert module.out_keys == ["_"]
-        with pytest.warns(
-            FutureWarning,
-            match=r'Starting with TensorDict 0\.17, the default will change to not writing the sample at "_"',
-        ) as record:
-            out = module(td.clone())
-        assert record[0].filename == __file__
-        assert "_" in out.keys()
-        # The module warns once
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", FutureWarning)
-            assert "_" in module(td.clone()).keys()
+            assert module.out_keys == ["_"]
+            assert set(module(td.clone()).keys()) == {"loc", "scale"}
+        assert not record
 
 
 class TestEnsembleModule:
@@ -5703,6 +7738,47 @@ class TestEnsembleModule:
         )
         outs = out["dork"].unbind(0)
         assert not torch.allclose(outs[0], outs[1]), "Outputs should be different"
+
+    @pytest.mark.parametrize("expand_input", [True, False])
+    def test_pickle(self, expand_input):
+        # Pickling an ensemble raised. The loaded one runs its own module: eval()
+        # on it turns off its dropout, which raises under vmap in training mode.
+        module = TensorDictModule(
+            nn.Sequential(nn.Linear(4, 3), nn.Dropout(0.5)),
+            in_keys=["a"],
+            out_keys=["b"],
+        )
+        ensemble = EnsembleModule(module, num_copies=2, expand_input=expand_input)
+        loaded = pickle.loads(pickle.dumps(ensemble)).eval()
+        assert ensemble.training
+        batch_size = [5] if expand_input else [2, 5]
+        td = TensorDict(a=torch.randn(*batch_size, 4), batch_size=batch_size)
+        out = loaded(td.copy())
+        torch.testing.assert_close(out["b"], ensemble.eval()(td.copy())["b"])
+
+    def test_deepcopy_module_that_keeps_a_function(self):
+        # The lambda still calls the layer of the original after a deep copy. The
+        # copy of the ensemble must use its own parameters all the same.
+        class Net(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = nn.Linear(4, 3)
+                self.function = lambda x: self.linear(x)
+
+            def forward(self, x):
+                return self.function(x)
+
+        ensemble = EnsembleModule(
+            TensorDictModule(Net(), in_keys=["a"], out_keys=["b"]), num_copies=2
+        )
+        copied = copy.deepcopy(ensemble)
+        td = TensorDict(a=torch.randn(5, 4), batch_size=[5])
+        torch.testing.assert_close(copied(td.copy())["b"], ensemble(td.copy())["b"])
+        with torch.no_grad():
+            for param in copied.params_td.parameters():
+                param.zero_()
+        assert (copied(td.copy())["b"] == 0).all()
+        assert (ensemble(td.copy())["b"] != 0).any()
 
     @pytest.mark.skipif(PYTORCH_TEST_FBCODE, reason="vmap now working in fbcode")
     @pytest.mark.parametrize(
@@ -5778,6 +7854,274 @@ class TestEnsembleModule:
         assert out["y"].shape == (3, 5, 4)
         out["y"].sum().backward()
         assert weight.grad is not None
+
+    @pytest.mark.skipif(PYTORCH_TEST_FBCODE, reason="vmap now working in fbcode")
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_float_buffer(self, nested):
+        # #4013: a float buffer of the module became a parameter of the ensemble,
+        # so an optimizer changed it.
+        class Rescale(nn.Module):
+            def __init__(self):
+                super().__init__()
+                weight, scale = nn.Parameter(torch.ones(2)), torch.full((2,), 10.0)
+                if nested:
+                    self.state = TensorDictParams(
+                        TensorDict(weight=weight, scale=nn.Buffer(scale))
+                    )
+                else:
+                    self.weight = weight
+                    self.register_buffer("scale", scale)
+
+            def forward(self, x):
+                if nested:
+                    return x * self.state["weight"] / self.state["scale"]
+                return x * self.weight / self.scale
+
+        module = TensorDictModule(Rescale(), in_keys=["x"], out_keys=["y"])
+        ens = EnsembleModule(module, num_copies=2)
+        params = ens.params_td
+        prefix = "module.state." if nested else "module."
+        assert [name for name, _ in params.named_parameters()] == [prefix + "weight"]
+        assert [name for name, _ in params.named_buffers()] == [prefix + "scale"]
+        assert not any("scale" in name for name, _ in ens.named_parameters())
+        assert f"params_td.{prefix}scale" in ens.state_dict()
+
+        optim = torch.optim.SGD(ens.parameters(), lr=1.0)
+        ens(TensorDict(x=torch.ones(5, 2), batch_size=[5]))["y"].sum().backward()
+        optim.step()
+        assert (params.get_buffer(prefix + "scale") == 10).all()
+        assert (params.get_parameter(prefix + "weight") != 1).all()
+
+        # The buffer stays one through a pickle and a cast
+        for other in (pickle.loads(pickle.dumps(params)), params.to(torch.double)):
+            assert [name for name, _ in other.named_buffers()] == [prefix + "scale"]
+
+    @pytest.mark.parametrize("requires_grad", [False, True])
+    @pytest.mark.parametrize("swap", ["to_module", "functional_call"])
+    def test_plain_tensor_parameters(self, swap, requires_grad):
+        # #4013: a tensor that the module registers as a parameter is one in the
+        # ensemble, also if it is a plain tensor, or tied to a buffer.
+        class Net(nn.Linear):
+            def __init__(self):
+                super().__init__(2, 2)
+                self.register_buffer("scale", torch.ones(2))
+                self.register_buffer("scale_too", self.scale)
+                self.register_buffer("row", self.weight[0])
+                self.register_buffer("tied", self.bias)
+
+            def forward(self):
+                module = TensorDictModule(self, in_keys=["x"], out_keys=["y"])
+                return EnsembleModule(module, num_copies=2).params_td
+
+        net = Net()
+        if swap == "to_module":
+            values = TensorDict.from_module(net).data.clone()
+            values.requires_grad_(requires_grad)
+            with values.to_module(net):
+                params = net()
+        else:
+            values = {
+                name: param.detach().clone().requires_grad_(requires_grad)
+                for name, param in net.named_parameters()
+            }
+            params = torch.func.functional_call(net, values)
+        names = {name for name, _ in params.named_parameters()}
+        assert {"module.weight", "module.bias"} <= names
+        names = {name for name, _ in params.named_buffers()}
+        assert {"module.scale", "module.scale_too", "module.row"} <= names
+
+    def test_float_buffer_load_parameter(self):
+        # #4013: a state dict of an ensemble whose buffers were parameters loads
+        module = TensorDictModule(nn.BatchNorm1d(2), in_keys=["x"], out_keys=["y"])
+        ens = EnsembleModule(module, num_copies=2)
+        state_dict = {
+            key: nn.Parameter(torch.full_like(value, 3.0))
+            if value.is_floating_point()
+            else value
+            for key, value in ens.state_dict().items()
+        }
+        ens.load_state_dict(state_dict, strict=True)
+        assert (ens.params_td["module", "running_mean"] == 3).all()
+        names = [name for name, _ in ens.params_td.named_parameters()]
+        assert names == ["module.weight", "module.bias"]
+
+    @pytest.mark.skipif(PYTORCH_TEST_FBCODE, reason="vmap now working in fbcode")
+    @pytest.mark.parametrize("expand_input", [True, False])
+    def test_batch_norm(self, expand_input):
+        # #4013: the running statistics required gradients, so the call raised
+        module = TensorDictModule(nn.BatchNorm1d(2), in_keys=["x"], out_keys=["y"])
+        ens = EnsembleModule(module, num_copies=3, expand_input=expand_input)
+        norms = [nn.BatchNorm1d(2) for _ in range(3)]
+        x = torch.randn(4, 2) if expand_input else torch.randn(3, 4, 2)
+        data = TensorDict(x=x, batch_size=x.shape[:-1])
+        xs = [x] * 3 if expand_input else x
+        # train() updates the statistics of each copy, and eval() reads them
+        for training in (True, False):
+            ens.train(training)
+            expected = torch.stack([m.train(training)(x) for m, x in zip(norms, xs)])
+            torch.testing.assert_close(ens(data.copy())["y"], expected)
+            stats = torch.stack([m.running_mean for m in norms])
+            torch.testing.assert_close(ens.params_td["module", "running_mean"], stats)
+        assert (module.module.running_mean == 0).all()
+
+    @pytest.mark.skipif(PYTORCH_TEST_FBCODE, reason="vmap now working in fbcode")
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.cfloat])
+    def test_trains_other_dtypes(self, dtype):
+        # #4140: a bfloat16 or complex parameter became a buffer of the ensemble,
+        # so an optimizer did not train it
+        torch.manual_seed(0)
+        net = nn.Sequential(nn.Linear(2, 3, dtype=dtype), nn.Linear(3, 1, dtype=dtype))
+        net[0].register_buffer("scale", torch.ones(3, dtype=dtype))
+        module = TensorDictModule(net, in_keys=["x"], out_keys=["y"])
+        ens = EnsembleModule(module, num_copies=2)
+        params = ens.params_td
+        for method in ("named_parameters", "named_buffers"):
+            names = [name for name, _ in getattr(params, method)()]
+            assert names == [name for name, _ in getattr(module, method)()]
+        before = params.data.clone()
+        optim = torch.optim.SGD(ens.parameters(), lr=1.0)
+        data = TensorDict(x=torch.ones(5, 2, dtype=dtype), batch_size=[5])
+        ens(data)["y"].abs().sum().backward()
+        optim.step()
+        for name, param in params.named_parameters():
+            key = tuple(name.split("."))
+            assert param.dtype == dtype
+            assert (param != before[key]).any(), name
+
+        # The parameters stay parameters through a pickle and a deep copy
+        for other in (pickle.loads(pickle.dumps(params)), copy.deepcopy(params)):
+            assert all(param.requires_grad for param in other.parameters())
+            assert len(list(other.parameters())) == 4
+
+    def test_other_dtypes_load_buffers(self):
+        # #4140: a state dict of an ensemble whose parameters were buffers loads
+        net = nn.Linear(2, 3, dtype=torch.bfloat16)
+        ens = EnsembleModule(TensorDictModule(net, ["x"], ["y"]), num_copies=2)
+        state_dict = {
+            key: nn.Buffer(torch.full_like(value, 3.0))
+            for key, value in ens.state_dict().items()
+        }
+        assert list(state_dict) == [
+            f"{prefix}.module.{name}"
+            for prefix in ("module", "params_td")
+            for name in ("weight", "bias")
+        ]
+        ens.load_state_dict(state_dict, strict=True)
+        for param in ens.params_td.parameters():
+            assert param.requires_grad
+            assert (param == 3).all()
+        assert not list(ens.params_td.buffers())
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.int8])
+    def test_other_dtypes_frozen(self, dtype):
+        # #4140: a frozen parameter of these dtypes is not trained
+        net = nn.Linear(2, 3)
+        frozen = nn.Parameter(torch.ones(3, dtype=dtype), requires_grad=False)
+        net.register_parameter("frozen", frozen)
+        ens = EnsembleModule(TensorDictModule(net, ["x"], ["y"]), num_copies=2)
+        stacked = ens.params_td["module", "frozen"]
+        assert not stacked.requires_grad
+        assert stacked.dtype == dtype
+        assert (stacked == 1).all()
+        trained = [p for p in ens.params_td.parameters() if p.requires_grad]
+        assert len(trained) == 2
+
+    @pytest.mark.skipif(PYTORCH_TEST_FBCODE, reason="vmap now working in fbcode")
+    @pytest.mark.parametrize(
+        "change", ["freeze", "buffer", "integer", "delete", "lock", "memmap"]
+    )
+    def test_other_dtypes_reset_of_subclass(self, change):
+        # #4140: what the reset of a subclass does to the bfloat16 parameters of a
+        # layer holds, while the ones of the other layer train
+        class Ensemble(EnsembleModule):
+            def reset_parameters_recursive(self, parameters=None):
+                result = super().reset_parameters_recursive(parameters)
+                if parameters.ndim == 0:
+                    return result
+                key = ("module", "0", "bias")
+                bias = parameters[key]
+                if change == "freeze":
+                    parameters[key] = nn.Parameter(bias, requires_grad=False)
+                elif change == "buffer":
+                    parameters[key] = nn.Buffer(bias)
+                elif change == "integer":
+                    parameters[key] = torch.ones_like(bias, dtype=torch.int8)
+                elif change == "delete":
+                    del parameters[key]
+                elif change == "lock":
+                    parameters.lock_()
+                else:
+                    parameters[key] = MemoryMappedTensor.from_tensor(bias.detach())
+                return result
+
+        dtype = torch.bfloat16
+        net = nn.Sequential(nn.Linear(2, 3, dtype=dtype), nn.Linear(3, 1, dtype=dtype))
+        params = Ensemble(TensorDictModule(net, ["x"], ["y"]), num_copies=2).params_td
+        trained = {name for name, p in params.named_parameters() if p.requires_grad}
+        expected = {"module.0.weight", "module.1.weight", "module.1.bias"}
+        if change in ("lock", "memmap"):
+            expected.add("module.0.bias")
+        assert trained == expected
+        assert (("module", "0", "bias") in params.keys(True)) == (change != "delete")
+
+    @pytest.mark.parametrize("dtype", [torch.float, torch.bfloat16])
+    def test_module_overrides_parameters(self, dtype):
+        # #4140: parameters() of the module can return groups for an optimizer
+        class Module(TensorDictModule):
+            def parameters(self, recurse=True):
+                return [{"params": list(super().parameters(recurse)), "lr": 0.1}]
+
+        module = Module(nn.Linear(2, 3, dtype=dtype), ["x"], ["y"])
+        params = EnsembleModule(module, num_copies=2).params_td
+        names = [name for name, _ in params.named_parameters()]
+        assert names == ["module.weight", "module.bias"]
+
+    @pytest.mark.parametrize("dtype", [torch.float, torch.bfloat16])
+    def test_module_overrides_named_modules(self, dtype):
+        # #4140: an override without the argument remove_duplicate of nn.Module
+        class Module(TensorDictModule):
+            def named_modules(self, memo=None, prefix=""):
+                return super().named_modules(memo, prefix)
+
+            def named_buffers(self, prefix="", recurse=True):
+                return iter(())
+
+        module = Module(nn.Linear(2, 3, dtype=dtype), ["x"], ["y"])
+        params = EnsembleModule(module, num_copies=2).params_td
+        names = [name for name, _ in params.named_parameters()]
+        assert names == ["module.weight", "module.bias"]
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.cfloat])
+    def test_other_dtypes_parameter_as_buffer(self, dtype):
+        # #4140: a parameter that the module registers as a buffer stays a buffer
+        net = nn.Linear(2, 3, dtype=dtype)
+        net.register_buffer("scale", nn.Parameter(torch.ones(3, dtype=dtype)))
+        module = TensorDictModule(net, ["x"], ["y"])
+        params = EnsembleModule(module, num_copies=2).params_td
+        assert [name for name, _ in params.named_buffers()] == ["module.scale"]
+        names = [name for name, _ in params.named_parameters()]
+        assert names == ["module.weight", "module.bias"]
+
+    def test_other_dtypes_get_post_hook(self):
+        # #4140: a hook that returns plain tensors does not hide the parameters
+        net = nn.Module()
+        net.params = TensorDictParams(
+            TensorDict(a=nn.Parameter(torch.ones(3, dtype=torch.bfloat16)))
+        )
+        net.params.register_get_post_hook(lambda td, value: value.data)
+        module = TensorDictModule(net, ["x"], ["y"])
+        params = EnsembleModule(module, num_copies=2).params_td
+        names = [name for name, _ in params.named_parameters()]
+        assert names == ["module.params.a"]
+
+    def test_same_parameters_and_buffers_as_module(self):
+        # #4013: also in the same order, which the state of an optimizer relies on
+        net = nn.Sequential(nn.Linear(2, 3), nn.BatchNorm1d(3), nn.Linear(3, 1))
+        module = TensorDictModule(net, in_keys=["x"], out_keys=["y"])
+        params = EnsembleModule(module, num_copies=2).params_td
+        for method in ("named_parameters", "named_buffers"):
+            names = [name for name, _ in getattr(params, method)()]
+            assert names == [name for name, _ in getattr(module, method)()]
 
     def test_reset_parameters_recursive_warning(self):
         """Ensure we warn about child modules other than self.module, but not about params_td"""
@@ -6109,20 +8453,6 @@ class TestTensorDictParams:
         )
         assert type(out) is TensorDict
         assert (tmp_path / "b.tdz").is_file()
-
-    @pytest.mark.parametrize(
-        "name", ["TDPARAM_HANDLED_FUNCTIONS", "implements_for_tdparam"]
-    )
-    def test_deprecated_module_attributes(self, name):
-        with pytest.warns(
-            DeprecationWarning,
-            match=rf"^tensordict\.nn\.params\.{name} is deprecated and will be "
-            rf"removed in TensorDict 0\.17\.$",
-        ) as record:
-            value = getattr(tensordict.nn.params, name)
-        assert record[0].filename == __file__
-        assert value is getattr(tensordict.nn.params, f"_{name}")
-        assert torch.empty_like in tensordict.nn.params._TDPARAM_HANDLED_FUNCTIONS
 
     @pytest.mark.parametrize("filter_empty", [False, True])
     @pytest.mark.parametrize("lock", [False, True])
@@ -6750,6 +9080,152 @@ class TestTensorDictParams:
         assert result.missing_keys == result.unexpected_keys == []
         assert (params["a.b"] == 1).all() and (params["c"] == 1).all()
         assert params["s"] == "text"
+
+    @pytest.mark.parametrize("locked", [False, True])
+    def test_load_state_dict_non_tensor_and_nested(self, locked):
+        # #3534: a string at the root next to a nested tensordict raised an
+        # AttributeError, and #3540: the strings kept their old values.
+        td = TensorDict(x=torch.zeros(3), sub=TensorDict(y=torch.zeros(3)), s="old")
+        td["sub"].set_non_tensor("t", "old")
+        params = TensorDictParams(td)
+        if locked:
+            params.lock_()
+        leaves = list(params.values(True, True))
+        src = TensorDict(x=torch.ones(3), sub=TensorDict(y=torch.ones(3), t="new"))
+        src.set_non_tensor("s", "new")
+        assert params.load_state_dict(src.state_dict()) is params
+        assert params["s"] == "new" and params["sub", "t"] == "new"
+        assert (params["x"] == 1).all() and (params["sub", "y"] == 1).all()
+        assert all(a is b for a, b in zip(leaves, params.values(True, True)))
+        assert params.is_locked is locked
+
+    def test_load_state_dict_non_tensor_raises_first(self):
+        # #3534: a value of another shape raises before anything is written.
+        td = TensorDict(x=torch.zeros(3), sub=TensorDict(y=torch.zeros(3)), s="old")
+        params = TensorDictParams(td)
+        src = TensorDict(x=torch.ones(3), sub=TensorDict(y=torch.ones(4)), s="new")
+        with pytest.raises(RuntimeError, match="Failed to update 'y'"):
+            params.load_state_dict(src.state_dict())
+        assert params["s"] == "old" and (params["x"] == 0).all()
+
+    @pytest.mark.parametrize("locked", [False, True])
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_load_state_dict_non_tensor_other_keys(self, locked, strict):
+        # #3534: a state dict whose keys are not those of the parameters
+        # loads the tensors and keeps the strings, as before.
+        td = TensorDict(
+            w=torch.zeros(2), sub=TensorDict(v=torch.zeros(1), u="old", t="old")
+        )
+        params = TensorDictParams(td)
+        if locked:
+            params.lock_()
+        src = TensorDict(w=torch.ones(2), sub=TensorDict(v=torch.ones(1), u="new"))
+        src["sub"].set_non_tensor("zz", "new")
+        params.load_state_dict(src.state_dict(), strict=strict)
+        assert (params["w"] == 1).all() and (params["sub", "v"] == 1).all()
+        assert params["sub", "u"] == "old" and params["sub", "t"] == "old"
+        assert "zz" not in params["sub"].keys()
+
+    def test_load_state_dict_non_tensor_nested_file(self, tmp_path):
+        # #3534: parameters that hold an h5 file take the path that cannot
+        # write it, so they write nothing at all rather than part of the
+        # state dict.
+        pytest.importorskip("h5py")
+        inner = PersistentTensorDict.from_dict(
+            TensorDict(v=torch.zeros(1)), tmp_path / "inner.h5"
+        )
+        params = TensorDictParams(
+            TensorDict(w=torch.zeros(2), h=inner, s="old"), no_convert=True
+        )
+        src = TensorDict(w=torch.ones(2), h=TensorDict(v=torch.ones(1)), s="new")
+        try:
+            params.load_state_dict(src.state_dict())
+        except AttributeError:
+            pass
+        assert (params["w"] == 1).all() == (inner["v"] == 1).all()
+
+    @staticmethod
+    def _file_layout(layout, file):
+        if layout == "root":
+            return file
+        if layout == "nested":
+            return TensorDict(w=torch.zeros(2), sub=file)
+        if layout == "deep":
+            return TensorDict(w=torch.zeros(2), a=TensorDict(b=TensorDict(sub=file)))
+        return TensorDict(w=torch.zeros(2), sub=TensorDictParams(file))
+
+    @pytest.mark.parametrize("keys", ["same", "missing", "extra"])
+    @pytest.mark.parametrize("layout", ["root", "nested", "deep", "params"])
+    @pytest.mark.parametrize("backend", ["h5", "zarr"])
+    def test_load_state_dict_writes_file(self, tmp_path, backend, layout, keys):
+        # #4234: parameters that hold an h5 or zarr file loaded into copies of
+        # it, and the file kept its values. The load gives what it gives in
+        # memory.
+        pytest.importorskip("h5py" if backend == "h5" else "zarr")
+        filename = tmp_path / f"file.{backend}"
+        content = TensorDict(v=torch.zeros(1), x=TensorDict(y=torch.zeros(3)))
+        file = PersistentTensorDict.from_dict(
+            content, filename=filename, backend=backend
+        )
+        params = TensorDictParams(self._file_layout(layout, file))
+        dense = TensorDictParams(self._file_layout(layout, content.clone()))
+        src = dense.data.apply(lambda x: x + 1)
+        strict = keys == "same"
+        if keys == "missing":
+            src = src.exclude(
+                ("x", "y"), ("sub", "x", "y"), ("a", "b", "sub", "x", "y")
+            )
+        state_dict = src.state_dict()
+        if keys == "extra":
+            # Keys that the file lacks are ignored, as in memory.
+            prefix = {"root": (), "deep": ("a", "b", "sub")}.get(layout, ("sub",))
+            src[prefix + ("extra",)] = torch.ones(1)
+            src[prefix + ("x", "extra")] = torch.ones(1)
+            state_dict = dict(src.flatten_keys(".").items())
+        assert params.load_state_dict(state_dict, strict=strict) is params
+        dense.load_state_dict(state_dict, strict=strict)
+        assert (params.data == dense.data).all()
+        file.close()
+        reopened = PersistentTensorDict(filename=filename, backend=backend)
+        expected = dense.data
+        if layout != "root":
+            expected = expected.get(("a", "b", "sub") if layout == "deep" else "sub")
+        assert (reopened == expected).all()
+        reopened.close()
+
+    @pytest.mark.parametrize("layout", ["root", "nested"])
+    def test_load_state_dict_read_only_file(self, tmp_path, layout):
+        # #4234: a file opened read-only keeps its values, and the load
+        # returns and warns nothing, as before.
+        pytest.importorskip("h5py")
+        filename = tmp_path / "file.h5"
+        PersistentTensorDict.from_dict(
+            TensorDict(v=torch.zeros(1)), filename=filename
+        ).close()
+        file = PersistentTensorDict(filename=filename, mode="r")
+        params = TensorDictParams(self._file_layout(layout, file))
+        src = params.data.apply(lambda x: x + 1)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert params.load_state_dict(src.state_dict()) is params
+        assert file["v"].tolist() == [0.0]
+        file.close()
+
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_load_state_dict_non_tensor_dotted_key(self, strict):
+        # #3534: a key with a "." looks like a nested key in a flat state
+        # dict: the load writes the value of that key or nothing.
+        td = TensorDict({"a.b": torch.zeros(2), "a": TensorDict(c=torch.zeros(1))})
+        td.set_non_tensor("s", "old")
+        params = TensorDictParams(td)
+        src = TensorDict({"a.b": torch.ones(2), "a": TensorDict(c=torch.ones(1))})
+        src.set_non_tensor("s", "new")
+        try:
+            params.load_state_dict(src.state_dict(), strict=strict)
+        except (AttributeError, RuntimeError):
+            pass
+        loaded = (params["a.b"] == 1).all()
+        assert loaded or ((params["a", "c"] == 0).all() and params["s"] == "old")
 
     @staticmethod
     def _params_with_none(kind):
@@ -8246,6 +10722,22 @@ class TestTensorDictParams:
         for owner, entry in entries.items():
             assert owner._buffers["extra"] is entry
 
+    @pytest.mark.parametrize("assign", [False, True])
+    def test_load_after_buffer_becomes_parameter(self, assign):
+        # Moving a leaf out of the buffer registry shifts later registrations.
+        params = TensorDictParams(
+            TensorDict(a=torch.zeros(3), b=torch.ones(2)), no_convert=True
+        )
+        params.a = nn.Parameter(torch.ones(3))
+        stats = torch.full((2,), 3.0)
+        params.register_buffer("stats", stats)
+        module = self._parent(params)
+        state = module.state_dict()
+        state["params.a"] = torch.full((3,), 2.0)
+        module.load_state_dict(state, assign=assign)
+        assert dict(module.named_buffers())["params.stats"] is stats
+        torch.testing.assert_close(params.a, state["params.a"])
+
     @pytest.mark.parametrize("assign", [True, False])
     def test_load_state_dict_not_a_leaf_no_key_other_names(self, assign):
         # #3728: with no key for the TensorDictParams, the entry is kept and
@@ -8643,6 +11135,423 @@ class TestTensorDictParams:
             assert list(params._buffers) == names
 
     @staticmethod
+    def _direct_load_params(kind="nested", lock=None):
+        # A parameter, a nested parameter, and a buffer, all zeros.
+        sub = TensorDict(w=torch.zeros(2))
+        if kind == "holder":
+            sub = TensorDictParams(sub)
+        elif kind == "tensorclass":
+            sub = InputTensorClass(a=torch.zeros(2), b=torch.zeros(2))
+        td = TensorDict(a=nn.Parameter(torch.zeros(3)), sub=sub, buf=torch.zeros(2))
+        if kind == "no_convert":
+            td["sub", "w"] = nn.Parameter(td["sub", "w"])
+        params = TensorDictParams(
+            td, no_convert=kind == "no_convert", lock=lock == "content"
+        )
+        if lock == "params":
+            params.lock_()
+        return params
+
+    @staticmethod
+    def _direct_load_state(params):
+        # The state of params that a failed load must not change.
+        return (
+            [(k, id(v), v.tolist()) for k, v in params.items(True, True)],
+            [(k, id(v)) for k, v in params.named_parameters()],
+            [(k, id(v)) for k, v in params.named_buffers()],
+        )
+
+    @pytest.mark.parametrize("strict", [True, False])
+    @pytest.mark.parametrize("lock", [None, "params", "content"])
+    @pytest.mark.parametrize("kind", ["nested", "no_convert", "holder", "tensorclass"])
+    @pytest.mark.parametrize(
+        "form",
+        [
+            lambda td: dict(td.flatten_keys(".")),
+            lambda td: {
+                k if isinstance(k, tuple) else (k,): v for k, v in td.items(True, True)
+            },
+            lambda td: td.to_dict(),
+            lambda td: td,
+            lambda td: td.state_dict(),
+            lambda td: td.state_dict(flatten=False),
+            lambda td: TensorDictParams(td, no_convert=True),
+            lambda td: TensorDictParams(td, no_convert=True).state_dict(),
+        ],
+        ids=[
+            "dotted",
+            "tuple",
+            "dict",
+            "tensordict",
+            "tensordict_state_dict",
+            "tensordict_state_dict_nested",
+            "params",
+            "params_state_dict",
+        ],
+    )
+    def test_load_state_dict_assign_direct(self, form, kind, lock, strict):
+        # #3651: called on the TensorDictParams, assign=True puts the tensors
+        # of the state dict in the entries. It loaded nothing, and raised on a
+        # locked TensorDictParams.
+        params = self._direct_load_params(kind, lock)
+        ckpt = TensorDict(params.detach().to_dict())
+        ckpt = ckpt.apply(lambda x: torch.ones_like(x, dtype=torch.float64))
+        module = self._parent(params)
+        trained = {name for name, _ in params.named_parameters()}
+        assert trained == ({"a"} if kind == "tensorclass" else {"a", "sub.w"}) | (
+            set() if kind == "no_convert" else {"buf"}
+        )
+        # locked reads that the load must not leave stale
+        params.detach(), params.data
+        assert params.load_state_dict(form(ckpt), strict=strict, assign=True) is params
+        leaves = dict(params.items(True, True))
+        assert len(leaves) == (4 if kind == "tensorclass" else 3)
+        for key, leaf in leaves.items():
+            assert leaf.data_ptr() == ckpt[key].data_ptr()
+            assert leaf.dtype == torch.float64
+            assert params.detach().get(key).data_ptr() == leaf.data_ptr()
+            assert params.data.get(key).data_ptr() == leaf.data_ptr()
+            name = key if isinstance(key, str) else ".".join(key)
+            is_param = name in trained
+            assert isinstance(leaf, nn.Parameter) is leaf.requires_grad is is_param
+            named = module.named_parameters() if is_param else module.named_buffers()
+            assert dict(named)["params." + name] is leaf
+        if kind == "holder":
+            assert params["sub"]._parameters["w"] is params["sub", "w"]
+        assert params.is_locked is (lock == "params")
+        assert params._param_td.is_locked is (lock is not None)
+
+    @pytest.mark.parametrize("strict", [True, False])
+    @pytest.mark.parametrize(
+        "value",
+        [
+            7,
+            7.0,
+            np.full(2, 7.0),
+            torch.tensor(7.0),
+            torch.full((1,), 7, dtype=torch.int32),
+            torch.full((2,), 7),
+        ],
+        ids=["int", "float", "array", "0d", "broadcast", "integers"],
+    )
+    def test_load_state_dict_assign_direct_not_the_entry(self, value, strict):
+        # #3651: a value that cannot be the entry itself loads as with
+        # assign=False: the entry keeps its shape, dtype and requires_grad.
+        for assign in (False, True):
+            params = self._direct_load_params()
+            sd = {"a": torch.ones(3), "sub": {"w": value}, "buf": torch.ones(2)}
+            params.load_state_dict(sd, strict=strict, assign=assign)
+            assert params["sub", "w"].tolist() == [7.0, 7.0]
+            assert params["sub", "w"].dtype == torch.float32
+            assert isinstance(params["sub", "w"], nn.Parameter)
+            assert params._parameters["sub.w"] is params["sub", "w"]
+            assert (params["a"].data_ptr() == sd["a"].data_ptr()) is assign
+
+    @pytest.mark.parametrize(
+        "value",
+        [torch.full((1,), 7.0), torch.full((2,), 7), 7, np.full(2, 7.0)],
+        ids=["broadcast", "int", "number", "array"],
+    )
+    def test_load_state_dict_assign_direct_from_meta(self, value):
+        # #3651: these values load into a model on the meta device too, where
+        # a copy into the entry would load nothing.
+        params = TensorDictParams(TensorDict(w=torch.zeros(2, device="meta")))
+        params.load_state_dict({"w": value}, assign=True)
+        assert params["w"].tolist() == [7.0, 7.0]
+        assert params["w"].dtype == torch.float32
+        assert params._parameters["w"] is params["w"]
+
+    @pytest.mark.parametrize("lock", [None, "params", "content"])
+    def test_load_state_dict_assign_direct_memmap(self, lock, tmp_path):
+        # #3651: a memory-mapped checkpoint loads: nn.Parameter refuses a
+        # MemoryMappedTensor, and raised after the buffer was replaced.
+        TensorDict(step=torch.ones(1, dtype=torch.long), w=torch.ones(2)).memmap(
+            tmp_path
+        )
+        params = TensorDictParams(
+            TensorDict(step=torch.zeros(1, dtype=torch.long), w=torch.zeros(2)),
+            lock=lock == "content",
+        )
+        if lock == "params":
+            params.lock_()
+        ckpt = TensorDict.load_memmap(tmp_path)
+        params.load_state_dict(ckpt, assign=True)
+        assert (params == 1).all() and (params.data == 1).all()
+        assert params["w"].data_ptr() == ckpt["w"].data_ptr()
+        assert type(params["w"]) is nn.Parameter and params["w"].requires_grad
+        assert params._parameters["w"] is params["w"]
+        assert params._buffers["step"] is params["step"]
+
+    @pytest.mark.parametrize("device", ["cpu", "meta"])
+    @pytest.mark.parametrize("nested", [True, False])
+    @pytest.mark.parametrize("kind", ["lazy", "h5"])
+    def test_load_state_dict_assign_direct_new_tensors(
+        self, kind, nested, device, tmp_path
+    ):
+        # #3651: a lazy stack and an h5 file make new tensors at every read.
+        # Those of a nested one kept the dtype of the entry, and loaded nothing
+        # into a model on the meta device.
+        value = TensorDict(w=torch.arange(4.0, dtype=torch.float64).view(2, 2))
+        value["x"] = TensorDict(y=value["w"] + 4)
+        if kind == "lazy":
+            value.batch_size = value["x"].batch_size = [2]
+            ckpt = lazy_stack(list(value.unbind(0)))
+        else:
+            pytest.importorskip("h5py")
+            ckpt = PersistentTensorDict.from_dict(value, tmp_path / "ckpt.h5")
+        params = value.apply(lambda x: torch.zeros(2, 2, device=device))
+        if nested:
+            value, params, ckpt = (
+                TensorDict(sub=value),
+                TensorDict(sub=params),
+                {"sub": ckpt},
+            )
+        params = TensorDictParams(params)
+        params.load_state_dict(ckpt, assign=True)
+        for key, leaf in params.items(True, True):
+            assert leaf.dtype == torch.float64 and leaf.device.type == "cpu"
+            assert leaf.tolist() == value[key].tolist()
+            assert isinstance(leaf, nn.Parameter)
+
+    @pytest.mark.parametrize("strict", [True, False])
+    @pytest.mark.parametrize("reverse", [False, True])
+    @pytest.mark.parametrize(
+        "value",
+        [
+            7,
+            np.full(2, 7.0),
+            {"w": torch.full((2,), 7.0)},
+            TensorDict(w=torch.full((2,), 7.0)),
+            lazy_stack([TensorDict(w=torch.tensor(7.0)) for _ in range(2)]),
+        ],
+        ids=["number", "array", "dict", "tensordict", "lazy"],
+    )
+    @pytest.mark.parametrize("parents", [["net"], ["net", "other"]])
+    @pytest.mark.parametrize("tensors", ["tuple", "dotted", "tensordict"])
+    def test_load_state_dict_assign_direct_mixed(
+        self, tensors, parents, value, reverse, strict
+    ):
+        # #3651: a tensor and another value under one parent. The tensors
+        # replaced the whole parent, and the other value was lost.
+        is_leaf = isinstance(value, (int, np.ndarray))
+        step = torch.zeros(2) if is_leaf else TensorDict(w=torch.zeros(2))
+        net = TensorDict(weight=torch.zeros(2), step=step, kept=torch.zeros(2))
+        sd = {}
+        for key in parents:
+            sd[key, "step"] = value
+            if tensors == "tensordict":
+                sd[key] = TensorDict(weight=torch.ones(2))
+            elif tensors == "dotted":
+                sd[f"{key}.weight"] = torch.ones(2)
+            else:
+                sd[key, "weight"] = torch.ones(2)
+        if reverse:
+            sd = dict(reversed(sd.items()))
+        for assign in (False, True):
+            params = TensorDictParams(TensorDict({k: net.clone() for k in parents}))
+            if strict:
+                # A tuple key is not a key of the tensordict.
+                state = self._direct_load_state(params)
+                with pytest.raises(RuntimeError, match="key sets don't match"):
+                    params.load_state_dict(sd, assign=assign)
+                assert self._direct_load_state(params) == state
+                continue
+            params.load_state_dict(sd, strict=False, assign=assign)
+            for key in parents:
+                loaded = params[key, "step"] if is_leaf else params[key, "step", "w"]
+                assert loaded.tolist() == [7.0, 7.0]
+                assert params[key, "weight"].tolist() == [1.0, 1.0]
+                assert params[key, "kept"].tolist() == [0.0, 0.0]
+
+    @pytest.mark.parametrize("number_first", [True, False])
+    def test_load_state_dict_assign_direct_twice(self, number_first):
+        # #3651: of two values for one entry, assign=True keeps the one that
+        # assign=False keeps.
+        sd = [(("net", "w"), 7), ("net.w", torch.ones(2))]
+        for assign in (False, True):
+            params = TensorDictParams(TensorDict(net=TensorDict(w=torch.zeros(2))))
+            params.load_state_dict(
+                dict(sd if number_first else sd[::-1]), strict=False, assign=assign
+            )
+            assert params["net", "w"].tolist() == [1.0, 1.0]
+
+    def test_load_state_dict_assign_direct_nested_missing(self):
+        # #3651: strict does not look into a nested tensordict, as with
+        # assign=False.
+        for assign in (False, True):
+            net = TensorDict(w=torch.zeros(2), x=torch.zeros(2))
+            params = TensorDictParams(TensorDict(net=net))
+            sd = {"net": TensorDict(w=torch.ones(2))}
+            params.load_state_dict(sd, assign=assign)
+            assert params["net", "w"].tolist() == [1.0, 1.0]
+            assert params["net", "x"].tolist() == [0.0, 0.0]
+
+    @pytest.mark.parametrize("kind", ["tensordict", "lazy"])
+    def test_load_state_dict_assign_direct_keeps_state_dict(self, kind):
+        # #3651: the load does not write into a tensordict of the state dict.
+        params = TensorDictParams(TensorDict(sub=TensorDict(w=torch.zeros(2))))
+        ckpt = TensorDict(w=torch.ones(2))
+        if kind == "lazy":
+            ckpt = lazy_stack([TensorDict(w=torch.ones(())) for _ in range(2)])
+        sd = {"sub": ckpt, ("sub", "w"): 7}
+        params.load_state_dict(sd, strict=False, assign=True)
+        assert params["sub", "w"].tolist() == [7.0, 7.0]
+        assert ckpt["w"].tolist() == [1.0, 1.0] and sd["sub"] is ckpt
+
+    def test_load_state_dict_assign_direct_refused_parameter(self):
+        # #3651: a tensor that nn.Parameter refuses raises before any entry
+        # changes.
+        class Refused(torch.Tensor):
+            def detach(self):
+                return super().detach().as_subclass(torch.Tensor)
+
+        td = TensorDict(buf=torch.zeros(2, dtype=torch.long), w=torch.zeros(2))
+        params = TensorDictParams(td)
+        state = self._direct_load_state(params)
+        sd = {"buf": torch.ones(2, dtype=torch.long)}
+        sd["w"] = torch.ones(2).as_subclass(Refused)
+        with pytest.raises(RuntimeError, match="Creating a Parameter"):
+            params.load_state_dict(sd, assign=True)
+        assert self._direct_load_state(params) == state
+
+    def test_load_state_dict_assign_direct_inference_tensor(self):
+        # #3651: torch refuses an inference tensor as a parameter that
+        # requires grad.
+        params = self._direct_load_params()
+        with torch.inference_mode():
+            sd = {"a": torch.ones(3), "sub.w": torch.ones(2), "buf": torch.ones(2)}
+        params.load_state_dict(sd, assign=True)
+        assert (params == 1).all()
+        assert params["a"].requires_grad and not params["a"].is_inference()
+
+    @pytest.mark.parametrize("lock", [None, "params", "content"])
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            {"buf": None},
+            {"buf": "a string"},
+            {"buf": torch.ones(7)},
+            {"a": 1.0, "buf": torch.ones(7)},
+            {"sub": {"w": torch.ones(7)}},
+            {"sub": {}},
+            {"sub": {"w": torch.ones(2), "extra": torch.ones(2)}},
+            {"extra": torch.ones(1)},
+            {"missing": "a"},
+            {"missing": "buf"},
+        ],
+        ids=[
+            "none",
+            "string",
+            "shape",
+            "broadcast_then_shape",
+            "nested_shape",
+            "nested_missing",
+            "nested_extra",
+            "extra",
+            "missing_first",
+            "missing_last",
+        ],
+    )
+    def test_load_state_dict_assign_direct_raises(self, bad, lock):
+        # #3651: a state dict that does not fit raises what assign=False
+        # raises, before any entry changes.
+        errors = []
+        for assign in (False, True):
+            params = self._direct_load_params(lock=lock)
+            sd = {"a": torch.ones(3), "sub": {"w": torch.ones(2)}, "buf": torch.ones(2)}
+            sd.update(bad)
+            sd.pop(sd.pop("missing", None), None)
+            state = self._direct_load_state(params)
+            with pytest.raises(Exception) as err:
+                params.load_state_dict(sd, assign=assign)
+            errors.append(err.type)
+            if assign:
+                assert self._direct_load_state(params) == state
+        assert errors[0] is errors[1]
+
+    @pytest.mark.parametrize("assign", [False, True])
+    def test_load_state_dict_assign_direct_subclass(self, assign):
+        # a subclass that renames old keys, with the signature of nn.Module
+        class Migrating(TensorDictParams):
+            def _load_from_state_dict(
+                self, state_dict, prefix, metadata, strict, missing, unexpected, errors
+            ):
+                if f"{prefix}old" in state_dict:
+                    state_dict[f"{prefix}w"] = state_dict.pop(f"{prefix}old")
+                super()._load_from_state_dict(
+                    state_dict, prefix, metadata, strict, missing, unexpected, errors
+                )
+
+        params = Migrating(TensorDict(w=torch.zeros(2)))
+        params.load_state_dict({"w": torch.ones(2)}, assign=assign)
+        assert (params["w"] == 1).all()
+
+    def test_load_state_dict_assign_direct_partial(self):
+        # #3651: strict=False keeps the entries that the state dict lacks, and
+        # ignores its other keys, as assign=False does.
+        params = self._direct_load_params()
+        params.register_buffer("registered", torch.zeros(1))
+        params._param_td["late"] = torch.zeros(1)
+        a, buf = params["a"], params["buf"]
+        sd = {"sub.w": torch.ones(2), "sub.x": torch.ones(2), "y": torch.ones(2)}
+        sd.update(registered=torch.ones(1), late=torch.ones(1))
+        params.load_state_dict(sd, strict=False, assign=True)
+        assert params["a"] is a and params["buf"] is buf
+        assert params["sub", "w"].data_ptr() == sd["sub.w"].data_ptr()
+        # An entry that the wrapped tensordict got on its own loads too.
+        assert params["late"].data_ptr() == sd["late"].data_ptr()
+        assert set(params.keys(True, True)) == {"a", ("sub", "w"), "buf", "late"}
+        assert params._buffers["registered"].tolist() == [0.0]
+        # Nothing to load: nothing changes.
+        params = TensorDictParams(TensorDict())
+        params.register_buffer("registered", torch.zeros(1))
+        params.load_state_dict({}, assign=True)
+        assert list(params._buffers) == ["registered"]
+
+    def test_load_state_dict_assign_direct_parameter(self):
+        # #3651: an nn.Parameter of the state dict becomes the entry, with the
+        # requires_grad of the one it replaces.
+        params = TensorDictParams(
+            TensorDict(
+                a=nn.Parameter(torch.zeros(3)),
+                b=nn.Parameter(torch.zeros(2), requires_grad=False),
+            )
+        )
+        sd = {"a": nn.Parameter(torch.ones(3)), "b": nn.Parameter(torch.ones(2))}
+        params.load_state_dict(sd, assign=True)
+        assert params["a"] is sd["a"] and params["b"] is sd["b"]
+        assert params["a"].requires_grad and not params["b"].requires_grad
+
+    def test_load_state_dict_assign_direct_locked_holder(self):
+        # #3651: a locked tensordict that holds the TensorDictParams sees the
+        # new tensors, and an optimizer built before the load keeps the old.
+        params = self._direct_load_params()
+        holder = TensorDict(x=params).lock_()
+        holder.detach(), holder.data
+        old = params["a"]
+        optimizer = torch.optim.SGD(params.parameters(), lr=1.0)
+        params.load_state_dict({"a": torch.ones(3)}, strict=False, assign=True)
+        for view in (holder, holder.detach(), holder.data):
+            assert (view["x", "a"] == 1).all()
+        assert optimizer.param_groups[0]["params"][0] is old
+        assert params["a"] is not old and (old == 0).all()
+
+    @pytest.mark.parametrize("lock", [None, "params"])
+    def test_load_state_dict_assign_direct_swap(self, lock):
+        # #3651: the load does not depend on swap_module_params_on_conversion.
+        params = self._direct_load_params(lock=lock)
+        params.detach()
+        sd = {"a": torch.ones(3), "sub.w": torch.ones(2), "buf": torch.ones(2)}
+        prev = torch.__future__.get_swap_module_params_on_conversion()
+        torch.__future__.set_swap_module_params_on_conversion(True)
+        try:
+            params.load_state_dict(sd, assign=True)
+        finally:
+            torch.__future__.set_swap_module_params_on_conversion(prev)
+        assert params["a"].data_ptr() == sd["a"].data_ptr()
+        assert (params.detach() == 1).all()
+
+    @staticmethod
     def _apply_params(device=None):
         # A parameter, a nested parameter, a buffer, and a nested
         # TensorDictParams with a parameter and a buffer.
@@ -8784,6 +11693,148 @@ class TestTensorDictParams:
                 assert got.dtype == leaf.dtype and got.device == leaf.device, key
                 if not leaf.is_meta:
                     assert got.data_ptr() == leaf.data_ptr(), key
+
+    @pytest.mark.parametrize("lock", ["lock_", "parent"])
+    @pytest.mark.parametrize("op", ["double", "to_dtype"])
+    def test_apply_locked_reads_threads(self, op, lock, monkeypatch):
+        # A thread that reads a locked TensorDictParams while another thread
+        # converts its module does not leave the old parameters cached: the
+        # conversion pauses inside nn.Module._apply, before it swaps any
+        # parameter, while this thread reads.
+        params = TensorDictParams(
+            TensorDict(
+                w=torch.zeros(3),
+                n={"b": torch.zeros(2)},
+                sub=TensorDictParams(TensorDict(v=torch.zeros(2))),
+            )
+        )
+        if lock == "lock_":
+            params.lock_()
+        parent = TensorDict(p=params).lock_()
+        module = self._parent(params)
+        paused, resume = threading.Event(), threading.Event()
+        get_swap = torch.__future__.get_swap_module_params_on_conversion
+
+        def pause_once():
+            if threading.current_thread() is thread and not paused.is_set():
+                paused.set()
+                resume.wait(10)
+            return get_swap()
+
+        monkeypatch.setattr(
+            torch.__future__, "get_swap_module_params_on_conversion", pause_once
+        )
+        thread = threading.Thread(target=self._convert, args=(module, op))
+        thread.start()
+        try:
+            assert paused.wait(10)
+            assert params.detach()["w"].dtype == torch.float32
+            assert params.dtype == torch.float32
+            assert parent.detach()["p", "w"].dtype == torch.float32
+        finally:
+            resume.set()
+            thread.join(10)
+        assert not thread.is_alive()
+        assert params["w"].dtype == torch.float64
+        assert params.dtype == torch.float64
+        for td, prefix in ((params, ()), (parent, ("p",))):
+            detached = td.detach()
+            for key in (("w",), ("n", "b"), ("sub", "v")):
+                leaf = params[key]
+                got = detached[prefix + key]
+                assert got.dtype == leaf.dtype == torch.float64, key
+                assert got.data_ptr() == leaf.data_ptr(), key
+
+    def test_lock_shared_params_keeps_both_parents_threads(self):
+        # Two threads that lock two roots sharing a TensorDictParams keep both
+        # roots as lock parents of it. Thread A pauses right after it reads
+        # the (still missing) parents of the params, and thread B locks the
+        # other root then.
+        class PausingDict(dict):
+            def get(self, key, default=None):
+                value = super().get(key, default)
+                if (
+                    key == "__lock_parents_weakrefs"
+                    and threading.current_thread() is thread_a
+                    and not paused.is_set()
+                ):
+                    paused.set()
+                    assert resume.wait(30)
+                return value
+
+        params = TensorDictParams(TensorDict(w=torch.zeros(3)))
+        roots = [TensorDict(p=params), TensorDict(p=params)]
+        paused, resume = threading.Event(), threading.Event()
+        errors = []
+
+        def lock(root):
+            try:
+                root.lock_()
+            except Exception as err:
+                errors.append(err)
+            finally:
+                # also when the hook did not pause
+                paused.set()
+
+        thread_a = threading.Thread(target=lock, args=(roots[0],))
+        thread_b = threading.Thread(target=lock, args=(roots[1],))
+        object.__setattr__(params, "__dict__", PausingDict(params.__dict__))
+        thread_a.start()
+        try:
+            assert paused.wait(30)
+            thread_b.start()
+            thread_b.join(30)
+            assert not thread_b.is_alive()
+        finally:
+            resume.set()
+            thread_a.join(30)
+        assert not thread_a.is_alive()
+        assert not errors
+        parents = [ref() for ref in params._lock_parents_weakrefs]
+        assert any(parent is roots[0] for parent in parents)
+        assert any(parent is roots[1] for parent in parents)
+        # neither root unlocks the params while the other root holds them
+        for root in roots:
+            with pytest.raises(RuntimeError, match="Cannot unlock a tensordict"):
+                root.unlock_()
+            assert root.is_locked
+            assert params.is_locked
+
+    @pytest.mark.parametrize("lock", ["lock_", "content", "parent"])
+    @pytest.mark.parametrize(
+        "op",
+        [
+            "double",
+            "to_dtype",
+            "to_device_dtype",
+            "half",
+            "float",
+            "cpu",
+            "swap",
+            "overwrite",
+        ],
+    )
+    def test_apply_keeps_lock(self, op, lock):
+        # #3932: after a conversion, the content of a locked TensorDictParams
+        # is still locked: a nested tensordict takes no new key, and an
+        # in-place write to an existing key still works.
+        params = TensorDictParams(
+            TensorDict(w=torch.zeros(3), n={"b": torch.zeros(2)}),
+            lock=lock == "content",
+        )
+        if lock == "lock_":
+            params.lock_()
+        elif lock == "parent":
+            TensorDict(p=params).lock_()
+        self._convert(self._parent(params), op)
+        assert params._param_td.is_locked
+        assert params["n"].is_locked
+        with pytest.raises(RuntimeError, match="locked"):
+            params["n"]["new"] = torch.ones(2)
+        assert "new" not in params["n"].keys()
+        with torch.no_grad():
+            params.set(("n", "b"), torch.ones(2), inplace=True)
+        assert (params["n", "b"] == 1).all()
 
     def _apply_params_with_none(self, none, nested, op):
         # _apply_params with a None buffer ("buffer"), a non-persistent None
@@ -9375,6 +12426,61 @@ class TestTensorDictParams:
             stack.unlock_()
         assert not stack.is_locked
 
+    @pytest.mark.parametrize("no_convert", [False, True])
+    @pytest.mark.parametrize("structure", ["ND", "DND", "NN", "PN", "FN"])
+    def test_unlock_lazy_stack_nested_tensorclass(self, structure, no_convert):
+        # #3940: nested fields list the tensorclass's backing TensorDict as
+        # their lock parent. It unlocks along with the stack.
+        @tensorclass
+        class Flat:
+            x: torch.Tensor
+
+        @tensorclass
+        class Nested:
+            inner: TensorDict
+            child: Flat
+
+        def member(kind):
+            td = TensorDict(x=torch.zeros(3))
+            if kind == "D":
+                return td
+            if kind == "N":
+                td = Nested(inner=td, child=Flat(x=torch.zeros(3)))
+            elif kind == "F":
+                td = Flat(x=torch.zeros(3))
+            return TensorDictParams(td, no_convert=no_convert)
+
+        members = [member(kind) for kind in structure]
+        stack = lazy_stack(members).lock_()
+        nodes = [stack, *members]
+        for kind, params in zip(structure, members):
+            if kind == "N":
+                tc = params._param_td
+                nodes.extend([tc, tc.inner, tc.child])
+        assert all(node.is_locked for node in nodes)
+        assert stack.unlock_() is stack
+        assert not any(node.is_locked for node in nodes)
+
+    @pytest.mark.parametrize("held", ["params", "backing", "inner"])
+    def test_unlock_lazy_stack_nested_tensorclass_held(self, held):
+        @tensorclass
+        class Nested:
+            inner: TensorDict
+
+        params = TensorDictParams(Nested(inner=TensorDict(x=torch.zeros(3))))
+        tc = params._param_td
+        other = TensorDict(x=torch.zeros(3))
+        stack = lazy_stack([params, other]).lock_()
+        shared = {"params": params, "backing": tc._tensordict, "inner": tc.inner}
+        holder = TensorDict(c=shared[held]).lock_()
+        nodes = [stack, params, other, tc, tc.inner]
+        with pytest.raises(RuntimeError, match="part of a locked graph"):
+            stack.unlock_()
+        assert holder.is_locked and all(node.is_locked for node in nodes)
+        del holder
+        stack.unlock_()
+        assert not any(node.is_locked for node in nodes)
+
     def test_unlock_lazy_stack_second_holder_raises(self):
         # #3889: a member that another locked tensordict also holds still
         # blocks unlock_() of the stack, which raises before it changes
@@ -9496,12 +12602,16 @@ class TestTensorDictParams:
         assert params["a"] is a
         assert (a == 0).all()
 
-    def test_update_ignore_lock_warns(self):
+    @pytest.mark.parametrize("ignore_lock", [False, True])
+    def test_update_ignore_lock_raises(self, ignore_lock):
         params = self._params(lock=True)
-        with pytest.warns(DeprecationWarning, match="ignore_lock") as record:
-            assert params.update({"q": torch.ones(4)}, ignore_lock=True) is params
-        assert record[0].filename == __file__
-        assert sorted(dict(params.named_parameters())) == ["a", "n.c", "q"]
+        names = sorted(dict(params.named_parameters()))
+        with pytest.raises(
+            TypeError, match="unexpected keyword argument 'ignore_lock'"
+        ):
+            params.update({"q": torch.ones(4)}, ignore_lock=ignore_lock)
+        assert sorted(dict(params.named_parameters())) == names
+        assert params._param_td.is_locked
 
     @pytest.mark.parametrize("dict_source", [False, True], ids=["td", "dict"])
     @pytest.mark.parametrize("lock", [False, True])
@@ -10289,6 +13399,8 @@ class TestTensorDictParams:
         ids=["no_path", "path", "num_threads", "atomic"],
     )
     def test_memmap_inplace_holder_raises(self, tmp_path, holder, kwargs):
+        if kwargs == {"atomic": True} and sys.platform == "win32":
+            pytest.skip("atomic=True is not supported on Windows")
         # #3896: memmap_() of a tensordict holding a TensorDictParams raised
         # an AttributeError part-way, with some leaves already mapped.
         td = self._holder_of_params(holder)
@@ -10399,8 +13511,256 @@ class TestTensorDictParams:
         finally:
             sys.setrecursionlimit(old_limit)
 
+    _TC_WARNING = "Starting with TensorDict 0.18, the default will change to making"
+
+    @staticmethod
+    def _with_tensorclass(where, leaf):
+        # a tensordict with leaf in a tensorclass, and the dotted name of leaf
+        tc = InputTensorClass(a=leaf, b=torch.arange(3))
+        if where == "root":
+            return tc, "a"
+        if where == "entry":
+            return TensorDict(x=torch.zeros(3), t=tc), "t.a"
+        if where == "nested":
+            return TensorDict(n=TensorDict(t=tc), x=torch.zeros(3)), "n.t.a"
+        if where == "tensorclass":
+            tc = InputTensorClass(a=torch.arange(3), b=tc)
+            return TensorDict(t=tc), "t.b.a"
+        tc = InputTensorClass(a=torch.arange(3), b=TensorDict(w=leaf))
+        return TensorDict(t=tc), "t.b.w"
+
+    # #3815: the constructor keeps the float tensors of a tensorclass as buffers
+    # until TensorDict 0.18, and warns once
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.float64])
+    @pytest.mark.parametrize(
+        "where", ["root", "entry", "nested", "tensorclass", "tensordict"]
+    )
+    def test_tensorclass_float_warns(self, where, dtype):
+        leaf = torch.zeros(3, dtype=dtype)
+        td, name = self._with_tensorclass(where, leaf)
+        with pytest.warns(FutureWarning, match=self._TC_WARNING) as record:
+            params = TensorDictParams(td)
+        assert len(record) == 1
+        assert record[0].filename == __file__
+        assert f"here {name!r}, as buffers" in str(record[0].message)
+        assert dict(params.named_buffers())[name] is leaf
+        assert name not in dict(params.named_parameters())
+
+    # #3815: both ways to be explicit that the warning names
+    @pytest.mark.parametrize("kind", [nn.Parameter, nn.Buffer])
+    @pytest.mark.parametrize(
+        "where", ["root", "entry", "nested", "tensorclass", "tensordict"]
+    )
+    def test_tensorclass_float_explicit(self, where, kind):
+        leaf = kind(torch.zeros(3))
+        td, name = self._with_tensorclass(where, leaf)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            params = TensorDictParams(td)
+        assert (dict(params.named_parameters()).get(name) is leaf) is (
+            kind is nn.Parameter
+        )
+        assert (dict(params.named_buffers()).get(name) is leaf) is (kind is nn.Buffer)
+
+    # #3815: no other construction warns
+    def test_tensorclass_float_no_warning(self):
+        def make():
+            return self._with_tensorclass("nested", torch.zeros(3))[0]
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            for no_convert in (True, "skip"):
+                TensorDictParams(make(), no_convert=no_convert)
+            for dtype in (torch.bfloat16, torch.complex64, torch.int64, torch.bool):
+                leaf = torch.zeros(3, dtype=dtype)
+                TensorDictParams(self._with_tensorclass("entry", leaf)[0])
+            TensorDictParams(TensorDict(s=NonTensorData("a"), x=torch.zeros(3)))
+            # a lazy stack holds no tensor that could become a parameter
+            TensorDictParams(TensorDict(t=lazy_stack([make()["n", "t"]] * 2)))
+
+            with pytest.warns(FutureWarning, match=self._TC_WARNING):
+                params = TensorDictParams(make())
+            params.clone(), params.copy(), params.apply(lambda x: x), params.data
+            params.to(torch.float64), TensorDictParams(params), copy.deepcopy(params)
+            TensorDictParams(TensorDict(p=params)), pickle.loads(pickle.dumps(params))
+            TensorDict.from_module(nn.ModuleList([params]), as_module=True)
+            assert params.n.no_convert is False
+            assert TensorDictParams(TensorDict(p=params)).p.no_convert == "skip"
+            params.load_state_dict(params.state_dict())
+            # a write converts the tensors of a tensorclass
+            params["n", "t"] = params["n", "t"]
+            assert "n.t.a" in dict(params.named_parameters())
+
+    # #3815: an attribute read of a nested tensordict that has such an entry
+    def test_getattr_nested_entry_no_convert(self):
+        params = TensorDictParams(TensorDict(cfg=TensorDict(no_convert=torch.ones(2))))
+        assert type(params.cfg) is TensorDictParams
+        assert params.cfg["no_convert"] is params["cfg", "no_convert"]
+        assert hasattr(params, "cfg")
+
+    # #3815: Dynamo can't trace a warning
+    def test_tensorclass_float_compile(self):
+        @torch.compile(backend="eager", fullgraph=True)
+        def func(x):
+            td = TensorDict(t=InputTensorClass(a=x + 1, b=x))
+            return TensorDictParams(td)["t"].a * 2
+
+        assert (func(torch.zeros(3)) == 2).all()
+
+    # #3807: the constructor raised on memory-mapped float entries
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.float64])
+    @pytest.mark.parametrize("source", ["memmap", "memmap_", "load_memmap"])
+    def test_memmap_float_entries(self, tmp_path, source, dtype):
+        td = TensorDict(
+            i=torch.arange(3),
+            w=torch.zeros(3, dtype=dtype),
+            nested=TensorDict(v=torch.zeros(2, dtype=dtype)),
+        )
+        twin = TensorDictParams(td.clone())
+        td = td.memmap_(tmp_path) if source == "memmap_" else td.memmap(tmp_path)
+        if source == "load_memmap":
+            td = TensorDict.load_memmap(tmp_path)
+        keys = ["w", ("nested", "v")]
+        assert all(type(td[key]) is MemoryMappedTensor for key in keys)
+        data_ptrs = [td[key].data_ptr() for key in keys]
+        params = TensorDictParams(td)
+        assert dict(params.named_parameters()).keys() == {"w", "nested.v"}
+        for kind in ("named_parameters", "named_buffers"):
+            names = [name for name, _ in getattr(params, kind)()]
+            assert sorted(names) == sorted(name for name, _ in getattr(twin, kind)())
+        for key, data_ptr in zip(keys, data_ptrs):
+            assert type(params[key]) is nn.Parameter
+            assert params[key].requires_grad
+            assert params[key].dtype == dtype
+            assert params[key].data_ptr() == data_ptr
+            with torch.no_grad():
+                params[key].add_(1)
+        loaded = TensorDict.load_memmap(tmp_path)
+        assert all((loaded[key] == 1).all() for key in keys)
+
+    # #3807: the other memory-mapped entries stay buffers
+    @pytest.mark.parametrize("no_convert", [False, True])
+    def test_memmap_buffer_entries(self, tmp_path, no_convert):
+        td = TensorDict(
+            i=torch.arange(3),
+            h=torch.zeros(3, dtype=torch.bfloat16),
+            c=torch.zeros(3, dtype=torch.complex64),
+        )
+        if no_convert:
+            td["w"] = torch.zeros(3)
+        td = td.memmap(tmp_path)
+        data_ptrs = {key: value.data_ptr() for key, value in td.items()}
+        params = TensorDictParams(td, no_convert=no_convert)
+        assert list(params.parameters()) == []
+        assert {
+            name: buffer.data_ptr() for name, buffer in params.named_buffers()
+        } == data_ptrs
+
+    # #3807, #3815: with a memory-mapped tensorclass, the same as in memory
+    def test_memmap_tensorclass_float_warns(self, tmp_path):
+        td, name = self._with_tensorclass("entry", torch.zeros(3))
+        td = td.memmap(tmp_path)
+        with pytest.warns(FutureWarning, match=self._TC_WARNING) as record:
+            params = TensorDictParams(td)
+        assert len(record) == 1
+        assert [name for name, _ in params.named_parameters()] == ["x"]
+        assert type(dict(params.named_buffers())[name]) is MemoryMappedTensor
+
+    # #3807: next to float tensors that would stay buffers without a warning, a
+    # memory-mapped float entry still raises
+    @pytest.mark.parametrize("first", [True, False])
+    @pytest.mark.parametrize("kind", ["lazy", "typed"])
+    def test_memmap_float_unwarned_buffers_raises(self, tmp_path, kind, first):
+        class Typed(TypedTensorDict):
+            w: torch.Tensor
+
+        if kind == "lazy":
+            tc = InputTensorClass(a=torch.zeros(3), b=torch.arange(3))
+            other = lazy_stack([tc, tc.clone()])
+        else:
+            other = Typed(w=torch.zeros(3))
+        td = TensorDict({"t": other, "w": torch.zeros(3)})
+        td = td.memmap(tmp_path).select(*(("t", "w") if first else ("w", "t")))
+        assert list(td.keys()) == (["t", "w"] if first else ["w", "t"])
+        with pytest.raises(RuntimeError, match="Creating a Parameter"):
+            TensorDictParams(td)
+
+    # #3807: memory-mapped float values written later still raise
+    @pytest.mark.parametrize("method", ["__setitem__", "set", "update"])
+    def test_memmap_float_write_raises(self, method):
+        params = TensorDictParams(TensorDict(w=torch.zeros(3)))
+        value = MemoryMappedTensor.from_tensor(torch.ones(3))
+        args = ({"w": value},) if method == "update" else ("w", value)
+        with pytest.raises(RuntimeError, match="Creating a Parameter"):
+            getattr(params, method)(*args)
+        assert (params["w"] == 0).all()
+
 
 class TestCompositeDist:
+    @pytest.mark.parametrize("aggregate", [False, True])
+    @pytest.mark.parametrize("method", ["log_prob", "forward", "joint", "dist"])
+    def test_log_prob_mode_threads(self, aggregate, method):
+        # #3622: a log-probability computed in one thread does not change
+        # composite_lp_aggregate() in another, nor undo its block.
+        inside, release = threading.Event(), threading.Event()
+
+        class SlowNormal(Normal):
+            def log_prob(self, value):
+                inside.set()
+                release.wait(10)
+                return super().log_prob(value)
+
+        td = TensorDict(
+            params=TensorDict(
+                cont=TensorDict(
+                    loc=torch.zeros(3), scale=torch.ones(3), batch_size=[3]
+                ),
+                batch_size=[3],
+            ),
+            cont=torch.zeros(3),
+            batch_size=[3],
+        )
+        errors = []
+
+        def call(module):
+            # The block below changes the mode while the call runs: the
+            # module may raise for that, as it does in one thread.
+            try:
+                if method == "dist":
+                    module.get_dist(td).log_prob(td.copy())
+                elif method == "log_prob":
+                    module.log_prob(td.copy())
+                else:
+                    module(td.copy())
+            except RuntimeError as err:
+                errors.append(err)
+
+        with set_composite_lp_aggregate(aggregate, thread_local=False):
+            module = ProbabilisticTensorDictModule(
+                in_keys=["params"],
+                out_keys=["cont"],
+                distribution_class=CompositeDistribution,
+                distribution_kwargs={"distribution_map": {"cont": SlowNormal}},
+                return_log_prob=method in ("forward", "joint"),
+                default_interaction_type="random" if method == "joint" else "mode",
+            )
+            thread = threading.Thread(target=call, args=(module,))
+            try:
+                thread.start()
+                assert inside.wait(10)
+                assert composite_lp_aggregate() is aggregate
+                with set_composite_lp_aggregate(not aggregate, thread_local=False):
+                    release.set()
+                    thread.join(10)
+                    assert not thread.is_alive()
+                    assert composite_lp_aggregate() is (not aggregate)
+                assert composite_lp_aggregate() is aggregate
+            finally:
+                release.set()
+                thread.join(10)
+        assert not thread.is_alive()
+        assert all("composite_lp_aggregate" in str(e) for e in errors), errors
+
     def test_const(self):
         params = TensorDict(
             {
@@ -10782,6 +14142,28 @@ class TestCompositeDist:
         assert isinstance(lp, TensorDict)
         assert lp.requires_grad
 
+    @set_composite_lp_aggregate(False)
+    @pytest.mark.parametrize("lock", [False, True])
+    def test_log_prob_keeps_sample(self, lock):
+        # #4096: log_prob deleted the nested tensordicts without entries of the
+        # sample, and raised if the sample was locked
+        params = TensorDict(
+            action=TensorDict(loc=torch.zeros(2), scale=torch.ones(2)), batch_size=[2]
+        )
+        dist = CompositeDistribution(
+            params, distribution_map={"action": distributions.Normal}
+        )
+        sample = TensorDict(
+            action=torch.ones(2),
+            info=TensorDict(extra=TensorDict(batch_size=[2]), batch_size=[2]),
+            batch_size=[2],
+        )
+        if lock:
+            sample.lock_()
+        lp = dist.log_prob(sample)
+        assert list(lp.keys(True)) == ["action_log_prob"]
+        assert list(sample.keys(True)) == ["action", ("info", "extra"), "info"]
+
     @pytest.mark.parametrize("aggregate", [False, True])
     @pytest.mark.parametrize("method", ["sample", "rsample"])
     def test_sample_and_log_prob(self, aggregate, method):
@@ -10912,6 +14294,132 @@ class TestCompositeDist:
         assert sample_lp is not sample
         assert "sample_log_prob" not in sample_lp.keys()
 
+    @staticmethod
+    def _log_prob_sample_dist(disc="disc", **kwargs):
+        # a sample of two entries and its distribution
+        params = TensorDict(
+            {"cont": {"loc": torch.zeros(3, 4), "scale": torch.ones(3, 4)}},
+            batch_size=[3],
+        )
+        params[disc] = TensorDict(logits=torch.zeros(3, 5), batch_size=[3])
+        dist = CompositeDistribution(
+            params,
+            distribution_map={
+                "cont": distributions.Normal,
+                disc: distributions.Categorical,
+            },
+            **kwargs,
+        )
+        return dist.sample(), dist
+
+    @set_composite_lp_aggregate(False)
+    def test_log_prob_ignores_nested_tensordicts(self):
+        # #3634: log_prob called about 40 functions for each nested tensordict
+        # of the sample, although it reads only the entries of its distributions
+        sample, dist = self._log_prob_sample_dist()
+        batch = sample.copy()
+        for i in range(5):
+            batch[f"obs{i}", "sub", "leaf"] = torch.zeros(3)
+
+        def n_calls(sample):
+            calls = 0
+
+            def count(frame, event, arg):
+                nonlocal calls
+                calls += event == "call"
+
+            dist.log_prob(sample)
+            profile = sys.getprofile()
+            sys.setprofile(count)
+            try:
+                dist.log_prob(sample)
+            finally:
+                sys.setprofile(profile)
+            return calls
+
+        assert n_calls(batch) < n_calls(sample) + 50
+
+    @set_composite_lp_aggregate(False)
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            "none",
+            "tensors",
+            "nested",
+            "empty",
+            "nested_empty",
+            "non_tensor",
+            "non_tensor_stack",
+            "nested_non_tensor",
+            "parameter",
+            "lazy_stack",
+            "result_key_tensor",
+            "result_key_non_tensor",
+            "result_key_nested",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "kind", ["plain", "names", "locked", "nested_name", "nested_sum", "lazy"]
+    )
+    def test_log_prob_entries_of_sample(self, kind, extra):
+        # #3634: the shortcut returns what the general path does, which keeps
+        # the non-tensor entries of the sample and their place
+        sample, dist = self._log_prob_sample_dist(
+            disc=("n", "disc") if kind == "nested_name" else "disc",
+            log_prob_key=("n", "sum") if kind == "nested_sum" else None,
+        )
+        leaf = torch.zeros(3)
+        nested = TensorDict(x=leaf, y={"z": leaf}, batch_size=[3])
+        extras = {
+            "none": {},
+            "tensors": {"x": leaf, "y": leaf},
+            "nested": {"x": nested, "n": nested},
+            "empty": {"x": {}, "y": leaf},
+            "nested_empty": {"x": {"y": {}, "z": leaf}},
+            "non_tensor": {"x": "a string", "y": nested},
+            "non_tensor_stack": {"x": NonTensorStack("a", "b", "c"), "y": nested},
+            "nested_non_tensor": {"x": {"y": "a string", "z": leaf}},
+            "parameter": {"x": nn.Parameter(leaf), "y": "a string"},
+            "lazy_stack": {
+                "x": lazy_stack([TensorDict(x=torch.zeros(i)) for i in range(3)])
+            },
+            "result_key_tensor": {"disc_log_prob": leaf, "cont_log_prob": leaf},
+            "result_key_non_tensor": {"disc_log_prob": "a string", "x": "another"},
+            "result_key_nested": {"disc_log_prob": nested, "x": nested},
+        }[extra]
+        # the extra entries come first and last
+        sample = TensorDict(extras, batch_size=[3]).update(sample)
+        sample["last"] = "last"
+        if kind == "names":
+            sample.names = ["time"]
+        elif kind == "lazy":
+            sample = lazy_stack(list(sample.unbind(0)))
+        elif kind == "locked":
+            sample.lock_()
+        result = dist.log_prob_composite(sample, include_sum=True)
+
+        log_probs = {}
+        for name, d in dist.dists.items():
+            key = (
+                name + "_log_prob" if isinstance(name, str) else ("n", "disc_log_prob")
+            )
+            log_probs[key] = d.log_prob(sample.get(name))
+        log_probs[dist.log_prob_key] = (
+            log_probs["cont_log_prob"].sum(-1) + list(log_probs.values())[1]
+        )
+        expected = sample.empty(recurse=True).update(log_probs).filter_empty_()
+        assert list(result.keys(True)) == list(expected.keys(True))
+        for key, value in expected.items(True, True):
+            torch.testing.assert_close(result[key], value)
+        assert type(result) is type(expected)
+        assert result.names == expected.names
+        assert not result.is_locked
+        assert result["last"] == expected["last"]
+        if kind != "lazy":
+            for key, value in expected.items():
+                if isinstance(value, (NonTensorData, NonTensorStack)):
+                    assert result.get(key) is value
+
     @set_composite_lp_aggregate(True)
     def test_entropy_legacy(self):
         params = TensorDict(
@@ -11033,33 +14541,6 @@ class TestCompositeDist:
         else:
             assert isinstance(ent, TensorDict)
             torch.testing.assert_close(ent["x_entropy"], expected)
-
-    @pytest.mark.parametrize("lp_aggregate", [True, False])
-    @pytest.mark.parametrize("aggregate_probabilities", [True, False])
-    def test_entropy_aggregate_probabilities_deprecated(
-        self, lp_aggregate, aggregate_probabilities
-    ):
-        params = TensorDict(
-            cont={"loc": torch.zeros(3), "scale": torch.ones(3)},
-            disc={"logits": torch.zeros(3, 4)},
-            batch_size=[3],
-        )
-        dist = CompositeDistribution(
-            params,
-            distribution_map={"cont": distributions.Normal, "disc": Categorical},
-        )
-        with set_composite_lp_aggregate(lp_aggregate):
-            expected = dist.entropy()
-            with pytest.warns(
-                DeprecationWarning,
-                match=r"^CompositeDistribution\.entropy\(aggregate_probabilities=\.\.\.\), "
-                r"which has no effect, is deprecated and will be removed in "
-                r"TensorDict 0\.17\. Use set_composite_lp_aggregate instead\.$",
-            ) as record:
-                ent = dist.entropy(aggregate_probabilities=aggregate_probabilities)
-        assert record[0].filename == __file__
-        assert type(ent) is type(expected)
-        assert (ent == expected).all()
 
     def test_cdf(self):
         params = TensorDict(
@@ -12029,9 +15510,8 @@ class TestCompositeDist:
                     )
             assert (out["act"] == act).all()
 
-    def test_partial_name_map_default_out_keys_warns(self):
-        # Without out_keys, a component that name_map leaves out is written but
-        # is not in out_keys; from 0.17 it is (#2972)
+    def test_partial_name_map_default_out_keys(self):
+        # Without out_keys, a component that name_map leaves out is in out_keys (#2972)
         def make(name_map, out_keys=None):
             return ProbabilisticTensorDictModule(
                 in_keys=["params"],
@@ -12056,15 +15536,12 @@ class TestCompositeDist:
                     "x_log_prob",
                     "b_log_prob",
                 ]
-            assert not [w for w in record if issubclass(w.category, FutureWarning)]
-            with pytest.warns(
-                FutureWarning,
-                match=r"Starting with TensorDict 0\.17, the default will change to "
-                r"out_keys that include them",
-            ) as record:
                 module = make({"a": "x"})
-            assert record[0].filename == __file__
-            assert module.out_keys == ["x", "x_log_prob"]
+            assert not [w for w in record if issubclass(w.category, FutureWarning)]
+            assert module.out_keys == ["x", "b", "x_log_prob", "b_log_prob"]
+            normal = {"loc": torch.zeros(3), "scale": torch.ones(3)}
+            out = module(TensorDict(params={"a": normal, "b": normal}))
+            assert set(out.keys()) == {"params", *module.out_keys}
 
 
 class TestAddStateIndependentNormalScale:
@@ -12116,6 +15593,92 @@ class TestAddStateIndependentNormalScale:
         module_normal = AddStateIndependentNormalScale((2, 4))
         with pytest.raises(RuntimeError, match="Last dimensions of loc"):
             module_normal(torch.randn(loc_shape))
+
+
+class TestInvSoftplus:
+    @pytest.mark.parametrize(
+        "dtype, last_finite",
+        [
+            (torch.float16, 11.0859375),
+            (torch.bfloat16, 88.5),
+            (torch.float32, 88.72283172607422),
+            (torch.float64, 709.782712893384),
+        ],
+    )
+    def test_large_number(self, dtype, last_finite):
+        # #3992: inv_softplus of a number returned inf where exp overflows in
+        # the default dtype. The result rounds to the number there.
+        default_dtype = torch.get_default_dtype()
+        torch.set_default_dtype(dtype)
+        try:
+            for bias in (last_finite, last_finite * 1.01, 1e3, 1000, 6e4):
+                out = inv_softplus(bias)
+                assert type(out) is float
+                assert out == torch.tensor(bias, dtype=dtype).item()
+            # below, the result is that of a tensor
+            for bias in (-1.0, 0, 1, 5.5, 10.9, 0.99 * last_finite):
+                x = torch.tensor(bias, dtype=dtype)
+                assert inv_softplus(bias) == inv_softplus(x).item()
+            assert inv_softplus(math.inf) == math.inf
+            assert math.isnan(inv_softplus(math.nan))
+            # the tensor of an np.float64 is float64 under any default dtype
+            assert inv_softplus(np.float64(100.1)) == 100.1
+        finally:
+            torch.set_default_dtype(default_dtype)
+
+    @pytest.mark.parametrize(
+        "dtype, last_finite, first_overflow",
+        [
+            (torch.float16, 11.0859375, 11.09375),
+            (torch.bfloat16, 88.5, 89.0),
+            (torch.float32, 88.72283172607422, 88.72283935546875),
+            (torch.float64, 709.782712893384, 709.7827128933841),
+        ],
+    )
+    def test_large_tensor(self, dtype, last_finite, first_overflow):
+        # #3992: the entries of a tensor whose exp overflows gave inf, with a
+        # nan gradient
+        large = [first_overflow, 1e3, 6e4]
+        values = [-1.0, 0.0, 0.5, 3.0, last_finite, *large, math.inf, math.nan]
+        x = torch.tensor(values, dtype=dtype, requires_grad=True)
+        out = inv_softplus(x)
+        (grad,) = torch.autograd.grad(out.sum(), x)
+        # the other entries are computed as if alone, clamped ones included
+        y = x.detach()[:5].requires_grad_()
+        expected = y.expm1().clamp_min(1e-6).log()
+        (expected_grad,) = torch.autograd.grad(expected.sum(), y)
+        assert torch.equal(out[:5], expected)
+        assert torch.equal(grad[:5], expected_grad)
+        assert torch.equal(out[5:9], x[5:9])
+        assert (grad[5:9] == 1).all()
+        assert out[9].isnan() and grad[9].isnan()
+
+    def test_large_numpy_scalar(self):
+        # #3992: each keeps the precision of its own dtype
+        assert inv_softplus(np.float64(1000.1)) == 1000.1
+        assert inv_softplus(np.float32(100.1)) == np.float32(100.1)
+        assert inv_softplus(np.int64(100)) == 100.0
+
+    @pytest.mark.parametrize("dtype", [torch.bool, torch.int64, torch.uint16])
+    def test_integer_tensor(self, dtype):
+        x = torch.tensor([1, 100], dtype=dtype)
+        expected = inv_softplus(x.to(torch.get_default_dtype()))
+        out = inv_softplus(x)
+        assert out.dtype == torch.get_default_dtype()
+        assert torch.equal(out, expected)
+        assert out.isfinite().all()
+
+    @pytest.mark.parametrize("bias", ["100", "1e30"])
+    def test_large_scale_mapping(self, bias):
+        # #3992: a biased softplus with a large bias returned inf for any input
+        key = f"biased_softplus_{bias}"
+        expected = torch.full((4,), float(bias))
+        torch.testing.assert_close(mappings(key)(torch.zeros(4)), expected)
+        _, scale = NormalParamExtractor(scale_mapping=key)(torch.zeros(8))
+        torch.testing.assert_close(scale, expected)
+        module = AddStateIndependentNormalScale(4, scale_mapping=key)
+        _, scale = module(torch.zeros(4))
+        torch.testing.assert_close(scale, expected)
 
 
 class TestStateDict:
@@ -13222,33 +16785,21 @@ class TestTensorClassModuleForward:
         assert td_output["result", "substracted"] == 5
         assert set(td_output["input"].keys()) == {"a", "b"}
 
-    def test_td_forward_extra_args_warn(self) -> None:
-        """Test that the wrapper warns about the arguments it ignores (#2979)."""
+    def test_td_forward_tensordict_out(self) -> None:
+        """Test that the wrapper writes into tensordict_out and takes no other argument (#2979)."""
         td_module = TestTensorClassModule().as_td_module()
         td = TensorDict(a=10, b=5)
         out = TensorDict()
-        with pytest.warns(FutureWarning, match="'tensordict_out'.*TensorDict 0.17"):
-            td_output = td_module(td, tensordict_out=out)
-        assert td_output is not out
-        assert out.is_empty()
-        with pytest.warns(FutureWarning, match="positional argument.*, 'foo'"):
-            td_output = td_module(td, 1, foo=3)
-        assert td_output["result", "added"] == 15
+        assert td_module(td, tensordict_out=out) is out
+        assert out["result", "added"] == 15
+        assert set(out.keys(True, True)) == set(td_module(td).keys(True, True))
+        for args, kwargs in [((1,), {}), ((TensorDict(),), {}), ((), {"foo": 3})]:
+            with pytest.raises(TypeError, match="forward()"):
+                td_module(td, *args, **kwargs)
         with warnings.catch_warnings():
             warnings.simplefilter("error", FutureWarning)
             assert td_module(td)["result", "added"] == 15
             assert td_module(a=10, b=5)[0] == 10
-
-    def test_td_forward_extra_args_warn_once(self) -> None:
-        """Test that one call site warns once for any number of ignored arguments (#3256)."""
-        td_module = TestTensorClassModule().as_td_module()
-        td = TensorDict(a=10, b=5)
-        with warnings.catch_warnings(record=True) as record:
-            warnings.simplefilter("default")
-            for count in range(1, 21):
-                td_module(td, *range(count))
-        messages = [str(w.message) for w in record]
-        assert len(messages) == 1, "\n".join(messages[:2])
 
     def test_td_forward_nested_input_extra_keys(self) -> None:
         """Test that the wrapper ignores the entries next to nested input fields."""

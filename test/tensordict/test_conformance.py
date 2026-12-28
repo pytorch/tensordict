@@ -521,9 +521,6 @@ class TestContainersMatchDense:
 # The types and operations that TestContainersCompile leaves out, with the reason.
 _NOT_COMPILED_CONTAINERS = {
     "td_h5": "Dynamo does not trace the h5py calls that read and write the file",
-    "permute_td": "legacy lazy view, removed in 0.17",
-    "squeezed_td": "legacy lazy view, removed in 0.17",
-    "unsqueezed_td": "legacy lazy view, removed in 0.17",
 }
 _NOT_COMPILED_OPS = {
     "any()": "returns a Python bool, so it needs the values of the tensors",
@@ -615,7 +612,6 @@ _DENSE_FAST_PATH = "dense fast path over the dict of entries"
 _DENSE_MEMMAP = "only dense storage can hold the new memory-mapped tensor"
 _FLATTEN_COPY = "one to_tensordict() read, without the cache of a locked tensordict"
 _TD_PARAMS = "an nn.Module that forwards to the tensordict it wraps"
-_LEGACY_VIEW = "legacy lazy view, removed in 0.17"
 _ALLOWED_OVERRIDES = {
     "TensorDict": {
         "del_": "dense fast path: a top-level key is deleted without the call to _del",
@@ -689,7 +685,6 @@ _ALLOWED_OVERRIDES = {
         "unflatten_keys": _FLATTEN_COPY,
     },
     "_StoreStackElementView": {
-        "device": "settable, but leaf reads ignore it (FutureWarning until 0.17)",
         "flatten_keys": "works on an in-memory copy",
         "unflatten_keys": "works on an in-memory copy",
     },
@@ -785,38 +780,6 @@ _ALLOWED_OVERRIDES = {
         ),
         _TD_PARAMS,
     ),
-    "_CustomOpTensorDict": dict.fromkeys(
-        (
-            "__repr__",
-            "batch_size",
-            "contiguous",
-            "del_",
-            "detach_",
-            "device",
-            "is_empty",
-            "is_locked",
-            "is_memmap",
-            "is_shared",
-            "lock_",
-            "make_memmap",
-            "make_memmap_from_storage",
-            "make_memmap_from_tensor",
-            "masked_fill_",
-            "pin_memory",
-            "popitem",
-            "rename_key_",
-            "share_memory_",
-            "sorted_keys",
-            "to",
-            "unlock_",
-        ),
-        _LEGACY_VIEW,
-    ),
-    "_PermutedTensorDict": {"names": _LEGACY_VIEW},
-    "_SqueezedTensorDict": {"names": _LEGACY_VIEW},
-    "_TransposedTensorDict": {"names": _LEGACY_VIEW},
-    "_UnsqueezedTensorDict": {"names": _LEGACY_VIEW},
-    "_ViewedTensorDict": {"names": _LEGACY_VIEW},
 }
 
 
@@ -862,16 +825,6 @@ _UNDOCUMENTED_HOOKS = {
             "_update_at_fast",
         ),
         "older than the one-implementation series; document it when it changes",
-    ),
-    **dict.fromkeys(
-        (
-            "_legacy_permute",
-            "_legacy_squeeze",
-            "_legacy_transpose",
-            "_legacy_unsqueeze",
-            "_legacy_view",
-        ),
-        "used by the legacy lazy views, removed in 0.17",
     ),
 }
 
@@ -1339,24 +1292,11 @@ _ROUND_TRIP_OUTCOMES = {
 
 # The pairs that filed bugs still break, as {(member, path): xfail reason}.
 _ROUND_TRIP_BUGS = {
-    **{
-        (member, "h5"): "#3263: from_h5 infers the batch sizes and loses the dim names"
-        for member in (
-            "dense_nested",
-            "unbatched",
-            "non_tensor",
-            "tensorclass",
-            "tensorclass_nested",
-            "tensorclass_in_td",
-            "dim_names",
-            "empty_batched",
-            "zero_dim_batch",
-            "zero_length_batch",
-        )
-    },
+    ("non_tensor", "h5"): "#4246: from_h5 gives a stored int back as a NumPy scalar",
     **{
         pair: "#3264: h5, zarr and .tdz files lose the UnbatchedTensor class"
         for pair in (
+            ("unbatched", "h5"),
             ("unbatched", "zarr"),
             ("unbatched", "memmap_archive"),
             ("unbatched_batch_shaped", "h5"),
@@ -1533,6 +1473,8 @@ class TestSaveLoadRoundTrip:
     @pytest.mark.filterwarnings("ignore::FutureWarning")
     @pytest.mark.parametrize(("member", "path"), list(_round_trip_params()))
     def test_round_trip(self, member, path, tmp_path):
+        if path == "memmap_atomic" and os.name == "nt":
+            pytest.skip("atomic=True is not supported on Windows")
         if path in _PATH_REQUIRES:
             module, minversion = _PATH_REQUIRES[path]
             pytest.importorskip(module, minversion=minversion)

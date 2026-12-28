@@ -4,22 +4,34 @@
 # LICENSE file in the root directory of this source tree.
 import argparse
 import concurrent.futures
+import contextlib
 import gc
 import io
+import itertools
+import json
 import os
 import pickle
+import shutil
 import stat
+import subprocess
 import sys
+import threading
 import time
 import warnings
+import weakref
+import zipfile
 from contextlib import nullcontext
 from multiprocessing.reduction import ForkingPickler
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
-from _utils_internal import get_available_devices
+from _utils_internal import get_available_devices, LockContention
 from tensordict import (
+    _td as td_module,
+    _td_memmap as td_memmap,
+    lazy_stack,
     LazyStackedTensorDict,
     NonTensorData,
     NonTensorStack,
@@ -29,7 +41,10 @@ from tensordict import (
 )
 from tensordict._base import serialization as td_serialization
 from tensordict.memmap import _is_writable, MemoryMappedTensor
+from tensordict.nn import TensorDictParams
+from tensordict.utils import _get_shared_executor
 from torch import multiprocessing as mp
+from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
 TIMEOUT = 100
 # Windows has no os.getuid, and no root that can write to read-only files
@@ -988,8 +1003,11 @@ def test_from_tensor_quantized_raises(tmp_path):
     ):
         td.memmap(tmp_path)
     # a quantized tensor with no elements keeps the error of the empty
-    # mapping (#3566)
-    with pytest.raises(ValueError, match="cannot mmap an empty file"):
+    # mapping (#3566), which is an OSError on Windows
+    error, match = ValueError, "cannot mmap an empty file"
+    if os.name == "nt":
+        error, match = OSError, "WinError 87"
+    with pytest.raises(error, match=match):
         MemoryMappedTensor.from_tensor(q_empty)
     assert q.is_quantized
     assert q.dequantize().tolist() == [0.0, 1.0, 2.0, 3.0]
@@ -1012,62 +1030,23 @@ def test_from_tensor_quantized_int_repr(tmp_path):
     assert mapped.tolist() == [0, 10, 20, 30]
 
 
-def test_index_and_parent_shape_are_deprecated():
-    mt = MemoryMappedTensor.from_tensor(torch.zeros(4, 3))[1:]
-    with pytest.warns(
-        DeprecationWarning,
-        match=r"^MemoryMappedTensor\.index is deprecated and will be removed in "
-        r"TensorDict 0\.17\.$",
-    ) as record:
-        assert mt.index == slice(1, None)
-    assert record[0].filename == __file__
-    with pytest.warns(
-        DeprecationWarning,
-        match=r"^MemoryMappedTensor\.parent_shape is deprecated and will be removed "
-        r"in TensorDict 0\.17\.$",
-    ) as record:
-        assert mt.parent_shape == torch.Size([4, 3])
-    assert record[0].filename == __file__
-
-
-def test_from_handler_is_deprecated():
-    mt = MemoryMappedTensor.from_tensor(torch.arange(6.0).view(2, 3))
-    with pytest.warns(
-        DeprecationWarning,
-        match=r"^MemoryMappedTensor\.from_handler\(\) is deprecated and will be "
-        r"removed in TensorDict 0\.17\.$",
-    ) as record:
-        mt2 = MemoryMappedTensor.from_handler(mt._handler, torch.float32, [2, 3], 1)
-    assert record[0].filename == __file__
-    assert isinstance(mt2, MemoryMappedTensor)
-    assert mt2._handler is mt._handler
-    assert (mt2 == mt[1]).all()
-
-
-class _OldHandlerPickle:
-    # Pickles like a MemoryMappedTensor did with TensorDict 0.14.
-    def __init__(self, args):
-        self.args = args
-
-    def __reduce__(self):
-        return MemoryMappedTensor.from_handler, self.args
+def test_removed_attributes():
+    mt = MemoryMappedTensor.from_tensor(torch.zeros(4, 3))
+    assert not hasattr(mt, "parent_shape")
+    assert not hasattr(mt, "from_handler")
+    # torch.Tensor has a method of this name
+    assert "index" not in vars(MemoryMappedTensor)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="the handler pickles through a fd")
 def test_pickle_handler():
     mt = MemoryMappedTensor.from_tensor(torch.arange(6.0).view(2, 3))[1]
-    func, args = mt.__reduce__()
+    func, _ = mt.__reduce__()
     assert func == MemoryMappedTensor._from_handler
     loaded = pickle.loads(ForkingPickler.dumps(mt))
     assert isinstance(loaded, MemoryMappedTensor)
     assert loaded._index == 1
     assert loaded._parent_shape == torch.Size([2, 3])
-    assert (loaded == mt).all()
-    # pickles made with TensorDict 0.14 call the deprecated from_handler
-    payload = ForkingPickler.dumps(_OldHandlerPickle(args))
-    with pytest.warns(DeprecationWarning, match="from_handler"):
-        loaded = pickle.loads(payload)
-    assert isinstance(loaded, MemoryMappedTensor)
     assert (loaded == mt).all()
 
 
@@ -1238,6 +1217,88 @@ class _KeyOrderState(TypedTensorDict):
     nested: TensorDict
     a: torch.Tensor
     b: torch.Tensor
+
+
+def test_memmap_concurrent_result_error(monkeypatch, tmp_path):
+    calls = []
+
+    def fail(*args):
+        calls.append(args)
+        race.pause()
+        raise OSError("cannot complete save")
+
+    monkeypatch.setattr(td_serialization, "_complete_save", fail)
+    future = _key_order_td().memmap(tmp_path, num_threads=2, return_early=True)
+
+    race = LockContention(monkeypatch, future, "_result_lock")
+
+    def wait():
+        with pytest.raises(OSError, match="cannot complete save") as error:
+            future.result()
+        return error.value
+
+    first, second = race.run(wait, wait)
+    assert first is second is wait()
+    assert len(calls) == 1
+
+
+def test_memmap_result_after_interrupt(monkeypatch, tmp_path):
+    # An interrupt while result() waits leaves the future unset: the next
+    # result() waits again and returns the tensordict.
+    td = _key_order_td()
+    future = td.memmap(tmp_path, num_threads=2, return_early=True)
+    real_wait = concurrent.futures.wait
+
+    def interrupt(*args, **kwargs):
+        monkeypatch.setattr(concurrent.futures, "wait", real_wait)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(concurrent.futures, "wait", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        future.result()
+    try:
+        result = future.result()
+    except KeyboardInterrupt:
+        # Fail this test only, instead of stopping the session.
+        pytest.fail("the second result() raised the first one's KeyboardInterrupt")
+    assert result.is_memmap()
+    assert (result == td).all()
+    assert (TensorDict.load_memmap(tmp_path) == td).all()
+
+
+def test_memmap_future_frees_source(tmp_path):
+    # #4001: the future kept the source in memory until result() was called
+    td = _key_order_td()
+    source = weakref.ref(td)
+    future = td.memmap(tmp_path, num_threads=2, return_early=True)
+    concurrent.futures.wait(future.futures)
+    del td
+    # a worker drops its last task a moment after that task is done
+    deadline = time.monotonic() + 10
+    while source() is not None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert source() is None
+    assert (future.result() == _key_order_td()).all()
+
+
+@pytest.mark.parametrize("method", ["memmap", "memmap_", "memmap_like"])
+def test_memmap_future_result_after_chdir(method, monkeypatch, tmp_path):
+    # #4018: after a change of the working directory, result() raised, or marked
+    # the save at the same relative path there as complete, and not its own
+    def stack(n):
+        return LazyStackedTensorDict(*[TensorDict(a=torch.tensor(i)) for i in range(n)])
+
+    here, there = tmp_path / "here", tmp_path / "there"
+    for folder in (here, there):
+        stack(3).memmap(folder / "td")
+    metadata = (there / "td" / "meta.json").read_bytes()
+    monkeypatch.chdir(here)
+    future = getattr(stack(2), method)("td", num_threads=2, return_early=True)
+    concurrent.futures.wait(future.futures)
+    monkeypatch.chdir(there)
+    assert len(future.result().tensordicts) == 2
+    assert len(TensorDict.load_memmap(here / "td").tensordicts) == 2
+    assert (there / "td" / "meta.json").read_bytes() == metadata
 
 
 # #3909: with num_threads > 1, memmap() and memmap_like() returned the keys in
@@ -1855,6 +1916,32 @@ class TestNestedTensor:
         for t1, t2 in zip(td["tokens"].unbind(0), tdmemmap["tokens"].unbind(0)):
             assert (t1 == t2).all()
 
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("with_prefix", [False, True])
+    def test_memmap_transposed_nested(self, num_threads, with_prefix, tmp_path):
+        # #4218: the values were saved in the order before the transpose
+        x = torch.nested.nested_tensor([torch.rand(2, 3), torch.rand(4, 3)])
+        td = TensorDict(a=x.transpose(1, 2), b=x)
+        saved = td.memmap(tmp_path if with_prefix else None, num_threads=num_threads)
+        if with_prefix:
+            saved = TensorDict.load_memmap(tmp_path)
+        for key in ("a", "b"):
+            for t1, t2 in zip(td[key].unbind(0), saved[key].unbind(0)):
+                assert t1.tolist() == t2.tolist()
+
+    @pytest.mark.parametrize("mode", ["r", "r+"])
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    def test_memmap_nested_rows_over_own_file(self, mode, num_threads, tmp_path):
+        # #4218: with mode="r", the rows read their sizes from a file that the
+        # save wrote before it had read the values
+        x = torch.nested.nested_tensor([torch.rand(n, 3) for n in (2, 1, 4)])
+        TensorDict(a=x).memmap(tmp_path)
+        loaded = TensorDict.load_memmap(tmp_path, mode=mode)["a"].narrow(0, 1, 2)
+        td = TensorDict(a=loaded).memmap(tmp_path, num_threads=num_threads)
+        for saved in (td, TensorDict.load_memmap(tmp_path)):
+            for t1, t2 in zip(x.unbind(0)[1:], saved["a"].unbind(0)):
+                assert t1.tolist() == t2.tolist()
+
     @pytest.mark.parametrize("with_filename", [False, True])
     def test_from_tensor_jagged_raises(self, with_filename, tmpdir):
         # https://github.com/pytorch/tensordict/issues/1924
@@ -1886,6 +1973,148 @@ class TestNestedTensor:
         assert tensor.dtype == torch.complex64
         assert tensor._handler is not None
         assert (tensor._nested_tensor_size() == self.shape).all()
+
+    no_values = {
+        "one_dim": [torch.zeros(0), torch.zeros(0)],
+        "two_dims": [torch.zeros(0, 3), torch.zeros(2, 0)],
+        "no_elements": [],
+    }
+
+    @staticmethod
+    def _check_no_values(tensor, elements, cls=MemoryMappedTensor):
+        assert type(tensor) is cls
+        assert tensor.is_nested
+        assert tensor.layout == torch.strided
+        assert tensor.dtype == torch.int16
+        assert tensor.dim() == (elements[0].dim() + 1 if elements else 1)
+        assert tensor.size(0) == len(elements)
+        assert [t.shape for t in tensor.unbind(0)] == [t.shape for t in elements]
+
+    @pytest.mark.parametrize("elements", no_values.values(), ids=no_values)
+    @pytest.mark.parametrize("name", ["save", "save.tdz"])
+    @pytest.mark.parametrize("mode", [None, "r", "r+"])
+    def test_load_no_values(self, tmp_path, elements, name, mode):
+        # #4134: load_memmap left out a nested tensor whose elements are all
+        # empty, and memmap raised a TypeError for one without elements
+        nt = torch.nested.nested_tensor(elements, dtype=torch.int16)
+        path = tmp_path / name
+        # the key takes another file name with robust_key=False
+        TensorDict({"a b": nt, "y": torch.ones(2)}).memmap(path)
+        cls = torch.Tensor if name.endswith(".tdz") else MemoryMappedTensor
+        loaded = TensorDict.load_memmap(path, mode=mode)
+        self._check_no_values(loaded["a b"], elements, cls)
+        assert (loaded["y"] == 1).all()
+        self._check_no_values(pickle.loads(pickle.dumps(loaded))["a b"], elements, cls)
+        self._check_no_values(loaded.memmap()["a b"], elements)
+        self._check_no_values(loaded.memmap_like()["a b"], elements)
+        with torch.device("meta"):
+            loaded = TensorDict.load_memmap(path, mode=mode)
+        self._check_no_values(loaded["a b"], elements, cls)
+
+    @pytest.mark.parametrize("elements", no_values.values(), ids=no_values)
+    @pytest.mark.parametrize("name", ["save", "save.tdz"])
+    def test_load_no_values_meta(self, tmp_path, elements, name):
+        # #4134: torch has no nested tensor there. The entry is a placeholder,
+        # as for a nested tensor with values
+        nt = torch.nested.nested_tensor(elements)
+        TensorDict(x=nt, y=torch.ones(2)).memmap(tmp_path / name)
+        loaded = TensorDict.load_memmap(tmp_path / name, device="meta")
+        assert loaded["x"].device.type == loaded["y"].device.type == "meta"
+        with FakeTensorMode():
+            loaded = TensorDict.load_memmap(tmp_path / name)
+        assert isinstance(loaded["x"], FakeTensor)
+
+    @pytest.mark.parametrize("elements", no_values.values(), ids=no_values)
+    def test_load_no_values_directory(self, tmp_path, elements):
+        # #4134: the other ways to load, over a save that has values
+        nt = torch.nested.nested_tensor(elements, dtype=torch.int16)
+        with_values = torch.nested.nested_tensor([torch.ones(2), torch.ones(3)])
+        path = tmp_path / "save"
+        TensorDict({"a b": with_values}).memmap(path)
+        td = TensorDict({"a b": nt}).memmap(path)
+        for loaded in (
+            TensorDict.load_memmap(path),
+            TensorDict({"a b": with_values}).load_memmap_(path),
+            td.memmap_refresh_(),
+        ):
+            self._check_no_values(loaded["a b"], elements)
+        path = tmp_path / "legacy"
+        TensorDict({"a b": nt}).memmap(path, robust_key=False)
+        self._check_no_values(TensorDict.load_memmap(path)["a b"], elements)
+
+    @pytest.mark.parametrize("name", ["save", "save.tdz"])
+    def test_load_missing_values(self, tmp_path, name):
+        # #4134: a missing file of a nested tensor that has values, or whose
+        # metadata or shapes are damaged, is still an incomplete save
+        x = torch.nested.nested_tensor([torch.zeros(0), torch.ones(3)])
+        empty = torch.nested.nested_tensor([torch.zeros(0), torch.zeros(0)])
+        scalars = torch.nested.nested_tensor([torch.tensor(1.0), torch.tensor(2.0)])
+        path = tmp_path / "save"
+        td = TensorDict(x=x, short=empty, missing=empty, scalars=scalars)
+        td.update({"bad_dtype": empty, "bad_shape": empty}).memmap(path)
+        metadata = json.loads((path / "meta.json").read_text())
+        metadata["bad_dtype"]["dtype"] = "torch.unknown"
+        metadata["bad_shape"]["shape"] = [2]
+        (path / "meta.json").write_text(json.dumps(metadata))
+        os.remove(path / "x.memmap")
+        os.remove(path / "scalars.memmap")
+        os.remove(path / "missing.shape.memmap")
+        os.truncate(path / "short.shape.memmap", 8)
+        if name.endswith(".tdz"):
+            with zipfile.ZipFile(tmp_path / name, "w") as archive:
+                for file in path.iterdir():
+                    archive.write(file, file.name)
+        assert list(TensorDict.load_memmap(tmp_path / name).keys()) == []
+
+    @pytest.mark.parametrize("filename", [None, "file"])
+    @pytest.mark.parametrize(
+        "tensor",
+        [
+            torch.ones(6),
+            torch.ones(1),
+            torch.nested.nested_tensor([torch.ones(2), torch.ones(3)]),
+        ],
+        ids=["plain", "one_value", "nested"],
+    )
+    def test_from_tensor_shape_without_values(self, tmp_path, tensor, filename):
+        # #4134: the values must not be lost without an error
+        if filename is not None:
+            filename = tmp_path / filename
+        for shape in (torch.zeros(2, 1, dtype=torch.long), torch.zeros(0, 0).long()):
+            with pytest.raises(RuntimeError, match="shape has no values"):
+                MemoryMappedTensor.from_tensor(tensor, shape=shape, filename=filename)
+        assert not list(tmp_path.iterdir())
+
+    @pytest.mark.parametrize("shape", [(0, 0), (0, 1), (0, 3)])
+    def test_shape_without_rows(self, tmp_path, shape):
+        # #4134: torch crashes for such a shape with columns
+        shape = torch.zeros(shape, dtype=torch.long)
+        kwargs = {"shape": shape, "dtype": torch.int16}
+        file = tmp_path / "file"
+        file.write_bytes(b"12")
+        td = TensorDict().memmap_(tmp_path / "td")
+        nt = torch.nested.nested_tensor([], dtype=torch.int16)
+        # narrow keeps the columns of the shape: (0, 1)
+        narrow = torch.nested.nested_tensor([torch.ones(2)], dtype=torch.int16)
+        narrow = narrow.narrow(0, 0, 0)
+        for name in ("narrow", "narrow.tdz"):
+            TensorDict(x=narrow).memmap(tmp_path / name)
+            loaded = TensorDict.load_memmap(tmp_path / name)["x"]
+            self._check_no_values(loaded, [], type(loaded))
+        for tensor in (
+            td.make_memmap("x", **kwargs),
+            TensorDict.load_memmap(tmp_path / "td")["x"],
+            MemoryMappedTensor.empty(**kwargs),
+            MemoryMappedTensor.zeros(filename=tmp_path / "zeros", **kwargs),
+            MemoryMappedTensor.from_filename(file, **kwargs),
+            pickle.loads(
+                pickle.dumps(MemoryMappedTensor.from_filename(file, **kwargs))
+            ),
+            MemoryMappedTensor.from_tensor(nt, shape=shape, filename=tmp_path / "nt"),
+            MemoryMappedTensor.from_storage(torch.ones(1).untyped_storage(), **kwargs),
+        ):
+            self._check_no_values(tensor, [])
+        assert file.read_bytes() == b"12"
 
 
 class TestReadWrite:
@@ -2279,6 +2508,1790 @@ def test_memmap_inplace_shared_subtd_non_conflicting(tmp_path):
         Path(out_ni["b", "c"].filename).resolve()
         == (tmp_path / "noninplace" / "b" / "c.memmap").resolve()
     )
+
+
+@tensorclass
+class _TC4158:
+    a: torch.Tensor
+
+
+class TestLazyStackMappedElsewhere:
+    """#4158: a lazy stack with a tensor mapped to a file elsewhere raises before it changes a file."""
+
+    @staticmethod
+    def _files(path):
+        return {file: file.read_bytes() for file in path.rglob("*") if file.is_file()}
+
+    @staticmethod
+    def _pair(kind):
+        """A tensordict of zeros with a lazy stack, and a dense one of ones."""
+        zeros = lazy_stack([TensorDict(a=torch.zeros(3)) for _ in range(2)])
+        ones = TensorDict(a=torch.ones(2, 3), batch_size=[2], names=["time"])
+        if kind == "entry":
+            return TensorDict(n=zeros), TensorDict(n=ones, batch_size=[2])
+        if kind == "nested stacks":
+            return lazy_stack([zeros, zeros.clone()]), torch.stack([ones, ones])
+        if kind == "tensorclass":
+            return _TC4158.from_tensordict(zeros), _TC4158.from_tensordict(ones)
+        return zeros, ones
+
+    def _check(self, call, saved, path):
+        files = self._files(path)
+        with pytest.raises(RuntimeError, match="already has a file associated"):
+            call()
+        assert self._files(path) == files
+        loaded = type(saved).load_memmap(path)
+        assert (loaded == saved).all()
+        assert loaded.batch_size == saved.batch_size
+        assert loaded.names == saved.names
+
+    @pytest.mark.parametrize("kind", ["root", "entry", "nested stacks", "tensorclass"])
+    def test_load_memmap_(self, tmp_path, kind):
+        td, saved = self._pair(kind)
+        td.memmap_(tmp_path / "td")
+        saved.memmap(tmp_path / "saved")
+        self._check(
+            lambda: td.load_memmap_(tmp_path / "saved"), saved, tmp_path / "saved"
+        )
+        # the data is loaded
+        assert (td == saved).all()
+        assert not td.is_locked
+
+    def test_memmap_refresh_(self, tmp_path):
+        td, saved = self._pair("entry")
+        td.memmap_(tmp_path)
+        saved.memmap(tmp_path)
+        # the member directories of the older stack stay beside the dense save
+        assert (tmp_path / "n" / "0" / "meta.json").exists()
+        self._check(td.memmap_refresh_, saved, tmp_path)
+
+    @pytest.mark.parametrize("inplace", [True, False])
+    def test_last_member(self, tmp_path, inplace):
+        # only the last tensor is mapped elsewhere: the ones before it are not
+        # written, over an older stack along another dim
+        rows = [TensorDict(a=torch.ones(2), batch_size=[2]) for _ in range(2)]
+        saved = lazy_stack(rows, 1)
+        saved.memmap(tmp_path / "saved")
+        td, _ = self._pair("root")
+        td.tensordicts[1].memmap_(tmp_path / "td")
+        save = td.memmap_ if inplace else td.memmap
+        self._check(lambda: save(tmp_path / "saved"), saved, tmp_path / "saved")
+        assert not td.tensordicts[0].is_locked
+        td.memmap(tmp_path / "saved", copy_existing=True)
+        assert (TensorDict.load_memmap(tmp_path / "saved") == td).all()
+
+    @pytest.mark.parametrize("relative", [True, False])
+    def test_own_directory(self, tmp_path, monkeypatch, relative):
+        monkeypatch.chdir(tmp_path)
+        path = Path("td") if relative else tmp_path / "td"
+        td = self._pair("nested stacks")[0].memmap_(path)
+        files = self._files(tmp_path)
+        assert td.memmap_(path) is td
+        assert (td.memmap(path) == td).all()
+        assert self._files(tmp_path) == files
+
+    def test_requires_grad(self, tmp_path):
+        # the data of a tensor that requires grad is copied
+        rows = self._pair("root")[0].memmap_(tmp_path / "td").tensordicts
+        td = lazy_stack(
+            [TensorDict(a=row["a"].detach().requires_grad_()) for row in rows]
+        )
+        td.memmap(tmp_path / "saved")
+        assert (TensorDict.load_memmap(tmp_path / "saved") == 0).all()
+
+    def test_key_outside(self, tmp_path):
+        # with robust_key=False, the file of an absolute key is not in the
+        # directory of the member
+        td = lazy_stack([TensorDict({str(tmp_path / "a"): torch.ones(3)})])
+        td.memmap_(tmp_path / "td", robust_key=False)
+        assert (tmp_path / "a.memmap").exists()
+        assert td.memmap_(tmp_path / "td", robust_key=False) is td
+
+
+@tensorclass
+class _TC4183:
+    a: torch.Tensor
+    b: torch.Tensor
+    s: str = "x"
+
+
+class _Typed4183(TypedTensorDict):
+    a: Any
+    b: Any
+
+
+@tensorclass
+class _TC4174:
+    n: _TC4183
+
+
+@tensorclass
+class _Named4174:
+    _saved_folder: torch.Tensor
+    a: torch.Tensor
+
+
+@tensorclass
+class _Held4174:
+    a: torch.Tensor
+    s: Any
+
+
+@tensorclass
+class _Data4174:
+    a: torch.Tensor
+    b: torch.Tensor
+    x: Any = None
+
+
+# #4174: memmap_() without a path proves its tensors' files through
+# /proc/self/maps; without it (macOS, Windows), it raises, as before
+_HAS_PROC_MAPS = os.path.exists("/proc/self/maps")
+
+
+class TestFailedSaveKeepsOlderSave:
+    # #4183: a save that raises for a tensor mapped to another file wrote the
+    # entries before that tensor, so an older save loaded as a mix of values
+
+    KINDS = ["dense", "nested", "tensorclass", "held", "typed", "typed_tc", "lazy"]
+
+    @staticmethod
+    def _td(kind, value, b=None):
+        """A tensordict filled with ``value``, except for its last tensor ``b``."""
+        a = torch.full((2, 3), value)
+        b = a.clone() if b is None else b
+        td = TensorDict(a=a, b=b, batch_size=[2])
+        if kind == "nested":
+            return TensorDict(a=a, n=TensorDict(m=td), batch_size=[2])
+        if kind == "tensorclass":
+            return _TC4183(a=a, b=b, s=str(value), batch_size=[2])
+        if kind == "held":
+            tc = _TC4183(a=a, b=b, s=str(value), batch_size=[2])
+            return TensorDict(a=a, n=tc, batch_size=[2])
+        if kind == "typed":
+            return _Typed4183.from_tensordict(td)
+        if kind == "typed_tc":
+            tc = _TC4183(a=a, b=b, batch_size=[2])
+            return TensorDict(a=a, n=_Typed4183.from_tensordict(tc))
+        if kind == "lazy":
+            rows = [TensorDict(a=a, b=a.clone()), TensorDict(a=a, b=b)]
+            return TensorDict(a=a, n=lazy_stack(rows))
+        return td
+
+    @staticmethod
+    def _files(path):
+        return {
+            str(file.relative_to(path)): file.read_bytes() if file.is_file() else None
+            for file in Path(path).rglob("*")
+        }
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("method", ["memmap", "memmap_", "save"])
+    @pytest.mark.parametrize("kind", KINDS)
+    def test_older_save(self, tmp_path, kind, method, num_threads):
+        self._td(kind, 0.0).memmap(tmp_path / "td")
+        b = MemoryMappedTensor.from_tensor(torch.ones(2, 3), filename=tmp_path / "b")
+        td = self._td(kind, 1.0, b)
+        before = self._files(tmp_path)
+        for path in ("td", "new"):
+            with pytest.raises(RuntimeError, match="already has a file associated"):
+                getattr(td, method)(tmp_path / path, num_threads=num_threads)
+            assert self._files(tmp_path) == before
+        assert not td.is_memmap()
+        assert not td.is_locked
+        loaded = TensorDict.load_memmap(tmp_path / "td")
+        assert (loaded == 0).all()
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("held", [False, True])
+    @pytest.mark.parametrize("kind", ["view", "params", "params_lazy"])
+    def test_wrapped(self, tmp_path, kind, held, num_threads):
+        # a view of another tensordict saves its source, and a TensorDictParams
+        # the tensordict in it
+        def wrapped(value, b=None):
+            td = self._td("dense" if kind == "params" else "lazy", value, b)
+            if kind == "view":
+                td = td["n"]._get_sub_tensordict(slice(0, 2))
+            else:
+                td = TensorDictParams(td, no_convert="skip")
+            return TensorDict(a=torch.full((2,), value), n=td) if held else td
+
+        wrapped(0.0).memmap(tmp_path / "td")
+        b = MemoryMappedTensor.from_tensor(torch.ones(2, 3), filename=tmp_path / "b")
+        before = self._files(tmp_path)
+        with pytest.raises(RuntimeError, match="already has a file associated"):
+            wrapped(1.0, b).memmap(tmp_path / "td", num_threads=num_threads)
+        assert self._files(tmp_path) == before
+        td = wrapped(1.0).memmap(tmp_path / "new", num_threads=num_threads)
+        td.memmap(tmp_path / "new", num_threads=num_threads)
+        loaded = TensorDict.load_memmap(tmp_path / "new")
+        assert all((leaf == 1).all() for leaf in loaded.values(True, True))
+
+    def test_own_memmap(self, tmp_path):
+        # a subclass that saves in its own way is left to do so
+        class Copied(TensorDict):
+            def _memmap_(self, **kwargs):
+                return super()._memmap_(**{**kwargs, "copy_existing": True})
+
+        a = MemoryMappedTensor.from_tensor(torch.ones(3), filename=tmp_path / "a")
+        td = TensorDict(n=Copied(a=a)).memmap(tmp_path / "td")
+        assert (td["n", "a"] == 1).all()
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("kind", KINDS)
+    def test_saves_again(self, tmp_path, kind, num_threads):
+        # each tensor is mapped to its own file: no error
+        td = self._td(kind, 1.0).memmap_(tmp_path)
+        before = self._files(tmp_path)
+        assert td.memmap_(tmp_path, num_threads=num_threads) is td
+        td.memmap(tmp_path, num_threads=num_threads)
+        assert self._files(tmp_path) == before
+        loaded = TensorDict.load_memmap(tmp_path)
+        assert loaded.memmap_(tmp_path, num_threads=num_threads) is loaded
+        assert (TensorDict.load_memmap(tmp_path) == 1).all()
+
+    @pytest.mark.parametrize("robust_key", [True, None])
+    @pytest.mark.parametrize("key", ["", ".", "a/b", "\u00e9", "%2F"])
+    def test_keys(self, tmp_path, monkeypatch, key, robust_key):
+        monkeypatch.chdir(tmp_path)
+        td = TensorDict({key: torch.zeros(3), "n": {key: {key: torch.zeros(3)}}})
+        td.memmap_("td", robust_key=robust_key)
+        for path in ("td", "./td/", tmp_path / "td"):
+            assert td.memmap_(path, robust_key=robust_key) is td
+        before = self._files(tmp_path)
+        td = TensorDict(a=torch.ones(3), n=td["n"])
+        with pytest.raises(RuntimeError, match="already has a file associated"):
+            td.memmap(tmp_path / "td" / "n", robust_key=robust_key)
+        assert self._files(tmp_path) == before
+
+    def test_copied_tensors(self, tmp_path):
+        # a mapped tensor that is copied still saves
+        self._td("dense", 0.0).memmap(tmp_path / "td")
+        b = MemoryMappedTensor.from_tensor(torch.ones(2, 3), filename=tmp_path / "b")
+        td = self._td("dense", 1.0, b)
+        td.memmap(tmp_path / "td", copy_existing=True)
+        assert (TensorDict.load_memmap(tmp_path / "td") == 1).all()
+        td.memmap_like(tmp_path / "like")
+        td = self._td("dense", 2.0, b.detach().requires_grad_())
+        gc.collect()  # Windows cannot truncate a file that is mapped
+        td.memmap(tmp_path / "td")
+        assert (TensorDict.load_memmap(tmp_path / "td")["b"] == 1).all()
+
+    def _raises_without_proc(self, root, call):
+        """Without /proc/self/maps, ``call`` raises, as before #4174, and writes nothing."""
+        before = self._files(root)
+        with pytest.raises(RuntimeError, match="already has a file associated"):
+            call()
+        assert self._files(root) == before
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("method", ["memmap_", "memmap", "save"])
+    def test_tensorclass_without_path(self, tmp_path, method, num_threads):
+        # #4174: memmap_() saves into the folder of the save; memmap() and
+        # save() raise, and the save still loads
+        self._td("tensorclass", 1.0).memmap(tmp_path)
+        before = self._files(tmp_path)
+        tc = _TC4183.load_memmap(tmp_path)
+        if method == "memmap_":
+            tc.unlock_()
+            tc.a = torch.full((2, 3), 2.0)
+            gc.collect()  # Windows cannot truncate a file that is mapped
+            if not _HAS_PROC_MAPS:
+                self._raises_without_proc(
+                    tmp_path, lambda: tc.memmap_(num_threads=num_threads)
+                )
+                return
+            assert tc.memmap_(num_threads=num_threads) is tc
+            assert (_TC4183.load_memmap(tmp_path).a == 2).all()
+        else:
+            with pytest.raises(RuntimeError, match="already has a file associated"):
+                getattr(tc, method)(num_threads=num_threads)
+            assert self._files(tmp_path) == before
+            assert tc.memmap_(tmp_path) is tc
+            assert self._files(tmp_path) == before
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("change", ["none", "one"])
+    @pytest.mark.parametrize("source", ["load", "load_memmap_"])
+    def test_tensorclass_memmap_without_path(
+        self, tmp_path, source, change, num_threads
+    ):
+        # #4174: memmap_() without a path saves into the folder of the save,
+        # as memmap_(path) does, if a tensor is still mapped to a file there
+        for path in ("tc", "twin"):
+            tc = self._td("tensorclass", 1.0)
+            tc.memmap(tmp_path / path)
+            if source == "load":
+                tc = _TC4183.load_memmap(tmp_path / path)
+            else:
+                tc.load_memmap_(tmp_path / path)
+            if change != "none":
+                tc.unlock_()
+                tc.a = torch.full((2, 3), 2.0)
+            gc.collect()  # Windows cannot truncate a file that is mapped
+            if path == "tc":
+                if not _HAS_PROC_MAPS:
+                    self._raises_without_proc(
+                        tmp_path, lambda tc=tc: tc.memmap_(num_threads=num_threads)
+                    )
+                    return
+                assert tc.memmap_(num_threads=num_threads) is tc
+            else:
+                tc.memmap_(tmp_path / path, num_threads=num_threads)
+            assert tc.saved_path == tmp_path / path / "_tensordict"
+        assert self._files(tmp_path / "tc") == self._files(tmp_path / "twin")
+        assert not (tmp_path / "tc" / "_tensordict" / "_tensordict").exists()
+        loaded = _TC4183.load_memmap(tmp_path / "tc")
+        assert (loaded.a == (1.0 if change == "none" else 2.0)).all()
+
+    @pytest.mark.parametrize("holder", ["tensorclass", "tensordict"])
+    def test_nested_tensorclass_memmap_without_path(self, tmp_path, holder):
+        # #4174: a field n of a tensorclass saves into path/_tensordict/n, an
+        # entry n of a tensordict into path/n
+        cls = _TC4174 if holder == "tensorclass" else TensorDict
+        folder = "_tensordict/n" if holder == "tensorclass" else "n"
+        for path in ("tc", "twin"):
+            cls(n=self._td("tensorclass", 1.0), batch_size=[2]).memmap(tmp_path / path)
+            top = cls.load_memmap(tmp_path / path)
+            top.unlock_()
+            n = top.n if holder == "tensorclass" else top["n"]
+            n.a = torch.full((2, 3), 2.0)
+            gc.collect()  # Windows cannot truncate a file that is mapped
+            if path == "tc":
+                if not _HAS_PROC_MAPS:
+                    self._raises_without_proc(tmp_path, n.memmap_)
+                    return
+                assert n.memmap_() is n
+            else:
+                n.memmap_(tmp_path / path / folder)
+            assert n.saved_path == tmp_path / path / folder / "_tensordict"
+        assert self._files(tmp_path / "tc") == self._files(tmp_path / "twin")
+        loaded = cls.load_memmap(tmp_path / "tc")
+        assert (loaded.get(("n", "a")) == 2).all()
+        assert (loaded.get(("n", "b")) == 1).all()
+
+    def test_tensorclass_memmap_without_path_returns_early(self, tmp_path):
+        # #4174: with return_early=True, the future raises, as before
+        self._td("tensorclass", 1.0).memmap(tmp_path)
+        tc = _TC4183.load_memmap(tmp_path)
+        future = tc.memmap_(num_threads=2, return_early=True)
+        with pytest.raises(RuntimeError, match="already has a file associated"):
+            future.result()
+
+    @pytest.mark.parametrize("copy_existing", [False, True])
+    def test_tensorclass_all_new_memmap_without_path(self, tmp_path, copy_existing):
+        # #4174: if no tensor is mapped to a file of the save, memmap_() without
+        # a path writes the second copy, as before, and a tensor kept from
+        # the load keeps its values
+        self._td("tensorclass", 1.0).memmap(tmp_path)
+        tc = _TC4183.load_memmap(tmp_path)
+        kept = tc.a
+        tc.unlock_()
+        tc.a, tc.b = torch.full((2, 3), 2.0), torch.full((2, 3), 2.0)
+        assert tc.memmap_(copy_existing=copy_existing) is tc
+        assert tc.saved_path == tmp_path / "_tensordict" / "_tensordict"
+        assert (kept == 1).all()
+        assert (_TC4183.load_memmap(tmp_path).a == 2).all()
+
+    @pytest.mark.parametrize("kind", ["tensorclass", "field", "field_of_top"])
+    def test_tensorclass_mapped_to_second_copy(self, tmp_path, kind):
+        # #4174: a tensor mapped to the second copy that memmap_() without a
+        # path writes for an all-new instance, in folder/_tensordict/_tensordict,
+        # takes the route of before: there, the file is its own
+        def load():
+            if kind == "tensorclass":
+                tc = _TC4183.load_memmap(tmp_path)
+                tc.unlock_()
+                return tc, tc
+            top = _TC4174.load_memmap(tmp_path)
+            top.unlock_()
+            return top, top.n
+
+        tc = self._td("tensorclass", 1.0)
+        (tc if kind == "tensorclass" else _TC4174(n=tc, batch_size=[2])).memmap(
+            tmp_path
+        )
+        (top, tc), (other_top, other) = load(), load()
+        tc.a, tc.b = torch.full((2, 3), 2.0), torch.full((2, 3), 2.0)
+        caller = top if kind == "field_of_top" else tc
+        assert caller.memmap_() is caller
+        folder = caller.saved_path
+        assert folder.name == "_tensordict" and folder.parent.name == "_tensordict"
+        # an instance loaded before, with a tensor of the second copy
+        second = tc.a
+        top, tc = other_top, other
+        tc.a, tc.b = second, torch.full((2, 3), 3.0)
+        caller = top if kind == "field_of_top" else tc
+        before = {
+            name: data
+            for name, data in self._files(tmp_path).items()
+            if not name.startswith(str(folder.relative_to(tmp_path)))
+        }
+        gc.collect()  # Windows cannot truncate a file that is mapped
+        assert caller.memmap_() is caller
+        assert caller.saved_path == folder
+        after = self._files(tmp_path)
+        assert {name: after[name] for name in before} == before
+        assert (tc.a == 2).all() and (tc.b == 3).all()
+
+    def test_field_named_as_the_record(self, tmp_path):
+        # #4174: the folder that memmap_() without a path saves into is kept
+        # under a key that no field has
+        tc = _Named4174(_saved_folder=torch.zeros(2), a=torch.zeros(2), batch_size=[2])
+        saved = tc.memmap(tmp_path)
+        loaded = _Named4174.load_memmap(tmp_path)
+        if _HAS_PROC_MAPS:
+            loaded.memmap_()
+            assert loaded.saved_path == tmp_path / "_tensordict"
+        else:
+            self._raises_without_proc(tmp_path, loaded.memmap_)
+        for tc in (saved, loaded):
+            assert type(tc._saved_folder) is MemoryMappedTensor
+
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="a mapped file can't be moved or deleted"
+    )
+    @pytest.mark.parametrize(
+        "how",
+        [
+            "rename",
+            "rmtree",
+            "resave",
+            "reuse",
+            "leaf_deleted",
+            "leaf_replaced",
+            "leaf_rewritten",
+            "lazy_member_replaced",
+            "non_tensor_mapped",
+            "non_tensor_list",
+            "non_tensor_dict",
+        ],
+    )
+    def test_tensorclass_moved_without_path(self, tmp_path, how):
+        # #4174: if a tensor no longer maps the file at its path (the save was
+        # moved, deleted, replaced by another save, or a file of it replaced),
+        # memmap_() raises, as before, and nothing is written
+        path = tmp_path / "a"
+        if how == "lazy_member_replaced":
+            rows = [TensorDict(x=torch.ones(())), TensorDict(x=torch.ones(()))]
+            _Held4174(a=torch.ones(2), s=lazy_stack(rows), batch_size=[2]).memmap(path)
+            tc = _Held4174.load_memmap(path)
+            member = path / "_tensordict" / "s" / "0" / "x.memmap"
+            (tmp_path / "new").write_bytes(torch.tensor(5.0).numpy().tobytes())
+            os.replace(tmp_path / "new", member)
+            before = self._files(tmp_path)
+            with pytest.raises(RuntimeError, match="already has a file associated"):
+                tc.memmap_()
+            assert self._files(tmp_path) == before
+            return
+        if how.startswith("non_tensor"):
+            # a non-tensor entry holds a tensor that maps a file of the save
+            ones = torch.ones(2)
+            _Data4174(a=ones, b=ones, x="s", batch_size=[2]).memmap(path)
+            tc = _Data4174.load_memmap(path)
+            tc.unlock_()
+            data = {"mapped": tc.b, "list": [tc.b], "dict": {"k": tc.b}}
+            tc.x = NonTensorData(data[how.split("_")[-1]])
+            tc.b = torch.zeros(2)
+            b = path / "_tensordict" / "b.memmap"
+            (tmp_path / "new").write_bytes(torch.full((2,), 5.0).numpy().tobytes())
+            os.replace(tmp_path / "new", b)
+            before = self._files(tmp_path)
+            with pytest.raises(RuntimeError, match="already has a file associated"):
+                tc.memmap_()
+            assert self._files(tmp_path) == before
+            return
+        self._td("tensorclass", 1.0).memmap(path)
+        meta = path / "_tensordict" / "meta.json"
+        mtime = meta.stat().st_mtime_ns
+        tc = _TC4183.load_memmap(path)
+        tc.unlock_()
+        if how != "leaf_deleted":
+            tc.a = torch.full((2, 3), 2.0)
+        if how == "rename":
+            os.rename(path, tmp_path / "b")
+        elif how in ("rmtree", "resave", "reuse"):
+            shutil.rmtree(path)
+        if how in ("resave", "reuse"):
+            self._td("tensorclass", 5.0).memmap(path)
+        if how == "reuse":
+            # a coarse clock gives the new meta.json the time of the old one
+            os.utime(meta, ns=(mtime, mtime))
+        b = path / "_tensordict" / "b.memmap"
+        if how == "leaf_deleted":
+            b.unlink()
+        elif how == "leaf_replaced":
+            (tmp_path / "new").write_bytes(b.read_bytes())
+            os.replace(tmp_path / "new", b)
+        elif how == "leaf_rewritten":
+            data = b.read_bytes()
+            b.unlink()
+            b.write_bytes(data)
+        before = self._files(tmp_path)
+        with pytest.raises(RuntimeError, match="already has a file associated"):
+            tc.memmap_()
+        assert self._files(tmp_path) == before
+        if how in ("resave", "reuse"):
+            loaded = _TC4183.load_memmap(path)
+            assert (loaded.a == 5).all() and (loaded.b == 5).all()
+        elif how in ("rename", "rmtree"):
+            assert not path.exists()
+
+    def test_tensorclass_rewritten_in_place_without_path(self, tmp_path):
+        # #4174: another save written over the files of the save keeps them,
+        # so the instance reads it: memmap_() saves what the instance holds
+        path = tmp_path / "a"
+        self._td("tensorclass", 1.0).memmap(path)
+        tc = _TC4183.load_memmap(path)
+        tc.unlock_()
+        tc.a = torch.full((2, 3), 2.0)
+        self._td("tensorclass", 5.0).memmap(path)
+        assert (tc.b == 5).all()
+        if not _HAS_PROC_MAPS:
+            self._raises_without_proc(tmp_path, tc.memmap_)
+            return
+        assert tc.memmap_() is tc
+        loaded = _TC4183.load_memmap(path)
+        assert (loaded.a == 2).all() and (loaded.b == 5).all()
+        assert loaded.s == tc.s
+
+    def test_tensorclass_without_proc_without_path(self, tmp_path, monkeypatch):
+        # #4174: without /proc/self/maps (macOS, Windows), memmap_() without
+        # a path raises, as before
+        def no_proc(*args, **kwargs):
+            raise FileNotFoundError("/proc/self/maps")
+
+        self._td("tensorclass", 1.0).memmap(tmp_path)
+        tc = _TC4183.load_memmap(tmp_path)
+        before = self._files(tmp_path)
+        monkeypatch.setattr(td_serialization, "open", no_proc, raising=False)
+        with pytest.raises(RuntimeError, match="already has a file associated"):
+            tc.memmap_()
+        assert self._files(tmp_path) == before
+
+    @pytest.mark.parametrize("method", ["memmap", "memmap_", "save"])
+    def test_tensorclass_saved_memmap_without_path(self, tmp_path, method):
+        # #4174: after a save with a path, rather than a load, memmap_()
+        # without a path raises, as before, and nothing is written
+        tc = getattr(self._td("tensorclass", 1.0), method)(tmp_path)
+        tc.unlock_()
+        tc.a = torch.full((2, 3), 2.0)
+        before = self._files(tmp_path)
+        with pytest.raises(RuntimeError, match="already has a file associated"):
+            tc.memmap_()
+        assert self._files(tmp_path) == before
+
+    @pytest.mark.parametrize(
+        "case", ["no_meta", "file", "missing", "symlink", "permission", "archive"]
+    )
+    def test_tensorclass_load_finds_tensors(self, tmp_path, case):
+        # #4174: the load finds the folder of the tensors, or raises, as before
+        path = tmp_path / ("a.tdz" if case == "archive" else "a")
+        self._td("tensorclass", 1.0).memmap(path)
+        folder = path / "_tensordict"
+        error = {"no_meta": FileNotFoundError, "missing": ValueError}.get(case)
+        if case == "no_meta":
+            (folder / "meta.json").unlink()
+        elif case == "file":
+            shutil.rmtree(folder)
+            folder.write_text("")
+            error = ValueError
+        elif case == "missing":
+            shutil.rmtree(folder)
+        elif case == "symlink":
+            if sys.platform == "win32":
+                pytest.skip("symlinks need privileges on Windows")
+            folder.rename(tmp_path / "real")
+            folder.symlink_to(tmp_path / "real", target_is_directory=True)
+        elif case == "permission":
+            if sys.platform == "win32" or os.geteuid() == 0:
+                pytest.skip("needs POSIX permissions, not as root")
+            folder.chmod(0)
+            error = PermissionError
+        try:
+            if error is None:
+                assert (_TC4183.load_memmap(path).a == 1).all()
+            else:
+                with pytest.raises(error):
+                    _TC4183.load_memmap(path)
+        finally:
+            if case == "permission":
+                folder.chmod(0o755)
+
+    @pytest.mark.parametrize("folder", ["same", "other"])
+    def test_tensorclass_saved_in_place_then_without_path(self, tmp_path, folder):
+        # #4174: after an in-place save of a loaded instance, memmap_() without
+        # a path raises, as before, or saves into the folder of that save,
+        # which then loads as the instance
+        self._td("tensorclass", 1.0).memmap(tmp_path / "a")
+        tc = _TC4183.load_memmap(tmp_path / "a")
+        tc.unlock_()
+        tc.a = torch.full((2, 3), 2.0)
+        gc.collect()  # Windows cannot truncate a file that is mapped
+        target = tmp_path / ("a" if folder == "same" else "b")
+        assert tc.memmap_(target, copy_existing=folder == "other") is tc
+        tc.unlock_()
+        tc.a = torch.full((2, 3), 3.0)
+        gc.collect()
+        before = self._files(tmp_path)
+        try:
+            out = tc.memmap_()
+        except RuntimeError as err:
+            assert "already has a file associated" in str(err)
+            assert self._files(tmp_path) == before
+        else:
+            assert out is tc
+            assert tc.saved_path == target / "_tensordict"
+            loaded = _TC4183.load_memmap(target)
+            assert (loaded.a == 3).all() and (loaded.b == 1).all()
+            assert loaded.s == tc.s
+
+    @pytest.mark.parametrize("kind", ["lazy", "lazy_tensorclass", "typed"])
+    def test_tensorclass_other_containers_without_path(self, tmp_path, kind):
+        # #4174: a field that holds a container other than a TensorDict or a
+        # tensorclass over one keeps the error of memmap_() without a path
+        if kind == "lazy":
+            rows = [TensorDict(x=torch.ones(())), TensorDict(x=torch.ones(()))]
+            held = lazy_stack(rows)
+        elif kind == "lazy_tensorclass":
+            held = lazy_stack([self._td("tensorclass", 1.0) for _ in range(2)])
+        else:
+            held = _Typed4183(a=torch.ones(2), b=torch.ones(2), batch_size=[2])
+        _Held4174(a=torch.ones(2), s=held, batch_size=[2]).memmap(tmp_path)
+        tc = _Held4174.load_memmap(tmp_path)
+        if kind == "typed":
+            # it loads as a TensorDict: wrap its mapped tensors again
+            tc.unlock_()
+            tc.s = _Typed4183.from_tensordict(tc.s)
+        before = self._files(tmp_path)
+        with pytest.raises(RuntimeError, match="already has a file associated"):
+            tc.memmap_()
+        assert self._files(tmp_path) == before
+
+    def test_loaded_tensorclass_attributes(self, tmp_path):
+        # #4174: the folder that memmap_() without a path saves into is not
+        # among the attributes of a loaded tensorclass, nor in its pickle
+        self._td("tensorclass", 1.0).memmap(tmp_path)
+        tc = _TC4183.load_memmap(tmp_path)
+        assert list(tc.__dict__) == ["_tensordict", "_non_tensordict"]
+        assert sorted(vars(tc)) == ["_non_tensordict", "_tensordict"]
+        assert not any(name.startswith("#") for name in dir(tc))
+        # the tensordict pickles as one loaded on its own
+        td = TensorDict.load_memmap(tmp_path / "_tensordict")
+        assert pickle.dumps(tc._tensordict) == pickle.dumps(td)
+
+    def test_tensordict_of_tensorclass_without_path(self, tmp_path):
+        # #4174: the tensordict of a saved tensorclass still saves into its
+        # own folder, and memmap_refresh_() still works
+        self._td("tensorclass", 1.0).memmap(tmp_path)
+        before = self._files(tmp_path)
+        td = TensorDict.load_memmap(tmp_path / "_tensordict")
+        assert td.memmap_() is td
+        assert self._files(tmp_path) == before
+        tc = self._td("tensorclass", 1.0).memmap_(tmp_path)
+        assert tc.memmap_refresh_() is tc
+        assert self._files(tmp_path) == before
+
+    def test_lazy_stack_over_dense(self, tmp_path):
+        # the tensor before the lazy stack was new, and the stack was not
+        dense = TensorDict(a=torch.zeros(2), batch_size=[2])
+        TensorDict(b=torch.zeros(2), n=dense).memmap(tmp_path / "td")
+        rows = [TensorDict(a=torch.tensor(1.0)) for _ in range(2)]
+        td = TensorDict(b=torch.ones(2), n=lazy_stack(rows).memmap_(tmp_path / "n"))
+        with pytest.raises(RuntimeError, match="already has a file associated"):
+            td.memmap(tmp_path / "td")
+        assert (TensorDict.load_memmap(tmp_path / "td") == 0).all()
+
+    def test_return_early(self, tmp_path):
+        # the future raises the error
+        b = MemoryMappedTensor.from_tensor(torch.ones(2, 3), filename=tmp_path / "b")
+        td = self._td("dense", 1.0, b)
+        future = td.memmap(tmp_path / "td", num_threads=2, return_early=True)
+        with pytest.raises(RuntimeError, match="already has a file associated"):
+            future.result()
+
+
+@tensorclass
+class _TC4190:
+    a: torch.Tensor
+    b: torch.Tensor
+
+
+class TestSaveOverSource:
+    # #4190: a save wrote into a file of the older save before it read another
+    # entry from it, so that entry got the new values
+
+    KINDS = ["dense", "nested", "tensorclass", "typed", "params", "view", "lazy"]
+    HOWS = {
+        "same": lambda tensor: tensor,
+        "detach": lambda tensor: tensor.detach(),
+        "data": lambda tensor: tensor.data,
+        "view": lambda tensor: tensor.view(1, 3).view(3),
+        "requires_grad": lambda tensor: tensor.detach().requires_grad_(),
+    }
+
+    @staticmethod
+    def _td(kind, a, b):
+        if kind == "nested":
+            return TensorDict(n=TensorDict(a=a), m=TensorDict(a=b))
+        if kind == "tensorclass":
+            return TensorDict(n=_TC4190(a=a, b=b))
+        if kind == "typed":
+            return _Typed4183.from_tensordict(TensorDict(a=a, b=b))
+        if kind == "lazy":
+            return TensorDict(n=lazy_stack([TensorDict(a=a), TensorDict(a=b)]))
+        td = TensorDict(a=a, b=b)
+        if kind == "params":
+            return TensorDict(n=TensorDictParams(td, no_convert="skip"))
+        if kind == "view":
+            td = TensorDict(a=a[None], b=b[None], batch_size=[1])
+            return TensorDict(n=td._get_sub_tensordict(slice(0, 1)))
+        return td
+
+    @staticmethod
+    def _leaves(td):
+        return [leaf.reshape(-1).tolist() for leaf in td.values(True, True)]
+
+    def _check(self, td, path, method="memmap", num_threads=0, **kwargs):
+        """Checks that the save and the returned tensordict have the values of ``td``."""
+        expected = self._leaves(td)
+        kwargs = {"copy_existing": True, "num_threads": num_threads, **kwargs}
+        result = getattr(td, method)(path, **kwargs)
+        if kwargs.get("return_early"):
+            result = result.result()
+        assert self._leaves(TensorDict.load_memmap(path)) == expected
+        if method != "save":
+            assert self._leaves(result) == expected
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("method", ["memmap", "memmap_", "save"])
+    @pytest.mark.parametrize("how", HOWS)
+    @pytest.mark.parametrize("kind", KINDS)
+    def test_swapped(self, tmp_path, kind, how, method, num_threads):
+        if kind == "params" and method == "memmap_":
+            pytest.skip("TensorDictParams refuses memmap_")
+        older = self._td(kind, torch.zeros(3), torch.ones(3)).memmap(tmp_path)
+        if kind == "lazy":
+            tensors = [member["a"] for member in older["n"].tensordicts]
+        else:
+            tensors = older.values(True, True)
+        tensors = [tensor[0] if kind == "view" else tensor for tensor in tensors]
+        a, b = map(self.HOWS[how], tensors)
+        td = self._td(kind, b, a)
+        self._check(td, tmp_path, method, num_threads)
+
+    def test_detached(self, tmp_path):
+        # no error said that the entry is mapped to another file
+        TensorDict(current=torch.tensor(1), previous=torch.tensor(0)).memmap(tmp_path)
+        old = TensorDict.load_memmap(tmp_path)
+        td = TensorDict(current=torch.tensor(2), previous=old["current"].detach())
+        self._check(td, tmp_path, copy_existing=False)
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    def test_lazy_stack_order(self, tmp_path, num_threads):
+        rows = [TensorDict(a=torch.full((3,), i)) for i in range(4)]
+        lazy_stack(rows).memmap(tmp_path)
+        for index in ([1, 0, 3, 2], slice(1, None), slice(None, None, -1)):
+            stack = TensorDict.load_memmap(tmp_path)
+            self._check(stack[index], tmp_path, "memmap", num_threads)
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    def test_nested_tensor(self, tmp_path, num_threads):
+        # the shapes of the old rows are mapped to a file, too
+        def nested(*sizes):
+            return torch.nested.nested_tensor([torch.ones(size) for size in sizes])
+
+        TensorDict(a=nested(2, 3), b=nested(1, 1)).memmap(tmp_path)
+        old = TensorDict.load_memmap(tmp_path)["a"]
+        td = TensorDict(a=nested(4, 1), b=old)
+        td.memmap(tmp_path, copy_existing=True, num_threads=num_threads)
+        loaded = TensorDict.load_memmap(tmp_path)
+        assert loaded["a"]._nested_tensor_size().tolist() == [[4], [1]]
+        assert loaded["b"]._nested_tensor_size().tolist() == [[2], [3]]
+        assert loaded["b"]._nested_tensor_storage_offsets().tolist() == [0, 2]
+
+    @pytest.mark.parametrize("spelling", ["relative", "chdir", "link"])
+    def test_other_path(self, tmp_path, monkeypatch, spelling):
+        monkeypatch.chdir(tmp_path)
+        source, path = "td", tmp_path / "td"
+        if spelling == "link":
+            if sys.platform == "win32":
+                pytest.skip("Windows needs a permission to make links")
+            path.mkdir()
+            source = tmp_path / "link"
+            source.symlink_to(path)
+        self._td("dense", torch.zeros(3), torch.ones(3)).memmap(path)
+        old = TensorDict.load_memmap(source)
+        if spelling == "chdir":
+            (tmp_path / "other").mkdir()
+            monkeypatch.chdir(tmp_path / "other")
+        self._check(self._td("dense", old["b"], old["a"]), path)
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    def test_folder_in_older_save(self, tmp_path, num_threads):
+        # both saves have files x.memmap and n/x.memmap
+        old = TensorDict(x=torch.zeros(3), n=TensorDict(x=torch.ones(3)))
+        old = old.memmap(tmp_path)
+        td = TensorDict(x=torch.full((3,), 2.0), n=TensorDict(x=old["n", "x"]))
+        self._check(td, tmp_path / "n", "memmap", num_threads)
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    def test_copy_on_write(self, tmp_path, num_threads):
+        # the storage of a tensor that is mapped with mode="r" names no file
+        self._td("dense", torch.zeros(3), torch.ones(3)).memmap(tmp_path)
+        old = TensorDict.load_memmap(tmp_path, mode="r")
+        td = self._td("dense", old["b"], old["a"])
+        self._check(td, tmp_path, "memmap", num_threads)
+
+    def test_return_early(self, tmp_path):
+        old = self._td("dense", torch.zeros(3), torch.ones(3)).memmap(tmp_path)
+        td = self._td("dense", old["b"], old["a"])
+        self._check(td, tmp_path, num_threads=2, return_early=True)
+
+    def test_read_first(self, tmp_path):
+        # an entry that is read before its file is written was right, and the
+        # save still writes into that file
+        old = self._td("dense", torch.zeros(3), torch.ones(3)).memmap(tmp_path)
+        td = self._td("dense", old["b"].detach(), torch.full((3,), 2.0))
+        td.memmap(tmp_path)
+        assert self._leaves(TensorDict.load_memmap(tmp_path)) == [[1] * 3, [2] * 3]
+        assert self._leaves(old) == [[1] * 3, [2] * 3]
+
+    @pytest.mark.parametrize("error", ["existsok", "link", "quantized", "sparse"])
+    def test_other_error(self, tmp_path, error):
+        # a save that raises for another reason leaves the older save as it was
+        path = tmp_path / "td"
+        old = self._td("dense", torch.zeros(3), torch.ones(3)).memmap(path)
+        a, kwargs = torch.full((3,), 2.0), {}
+        if error == "existsok":
+            kwargs = {"existsok": False}
+        elif error == "link":
+            if sys.platform == "win32":
+                pytest.skip("Windows needs a permission to make links")
+            (path / "a.memmap").rename(tmp_path / "a")
+            (path / "a.memmap").symlink_to(tmp_path / "a")
+        elif error == "quantized":
+            a = torch.quantize_per_tensor(a, 1.0, 0, torch.quint8)
+        else:
+            a = a.to_sparse()
+        before = TestFailedSaveKeepsOlderSave._files(tmp_path)
+        with pytest.raises((RuntimeError, NotImplementedError)):
+            self._td("dense", a, old["a"].detach()).memmap(path, **kwargs)
+        assert TestFailedSaveKeepsOlderSave._files(tmp_path) == before
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    def test_second_save(self, tmp_path, num_threads):
+        # the older tensordict stays mapped to the files of the save
+        old = self._td("dense", torch.zeros(3), torch.ones(3)).memmap(tmp_path)
+        td = self._td("dense", torch.full((3,), 2.0), old["a"])
+        self._check(td, tmp_path, "memmap", num_threads)
+        assert self._leaves(old) == [[2] * 3, [0] * 3]
+        old["a"].fill_(7)
+        self._check(old, tmp_path, "memmap", num_threads)
+
+    @pytest.mark.skipif(
+        _IS_ROOT or sys.platform == "win32",
+        reason="root and Windows can write to a read-only directory",
+    )
+    def test_read_only_directory(self, tmp_path):
+        old = self._td("dense", torch.zeros(3), torch.ones(3)).memmap(tmp_path)
+        td = self._td("dense", torch.full((3,), 2.0), old["a"])
+        tmp_path.chmod(0o555)
+        try:
+            self._check(td, tmp_path)
+        finally:
+            tmp_path.chmod(0o755)
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    def test_whole_tensors_stay(self, tmp_path, num_threads):
+        # a tensor that starts at the start of its file is not written again
+        td = TensorDict(a=torch.arange(8.0).view(4, 2), batch_size=[4]).memmap(tmp_path)
+        for view in (td, td[:], td[:2]):
+            result = view.memmap(tmp_path, num_threads=num_threads)
+            assert result["a"] is view["a"]
+        loaded = TensorDict.load_memmap(tmp_path)
+        assert loaded["a"].tolist() == [[0.0, 1.0], [2.0, 3.0]]
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("method", ["memmap", "memmap_", "save"])
+    def test_trimmed(self, tmp_path, method, num_threads):
+        # #3431: td[1:].memmap(path) kept the file as it was, so the first rows loaded
+        TensorDict(a=torch.arange(8.0).view(4, 2), batch_size=[4]).memmap(tmp_path)
+        before = TestFailedSaveKeepsOlderSave._files(tmp_path)
+        td = TensorDict.load_memmap(tmp_path)[1:]
+        with pytest.raises(RuntimeError, match="over its own file.*clone"):
+            getattr(td, method)(tmp_path, num_threads=num_threads)
+        assert TestFailedSaveKeepsOlderSave._files(tmp_path) == before
+        assert td["a"].tolist() == [[2.0, 3.0], [4.0, 5.0], [6.0, 7.0]]
+        # the ways out
+        self._check(td, tmp_path / "new", method, num_threads)
+        self._check(td.clone(), tmp_path, method, num_threads)
+
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize("method", ["memmap", "memmap_", "save"])
+    @pytest.mark.parametrize("kind", TestFailedSaveKeepsOlderSave.KINDS)
+    def test_view_among_others(self, tmp_path, kind, method, num_threads):
+        # #3431: the error comes before the other entries are written
+        make = TestFailedSaveKeepsOlderSave._td
+        make(kind, 0.0, torch.arange(8.0).view(2, 4)).memmap(tmp_path)
+        before = TestFailedSaveKeepsOlderSave._files(tmp_path)
+        file = sorted(tmp_path.rglob("b.memmap"))[-1]
+        b = MemoryMappedTensor.from_filename(file, torch.float32, (2, 4))[:, 1:]
+        td = make(kind, 1.0, b)
+        with pytest.raises(RuntimeError, match="over its own file"):
+            getattr(td, method)(tmp_path, num_threads=num_threads)
+        assert TestFailedSaveKeepsOlderSave._files(tmp_path) == before
+        assert not td.is_memmap()
+        td = make(kind, 1.0, b.detach())  # is saved: see test_plain_view
+        getattr(td, method)(tmp_path, num_threads=num_threads)
+        loaded = MemoryMappedTensor.from_filename(file, torch.float32, (2, 3))
+        assert loaded.tolist() == [[1.0, 2.0, 3.0], [5.0, 6.0, 7.0]]
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {},
+            {"copy_existing": True},
+            {"existsok": False},
+            {"robust_key": False},
+            {"num_threads": 2, "return_early": True},
+        ],
+        ids=str,
+    )
+    @pytest.mark.parametrize(
+        "view",
+        [
+            lambda x: x[1],
+            lambda x: x[:, 0],
+            lambda x: x[::2],
+            lambda x: x.unbind(0)[1],
+        ],
+        ids=["row", "column", "step", "unbind"],
+    )
+    def test_view_of_own_file(self, tmp_path, view, kwargs):
+        # #3431: the file was left as it was
+        TensorDict(a=torch.arange(16.0).view(4, 4)).memmap(tmp_path)
+        before = TestFailedSaveKeepsOlderSave._files(tmp_path)
+        td = TensorDict(a=view(TensorDict.load_memmap(tmp_path)["a"]))
+        with pytest.raises(RuntimeError, match="over its own file"):
+            td.memmap(tmp_path, **kwargs)
+        assert TestFailedSaveKeepsOlderSave._files(tmp_path) == before
+
+    @pytest.mark.parametrize("shape", [(4, 4), (200_000, 3)])
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize(
+        "view",
+        [
+            lambda x: x.t(),
+            lambda x: x.detach()[1:],
+            lambda x: x.data[::2],
+            lambda x: x[1:].detach().requires_grad_(),
+            lambda x: x[:2, None].expand(2, 2, x.shape[1]),
+            lambda x: x.expand(2, *x.shape),
+        ],
+        ids=["t", "detach", "data", "requires_grad", "expand", "larger"],
+    )
+    def test_plain_view(self, tmp_path, view, num_threads, shape):
+        # #3431: a plain tensor was copied over the values that it still had to read
+        a = torch.arange(1.0, torch.Size(shape).numel() + 1).mul(1.1).view(shape)
+        TensorDict(a=a).memmap(tmp_path)
+        td = TensorDict(a=view(TensorDict.load_memmap(tmp_path)["a"]))
+        result = td.memmap(tmp_path, num_threads=num_threads)
+        for loaded in (result, TensorDict.load_memmap(tmp_path)):
+            assert torch.equal(loaded["a"], view(a))
+
+    def test_view_through_link(self, tmp_path):
+        # #3431: a view that is copied through another path to its own file
+        if sys.platform == "win32":
+            pytest.skip("Windows needs a permission to make links")
+        TensorDict(a=torch.arange(4.0)).memmap(tmp_path / "td")
+        (tmp_path / "link").symlink_to(tmp_path / "td")
+        td = TensorDict(a=TensorDict.load_memmap(tmp_path / "td")["a"].view(2, 2).t())
+        td.memmap(tmp_path / "link", copy_existing=True)
+        a = TensorDict.load_memmap(tmp_path / "td")["a"]
+        assert a.tolist() == [[0, 2], [1, 3]]
+
+    @pytest.mark.parametrize("mode", [None, "r"])
+    @pytest.mark.parametrize("num_threads", [0, 2])
+    @pytest.mark.parametrize(
+        "view",
+        [
+            lambda x: x[:2],
+            lambda x: x[None],
+            lambda x: x.reshape(-1),
+            lambda x: x.view(torch.int32)[:1],
+            lambda x: x[4:],
+            lambda x: x[0, 0],
+            lambda x: x.detach(),
+            lambda x: x.detach()[:2],
+            lambda x: x.detach()[-1],
+            lambda x: x[:1].expand(3, 4),
+            lambda x: x[2:3].expand(4, 4),
+        ],
+        ids=[
+            "prefix",
+            "none",
+            "reshape",
+            "dtype",
+            "empty",
+            "element",
+            "detach",
+            "detach_prefix",
+            "detach_last",
+            "expand_first",
+            "expand_row",
+        ],
+    )
+    def test_view_that_is_right(self, tmp_path, view, num_threads, mode):
+        # #3431: the file starts with these values, or the save can write them
+        TensorDict(a=torch.arange(16.0).view(4, 4)).memmap(tmp_path)
+        td = TensorDict(a=view(TensorDict.load_memmap(tmp_path, mode=mode)["a"]))
+        self._check(td, tmp_path, "memmap", num_threads, copy_existing=False)
+
+    @pytest.mark.parametrize("shape", [(4, 2), (200_000, 3)])
+    def test_copy_on_write_view(self, tmp_path, shape):
+        # #3431: with mode="r", a view is written. torch copies a large one in
+        # parallel, which overwrote values before they were read.
+        a = torch.arange(float(torch.Size(shape).numel())).view(shape)
+        for index in (slice(1, None), slice(None, None, 2), (slice(None), 1)):
+            gc.collect()  # Windows cannot truncate a file that is mapped
+            TensorDict(a=a).memmap(tmp_path)
+            old = TensorDict.load_memmap(tmp_path, mode="r")
+            TensorDict(a=old["a"][index]).memmap(tmp_path)
+            assert torch.equal(TensorDict.load_memmap(tmp_path)["a"], a[index])
+
+    def test_view_with_atomic(self, tmp_path):
+        # #3431: an atomic save writes new files, so it can hold a view
+        TensorDict(a=torch.arange(4.0)).memmap(tmp_path / "td")
+        td = TensorDict(a=TensorDict.load_memmap(tmp_path / "td")["a"][1:])
+        td.memmap(tmp_path / "td", copy_existing=True, atomic=True)
+        assert TensorDict.load_memmap(tmp_path / "td")["a"].tolist() == [1, 2, 3]
+
+    @pytest.mark.parametrize("existsok", [False, True])
+    def test_from_tensor_view(self, tmp_path, existsok):
+        # #3431: from_tensor returned the view, and the file kept its first values
+        file = tmp_path / "x.memmap"
+        mmap = MemoryMappedTensor.from_tensor(torch.arange(4.0), filename=file)
+        kwargs = {"filename": file, "existsok": existsok}
+        for view in (mmap[2:], mmap[::2], mmap[3]):
+            with pytest.raises(RuntimeError, match="over its own file"):
+                MemoryMappedTensor.from_tensor(view, **kwargs)
+            result = MemoryMappedTensor.from_tensor(view, copy_data=False, **kwargs)
+            assert result is view
+        for view in (mmap, mmap[:2], mmap[None], mmap[4:]):
+            assert MemoryMappedTensor.from_tensor(view, **kwargs) is view
+        assert mmap.tolist() == [0, 1, 2, 3]
+        view = MemoryMappedTensor.from_tensor(torch.arange(4.0))[1:]
+        assert MemoryMappedTensor.from_tensor(view) is view  # has no file
+
+
+@tensorclass
+class _TC4261:
+    a: torch.Tensor
+    n: TensorDict
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows cannot move or delete a mapped file"
+)
+class TestSaveAfterMove:
+    # #4261: a save to the path of a save that was moved or deleted wrote no
+    # tensor that still mapped a file of the old save
+
+    @staticmethod
+    def _td(kind):
+        a = torch.arange(3.0)
+        if kind == "dense":
+            return TensorDict(a=a)
+        if kind == "nested":
+            return TensorDict(a=a, n=TensorDict(b=a + 1))
+        if kind == "lazy":
+            return lazy_stack([TensorDict(a=a), TensorDict(a=a + 1)])
+        return _TC4261(a=a, n=TensorDict(b=a + 1))
+
+    @staticmethod
+    def _values(td):
+        if isinstance(td, _TC4261):
+            td = td._tensordict
+        return {key: value.tolist() for key, value in td.items(True, True)}
+
+    @staticmethod
+    def _files(td):
+        if isinstance(td, _TC4261):
+            td = td._tensordict
+        members = td.tensordicts if isinstance(td, LazyStackedTensorDict) else [td]
+        return [value.filename for td in members for value in td.values(True, True)]
+
+    @pytest.mark.parametrize("kind", ["dense", "nested", "lazy", "tensorclass"])
+    @pytest.mark.parametrize("change", ["moved", "deleted", "loaded"])
+    @pytest.mark.parametrize(
+        "save",
+        ["memmap_", "memmap", "save", "copy_existing", "threads", "atomic"],
+    )
+    def test_save_writes_values(self, tmp_path, kind, change, save):
+        path = tmp_path / "old"
+        td = self._td(kind).memmap(path)
+        if change == "loaded":
+            td = type(td).load_memmap(path)
+        expected = self._values(td)
+        if change == "deleted":
+            shutil.rmtree(path)
+        else:
+            shutil.move(path, tmp_path / "new")
+        if save == "memmap_":
+            out = td.memmap_(path)
+        elif save == "memmap":
+            out = td.memmap(path)
+        elif save == "save":
+            out = td.save(path)
+        elif save == "copy_existing":
+            out = td.memmap_(path, copy_existing=True)
+        elif save == "threads":
+            out = td.memmap_(path, num_threads=2)
+        else:
+            out = td.memmap_(path, copy_existing=True, atomic=True)
+        assert self._values(type(td).load_memmap(path)) == expected
+        # the result maps the new files
+        files = self._files(out)
+        assert files and all(Path(file).is_relative_to(path) for file in files)
+
+    def test_unchanged_save_keeps_tensors(self, tmp_path):
+        # #4261: a save that is still in place keeps the tensors that map it
+        td = TensorDict(a=torch.arange(3.0), n=TensorDict(b=torch.ones(2)))
+        td.memmap_(tmp_path)
+        a, b = td["a"], td["n", "b"]
+        for _ in range(2):
+            td.memmap_(tmp_path)
+            assert td["a"] is a and td["n", "b"] is b
+        file = tmp_path / "a.memmap"
+        assert MemoryMappedTensor.from_tensor(a, filename=file) is a
+        view = MemoryMappedTensor.from_storage(
+            a.untyped_storage(), filename=file, shape=(3,), dtype=a.dtype
+        )
+        assert MemoryMappedTensor.from_tensor(view, filename=file) is view
+
+    def test_unchanged_save_keeps_storage(self, tmp_path):
+        # #4261: a tensor of make_memmap_from_storage keeps its storage
+        td = TensorDict().memmap_(tmp_path)
+        storage = torch.UntypedStorage.from_file(
+            str(tmp_path / "a.memmap"), shared=True, nbytes=12
+        )
+        td.make_memmap_from_storage("a", storage, shape=(3,), dtype=torch.float32)
+        td.memmap_()
+        td.memmap_(tmp_path)
+        assert td["a"].untyped_storage().data_ptr() == storage.data_ptr()
+
+    def test_moved_save_still_raises(self, tmp_path):
+        # #4261: in a new folder, a view of its file and a tensor of another
+        # file without copy_existing raise as before
+        td = TensorDict(a=torch.arange(4.0)).memmap(tmp_path / "old")
+        shutil.move(tmp_path / "old", tmp_path / "new")
+        with pytest.raises(RuntimeError, match="over its own file"):
+            TensorDict(a=td["a"][1:]).memmap_(tmp_path / "old")
+        with pytest.raises(RuntimeError, match="pass copy_existing=True"):
+            td.memmap_(tmp_path / "other")
+
+
+@tensorclass
+class _TC4128:
+    a: torch.Tensor
+
+
+@tensorclass
+class _OtherTC4128:
+    a: torch.Tensor
+
+
+def _stack_4128(cls=TensorDict, value=1.0):
+    return LazyStackedTensorDict(*[cls(a=torch.full((3,), value)) for _ in range(2)])
+
+
+class TestLoadMemmapInplaceStack:
+    """#4128: a load that does not arrive in td raises before td is saved."""
+
+    @staticmethod
+    def _files(path):
+        return {file: file.read_bytes() for file in path.rglob("*") if file.is_file()}
+
+    @pytest.mark.parametrize(
+        "kind, route",
+        [
+            *itertools.product(
+                ["dense", "nested", "nested_other_dim", "nested_and_tensor"],
+                ["load", "archive", "refresh"],
+            ),
+            *itertools.product(["other_dim", "tensorclass"], ["load", "archive"]),
+        ],
+    )
+    def test_raises_before_a_write(self, kind, route, tmp_path):
+        # #4128: td kept its values, and saved them over the stack
+        td = TensorDict(a=torch.zeros(2, 3), batch_size=[2, 3])
+        saved = _stack_4128()
+        path = tmp_path / "td"
+        if kind == "nested":
+            td = TensorDict(n=td, a=torch.zeros(2, 3), batch_size=[2])
+        elif kind == "nested_other_dim":
+            n = LazyStackedTensorDict(*td.unbind(1), stack_dim=1)
+            td = TensorDict(a=n, batch_size=[2])
+            ones = TensorDict(a=torch.ones(3), batch_size=[3])
+            saved = LazyStackedTensorDict(*[TensorDict(a=ones) for _ in range(2)])
+        elif kind == "nested_and_tensor":
+            td = TensorDict(n=LazyStackedTensorDict(*td.unbind(0)), batch_size=[2])
+            saved["n"] = _stack_4128()
+        elif kind == "other_dim":
+            td = LazyStackedTensorDict(*td.unbind(1), stack_dim=1)
+            path = tmp_path / "other"  # the files of td have the same names
+        elif kind == "tensorclass":
+            td = _TC4128(a=torch.zeros(2, 3), batch_size=[2])
+            saved = _TC4128._from_tensordict(saved)
+        td.memmap_(tmp_path / "td")
+        if route == "archive":
+            path = tmp_path / "saved.tdz"
+        saved.save(path)
+        files = self._files(tmp_path)
+        error = ValueError if kind == "tensorclass" else RuntimeError
+        with pytest.raises(error, match="saved .* in"):
+            if route == "refresh":
+                td.memmap_refresh_()
+            else:
+                td.load_memmap_(path)
+        assert self._files(tmp_path) == files
+        assert (TensorDict.load_memmap(path) == 1).all()
+        if kind != "nested_and_tensor":
+            assert (td == 0).all()
+
+    @pytest.mark.parametrize("archive", [False, True])
+    @pytest.mark.parametrize("kind", ["same_dim", "tensorclass", "stack_of_stacks"])
+    def test_same_dim_loads(self, kind, archive, tmp_path):
+        # This worked before #4128
+        path = tmp_path / ("td.tdz" if archive else "td")
+        saved, td = _stack_4128(), _stack_4128(value=0.0)
+        if kind == "tensorclass":
+            saved, td = map(_TC4128._from_tensordict, (saved, td))
+        elif kind == "stack_of_stacks":
+            saved, td = (LazyStackedTensorDict(x, x.clone()) for x in (saved, td))
+        saved.save(path)
+        assert td.load_memmap_(path) is td
+        assert (td == 1).all()
+        if kind == "tensorclass":
+            td = _stack_4128(value=0.0)
+            td.load_memmap_(path)
+            assert (td == 1).all()
+
+    @pytest.mark.parametrize(
+        "saved, td",
+        [
+            (lambda: NonTensorStack("a", "b"), lambda: NonTensorStack("b", "a")),
+            (lambda: NonTensorStack("a", "b"), lambda: _stack_4128()),
+            (_stack_4128, lambda: NonTensorStack("a", "b")),
+            (lambda: _stack_4128(_TC4128), lambda: _stack_4128(_OtherTC4128)),
+            (
+                lambda: LazyStackedTensorDict(_stack_4128(), _stack_4128()),
+                lambda: LazyStackedTensorDict(*[_stack_4128().contiguous()] * 2),
+            ),
+        ],
+        ids=["order", "non_tensor", "tensors", "class", "members"],
+    )
+    def test_raises_if_members_do_not_fit(self, saved, td, tmp_path):
+        # #4128: these returned, and td kept its values
+        saved().memmap(tmp_path)
+        with pytest.raises(RuntimeError, match="can't be loaded in place"):
+            td().load_memmap_(tmp_path)
+
+    @pytest.mark.parametrize("saved", [NonTensorStack("a", "b"), NonTensorData("a")])
+    def test_refresh_keeps_non_tensor_data(self, saved, tmp_path):
+        # #4128: td was saved over it
+        td = TensorDict(a=torch.zeros(2), batch_size=[2]).memmap(tmp_path)
+        saved.memmap(tmp_path)
+        with pytest.raises(RuntimeError, match="can't be loaded in place"):
+            td.memmap_refresh_()
+        assert TensorDict.load_memmap(tmp_path).tolist() == saved.tolist()
+
+    @pytest.mark.parametrize("route", ["load_memmap", "memmap_refresh_"])
+    def test_tensorclass_entry(self, route, tmp_path):
+        # #4128: td["n"] kept its values, and was saved over the stack
+        td = TensorDict(n=_TC4128(a=torch.zeros(2, 3), batch_size=[2]), batch_size=[2])
+        if route == "memmap_refresh_":
+            td.memmap_(tmp_path)
+        saved = _TC4128._from_tensordict(_stack_4128())
+        TensorDict(n=saved, batch_size=[2]).memmap(tmp_path)
+        if route == "memmap_refresh_":
+            td.memmap_refresh_()
+        else:
+            assert TensorDict.load_memmap(tmp_path, out=td) is td
+        for x in (td, TensorDict.load_memmap(tmp_path)):
+            assert type(x["n"]) is _TC4128
+            assert (x["n"].a == 1).all()
+
+    def test_tensorclass_out(self, tmp_path):
+        # #4128: load_memmap returned out with its old values
+        _TC4128._from_tensordict(_stack_4128()).memmap(tmp_path)
+        out = _TC4128(a=torch.zeros(2, 3), batch_size=[2])
+        assert (TensorDict.load_memmap(tmp_path, out=out).a == 1).all()
+        # if the data arrives in out, it still returns out
+        out = _TC4128._from_tensordict(_stack_4128(value=0.0))
+        assert TensorDict.load_memmap(tmp_path, out=out) is out
+        assert (out.a == 1).all()
+
+    @pytest.mark.parametrize(
+        "make",
+        [
+            lambda: "x",
+            lambda: float("nan"),
+            lambda: (3, 4),
+            lambda: {"k": torch.arange(2).numpy()},
+        ],
+        ids=["str", "nan", "tuple", "dict_of_array"],
+    )
+    def test_loads_beside_non_tensor_data(self, make, tmp_path):
+        # One value for all rows of td is saved once per row, and it may not equal
+        # its saved copy: this worked before #4128
+        rows = [
+            TensorDict(n=x, s=NonTensorData(make())) for x in _stack_4128().tensordicts
+        ]
+        LazyStackedTensorDict(*rows).memmap(tmp_path)
+        s = NonTensorData(make(), batch_size=[2])
+        td = TensorDict(n=_stack_4128(value=0.0), s=s, batch_size=[2])
+        td.load_memmap_(tmp_path, allow_pickle=True)
+        assert (td["n", "a"] == 1).all()
+
+    def test_loads_beside_tensor_without_elements(self, tmp_path):
+        # This worked before #4128
+        rows = [TensorDict(n=x, e=torch.zeros(0)) for x in _stack_4128().tensordicts]
+        LazyStackedTensorDict(*rows).memmap(tmp_path)
+        e = torch.zeros(2, 0)
+        td = TensorDict(n=_stack_4128(value=0.0), e=e, batch_size=[2])
+        td.load_memmap_(tmp_path)
+        assert (td["n", "a"] == 1).all()
+
+    @pytest.mark.parametrize(
+        "old, new",
+        [
+            ("old", "new"),
+            ("old", torch.arange(2).numpy()),
+            (torch.arange(2).numpy(), "new"),
+        ],
+        ids=["str_str", "str_array", "array_str"],
+    )
+    def test_raises_beside_other_value(self, old, new, tmp_path):
+        # #4128: td["s"] kept its old value, without an error
+        new = NonTensorData(new)
+        rows = [TensorDict(n=x, s=new) for x in _stack_4128().tensordicts]
+        LazyStackedTensorDict(*rows).memmap(tmp_path)
+        s = NonTensorData(old, batch_size=[2])
+        td = TensorDict(n=_stack_4128(value=0.0), s=s, batch_size=[2])
+        with pytest.raises(RuntimeError, match="can't be loaded in place"):
+            td.load_memmap_(tmp_path, allow_pickle=True)
+
+    def test_h5_members(self, tmp_path):
+        # #4128: with an entry that td lacks, the load only arrives in part
+        pytest.importorskip("h5py")
+        rows = [TensorDict(n=x) for x in _stack_4128().tensordicts]
+        LazyStackedTensorDict(*rows).memmap(tmp_path / "right")
+        rows = [TensorDict(n=x, t=torch.ones(())) for x in _stack_4128().tensordicts]
+        LazyStackedTensorDict(*rows).memmap(tmp_path / "more")
+        h5 = [
+            x.to_h5(tmp_path / f"{i}.h5")
+            for i, x in enumerate(_stack_4128(value=0.0).tensordicts)
+        ]
+        td = TensorDict(n=LazyStackedTensorDict(*h5), batch_size=[2])
+        td.load_memmap_(tmp_path / "right")
+        assert (td["n", "a"] == 1).all()
+        with pytest.raises(RuntimeError, match="can't be loaded in place"):
+            td.load_memmap_(tmp_path / "more")
+        for x in h5:
+            x.close()
+
+    @pytest.mark.parametrize("h5", [False, True])
+    def test_keeps_other_entries(self, h5, tmp_path):
+        # All that was saved arrives in td, which has more: this returned before
+        # #4128 too. An h5 file keeps such an entry with a dense save as well
+        rows = [TensorDict(n=x) for x in _stack_4128().tensordicts]
+        LazyStackedTensorDict(*rows).memmap(tmp_path / "saved")
+        members = _stack_4128(value=0.0).tensordicts
+        if h5:
+            pytest.importorskip("h5py")
+            for x in members:
+                x["b"] = torch.zeros(3)
+            members = [x.to_h5(tmp_path / f"{i}.h5") for i, x in enumerate(members)]
+        n = LazyStackedTensorDict(*members)
+        td = TensorDict(n=n, other=torch.zeros(2), batch_size=[2])
+        td.load_memmap_(tmp_path / "saved")
+        assert (td["n", "a"] == 1).all()
+        assert (td["other"] == 0).all()
+        for x in members if h5 else ():
+            x.close()
+
+    @pytest.mark.parametrize("kind", ["entry", "nested_entry", "stack_of_stacks"])
+    def test_loads_into_stacks_in_td(self, kind, tmp_path):
+        # The rows of td are tensordicts in it: this worked before #4128
+        def make(value):
+            if kind == "stack_of_stacks":
+                stacks = [_stack_4128(value=value) for _ in range(3)]
+                return LazyStackedTensorDict(*stacks, stack_dim=1)
+            td = TensorDict(n=_stack_4128(value=value), batch_size=[2])
+            return td if kind == "entry" else TensorDict(m=td, batch_size=[2])
+
+        rows = [row.to_tensordict() for row in make(1.0).unbind(0)]
+        LazyStackedTensorDict(*rows).memmap(tmp_path)
+        td = make(0.0)
+        td.load_memmap_(tmp_path)
+        assert (td == 1).all()
+
+    @pytest.mark.parametrize("sizes", [(3, 3), (3, 4)])
+    def test_nested_stack_loads(self, sizes, tmp_path):
+        # An entry of td is replaced by the saved stack: this worked before #4128
+        path = tmp_path / "td"
+        td = TensorDict(n=TensorDict(a=torch.zeros(2, 3)), batch_size=[2]).memmap(path)
+        members = [TensorDict(a=torch.ones(n)) for n in sizes]
+        TensorDict(n=LazyStackedTensorDict(*members), batch_size=[2]).memmap(path)
+        td.memmap_refresh_()
+        assert [x["a"].tolist() for x in td["n"].tensordicts] == [
+            [1.0] * n for n in sizes
+        ]
+
+
+@tensorclass
+class _TC4171:
+    a: torch.Tensor
+    info: list
+
+
+class _State4171(TypedTensorDict):
+    a: torch.Tensor
+    b: torch.Tensor
+
+
+class TestThreadedSaveError:
+    """#4171: a save with num_threads that failed or was killed loaded without the data that it had not written."""
+
+    # The file that cannot be written, for each top-level kind
+    FILES = {
+        "dense": "b.memmap",
+        "nested": "n/b.memmap",
+        "nested lazy": "n/1/b.memmap",
+        "tensorclass": "_tensordict/a.memmap",
+        "tensorclass field": "other.pickle",
+        "typed": "b.memmap",
+        "params": "b.memmap",
+    }
+
+    @staticmethod
+    def _td(kind):
+        td = TensorDict(a=torch.ones(2, 3), b=torch.ones(2), batch_size=[2])
+        if kind == "nested":
+            return TensorDict(n=td, c=torch.ones(3))
+        if kind == "nested lazy":
+            return TensorDict(n=LazyStackedTensorDict(td, td.clone()), c=torch.ones(3))
+        if kind.startswith("tensorclass"):
+            return _TC4171(a=torch.ones(3), info={1})
+        if kind == "typed":
+            return _State4171(a=td["a"], b=td["b"], batch_size=[2])
+        if kind == "params":
+            return TensorDictParams(td)
+        return td
+
+    @pytest.mark.parametrize("method", ["memmap", "memmap_", "memmap_like"])
+    @pytest.mark.parametrize("kind", list(FILES))
+    def test_new_directory(self, tmp_path, kind, method):
+        td = self._td(kind)
+        # a directory in the place of the file makes the write fail
+        blocker = tmp_path / self.FILES[kind]
+        blocker.mkdir(parents=True)
+        with pytest.raises((OSError, RuntimeError)):
+            getattr(td, method)(tmp_path, num_threads=2)
+        blocker.rmdir()
+        with pytest.raises(FileNotFoundError):
+            TensorDict.load_memmap(tmp_path, allow_pickle=True)
+        if method == "memmap":
+            # the next save into the directory works
+            td.memmap(tmp_path, num_threads=2)
+            assert (TensorDict.load_memmap(tmp_path, allow_pickle=True) == td).all()
+
+    @pytest.mark.parametrize("method", ["memmap", "memmap_like"])
+    def test_load_in_post_init(self, tmp_path, method):
+        # the save builds its result after the threads have written the tensors
+        loaded = []
+
+        @tensorclass
+        class Data:
+            a: torch.Tensor
+            f: Any = None
+
+            def __post_init__(self):
+                if self.is_memmap():
+                    path = self._tensordict.saved_path
+                    loaded.append(TensorDict.load_memmap(path)["a"].shape)
+
+        data = Data(a=torch.ones(3), batch_size=[])
+        getattr(data, method)(tmp_path / "new", num_threads=2)
+        assert loaded == [(3,)]
+        # the error of the save comes first, not that of a load without its files
+        data.f = lambda: None
+        with pytest.raises(Exception, match="Can't .* local object"):
+            getattr(data, method)(tmp_path / "fails", num_threads=2)
+        assert loaded == [(3,)]
+
+    def test_new_root_over_older_nested_save(self, tmp_path):
+        TensorDict(a=torch.zeros(3)).memmap(tmp_path / "n")
+        (tmp_path / "n" / "b.memmap").mkdir()
+        with pytest.raises((OSError, RuntimeError)):
+            self._td("nested").memmap(tmp_path, num_threads=2)
+        with pytest.raises(FileNotFoundError):
+            TensorDict.load_memmap(tmp_path)
+
+    def test_older_save(self, tmp_path):
+        # Over an older save, meta.json describes the new files, as before: with
+        # the older one, "c" would load with wrong values instead of an error.
+        TensorDict(n=TensorDict(b=torch.zeros(1)), c=torch.zeros(3)).memmap(tmp_path)
+        (tmp_path / "n" / "b.memmap").unlink()
+        (tmp_path / "n" / "b.memmap").mkdir()
+        td = TensorDict(n=TensorDict(b=torch.ones(1)), c=torch.ones(3).double())
+        with pytest.raises((OSError, RuntimeError)):
+            td.memmap(tmp_path, num_threads=2)
+        with pytest.raises((OSError, RuntimeError), match="b.memmap"):
+            TensorDict.load_memmap(tmp_path)
+
+    @pytest.fixture
+    def slow_b(self, monkeypatch):
+        """Events: the file of the tensor "b" exists, and its copy may end."""
+        opened, finish = threading.Event(), threading.Event()
+        populate = td_module._populate_memmap
+
+        def slow(*, key, **kwargs):
+            tensor = populate(key=key, **kwargs)
+            if key == "b":
+                opened.set()
+                assert finish.wait(TIMEOUT)
+            return tensor
+
+        monkeypatch.setattr(td_module, "_populate_memmap", slow)
+        yield opened, finish
+        finish.set()
+
+    def test_tensorclass_without_path_returns_early(self, slow_b):
+        # a save without a path doesn't wait at a tensorclass for the other jobs
+        opened, finish = slow_b
+        td = TensorDict(b=torch.ones(3), tc=_TC4171(a=torch.ones(3), info=[1]))
+        future = td.memmap(num_threads=2, return_early=True)
+        assert not all(job.done() for job in future.futures)
+        finish.set()
+        assert (future.result()["b"] == 1).all()
+
+    @pytest.mark.parametrize("kind", ["nested", "tensorclass"])
+    def test_unfinished_save(self, tmp_path, slow_b, kind):
+        # what a killed save leaves does not load
+        opened, finish = slow_b
+        td = self._td("nested")
+        if kind == "tensorclass":
+            td = _TC4171(a=td, info=[1])
+        thread = threading.Thread(
+            target=td.memmap, args=(tmp_path,), kwargs={"num_threads": 2}
+        )
+        thread.start()
+        assert opened.wait(TIMEOUT)
+        # time for the other thread of the pool to write all that it can
+        thread.join(0.3)
+        assert thread.is_alive()
+        with pytest.raises(FileNotFoundError):
+            TensorDict.load_memmap(tmp_path)
+        finish.set()
+        thread.join(TIMEOUT)
+        assert (TensorDict.load_memmap(tmp_path) == td).all()
+
+    @staticmethod
+    def _assert_completes(path, td):
+        """The threads complete the save at ``path`` after an interrupt."""
+        deadline = time.monotonic() + TIMEOUT
+        while True:
+            # a thread can still have to write other files, or a part of one
+            with contextlib.suppress(OSError, RuntimeError, ValueError):
+                loaded = TensorDict.load_memmap(path)
+                same_keys = set(loaded.keys(True, True)) == set(td.keys(True, True))
+                if same_keys and (loaded == td).all():
+                    return
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+
+    @staticmethod
+    def _interrupt(monkeypatch, opened, error=KeyboardInterrupt):
+        """Raises ``error`` in the next wait for the threads, once "b" is being written."""
+        real_wait = concurrent.futures.wait
+
+        def interrupt(*args, **kwargs):
+            monkeypatch.setattr(concurrent.futures, "wait", real_wait)
+            assert opened.wait(TIMEOUT)
+            raise error
+
+        monkeypatch.setattr(concurrent.futures, "wait", interrupt)
+
+    @pytest.mark.parametrize("error", [KeyboardInterrupt, TimeoutError])
+    @pytest.mark.parametrize("kind", ["nested", "tensorclass"])
+    def test_interrupted_wait(self, tmp_path, monkeypatch, slow_b, kind, error):
+        # Ctrl+C, or a signal handler that raises, while the call waits
+        opened, finish = slow_b
+        td = self._td("nested")
+        if kind == "tensorclass":
+            td = _TC4171(a=td, info=[1])
+            # memmap() waits for the threads again after an Exception
+            threading.Timer(0.2, finish.set).start()
+        self._interrupt(monkeypatch, opened, error)
+        with pytest.raises(error):
+            td.memmap(tmp_path, num_threads=2)
+        finish.set()
+        self._assert_completes(tmp_path, td)
+
+    def test_interrupted_wait_with_waiting_tensors(self, tmp_path, monkeypatch):
+        # A time limit can kill the program after the signal: the metadata must
+        # not be there before the tensors that the threads have not started.
+        finish, waiting = threading.Event(), threading.Event()
+        waiting.set()
+        executor = _get_shared_executor(2)
+        try:
+            for _ in range(2):
+                executor.submit(finish.wait, TIMEOUT)
+            self._interrupt(monkeypatch, waiting)
+            td = self._td("nested")
+            with pytest.raises(KeyboardInterrupt):
+                td.memmap(tmp_path, num_threads=2)
+            with pytest.raises(FileNotFoundError):
+                TensorDict.load_memmap(tmp_path)
+        finally:
+            finish.set()
+        self._assert_completes(tmp_path, td)
+
+    @pytest.mark.parametrize("num_threads", [0, 4])
+    def test_save_after_interrupted_save(
+        self, tmp_path, monkeypatch, slow_b, num_threads
+    ):
+        # nothing of the interrupted save replaces the metadata of the next one
+        opened, finish = slow_b
+        self._interrupt(monkeypatch, opened)
+        with pytest.raises(KeyboardInterrupt):
+            TensorDict(b=torch.ones(3)).memmap(tmp_path, num_threads=2)
+        # the threads take their tasks in order: once this one has ended, the
+        # metadata of the first save is written
+        executor = _get_shared_executor(2)
+        executor.submit(int).result()
+        td = TensorDict(a=torch.full((3,), 2), c=torch.ones(3))
+        td.memmap(tmp_path, num_threads=num_threads)
+        finish.set()
+        # these end after the first save
+        tasks = [executor.submit(time.sleep, 0.05) for _ in range(4)]
+        concurrent.futures.wait(tasks)
+        loaded = TensorDict.load_memmap(tmp_path)
+        assert loaded.keys() == td.keys()
+        assert (loaded == td).all()
+
+    @pytest.mark.parametrize("error", [KeyboardInterrupt, OSError])
+    def test_metadata_error(self, tmp_path, monkeypatch, error):
+        # an interrupt, and an error that stays, in the write of the last file
+        td = self._td("nested")
+        save_metadata, calls = td_memmap._save_metadata, []
+
+        def fail(*args, **kwargs):
+            calls.append(args)
+            if error is OSError or len(calls) == 1:
+                (tmp_path / "meta.json").write_text("{")
+                raise error("no write")
+            save_metadata(*args, **kwargs)
+
+        monkeypatch.setattr(td_memmap, "_save_metadata", fail)
+        with pytest.raises(error, match="no write"):
+            td.memmap(tmp_path, num_threads=2)
+        if error is OSError:
+            with pytest.raises(json.JSONDecodeError):
+                TensorDict.load_memmap(tmp_path)
+        else:
+            self._assert_completes(tmp_path, td)
+
+    @pytest.mark.parametrize("kind", ["nested", "tensorclass"])
+    def test_change_directory(self, tmp_path, monkeypatch, kind):
+        # another thread can change the working directory during the call
+        real_wait = concurrent.futures.wait
+
+        def wait(*args, **kwargs):
+            done = real_wait(*args, **kwargs)
+            monkeypatch.chdir(tmp_path / "other")
+            return done
+
+        (tmp_path / "other").mkdir()
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(concurrent.futures, "wait", wait)
+        td = self._td(kind)
+        td.memmap("td", num_threads=2)
+        loaded = TensorDict.load_memmap(tmp_path / "td", allow_pickle=True)
+        assert type(loaded) is type(td)
+        assert loaded.keys() == td.keys()
+
+    @pytest.mark.parametrize(
+        "before", [None, b"x", b"x" * 10**5], ids=["new", "shorter", "longer"]
+    )
+    def test_metadata_in_place(self, tmp_path, monkeypatch, before):
+        # Another process that saves the same data can be reading the file: it
+        # is written over, and not emptied first.
+        td = self._td("nested").memmap(tmp_path / "expected")
+        path = tmp_path / "td" / "meta.json"
+        seen = []
+
+        def json_dumps(*args, **kwargs):
+            seen.append(path.read_bytes() if path.exists() else None)
+            return real_dumps(*args, **kwargs)
+
+        path.parent.mkdir()
+        if before is not None:
+            path.write_bytes(before)
+        real_dumps = json.dumps
+        monkeypatch.setattr(json, "dumps", json_dumps)
+        metadata = json.loads((tmp_path / "expected" / "meta.json").read_bytes())
+        td_memmap._save_metadata(td, path.parent, metadata, in_place=True)
+        assert seen == [before or b""]
+        assert path.read_bytes() == (tmp_path / "expected" / "meta.json").read_bytes()
+
+    def test_daemon_thread(self, tmp_path):
+        # Python ends a daemon thread at the end of a program, but not the pool
+        code = """if True:
+            import concurrent.futures, sys, threading, time
+            if sys.platform != "win32":
+                import resource
+
+                # The end of this program can abort (a daemon thread killed in
+                # torch's C++ code): it must not spend its time on a core dump
+                resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            if sys.platform == "linux":
+                import ctypes
+
+                # PR_SET_DUMPABLE: no core dump, also through a core_pattern pipe
+                ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)
+            import torch
+            from tensordict import _td, TensorDict
+
+            populate, wait = _td._populate_memmap, concurrent.futures.wait
+            waiting = threading.Event()
+
+            def slow(**kwargs):
+                time.sleep(0.5)
+                return populate(**kwargs)
+
+            def signal_wait(futures):
+                waiting.set()
+                return wait(futures)
+
+            _td._populate_memmap = slow
+            concurrent.futures.wait = signal_wait
+            td = TensorDict(a=torch.ones(3), b=torch.ones(3))
+            kwargs = {"num_threads": 2}
+            threading.Thread(
+                target=td.memmap, args=sys.argv[1:], kwargs=kwargs, daemon=True
+            ).start()
+            waiting.wait()
+        """
+        path = str(tmp_path / "td")
+        # no check of the exit code: the end of a program with a daemon thread in
+        # torch can abort, after the threads of the pool are done
+        subprocess.run([sys.executable, "-c", code, path], timeout=TIMEOUT)
+        loaded = TensorDict.load_memmap(path)
+        assert (loaded == TensorDict(a=torch.ones(3), b=torch.ones(3))).all()
 
 
 if __name__ == "__main__":

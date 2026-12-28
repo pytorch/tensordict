@@ -6,16 +6,21 @@
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import contextvars
+import functools
 import json
 import os
+import threading
 import uuid
 import warnings
 from pathlib import Path
 
 import torch
 from tensordict._tensorcollection import TensorCollection
-from tensordict.memmap import _raise_if_jagged, MemoryMappedTensor
+from tensordict._utils_key_json import _encode_key_for_filesystem
+from tensordict.memmap import _is_view, _raise_if_jagged, MemoryMappedTensor
+from tensordict.utils import _shape
 
 __all__ = [
     "_format_metadata",
@@ -23,9 +28,9 @@ __all__ = [
     "_populate_empty",
     "_populate_memmap",
     "_populate_storage",
+    "_raise_if_existing_file_smaller",
     "_save_metadata",
     "_update_metadata",
-    "_warn_if_existing_file_smaller",
 ]
 
 
@@ -57,7 +62,8 @@ _LOAD_COMPLETED_SAVE: contextvars.ContextVar[str | None] = contextvars.ContextVa
 class _TopLevelSave:
     """State shared across a top-level memmap save.
 
-    ``save_id`` is created when a lazy stack finds stale members (#3579).
+    ``save_id`` is created when a lazy stack finds stale members (#3579), and
+    ``metadata_file`` is the top-level meta.json that then records it.
     ``inplace_futures`` maps ``id(td)`` to ``(td, futures)`` for each
     :class:`~tensordict.TensorDict` whose leaf writes were queued in place, so
     a later visit to the same object waits for those writes before reading its
@@ -67,16 +73,37 @@ class _TopLevelSave:
     them, with no keys: the threads insert the leaves in the order they finish,
     and :func:`_complete_save` puts the keys back in order and erases the lock
     caches (#3909).
+    ``copies`` comes from :func:`_copy_overwritten`.
+    ``new_folder`` is the folder of the top-level TensorDict of a blocking
+    threaded save, if it has no meta.json yet. ``last_metadata`` holds what
+    :meth:`write_last` writes there once all else is written, and ``last_job``
+    is the job that writes it if the save is ``interrupted`` (#4171).
     """
 
-    __slots__ = ("save_id", "inplace_futures", "key_orders")
+    __slots__ = (
+        "save_id",
+        "metadata_file",
+        "inplace_futures",
+        "key_orders",
+        "copies",
+        "new_folder",
+        "last_metadata",
+        "last_job",
+        "interrupted",
+    )
 
-    def __init__(self, *, track_inplace: bool = False):
+    def __init__(self, *, track_inplace: bool = False, copies: dict | None = None):
         self.save_id: str | None = None
+        self.metadata_file: Path | None = None
         self.inplace_futures: (
             dict[int, tuple[object, list[concurrent.futures.Future]]] | None
         ) = {} if track_inplace else None
         self.key_orders = []
+        self.copies = copies
+        self.new_folder: Path | None = None
+        self.last_metadata: tuple[TensorCollection, Path, dict] | None = None
+        self.last_job: concurrent.futures.Future | None = None
+        self.interrupted = False
 
     def lazy_stack_id(self) -> str:
         if self.save_id is None:
@@ -94,29 +121,192 @@ class _TopLevelSave:
         if self.inplace_futures is not None and futures:
             self.inplace_futures[id(td)] = (td, futures)
 
+    def write_last(self) -> None:
+        """Writes the meta.json of ``new_folder``."""
+        last = self.last_metadata
+        if last is not None:
+            # after an interrupt, the next save can write the file at this moment
+            _save_metadata(*last, in_place=not self.interrupted)
+            self.last_metadata = None
 
-def _memmap_top_level(td, prefix, **kwargs):
+    def finish(self, futures: list) -> None:
+        """Waits for the ``futures``, raises their first error, and writes the meta.json of ``new_folder``."""
+        concurrent.futures.wait(futures)
+        for future in futures:
+            future.result()
+        self.write_last()
+
+    def write_if_interrupted(self, futures: list) -> None:
+        """The job for the meta.json of ``new_folder``: the threads complete an interrupted save in which none of the ``futures`` failed."""
+        if self.interrupted and not any(
+            future.done() and future.exception() is not None for future in futures
+        ):
+            self.write_last()
+
+    def interrupt(self, futures: list) -> None:
+        """Leaves the meta.json of ``new_folder`` to its job, or writes it here if the job has had its turn."""
+        self.interrupted = True
+        if self.last_job is not None and (
+            self.last_job.running() or self.last_job.done()
+        ):
+            with contextlib.suppress(Exception):
+                self.write_if_interrupted(futures)
+
+
+def _tensordict_folder(td, prefix) -> Path:
+    """Returns the folder of the top-level tensordict of a save of ``td`` to ``prefix``."""
+    from .typedtensordict import TypedTensorDict
+    from .utils import _is_tensorclass
+
+    while isinstance(td, TypedTensorDict):
+        td = td._source
+    # The meta.json of a tensorclass lists its non-tensor fields.
+    return Path(prefix, "_tensordict" if _is_tensorclass(type(td)) else "")
+
+
+def _source_file(value) -> str | None:
+    """Returns the file that ``value`` is memory-mapped to, or ``None``."""
+    if isinstance(value, MemoryMappedTensor):
+        return value._filename
+    try:
+        # also names the file of a view, or after detach()
+        return value.untyped_storage().filename
+    except Exception:  # a sparse tensor, for example, has no storage
+        return None
+
+
+def _copy_overwritten(
+    tensors, prefix: str, robust: bool, ordered: bool
+) -> dict[Path, torch.Tensor]:
+    """Copies the tensors that a save would read from a file that it has overwritten (#4190).
+
+    ``tensors`` comes from ``_find_written_tensors``, called with ``prefix``.
+    Returns the copies by the file that each is saved in. Threads write in any
+    order: pass ``ordered=False``.
+    """
+    sources = [_source_file(value) for _, _, value in tensors]
+    if not any(sources):
+        return {}
+    names = [
+        f"{folder[len(prefix) :]}{_encode_key_for_filesystem(key, robust=robust)}.memmap"
+        for folder, key, _ in tensors
+    ]
+    written = {}
+    for i, name in enumerate(names):
+        written.setdefault(name, i)
+    depth = 1 + max(name.count(os.sep) for name in written)
+    real_prefix = None
+    is_prefix = functools.cache(functools.partial(_is_same_folder, prefix))
+    copies = {}
+    for i, source in enumerate(sources):
+        if not source:
+            continue
+        # Without links below prefix, the path of a file that the save
+        # overwrites is a spelling of prefix, and then a name of written.
+        start, starts = len(source) + 1, []
+        for _ in range(min(depth, 1 + source.count(os.sep))):
+            start = source.rfind(os.sep, 0, start - 1) + 1
+            if source[start:] in written:
+                starts.append(start)
+        for start in starts:
+            first = written[source[start:]]
+            value = tensors[i][2]
+            # a view of its own file overwrites values before it reads them (#3431)
+            if _is_view(value) if first == i else first < i or not ordered:
+                if real_prefix is None:
+                    real_prefix = os.path.join(os.path.realpath(prefix), "")
+                # Ask the file system once per older save, not for each folder
+                # in it: these are not links, so their names have to match.
+                if real_prefix.endswith(source[starts[-1] : start]) and is_prefix(
+                    source[:start]
+                ):
+                    copies[Path(prefix + names[i])] = value.detach().clone()
+                    break
+    return copies
+
+
+def _is_same_folder(folder: str, other: str) -> bool:
+    """Returns whether two paths name one folder that exists. An empty path names the working directory."""
+    try:
+        return os.path.samefile(folder or os.curdir, other or os.curdir)
+    except (OSError, ValueError):
+        return False
+
+
+def _memmap_top_level(td, prefix, *, return_early: bool = False, **kwargs):
     """Calls ``td._memmap_`` for a top-level save, and returns its result and its save.
 
     Pass the save to :func:`_complete_save` once the files are written.
     """
+    copies = None
+    if prefix is not None and not kwargs["like"]:
+        from tensordict._lazy import _find_written_tensors
+
+        # before a file of an earlier save changes
+        folder = str(prefix.absolute())
+        if not folder.endswith(os.sep):  # it does at the root
+            folder += os.sep
+        robust = kwargs["robust_key"] or kwargs["robust_key"] is None
+        # with robust_key=False, a key can name a file outside of prefix, and
+        # with return_early=True, the future raises the error
+        check = robust and not return_early
+        tensors = []
+        _find_written_tensors(
+            td, folder, tensors, robust, kwargs["copy_existing"], check
+        )
+        if len(tensors) > 1 or (
+            tensors and _source_file(tensors[0][2]) and _is_view(tensors[0][2])
+        ):
+            copies = _copy_overwritten(
+                tensors, folder, robust, kwargs["executor"] is None
+            )
+        del tensors  # memmap_() frees each tensor once it is written
     track_inplace = bool(kwargs.get("inplace")) and kwargs.get("executor") is not None
     save = (
-        _TopLevelSave(track_inplace=track_inplace)
+        _TopLevelSave(track_inplace=track_inplace, copies=copies)
         if prefix is not None or kwargs.get("executor") is not None
         else None
     )
+    # At the end of a program, Python waits for the pool, but not for a daemon thread
+    blocking = not (return_early or threading.current_thread().daemon)
+    if save is not None and blocking and None not in (prefix, kwargs.get("executor")):
+        folder = _tensordict_folder(td, prefix)
+        if not os.path.lexists(os.path.join(folder, "meta.json")):
+            save.new_folder = folder
     token = _TOP_LEVEL_SAVE.set(save)
     try:
         result = td._memmap_(prefix=prefix, **kwargs)
+    except BaseException:
+        if save is not None:
+            save.interrupt(kwargs.get("futures"))
+        raise
     finally:
         _TOP_LEVEL_SAVE.reset(token)
         if save is not None:
             save.inplace_futures = None
+    if save is not None and save.save_id is not None:
+        # Found here, so that a future that completes the save does not keep td.
+        # absolute: the working directory can change before a future completes
+        # the save (#4018)
+        save.metadata_file = (_tensordict_folder(td, prefix) / "meta.json").absolute()
     return result, save
 
 
-def _complete_save(td, prefix, save) -> None:
+def _finish_threaded_save(save, futures: list) -> None:
+    """Waits for the ``futures`` of a save, raises their first error, and completes the save.
+
+    It writes the meta.json of a new folder last: a save that fails or is
+    killed then does not load without its missing data (#4171).
+    """
+    try:
+        save.finish(futures)
+    except BaseException:
+        save.interrupt(futures)
+        raise
+    _complete_save(save)
+
+
+def _complete_save(save) -> None:
     """Completes a top-level save once its files are written.
 
     Puts the keys that a threaded save filled back in the order of their
@@ -136,24 +326,15 @@ def _complete_save(td, prefix, save) -> None:
             dest._erase_cache()
     if save.save_id is None:
         return
-    from .utils import _is_tensorclass
-
-    if _is_tensorclass(type(td)):
-        # The meta.json of a tensorclass lists its non-tensor fields.
-        prefix = Path(prefix) / "_tensordict"
-    with open(Path(prefix) / "meta.json", "r+b") as f:
+    with open(save.metadata_file, "r+b") as f:
         metadata = json.loads(f.read())
         if isinstance(metadata.get("_completed_save"), dict):
             # the entry of a key with this name
             return
         metadata["_completed_save"] = save.save_id
-        from tensordict._utils_key_json import json_dumps
-
-        json_str = json_dumps(metadata)
-        if isinstance(json_str, str):
-            json_str = json_str.encode("utf-8")
+        json_str = json.dumps(metadata)
         f.seek(0)
-        f.write(json_str)
+        f.write(json_str.encode("utf-8"))
         f.truncate()
 
 
@@ -177,8 +358,19 @@ def _format_metadata(cls: type) -> dict:
     return {"_format_version": _FORMAT_VERSION, "_class": _class_id(cls)}
 
 
-def _save_metadata(data: TensorCollection, prefix: Path, metadata=None) -> None:
-    """Saves the metadata of a memmap tensordict on disk."""
+def _open_in_place(path, flags: int) -> int:
+    """An ``opener`` for ``open(path, "wb")`` that does not empty the file first."""
+    return os.open(path, flags & ~os.O_TRUNC, 0o666)
+
+
+def _save_metadata(
+    data: TensorCollection, prefix: Path, metadata=None, *, in_place: bool = False
+) -> None:
+    """Saves the metadata of a memmap tensordict on disk.
+
+    With ``in_place=True``, a process that reads the file while another one
+    writes the same metadata never finds it empty.
+    """
     filepath = prefix / "meta.json"
     if metadata is None:
         metadata = {}
@@ -200,15 +392,11 @@ def _save_metadata(data: TensorCollection, prefix: Path, metadata=None) -> None:
             metadata["_names"] = list(data.names)
         else:
             metadata.pop("_names", None)
-    with open(filepath, "wb") as json_metadata:
-        from tensordict._utils_key_json import json_dumps
-
-        json_str = json_dumps(metadata)
-        # Ensure we write bytes to the binary file.
-        if isinstance(json_str, str):
-            json_metadata.write(json_str.encode("utf-8"))
-        else:
-            json_metadata.write(json_str)
+    opener = _open_in_place if in_place else None
+    with open(filepath, "wb", opener=opener) as json_metadata:
+        json_metadata.write(json.dumps(metadata).encode("utf-8"))
+        if in_place:
+            json_metadata.truncate()
 
 
 def _memmap_filename(prefix, key, robust_key) -> str | None:
@@ -222,16 +410,12 @@ def _memmap_filename(prefix, key, robust_key) -> str | None:
     return str(prefix / f"{safe_key}.memmap")
 
 
-def _warn_if_existing_file_smaller(value, key, filename) -> None:
-    """Warns that ``memmap_like`` will grow an existing file smaller than ``value``.
+def _raise_if_existing_file_smaller(value, key, filename) -> None:
+    """Raises if ``memmap_like`` would map an existing file smaller than ``value`` (#2968).
 
-    Call it on the thread of the user's call, before the file is mapped. A
-    warning emitted in an executor thread is not seen by the caller's
-    ``warnings.catch_warnings`` on free-threaded builds, and its stacklevel
-    would point at the thread pool (#2968).
+    Call it on the thread of the user's call, before a job maps and grows the
+    file, so that the error comes at the call.
     """
-    from .utils import _user_stacklevel
-
     if os.path.islink(filename):
         # Mapping through a symlink raises anyway.
         return
@@ -241,21 +425,16 @@ def _warn_if_existing_file_smaller(value, key, filename) -> None:
         return
     # The size MemoryMappedTensor.from_tensor maps for this leaf.
     if value.is_nested:
-        numel = int(value._nested_tensor_size().prod(-1).sum())
+        numel = int(_shape(value, nested_shape=True).prod(-1).sum())
     else:
         numel = value.numel()
     nbytes = value.dtype.itemsize * numel
     if file_size < nbytes:
-        warnings.warn(
-            f"memmap_like grew the existing file {filename} from "
-            f"{file_size} to {nbytes} bytes for the leaf {key!r} of dtype "
-            f"{value.dtype}, so the leaf mixes the old values and zeros. "
-            "Starting with TensorDict 0.17, the default will change to "
-            "raising a RuntimeError when an existing file is smaller than "
-            "the leaf. Remove the file, or use a new prefix, to get a "
-            "file filled with zeros.",
-            FutureWarning,
-            stacklevel=_user_stacklevel(),
+        raise RuntimeError(
+            f"memmap_like found the existing file {filename} of {file_size} "
+            f"bytes, smaller than the {nbytes} bytes of the leaf {key!r} of "
+            f"dtype {value.dtype}. Remove the file, or use a new prefix, to "
+            "get a file filled with zeros."
         )
 
 
@@ -269,34 +448,23 @@ def _populate_memmap(
     like,
     existsok,
     robust_key,
-    warn_existing_size=True,
+    check_existing_size=True,
 ):
     """Populates ``dest`` with a memory-mapped copy of ``value``.
 
-    With ``like=True`` and ``warn_existing_size=True`` (as in ``memmap_like``),
-    an existing file smaller than the leaf is grown and mapped with a
-    FutureWarning (#2968). A caller that runs this in an executor passes
-    ``warn_existing_size=False`` and calls
-    :func:`_warn_if_existing_file_smaller` itself first.
+    With ``like=True`` and ``check_existing_size=True`` (as in ``memmap_like``),
+    an existing file smaller than the leaf raises (#2968). A caller that runs
+    this in an executor passes ``check_existing_size=False`` and calls
+    :func:`_raise_if_existing_file_smaller` itself first.
     """
     _raise_if_jagged(value, key)
     filename = _memmap_filename(prefix, key, robust_key)
+    shape = None
     if value.is_nested:
-        shape = value._nested_tensor_size()
-        if prefix is not None and filename is not None:
-            shape_filename = Path(filename)
-            shape_filename = shape_filename.with_suffix(".shape.memmap")
-            MemoryMappedTensor.from_tensor(
-                shape,
-                filename=shape_filename,
-                copy_existing=copy_existing,
-                existsok=existsok,
-                copy_data=True,
-            )
-    else:
-        shape = None
-    if like and warn_existing_size and existsok and filename is not None:
-        _warn_if_existing_file_smaller(value, key, filename)
+        # a copy, because value can read it from the file that is written below
+        shape = _shape(value, nested_shape=True).clone()
+    if like and check_existing_size and existsok and filename is not None:
+        _raise_if_existing_file_smaller(value, key, filename)
     memmap_tensor = MemoryMappedTensor.from_tensor(
         value.data if value.requires_grad else value,
         filename=filename,
@@ -305,16 +473,20 @@ def _populate_memmap(
         shape=shape,
         existsok=existsok,
     )
+    if shape is not None and prefix is not None and filename is not None:
+        _write_nested_shape(filename, shape, existsok=existsok)
     dest._tensordict[key] = memmap_tensor
     return memmap_tensor
 
 
-def _write_nested_shape(filename: str, shape: torch.Tensor) -> None:
+def _write_nested_shape(
+    filename: str, shape: torch.Tensor, *, existsok: bool = True
+) -> None:
     """Writes ``shape``, the nested shape of the leaf stored in ``filename``, to the ``.shape.memmap`` file beside it."""
     MemoryMappedTensor.from_tensor(
         shape,
         filename=Path(filename).with_suffix(".shape.memmap"),
-        existsok=True,
+        existsok=existsok,
         copy_data=True,
     )
 
@@ -370,7 +542,7 @@ def _warn_if_reserved_entry_name(key) -> None:
     """Warns that the entry ``key`` is not loaded back, if meta.json uses its name (#3455).
 
     Call it on the thread of the user's call, as for
-    :func:`_warn_if_existing_file_smaller`.
+    :func:`_raise_if_existing_file_smaller`.
     """
     if key in _RESERVED_ENTRY_NAMES:
         from .utils import _user_stacklevel
@@ -394,7 +566,7 @@ def _update_metadata(*, metadata, key, value, is_collection):
             "shape": (
                 list(value.shape)
                 if not value.is_nested
-                else list(value._nested_tensor_size().shape)
+                else list(_shape(value, nested_shape=True).shape)
             ),
             "dtype": str(value.dtype),
             "is_nested": value.is_nested,

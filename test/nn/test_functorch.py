@@ -249,6 +249,22 @@ class TestVmap:
         assert (td.get("x") == self._lazy_rows().get("x")).all()
         assert list(td.keys()) == ["x"]
 
+    def test_vmap_lazy_stack_with_shadowed_values_raises(self):
+        @tensorclass(shadow=True)
+        class Row:
+            values: torch.Tensor
+
+        td = LazyStackedTensorDict(
+            *(
+                TensorDict(
+                    row=Row(values=torch.ones(2, 3), batch_size=[2]), batch_size=[2]
+                )
+                for _ in range(2)
+            )
+        )
+        with pytest.raises(RuntimeError, match="whole batch in each row"):
+            vmap(lambda td: td.clone())(td)
+
     def test_vmap_lazy_stack_unchanged(self):
         # #3594, #3621: the calls that vmap gets right over a lazy stack, or
         # whose stack does not come from the vmapped stack's own methods, keep
@@ -295,6 +311,42 @@ class TestVmap:
         # shape is not pinned: it keeps an extra dim of 1)
         out = vmap(lambda td: td * 2)(self._lazy_rows(1))
         assert (out.get("x").reshape(1, 3) == x[:1] * 2).all()
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_vmap_nested_lazy_stack_without_tensors(self, nested):
+        # #4096: empty(recurse=True) copies the nested TensorDicts that have no
+        # tensors, and no lazy stack: under vmap, its copy has the batch dim twice
+        def info():
+            return LazyStackedTensorDict.lazy_stack(
+                [TensorDict(s="a"), TensorDict(s="b")]
+            )
+
+        def log_prob(td):
+            dist = tensordict.nn.CompositeDistribution(
+                TensorDict(a=TensorDict(loc=td["a"], scale=td["a"])),
+                distribution_map={"a": torch.distributions.Normal},
+            )
+            with tensordict.nn.set_composite_lp_aggregate(False):
+                return dist.log_prob(td)
+
+        key = ("k", "info") if nested else "info"
+        td = TensorDict(a=torch.ones(2), batch_size=[2])
+        td[key] = info()
+        for fn in (
+            lambda td: td.empty(recurse=True),
+            lambda td: td.separates("a", default=None),
+            log_prob,
+        ):
+            out = vmap(fn)(td.copy()).get(key)
+            assert isinstance(out, LazyStackedTensorDict)
+            assert out.batch_size == (2,)
+            assert out["s"] == ["a", "b"]
+
+        # a write into the result
+        write = (*key, "x") if nested else (key, "x")
+        out = vmap(lambda td: td.empty(recurse=True).set(write, td["a"]))(td.copy())
+        assert out.get(key).batch_size == (2,)
+        assert (out[write] == 1).all()
 
     def test_vmap_lazy_stack_kept_copy_unchanged(self):
         # #3594, #3621: a copy made of a stack after the vmap that built it has
@@ -423,58 +475,6 @@ class TestNativeFunctorch:
 
         grads = vmap(torch.func.grad(loss))(td)
         assert_close(grads, (td * 2).exp() * 2)
-
-
-class TestSetTensor:
-    def test_set_tensor_deprecation(self):
-        module = nn.Linear(2, 3)
-        module.register_buffer("buf", torch.zeros(()))
-        weight = nn.Parameter(torch.ones(3, 2))
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^tensordict\.nn\.functional_modules\.set_tensor\(\) is "
-            r"deprecated and will be removed in TensorDict 0\.17\.$",
-        ) as record:
-            tensordict.nn.functional_modules.set_tensor(module, "weight", weight)
-        assert record[0].filename == __file__
-        assert module._parameters["weight"] is weight
-        buf = torch.ones(())
-        with pytest.warns(DeprecationWarning, match="set_tensor"):
-            tensordict.nn.functional_modules.set_tensor(module, "buf", buf)
-        assert module._buffers["buf"] is buf
-        bias = torch.zeros(3)
-        with pytest.warns(DeprecationWarning, match="set_tensor"):
-            tensordict.nn.functional_modules.set_tensor(module, "bias", bias)
-        assert "bias" not in module._parameters
-        assert module.__dict__["bias"] is bias
-
-    def test_set_tensor_dict_deprecation(self):
-        module = nn.Linear(2, 3)
-        module.register_buffer("buf", torch.zeros(()))
-        weight = nn.Parameter(torch.ones(3, 2))
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^tensordict\.nn\.functional_modules\.set_tensor_dict\(\) is "
-            r"deprecated and will be removed in TensorDict 0\.17\.$",
-        ) as record:
-            tensordict.nn.functional_modules.set_tensor_dict(
-                module.__dict__, module, "weight", weight
-            )
-        assert record[0].filename == __file__
-        assert module._parameters["weight"] is weight
-        buf = torch.ones(())
-        with pytest.warns(DeprecationWarning, match="set_tensor_dict"):
-            tensordict.nn.functional_modules.set_tensor_dict(
-                module.__dict__, module, "buf", buf
-            )
-        assert module._buffers["buf"] is buf
-        bias = torch.zeros(3)
-        with pytest.warns(DeprecationWarning, match="set_tensor_dict"):
-            tensordict.nn.functional_modules.set_tensor_dict(
-                module.__dict__, module, "bias", bias
-            )
-        assert "bias" not in module._parameters
-        assert module.__dict__["bias"] is bias
 
 
 class TestPyTree(TestTensorDictsBase):
@@ -732,11 +732,9 @@ class TestPyTree(TestTensorDictsBase):
         assert out.batch_size == torch.Size([])
         assert out.get_non_tensor("s") == "a"
 
-    def test_pytree_non_tensor_stack_equal_warns(self):
-        # A NonTensorStack whose values are all equal is rebuilt from the
-        # input as a NonTensorData, and what the function returned for it is
-        # dropped. In 0.17 the leaf is kept; until then the calls whose result
-        # will change warn (#2123).
+    def test_pytree_non_tensor_stack_equal(self):
+        # A NonTensorStack whose values are all equal keeps what the function
+        # returned for it, as when the values differ (#2123).
         def make():
             td = TensorDict(a=torch.zeros(4, 3), batch_size=[4])
             td.set("s", NonTensorStack(*"aaaa"))
@@ -749,21 +747,21 @@ class TestPyTree(TestTensorDictsBase):
             "x + 1": lambda: tree_map(lambda x: x + 1, td),
             "clone": lambda: tree_map(lambda x: x.clone(), td),
             "x[:2]": lambda: tree_map(lambda x: x[:2], td),
-            "replace": lambda: tree_map(
-                lambda x: NonTensorStack(*"wxyz") if is_non_tensor(x) else x, td
-            ),
-            "replace data": lambda: tree_map(
-                lambda x: NonTensorData("z", batch_size=[4]) if is_non_tensor(x) else x,
-                td,
-            ),
         }
         for name, call in changed.items():
-            with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
                 out = call()
             for key in ("s", ("n", "s")):
-                assert type(out.get(key)) is NonTensorData, name
+                assert type(out.get(key)) is NonTensorStack, name
                 assert out.get(key).batch_size == out.batch_size, name
-                assert out.get_non_tensor(key) == "a", name
+                assert set(out.get(key).tolist()) == {"a"}, name
+        out = tree_map(lambda x: NonTensorStack(*"wxyz") if is_non_tensor(x) else x, td)
+        assert out.get("s").tolist() == list("wxyz")
+        out = tree_map(
+            lambda x: NonTensorData("z", batch_size=[4]) if is_non_tensor(x) else x, td
+        )
+        assert out.get_non_tensor("s") == "z"
 
         same = {
             "x[0]": lambda: tree_map(lambda x: x[0], td),
@@ -788,13 +786,6 @@ class TestPyTree(TestTensorDictsBase):
             warnings.simplefilter("error")
             out = tree_unflatten(*tree_flatten(distinct))
         assert out.get("s").tolist() == list("abcd")
-
-    def test_pytree_non_tensor_stack_equal_warning_points_to_caller(self):
-        td = TensorDict(a=torch.zeros(4, 3), batch_size=[4])
-        td.set("s", NonTensorStack(*"aaaa"))
-        with pytest.warns(FutureWarning) as record:
-            tree_map(lambda x: x, td)
-        assert record[0].filename == __file__
 
 
 # The names that ``from tensordict._pytree import *`` used to copy into the
@@ -822,15 +813,10 @@ class TestPyTreeNamespace:
     def test_leaked_name_not_in_namespace(self, name):
         assert name not in vars(tensordict)
 
-    @pytest.mark.parametrize("name", _LEAKED_PYTREE_NAMES)
-    def test_leaked_name_is_deprecated(self, name):
-        with pytest.warns(
-            DeprecationWarning,
-            match=f"tensordict.{name} is deprecated and will be removed in TensorDict 0.17",
-        ) as record:
-            obj = getattr(tensordict, name)
-        assert obj is getattr(tensordict._pytree, name)
-        assert record[0].filename == __file__
+    @pytest.mark.parametrize("name", [*_LEAKED_PYTREE_NAMES, "is_batchedtensor"])
+    def test_leaked_name_is_removed(self, name):
+        with pytest.raises(AttributeError, match=f"has no attribute '{name}'"):
+            getattr(tensordict, name)
 
     def test_unknown_attribute_raises(self):
         with pytest.raises(
@@ -849,28 +835,6 @@ class TestPyTreeNamespace:
             ],
             check=True,
         )
-
-
-def test_is_batchedtensor_is_deprecated():
-    assert "is_batchedtensor" not in vars(tensordict)
-    assert "is_batchedtensor" not in tensordict.__all__
-    with pytest.warns(
-        DeprecationWarning,
-        match=r"^tensordict\.is_batchedtensor is deprecated and will be removed in "
-        r"TensorDict 0\.17\. Use torch\._C\._functorch\.is_batchedtensor instead\.$",
-    ) as record:
-        from tensordict import is_batchedtensor
-    assert record[0].filename == __file__
-    assert is_batchedtensor is torch._C._functorch.is_batchedtensor
-    assert not is_batchedtensor(torch.zeros(3))
-    seen = []
-
-    def func(x):
-        seen.append(is_batchedtensor(x))
-        return x
-
-    vmap(func)(torch.zeros(2, 3))
-    assert seen == [True]
 
 
 if __name__ == "__main__":

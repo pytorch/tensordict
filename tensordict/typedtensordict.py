@@ -7,31 +7,35 @@ from __future__ import annotations
 
 import inspect
 import sys
-import warnings
 from collections.abc import Callable, Sequence
 from typing import Any, ClassVar
 
 import torch
 from tensordict._lazy import LazyStackedTensorDict
 from tensordict._pytree import _register_td_node
-from tensordict._td import _StateFromSource, TensorDict
+from tensordict._td import _nested_copies, _StateFromSource, TensorDict
 from tensordict._td_memmap import _TOP_LEVEL_SAVE
 from tensordict.base import (
+    _is_packed,
     _is_tensor_collection,
     _register_tensor_class,
+    _Written,
     NO_DEFAULT,
     TensorDictBase,
 )
-from tensordict.tensorclass import dataclass_transform
+from tensordict.tensorclass import (
+    _FROM_DICT_AS_GIVEN,
+    _from_dict_as_given,
+    dataclass_transform,
+)
 from tensordict.utils import (
     _as_context_manager,
     _cache_while_locked,
     _is_non_tensor,
     _is_tensorclass,
     _unravel_key_to_tuple,
-    _user_stacklevel,
 )
-from torch.compiler import is_compiling
+from torch.compiler import is_compiling, is_dynamo_compiling
 
 try:
     # Python 3.11+ (PEP 655)
@@ -50,15 +54,10 @@ _META_FIELDS = frozenset(
         "__field_defaults__",
         "_shadow",
         "_frozen",
-        "_autocast",
-        "_nocast",
-        "_tensor_only",
     }
 )
 
-_OPTIONS = ("shadow", "frozen", "autocast", "nocast", "tensor_only")
-# TensorClass options that TypedTensorDict accepts but ignores.
-_DEPRECATED_OPTIONS = ("autocast", "nocast", "tensor_only")
+_OPTIONS = ("shadow", "frozen")
 
 _TD_DIR: frozenset[str] | None = None
 
@@ -68,16 +67,6 @@ def _get_td_dir() -> frozenset[str]:
     if _TD_DIR is None:
         _TD_DIR = frozenset(dir(TensorDictBase))
     return _TD_DIR
-
-
-def _warn_deprecated_option(option: str) -> None:
-    """Warn that ``option`` has no effect, at the caller of the metaclass method."""
-    warnings.warn(
-        f"The TypedTensorDict option {option!r} has no effect and is deprecated. "
-        "It will be removed in TensorDict 0.17. TensorClass supports this option.",
-        DeprecationWarning,
-        stacklevel=3,
-    )
 
 
 def _is_not_required(tp: Any) -> bool:
@@ -181,29 +170,23 @@ def _collect_fields(
     return frozenset(expected), frozenset(required), frozenset(optional), defaults
 
 
-def _warn_missing_required(
-    cls: type, td: TensorDictBase, call: str, opt_out: str
+def _check_required(
+    cls: type, td: TensorDictBase, call: str, skip_as_given: bool = True
 ) -> None:
-    """Warns if ``td``, the backend of a new ``cls`` built by ``call``, lacks a required field.
+    """Raises if ``td``, the backend that ``call`` gives a new ``cls``, lacks a required field.
 
-    ``call`` names the call, with ``{}`` for the class name.
+    With ``skip_as_given``, a call inside ``_from_dict_as_given()`` does not
+    check: it rebuilds a saved instance, which can miss them.
     """
     # the backing dict: a keys() view costs about 2 us more per call.
     # from_dict passes other tensor collections through unchanged.
     keys = td._tensordict if type(td) is TensorDict else td.keys()
     missing = cls.__required_keys__.difference(keys)
-    # Dynamo cannot trace warnings.warn: a compiled call stays silent.
-    if not missing or is_compiling():
-        return
-    warnings.warn(
-        f"{call.format(cls.__name__)} returns an instance of {cls.__name__} that "
-        f"misses the required field(s) {', '.join(sorted(missing))}. Starting "
-        "with TensorDict 0.17, the default will change to raising the TypeError "
-        f"that the constructor raises. Pass these fields, or {opt_out} to keep "
-        "the instance without them.",
-        FutureWarning,
-        stacklevel=_user_stacklevel(),
-    )
+    if missing and not (skip_as_given and _FROM_DICT_AS_GIVEN.value):
+        raise TypeError(
+            f"{cls.__name__}{call} missing required field(s): "
+            f"{', '.join(sorted(missing))}"
+        )
 
 
 def _make_init(cls: type) -> Callable:
@@ -236,12 +219,7 @@ def _make_init(cls: type) -> Callable:
                 non_blocking=non_blocking,
                 lock=lock,
             )
-            _warn_missing_required(
-                cls,
-                self._source,
-                "{}(dict)",
-                "use from_dict(..., check=False)",
-            )
+            _check_required(cls, self._source, "()")
             return
         # The Dynamo of torch 2.11 cannot trace frozenset - dict.keys() (nor
         # dict.keys() - frozenset); these set methods also run faster in eager.
@@ -489,27 +467,14 @@ class _TypedTensorDictMeta(type(TensorDictBase)):
         namespace: dict[str, Any],
         shadow: bool | None = None,
         frozen: bool | None = None,
-        autocast: bool | None = None,
-        nocast: bool | None = None,
-        tensor_only: bool | None = None,
         **kwargs: Any,
     ):
         cls = super().__new__(mcs, name, bases, namespace, **kwargs)
 
         # Inherit options from parent classes, override with explicit values
-        option_vals = {
-            "shadow": shadow,
-            "frozen": frozen,
-            "autocast": autocast,
-            "nocast": nocast,
-            "tensor_only": tensor_only,
-        }
-        for opt, val in option_vals.items():
+        for opt, val in {"shadow": shadow, "frozen": frozen}.items():
             if val is None:
                 val = getattr(cls, f"_{opt}", False)
-            elif opt in _DEPRECATED_OPTIONS and not name.startswith("TypedTensorDict_"):
-                # __getitem__ warns for the options of the classes it creates
-                _warn_deprecated_option(opt)
             setattr(cls, f"_{opt}", bool(val))
 
         if name == "TypedTensorDict":
@@ -577,8 +542,6 @@ class _TypedTensorDictMeta(type(TensorDictBase)):
                     f"Unknown TypedTensorDict option: {opt!r}. "
                     f"Valid options: {', '.join(_OPTIONS)}"
                 )
-            if opt in _DEPRECATED_OPTIONS:
-                _warn_deprecated_option(opt)
         suffix = "_".join(item)
         return _TypedTensorDictMeta(
             f"TypedTensorDict_{suffix}",
@@ -676,10 +639,6 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
       :func:`torch.stack`.
     - ``frozen``: the constructor locks the instance.
 
-    The ``autocast``, ``nocast`` and ``tensor_only`` options of
-    :class:`~tensordict.TensorClass` are accepted, have no effect, and warn.
-    They are deprecated and will be removed in TensorDict 0.17.
-
     Examples:
         >>> import torch
         >>> from tensordict import TensorDict, TypedTensorDict
@@ -730,12 +689,6 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
     def _inplace_batch_size_change(self):
         source = self._source
         return source._inplace_batch_size_change and not source._lazy
-
-    # Override: a lazy source writes a gather with an index of the batch shape
-    # into its members; the lazy stacks refuse it.
-    @property
-    def _gather_inplace_warns(self):
-        return isinstance(self._source, LazyStackedTensorDict)
 
     # ------------------------------------------------------------------
     # Internal helper: wrap a TensorDictBase without key validation
@@ -793,12 +746,7 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
             TypeError: State.from_tensordict() missing required field(s): x
         """
         if check:
-            missing = cls.__required_keys__ - set(td.keys())
-            if missing:
-                missing_str = ", ".join(sorted(missing))
-                raise TypeError(
-                    f"{cls.__name__}.from_tensordict() missing required field(s): {missing_str}"
-                )
+            _check_required(cls, td, ".from_tensordict()", skip_as_given=False)
         obj = cls.__new__(cls)
         obj._source = td
         return obj
@@ -880,7 +828,10 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
     @_as_context_manager("is_locked")
     def unlock_(self, *args, **kwargs):
         self._source.unlock_(*args, **kwargs)
-        self._erase_cache()
+        # The source's unlock_ erased the cache of self too, except in compiled
+        # code, which would guard on the cache here
+        if is_dynamo_compiling() or self._cache is not None:
+            self._erase_cache()
         return self
 
     def _erase_cache(self):
@@ -983,7 +934,10 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
     # Override: the source has a lock cache and lock parents of its own.
     def _erase_cache_and_parents(self) -> None:
         super()._erase_cache_and_parents()
-        self._source._erase_cache_and_parents()
+        source = self._source
+        if _is_tensorclass(type(source)):
+            source = source._tensordict
+        source._erase_cache_and_parents()
 
     # ------------------------------------------------------------------
     # _select / _exclude: special handling for inplace
@@ -1134,6 +1088,20 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
         keys, values = leaves._items_list(True, True)
         self._write_back(keys, values, name)
         return self
+
+    # Override: as in TensorDict, the method runs on a copy of self in which
+    # each file that the source holds is a copy of its leaves (#4117). Over a
+    # file, update_ writes the leaves that it changes itself.
+    def _inplace_on_nested_copies(self, method, *args, **kwargs):
+        if self._reads_return_copies:
+            return super()._inplace_on_nested_copies(method, *args, **kwargs)
+        return TensorDict._inplace_on_nested_copies(self, method, *args, **kwargs)
+
+    def _tree_of_copies(self, written: _Written) -> TypedTensorDict:
+        if not written.opens_wrappers:
+            return self
+        written.in_wrapper = True
+        return self._wrap_td(_nested_copies(self._source, written))
 
     # Override: a lazy source indexes its members, so the result holds views of
     # them, as indexing the stack does; the base method would stack copies of
@@ -1426,15 +1394,17 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
                 Defaults to ``None``.
             names (list of str, optional): the names of the batch dimensions,
                 one per dimension. Defaults to ``None``.
-            check (bool, optional): if ``True``, warns with a
-                :class:`FutureWarning` when ``input_dict`` misses a required
-                field. Starting with TensorDict 0.17, the default will change
-                to raising the ``TypeError`` that the constructor raises. Pass
-                ``False`` to build an instance without these fields; reading
-                one then raises ``AttributeError``. Defaults to ``True``.
+            check (bool, optional): if ``True``, checks that ``input_dict``
+                holds every required field. Pass ``False`` to build an instance
+                without these fields; reading one then raises
+                ``AttributeError``. Defaults to ``True``.
 
         Returns:
             A new instance of the class.
+
+        Raises:
+            TypeError: if ``check=True`` and ``input_dict`` misses required
+                fields (since TensorDict 0.17).
 
         Examples:
             >>> import torch
@@ -1456,7 +1426,7 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
             names=names,
         )
         if check:
-            _warn_missing_required(cls, td, "{}.from_dict()", "pass check=False")
+            _check_required(cls, td, ".from_dict()")
         return cls._wrap_td(td)
 
     # Override: a consolidated record of an instance over a lazy stack holds
@@ -1467,14 +1437,13 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
         """Rebuilds an instance from the record of :meth:`_reduce_get_metadata`.
 
         A record with a ``stack_dim`` rebuilds the members under ``"0"``,
-        ``"1"``, ... as a lazy stack and wraps it, with the warning of
-        :meth:`from_dict` for a missing field; any other record goes to
-        :meth:`from_dict`.
+        ``"1"``, ... as a lazy stack and wraps it; any other record goes to
+        :meth:`from_dict`, which then checks no field. The instance that was
+        saved can miss a required field, so neither route checks them.
         """
         if "stack_dim" not in kwargs:
-            return cls.from_dict(*args, **kwargs)
+            return _from_dict_as_given(cls, *args, **kwargs)
         td = LazyStackedTensorDict._from_dict_validated(*args, **kwargs)
-        _warn_missing_required(cls, td, "{}.from_dict()", "pass check=False")
         return cls._wrap_td(td)
 
     # Override: an instance over a lazy stack records the stack's metadata,
@@ -1649,7 +1618,7 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
     def _create_nested_tuple(self, key):
         if len(key) > 1 and type(self._source) is TensorDict:
             td = self._source._get_str(key[0], None)
-            if type(td) is TensorDict and not td.is_locked:
+            if type(td) is TensorDict and not td.is_locked or _is_packed(type(td)):
                 td._create_nested_tuple(key[1:])
                 return
         super()._create_nested_tuple(key)

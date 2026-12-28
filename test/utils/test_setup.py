@@ -185,7 +185,8 @@ def test_ci_credential_nightly_publisher():
     assert "--skip-existing" in publish["run"]
     assert "wheels/tensordict_nightly-*.whl" in publish["run"]
     assert workflow["jobs"]["test-wheel"]["continue-on-error"] is True
-    assert workflow["jobs"]["test-subset"]["continue-on-error"] is True
+    # its failure fails the workflow, but not the upload, which needs test-wheel only
+    assert "continue-on-error" not in workflow["jobs"]["test-subset"]
     for name in ("build-wheel", "test-wheel", "test-subset"):
         runs = [s["run"] for s in workflow["jobs"][name]["steps"] if "run" in s]
         upgrade = next(run for run in runs if "pip install --upgrade" in run)
@@ -514,6 +515,17 @@ def test_wheel_is_pure_python(isolated_venv, tmp_path):
     # left by an earlier build in the same tree.
     dist_info = wheel.name.removesuffix("-py3-none-any.whl") + ".dist-info"
     assert top_level == {"tensordict", dist_info}, top_level
+
+
+@pytest.mark.slow
+def test_wheel_has_agent_skill(isolated_venv, tmp_path):
+    """The wheel ships the guide for coding agents where library-skills looks."""
+    cmd = [str(isolated_venv["python"]), "-m", "pip", "wheel", "--no-deps"]
+    _run([*cmd, "--wheel-dir", str(tmp_path), str(_ROOT)], cwd=_ROOT, timeout=20 * 60)
+    (wheel,) = tmp_path.glob("tensordict-*.whl")
+    skill = "tensordict/.agents/skills/tensordict/SKILL.md"
+    with zipfile.ZipFile(wheel) as archive:
+        assert archive.read(skill) == (_ROOT / skill).read_bytes()
 
 
 @pytest.mark.slow

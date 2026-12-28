@@ -48,12 +48,8 @@ def from_any(
             with ``batch_size``, except for a dict, where ``batch_size``
             wins, and for an :class:`h5py.File`, where ``auto_batch_size``
             wins. Defaults to ``False``.
-        batch_dims (int, optional): with ``auto_batch_size``, the maximum
-            number of batch dimensions. Ignored without
-            ``auto_batch_size``, with a ``FutureWarning`` when it would
-            change the result. Starting with TensorDict 0.17, the default
-            will change to turning on ``auto_batch_size`` when
-            ``batch_dims`` is given, as ``from_dict`` does. Defaults to
+        batch_dims (int, optional): the maximum number of batch dimensions.
+            Turns on ``auto_batch_size`` (since TensorDict 0.17). Defaults to
             ``None``.
         device (torch.device, str or int, optional): the device of the
             result. Leaves on another device are moved to it. ``None`` leaves
@@ -109,12 +105,8 @@ def from_tuple(
         auto_batch_size (bool, optional): if ``True``, sets the batch size to
             the largest leading shape that all the entries share. Exclusive
             with ``batch_size``. Defaults to ``False``.
-        batch_dims (int, optional): with ``auto_batch_size``, the maximum
-            number of batch dimensions. Ignored without
-            ``auto_batch_size``, with a ``FutureWarning`` when it would
-            change the result. Starting with TensorDict 0.17, the default
-            will change to turning on ``auto_batch_size`` when
-            ``batch_dims`` is given, as ``from_dict`` does. Defaults to
+        batch_dims (int, optional): the maximum number of batch dimensions.
+            Turns on ``auto_batch_size`` (since TensorDict 0.17). Defaults to
             ``None``.
         device (torch.device, str or int, optional): the device of the
             result. Leaves on another device are moved to it. ``None`` leaves
@@ -167,12 +159,8 @@ def from_namedtuple(
         auto_batch_size (bool, optional): if ``True``, sets the batch size to
             the largest leading shape that all the entries share. Exclusive
             with ``batch_size``. Defaults to ``False``.
-        batch_dims (int, optional): with ``auto_batch_size``, the maximum
-            number of batch dimensions. Ignored without
-            ``auto_batch_size``, with a ``FutureWarning`` when it would
-            change the result. Starting with TensorDict 0.17, the default
-            will change to turning on ``auto_batch_size`` when
-            ``batch_dims`` is given, as ``from_dict`` does. Defaults to
+        batch_dims (int, optional): the maximum number of batch dimensions.
+            Turns on ``auto_batch_size`` (since TensorDict 0.17). Defaults to
             ``None``.
         device (torch.device, str or int, optional): the device of the
             result. Leaves on another device are moved to it. ``None`` leaves
@@ -225,12 +213,8 @@ def from_struct_array(
         auto_batch_size (bool, optional): if ``True``, sets the batch size to
             the largest leading shape that all the entries share. Exclusive
             with ``batch_size``. Defaults to ``False``.
-        batch_dims (int, optional): with ``auto_batch_size``, the maximum
-            number of batch dimensions. Ignored without
-            ``auto_batch_size``, with a ``FutureWarning`` when it would
-            change the result. Starting with TensorDict 0.17, the default
-            will change to turning on ``auto_batch_size`` when
-            ``batch_dims`` is given, as ``from_dict`` does. Defaults to
+        batch_dims (int, optional): the maximum number of batch dimensions.
+            Turns on ``auto_batch_size`` (since TensorDict 0.17). Defaults to
             ``None``.
         device (torch.device, str or int, optional): the device of the
             result. Leaves on another device are moved to it. ``None`` leaves
@@ -365,18 +349,19 @@ def from_h5(
         auto_batch_size (bool, optional): if ``True``, sets the batch size to
             the largest leading shape that all the entries share. Exclusive
             with ``batch_size``. Defaults to ``False``.
-        batch_dims (int, optional): with ``auto_batch_size``, the maximum
-            number of batch dimensions. Ignored without
-            ``auto_batch_size``, with a ``FutureWarning`` when it would
-            change the result. Starting with TensorDict 0.17, the default
-            will change to turning on ``auto_batch_size`` when
-            ``batch_dims`` is given, as ``from_dict`` does. Defaults to
+        batch_dims (int, optional): the maximum number of batch dimensions.
+            Turns on ``auto_batch_size`` (since TensorDict 0.17). Defaults to
             ``None``.
         batch_size (torch.Size or list of int, optional): the batch size of
             the result: the leading dimensions that all its entries share.
-            Exclusive with ``auto_batch_size``. Defaults to ``None``, which
-            gives each nested tensordict the largest batch size that its
-            entries share.
+            Exclusive with ``auto_batch_size``. A file written by
+            :meth:`~tensordict.TensorDict.to_h5` stores the batch sizes and
+            the dim names, and ``from_h5`` restores them, as ``from_zarr``
+            does (since TensorDict 0.17): with ``batch_size``, only the
+            nested tensordicts get their stored batch sizes. Defaults to
+            ``None``: in a file that another program or an older tensordict
+            wrote, each nested tensordict gets the largest batch size that
+            its entries share.
         non_tensor_as_stack (bool, optional): if ``True``, a non-tensor
             dataset that tensordict did not write reads as a
             :class:`~tensordict.NonTensorStack` of its rows when its leading
@@ -422,12 +407,8 @@ def from_zarr(
         auto_batch_size (bool, optional): if ``True``, sets the batch size to
             the largest leading shape that all the entries share. Exclusive
             with ``batch_size``. Defaults to ``False``.
-        batch_dims (int, optional): with ``auto_batch_size``, the maximum
-            number of batch dimensions. Ignored without
-            ``auto_batch_size``, with a ``FutureWarning`` when it would
-            change the result. Starting with TensorDict 0.17, the default
-            will change to turning on ``auto_batch_size`` when
-            ``batch_dims`` is given, as ``from_dict`` does. Defaults to
+        batch_dims (int, optional): the maximum number of batch dimensions.
+            Turns on ``auto_batch_size`` (since TensorDict 0.17). Defaults to
             ``None``.
         batch_size (torch.Size or list of int, optional): the batch size of
             the result: the leading dimensions that all its entries share.
@@ -440,9 +421,8 @@ def from_zarr(
             dimensions equal the batch size. Defaults to ``False``.
         allow_pickle (bool, optional): whether to decode pickled non-tensor
             values. ``False`` rejects them. ``True`` permits them, only for
-            data you trust. ``None`` permits them with a ``FutureWarning``.
-            Starting with TensorDict 0.17, the default will change to
-            ``allow_pickle=False``. Defaults to ``None``.
+            data you trust. ``None`` rejects them, as ``False`` does (since
+            TensorDict 0.17). Defaults to ``None``.
 
     Returns:
         A :class:`~tensordict.PersistentTensorDict` backed by the store.
@@ -483,12 +463,8 @@ def from_pandas(
         auto_batch_size (bool, optional): if ``True``, sets the batch size to
             the largest leading shape that all the entries share. Exclusive
             with ``batch_size``. Defaults to ``False``.
-        batch_dims (int, optional): with ``auto_batch_size``, the maximum
-            number of batch dimensions. Ignored without
-            ``auto_batch_size``, with a ``FutureWarning`` when it would
-            change the result. Starting with TensorDict 0.17, the default
-            will change to turning on ``auto_batch_size`` when
-            ``batch_dims`` is given, as ``from_dict`` does. Defaults to
+        batch_dims (int, optional): the maximum number of batch dimensions.
+            Turns on ``auto_batch_size`` (since TensorDict 0.17). Defaults to
             ``None``.
         device (torch.device, str or int, optional): the device of the
             result. Leaves on another device are moved to it. ``None`` leaves
@@ -550,12 +526,8 @@ def from_csv(
         auto_batch_size (bool, optional): if ``True``, sets the batch size to
             the largest leading shape that all the entries share. Exclusive
             with ``batch_size``. Defaults to ``False``.
-        batch_dims (int, optional): with ``auto_batch_size``, the maximum
-            number of batch dimensions. Ignored without
-            ``auto_batch_size``, with a ``FutureWarning`` when it would
-            change the result. Starting with TensorDict 0.17, the default
-            will change to turning on ``auto_batch_size`` when
-            ``batch_dims`` is given, as ``from_dict`` does. Defaults to
+        batch_dims (int, optional): the maximum number of batch dimensions.
+            Turns on ``auto_batch_size`` (since TensorDict 0.17). Defaults to
             ``None``.
         device (torch.device, str or int, optional): the device of the
             result. Leaves on another device are moved to it. ``None`` leaves
@@ -612,12 +584,8 @@ def from_parquet(
         auto_batch_size (bool, optional): if ``True``, sets the batch size to
             the largest leading shape that all the entries share. Exclusive
             with ``batch_size``. Defaults to ``False``.
-        batch_dims (int, optional): with ``auto_batch_size``, the maximum
-            number of batch dimensions. Ignored without
-            ``auto_batch_size``, with a ``FutureWarning`` when it would
-            change the result. Starting with TensorDict 0.17, the default
-            will change to turning on ``auto_batch_size`` when
-            ``batch_dims`` is given, as ``from_dict`` does. Defaults to
+        batch_dims (int, optional): the maximum number of batch dimensions.
+            Turns on ``auto_batch_size`` (since TensorDict 0.17). Defaults to
             ``None``.
         device (torch.device, str or int, optional): the device of the
             result. Leaves on another device are moved to it. ``None`` leaves
@@ -678,12 +646,8 @@ def from_json(
         auto_batch_size (bool, optional): if ``True``, sets the batch size to
             the largest leading shape that all the entries share. Exclusive
             with ``batch_size``. Defaults to ``False``.
-        batch_dims (int, optional): with ``auto_batch_size``, the maximum
-            number of batch dimensions. Ignored without
-            ``auto_batch_size``, with a ``FutureWarning`` when it would
-            change the result. Starting with TensorDict 0.17, the default
-            will change to turning on ``auto_batch_size`` when
-            ``batch_dims`` is given, as ``from_dict`` does. Defaults to
+        batch_dims (int, optional): the maximum number of batch dimensions.
+            Turns on ``auto_batch_size`` (since TensorDict 0.17). Defaults to
             ``None``.
         device (torch.device, str or int, optional): the device of the
             result. Leaves on another device are moved to it. ``None`` leaves

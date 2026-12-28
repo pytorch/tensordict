@@ -248,7 +248,7 @@ docker run -d --rm --name td-release-redis -p 127.0.0.1:6379:6379 redis:7-alpine
 docker run -d --rm --name td-release-dragonfly -p 127.0.0.1:6380:6380 --ulimit memlock=-1 \
   docker.dragonflydb.io/dragonflydb/dragonfly:v1.27.1 --port 6380 --dbfilename ""
 
-TORCHDYNAMO_INLINE_INBUILT_NN_MODULES=1 TD_GET_DEFAULTS_TO_NONE=1 LIST_TO_STACK=1 PYTORCH_TEST_WITH_SLOW=1 \
+TORCHDYNAMO_INLINE_INBUILT_NN_MODULES=1 PYTORCH_TEST_WITH_SLOW=1 \
   "$V/bin/python" -m pytest --runslow -n 8 --timeout 600 -p no:cacheprovider
 ```
 
@@ -487,6 +487,32 @@ dependency or its bounds in `pyproject.toml`.
 The first release that requires `torch>=2.11.0a0` instead of `torch>=2.13.0a0`
 changes such a bound: open a PR on the feedstock that changes the run
 requirement `pytorch >=2.13` to `pytorch >=2.11`.
+
+The merge of the bot's PR is not the last step. The feedstock's `main` branch
+then builds the package again and uploads it, and anaconda.org lists it a few
+minutes later. Check that build too: for 0.16.0, it failed on a download error
+while it set up its environment, before it built the recipe, and no
+notification reached anyone outside the feedstock. Re-running it needs write
+access to the feedstock, which its maintainers have. Ask them with a PR from a
+fork of the feedstock that raises `number` under `build:` in
+`recipe/recipe.yaml` by one and links the failed job; the feedstock's
+`CODEOWNERS` file requests a review from each maintainer, so the PR needs no
+mentions. Merging it builds and uploads the package again, and re-running the
+job would do the same. For 0.16.0, such a PR got the job re-run within half an
+hour, where a comment on the bot's PR that named both maintainers had gone
+unanswered for 40 hours. If they re-run the job instead of merging, close your
+PR once anaconda.org lists the new version.
+
+```bash
+gh pr list -R conda-forge/tensordict-feedstock --state all --limit 3
+gh api repos/conda-forge/tensordict-feedstock/commits/main/check-runs \
+  --jq '.check_runs[] | "\(.name) \(.status)/\(.conclusion) \(.html_url)"'
+curl -fsS https://api.anaconda.org/package/conda-forge/tensordict |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["latest_version"])'
+```
+
+The build should read `completed/success`, and the last command should
+print the new version.
 
 0.15.0 needs a recipe change. The feedstock still has the C++ recipe of the
 0.14 line, with `pytorch` in its host requirements, so every build requires

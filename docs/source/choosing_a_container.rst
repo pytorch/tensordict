@@ -66,6 +66,14 @@ The containers
        different shapes raises ``RuntimeError`` unless you ask for a padded
        tensor, a nested tensor, or a list (``get(key, as_padded_tensor=True)``).
        ``keys()`` lists only the keys that all the stacked tensordicts have.
+   * - :class:`~tensordict.Packed`
+     - An entry with a different number of rows for each element of the batch,
+       such as atoms, mesh nodes, or the steps of time series. The rows of all
+       the elements are together, without padding, so you compute on them in
+       one call.
+     - Experimental: its API can change in a minor release without a
+       deprecation cycle. All the elements have the same keys. You reach the
+       fields through ``rows``.
    * - :class:`~tensordict.PersistentTensorDict`
      - Data in an HDF5 or Zarr file, read on demand. The file can be larger
        than the memory.
@@ -113,6 +121,10 @@ Choose by need
 - If you stack items of different shapes, use
   :func:`~tensordict.lazy_stack`, which returns a
   :class:`~tensordict.LazyStackedTensorDict`. See :ref:`stacking`.
+- If you compute on samples of different sizes, such as molecules, meshes,
+  graphs, or time series, put what varies in size in a
+  :class:`~tensordict.Packed` entry. :ref:`variable-size-batches` shows it and
+  the other layouts.
 - If your dataset is larger than the memory and is on a local disk, save a
   ``TensorDict`` with :meth:`~tensordict.TensorDict.memmap_` and load it with
   :meth:`~tensordict.TensorDict.load_memmap`. Its entries are then
@@ -165,7 +177,8 @@ differences follow from this:
      - Attribute access returns a ``NonTensorData`` wrapper.
        ``obj["key"]`` returns the ``str``.
    * - A Python number
-     - Becomes a tensor, unless the class has the ``nocast`` flag.
+     - Becomes a tensor, unless the field is annotated ``int``, ``float`` or
+       ``bool``, or the class has the ``nocast`` flag.
      - Becomes a tensor.
    * - Optional fields
      - ``x: Tensor | None = None``. A field that is not set is not in

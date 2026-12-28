@@ -9,12 +9,13 @@ from collections.abc import Mapping
 from typing import Any, Dict, TYPE_CHECKING
 
 import torch
-from tensordict._deprecation import warn_deprecated
 from tensordict._td import TensorDict
-from tensordict.base import TensorDictBase
-from tensordict.nn.utils import composite_lp_aggregate, set_composite_lp_aggregate
+from tensordict.base import _refuse_rows, TensorDictBase
+from tensordict.nn.utils import composite_lp_aggregate
+from tensordict.tensorclass import NonTensorData, NonTensorStack
 from tensordict.utils import IndexType, NestedKey, unravel_key
-from torch import distributions as d
+from torch import distributions as d, Tensor
+from torch.compiler import is_compiling
 
 if TYPE_CHECKING:
     from typing_extensions import Self
@@ -22,6 +23,11 @@ else:
     Self = Any
 
 __all__ = ["CompositeDistribution"]
+
+_ROWS = (
+    "Build the distribution of the rows on its own, and add up its log-probabilities "
+    "with segment_reduce()."
+)
 
 
 def _resolve_name_map(name_map: dict | None, names) -> dict[NestedKey, NestedKey]:
@@ -127,6 +133,9 @@ class CompositeDistribution(d.Distribution, Mapping):
         log_prob_key: NestedKey | None = None,
         entropy_key: NestedKey | None = None,
     ):
+        _refuse_rows(
+            params, map(unravel_key, distribution_map), "CompositeDistribution", _ROWS
+        )
         self._batch_shape = params.shape
         self._event_shape = torch.Size(())
         if extra_kwargs is None:
@@ -239,6 +248,9 @@ class CompositeDistribution(d.Distribution, Mapping):
             >>> sample.batch_size, sorted(sample.keys())
             (torch.Size([3]), ['a', 'b'])
         """
+        _refuse_rows(
+            params, map(unravel_key, distributions), "CompositeDistribution", _ROWS
+        )
         self = cls.__new__(cls)
         self._batch_shape = params.shape
         self._event_shape = torch.Size(())
@@ -533,8 +545,7 @@ class CompositeDistribution(d.Distribution, Mapping):
         """
         aggregate_probabilities = composite_lp_aggregate()
         if not aggregate_probabilities:
-            with set_composite_lp_aggregate(False):
-                return self.log_prob_composite(sample)
+            return self.log_prob_composite(sample)
         slp = 0.0
         for name, dist in self.dists.items():
             local_sample = sample.get(name)
@@ -613,14 +624,22 @@ class CompositeDistribution(d.Distribution, Mapping):
             d[self.log_prob_key] = slp
         if inplace:
             return sample.update(d)
-        else:
-            return sample.empty(recurse=True).update(d).filter_empty_()
+        # perf: do not copy the nested tensordicts of sample only to remove them (#3634)
+        kept = None if is_compiling() else _non_tensor_entries(sample, d)
+        if kept is not None:
+            return TensorDict._new_unsafe(
+                kept,
+                batch_size=sample.batch_size,
+                device=sample.device,
+                names=sample._maybe_names(),
+                nested=False,
+            ).update(d)
+        return sample.empty(recurse=True).update(d).filter_empty_()
 
     def entropy(  # ty: ignore[invalid-method-override]  # can return a tensordict, one entry per component
         self,
         samples_mc: int = 1,
         *,
-        aggregate_probabilities: bool | None = None,
         include_sum: bool | None = None,
     ) -> torch.Tensor | TensorDictBase:
         """Computes the entropy of each component, or their sum.
@@ -634,10 +653,6 @@ class CompositeDistribution(d.Distribution, Mapping):
                 estimate. Defaults to ``1``.
 
         Keyword Args:
-            aggregate_probabilities (bool, optional): deprecated and ignored,
-                will be removed in TensorDict 0.17. A value other than
-                ``None`` emits a ``DeprecationWarning``. Use
-                :func:`~tensordict.nn.set_composite_lp_aggregate` instead.
             include_sum (bool, optional): used while
                 :func:`~tensordict.nn.composite_lp_aggregate` is ``False``: if
                 ``True``, the tensordict also holds the summed entropy at
@@ -668,12 +683,6 @@ class CompositeDistribution(d.Distribution, Mapping):
             ...     dist.entropy()
             tensor([7.9783, 7.9783, 7.9783])
         """
-        if aggregate_probabilities is not None:
-            warn_deprecated(
-                "CompositeDistribution.entropy(aggregate_probabilities=...), which has no effect,",
-                removal="0.17",
-                replacement="set_composite_lp_aggregate",
-            )
         aggregate_probabilities = composite_lp_aggregate()
         if include_sum is None:
             include_sum = composite_lp_aggregate()
@@ -837,3 +846,41 @@ def _add_suffix(key: NestedKey, suffix: str):
     if isinstance(key, str):
         return key + suffix
     return key[:-1] + (key[-1] + suffix,)
+
+
+def _non_tensor_entries(sample, log_probs: dict) -> dict | None:
+    """The entries that ``sample.empty(recurse=True).update(log_probs).filter_empty_()`` keeps from ``sample``, if they are all non-tensor entries of its root.
+
+    Returns ``None`` for any input that needs the general path.
+    """
+    if type(sample) is not TensorDict:
+        return None
+    entries = sample._tensordict
+    for key, value in log_probs.items():
+        if (
+            type(key) is not str
+            or type(value) is not Tensor
+            # the log-probability would take the place of the nested tensordict
+            or type(entries.get(key)) is TensorDict
+        ):
+            return None
+    kept = {}
+    for key, value in entries.items():
+        cls = type(value)
+        if cls is Tensor:
+            continue
+        if cls is NonTensorData or cls is NonTensorStack:
+            kept[key] = value
+        elif cls is not TensorDict or not _is_plain_tree(value):
+            return None
+    # without other entries, empty() copies the non-tensor data
+    return kept if len(kept) < len(entries) else None
+
+
+def _is_plain_tree(td: TensorDict) -> bool:
+    """Whether ``td`` holds only plain tensors and nested tensordicts of the same kind."""
+    for value in td._tensordict.values():
+        cls = type(value)
+        if cls is not Tensor and not (cls is TensorDict and _is_plain_tree(value)):
+            return False
+    return True

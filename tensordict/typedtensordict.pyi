@@ -38,9 +38,6 @@ class _TypedTensorDictMeta(ABCMeta):
         namespace: dict[str, Any],
         shadow: bool | None = None,
         frozen: bool | None = None,
-        autocast: bool | None = None,
-        nocast: bool | None = None,
-        tensor_only: bool | None = None,
         **kwargs: Any,
     ) -> type: ...
     @overload
@@ -48,17 +45,9 @@ class _TypedTensorDictMeta(ABCMeta):
     @overload
     def __getitem__(cls, item: Literal["frozen"]) -> Type["TypedTensorDict"]: ...
     @overload
-    def __getitem__(cls, item: Literal["autocast"]) -> Type["TypedTensorDict"]: ...
-    @overload
-    def __getitem__(cls, item: Literal["nocast"]) -> Type["TypedTensorDict"]: ...
-    @overload
-    def __getitem__(cls, item: Literal["tensor_only"]) -> Type["TypedTensorDict"]: ...
-    @overload
     def __getitem__(
         cls,
-        item: tuple[
-            Literal["shadow", "frozen", "autocast", "nocast", "tensor_only"], ...
-        ],
+        item: tuple[Literal["shadow", "frozen"], ...],
     ) -> Type["TypedTensorDict"]: ...
 
 class TypedTensorDict(TensorDictBase, metaclass=_TypedTensorDictMeta):
@@ -70,9 +59,6 @@ class TypedTensorDict(TensorDictBase, metaclass=_TypedTensorDictMeta):
 
     _shadow: ClassVar[bool]
     _frozen: ClassVar[bool]
-    _autocast: ClassVar[bool]
-    _nocast: ClassVar[bool]
-    _tensor_only: ClassVar[bool]
 
     __expected_keys__: ClassVar[frozenset[str]]
     __required_keys__: ClassVar[frozenset[str]]

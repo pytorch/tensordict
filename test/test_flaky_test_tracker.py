@@ -136,6 +136,44 @@ def test_flaky_detection_requires_same_revision_and_environment_evidence():
     ]
 
 
+def test_collected_results_share_their_records(monkeypatch):
+    # 30 runs have 30 million results: with a record for each one, the runner
+    # had no memory left
+    runs = [
+        {
+            "id": run_id,
+            "created_at": "2026-08-26T10:00:00Z",
+            "head_sha": f"sha{run_id}",
+            "conclusion": "failure",
+        }
+        for run_id in (1, 2)
+    ]
+
+    def download(repo, run_id, pattern, dest):
+        artifact = Path(dest) / "test-results-cpu-3.10"
+        artifact.mkdir()
+        (artifact / "junit-tests.xml").write_text(
+            '<testsuite><testcase classname="test_mod" name="a" />'
+            '<testcase classname="test_mod" name="b" />'
+            '<testcase classname="test_mod" name="c"><failure /></testcase>'
+            "</testsuite>"
+        )
+        return True
+
+    monkeypatch.setattr(analyze_flaky_tests, "list_workflow_runs", lambda *args: runs)
+    monkeypatch.setattr(analyze_flaky_tests, "gh_run_download", download)
+    stats, metadata = analyze_flaky_tests.collect_test_data(
+        "pytorch/tensordict", "test-linux.yml", 2
+    )
+
+    assert list(metadata) == [1, 2]
+    a, b, c = stats.values()
+    assert [a["passed"], b["passed"], c["failed"]] == [2, 2, 2]
+    assert [attempt["run_id"] for attempt in a["attempts"]] == [1, 2]
+    assert all(x is y for x, y in zip(a["attempts"], b["attempts"]))
+    assert [attempt["outcome"] for attempt in c["attempts"]] == ["failed", "failed"]
+
+
 def test_report_counts_families_and_changes_from_previous_report(tmp_path):
     tests = []
     for parameter, run_id in [("first", 1), ("second", 2)]:

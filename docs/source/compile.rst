@@ -181,6 +181,12 @@ On PyTorch 2.12, building a frozen ``tensor_only`` tensorclass whose custom
 ``__init__`` calls ``object.__setattr__`` raises ``InternalTorchDynamoError``
 inside a compiled function: build it outside.
 
+``load_state_dict`` inside a compiled function may not load the values of a
+:class:`~tensordict.NonTensorStack`, as in TensorDict 0.16. Depending on the
+tensordict, the destination keeps its values where it has the entry. Where it
+lacks the entry, the entry stays out or holds an empty tensordict. Call
+``load_state_dict`` outside the compiled function.
+
 torch.func
 ----------
 
@@ -342,12 +348,10 @@ The replay follows these rules:
   for instance with ``torch.cuda.current_stream().wait_stream(stream)``.
   Issue consecutive calls from one stream, or order them in the same way.
 * Arguments that are not tensors (a ``float``, a ``str``) must not change
-  after the capture. If the function takes a tensordict, the replay uses the
-  captured values, ignores the new ones and emits a ``FutureWarning``.
-  Starting with TensorDict 0.17, the default will change to raising a
-  ``ValueError`` (pytorch/tensordict#2075). Every tensor must be an entry of
-  the tensordict, not a separate argument. If the function takes tensors, a
-  changed value raises a ``ValueError``.
+  after the capture: a changed value raises a ``ValueError`` (since
+  TensorDict 0.17 also if the function takes a tensordict). If the function
+  takes a tensordict, every tensor must be an entry of the tensordict, not a
+  separate argument.
 
 ``mode="reduce-overhead"``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~

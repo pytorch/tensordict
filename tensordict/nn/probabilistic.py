@@ -15,12 +15,13 @@ from textwrap import indent
 from typing import Any, Callable, Dict, List, overload, TYPE_CHECKING
 
 import torch
-from tensordict._deprecation import deprecated, deprecated_attributes, warn_deprecated
 from tensordict._nestedkey import NestedKey
 from tensordict._td import TensorDict
 from tensordict.base import (
+    _add_packed_above,
+    _check_packed_above,
     _is_inside,
-    _update_keeping_whole_entries,
+    _refuse_rows,
     is_tensor_collection,
 )
 from tensordict.nn.common import dispatch, TensorDictModuleBase
@@ -37,20 +38,24 @@ from tensordict.nn.distributions.truncated_normal import (
 )
 from tensordict.nn.sequence import TensorDictSequential
 from tensordict.nn.utils import (
+    _composite_lp_aggregate,
     _set_skip_existing_None,
     composite_lp_aggregate,
-    set_composite_lp_aggregate,
 )
 from tensordict.tensorclass import is_non_tensor
 from tensordict.tensordict import TensorDictBase
 from tensordict.utils import (
     _ContextManager,
-    _user_stacklevel,
+    _IN_THREAD,
+    _MAX_OPEN_BLOCKS,
+    _ModeManager,
+    _OwnModeBlock,
+    _UNSET_MODE,
     _zip_strict,
     unravel_key,
 )
 from torch import distributions as D, Tensor
-from torch.compiler import is_compiling
+from torch.compiler import is_compiling, is_dynamo_compiling
 from torch.utils._contextlib import _DecoratorContextManager
 
 # A version check, not try/except ImportError, so that type checkers see an
@@ -135,7 +140,7 @@ class InteractionType(StrEnum):
         return None  # Default behavior if not found
 
 
-_interaction_type = _ContextManager()
+_interaction_type = _ModeManager(what="interaction type", setter="set_interaction_type")
 
 
 def _torch_deterministic_register() -> dict[type, InteractionType]:
@@ -188,7 +193,8 @@ class set_interaction_type(_DecoratorContextManager):
     returns ``type``, and every :class:`ProbabilisticTensorDictModule` uses it
     instead of its ``default_interaction_type``. When the block ends, the
     previous value comes back. By default the interaction type applies to
-    the whole process (see ``thread_local``).
+    the whole process (see ``thread_local``); starting with TensorDict 0.18,
+    it will apply to the calling thread only.
 
     Args:
         type (InteractionType or str, optional): the interaction type, for
@@ -197,13 +203,18 @@ class set_interaction_type(_DecoratorContextManager):
             Defaults to ``InteractionType.DETERMINISTIC``.
 
     Keyword Args:
-        thread_local (bool, optional): if ``True``, the interaction type
-            applies to the calling thread only, and blocks that other threads
-            enter do not change it. Inside the block, blocks without this flag
-            that the same thread enters stay in that thread too. Threads
-            started inside the block see the process-wide interaction type.
-            If ``False``, the interaction type applies to the whole process.
-            Defaults to ``False``.
+        thread_local (bool, optional): if ``True``, the interaction type applies
+            to the calling thread only, and blocks that other threads enter do
+            not change it. Inside the block, blocks without this flag that the
+            same thread enters stay in that thread too. Threads started inside
+            the block see the process-wide interaction type. If ``False``, the
+            interaction type applies to the whole process. If unspecified
+            (``None``), it applies to the whole process, as with ``False``, and
+            a thread that reads it while the block is open in another thread,
+            and that will read another mode in TensorDict 0.18, gets a
+            :class:`FutureWarning`, once per thread. Starting with TensorDict
+            0.18, the default will change to ``True``. See
+            :ref:`thread-safety-modes`. Defaults to ``None``.
 
     Examples:
         >>> import torch
@@ -239,7 +250,7 @@ class set_interaction_type(_DecoratorContextManager):
         self,
         type: InteractionType | str | None = InteractionType.DETERMINISTIC,
         *,
-        thread_local: bool = False,
+        thread_local: bool | None = None,
     ) -> None:
         super().__init__()
         if not isinstance(type, InteractionType) and type is not None:
@@ -249,24 +260,90 @@ class set_interaction_type(_DecoratorContextManager):
                 raise ValueError(f"{type} is not a valid InteractionType")
         self.type = type
         self.thread_local = thread_local
+        self._entered_compiled = False
+
+    # The default block that eager code entered last with this instance, while it is
+    # open: its cell, or a mark (see _IN_THREAD). Threads can share an instance, so
+    # read it once per call.
+    _block: Any = None
+    # What a thread_local=False entry keeps for the exits: see enter_block
+    _token: Any = None
+    # Whether compiled code entered this instance, and no exit followed. Compiled
+    # code reads neither _block nor _token: it would compile again whenever eager
+    # code opens or closes a block
+    _entered_compiled: bool = False
 
     def clone(self) -> set_interaction_type:
         # override this method if your children class takes __init__ parameters
         return type(self)(self.type, thread_local=self.thread_local)
 
     def __enter__(self) -> None:
-        if self.thread_local:
+        if self.thread_local is None and not is_dynamo_compiling():
+            manager = _interaction_type
+            if not manager._has_thread_modes or manager._local.mode is _UNSET_MODE:
+                mode = self.type
+                self.prev = manager._mode
+                stack = manager._local.stack
+                if stack and (manager._gave_up or len(stack) >= _MAX_OPEN_BLOCKS):
+                    manager.give_up()
+                    stack.clear()
+                # This thread's cell, and one count of an open default block
+                self._block = cell = [mode]
+                stack.append(cell)
+                manager._open_default.append(None)
+                manager._mode = mode
+            else:
+                # Inside this thread's own mode
+                self.prev = manager._local.mode
+                manager._local.mode = self.type
+                self._block = _IN_THREAD
+        elif self.thread_local:
             self.prev = _interaction_type.get_thread_mode()
             _interaction_type.set_thread_mode(self.type)
-        else:
+        elif is_dynamo_compiling():
+            # Compiled code sets the process-wide mode, as before
             self.prev = _interaction_type.get_mode()
             _interaction_type.set_mode(self.type)
+            self._entered_compiled = True
+        else:
+            self.prev, self._token = _interaction_type.enter_block(self.type)
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        prev = self.prev
         if self.thread_local:
-            _interaction_type.set_thread_mode(self.prev)
+            _interaction_type.set_thread_mode(prev)
+            return
+        if is_dynamo_compiling():
+            _interaction_type.exit_compiled(self, prev)
+            return
+        block = self._block
+        if block.__class__ is list:
+            manager = _interaction_type
+            self._block = None
+            stack = manager._local.stack
+            if stack and stack[-1] is block:
+                # del, not pop(): no method lookup and no call
+                del stack[-1]
+                count = manager._open_default
+                if count:
+                    del count[-1]
+            else:
+                manager.close_out_of_order(stack, block)
+            if manager._has_thread_modes and manager._local.mode is not _UNSET_MODE:
+                # Out of order with a later thread_local block
+                manager.give_up()
+                manager._local.mode = prev
+            else:
+                manager._mode = prev
+        elif block is None and self._entered_compiled:
+            # Compiled code entered the block, and kept no record of it
+            self._entered_compiled = False
+            _ContextManager.set_mode(_interaction_type, prev)
+        elif self.thread_local is None:
+            self._block = None
+            _interaction_type.exit_in_thread(prev)
         else:
-            _interaction_type.set_mode(self.prev)
+            _interaction_type.exit_block(prev, self._token)
 
 
 @contextlib.contextmanager
@@ -433,18 +510,12 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
             unless :func:`~tensordict.nn.skip_existing` is ``True``. Defaults
             to ``None``: for a
             :class:`~tensordict.nn.distributions.CompositeDistribution`, the
-            values of the ``name_map`` of ``distribution_kwargs`` if it has
-            one, and the keys of its ``distribution_map`` otherwise. A
-            component that ``name_map`` leaves out is written under its own
-            name but is not in ``out_keys``, and the module warns. Starting
-            with TensorDict 0.17, the default will change to ``out_keys`` that
-            include these components. For another distribution, ``None``
-            gives the key ``"_"``: the module writes the sample there, and
-            warns the first time it does.
-            Starting with TensorDict 0.17, the default will change to not
-            writing the sample at ``"_"``, which marks an output that is not
-            written, as in :class:`~tensordict.nn.TensorDictModule`. Pass
-            ``out_keys`` to keep the current keys.
+            values of the ``name_map`` of ``distribution_kwargs``, then the
+            names of the ``distribution_map`` components that it leaves out
+            (included since TensorDict 0.17). For another distribution,
+            ``None`` gives the key ``"_"``, which marks an output that is not
+            written, as in :class:`~tensordict.nn.TensorDictModule`: since
+            TensorDict 0.17, the module does not write the sample.
 
     Keyword Args:
         default_interaction_type (InteractionType or str, optional): the
@@ -492,11 +563,8 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
             ``distribution_class`` is a class (and, for a
             ``CompositeDistribution``, when ``distribution_kwargs`` holds its
             ``distribution_map``).
-        cache_dist (bool, optional): has no effect. Deprecated: passing
-            ``True`` warns, and support for ``True`` will be removed in
-            TensorDict 0.17. ``cache_dist=False``, the default, does not warn,
-            and will keep working, doing nothing, after the removal. Defaults
-            to ``False``.
+        cache_dist (bool, optional): has no effect. Since TensorDict 0.17,
+            ``True`` raises a ``ValueError``. Defaults to ``False``.
         n_empirical_estimate (int, optional): the number of samples that
             ``MEAN`` averages when the distribution has no mean. Defaults to
             ``1000``.
@@ -649,26 +717,19 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
                         "distribution_kwargs whenever the distribution is of type CompositeDistribution."
                     )
                 name_map = distribution_kwargs.get("name_map")
+                out_keys = []
                 if name_map is not None:
-                    out_keys = list(name_map.values())
+                    out_keys += name_map.values()
                     mapped = {unravel_key(name) for name in name_map}
-                    if any(
-                        unravel_key(name) not in mapped for name in distribution_map
-                    ):
-                        warnings.warn(
-                            "ProbabilisticTensorDictModule got a name_map that leaves "
-                            "out components of distribution_map and no out_keys: these "
-                            "components are written but are not in out_keys. Starting "
-                            "with TensorDict 0.17, the default will change to out_keys "
-                            "that include them. Pass out_keys to keep the current keys.",
-                            FutureWarning,
-                            stacklevel=_user_stacklevel(),
-                        )
-                else:
-                    out_keys = list(distribution_map.keys())
+                    distribution_map = [
+                        name
+                        for name in distribution_map
+                        if unravel_key(name) not in mapped
+                    ]
+                out_keys += distribution_map
             else:
                 out_keys = ["_"]
-                self._warn_default_out_key = True
+                self._writes_sample = False
         if isinstance(in_keys, dict):
             dist_keys, in_keys = zip(*in_keys.items())
             if set(map(type, dist_keys)) != {str}:
@@ -732,12 +793,9 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
             self._check_log_prob_keys(log_prob_keys, log_prob_key)
         self.n_empirical_estimate = n_empirical_estimate
         if cache_dist:
-            # Only True is deprecated. Wrapper modules pass the default on
-            # explicitly, so cache_dist=False stays accepted after the removal.
-            warn_deprecated(
-                "ProbabilisticTensorDictModule(cache_dist=True)", removal="0.17"
-            )
-        self.cache_dist = cache_dist if hasattr(distribution_class, "update") else False
+            # Wrapper modules pass the default on explicitly: False stays accepted.
+            raise ValueError("cache_dist=True has no effect: remove the argument.")
+        self.cache_dist = False
         self.return_log_prob = return_log_prob
         if isinstance(num_samples, (int, torch.SymInt)):
             num_samples = torch.Size((num_samples,))
@@ -954,8 +1012,8 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
 
     build_dist_from_params = get_dist
 
-    # Set when out_keys defaults to ["_"]; the sample is not written there from 0.17
-    _warn_default_out_key = False
+    # False when out_keys defaults to ["_"]
+    _writes_sample = True
 
     _CHANGE_IN_C_LP_A = "The value returned by composite_lp_aggregate changed between init of {} and its execution ({} -> {}). Make sure the mode matches."
 
@@ -1011,7 +1069,7 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
                 )
             if clpa:
                 # Old behaviour - discouraged
-                with set_composite_lp_aggregate(False):
+                with _OwnModeBlock(_composite_lp_aggregate, False):
                     td = dist.log_prob(tensordict)
                     tensordict.update(td)
                 lp = sum(td.sum(dim="feature").values(True, True))
@@ -1061,10 +1119,21 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
             that tensordict expanded to ``num_samples + batch_size``. The
             input does not get the outputs then.
         """
+        dist = self.get_dist(tensordict)
+        if self.num_samples:
+            _refuse_rows(
+                tensordict,
+                self.out_keys,
+                "num_samples",
+                "Expand the batch first, as in batch.expand(n, *batch.shape).",
+            )
         if tensordict_out is None:
             tensordict_out = tensordict
-
-        dist = self.get_dist(tensordict)
+        elif tensordict_out is not tensordict and _check_packed_above(
+            tensordict_out, tensordict, self.out_keys
+        ):
+            for key in self.out_keys:
+                _add_packed_above(tensordict_out, tensordict, key)
         if _requires_sample:
             generator, writeback = self._resolve_generator(tensordict)
             log_prob = None
@@ -1079,8 +1148,9 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
                 # Score the draw the distribution sampled, not a value recovered
                 # from the sample (e.g. atanh of a saturated tanh)
                 lp_context = (
-                    set_composite_lp_aggregate(False)
+                    _OwnModeBlock(_composite_lp_aggregate, False)
                     if isinstance(dist, CompositeDistribution)
+                    and composite_lp_aggregate()
                     else contextlib.nullcontext()
                 )
                 with _use_generator(generator), lp_context:
@@ -1111,7 +1181,7 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
                         )
                     if clpa:
                         if log_prob is None:
-                            with set_composite_lp_aggregate(False):
+                            with _OwnModeBlock(_composite_lp_aggregate, False):
                                 # We want the tensordict to do the sum and such
                                 log_prob = dist.log_prob(out_tensors)
                         if log_prob is not out_tensors:
@@ -1130,23 +1200,9 @@ class ProbabilisticTensorDictModule(TensorDictModuleBase):
             else:
                 if isinstance(out_tensors, Tensor):
                     out_tensors = (out_tensors,)
-                if (
-                    self._warn_default_out_key
-                    and not torch.compiler.is_dynamo_compiling()
-                ):
-                    self._warn_default_out_key = False
-                    warnings.warn(
-                        "ProbabilisticTensorDictModule got no out_keys and writes "
-                        'its sample at "_". Starting with TensorDict 0.17, the '
-                        'default will change to not writing the sample at "_". '
-                        "Pass out_keys to write the sample at a key of your "
-                        "choice and silence this warning.",
-                        FutureWarning,
-                        stacklevel=_user_stacklevel(),
-                    )
-                tensordict_out.update(
-                    dict(_zip_strict(self.dist_sample_keys, out_tensors))
-                )
+                samples = dict(_zip_strict(self.dist_sample_keys, out_tensors))
+                if self._writes_sample:
+                    tensordict_out.update(samples)
                 if self.return_log_prob:
                     if log_prob is None:
                         log_prob = dist.log_prob(*out_tensors)
@@ -1441,11 +1497,9 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
             With ``False`` or ``"empty"``, the modules run on a shallow copy
             of the input, so the input does not change.
 
-            Where the output lacks the sub-tensordict of a nested out key, the
-            sequence writes that whole sub-tensordict, entries that are not
-            out keys included, and warns if it holds any. Starting with
-            TensorDict 0.17, the default will change to writing only the
-            ``out_keys``.
+            The sequence writes only its ``out_keys``: since TensorDict 0.17,
+            a nested out key does not bring the other entries of its
+            sub-tensordict into the output.
 
     Raises:
         ValueError: if ``modules`` is empty.
@@ -1749,21 +1803,6 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
     _dist_sample = ProbabilisticTensorDictModule._dist_sample
     _draw_dist_sample = ProbabilisticTensorDictModule._draw_dist_sample
 
-    @property
-    @deprecated(
-        "ProbabilisticTensorDictSequential.det_part",
-        removal="0.17",
-        replacement="ProbabilisticTensorDictSequential.get_dist_params()",
-    )
-    def det_part(self):
-        """The modules that compute the distribution parameters.
-
-        .. deprecated:: 0.15
-            This property will be removed in TensorDict 0.17. Use
-            :meth:`get_dist_params` to compute the distribution parameters.
-        """
-        return self._det_part
-
     def get_dist_params(
         self,
         tensordict: TensorDictBase,
@@ -1825,7 +1864,17 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
                     break
             else:
                 raise ValueError("Could not find a default interaction in the modules.")
-        with set_interaction_type(type):
+            if not isinstance(type, InteractionType):
+                # Convert a string, or raise, as set_interaction_type does
+                type = set_interaction_type(type).type
+            # The modules see the default in this thread only (#3622)
+            mode = _OwnModeBlock(_interaction_type, type)
+        elif is_dynamo_compiling():
+            mode = set_interaction_type(type)
+        else:
+            # The type is set already: other threads' blocks are left alone
+            mode = contextlib.nullcontext()
+        with mode:
             if not kwargs:
                 return tds(tensordict, tensordict_out)
             # TensorDictSequential.forward raises for keyword arguments, so run
@@ -1840,9 +1889,7 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
                 tensordict_exec = tds._run_module(m, tensordict_exec, **module_kwargs)
             if tensordict_out is None:
                 return tensordict_exec
-            return _update_keeping_whole_entries(
-                tensordict_out, tensordict_exec, keys_to_update=tds.out_keys
-            )
+            return tensordict_out.update(tensordict_exec, keys_to_update=tds.out_keys)
 
     @property
     def log_prob_keys(self):
@@ -2256,7 +2303,16 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
             or self.inplace == "empty"
         ):
             # With inplace=False or "empty", the modules must not write into the input.
-            tensordict_exec = tensordict.copy()
+            # With inplace=True, or None without tensordict_out, the outputs go
+            # into the input, and the copy of a file shares it, as before.
+            if (
+                self.inplace is True
+                or (self.inplace is None and tensordict_out is None)
+                or is_compiling()
+            ):
+                tensordict_exec = tensordict.copy()
+            else:
+                tensordict_exec = self._copy_of_input(tensordict)
         else:
             tensordict_exec = tensordict
         if self.return_composite:
@@ -2316,9 +2372,7 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
 
         if tensordict_out is not None:
             result = tensordict_out
-            _update_keeping_whole_entries(
-                result, tensordict_exec, keys_to_update=self.out_keys
-            )
+            result.update(tensordict_exec, keys_to_update=self.out_keys)
         else:
             result = tensordict_exec
             if self._select_before_return:
@@ -2333,9 +2387,7 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
                     ]
                 else:
                     keys = list(set(self.out_keys).union(tensordict.keys(True, True)))
-                return _update_keeping_whole_entries(
-                    tensordict, result, keys_to_update=keys
-                )
+                return tensordict.update(result, keys_to_update=keys)
         return result
 
 
@@ -2350,15 +2402,3 @@ def _dynamo_friendly_to_dict(data):
                 items[k] = v.data
         return items
     return data
-
-
-__getattr__ = deprecated_attributes(
-    __name__,
-    {
-        "DETERMINISTIC_REGISTER": (
-            _DETERMINISTIC_REGISTER,
-            "a deterministic_sample attribute on the distribution",
-        ),
-    },
-    removal="0.17",
-)

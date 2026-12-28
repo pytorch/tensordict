@@ -7,28 +7,35 @@ from __future__ import annotations
 import argparse
 import collections
 import ctypes
+import dataclasses
 import faulthandler
-import importlib.util
 import io
+import itertools
+import json
 import math
 import operator
 import os
 import pickle
 import re
+import signal
+import subprocess
 import sys
 import threading
+import time
 import warnings
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from copy import copy as shallow_copy, deepcopy
 from dataclasses import dataclass
 from multiprocessing.managers import BaseProxy
 from multiprocessing.sharedctypes import SynchronizedBase
+from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
 import torch
 from tensordict import (
-    _utils_key_json,
     capture_non_tensor_stack,
     is_leaf_nontensor,
     lazy_stack,
@@ -41,8 +48,12 @@ from tensordict import (
     TensorDict,
     UnbatchedTensor,
 )
-from tensordict._utils_options import _set_capture_non_tensor_stack
-from tensordict.tensorclass import MetaData, NonTensorData, NonTensorStack
+from tensordict.tensorclass import (
+    MetaData,
+    NonTensorData,
+    NonTensorDataBase,
+    NonTensorStack,
+)
 from tensordict.utils import (
     _check_recursive_properties,
     _is_non_tensor,
@@ -60,7 +71,7 @@ if os.getenv("PYTORCH_TEST_FBCODE"):
         DummyPicklableClass,
         get_available_devices,
         is_npu_available,
-        legacy_lazy_mode,
+        LockContention,
     )
 else:
     IS_FB = False
@@ -68,11 +79,9 @@ else:
         DummyPicklableClass,
         get_available_devices,
         is_npu_available,
-        legacy_lazy_mode,
+        LockContention,
     )
 
-
-_has_orjson = importlib.util.find_spec("orjson", None) is not None
 
 PYTORCH_TEST_FBCODE = os.getenv("PYTORCH_TEST_FBCODE")
 
@@ -118,6 +127,15 @@ pytestmark = [
 ]
 
 mp_ctx = "spawn"
+
+
+class _Data(TensorClass):
+    data: Any
+
+
+@tensorclass
+class _NonTensorDataWithExtra(NonTensorData):
+    extra: Any = None
 
 
 class TestNonTensorData:
@@ -279,15 +297,6 @@ class TestNonTensorData:
         assert isinstance(result.get("query"), NonTensorStack)
         assert result.get("query").tolist() == expected.tolist()
         assert (result.get("x") == expected).all()
-
-    def test_shape_ops_non_tensor_stack_legacy_lazy(self):
-        # the entries move in the legacy lazy mode too, where permute is lazy
-        values = [[0, 1, 2], [3, 4, 5]]
-        columns = [NonTensorStack.from_list(list(col)) for col in zip(*values)]
-        stack = torch.stack(columns, dim=1)
-        assert stack.stack_dim == 1
-        with legacy_lazy_mode():
-            assert stack.flip(1).tolist() == torch.tensor(values).flip(1).tolist()
 
     def test_shape_ops_non_tensor_stack_semantics(self):
         stack = NonTensorStack("walk", "jump", "stand")
@@ -563,61 +572,57 @@ class TestNonTensorData:
         td.gather(1, torch.tensor([[1, 0, 1], [0, 0, 1]]), out=out)
         assert out.get("query").tolist() == [["new"] * 3] * 2
 
-    @pytest.mark.parametrize("capture", [False, True])
     @pytest.mark.parametrize("dim", [0, 1, -1])
     @pytest.mark.parametrize("layout", ["dense", "lazy", "stack_dim1"])
     @pytest.mark.parametrize("with_out", [False, True])
-    def test_gather_preserves_non_tensor_values(self, capture, dim, layout, with_out):
+    def test_gather_preserves_non_tensor_values(self, dim, layout, with_out):
         values = [[0, 1, 2], [3, 4, 5]]
         if dim == 0:
             index = torch.tensor([[1, 0, 1], [0, 0, 1]])
         else:
             index = torch.tensor([[2, 0, 1], [1, 1, 0]])
         expected = torch.gather(torch.tensor(values), dim, index)
-        with _set_capture_non_tensor_stack(capture):
-            if layout == "lazy":
-                td = lazy_stack(
-                    [
-                        TensorDict(
-                            query=NonTensorStack.from_list(row),
-                            x=torch.tensor(row),
-                            batch_size=[3],
-                        )
-                        for row in values
-                    ]
-                )
-            elif layout == "stack_dim1":
-                # stacking the columns along dim=1 gives a non-tensor stack
-                # whose stack_dim is not the first dimension
-                td = torch.stack(
-                    [
-                        TensorDict(
-                            query=NonTensorStack.from_list(list(col)),
-                            x=torch.tensor(col),
-                            batch_size=[2],
-                        )
-                        for col in zip(*values)
-                    ],
-                    dim=1,
-                )
-                assert td.get("query").stack_dim == 1
-            else:
-                td = TensorDict(
-                    query=NonTensorStack.from_list(values),
-                    x=torch.tensor(values),
-                    batch_size=[2, 3],
-                )
-            out = None
-            if with_out:
-                out = TensorDict(
-                    query=NonTensorStack.from_list(
-                        torch.full_like(expected, -1).tolist()
-                    ),
-                    x=torch.full_like(expected, -1),
-                    batch_size=expected.shape,
-                )
-                out_query = out.get("query")
-            result = td.gather(dim, index, out=out)
+        if layout == "lazy":
+            td = lazy_stack(
+                [
+                    TensorDict(
+                        query=NonTensorStack.from_list(row),
+                        x=torch.tensor(row),
+                        batch_size=[3],
+                    )
+                    for row in values
+                ]
+            )
+        elif layout == "stack_dim1":
+            # stacking the columns along dim=1 gives a non-tensor stack
+            # whose stack_dim is not the first dimension
+            td = torch.stack(
+                [
+                    TensorDict(
+                        query=NonTensorStack.from_list(list(col)),
+                        x=torch.tensor(col),
+                        batch_size=[2],
+                    )
+                    for col in zip(*values)
+                ],
+                dim=1,
+            )
+            assert td.get("query").stack_dim == 1
+        else:
+            td = TensorDict(
+                query=NonTensorStack.from_list(values),
+                x=torch.tensor(values),
+                batch_size=[2, 3],
+            )
+        out = None
+        if with_out:
+            out = TensorDict(
+                query=NonTensorStack.from_list(torch.full_like(expected, -1).tolist()),
+                x=torch.full_like(expected, -1),
+                batch_size=expected.shape,
+            )
+            out_query = out.get("query")
+        result = td.gather(dim, index, out=out)
         if with_out:
             assert result is out
             # the entries are written into the destination stack, as the
@@ -659,11 +664,10 @@ class TestNonTensorData:
             assert gathered.batch_size == expected.shape
             assert gathered.tolist() == expected.tolist()
 
-    @pytest.mark.parametrize("capture", [False, True])
     @pytest.mark.parametrize("dim", [0, 1, -1])
     @pytest.mark.parametrize("stacked", [(False, False), (False, True), (True, False)])
     @pytest.mark.parametrize("with_out", [False, True])
-    def test_cat_preserves_non_tensor_values(self, capture, dim, stacked, with_out):
+    def test_cat_preserves_non_tensor_values(self, dim, stacked, with_out):
         items = [
             (
                 NonTensorStack.from_list([[value, value + 1], [value + 2, value + 3]])
@@ -674,19 +678,16 @@ class TestNonTensorData:
         ]
         expected = torch.cat([torch.tensor(item.tolist()) for item in items], dim)
         out = NonTensorStack.from_list(torch.full_like(expected, -1).tolist())
-        with _set_capture_non_tensor_stack(capture):
-            result = torch.cat(items, dim=dim, out=out if with_out else None)
+        result = torch.cat(items, dim=dim, out=out if with_out else None)
         if with_out:
             assert result is out
         assert result.batch_size == expected.shape
         assert result.tolist() == expected.tolist()
 
-    @pytest.mark.parametrize("capture", [False, True])
-    def test_cat_non_tensor_data_out(self, capture):
+    def test_cat_non_tensor_data_out(self):
         items = [NonTensorData("value", batch_size=[2])] * 2
         out = NonTensorData("old", batch_size=[4])
-        with _set_capture_non_tensor_stack(capture):
-            assert torch.cat(items, out=out) is out
+        assert torch.cat(items, out=out) is out
         assert out.tolist() == ["value"] * 4
 
     def test_cat_non_tensor_data_of_equal_tensorclasses(self):
@@ -706,19 +707,17 @@ class TestNonTensorData:
         assert result.batch_size == (4,)
         assert (result.data == data).all()
 
-    @pytest.mark.parametrize("capture", [False, True])
-    def test_cat_pads_nested_non_tensor_values(self, capture):
-        with _set_capture_non_tensor_stack(capture):
-            batch = lazy_stack(
-                [
-                    TensorDict(
-                        observation=torch.tensor([float(index)]),
-                        metadata=TensorDict(index=NonTensorData(index)),
-                    )
-                    for index in range(2)
-                ]
-            ).contiguous()
-            result = torch.cat([batch, batch[-1:].expand(2)])
+    def test_cat_pads_nested_non_tensor_values(self):
+        batch = lazy_stack(
+            [
+                TensorDict(
+                    observation=torch.tensor([float(index)]),
+                    metadata=TensorDict(index=NonTensorData(index)),
+                )
+                for index in range(2)
+            ]
+        ).contiguous()
+        result = torch.cat([batch, batch[-1:].expand(2)])
         assert result.batch_size == (4,)
         assert result.get(("metadata", "index")).tolist() == [0, 1, 1, 1]
         torch.testing.assert_close(
@@ -817,13 +816,13 @@ class TestNonTensorData:
         assert result.batch_size == (2, 0)
         assert result.tolist() == [[], []]
 
-    def test_expand_rejected_shape_warns(self):
-        # The shapes that torch.Tensor.expand rejects warn, and give the same
-        # result as before, until they raise in 0.17 (#2175)
+    def test_expand_rejected_shape_raises(self):
+        # The shapes that torch.Tensor.expand rejects raise a RuntimeError, as
+        # TensorDict.expand does, since TensorDict 0.17 (#2175)
         d = NonTensorData(0, batch_size=(1, 3))
-        for shape, batch_size in [((2, 4), (4, 2, 3)), ((3,), (1, 3))]:
-            with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-                assert d.expand(*shape).batch_size == batch_size
+        for shape in [(2, 4), (3,)]:
+            with pytest.raises(RuntimeError, match="Cannot expand a NonTensorData"):
+                d.expand(*shape)
         for shape in [(5, 3), (2, 1, 3), (-1, 3), (1, 3), (2, 4, 3)]:
             with warnings.catch_warnings():
                 warnings.simplefilter("error")
@@ -833,20 +832,9 @@ class TestNonTensorData:
         stack = NonTensorStack(
             *[NonTensorStack(*[NonTensorData(0) for _ in range(5)]) for _ in range(3)]
         )
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
+        with pytest.raises(RuntimeError):
             stack[1] = NonTensorData(1, batch_size=(3,))
-        assert stack.tolist() == [[0] * 5, [1] * 5, [0] * 5]
-
-    def test_expand_rejected_shape_warns_once(self):
-        # #3256: the message held the shapes, so Python's default filter
-        # showed the warning again for each new shape from one call site
-        d = NonTensorData("a", batch_size=[2])
-        with warnings.catch_warnings(record=True) as record:
-            warnings.simplefilter("default")
-            for size in range(1, 51):
-                d.expand(size, 3)
-        assert len(record) == 1
-        assert record[0].category is FutureWarning
+        assert stack.tolist() == [[0] * 5, [0] * 5, [0] * 5]
 
     @pytest.mark.parametrize(
         "in_out", [(None, None), (0, -1), (None, 0), (0, None), (0, 0)]
@@ -1270,17 +1258,16 @@ class TestNonTensorData:
             "np-float64",
         ],
     )
-    def test_set_scalar_over_non_tensor_warns(self, write, key, expected):
-        # A Python or NumPy scalar written over a NonTensorData entry is a 0-d tensor
-        # today, and stays NonTensorData in 0.17 (gh-1199)
+    def test_set_scalar_over_non_tensor(self, write, key, expected):
+        # A Python or NumPy scalar written over a NonTensorData entry stays
+        # NonTensorData (gh-1199)
         td = TensorDict(a=NonTensorData(True), nested=TensorDict(a=NonTensorData(True)))
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17") as w:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
             write(td)
-        assert w[0].filename == __file__
         value = td.get(key)
-        assert type(value) is torch.Tensor
-        assert value.ndim == 0
-        assert value == torch.tensor(expected)
+        assert type(value) is NonTensorData
+        assert value.data == expected
 
     @pytest.mark.parametrize(
         "write",
@@ -1330,32 +1317,24 @@ class TestNonTensorData:
         [[1, 2], 1, True, 1.5, np.bool_(True), np.int64(1), np.float32(1.5)],
         ids=lambda value: type(value).__name__,
     )
-    def test_set_at_cast_over_non_tensor_warns(self, value, index, lazy):
-        # set_at_ casts a list or a scalar written into a non-tensor entry to
-        # a tensor today, and stores it as non-tensor data in 0.17 (gh-2522).
-        # A lazy stack warns once, not once per member.
+    def test_set_at_cast_over_non_tensor(self, value, index, lazy):
+        # set_at_ stores a list or a scalar written into a non-tensor entry
+        # as non-tensor data (gh-2522)
         td = TensorDict(a=NonTensorData("s", batch_size=[3]), batch_size=[3])
         if lazy:
             td = lazy_stack(td.unbind(0))
-        with pytest.warns(
-            FutureWarning,
-            match="Starting with TensorDict 0.17, the default will change to "
-            "storing it as non-tensor data",
-        ) as w:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
             td.set_at_("a", value, index)
-        assert len(w) == 1
-        assert w[0].filename == __file__
-        assert torch.equal(td[1]["a"], torch.as_tensor(value))
+        assert td[1]["a"] == value and type(td[1]["a"]) is type(value)
 
     @pytest.mark.parametrize("lazy", [False, True], ids=["dense", "lazy"])
     @pytest.mark.parametrize(
         "value", [[1, 2], 0, np.float32(1.5)], ids=lambda value: type(value).__name__
     )
-    def test_setitem_cast_over_non_tensor_warns(self, value, lazy):
-        # td[index] = value casts a list or a scalar to a tensor in the
-        # non-tensor entries today, and leaves them unchanged in 0.17, as a
-        # TensorDictStore does (gh-2522). The call warns once, whatever the
-        # number of non-tensor entries and members.
+    def test_setitem_cast_over_non_tensor(self, value, lazy):
+        # td[index] = value leaves the non-tensor entries unchanged, as a
+        # TensorDictStore does (gh-2522)
         td = TensorDict(
             a=NonTensorData("s", batch_size=[3]),
             b=torch.zeros(3),
@@ -1364,27 +1343,22 @@ class TestNonTensorData:
         )
         if lazy:
             td = lazy_stack(td.unbind(0))
-        with pytest.warns(
-            FutureWarning,
-            match="Starting with TensorDict 0.17, the default will change to "
-            "leaving the non-tensor entries unchanged",
-        ) as w:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
             td[:2] = value
-        assert len(w) == 1
-        assert w[0].filename == __file__
-        expected = torch.as_tensor(value)
-        assert torch.equal(td[1]["a"], expected)
-        assert torch.equal(td[1]["nested", "c"], expected)
+        assert td[1]["a"] == "s"
+        assert td[1]["nested", "c"] == "t"
         assert td[2]["a"] == "s"
+        assert (td["b"][:2] == torch.as_tensor(value)).all()
 
     @pytest.mark.parametrize("lazy", [False, True], ids=["dense", "lazy"])
     @pytest.mark.parametrize("nested", ["tensorclass", "tensordict"])
     @pytest.mark.parametrize(
         "value", [3, np.bool_(True), [1, 2]], ids=lambda value: type(value).__name__
     )
-    def test_set_at_cast_into_nested_non_tensor_warns(self, value, nested, lazy):
+    def test_set_at_cast_into_nested_non_tensor(self, value, nested, lazy):
         # set_at_ of a list or a scalar on a nested tensordict writes it into
-        # each entry, as td[index] = value does, and warns once (gh-2522)
+        # each tensor entry, as td[index] = value does (gh-2522)
         @tensorclass
         class Named:
             x: torch.Tensor
@@ -1399,14 +1373,102 @@ class TestNonTensorData:
         td = TensorDict(n=inner, batch_size=[3])
         if lazy:
             td = lazy_stack(td.unbind(0))
-        with pytest.warns(
-            FutureWarning, match="leaving the non-tensor entries unchanged"
-        ) as w:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
             td.set_at_("n", value, slice(0, 2))
-        assert len(w) == 1
-        assert w[0].filename == __file__
-        assert torch.equal(td[0]["n", "s"], torch.as_tensor(value))
+        assert td[0]["n", "s"] == "v"
         assert td[2]["n", "s"] == "v"
+        assert (td.get(("n", "x"))[:2] == torch.as_tensor(value)).all()
+
+    @pytest.mark.parametrize("nested", ["tensorclass", "tensordict", "lazy"])
+    @pytest.mark.parametrize(
+        "index",
+        [0, slice(0, 2), torch.tensor([True, False, True]), (None, 1), ...],
+        ids=["int", "slice", "mask", "none", "ellipsis"],
+    )
+    def test_setitem_number_into_nested_non_tensor(self, index, nested):
+        # #4277: td[index] = number writes into the nested collections of a
+        # TensorDict directly, with the result of nested[index] = number
+        @tensorclass
+        class Named:
+            x: torch.Tensor
+            s: str
+
+        if nested == "tensorclass":
+            inner = Named(x=torch.zeros(3, 2), s="v", batch_size=[3])
+        elif nested == "lazy":
+            inner = lazy_stack(
+                [TensorDict(x=torch.zeros(2), s=NonTensorData("v")) for _ in range(3)]
+            )
+        else:
+            inner = TensorDict(
+                x=torch.zeros(3, 2),
+                s=NonTensorData("v", batch_size=[3]),
+                t=NonTensorStack("a", "b", "c"),
+                batch_size=[3],
+            )
+        td = TensorDict(a=torch.zeros(3), n=inner, batch_size=[3])
+        expected = torch.zeros(3, 2)
+        expected[index] = 1.5
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            td[index] = 1.5
+        assert (td.get(("n", "x")) == expected).all()
+        assert (td["a"] == expected[:, 0]).all()
+        assert td[0]["n", "s"] == "v"
+        if nested == "tensordict":
+            assert td.get(("n", "t")).tolist() == ["a", "b", "c"]
+
+    @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+    @pytest.mark.parametrize("lazy", [False, True], ids=["dense", "lazy"])
+    @pytest.mark.parametrize(
+        "index", [0, torch.tensor([True, False])], ids=["int", "mask"]
+    )
+    def test_setitem_number_skips_nested_setitem_override(self, index, lazy, compiled):
+        # #4277: td[index] = number writes the fields of a nested tensorclass
+        # directly, as 0.16 did, also compiled and in the members of a lazy
+        # stack: the tensorclass's own __setitem__ is not called
+        calls = []
+
+        class Scaled(TensorClass):
+            x: torch.Tensor
+
+            def __setitem__(self, index, value):
+                calls.append(value)
+                super().__setitem__(index, value * 10)
+
+        def make():
+            def member():
+                return TensorDict(
+                    a=torch.zeros(2),
+                    t=Scaled(x=torch.zeros(2), batch_size=[2]),
+                    batch_size=[2],
+                )
+
+            return lazy_stack([member(), member()]) if lazy else member()
+
+        def write(td, value):
+            td[index] = value
+            return td
+
+        if compiled:
+            torch.compiler.reset()
+            write = torch.compile(write, fullgraph=True, backend="eager")
+        for _ in range(2):
+            td = write(make(), 7)
+            expected = torch.zeros(td.batch_size)
+            expected[index] = 7
+            assert (td["a"] == expected).all()
+            assert (td["t"].x == expected).all()
+        assert calls == []
+
+    def test_setitem_number_lazy_stack_of_views(self):
+        # #4277: the members of a lazy stack that write through their own
+        # _set_at_str, such as views, get td[index] = number as before
+        td = TensorDict(x=torch.zeros(2, 3), batch_size=[2, 3])
+        stack = lazy_stack([td._get_sub_tensordict(0), td._get_sub_tensordict(1)])
+        stack[0] = 3
+        assert td["x"].tolist() == [[3.0, 3.0, 3.0], [0.0, 0.0, 0.0]]
 
     def test_set_at_non_tensor_stack_data(self):
         # The members of a NonTensorStack are NonTensorData: set_at_ writes
@@ -1497,6 +1559,17 @@ class TestNonTensorData:
         assert td.get("a").tolist() == expected
 
     @pytest.mark.parametrize(
+        "value", [3, [1, 2], "z", NonTensorData(3)], ids=["int", "list", "str", "ntd"]
+    )
+    @pytest.mark.parametrize("stacked", [False, True], ids=["data", "stack"])
+    def test_set_at_non_tensor_returns_self(self, value, stacked):
+        # #2522: set_at_ into a non-tensor entry returns self, as its docstring says
+        td = TensorDict(
+            box=NonTensorStack("x", "y") if stacked else "x", batch_size=[2]
+        )
+        assert td.set_at_("box", value, 0) is td
+
+    @pytest.mark.parametrize(
         "value", [3, 2.5, True, np.int64(3), np.float32(2.5)], ids=type
     )
     @pytest.mark.parametrize(
@@ -1517,20 +1590,14 @@ class TestNonTensorData:
 
         dense = make()
         lazy = lazy_stack(list(make().unbind(0)))
-        # the scalar is cast to a tensor until 0.17 (gh-2522)
-        with pytest.warns(FutureWarning, match="storing it as non-tensor data"):
-            dense.set_at_("a", value, index)
-        with pytest.warns(FutureWarning, match="storing it as non-tensor data"):
-            lazy.set_at_("a", value, index)
+        # the scalar is stored as non-tensor data (gh-2522)
+        dense.set_at_("a", value, index)
+        lazy.set_at_("a", value, index)
         expected = dense.get("a").tolist()
         result = lazy.get("a").tolist()
         assert [type(x) for x in result] == [type(x) for x in expected]
-        for x, y in zip(result, expected):
-            if isinstance(y, torch.Tensor):
-                assert x.dtype == y.dtype
-                assert x == y
-            else:
-                assert x == y == "s0"
+        assert result == expected
+        assert any(type(x) is type(value) for x in result)
         assert lazy["b"].tolist() == [0.0, 0.0, 0.0]
         # each member keeps the device of its entries
         for member in lazy.tensordicts:
@@ -1541,11 +1608,10 @@ class TestNonTensorData:
         # A member of a lazy stack writes a scalar into its non-tensor entry
         # at (), which selects the whole entry
         td = TensorDict(a=NonTensorData("s0"))
-        # the scalar is cast to a tensor until 0.17 (gh-2522)
-        with pytest.warns(FutureWarning, match="storing it as non-tensor data"):
-            td.set_at_("a", 3, ())
+        # the scalar is stored as non-tensor data (gh-2522)
+        td.set_at_("a", 3, ())
         assert type(td.get("a")) is NonTensorData
-        assert td.get("a").data == torch.tensor(3)
+        assert td.get("a").data == 3
 
     @pytest.mark.parametrize("cls", [NonTensorData, MetaData])
     @pytest.mark.parametrize("locked", [False, True])
@@ -1756,6 +1822,57 @@ class TestNonTensorData:
         assert isinstance(obj.get("s"), torch.Tensor)
         assert (obj.get("s") == 0).all()
         assert (obj.get("z") == 0).all()
+
+    @tensorclass
+    class _Row:
+        x: torch.Tensor
+
+    @pytest.mark.parametrize("entry", ["tensordict", "tensorclass", "lazy_stack"])
+    @pytest.mark.parametrize("call", ["setitem", "update_at_", "set_at_"])
+    def test_write_string_at_index_over_nested_entry_names_key(self, call, entry):
+        # #3843: writing a string at an index over a nested tensordict,
+        # tensorclass or lazy-stack entry raised AttributeError about
+        # maybe_to_stack, which named no key.
+        if entry == "tensordict":
+            s = TensorDict(x=torch.zeros(3), batch_size=[3])
+        elif entry == "tensorclass":
+            s = self._Row(x=torch.zeros(3), batch_size=[3])
+        else:
+            s = lazy_stack([TensorDict(x=torch.zeros(())) for _ in range(3)])
+        td = TensorDict(a=torch.zeros(3), s=s, z=torch.zeros(3), batch_size=[3])
+        value = TensorDict(
+            a=torch.ones(()), s=NonTensorData("w"), z=torch.ones(()), batch_size=[]
+        )
+        with pytest.raises(ValueError, match="Failed to update 's'"):
+            if call == "setitem":
+                td[0] = value
+            elif call == "update_at_":
+                td.update_at_(value, 0)
+            else:
+                td.set_at_("s", "w", 0)
+        # The entries before s are written and the ones after it are not.
+        if call == "set_at_":
+            assert (td.get("a") == 0).all()
+        else:
+            assert (td.get("a") == torch.tensor([1.0, 0.0, 0.0])).all()
+        assert td.get("s") is s
+        assert (s.get("x") == 0).all()
+        assert (td.get("z") == 0).all()
+
+    @tensorclass
+    class _Tags:
+        x: torch.Tensor
+
+        def maybe_to_stack(self):
+            return NonTensorStack(*[str(int(v)) for v in self.x])
+
+    def test_write_string_at_index_over_user_maybe_to_stack(self):
+        # #3843: a tensorclass entry with its own maybe_to_stack keeps working:
+        # the stack it returns replaces the entry.
+        td = TensorDict(s=self._Tags(x=torch.zeros(3), batch_size=[3]), batch_size=[3])
+        td[0] = TensorDict(s=NonTensorData("w"))
+        assert isinstance(td.get("s"), NonTensorStack)
+        assert td.get("s").tolist() == ["w", "0", "0"]
 
     @pytest.mark.parametrize(
         "index",
@@ -1970,26 +2087,12 @@ class TestNonTensorData:
         assert torch.stack([non_tensor_data, non_tensor_data], 0).get_non_tensor(
             ("nested", "int")
         ) == [3, 3]
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"set_capture_non_tensor_stack\(True\) is deprecated",
-        ):
-            capture = set_capture_non_tensor_stack(True)
-        with capture:
-            assert capture_non_tensor_stack()
-            assert (
-                torch.stack([non_tensor_data, non_tensor_data], 0).get_non_tensor(
-                    ("nested", "int")
-                )
-                == 3
-            )
         with set_capture_non_tensor_stack(False):
             assert not capture_non_tensor_stack()
             assert torch.stack([non_tensor_data, non_tensor_data], 0).get_non_tensor(
                 ("nested", "int")
             ) == [3, 3]
 
-        assert capture_non_tensor_stack(allow_none=True) is None
         assert isinstance(
             torch.stack([non_tensor_data, non_tensor_data], 0).get(("nested", "int")),
             NonTensorStack,
@@ -3166,6 +3269,22 @@ class TestNonTensorData:
         assert data_memmap.is_memmap()
         assert data_memmap._is_memmap
 
+    @pytest.mark.parametrize(
+        "value",
+        [
+            [[[1], [2]], [[3], [4, 5]]],
+            [[["a", "b"], ["c"]], [["d"], ["e"]]],
+            [[[[1], [2]], [[3], [4]]], [[[5], [6]], [[7], [8, 9]]]],
+        ],
+        ids=str,
+    )
+    def test_memmap_stack_ragged_third_level(self, tmp_path, value):
+        # #3840: such a list was saved without an error, and load_memmap raised
+        TensorDict(s=NonTensorStack.from_list(value), batch_size=[2]).memmap(tmp_path)
+        loaded = TensorDict.load_memmap(tmp_path)
+        assert loaded["s"] == value
+        assert loaded[1]["s"] == value[1]
+
     def test_memmap_stack_overwrite_removes_stale_pickle(self, tmp_path):
         pickled = torch.stack(
             [
@@ -3188,6 +3307,80 @@ class TestNonTensorData:
         assert not pickle_path.exists()
         loaded = TensorDict.load_memmap(tmp_path, allow_pickle=False)
         assert loaded.tolist() == ["a", "b"]
+
+    @pytest.mark.parametrize("old", ["tensor", "string", "stack"])
+    @pytest.mark.parametrize("batch_size", [2, 3])
+    @pytest.mark.parametrize("cls", [NonTensorData, MetaData])
+    def test_memmap_over_tensorclass(self, tmp_path, old, batch_size, cls):
+        # #4205: the folder of the older tensorclass was loaded into the value
+        # that replaced it, which raised, or gave its tensor instead of None
+        if old == "stack":
+            rows = [_Data(data=torch.ones(()), batch_size=[]) for _ in range(2)]
+            old = lazy_stack(rows)
+        else:
+            data = torch.ones(2) if old == "tensor" else "old"
+            old = _Data(data=data, batch_size=[2])
+        for i, value in enumerate(("text", None, {1})):
+            path = tmp_path / str(i)
+            TensorDict(a=old, b=torch.ones(2), batch_size=[2]).memmap(path)
+            td = TensorDict(b=torch.zeros(batch_size), batch_size=[batch_size])
+            td["a"] = cls(value, batch_size=[batch_size])
+            td.memmap(path)
+            loaded = TensorDict.load_memmap(path, allow_pickle=True)
+            assert type(loaded.get("a")) is cls
+            assert loaded["a"] == value
+            assert loaded.get("a").batch_size == td.batch_size
+            assert (loaded["b"] == 0).all()
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_memmap_over_rows_without_common_fields(self, tmp_path, nested):
+        # The folder of these rows holds no field, only their batch size. The
+        # loaded value takes it, as it does not save its own.
+        old = lazy_stack([_Data(data=None), _Data(data=None)])
+        new = _NonTensorDataWithExtra("text", extra="extra", batch_size=[2])
+        for td in (old, new):
+            if nested:
+                td = TensorDict(batch_size=[2]).set("a", td)
+            td.memmap(tmp_path)
+        loaded = TensorDict.load_memmap(tmp_path)
+        loaded = loaded.get("a") if nested else loaded
+        assert type(loaded) is _NonTensorDataWithExtra
+        assert loaded.batch_size == torch.Size([2])
+        assert (loaded.data, loaded.extra) == ("text", "extra")
+
+    @pytest.mark.parametrize("lazy", [False, True])
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_load_memmap_non_tensor_saved_before_0_5(self, tmp_path, nested, lazy):
+        # tensordict < 0.5 saved the batch size and the fields that are tensors in
+        # this folder, and the others in meta.json
+        path = tmp_path / "a" if nested else tmp_path
+        value = torch.arange(2.0)
+        for cls, metadata, fields in (
+            (NonTensorData, {"data": "text"}, {}),
+            (NonTensorData, {}, {"data": value}),
+            (_NonTensorDataWithExtra, {"data": "text"}, {"extra": value}),
+        ):
+            if nested:
+                td = TensorDict(b=torch.zeros(2), batch_size=[2])
+                td.set_non_tensor("a", "text").memmap(tmp_path)
+            else:
+                path.mkdir(exist_ok=True)
+            metadata = {"_type": str(cls), "_metadata": None, **metadata}
+            (path / "meta.json").write_text(json.dumps(metadata))
+            td = TensorDict(fields, batch_size=[2])
+            if lazy:
+                td = lazy_stack(list(td.unbind(0)))
+            td.memmap(path / "_tensordict")
+            loaded = TensorDict.load_memmap(tmp_path)
+            loaded = loaded.get("a") if nested else loaded
+            assert type(loaded) is cls
+            assert loaded.batch_size == torch.Size([2])
+            if "data" in fields:
+                assert (loaded.data == value).all()
+            else:
+                assert loaded.data == "text"
+            if "extra" in fields:
+                assert (loaded.extra == value).all()
 
     @pytest.mark.parametrize("stack", [False, True])
     @pytest.mark.parametrize("old", [1, {1, 2}])
@@ -3278,19 +3471,7 @@ class TestNonTensorData:
         assert loaded["v"] == {1, 2}
         assert (loaded["x"] == torch.arange(3)).all()
 
-    @pytest.mark.parametrize(
-        "backend",
-        [
-            "json",
-            pytest.param(
-                "orjson",
-                marks=pytest.mark.skipif(not _has_orjson, reason="orjson not found"),
-            ),
-        ],
-    )
-    def test_memmap_int_outside_64_bit(self, tmp_path, backend, monkeypatch):
-        # orjson only writes ints that fit in 64 bits
-        monkeypatch.setattr(_utils_key_json, "_JSON_BACKEND", backend)
+    def test_memmap_int_outside_64_bit(self, tmp_path):
         td = TensorDict(n=NonTensorData(2**64), m=NonTensorData(-(2**63) - 1))
         td.memmap_(tmp_path / "td")
         loaded = TensorDict.load_memmap(tmp_path / "td", allow_pickle=False)
@@ -3380,18 +3561,16 @@ class TestNonTensorData:
         with pytest.raises(TypeError, match="keyword-argument"):
             stack.update_(x=NonTensorData("c"))
         assert stack.update(None) is stack and stack.update_(None) is stack
-        with pytest.warns(DeprecationWarning, match="ignore_lock") as record:
-            assert stack.update(NonTensorStack("c", "d"), ignore_lock=True) is stack
-        assert record[0].filename == __file__
-        assert stack.tolist() == ["c", "d"]
-        with pytest.warns(DeprecationWarning, match=r"update_at_\(index=") as record:
-            assert stack.update_at_(NonTensorData("e"), index=1) is stack
-        assert record[0].filename == __file__
-        assert stack.tolist() == ["c", "e"]
+        for ignore_lock in (False, True):
+            with pytest.raises(TypeError, match="keyword-argument"):
+                stack.update(NonTensorStack("c", "d"), ignore_lock=ignore_lock)
+        with pytest.raises(TypeError, match="index"):
+            stack.update_at_(NonTensorData("e"), index=1)
+        assert stack.tolist() == ["a", "b"]
 
     def test_update_at_idx_keyword(self):
         # NonTensorData.update_at_ names the index idx, as
-        # TensorDict.update_at_ does, and still takes index= until 0.17
+        # TensorDict.update_at_ does
         data = NonTensorData("a")
         assert data.update_at_(NonTensorData("b"), ()) is data
         assert data.data == "b"
@@ -3399,10 +3578,212 @@ class TestNonTensorData:
             warnings.simplefilter("error")
             assert data.update_at_(NonTensorData("c"), idx=()) is data
         assert data.data == "c"
-        with pytest.warns(DeprecationWarning, match=r"update_at_\(index=") as record:
-            assert data.update_at_(NonTensorData("d"), index=()) is data
-        assert record[0].filename == __file__
-        assert data.data == "d"
+        with pytest.raises(TypeError, match="index"):
+            data.update_at_(NonTensorData("d"), index=())
+        assert data.data == "c"
+
+    def test_stack_data_reads_threads(self):
+        # #3622: NonTensorStack.data turned the capture mode on for the whole
+        # process while it ran: another thread's read of equal values raised
+        # AttributeError, and the mode and CAPTURE_NONTENSOR_STACK stayed on.
+        class Slow:
+            # a value whose comparison waits, so that two reads overlap
+            def __init__(self, inside, release):
+                self.inside, self.release = inside, release
+
+            def __eq__(self, other):
+                self.inside.set()
+                assert self.release.wait(timeout=30)
+                return True
+
+        def read(inside, release, out):
+            values = [NonTensorData(Slow(inside, release)) for _ in range(2)]
+            try:
+                out.append(type(NonTensorStack(*values).data).__name__)
+            except Exception as err:
+                out.append(f"{type(err).__name__}: {err}")
+
+        def state():
+            stack = torch.stack([NonTensorData("y"), NonTensorData("y")])
+            env = os.environ.get("CAPTURE_NONTENSOR_STACK")
+            return env, type(stack).__name__
+
+        before = state()
+        in_1, out_1, in_2, out_2 = (threading.Event() for _ in range(4))
+        results = [[], []]
+        threads = [
+            threading.Thread(target=read, args=(in_1, out_1, results[0])),
+            threading.Thread(target=read, args=(in_2, out_2, results[1])),
+        ]
+        try:
+            threads[0].start()
+            assert in_1.wait(timeout=30)
+            # the first read is in progress
+            during = state()
+            threads[1].start()
+            assert in_2.wait(timeout=30)
+            out_1.set()
+            threads[0].join(timeout=30)
+            out_2.set()
+            threads[1].join(timeout=30)
+        finally:
+            out_1.set()
+            out_2.set()
+            for thread in threads:
+                if thread.is_alive():
+                    thread.join(timeout=30)
+            after = state()
+        assert not any(thread.is_alive() for thread in threads)
+        assert during == before
+        assert results == [["Slow"], ["Slow"]]
+        assert after == before
+
+    def test_cat_out_non_tensor_data_threads(self):
+        # #3622: torch.cat(..., out=NonTensorData) turned the capture mode on
+        # for the whole process while it ran: torch.stack of equal values in
+        # another thread returned one value instead of a stack.
+        inside, release = threading.Event(), threading.Event()
+
+        class Slow:
+            # a value whose comparison waits, so that the cat pauses in the
+            # stack that it makes with the capture mode on
+            def __eq__(self, other):
+                inside.set()
+                assert release.wait(timeout=30)
+                return True
+
+        value = Slow()
+        out = NonTensorData("z", batch_size=[4])
+        errors = []
+
+        def cat():
+            try:
+                stacks = [NonTensorStack(value, Slow()) for _ in range(2)]
+                torch.cat(stacks, 0, out=out)
+            except Exception as err:
+                errors.append(err)
+
+        thread = threading.Thread(target=cat)
+        thread.start()
+        try:
+            assert inside.wait(timeout=30)
+            # the cat is in progress
+            stack = torch.stack([NonTensorData("y"), NonTensorData("y")])
+        finally:
+            release.set()
+            thread.join(timeout=30)
+        assert not thread.is_alive()
+        assert errors == []
+        assert isinstance(stack, NonTensorStack)
+        assert stack.tolist() == ["y", "y"]
+        assert out.data is value
+
+    def test_stack_data_non_unique_dim1_rows(self):
+        # #3622: .data of a stack whose member is a stack_dim=1 stack checks
+        # every row of that member, and raises if a later row differs.
+        inner = NonTensorStack(
+            NonTensorStack("a", "a"), NonTensorStack("a", "b"), stack_dim=1
+        )
+        with pytest.raises(AttributeError, match="non-unique data"):
+            NonTensorStack(inner).data
+        with pytest.raises(AttributeError, match="non-unique data"):
+            NonTensorStack(inner, inner.clone()).data
+        # the same stack, from TensorDict rows with a string
+        rows = torch.stack(
+            [
+                torch.stack([TensorDict(s="a"), TensorDict(s="a")]),
+                torch.stack([TensorDict(s="a"), TensorDict(s="b")]),
+            ],
+            1,
+        )
+        stack = torch.stack([rows, rows.clone()]).get("s")
+        with pytest.raises(AttributeError, match="non-unique data"):
+            stack.data
+
+    @pytest.mark.parametrize("cls", [NonTensorData, MetaData])
+    @pytest.mark.parametrize(
+        "values",
+        [
+            [["a", "a"], ["b", "b"]],
+            [["a"], ["b", "c"]],
+            [["a", "a"], ["a", "b"]],
+            [[["a"], ["a"]], [["a"], ["b"]]],
+            [[(1, 2)], [(1, 3)]],
+        ],
+        ids=str,
+    )
+    def test_stack_data_nested(self, cls, values):
+        # #3840: .data of a nested stack compared only its first inner stack
+        def stack(values):
+            if isinstance(values, list):
+                return NonTensorStack(*[stack(value) for value in values])
+            return cls(values)
+
+        td = TensorDict(s=stack(values), batch_size=[2])
+        with pytest.raises(AttributeError, match="non-unique data"):
+            td.get("s").data
+        assert td.get_non_tensor("s") == values
+        first = values[0][0]
+        while isinstance(first, list):
+            first = first[0]
+        # equal values are still one value, whatever the shape
+        assert stack([[first] * 2, [first]]).data == first
+
+    @pytest.mark.skipif(IS_FB, reason="deactivating on fbcode")
+    def test_memmap_stack_setitem_threads(self, tmpdir, monkeypatch):
+        # #3622: a write into a memory-mapped stack let the members of every
+        # other stack be written while it ran, and the end of a write into
+        # another stack made a write in progress in another thread raise.
+        first = NonTensorStack("a", "b").memmap_(os.path.join(tmpdir, "first"))
+        second = NonTensorStack("a", "b").memmap_(os.path.join(tmpdir, "second"))
+        inside, release = threading.Event(), threading.Event()
+        update = NonTensorDataBase._update
+        calls = []
+
+        def paused_update(self, *args, **kwargs):
+            calls.append(None)
+            if len(calls) == 1:
+                # the member write of the thread waits for the other writes
+                inside.set()
+                assert release.wait(timeout=30)
+            return update(self, *args, **kwargs)
+
+        monkeypatch.setattr(NonTensorDataBase, "_update", paused_update)
+        errors = []
+
+        def write():
+            try:
+                first[0] = "z"
+            except Exception as err:
+                errors.append(err)
+
+        thread = threading.Thread(target=write)
+        thread.start()
+        try:
+            assert inside.wait(timeout=30)
+            # a member of another stack still refuses a write of its own
+            with pytest.raises(RuntimeError, match="Cannot update a leaf"):
+                second[0].update(NonTensorData("q"), inplace=True)
+            # a write through the other stack works
+            second[1] = "w"
+        finally:
+            release.set()
+            thread.join(timeout=30)
+        assert not thread.is_alive()
+        assert errors == []
+        assert first.tolist() == ["z", "b"]
+        assert second.tolist() == ["a", "w"]
+        assert TensorDict.load_memmap(os.path.join(tmpdir, "first")).tolist() == [
+            "z",
+            "b",
+        ]
+        assert TensorDict.load_memmap(os.path.join(tmpdir, "second")).tolist() == [
+            "a",
+            "w",
+        ]
+        # once the writes are done, a member refuses a write of its own
+        with pytest.raises(RuntimeError, match="Cannot update a leaf"):
+            first[1].update(NonTensorData("q"), inplace=True)
 
     @pytest.mark.skipif(IS_FB, reason="deactivating on fbcode")
     def test_memmap_stack_updates(self, tmpdir):
@@ -3493,16 +3874,10 @@ class TestNonTensorData:
             TensorDict.load_memmap(tmpdir).tolist()
         )
 
-    def test_from_nontensordata_is_deprecated(self):
+    def test_from_nontensordata(self):
+        assert not hasattr(NonTensorStack, "from_nontensordata")
         data = NonTensorData(data={"x": 1}, batch_size=[2, 3])
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^NonTensorStack\.from_nontensordata\(\) is deprecated and will be "
-            r"removed in TensorDict 0\.17\. Use NonTensorData\.maybe_to_stack\(\) "
-            r"instead\.$",
-        ) as record:
-            stack = NonTensorStack.from_nontensordata(data)
-        assert record[0].filename == __file__
+        stack = NonTensorStack._from_nontensordata(data)
         assert isinstance(stack, NonTensorStack)
         assert stack.batch_size == torch.Size([2, 3])
         assert stack.tolist() == data.maybe_to_stack().tolist()
@@ -3572,6 +3947,51 @@ class TestNonTensorData:
         assert td[key] == value
         assert td.get(key)._tensordict._is_shared
 
+    @pytest.mark.parametrize(
+        "values",
+        [
+            ("row 0", "row 1", "row 2"),
+            ("a" * 200, "b" * 200),
+            (0.5, 1.5),
+            ("same", "same", "other"),
+        ],
+        ids=["str", "long_str", "float", "last_differs"],
+    )
+    def test_share_memory_stack_different_values(self, values):
+        # #4017: the elements were compared by the id() of what a read returns.
+        # Shared memory returns a new object at each read, and two of them can
+        # get the same id, so that the stack read as its first value
+        td = TensorDict(s=NonTensorStack(*values), batch_size=[len(values)])
+        td.share_memory_()
+        metadata = [TensorDict(s=MetaData(value)).share_memory_() for value in values]
+        for _ in range(20):
+            with pytest.raises(AttributeError, match="non-unique"):
+                td.get("s").data
+            stack = torch.stack(metadata).get("s")
+            assert type(stack) is NonTensorStack
+            assert stack.tolist() == list(values)
+
+    @pytest.mark.parametrize("value", ["text", 0.5, float("nan"), 1000, True, (1, 2)])
+    def test_share_memory_stack_equal_values(self, value):
+        # #4017: equal values from shared memory are still one value
+        td = TensorDict(s=NonTensorStack(*[value] * 3), batch_size=[3]).share_memory_()
+        assert repr(td.get("s").data) == repr(value)
+        metadata = [TensorDict(s=MetaData(value)).share_memory_() for _ in range(3)]
+        stack = torch.stack(metadata).get("s")
+        assert type(stack) is MetaData
+        assert repr(stack.data) == repr(value)
+        assert stack.batch_size == (3,)
+
+    @pytest.mark.parametrize(
+        "values", [(0, False), (1, 1.0), ({"k": 1}, {"k": True})], ids=str
+    )
+    def test_share_memory_stack_metadata_types(self, values):
+        # #4017: a stack of MetaData keeps values that are equal but differ in type
+        metadata = [TensorDict(s=MetaData(value)).share_memory_() for value in values]
+        stack = torch.stack(metadata).get("s")
+        assert type(stack) is NonTensorStack
+        assert repr(stack.tolist()) == repr(list(values))
+
     def test_share_memory_consolidated(self):
         # #3505: consolidate() returns a locked tensordict, so sharing it raised too
         td = TensorDict(x=torch.arange(3.0), batch_size=[3])
@@ -3602,6 +4022,305 @@ class TestNonTensorData:
         parent.lock_()
         with pytest.raises(RuntimeError, match="Cannot unlock"):
             parent.share_memory_()
+
+    @staticmethod
+    def _non_tensor_td(strategy=None, tmpdir=None):
+        class WithField(TensorClass):
+            x: torch.Tensor
+            name: str
+
+        def entries():
+            return {
+                "x": torch.arange(4.0),
+                "name": "abc",
+                "num": NonTensorData(0.5, batch_size=[4]),
+                "flag": NonTensorData(True, batch_size=[4]),
+                "stack": NonTensorStack("a", "b", "c", "d"),
+                "meta": MetaData("abc", batch_size=[4]),
+                "typed": MetaData[int](3, batch_size=[4]),
+                "tc": WithField(x=torch.arange(4.0), name="abc", batch_size=[4]),
+            }
+
+        td = TensorDict(
+            {**entries(), "nested": TensorDict(entries(), batch_size=[4])},
+            batch_size=[4],
+        )
+        if strategy == "shared":
+            td.share_memory_()
+        elif strategy == "memmap":
+            td.memmap_(tmpdir, share_non_tensor=True)
+        return td
+
+    @pytest.mark.parametrize("strategy", ["shared", "memmap"])
+    @pytest.mark.parametrize(
+        "op",
+        [
+            lambda td: td[torch.tensor([1, 0])],
+            lambda td: td[[1, 0]],
+            lambda td: td[torch.tensor([True, False, True, False])],
+            lambda td: td[1],
+            lambda td: td[0:2],
+            lambda td: td[2:],
+            lambda td: td.reshape(2, 2),
+            lambda td: td.view(2, 2),
+            lambda td: td.contiguous(),
+            lambda td: td.gather(0, torch.tensor([1, 0])),
+            lambda td: td.masked_select(torch.tensor([True, False, True, False])),
+            lambda td: td.repeat(2),
+            lambda td: td.expand(2, 4),
+            lambda td: td[None].flatten(0, 1),
+            lambda td: torch.cat([td, td]),
+            lambda td: td.copy(),
+            lambda td: td.clone(),
+            deepcopy,
+            lambda td: td.exclude("x"),
+            lambda td: torch.utils._pytree.tree_map(lambda x: x, td),
+            lambda td: pickle.loads(pickle.dumps(td.select("name", "num")[2:])),
+        ],
+        ids=[
+            "tensor_index",
+            "list_index",
+            "mask_index",
+            "int_index",
+            "slice_index",
+            "offset_slice_index",
+            "reshape",
+            "view",
+            "contiguous",
+            "gather",
+            "masked_select",
+            "repeat",
+            "expand",
+            "flatten",
+            "cat",
+            "copy",
+            "clone",
+            "deepcopy",
+            "exclude",
+            "tree_map",
+            "pickle",
+        ],
+    )
+    def test_shared_values_in_results(self, op, strategy, tmpdir):
+        # #4039: the result held the multiprocessing object that stores the value
+        td = self._non_tensor_td(strategy, tmpdir)
+        result = op(td).to_dict(convert_tensors=True)
+        assert result == op(self._non_tensor_td()).to_dict(convert_tensors=True)
+
+    @pytest.mark.parametrize("strategy", ["shared", "memmap"])
+    def test_shared_values_results_that_share(self, strategy, tmpdir):
+        # #4039: a copy has a value of its own. The results that read right
+        # before still see the updates of the shared value
+        td = self._non_tensor_td(strategy, tmpdir)
+        view = td[:2]
+        copies = [td[torch.tensor([1, 0])], td.contiguous(), td.clone()]
+        td.get("name").update_(NonTensorData("new", batch_size=[4]))
+        td.get("num").update_(NonTensorData(1.5, batch_size=[4]))
+        assert view["name"] == "new"
+        assert view["num"] == 1.5
+        assert [copy["name"] for copy in copies] == ["abc"] * 3
+        assert [copy["num"] for copy in copies] == [0.5] * 3
+        # sharing a copy does not tie it to the source again
+        copies[0].share_memory_()
+        copies[0].get("name").update_(NonTensorData("other", batch_size=[2]))
+        assert copies[0]["name"] == "other"
+        assert td["name"] == "new"
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            NonTensorData("abc", batch_size=[2]),
+            NonTensorData("abc", batch_size=[2], _metadata={"k": 1}),
+            MetaData("abc", batch_size=[2]),
+            MetaData[str]("abc", batch_size=[2]),
+        ],
+        ids=["non_tensor", "with_metadata", "metadata", "typed_metadata"],
+    )
+    def test_shared_values_shallow_copy(self, entry):
+        # #4039: a shallow copy reads and writes the shared value. That of a
+        # MetaData[T] raised a TypeError
+        td = TensorDict(s=entry.clone(), batch_size=[2]).share_memory_()
+        copy = td.copy()
+        assert type(copy.get("s")) is type(entry)
+        assert copy["s"] == "abc"
+        copy.get("s").update_(NonTensorData("new", batch_size=[2]))
+        assert td["s"] == copy["s"] == "new"
+
+    def test_shared_value_of_user(self):
+        # #4039, #3529: a multiprocessing object that the user stored in an entry
+        # that is not shared is the value: the results hold that object
+        value = mp.Value("i", 3)
+        td = TensorDict(v=NonTensorData(value, batch_size=[4]), batch_size=[4])
+        assert td[torch.tensor([1, 0])]["v"] is value
+        assert td[2:]["v"] is value
+        assert td.reshape(2, 2)["v"] is value
+        assert td.copy()["v"] is value
+
+    def test_shared_array_of_user(self):
+        # #4039: an array of numbers is no string. To read it raised a TypeError
+        value = mp.Array("i", [1, 2])
+        td = TensorDict(v=NonTensorData(value, batch_size=[4]), batch_size=[4])
+        td.share_memory_()
+        assert td["v"] is value
+        assert td[torch.tensor([1, 0])]["v"] is value
+
+    def test_shared_load_own_state_dict(self):
+        # #4039: the state dict still holds the shared objects, which load into
+        # the entries of a shared tensordict
+        td = TensorDict(x=torch.zeros(2), s="abc").share_memory_()
+        td.load_state_dict(td.state_dict())
+        assert td["s"] == "abc"
+        td.update_({"s": "new"})
+        assert td["s"] == "new"
+
+    @pytest.mark.parametrize("value", ["abc", 3, float("nan")], ids=str)
+    def test_shared_metadata_setitem_warning(self, value):
+        # #4039: the value of a result is compared with the shared one
+        td = TensorDict(
+            x=torch.arange(4), m=MetaData(value, batch_size=[4]), batch_size=[4]
+        ).share_memory_()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            td[:2] = td[2:]
+            td[torch.tensor([2, 3])] = td[torch.tensor([1, 0])]
+        assert td["x"].tolist() == [2, 3, 3, 2]
+        other = TensorDict(x=torch.zeros(2, dtype=torch.long), m=MetaData("b"))
+        other.batch_size = [2]
+        with pytest.warns(UserWarning, match="may or may not be equal"):
+            td[:2] = other
+
+    def test_shared_string_read_ends(self, monkeypatch):
+        # #4039: next to a process that writes a long string without a pause, two
+        # reads may never agree
+        td = TensorDict(x=torch.arange(2), s="abc", batch_size=[2]).share_memory_()
+        reads = itertools.count()
+        monkeypatch.setattr(
+            td.get("s")._non_tensordict["data"],
+            "get_obj",
+            lambda: SimpleNamespace(value=str(next(reads)).encode()),
+        )
+        assert td[torch.tensor([1, 0])]["s"].isdigit()
+
+    @pytest.mark.parametrize("value", [{"a": 1}, [1, 2]], ids=["dict", "list"])
+    def test_shared_dict_or_list_index(self, value, monkeypatch):
+        # #4039: a dict or a list is in the manager process: an operation that
+        # does not read it makes no round trip there
+        td = TensorDict(x=torch.arange(4), v=NonTensorData(value, batch_size=[4]))
+        td.batch_size = [4]
+        td.share_memory_()
+
+        def no_call(*args, **kwargs):
+            raise AssertionError("a call to the manager process")
+
+        monkeypatch.setattr(BaseProxy, "_callmethod", no_call)
+        assert td[torch.tensor([1, 0])]["x"].tolist() == [1, 0]
+        assert td[2:]["x"].tolist() == [2, 3]
+        assert td.reshape(2, 2)["x"].tolist() == [[0, 1], [2, 3]]
+
+    def test_shared_string_writes(self):
+        # #4039: a shared string reads as it was written, up to the first NUL
+        values = ["a" * 100, "", "\u00e9" * 50, "ab\0c", "a" + "\u20ac" * 33, "b"]
+        td = TensorDict(s="").share_memory_()
+        for value in values:
+            td.update_({"s": value})
+            assert td["s"] == value.partition("\0")[0]
+
+    @pytest.mark.parametrize("value", ["abc", 3, 1.5, True], ids=str)
+    @pytest.mark.parametrize("strategy", ["shared", "memmap"])
+    def test_shared_values_pickle(self, value, strategy, tmpdir):
+        # #3623: a pickle of a shared value holds the value, so that the
+        # tensordict goes through a queue. Pickling raised a RuntimeError
+        td = TensorDict(
+            x=torch.arange(4.0),
+            v=NonTensorData(value, batch_size=[4]),
+            p=_Data(data="pp", batch_size=[4]),
+            batch_size=[4],
+        )
+        if strategy == "shared":
+            td.share_memory_()
+        else:
+            td.memmap_(tmpdir, share_non_tensor=True)
+        queue = mp.Queue()
+        queue.put(td)
+        for copy in (pickle.loads(pickle.dumps(td)), queue.get(timeout=60)):
+            assert type(copy.get("v").data) is type(value)
+            assert copy["v"] == value
+            assert copy["p"].data == "pp"
+            assert copy["x"].tolist() == [0.0, 1.0, 2.0, 3.0]
+            assert copy.get("v").is_locked
+            copy.update({"v": NonTensorData("new", batch_size=[4])}, inplace=True)
+            assert copy["v"] == "new"
+            assert td["v"] == value
+
+    def test_shared_array_of_user_plain_lock(self):
+        # #4039: a write takes the lock of the entry once, as another take of a
+        # plain Lock never returns
+        value = mp.Array("c", b"abc" + bytes(5), lock=mp.Lock())
+        td = TensorDict(v=NonTensorData(value, batch_size=[4]), batch_size=[4])
+        td.share_memory_()
+        writer = threading.Thread(target=td.update_, args=({"v": "new"},), daemon=True)
+        writer.start()
+        writer.join(60)
+        assert not writer.is_alive()
+        assert td["v"] == "new"
+        assert td[torch.tensor([1, 0])]["v"] == "new"
+
+    @pytest.mark.parametrize("value", ["abc", 3], ids=["str", "int"])
+    def test_shared_values_in_results_lock_held(self, value):
+        # #4039: a process that was killed can hold the lock of an entry forever.
+        # An operation that copies the entry does not wait for it
+        td = TensorDict(x=torch.arange(4), v=NonTensorData(value, batch_size=[4]))
+        td.batch_size = [4]
+        td.share_memory_()
+        lock = td.get("v")._non_tensordict["data"].get_lock()
+        results = []
+
+        def read():
+            results.append(td[torch.tensor([1, 0])]["v"])
+            results.append(td.reshape(2, 2)["v"])
+
+        with lock:
+            reader = threading.Thread(target=read, daemon=True)
+            reader.start()
+            reader.join(60)
+        assert results == [value, value]
+
+    def test_shared_object_of_user_kept_in_results(self):
+        # #4039: an object of the user stays in the results if it is the value of
+        # a MetaData[T], or if its bytes are not a string
+        number, not_utf8 = mp.Value("i", 3), mp.Array("c", b"\xff\xfe")
+        td = TensorDict(
+            number=MetaData[type(number)](number, batch_size=[4]),
+            not_utf8=NonTensorData(not_utf8, batch_size=[4]),
+            batch_size=[4],
+        ).share_memory_()
+        for result in (td[torch.tensor([1, 0])], td[2:], td.reshape(2, 2)):
+            assert result["number"] is number
+            assert result["not_utf8"] is not_utf8
+        assert td.copy()["number"] == 3
+
+    def test_shared_string_read_during_write(self):
+        # #4039: a read between two bytes of a write gave a mix of the two strings,
+        # or a UnicodeDecodeError
+        values = ["\u00e9" * 40, "a" + "\u00e9" * 40]
+        td = TensorDict(s=values[0], batch_size=[4]).share_memory_()
+        index = torch.tensor([1, 0])
+
+        def write():
+            for i in range(200):
+                td.get("s").update_(NonTensorData(values[i % 2], batch_size=[4]))
+
+        interval = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        try:
+            with ThreadPoolExecutor(1) as executor:
+                future = executor.submit(write)
+                while not future.done():
+                    assert td["s"] in values
+                    assert td[index]["s"] in values
+                future.result()
+        finally:
+            sys.setswitchinterval(interval)
 
     @pytest.mark.parametrize("strategy", ["shared", "memmap"])
     @pytest.mark.parametrize(
@@ -4255,17 +4974,13 @@ class TestNonTensorData:
             "float",
         ],
     )
-    @pytest.mark.parametrize("capture", [False, True])
-    def test_nontensorstack_advanced_index_fast_path(
-        self, kind, index, capture, monkeypatch
-    ):
+    def test_nontensorstack_advanced_index_fast_path(self, kind, index, monkeypatch):
         # the fast path of an advanced index gives what the general path gives
         def get(stack):
-            with _set_capture_non_tensor_stack(capture):
-                try:
-                    result = stack[index]
-                except Exception as err:
-                    return type(err), str(err)
+            try:
+                result = stack[index]
+            except Exception as err:
+                return type(err), str(err)
             return self._describe_index_result(result, stack)
 
         fast_stack = self._advanced_index_stack(kind)
@@ -4284,11 +4999,8 @@ class TestNonTensorData:
             assert result is not None
             assert type(result) is NonTensorStack
             assert result.tolist() == stack[index].tolist()
-        # members of another type, and capture_non_tensor_stack, take the
-        # general path
+        # members of another type take the general path
         assert self._advanced_index_stack("metadata")._getitem_copies([0]) is None
-        with _set_capture_non_tensor_stack(True):
-            assert stack._getitem_copies([0]) is None
 
     # The fast paths of flat stacks build the objects that the general paths
     # build, with the same shared objects and the same pickles.
@@ -4491,8 +5203,11 @@ class TestNonTensorData:
                 return stack.tolist()
             return type(td["s"]), list(td["s"])
 
-        # (the memory-mapped members do not pickle back to the same bytes)
-        self._check_general_path(fn, monkeypatch, round_trip=source != "memmap")
+        # (the memory-mapped and shared members do not pickle back to the same
+        # bytes)
+        self._check_general_path(
+            fn, monkeypatch, round_trip=source not in ("memmap", "shared")
+        )
 
     def test_flat_stack_fast_path_taken(self):
         tc = sys.modules["tensordict.tensorclass"]
@@ -4559,8 +5274,614 @@ class TestNonTensorData:
         assert list(per_env.instruction) == ["walk", "walk", "walk", "jump", "stand"]
         assert list(library.instruction) == ["walk", "jump", "stand"]
 
+    def test_mp_manager_once_threads(self, monkeypatch):
+        # Two threads that share non-tensor data for the first time use one
+        # manager. The first pauses while it starts the manager, until the
+        # second reaches the lock, or starts a manager of its own.
+        tc = sys.modules["tensordict.tensorclass"]
+        monkeypatch.setattr(tc, "_MP_MANAGER", None)
+        race = LockContention(monkeypatch, tc, "_MP_MANAGER_LOCK")
+        started = []
+
+        def start_manager():
+            manager = object()
+            started.append(manager)
+            race.pause()
+            return manager
+
+        monkeypatch.setattr(tc, "Manager", start_manager)
+        first, second = race.run(tc._mp_manager, tc._mp_manager)
+        assert first is second is tc._MP_MANAGER
+        assert len(started) == 1
+
+    @pytest.mark.skipif(
+        sys.platform != "linux", reason="forks a process that runs other threads"
+    )
+    def test_mp_manager_after_fork_with_lock_held_by_thread(self, monkeypatch):
+        # After a fork while another thread holds the manager lock, the
+        # child's first share of non-tensor data must not wait for that
+        # thread, which does not exist in the child.
+        tc = sys.modules["tensordict.tensorclass"]
+        monkeypatch.setattr(tc, "_MP_MANAGER", None)
+        held, release = threading.Event(), threading.Event()
+
+        def hold():
+            with tc._MP_MANAGER_LOCK:
+                held.set()
+                release.wait(30)
+
+        thread = threading.Thread(target=hold)
+        thread.start()
+        try:
+            assert held.wait(30)
+            with warnings.catch_warnings():
+                # Python 3.12+ warns that fork() in a process with threads may
+                # deadlock in the child: the case this test checks
+                warnings.simplefilter("ignore", DeprecationWarning)
+                pid = os.fork()
+            if pid == 0:
+                code = 1
+                try:
+                    # the child is killed, instead of hanging, if it waits
+                    signal.alarm(10)
+                    manager = tc._mp_manager()
+                    manager.shutdown()
+                    code = 0
+                finally:
+                    os._exit(code)
+        finally:
+            release.set()
+            thread.join(30)
+        assert not thread.is_alive()
+        _, status = os.waitpid(pid, 0)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="forks a process")
+    @pytest.mark.parametrize("method", ["fork", "spawn", "forkserver"])
+    def test_mp_manager_ends_with_killed_program(self, method):
+        # #4005: the manager process of a killed program waited forever, and
+        # kept the memory of the program if it was forked. It holds the output
+        # of the program open: run() returns once no process is left.
+        program = f"""
+import os, signal
+import torch
+from tensordict import TensorDict
+from torch import multiprocessing as mp
+
+mp.set_start_method({method!r})
+td = TensorDict(a=torch.zeros(2), name="text").share_memory_()
+print(mp.active_children()[0].pid, flush=True)
+os.kill(os.getpid(), signal.SIGKILL)
+"""
+        try:
+            result = subprocess.run(
+                [sys.executable, "-c", program], stdout=subprocess.PIPE, timeout=60
+            )
+        except subprocess.TimeoutExpired as err:
+            if err.stdout:
+                os.kill(int(err.stdout), signal.SIGKILL)
+            pytest.fail("the manager process outlives the killed program")
+        assert result.returncode == -signal.SIGKILL
+        assert result.stdout
+
+    @staticmethod
+    def _share_dict_and_wait(queue):
+        td = TensorDict(a=torch.zeros(2)).set_non_tensor("info", {"k": 1})
+        td.share_memory_()
+        queue.put((mp.active_children()[0].pid, td))
+        time.sleep(60)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows has no SIGKILL")
+    def test_shared_dict_of_killed_worker(self):
+        # #4005: a manager that holds a dict or a list doesn't end with its
+        # parent, since the process that got it may still read it
+        queue = mp.Queue()
+        worker = mp.Process(target=self._share_dict_and_wait, args=(queue,))
+        worker.start()
+        manager_pid, td = queue.get(timeout=60)
+        try:
+            worker.kill()
+            worker.join()
+            time.sleep(1)
+            assert td["info"] == {"k": 1}
+        finally:
+            os.kill(manager_pid, signal.SIGKILL)
+
+    @pytest.mark.parametrize("cls", [NonTensorData, MetaData])
+    @pytest.mark.parametrize("locked", [False, True])
+    @pytest.mark.parametrize("value", ["a", torch.arange(2.0)], ids=["str", "tensor"])
+    def test_from_tensordict_keeps_entry(self, cls, locked, value):
+        # #4192: the entry was deleted from the tensordict of the caller
+        td = TensorDict({"data": value}, batch_size=[2], names=["t"])
+        if locked:
+            td.lock_()
+        for _ in range(2):
+            result = cls.from_tensordict(td)
+            assert type(result) is cls
+            assert result.batch_size == td.batch_size
+            assert result.names == ["t"]
+            assert not result._tensordict.keys()
+            for data in (result.data, td["data"]):
+                if isinstance(value, str):
+                    assert data == value
+                else:
+                    assert (data == value).all()
+
+    @pytest.mark.parametrize("cls", [NonTensorData, MetaData])
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_from_tensordict_lazy_stack(self, cls, nested):
+        # #4192: the members lost their values, and the result held None
+        stack = lazy_stack([TensorDict(data="a"), TensorDict(data="b")])
+        expected = ["a", "b"]
+        if nested:
+            stack = lazy_stack([stack, stack.clone()])
+            expected = [expected, expected]
+        result = cls.from_tensordict(stack)
+        assert result.data == expected
+        assert result.data == cls.from_tensordict(stack.to_tensordict()).data
+        assert result.batch_size == stack.batch_size
+        assert stack["data"] == expected
+
+        tensors = lazy_stack([TensorDict(data=torch.ones(1) * i) for i in range(2)])
+        assert cls.from_tensordict(tensors).data.tolist() == [[0.0], [1.0]]
+        assert tensors["data"].tolist() == [[0.0], [1.0]]
+
+    @pytest.mark.parametrize(
+        "values",
+        [
+            (torch.ones(1), torch.ones(2)),
+            ("a", torch.ones(2)),
+            (torch.ones(1), "b"),
+        ],
+        ids=["ragged", "str-tensor", "tensor-str"],
+    )
+    def test_from_tensordict_values_do_not_stack(self, values):
+        # #4192: the members lost their values, and the result held None. The
+        # result is the list of the values, also in a batch, where an error
+        # would stop the read of the other entries.
+        def check(data):
+            assert isinstance(data, list)
+            assert [str(value) for value in data] == [str(value) for value in values]
+
+        stack = lazy_stack([TensorDict(data=value) for value in values])
+        nested = lazy_stack([stack, stack.clone()])
+        for _ in range(2):
+            check(NonTensorData.from_tensordict(stack).data)
+            for data in NonTensorData.from_tensordict(nested).data:
+                check(data)
+
+        @tensorclass
+        class Sample:
+            data: object
+
+        text = NonTensorData("a", batch_size=[2])
+        sample = lazy_stack([Sample(data=value) for value in values])
+        with pytest.warns(UserWarning, match="loses data here"):
+            batch = torch.utils.data.default_collate(
+                [
+                    TensorDict(n=text, obs=torch.zeros(2), batch_size=[2]),
+                    TensorDict(n=sample, obs=torch.ones(2), batch_size=[2]),
+                ]
+            )
+        for row in (batch[1], list(batch)[1]):
+            assert (row["obs"] == 1).all()
+            check(row["n"])
+        for rows in (batch[1:], batch.split(1)[1]):
+            assert (rows["obs"] == 1).all()
+            check(rows["n"][0])
+
+    @pytest.mark.parametrize("lazy", [False, True])
+    def test_from_tensordict_subclass_fields(self, lazy):
+        # #4192: the other fields of a subclass go to the result, and the
+        # tensordict of the caller keeps them too
+        class WithField(NonTensorData):
+            x: torch.Tensor = None
+
+        td = TensorDict(data="a", x=torch.ones(2), batch_size=[2])
+        if lazy:
+            td = lazy_stack([td, td.clone()])
+        result = WithField.from_tensordict(td)
+        assert result.data == "a"
+        assert (result.x == td["x"]).all()
+        if not lazy:
+            assert result.x is td["x"]
+        assert set(td.keys()) == {"data", "x"}
+
+    def test_from_tensordict_subclass_ragged_field(self):
+        # #4192: a field of uneven shape doesn't stop the read of the value
+        class WithField(NonTensorData):
+            x: torch.Tensor = None
+
+        stack = lazy_stack([TensorDict(data="a", x=torch.ones(i)) for i in (1, 2)])
+        result = WithField.from_tensordict(stack)
+        assert result.data == "a"
+        for td in (result._tensordict, stack):
+            assert [len(x) for x in td.get("x", as_list=True)] == [1, 2]
+        assert set(stack.keys()) == {"data", "x"}
+
+    def test_from_tensordict_exclusive_key(self):
+        # #4192: a key that only some members have isn't in the stack, and
+        # stopped the read of the rows of the result
+        stack = lazy_stack([TensorDict(data="a", other=1), TensorDict(data="b")])
+        result = NonTensorData.from_tensordict(stack)
+        assert result.tolist() == [["a", "b"], ["a", "b"]]
+        assert "other" in stack.tensordicts[0].keys()
+
+    def test_from_tensordict_vmap_lazy_stack(self):
+        # #4192: the result has its own tensordict, which must hide the stack
+        # dim as the one of the caller does
+        class WithField(NonTensorData):
+            x: torch.Tensor = None
+
+        def func(td):
+            result = WithField.from_tensordict(td)
+            assert result.batch_size == td.batch_size
+            assert result.data == ["a", "b"]
+            return result.x + 1
+
+        stack = lazy_stack([TensorDict(data=s, x=torch.ones(3)) for s in "ab"])
+        assert (torch.vmap(func)(stack) == 2).all()
+
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize(
+        "read",
+        [
+            lambda batch: batch[1],
+            lambda batch: batch.unbind(0)[1],
+            lambda batch: list(batch)[1],
+        ],
+        ids=["index", "unbind", "iter"],
+    )
+    def test_read_mixed_batch_keeps_samples(self, nested, read):
+        # #4192: reading the row of a tensorclass whose only field is "data"
+        # took the value out of the sample
+        @tensorclass
+        class Text:
+            data: str
+
+        samples = [NonTensorData("a"), Text(data="b")]
+        if nested:
+            samples = [TensorDict(n=sample) for sample in samples]
+        collate = (
+            torch.utils.data.default_collate if nested else TensorDict.maybe_dense_stack
+        )
+        for _ in range(2):
+            # the row is a str, not a Text
+            with pytest.warns(UserWarning, match="loses data here"):
+                batch = collate(samples)
+            for _ in range(2):
+                row = read(batch)
+                assert (row["n"] if nested else row.data) == "b"
+        sample = samples[1].get("n") if nested else samples[1]
+        assert sample.data == "b"
+
+
+class _SourceData(NonTensorData):
+    source: Any = "unknown"
+    scores: torch.Tensor = None
+
+
+class _SourceMeta(MetaData):
+    source: Any = "unknown"
+    scores: torch.Tensor = None
+
+
+@pytest.mark.parametrize("cls", [_SourceData, _SourceMeta])
+class TestSubclassFields:
+    # #4211: an entry of a subclass keeps the fields that the subclass adds
+    # wherever it keeps its value
+
+    def test_cat_calls_own_empty(self, cls):
+        # torch.cat of equal values calls the empty() of a class, as before
+        class OwnEmpty(cls):
+            def empty(self, *args, **kwargs):
+                out = super().empty(*args, **kwargs)
+                out.source = self.source
+                return out
+
+        tds = [
+            TensorDict(
+                label=OwnEmpty("cat", source="A", batch_size=[n]), batch_size=[n]
+            )
+            for n in (2, 3)
+        ]
+        assert torch.cat(tds).get("label").source == "A"
+        assert torch.cat([td.get("label") for td in tds]).source == "A"
+
+    def test_clone_field_holds_own_tensordict(self, cls):
+        # a copy of a field that holds the tensordict of the entry ends
+        td = TensorDict(x=torch.zeros(2), batch_size=[2])
+        td["label"] = cls("cat", source=td, batch_size=[2])
+        for copied in (td.clone(), deepcopy(td)):
+            assert copied.get("label").data == "cat"
+            assert type(copied.get("label").source) is TensorDict
+
+    @staticmethod
+    def make(cls, source="A", data="cat"):
+        entry = cls(data, source=source, scores=torch.ones(3), batch_size=[2])
+        return TensorDict(x=torch.zeros(2, 3), label=entry, batch_size=[2])
+
+    @pytest.mark.parametrize("source", ["A", None, ["A", {"b": 1}]], ids=str)
+    @pytest.mark.parametrize(
+        "op",
+        [
+            lambda td: td.clone(),
+            lambda td: deepcopy(td),
+            lambda td: td.to("cpu"),
+            lambda td: td.to(torch.float64),
+            lambda td: td.detach(),
+            lambda td: td.apply(lambda x: x + 1),
+            lambda td: td.apply(lambda x: x.sum(), batch_size=[]),
+            lambda td: td + 1,
+            lambda td: td.consolidate(),
+            lambda td: td.empty(recurse=True),
+            lambda td: lazy_stack([td, td.clone()])[1],
+            lambda td: TensorDict(batch_size=[2, 3]).set("label", td.get("label")),
+        ],
+        ids=[
+            "clone",
+            "deepcopy",
+            "to_device",
+            "to_dtype",
+            "detach",
+            "apply",
+            "apply_batch_size",
+            "add",
+            "consolidate",
+            "empty",
+            "lazy_stack",
+            "store",
+        ],
+    )
+    def test_kept(self, cls, op, source):
+        result = op(self.make(cls, source)).get("label")
+        assert type(result) is cls
+        assert result.data == "cat"
+        assert result.source == source
+        assert (result.scores == torch.ones(3)).all()
+
+    def test_store_shares_and_clone_copies(self, cls):
+        source, weight = ["A"], torch.ones(3, requires_grad=True)
+        entry = cls("cat", source=source, scores=weight * 2)
+        td = TensorDict(label=entry, batch_size=[2])
+        assert td.get("label").source is source
+        clone = td.clone().get("label")
+        assert clone.source == source and clone.source is not source
+        # not a leaf of the graph: deepcopy() refuses it
+        clone.scores.sum().backward()
+        assert (weight.grad == 2).all()
+        assert entry.batch_size == ()
+
+    @pytest.mark.parametrize("old_file", [False, True])
+    def test_load_memmap(self, cls, tmp_path, old_file):
+        self.make(cls).select("label").memmap(tmp_path)
+        if old_file:
+            # a file from before the class had the field
+            meta = tmp_path / "label" / "meta.json"
+            saved = json.loads(meta.read_text())
+            del saved["source"]
+            meta.write_text(json.dumps(saved))
+        loaded = TensorDict.load_memmap(tmp_path, allow_pickle=True).get("label")
+        assert type(loaded) is cls
+        assert loaded.source == ("unknown" if old_file else "A")
+        assert (loaded.scores == torch.ones(3)).all()
+
+    def test_join(self, cls):
+        # as before, samples with the same value join into one entry, and the
+        # fields get their defaults: they can differ between the samples
+        tds = [self.make(cls, "A"), self.make(cls, "B")]
+        join = torch.cat if cls is _SourceData else torch.stack
+        label = join(tds).get("label")
+        assert type(label) is cls
+        assert (label.data, label.source) == ("cat", "unknown")
+        # a NonTensorStack and the rows of a lazy stack keep them
+        stack = NonTensorStack(*(td.get("label") for td in tds))
+        assert [entry.source for entry in stack.tensordicts] == ["A", "B"]
+        rows = lazy_stack(tds).unbind(0)
+        assert [row.get("label").source for row in rows] == ["A", "B"]
+
+    def test_cat_and_where_out(self, cls):
+        if cls is _SourceMeta:
+            pytest.skip("MetaData takes the tensorclass path")
+        entry = self.make(cls).get("label")
+        out = cls("old", source="old", batch_size=[4])
+        torch.cat([entry, entry], out=out)
+        assert (out.data, out.source) == ("cat", "old")
+        out = cls("old", source="old", batch_size=[2])
+        other = cls("dog", source="B", batch_size=[2])
+        entry.where(torch.zeros(2, dtype=torch.bool), other, out=out)
+        assert (out.data, out.source) == ("dog", "old")
+
+    def test_post_init_computes_field(self, cls):
+        class Sized(cls):
+            n: int = 0
+
+            def __post_init__(self):
+                super().__post_init__()
+                self.n = self.batch_size.numel()
+
+        td = TensorDict(x=torch.zeros(2), label=Sized("cat", source="A", batch_size=2))
+        td.batch_size = [2]
+        for op, n in (
+            (lambda td: td.clone(), 2),
+            (lambda td: td.apply(lambda x: x.sum(), batch_size=[]), 1),
+            (lambda td: torch.cat([td, td]), 4),
+        ):
+            assert op(td).get("label").n == n
+
+    def test_skip_post_init_on_rebuild(self, cls):
+        # as before: the constructor would run __post_init__ on its own result
+        @tensorclass(skip_post_init_on_rebuild=True)
+        class Parsed(cls):
+            def __post_init__(self):
+                super().__post_init__()
+                if self.source != "unknown":
+                    self.source = [self.source]
+
+        td = TensorDict(label=Parsed("cat", source="A"), x=1)
+        assert td.copy().get("label").source == ["A"]
+        assert td.clone().get("label").source == "unknown"
+
+    def test_field_that_init_does_not_take(self, cls):
+        # init=False: the constructor does not list the field
+        with pytest.warns(UserWarning, match="ignore the field option init=False"):
+
+            class NoInit(cls):
+                size: int = dataclasses.field(default=0, init=False)
+
+        class OwnInit(cls):
+            def __init__(self, data, *, batch_size=None, device=None, names=None):
+                super().__init__(
+                    data=data, batch_size=batch_size, device=device, names=names
+                )
+
+        for entry in (NoInit("cat", source="A"), OwnInit("cat")):
+            td = TensorDict(label=entry, x=1)
+            for result in (td.clone(), td + 1, td.to("cpu")):
+                result = result.get("label")
+                assert type(result) is type(entry)
+                assert (result.data, result.source) == ("cat", entry.source)
+
+    def test_post_init_runs_once(self, cls):
+        calls = []
+
+        class Counted(cls):
+            def __post_init__(self):
+                super().__post_init__()
+                calls.append(self.data)
+
+        td = TensorDict(label=Counted("cat", source="A", batch_size=[2]), batch_size=2)
+        for op in (TensorDict.clone, lambda td: td + 1, lambda td: td.to("cpu")):
+            calls.clear()
+            assert op(td).get("label").source == "A"
+            assert calls == ["cat"]
+
+    @pytest.mark.parametrize("method", ["update_", "copy_"])
+    def test_update_writes_the_value_only(self, cls, method):
+        # as before: to replace the fields too, store the entry
+        td, other = self.make(cls), self.make(cls, "B", "dog")
+        getattr(td, method)(other)
+        assert (td.get("label").data, td.get("label").source) == ("dog", "A")
+        td["label"] = other.get("label")
+        assert (td.get("label").data, td.get("label").source) == ("dog", "B")
+
+    @pytest.mark.parametrize("kind", ["lock", "generator", "graph", "object"])
+    def test_clone_field_without_deepcopy(self, cls, kind):
+        # the clone shares a field that can't be copied
+        class NoCopy:
+            def __deepcopy__(self, memo):
+                raise ValueError("no copy")
+
+        source = {
+            "lock": threading.Lock,
+            "generator": lambda: (i for i in range(3)),
+            "graph": lambda: [torch.ones(2, requires_grad=True) * 2],
+            "object": NoCopy,
+        }[kind]()
+        td = self.make(cls, source)
+        for copy in (td.clone(), deepcopy(td)):
+            assert copy.get("label").source is source
+
+
+class _ClampedMetaData(MetaData[int]):
+    # A user subclass of MetaData[T] that overrides set()
+    def set(self, key, value, *args, **kwargs):
+        if key == "data" and isinstance(value, int):
+            value = min(value, 5)
+        return super().set(key, value, *args, **kwargs)
+
 
 class TestMetaData:
+    def test_typed_metadata_cache_miss(self, monkeypatch):
+        race = LockContention(
+            monkeypatch, sys.modules["tensordict.base"], "_REGISTRATION_LOCK"
+        )
+
+        class Payload:
+            pass
+
+        misses = []
+
+        class Cache(dict):
+            # Pause the first lookup where it reads the cache a second time,
+            # inside the lock, or where a lookup without a lock reads it.
+            def __contains__(self, key):
+                found = super().__contains__(key)
+                if not found:
+                    race.pause()
+                return found
+
+            def get(self, key, default=None):
+                value = super().get(key, default)
+                if value is None:
+                    misses.append(key)
+                    if len(misses) == 2:
+                        race.pause()
+                return value
+
+        monkeypatch.setattr(MetaData, "_typed_class_cache", Cache())
+        first, second = race.run(lambda: MetaData[Payload], lambda: MetaData[Payload])
+        assert first is second is MetaData[Payload]
+
+    @pytest.mark.skipif(
+        sys.platform != "linux", reason="forks a process that runs other threads"
+    )
+    def test_typed_metadata_after_fork(self):
+        # After a fork while another thread holds the registration lock, the
+        # child's next MetaData[T], cached or new, must not wait for that
+        # thread, which does not exist in the child.
+        base = sys.modules["tensordict.base"]
+
+        class Payload:
+            pass
+
+        MetaData[int](0)  # caches MetaData[int] before the fork
+        held, release = threading.Event(), threading.Event()
+
+        def hold():
+            with base._REGISTRATION_LOCK:
+                held.set()
+                release.wait(30)
+
+        thread = threading.Thread(target=hold)
+        thread.start()
+        try:
+            assert held.wait(30)
+            with warnings.catch_warnings():
+                # Python 3.12+ warns that fork() in a process with threads may
+                # deadlock in the child: the case this test checks
+                warnings.simplefilter("ignore", DeprecationWarning)
+                pid = os.fork()
+            if pid == 0:
+                code = 1
+                try:
+                    # the child is killed, instead of hanging, if it waits
+                    signal.alarm(10)
+                    MetaData[int](0)
+                    MetaData[Payload](Payload())
+                    code = 0
+                finally:
+                    os._exit(code)
+        finally:
+            release.set()
+            thread.join()
+        _, status = os.waitpid(pid, 0)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+
+    def test_concurrent_typed_metadata(self):
+        class Payload:
+            pass
+
+        start = threading.Barrier(8, timeout=10)
+
+        def create(_):
+            start.wait()
+            return MetaData[Payload](Payload())
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            instances = list(pool.map(create, range(8)))
+        assert all(type(obj) is MetaData[Payload] for obj in instances)
+
     def test_typed_metadata(self):
         d = MetaData[int](0, batch_size=(3,))
         assert d.data == 0
@@ -4573,6 +5894,294 @@ class TestMetaData:
         assert isinstance(d, MetaData)
         # Test caching
         assert isinstance(d, MetaData[int])
+
+    @pytest.mark.parametrize(
+        "write",
+        [
+            lambda td: td.set_("s", "bad"),
+            lambda td: td.set("s", "bad", inplace=True),
+            lambda td: td.update_({"s": "bad"}),
+            lambda td: td.update_({"s": NonTensorData("bad")}),
+            lambda td: td.get("s").update_(NonTensorData("bad")),
+            lambda td: td.get("s").copy_(NonTensorData("bad")),
+            lambda td: td.get("s").update(NonTensorData("bad")),
+            lambda td: setattr(td.get("s"), "data", "bad"),
+            lambda td: td.get("s").set("data", "bad"),
+        ],
+        ids=[
+            "set_",
+            "set-inplace",
+            "update_",
+            "update_-nontensor",
+            "entry-update_",
+            "entry-copy_",
+            "entry-update",
+            "entry-data",
+            "entry-set",
+        ],
+    )
+    @pytest.mark.parametrize("locked", [False, True])
+    def test_typed_metadata_write_wrong_type(self, write, locked):
+        # #3968: a write raises the TypeError of the constructor and keeps the
+        # old value, instead of storing a value that clone() then rejects
+        td = TensorDict(s=MetaData[bytes](b"old", batch_size=[4]), batch_size=[4])
+        if locked:
+            td.lock_()
+        entry = td.get("s")
+        with pytest.raises((TypeError, RuntimeError)) as err:
+            write(td)
+        if locked and isinstance(err.value, RuntimeError):
+            # a locked entry refuses entry.data = ... before any type check
+            assert "locked" in str(err.value)
+        else:
+            assert not isinstance(err.value, RuntimeError)
+            assert str(err.value) == "Expected data of type bytes, got str"
+        assert td.get("s") is entry
+        assert type(entry) is MetaData[bytes]
+        assert entry.data == b"old"
+        assert td.clone()["s"] == b"old"
+
+    def test_typed_metadata_write_right_type(self):
+        # #3968: a value of the right type is still written
+        td = TensorDict(s=MetaData[bytes](b"old"))
+        td.set_("s", b"new")
+        assert td["s"] == b"new"
+        td.update_({"s": b"new2"})
+        assert td["s"] == b"new2"
+        td.get("s").data = b"new3"
+        assert type(td.get("s")) is MetaData[bytes]
+        assert td.clone()["s"] == b"new3"
+
+    @pytest.mark.parametrize("write", ["set_", "entry_update_"])
+    def test_typed_metadata_write_right_type_locked(self, write):
+        # #3968: a right-typed write into a locked, consolidated tensordict
+        td = TensorDict(
+            s=MetaData[bytes](b"old", batch_size=[2]),
+            a=torch.zeros(2),
+            batch_size=[2],
+        ).consolidate()
+        td.lock_()
+        if write == "set_":
+            td.set_("s", b"new")
+        else:
+            td.get("s").update_(NonTensorData(b"new", batch_size=[2]))
+        assert type(td.get("s")) is MetaData[bytes]
+        assert td.is_locked
+        assert td["s"] == b"new"
+        assert td.clone()["s"] == b"new"
+        assert td[0]["s"] == b"new"
+        assert td.consolidate()["s"] == b"new"
+        # The write marks the consolidated record stale, so pickle sees it
+        assert pickle.loads(pickle.dumps(td))["s"] == b"new"
+
+    @pytest.mark.parametrize("write", ["set_", "update_"])
+    def test_typed_metadata_write_tensorclass(self, write):
+        # #3968: the routes of the issue, through a tensorclass field
+        @tensorclass
+        class Sample:
+            x: torch.Tensor
+            s: Any = None
+
+        obj = Sample(
+            x=torch.zeros(4), s=MetaData[bytes](b"abcd", batch_size=[4]), batch_size=[4]
+        )
+        with pytest.raises(TypeError, match="Expected data of type bytes, got str"):
+            if write == "set_":
+                obj.set_("s", "wxyz")
+            else:
+                obj.update_({"s": "wxyz"})
+        assert obj.s == b"abcd"
+        assert obj.clone().s == b"abcd"
+        assert torch.stack([obj, obj]).s == b"abcd"
+
+    def test_typed_metadata_write_memmap(self, tmpdir):
+        # #3968: a rejected write leaves the value on disk as it was
+        td = TensorDict(s=MetaData[bytes](b"old", batch_size=[4]), batch_size=[4])
+        td.memmap_(tmpdir)
+        with pytest.raises(TypeError, match="Expected data of type bytes, got str"):
+            td.set_("s", "bad")
+        assert TensorDict.load_memmap(tmpdir, allow_pickle=True)["s"] == b"old"
+        td.set_("s", b"new")
+        assert TensorDict.load_memmap(tmpdir, allow_pickle=True)["s"] == b"new"
+
+    @pytest.mark.parametrize("right_type", [True, False])
+    def test_typed_metadata_write_memmap_stack(self, right_type, tmpdir):
+        # #3968: an index write into a memory-mapped stack of MetaData[T]
+        # writes a value of the type, and rejects another one
+        td = TensorDict(
+            s=torch.stack([MetaData[bytes](b"a"), MetaData[bytes](b"b")]),
+            batch_size=[2],
+        ).memmap_(tmpdir)
+        stack = td.get("s")
+        if right_type:
+            stack[0] = b"x"
+            expected = [b"x", b"b"]
+        else:
+            with pytest.raises(TypeError, match="Expected data of type bytes, got str"):
+                stack[0] = "bad"
+            expected = [b"a", b"b"]
+        assert type(stack[0]) is MetaData[bytes]
+        assert stack[0].data == expected[0]
+        assert td["s"] == expected
+        assert td.clone()["s"] == expected
+        assert TensorDict.load_memmap(tmpdir, allow_pickle=True)["s"] == expected
+
+    @staticmethod
+    def _nested_source(source, value):
+        # A NonTensorData whose data is itself a non-tensor wrapper
+        if source == "from_dict":
+            return NonTensorData.from_dict({"data": MetaData(value)})
+        return NonTensorData.from_tensordict(
+            TensorDict(), non_tensordict={"data": NonTensorData(value)}
+        )
+
+    @pytest.mark.parametrize("source", ["from_dict", "from_tensordict"])
+    @pytest.mark.parametrize("mode", ["plain", "locked", "memmap"])
+    @pytest.mark.parametrize(
+        "write",
+        [
+            lambda td, x: td.set_("s", x),
+            lambda td, x: td.update_({"s": x}),
+            lambda td, x: td.get("s").update_(x),
+            lambda td, x: td.get("s").copy_(x),
+        ],
+        ids=["set_", "update_", "entry-update_", "entry-copy_"],
+    )
+    def test_typed_metadata_write_nested_source(self, source, mode, write, tmpdir):
+        # #3968: a source whose data is a non-tensor wrapper of a value of the
+        # type is written as before
+        td = TensorDict(s=MetaData[bytes](b"old"))
+        if mode == "locked":
+            td.lock_()
+        elif mode == "memmap":
+            td.memmap_(tmpdir)
+        entry = td.get("s")
+        write(td, self._nested_source(source, b"y"))
+        # The value reads back as b"y". Whether the entry keeps the wrapper,
+        # as a locked or memory-mapped entry does, is not pinned here
+        stored = entry._non_tensordict["data"]
+        while isinstance(stored, NonTensorDataBase):
+            stored = stored.data
+        assert stored == b"y"
+        assert td.get("s") is entry
+        assert type(entry) is MetaData[bytes]
+        assert td.clone()["s"] == b"y"
+
+    @pytest.mark.parametrize("source", ["from_dict", "from_tensordict"])
+    @pytest.mark.parametrize("mode", ["plain", "locked", "memmap"])
+    def test_typed_metadata_write_nested_source_wrong_type(self, source, mode, tmpdir):
+        # #3968: a value of another type inside a wrapper is rejected
+        td = TensorDict(s=MetaData[bytes](b"old"))
+        if mode == "locked":
+            td.lock_()
+        elif mode == "memmap":
+            td.memmap_(tmpdir)
+        with pytest.raises(TypeError, match="Expected data of type bytes, got str"):
+            td.set_("s", self._nested_source(source, "bad"))
+        assert td.get("s")._non_tensordict["data"] == b"old"
+        assert td.clone()["s"] == b"old"
+
+    @pytest.mark.parametrize("shared", ["share_memory", "memmap"])
+    def test_typed_metadata_write_shared_converts(self, shared, tmpdir):
+        # #3968: a shared slot converts the value to its own type, as before:
+        # MetaData[float] given 2 holds 2.0
+        td = TensorDict(s=MetaData[float](1.0))
+        if shared == "share_memory":
+            td.share_memory_()
+        else:
+            td.memmap_(tmpdir, share_non_tensor=True)
+        td.get("s").copy_(NonTensorData(2))
+        assert td["s"] == 2.0
+        assert type(td["s"]) is float
+        assert td.clone()["s"] == 2.0
+        if shared == "memmap":
+            assert TensorDict.load_memmap(tmpdir)["s"] == 2.0
+
+    @pytest.mark.parametrize("write", ["set_", "update_"])
+    def test_typed_metadata_write_lazy_stack(self, write):
+        # #3968: no member of the stack takes the value
+        tds = [TensorDict(s=MetaData[bytes](b"old")) for _ in range(2)]
+        stack = lazy_stack(tds)
+        with pytest.raises(TypeError, match="Expected data of type bytes, got str"):
+            if write == "set_":
+                stack.set_("s", "bad")
+            else:
+                stack.update_({"s": "bad"})
+        assert [td["s"] for td in tds] == [b"old", b"old"]
+        assert stack["s"] == b"old"
+
+    @pytest.mark.parametrize("legacy", [False, True])
+    def test_typed_metadata_load_state_dict(self, legacy):
+        # #3968: loading a state dict checks the value as the constructor does
+        entry = MetaData[bytes](b"old")
+        if legacy:
+            bad = {"_tensordict": {}, "_non_tensordict": {"data": "bad"}}
+            good = {"_tensordict": {}, "_non_tensordict": {"data": b"new"}}
+        else:
+            bad = MetaData("bad").state_dict()
+            good = MetaData(b"new").state_dict()
+        with pytest.raises(TypeError, match="Expected data of type bytes, got str"):
+            entry.load_state_dict(bad)
+        assert entry.data == b"old"
+        entry.load_state_dict(good)
+        assert entry.data == b"new"
+
+    def test_typed_metadata_load_state_dict_shared(self):
+        # #3968: a shared entry is not checked, and raises as before
+        td = TensorDict(s=MetaData[float](1.0, batch_size=[2]), batch_size=[2])
+        td.share_memory_()
+        sd = TensorDict(s=MetaData("bad", batch_size=[2]), batch_size=[2]).state_dict()
+        with pytest.raises(RuntimeError, match="Failed to update 's'") as err:
+            td.load_state_dict(sd)
+        assert not isinstance(err.value, TypeError)
+
+    @pytest.mark.parametrize("holder", ["tensorclass", "stack", "lazy_stack"])
+    @pytest.mark.parametrize("keys_to_update", [None, ["s"]])
+    def test_typed_metadata_update_inplace_none(self, holder, keys_to_update):
+        # #3968: update(inplace=True) still clears a field set to None
+        @tensorclass
+        class Sample:
+            x: torch.Tensor
+            s: Any = None
+
+        def make():
+            return Sample(
+                x=torch.zeros(2),
+                s=MetaData[bytes](b"old", batch_size=[2]),
+                batch_size=[2],
+            )
+
+        obj = make()
+        if holder == "stack":
+            obj = torch.stack([obj, make()])
+        elif holder == "lazy_stack":
+            obj = lazy_stack([obj, make()])
+        obj.update({"s": None}, inplace=True, keys_to_update=keys_to_update)
+        assert obj.s is None
+        assert obj.clone().s is None
+        assert obj[0].s is None
+
+    @pytest.mark.parametrize(
+        "write",
+        [
+            lambda td: td.get("s").update_(NonTensorData(9, batch_size=[2])),
+            lambda td: td.get("s").copy_(NonTensorData(9, batch_size=[2])),
+            lambda td: td.get("s").update(
+                NonTensorData(9, batch_size=[2]), inplace=True
+            ),
+            lambda td: td.set_("s", NonTensorData(9, batch_size=[2])),
+            lambda td: td.update_(
+                TensorDict(s=NonTensorData(9, batch_size=[2]), batch_size=[2])
+            ),
+        ],
+        ids=["entry-update_", "entry-copy_", "entry-update", "set_", "update_"],
+    )
+    def test_typed_metadata_subclass_set(self, write):
+        # #3968: an in-place write into a subclass of MetaData[T] still goes
+        # through the subclass's set()
+        td = TensorDict(s=_ClampedMetaData(1, batch_size=[2]), batch_size=[2])
+        write(td)
+        assert td["s"] == 5
 
     def test_expand(self):
         d = MetaData(0, batch_size=(3,))
@@ -4880,12 +6489,13 @@ class TestUnbatchedTensor:
             n=TensorDict(v=UnbatchedTensor(torch.ones(7)), batch_size=[3, 2]),
             batch_size=[3, 2],
         )
-        with pytest.warns(FutureWarning, match="batch_size"):
-            out = td.to(torch.float64, batch_size=[3])
+        out = td.to(torch.float64, batch_size=[3])
         for key in ("u", ("n", "v")):
             assert isinstance(out.get(key), UnbatchedTensor)
             assert out.get(key).dtype == torch.float64
-            assert out.get(key).batch_size == (3,)
+        assert out.get("u").batch_size == (3,)
+        # Since 0.17, "n" keeps its batch size, which its leaf takes
+        assert out.get(("n", "v")).batch_size == out.get("n").batch_size
         out = td.to(torch.float64, batch_size=[3, 2])
         assert out.get("u").dtype == torch.float64
 
@@ -4893,6 +6503,144 @@ class TestUnbatchedTensor:
         out = td.reshape(6)
         assert out["u"].shape == (5,)
         assert out.get("u").batch_size == (6,)
+
+    def test_unbatched_to_batch_size_nested(self):
+        # #2374: to(dtype, batch_size=...) gives each UnbatchedTensor leaf the
+        # batch size of the tensordict that holds it, and keeps the nested
+        # batch sizes and lazy stacks
+        td = TensorDict(
+            a=torch.ones(3, 2),
+            u=UnbatchedTensor(torch.ones(5)),
+            n=TensorDict(v=UnbatchedTensor(torch.ones(7)), batch_size=[3, 2]),
+            s=LazyStackedTensorDict(
+                *[TensorDict(w=torch.ones(2), batch_size=[2]) for _ in range(3)]
+            ),
+            batch_size=[3, 2],
+        )
+        out = td.to(torch.float64, batch_size=[3])
+        assert out.batch_size == (3,)
+        for key in ("u", ("n", "v")):
+            assert isinstance(out.get(key), UnbatchedTensor)
+            assert out.get(key).dtype == torch.float64
+        assert out.get("u").batch_size == (3,)
+        assert out.get("n").batch_size == (3, 2)
+        assert out.get(("n", "v")).batch_size == (3, 2)
+        assert isinstance(out.get("s"), LazyStackedTensorDict)
+        assert out.get("s").batch_size == (3, 2)
+        assert out.get(("s", "w")).dtype == torch.float64
+        # the input is left as it is
+        assert td.get("u").batch_size == (3, 2)
+        assert td.get(("n", "v")).batch_size == (3, 2)
+        out = td.lock_().to("cpu", batch_size=[3])
+        assert out.get("u").batch_size == (3,)
+        assert out.get(("n", "v")).batch_size == (3, 2)
+
+    @pytest.mark.parametrize("fullgraph", [True, False])
+    def test_unbatched_to_batch_size_nested_compile(self, fullgraph):
+        # #2374: the constructor gives s the root's batch size [2] and leaves
+        # its UnbatchedTensor at (). to(dtype, batch_size=<current>) keeps the
+        # batch size of s and gives it to the leaf, compiled or not
+        def fn(td):
+            return td.to(torch.float64, batch_size=[2])
+
+        for f in (fn, torch.compile(fn, backend="eager", fullgraph=fullgraph)):
+            td = TensorDict(
+                u=UnbatchedTensor(torch.ones(5)),
+                s=TensorDict(v=UnbatchedTensor(torch.ones(7)), batch_size=[]),
+                batch_size=[2],
+            )
+            out = f(td)
+            assert out.get("u").batch_size == (2,)
+            assert out.get("s").batch_size == (2,)
+            assert isinstance(out.get(("s", "v")), UnbatchedTensor)
+            assert out.get(("s", "v")).dtype == torch.float64
+            assert out.get(("s", "v")).batch_size == (2,)
+
+    @pytest.mark.parametrize("to_arg", [torch.float64, "cpu"])
+    def test_unbatched_to_batch_size_nested_shadow(self, to_arg):
+        # #2374: to(..., batch_size=<current>) reads the batch size of a nested
+        # shadow tensorclass from its tensordict, not from its batch_size field
+        @tensorclass(shadow=True)
+        class WithIntField:
+            batch_size: int
+            a: torch.Tensor
+
+        @tensorclass(shadow=True)
+        class WithTensorField:
+            batch_size: torch.Tensor
+            u: torch.Tensor
+
+        def nested(cls, field, **fields):
+            fields["batch_size"] = torch.zeros(3)
+            tc = cls._from_tensordict(TensorDict(fields, batch_size=[3]))
+            with warnings.catch_warnings():
+                # storing tc writes [3] into its field: set the field after
+                warnings.simplefilter("ignore", UserWarning)
+                td = TensorDict(t=tc, batch_size=[3])
+            td.get("t").batch_size = field
+            return td
+
+        out = nested(WithIntField, 7, a=torch.zeros(3)).to(to_arg, batch_size=[3])
+        assert out.get("t")._tensordict.batch_size == (3,)
+        assert out.get("t").batch_size == 7
+
+        td = nested(WithTensorField, torch.ones(3), u=UnbatchedTensor(torch.ones(4)))
+        out = td.to(to_arg, batch_size=[3])
+        assert out.get("t")._tensordict.batch_size == (3,)
+        assert (out.get("t").batch_size == 1).all()
+        u = out.get("t")._tensordict.get("u")
+        assert isinstance(u, UnbatchedTensor)
+        assert u.batch_size == (3,)
+
+    @pytest.mark.parametrize("to_arg", [torch.float64, "cpu"])
+    def test_to_batch_size_extend_nested_shadow(self, to_arg):
+        # #2374: to(..., batch_size=...) with more dims neither reads nor
+        # writes the batch_size field of a nested shadow tensorclass
+        @tensorclass(shadow=True)
+        class WithIntField:
+            batch_size: int
+            a: torch.Tensor
+
+        @tensorclass(shadow=True)
+        class WithAnyField:
+            batch_size: Any
+            u: torch.Tensor
+
+        def nested(cls, field, **fields):
+            fields["batch_size"] = torch.zeros(3, 2)
+            tc = cls._from_tensordict(TensorDict(fields, batch_size=[3, 2]))
+            with warnings.catch_warnings():
+                # storing tc writes [3, 2] into its field: set the field after
+                warnings.simplefilter("ignore", UserWarning)
+                td = TensorDict(t=tc, batch_size=[3])
+            td.get("t").batch_size = field
+            return td
+
+        td = nested(WithIntField, 7, a=torch.zeros(3, 2))
+        out = td.to(to_arg, batch_size=[3, 2])
+        assert out.batch_size == (3, 2)
+        assert out.get("t")._tensordict.batch_size == (3, 2)
+        assert out.get("t").batch_size == 7
+
+        td = nested(WithAnyField, torch.Size([5]), u=UnbatchedTensor(torch.ones(4)))
+        out = td.to(to_arg, batch_size=[3, 2])
+        assert out.batch_size == (3, 2)
+        assert out.get("t")._tensordict.batch_size == (3, 2)
+        assert out.get("t").batch_size == torch.Size([5])
+
+        # a nested shadow tensorclass with fewer batch dims gets the new size
+        # on its inner tensordict, and its field stays
+        tc = WithIntField._from_tensordict(
+            TensorDict({"a": torch.zeros(3, 2), "batch_size": torch.zeros(3)}, [3])
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            td = TensorDict(t=tc, b=torch.zeros(3, 2), batch_size=[3])
+        td.get("t").batch_size = 7
+        out = td.to(to_arg, batch_size=[3, 2])
+        assert out.batch_size == (3, 2)
+        assert out.get("t")._tensordict.batch_size == (3, 2)
+        assert out.get("t").batch_size == 7
 
     def test_unbatched_apply_batch_size(self):
         # https://github.com/pytorch/tensordict/issues/2499

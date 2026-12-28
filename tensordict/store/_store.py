@@ -16,7 +16,6 @@ from typing import Any, Callable, Literal, Sequence, Type, TYPE_CHECKING
 
 import torch
 from tensordict._base.unsupported import _StoreUnsupported
-from tensordict._deprecation import deprecated
 from tensordict._indexing import _as_tuple, _getitem_batch_size, convert_ellipsis_to_idx
 from tensordict._td import (
     _TensorDictKeysView,
@@ -29,6 +28,7 @@ from tensordict.base import (
     _is_leaf_nontensor,
     _is_tensor_collection,
     _normalize_from_dict_args,
+    _refuse_packed,
     _register_tensor_class,
     BEST_ATTEMPT_INPLACE,
     is_tensor_collection,
@@ -38,7 +38,6 @@ from tensordict.utils import (
     _as_context_manager,
     _is_tensorclass,
     _LOCK_ERROR,
-    _warn_nested_key_in_flat_keys,
     is_non_tensor,
     KEY_SEPARATOR,
     NestedKey,
@@ -85,9 +84,9 @@ from tensordict.store._utils import (  # noqa: F401
     _non_tensor_write_positions,
     _normalize_index,
     _prepare_indexed_value,
+    _raise_missing_key,
     _str_to_dtype,
     _tensor_to_bytes,
-    _warn_missing_key,
 )
 
 
@@ -241,6 +240,9 @@ class _StoreTDKeysView(_TensorDictKeysView):
 
     def __contains__(self, key):
         key = unravel_key(key)
+        if not self.include_nested and not isinstance(key, str):
+            # keys(include_nested=False) has no nested key, as in TensorDict
+            return False
         td = self.tensordict
         prefix = td._prefix
         if isinstance(key, str):
@@ -258,8 +260,6 @@ class _StoreTDKeysView(_TensorDictKeysView):
         found = full_key in all_keys or any(
             k.startswith(prefix_check) for k in all_keys
         )
-        if found and not isinstance(key, str) and not self.include_nested:
-            _warn_nested_key_in_flat_keys(key, td)
         return found
 
     def __len__(self):
@@ -1414,6 +1414,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         non_blocking: bool = False,
     ):
         inplace = self._convert_inplace(inplace, key)
+        _refuse_packed(value, "A TensorDictStore")
         if not validated:
             value = self._validate_value(value, check_shape=True, key=key)
         if self.is_locked and not ignore_lock:
@@ -1579,10 +1580,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         self._nested_tensordicts.pop(key[0], None)
 
         if not found and not nested_to_delete:
-            # stacklevel 4: skip del_ and its _lock_blocked wrapper
-            _warn_missing_key(
-                self, "del_", key[0] if len(key) == 1 else key, stacklevel=4
-            )
+            _raise_missing_key(self, "del_", key[0] if len(key) == 1 else key)
 
     def _popped_value(self, value):
         # Override: a nested entry is a view that reads from the store, and
@@ -1636,8 +1634,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
                 self._meta_cache.pop(src, None)
                 self._meta_cache.pop(dst, None)
         if plan is None:
-            # stacklevel 3: skip rename_key_
-            _warn_missing_key(self, "rename_key_", old_key, stacklevel=3)
+            _raise_missing_key(self, "rename_key_", old_key)
 
     def entry_class(self, key: NestedKey) -> type:
         if isinstance(key, str):
@@ -1737,19 +1734,6 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
             device=self.device,
             names=self._maybe_names(),
         )
-
-    # Override: deprecated alias of to_tensordict(), removed in 0.17.
-    @deprecated(
-        "TensorDictStore.to_local()", removal="0.17", replacement="to_tensordict()"
-    )
-    def to_local(self) -> TensorDict:
-        """Returns a :class:`~tensordict.TensorDict` with a copy of the data of the store.
-
-        .. deprecated:: 0.15
-            This method will be removed in TensorDict 0.17. Use
-            :meth:`to_tensordict` instead.
-        """
-        return self.to_tensordict()
 
     # ---- Construction ----
 
@@ -1922,6 +1906,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
             >>> remote.clear_redis()  # doctest: +SKIP
             >>> remote.close()  # doctest: +SKIP
         """
+        _refuse_packed(td, "A TensorDictStore")
         if device is None:
             device = td.device
 

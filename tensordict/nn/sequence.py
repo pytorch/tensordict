@@ -12,7 +12,7 @@ from typing import Any, Callable, Iterable, List, overload, TYPE_CHECKING
 
 from tensordict._nestedkey import NestedKey
 from tensordict._td import TensorDict
-from tensordict.base import _update_keeping_whole_entries
+from tensordict.base import _copy_for_update
 from tensordict.nn.common import (
     dispatch,
     TensorDictModule,
@@ -89,11 +89,9 @@ class TensorDictSequential(TensorDictModule):
             of the input, so the input does not change. See the last example.
             Defaults to ``None``.
 
-            Where the output lacks the sub-tensordict of a nested out key, the
-            sequence writes that whole sub-tensordict, entries that are not
-            out keys included, and warns if it holds any. Starting with
-            TensorDict 0.17, the default will change to writing only the
-            ``out_keys``.
+            The sequence writes only its ``out_keys``: since TensorDict 0.17,
+            a nested out key does not bring the other entries of its
+            sub-tensordict into the output.
 
     Examples:
         >>> import torch
@@ -349,11 +347,8 @@ class TensorDictSequential(TensorDictModule):
         The sequence changes in place, and :meth:`reset_out_keys` undoes the
         change. The modules still compute all their outputs; the call then
         writes only the selected ones, and the entries of the input, into the
-        output.
-        Where the output lacks the sub-tensordict of a selected nested key, the
-        call writes that whole sub-tensordict, and warns if it holds other
-        entries. Starting with TensorDict 0.17, the default will change to
-        writing only the selected keys.
+        output. Since TensorDict 0.17, a selected nested key does not bring the
+        other entries of its sub-tensordict into the output.
 
         Args:
             *selected_out_keys (NestedKey): the keys to keep. Each one must be
@@ -550,10 +545,27 @@ class TensorDictSequential(TensorDictModule):
                             if key in out.keys(include_nested=True)
                         ]
                         if out_keys:
-                            _update_keeping_whole_entries(
-                                sub_td, out, keys_to_update=out_keys
-                            )
+                            sub_td.update(out, keys_to_update=out_keys)
         return tensordict
+
+    def _copy_of_input(self, tensordict: TensorDictBase) -> TensorDictBase:
+        """``tensordict.copy()``, into which the modules write their outputs without writing into a file or store of ``tensordict``.
+
+        The copy of a file or a store, or of a lazy stack of them, shares their
+        storage, so every group and the paths of the ``out_keys`` get new
+        containers there, as in :meth:`~.replace` (#4244).
+        """
+        if tensordict._copy_shares_storage or (
+            type(tensordict) is LazyStackedTensorDict
+            and any(td._copy_shares_storage for td in tensordict.tensordicts)
+        ):
+            # A nested sequence may write keys that are not in out_keys: every
+            # group, empty ones too, gets a new container ({} reaches a group).
+            keys = [*self._complete_out_keys, *tensordict.keys(True)]
+            copy = _copy_for_update(tensordict, dict.fromkeys(keys, {}))
+            if copy is not None:
+                return copy
+        return tensordict.copy()
 
     def _module_iter(self):
         if isinstance(self.module, nn.ModuleDict):
@@ -604,7 +616,16 @@ class TensorDictSequential(TensorDictModule):
             or self.inplace == "empty"
         ):
             # With inplace=False or "empty", the modules must not write into the input.
-            tensordict_exec = tensordict.copy()
+            # With inplace=True, or None without tensordict_out, the outputs go
+            # into the input, and the copy of a file shares it, as before.
+            if (
+                self.inplace is True
+                or (self.inplace is None and tensordict_out is None)
+                or is_compiling()
+            ):
+                tensordict_exec = tensordict.copy()
+            else:
+                tensordict_exec = self._copy_of_input(tensordict)
         else:
             tensordict_exec = tensordict
         if tensordict_out is None:
@@ -634,9 +655,7 @@ class TensorDictSequential(TensorDictModule):
             )
         if tensordict_out is not None:
             result = tensordict_out
-            _update_keeping_whole_entries(
-                result, tensordict_exec, keys_to_update=self.out_keys
-            )
+            result.update(tensordict_exec, keys_to_update=self.out_keys)
         else:
             result = tensordict_exec
             if self._select_before_return:
@@ -651,9 +670,7 @@ class TensorDictSequential(TensorDictModule):
                     ]
                 else:
                     keys = list(set(self.out_keys).union(tensordict.keys(True, True)))
-                return _update_keeping_whole_entries(
-                    tensordict, result, keys_to_update=keys
-                )
+                return tensordict.update(result, keys_to_update=keys)
         return result
 
     def __len__(self) -> int:

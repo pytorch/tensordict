@@ -207,12 +207,8 @@ Class options
   different from ``TensorClass["frozen"]``, where attribute assignment raises
   ``dataclasses.FrozenInstanceError``.
 
-``"autocast"``, ``"nocast"``, ``"tensor_only"``
-  Deprecated in 0.15, to be removed in TensorDict 0.17. The class accepts them
-  with the syntax of ``TensorClass``, and subclasses inherit them. They have no
-  effect: a ``TypedTensorDict`` stores values as a ``TensorDict`` does. For
-  example, ``x=1`` is stored as a tensor even with ``"nocast"``. Each of them
-  emits a ``DeprecationWarning``. If you need them, use ``TensorClass``.
+``"autocast"``, ``"nocast"``, and ``"tensor_only"`` are options of
+``TensorClass`` only.
 
 A subclass of a ``"frozen"`` class is also frozen.
 
@@ -290,13 +286,11 @@ The declared fields describe a valid instance. They do not change what the
 
 Only the keyword constructor rejects keys that the class does not declare.
 ``from_dict``, the positional form ``PredictorState({...}, batch_size=...)``,
-``from_tensordict``, ``set``, and ``__setitem__`` keep them. ``from_dict`` and
-the positional form warn with a ``FutureWarning`` when a required field is
-missing, and return an instance without it. Starting with TensorDict 0.17, the
-default will change to raising the ``TypeError`` that the keyword constructor
-raises. ``from_dict(..., check=False)`` builds the instance without the
-warning. ``from_dict_instance`` checks no fields, because tensordict calls it
-with the entries that a nested write such as
+``from_tensordict``, ``set``, and ``__setitem__`` keep them. All constructors
+raise a ``TypeError`` when a required field is missing (since TensorDict 0.17
+for ``from_dict`` and the positional form). ``from_dict(..., check=False)``
+builds the instance without it. ``from_dict_instance`` checks no fields,
+because tensordict calls it with the entries that a nested write such as
 ``outer[0:2] = {"inner": {"eta": value}}`` changes.
 
 Type checking

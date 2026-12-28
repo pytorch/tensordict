@@ -14,13 +14,11 @@ import json
 import math
 import struct
 import uuid
-import warnings
 from numbers import Number
 from typing import Any, Callable, Sequence, Type
 
 import torch
 from tensordict._base.unsupported import _StoreUnsupported
-from tensordict._deprecation import deprecated, deprecation_message, warn_deprecated
 from tensordict._indexing import _as_tuple, _getitem_batch_size, convert_ellipsis_to_idx
 from tensordict._td import (
     _TensorDictKeysView,
@@ -34,8 +32,9 @@ from tensordict.base import (
     _is_leaf_nontensor,
     _is_tensor_collection,
     _KeyThroughLeafError,
+    _narrow_update_keys,
+    _refuse_packed,
     _register_tensor_class,
-    _warn_update_keys_narrowed,
     BEST_ATTEMPT_INPLACE,
     is_tensor_collection,
     TensorDictBase,
@@ -67,14 +66,13 @@ from tensordict.store._utils import (
     _LUA_SETRANGES,
     _normalize_index,
     _prepare_indexed_value,
+    _raise_missing_key,
     _str_to_dtype,
     _tensor_to_bytes,
-    _warn_missing_key,
 )
 from tensordict.utils import (
     _as_context_manager,
     _LOCK_ERROR,
-    _warn_nested_key_in_flat_keys,
     _zip_strict,
     is_non_tensor,
     KEY_SEPARATOR,
@@ -252,22 +250,6 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
                 shape = json.loads(meta["shapes"])[self._element_idx]
             _check_shape_fits(key_path, shape, new_size)
 
-    # Override: the device can be set, but leaf reads ignore it (a
-    # FutureWarning until 0.17, where it raises as on TensorDict).
-    @TensorDictBase.device.setter
-    def device(self, value):
-        warnings.warn(
-            "Setting the device of LazyStackedTensorDictStore[i] is applied only "
-            "in part: the leaves that it reads stay on the device of the store, "
-            "while its nested tensordicts, to_tensordict() and contiguous() use "
-            "the new device. Starting with TensorDict 0.17, the default will "
-            "change to raising a RuntimeError, as TensorDict does. Call "
-            ".to(device) instead.",
-            FutureWarning,
-            stacklevel=2,
-        )
-        self._device = torch.device(value) if value is not None else None
-
     # ---- reads ----
 
     def _get_str(self, key, default=NO_DEFAULT, **kwargs):
@@ -339,6 +321,7 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
         ignore_lock: bool = False,
         non_blocking: bool = False,
     ):
+        _refuse_packed(value, "A TensorDictStore")
         if not validated:
             value = self._validate_value(value, check_shape=True, key=key)
         # the view of a locked store writes the keys the store has, also
@@ -393,6 +376,7 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
                 non_blocking=non_blocking,
             )
         key_path = _KEY_SEP.join(key)
+        _refuse_packed(value, "A TensorDictStore")
         if not validated:
             value = self._validate_value(value, check_shape=True, key=key)
         if (
@@ -538,15 +522,6 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
             d[parts[-1]] = tensor
         return TensorDict(source, batch_size=self._batch_size, device=self._device)
 
-    # Override: deprecated alias of to_tensordict(), removed in 0.17.
-    @deprecated(
-        "LazyStackedTensorDictStore[i].to_local()",
-        removal="0.17",
-        replacement="to_tensordict()",
-    )
-    def to_local(self) -> TensorDict:
-        return self.to_tensordict()
-
     # Override: a TensorDict skeleton, built from the stored keys without reading data.
     _empty = _empty_from_key_registry
 
@@ -580,8 +555,8 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
     def _chunk(self, chunks, dim):
         return self.to_tensordict()._chunk(chunks, dim)
 
-    # Override: works on an in-memory copy, also with inplace=True, which
-    # raises in 0.17 as on the parent store.
+    # Override: works on an in-memory copy. inplace=True raises, as on the
+    # parent store.
     @_as_context_manager()
     def flatten_keys(self, separator=KEY_SEPARATOR, inplace=False, is_leaf=None):
         """Returns a local copy of the element whose nested keys are joined by ``separator``.
@@ -591,10 +566,8 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
         Args:
             separator (str, optional): the string that joins the parts of a
                 nested key. Defaults to ``"."``.
-            inplace (bool, optional): ignored; a new tensordict is always returned.
-                ``True`` is deprecated and will be removed in TensorDict 0.17:
-                it will then raise a ``ValueError``, as it already does on the
-                parent store. Defaults to ``False``.
+            inplace (bool, optional): must be ``False``; ``True`` raises a
+                ``ValueError``. Defaults to ``False``.
             is_leaf (Callable, optional): see
                 :meth:`~tensordict.TensorDictBase.flatten_keys`. Defaults to
                 ``None``.
@@ -602,11 +575,8 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
         See :meth:`~tensordict.TensorDictBase.flatten_keys`.
         """
         if inplace:
-            warn_deprecated(
-                "LazyStackedTensorDictStore[i].flatten_keys(inplace=True)",
-                removal="0.17",
-                replacement="flatten_keys()",
-                stacklevel=3,
+            raise ValueError(
+                f"Cannot call flatten_keys in_place with a {type(self).__name__}."
             )
         return self.to_tensordict().flatten_keys(separator=separator, is_leaf=is_leaf)
 
@@ -614,11 +584,8 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
     @_as_context_manager()
     def unflatten_keys(self, separator=KEY_SEPARATOR, inplace=False):
         if inplace:
-            warn_deprecated(
-                "LazyStackedTensorDictStore[i].unflatten_keys(inplace=True)",
-                removal="0.17",
-                replacement="unflatten_keys()",
-                stacklevel=3,
+            raise ValueError(
+                f"Cannot call unflatten_keys in_place with a {type(self).__name__}."
             )
         return self.to_tensordict().unflatten_keys(separator=separator)
 
@@ -645,6 +612,9 @@ class _LazyStackedStoreKeysView(_TensorDictKeysView):
 
     def __contains__(self, key):
         key = unravel_key(key)
+        if not self.include_nested and not isinstance(key, str):
+            # keys(include_nested=False) has no nested key, as in TensorDict
+            return False
         td = self.tensordict
         if isinstance(key, str):
             full_key = key
@@ -655,8 +625,6 @@ class _LazyStackedStoreKeysView(_TensorDictKeysView):
         found = full_key in all_keys or any(
             k.startswith(prefix_check) for k in all_keys
         )
-        if found and not isinstance(key, str) and not self.include_nested:
-            _warn_nested_key_in_flat_keys(key, td)
         return found
 
     def __len__(self):
@@ -1788,6 +1756,7 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
         ignore_lock: bool = False,
         non_blocking: bool = False,
     ):
+        _refuse_packed(value, "A TensorDictStore")
         if not validated:
             value = self._validate_value(value, check_shape=True, key=key)
         if (
@@ -1861,6 +1830,7 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
                 non_blocking=non_blocking,
             )
         key_path = _KEY_SEP.join(key)
+        _refuse_packed(value, "A TensorDictStore")
         if not validated:
             value = self._validate_value(value, check_shape=True, key=key)
         if (
@@ -1989,10 +1959,7 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
                 found = True
                 self._run_sync(self._adel_key(k))
         if not found:
-            # stacklevel 4: skip del_ and its _lock_blocked wrapper
-            _warn_missing_key(
-                self, "del_", key[0] if len(key) == 1 else key, stacklevel=4
-            )
+            _raise_missing_key(self, "del_", key[0] if len(key) == 1 else key)
 
     # Override: renames the keys on the server, without reading the data.
     def _rename_key(self, old_key: NestedKey, new_key: NestedKey) -> None:
@@ -2055,8 +2022,7 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
                 self._meta_cache.pop(src_kp, None)
                 self._meta_cache.pop(dst_kp, None)
         if plan is None:
-            # stacklevel 3: skip rename_key_
-            _warn_missing_key(self, "rename_key_", old_key, stacklevel=3)
+            _raise_missing_key(self, "rename_key_", old_key)
 
     def entry_class(self, key: NestedKey) -> type:
         if isinstance(key, str):
@@ -2077,23 +2043,6 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
     # Override: the stack holds no sub-tensordicts to lock.
     def _lock_sub_tensordicts(self):
         return []
-
-    # ---- Materialization ----
-
-    # Override: deprecated alias of to_tensordict(), removed in 0.17.
-    @deprecated(
-        "LazyStackedTensorDictStore.to_local()",
-        removal="0.17",
-        replacement="to_tensordict()",
-    )
-    def to_local(self) -> TensorDict:
-        """Returns a local copy of the data of the store.
-
-        .. deprecated:: 0.15
-            This method will be removed in TensorDict 0.17. Use
-            :meth:`to_tensordict` instead.
-        """
-        return self.to_tensordict()
 
     # ---- Construction ----
 
@@ -2405,7 +2354,6 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
         keys_to_update: list[NestedKey] | None,
         is_leaf: Callable[[Type], bool],
         update_batch_size: bool,
-        ignore_lock: bool,
     ) -> Self:
         # TensorDictBase._update_entries reads each sub-tensordict of self
         # that the input writes into, and a sub-tensordict with a leaf whose
@@ -2421,10 +2369,9 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
                 keys_to_update=keys_to_update,
                 is_leaf=is_leaf,
                 update_batch_size=update_batch_size,
-                ignore_lock=ignore_lock,
             )
         except _HeterogeneousKeyError:
-            if is_leaf is not _is_leaf_nontensor or update_batch_size or ignore_lock:
+            if is_leaf is not _is_leaf_nontensor or update_batch_size:
                 raise
         if keys_to_update is not None:
             keys_to_update = [_unravel_key_to_tuple(key) for key in keys_to_update]
@@ -2481,8 +2428,8 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
             except _HeterogeneousKeyError:
                 pass
         elif keys_to_update is not None and len(keys_to_update) > 1:
-            # the base warns on the route above
-            _warn_update_keys_narrowed("update_", input_dict_or_td, keys_to_update)
+            # the base narrows them on the route above
+            keys_to_update = _narrow_update_keys(input_dict_or_td, keys_to_update)
         all_keys = self._get_all_keys()
         missing = None
         written = False
@@ -2518,32 +2465,18 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
     # Override: a TensorDict skeleton, built from the stored keys without reading data.
     _empty = _empty_from_key_registry
 
-    # Override: until 0.17, a mask that is not batch-shaped broadcasts from
-    # the right, as before 0.15.
+    # Override: a mask with the shape of every leaf fills each leaf, nested
+    # ones too. The base method aligns the mask with the batch dims of each
+    # nested tensordict, which raises for such a mask.
     def _masked_fill_(self, mask, value):
         if mask.shape == self.batch_size or not mask.ndim:
             return super()._masked_fill_(mask, value)
-        # an entry with as many dims as the mask is filled the same way when the
-        # mask is aligned with its leading dims; the warning comes before any
-        # write
         entries = [
             (key, self.get(key))
             for key in self.keys(include_nested=True, leaves_only=True)
         ]
         if any(tensor.ndim != mask.ndim for _, tensor in entries):
-            warnings.warn(
-                deprecation_message(
-                    f"Calling {type(self).__name__}.masked_fill_ with a mask of "
-                    "shape other than the batch size broadcasts the mask from the right "
-                    "against each entry. This",
-                    removal="0.17",
-                )
-                + " From then on, the mask is aligned with the leading batch dims, "
-                "as in TensorDict.masked_fill_. Expand the mask to the shape of "
-                "the entries to keep today's result.",
-                FutureWarning,
-                stacklevel=3,
-            )
+            return super()._masked_fill_(mask, value)
         for key, tensor in entries:
             self.set_(key, tensor.masked_fill(mask, value))
         return self

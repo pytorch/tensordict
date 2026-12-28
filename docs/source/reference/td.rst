@@ -28,6 +28,11 @@ Its subclasses keep their entries in different places:
   See :ref:`stacking`.
 - :class:`PersistentTensorDict` reads and writes its entries in an HDF5 or
   zarr file. See :ref:`storage`.
+- :class:`Packed` is an entry of a tensordict or tensorclass with a different
+  number of rows for each element of the batch, such as the atoms of
+  crystals or the tokens of texts, stored without padding. It is
+  experimental: its API can change in a minor release without a deprecation
+  cycle.
 - :class:`TensorDictParams` is a tensordict and a :class:`torch.nn.Module`.
   If a module holds one, the parameters and buffers of the module include
   its tensors.
@@ -53,6 +58,7 @@ form with typed fields and methods, and non-tensor data
     TensorDict
     LazyStackedTensorDict
     PersistentTensorDict
+    Packed
     TensorDictParams
 
 .. autosummary::
@@ -761,8 +767,6 @@ Their pages name the replacement and the release that removes them.
     :toctree: generated/
     :template: method.rst
 
-    TensorDictBase.load_
-    TensorDictBase.pin_memory_
     TensorDictBase.qint8
     TensorDictBase.qint32
     TensorDictBase.quint8
@@ -807,13 +811,12 @@ tensordict from its printed form. See :ref:`printing`.
 
 .. _api-functions-settings:
 
-Global settings
-~~~~~~~~~~~~~~~
+Settings with one value left
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-These functions read or change a behavior of tensordict, for the whole
-process or inside a ``with`` block. ``set_list_to_stack(False)`` and
-``set_capture_non_tensor_stack(True)`` are deprecated, and their pages say
-what to use instead.
+TensorDict 0.17 removed the other value of each of these settings. The setters
+accept the value that is left, and do nothing, so that code written for older
+versions still runs. Their pages say what replaces the removed value.
 
 .. autosummary::
     :toctree: generated/
@@ -823,21 +826,6 @@ what to use instead.
     set_list_to_stack
     capture_non_tensor_stack
     set_capture_non_tensor_stack
-
-.. _api-functions-deprecated:
-
-Deprecated functions
-~~~~~~~~~~~~~~~~~~~~
-
-These functions still work. Their pages name the replacement and the
-release that removes them.
-
-.. autosummary::
-    :toctree: generated/
-    :template: function.rst
-
-    get_defaults_to_none
-    set_get_defaults_to_none
     lazy_legacy
     set_lazy_legacy
 

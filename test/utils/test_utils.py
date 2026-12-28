@@ -6,32 +6,36 @@
 import argparse
 import ast
 import collections
+import contextvars
 import functools
 import gc
 import importlib
 import inspect
 import itertools
+import json
 import os
 import pkgutil
 import queue
 import random
 import re
+import signal
 import subprocess
 import sys
-import time
+import sysconfig
+import threading
 import types
 import warnings
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 import pytest
-import pyvers
 import tensordict
 import tensordict._td
 import tensordict.tensordict
 import torch
-from _utils_internal import get_available_devices
+from _utils_internal import get_available_devices, LockContention
 from tensordict import (
     _deprecation,
     assert_close,
@@ -39,6 +43,7 @@ from tensordict import (
     lazy_stack,
     NonTensorData,
     set_printoptions,
+    TensorClass,
     tensorclass,
     TensorDict,
     UnbatchedTensor,
@@ -50,6 +55,7 @@ from tensordict._indexing import _slice_length, convert_ellipsis_to_idx
 from tensordict._tensorcollection import TensorCollection
 from tensordict.utils import (
     _cache_while_locked,
+    _can_defer_dynamo,
     _check_recursive_properties,
     _get_shared_executor,
     _getitem_batch_size,
@@ -57,12 +63,196 @@ from tensordict.utils import (
     _pin_mem,
     _TensorDictPropertyError,
     _unravel_key_to_tuple,
-    _unravel_keys,
     expand_as_right,
     isin,
     parse_tensor_dict_string,
     remove_duplicates,
+    timeit,
 )
+
+
+def test_timeit_preserves_both_updates(monkeypatch):
+    race = LockContention(monkeypatch, timeit, "_lock")
+
+    class Count(int):
+        def __add__(self, other):
+            race.pause()
+            return super().__add__(other)
+
+    monkeypatch.setattr(timeit, "_REG", {"step": [0.0, 0.0, Count(0)]})
+
+    def step():
+        with timeit("step"):
+            pass
+
+    race.run(step, step)
+    assert timeit._REG["step"][2] == 2
+
+
+def test_concurrent_timeit(monkeypatch):
+    monkeypatch.setattr(timeit, "_REG", {})
+    clock = threading.local()
+    monkeypatch.setattr(
+        tensordict.utils,
+        "time",
+        types.SimpleNamespace(time=lambda: clock.now, perf_counter=lambda: clock.now),
+    )
+    start = threading.Barrier(8, timeout=10)
+
+    @timeit("step")
+    def step(nested=False):
+        if nested:
+            start.wait()
+            clock.now += 1
+            step()
+        clock.now += 1
+
+    def run(offset):
+        clock.now = offset * 10000
+        step(nested=True)
+        for _ in range(1000):
+            step()
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(run, range(8)))
+    assert timeit._REG["step"] == [1004 / 1002, 8 * 1004, 8 * 1002]
+    timeit.erase()
+    assert timeit._REG["step"] == [0, 0, 0]
+
+
+def test_timeit_interleaved_generators(monkeypatch):
+    # Timers held across a yield exit in another order than they entered:
+    # each must record its own duration.
+    monkeypatch.setattr(timeit, "_REG", {})
+    clock = types.SimpleNamespace(now=0.0)
+    monkeypatch.setattr(
+        tensordict.utils,
+        "time",
+        types.SimpleNamespace(time=lambda: clock.now, perf_counter=lambda: clock.now),
+    )
+
+    def gen(name):
+        with timeit(name):
+            yield
+
+    x, y = gen("x"), gen("y")
+    next(x)
+    clock.now = 1.0
+    next(y)
+    clock.now = 3.0
+    next(x, None)
+    clock.now = 7.0
+    next(y, None)
+    assert timeit._REG == {"x": [3.0, 3.0, 1], "y": [6.0, 6.0, 1]}
+
+
+def test_timeit_subclass_decorator_keeps_its_instance(monkeypatch):
+    # A subclass used as a decorator times each call with the instance it was
+    # given: its __init__ may take other arguments, and its instance may hold
+    # state.
+    monkeypatch.setattr(timeit, "_REG", {})
+    seen = []
+
+    class Scaled(timeit):
+        def __init__(self, name, scale):
+            super().__init__(name)
+            self.scale = scale
+
+        def __exit__(self, *exc):
+            seen.append(self.scale)
+            return super().__exit__(*exc)
+
+    @Scaled("scaled", 2.0)
+    def f(x):
+        return x + 1
+
+    assert [f(1), f(2)] == [2, 3]
+    assert seen == [2.0, 2.0]
+    assert timeit._REG["scaled"][2] == 2
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="forks a process that runs other threads"
+)
+def test_timeit_lock_reset_after_fork(monkeypatch):
+    # After a fork while another thread holds the timeit lock, the child's
+    # next timeit exit, print or erase must not wait for that thread, which
+    # does not exist in the child.
+    monkeypatch.setattr(timeit, "_REG", {})
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with timeit._lock:
+            held.set()
+            release.wait(30)
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    try:
+        assert held.wait(30)
+        with warnings.catch_warnings():
+            # Python 3.12+ warns that fork() in a process with threads may
+            # deadlock in the child: the case this test checks
+            warnings.simplefilter("ignore", DeprecationWarning)
+            pid = os.fork()
+        if pid == 0:
+            code = 1
+            try:
+                # the child is killed, instead of hanging, if it waits
+                signal.alarm(10)
+                with timeit("child"):
+                    pass
+                timeit.print()
+                timeit.erase()
+                code = 0
+            finally:
+                os._exit(code)
+    finally:
+        release.set()
+        thread.join()
+    _, status = os.waitpid(pid, 0)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="forks a process to catch a hang")
+def test_timeit_reentry_from_signal_handler(monkeypatch):
+    # A signal handler that uses timeit can run in the thread that holds the
+    # timeit lock, here while timeit records the outer block: it must not
+    # wait for itself.
+    class HookedReg(dict):
+        hook = None
+
+        def setdefault(self, *args):
+            hook, HookedReg.hook = HookedReg.hook, None
+            if hook is not None:
+                hook()
+            return super().setdefault(*args)
+
+    monkeypatch.setattr(timeit, "_REG", HookedReg())
+    with warnings.catch_warnings():
+        # Python 3.12+ warns about fork() in a process with threads
+        warnings.simplefilter("ignore", DeprecationWarning)
+        pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            # the child is killed, instead of hanging, if it waits
+            signal.alarm(10)
+
+            def handler(signum, frame):
+                with timeit("handler"):
+                    pass
+
+            signal.signal(signal.SIGUSR1, handler)
+            HookedReg.hook = lambda: signal.raise_signal(signal.SIGUSR1)
+            with timeit("outer"):
+                pass
+            if timeit._REG["outer"][2] == 1 and timeit._REG["handler"][2] == 1:
+                code = 0
+        finally:
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
 
 
 @pytest.mark.parametrize("tensor", [torch.rand(2, 3, 4, 5), torch.rand(2, 3, 4, 5, 6)])
@@ -598,11 +788,6 @@ def test_unravel_key_invalid(key):
         unravel_key(key)
 
 
-def test_unravel_keys():
-    assert _unravel_keys(("a",)) == "a"
-    assert _unravel_keys("a", ("b", ("c",)), ("d",)) == ("a", ("b", "c"), "d")
-
-
 @pytest.mark.parametrize("key,expected", _VALID_KEYS)
 def test_unravel_key_to_tuple(key, expected):
     expected = (expected,) if isinstance(expected, str) else expected
@@ -797,117 +982,45 @@ def test_key_separator_is_the_flatten_keys_default():
             assert parameters["separator"].default == KEY_SEPARATOR, (cls, name)
 
 
-def test_C_module_is_deprecated():
-    sys.modules.pop("tensordict._C", None)
-    with pytest.warns(DeprecationWarning, match="tensordict._C is deprecated") as w:
-        import tensordict._C as _C
-    # The message names only public replacements.
-    (message,) = [str(r.message) for r in w if "tensordict._C" in str(r.message)]
-    assert "Use tensordict.unravel_key (also for unravel_keys)," in message
-    assert "tensordict.unravel_key_list and" in message
-    assert "tensordict.unravel_key_to_tuple (for _unravel_key_to_tuple)" in message
-    assert "from tensordict.utils" not in message
-    assert _C.unravel_key is unravel_key
-    assert _C.unravel_key_list is unravel_key_list
-    assert _C._unravel_key_to_tuple is _unravel_key_to_tuple
-    # the C++ binding took a single key
-    assert _C.unravel_keys(("a", ("b",))) == ("a", "b")
+# The names of tensordict.utils that TensorDict 0.17 removed.
+_REMOVED_UTILS_NAMES = [
+    "BufferLegacy",
+    "KeyDependentDefaultDict",
+    "NESTED_TENSOR_ERR",
+    "NUMPY_TO_TORCH_DTYPE_DICT",
+    "TORCH_TO_NUMPY_DTYPE_DICT",
+    "cache",
+    "convert_ellipsis_to_idx",
+    "erase_cache",
+    "get_json_backend",
+    "implement_for",
+    "infer_size_impl",
+    "int_generator",
+    "is_namedtuple",
+    "is_namedtuple_class",
+    "is_nested_key",
+    "is_seq_of_nested_key",
+    "json_dumps",
+    "lock_blocked",
+    "prod",
+    "set_json_backend",
+    "strtobool",
+    "unravel_keys",
+]
 
 
-_NESTED_KEY_REPLACEMENT = (
-    "isinstance(key, tensordict.NestedKey) (which rejects lists and accepts "
-    "nested tuples)"
-)
-_SEQ_OF_NESTED_KEY_REPLACEMENT = (
-    "isinstance(key, tensordict.NestedKey) on each key (which rejects lists "
-    "and accepts nested tuples)"
-)
-# The deprecated names of tensordict.utils, with the private object that each
-# one returns and what to use instead.
-_DEPRECATED_UTILS_NAMES = {
-    "BufferLegacy": ("_BufferLegacy", None),
-    "KeyDependentDefaultDict": ("_KeyDependentDefaultDict", None),
-    "NESTED_TENSOR_ERR": ("_NESTED_TENSOR_ERR", None),
-    "NUMPY_TO_TORCH_DTYPE_DICT": ("_NUMPY_TO_TORCH_DTYPE_DICT", None),
-    "TORCH_TO_NUMPY_DTYPE_DICT": ("_TORCH_TO_NUMPY_DTYPE_DICT", None),
-    "cache": ("_cache_while_locked", None),
-    "erase_cache": ("_erase_cache_first", None),
-    "infer_size_impl": ("_infer_size_impl", None),
-    "int_generator": ("_int_generator", None),
-    "is_namedtuple": ("_is_namedtuple", None),
-    "is_namedtuple_class": ("_is_namedtuple_class", None),
-    "is_nested_key": ("_is_nested_key", _NESTED_KEY_REPLACEMENT),
-    "is_seq_of_nested_key": ("_is_seq_of_nested_key", _SEQ_OF_NESTED_KEY_REPLACEMENT),
-    "lock_blocked": ("_lock_blocked", None),
-    "prod": ("_prod", "math.prod"),
-    "strtobool": ("_strtobool", None),
-    "unravel_keys": ("_unravel_keys", "unravel_key or unravel_key_list"),
-}
+@pytest.mark.parametrize("name", _REMOVED_UTILS_NAMES)
+def test_utils_removed_names(name):
+    with pytest.raises(AttributeError, match=f"has no attribute '{name}'"):
+        getattr(tensordict.utils, name)
 
 
-def _deprecated_message_pattern(what, replacement):
-    message = f"{what} is deprecated and will be removed in TensorDict 0.17."
-    if replacement is not None:
-        message += f" Use {replacement} instead."
-    return "^" + re.escape(message) + "$"
-
-
-@pytest.mark.parametrize(
-    "name,private,replacement",
-    [(name, *value) for name, value in _DEPRECATED_UTILS_NAMES.items()]
-    + [
-        (
-            "convert_ellipsis_to_idx",
-            tensordict._indexing.convert_ellipsis_to_idx,
-            None,
-        ),
-        ("get_json_backend", tensordict._utils_key_json.get_json_backend, None),
-        ("implement_for", pyvers.implement_for, "pyvers.implement_for"),
-        (
-            "json_dumps",
-            tensordict._utils_key_json.json_dumps,
-            "json.dumps or orjson.dumps",
-        ),
-        ("set_json_backend", tensordict._utils_key_json.set_json_backend, None),
-    ],
-)
-def test_utils_deprecated_names(name, private, replacement):
-    if isinstance(private, str):
-        private = getattr(tensordict.utils, private)
-    with pytest.warns(
-        DeprecationWarning,
-        match=_deprecated_message_pattern(f"tensordict.utils.{name}", replacement),
-    ) as record:
-        value = getattr(tensordict.utils, name)
-    assert record[0].filename == __file__
-    assert value is private
-
-
-def test_utils_deprecated_names_behave_as_before():
-    with pytest.warns(DeprecationWarning, match="tensordict.utils.prod"):
-        from tensordict.utils import prod
-    assert prod([2, 3, 4]) == 24
-    assert prod(torch.Size([2, 3])) == 6
-    assert prod([]) == 1
-    with pytest.warns(DeprecationWarning, match="tensordict.utils.strtobool"):
-        from tensordict.utils import strtobool
-    assert strtobool("Yes") == 1
-    assert strtobool("off") == 0
+def test_strtobool_and_infer_size_impl():
+    assert tensordict.utils._strtobool("Yes") == 1
+    assert tensordict.utils._strtobool("off") == 0
     with pytest.raises(ValueError, match="invalid truth value"):
-        strtobool("maybe")
-    with pytest.warns(DeprecationWarning, match="tensordict.utils.infer_size_impl"):
-        from tensordict.utils import infer_size_impl
-    assert infer_size_impl([2, -1], 6) == [2, 3]
-    with pytest.warns(DeprecationWarning, match="tensordict.utils.is_nested_key"):
-        from tensordict.utils import is_nested_key
-    with pytest.warns(
-        DeprecationWarning, match="tensordict.utils.is_seq_of_nested_key"
-    ):
-        from tensordict.utils import is_seq_of_nested_key
-    # Unlike NestedKey, lists are nested keys and nested tuples are not.
-    assert is_nested_key(["a", "b"])
-    assert not is_nested_key(("a", ("b",)))
-    assert is_seq_of_nested_key([("a", "b"), "c"])
+        tensordict.utils._strtobool("maybe")
+    assert tensordict.utils._infer_size_impl([2, -1], 6) == [2, 3]
 
 
 def test_utils_buffer_is_torch_buffer():
@@ -924,7 +1037,7 @@ def test_utils_buffer_is_torch_buffer():
     torch.testing.assert_close(buffer, tensor)
 
 
-def test_tensordict_module_deprecated_names():
+def test_tensordict_module_names():
     legacy_module = tensordict.tensordict
     # Importing the legacy module, and the names that it still exports, does not warn.
     with warnings.catch_warnings():
@@ -950,37 +1063,19 @@ def test_tensordict_module_deprecated_names():
         )
     assert legacy_module.TensorDict is TensorDict
 
-    deprecated = {
-        name: value
-        for name, value in _DEPRECATED_UTILS_NAMES.items()
-        if name
-        in (
-            "cache",
-            "erase_cache",
-            "infer_size_impl",
-            "int_generator",
-            "is_nested_key",
-            "is_seq_of_nested_key",
-            "lock_blocked",
-        )
-    }
-    deprecated["convert_ellipsis_to_idx"] = (
-        tensordict._indexing.convert_ellipsis_to_idx,
-        None,
-    )
-    deprecated["implement_for"] = (pyvers.implement_for, "pyvers.implement_for")
-    for name, (private, replacement) in deprecated.items():
-        if isinstance(private, str):
-            private = getattr(tensordict.utils, private)
-        with pytest.warns(
-            DeprecationWarning,
-            match=_deprecated_message_pattern(
-                f"tensordict.tensordict.{name}", replacement
-            ),
-        ) as record:
-            value = getattr(legacy_module, name)
-        assert record[0].filename == __file__
-        assert value is private
+    for name in (
+        "cache",
+        "convert_ellipsis_to_idx",
+        "erase_cache",
+        "implement_for",
+        "infer_size_impl",
+        "int_generator",
+        "is_nested_key",
+        "is_seq_of_nested_key",
+        "lock_blocked",
+    ):
+        with pytest.raises(AttributeError, match=f"has no attribute '{name}'"):
+            getattr(legacy_module, name)
 
 
 class TestDeprecationHelpers:
@@ -1138,6 +1233,80 @@ def test_deprecation_deadlines():
     )
 
 
+def test_agent_skill(monkeypatch, tmp_path):
+    # The guide for coding agents that the package ships: its code runs, and the
+    # mistakes that it names are the ones that tensordict makes easy
+    skill = Path(tensordict.__file__).parent / ".agents/skills/tensordict/SKILL.md"
+    _, front_matter, guide = skill.read_text().split("---\n", 2)
+    fields = dict(line.split(": ", 1) for line in front_matter.splitlines())
+    # the rules of https://agentskills.io/specification
+    assert list(fields) == ["name", "description"]
+    assert fields["name"] == skill.parent.name
+    assert len(fields["description"]) <= 1024
+
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    monkeypatch.setattr(
+        torch, "compile", functools.partial(torch.compile, backend="eager")
+    )
+    scope = {"__name__": __name__}
+    exec("\n".join(re.findall(r"```python\n(.*?)```", guide, re.DOTALL)), scope)
+    assert scope["one"].batch_size == (100,)
+    assert scope["pair"].batch_size == (2, 8, 100)
+    second = scope["batch"][1].atoms.rows
+    torch.testing.assert_close(scope["center"][1], second.pos.mean(0))
+    p, path, load = scope["p"], scope["path"], scope["Particles"].load_memmap
+    assert p.pos.dtype == scope["loaded"].pos.dtype == torch.float64
+    trajectory = load(path)
+    assert trajectory.batch_size == (20, 8, 100)
+    assert (trajectory[-1] == p).all()
+    trajectory.clone()[0] = p
+    assert not (load(path)[0].pos == p.pos).any()
+    trajectory[0] = p
+    assert (load(path)[0].pos == p.pos).all()
+
+    assert "`names`" in guide
+    with pytest.raises(AttributeError, match="shadow=True"):
+        exec("class Mesh(TensorClass):\n    names: torch.Tensor", scope)
+
+    class Mesh(TensorClass, shadow=True):
+        load: torch.Tensor
+        index: torch.Tensor
+        box: torch.Tensor
+        info: object
+
+    mesh = Mesh(
+        load=torch.ones(2),
+        index=torch.arange(2),
+        box=UnbatchedTensor(torch.eye(3)),
+        info=NonTensorData([1, 2, 3]),
+        batch_size=[2],
+    )
+    assert mesh[0].box.shape == (3, 3)
+    assert mesh[0].info == [1, 2, 3]
+    assert mesh.replace(info=["a", "b"])[0].info == "a"
+    assert mesh.to(torch.float64).index.dtype == torch.float64
+    cast = mesh.to(torch.float64, cast_filter=tensordict.is_inexact)
+    assert (cast.load.dtype, cast.index.dtype) == (torch.float64, torch.int64)
+    with pytest.raises(ValueError, match="use the attribute"):
+        mesh["load"]
+
+
+def test_agent_plugin():
+    # Claude Code and Codex install the guide as a plugin from the repository
+    root = Path(__file__).parents[2]
+    if not (root / "pyproject.toml").exists():
+        pytest.skip("the plugin files are only available in a source checkout")
+    marketplace = json.loads((root / ".claude-plugin/marketplace.json").read_text())
+    (entry,) = marketplace["plugins"]
+    # Claude Code rejects a relative source without the leading "./"
+    assert entry["source"].startswith("./")
+    plugin = root / entry["source"]
+    manifest = json.loads((plugin / ".claude-plugin/plugin.json").read_text())
+    assert marketplace["name"] == entry["name"] == manifest["name"] == "tensordict"
+    guides = [path.relative_to(plugin) for path in plugin.rglob("SKILL.md")]
+    assert guides == [Path("skills/tensordict/SKILL.md")]
+
+
 # Warning hygiene (#3232). Python builds a warning's message before it
 # looks at the filters, and shows a warning once per call site and message
 # text. A message that holds a runtime value, such as an index, a tensor or a
@@ -1170,21 +1339,8 @@ _WARNING_PASS_THROUGH = frozenset(
 # and cheap to print, by "path:function" of the call site and the part's text.
 _WARNING_EXEMPT = {
     # constants, key and field names, and string templates
-    "tensordict/_contextlib.py:_warn_kept_in_place": {"result"},
     "tensordict/tensorclass.py:_set": {"type(self)._set_dict_warn_msg"},
-    "tensordict/typedtensordict.py:_warn_missing_required": {
-        "call",
-        "cls.__required_keys__.difference(keys)",
-        "opt_out",
-    },
     "tensordict/base.py:_warn_update_skipped": {"skipped"},
-    "tensordict/_base/convert.py:_warn_structseq_keys": {
-        "range(len(obj))",
-        "obj_type.__match_args__",
-    },
-    "tensordict/tensorclass.py:_warn_get_through_tensor": {
-        "_key_through_leaf_error(key, 1, entry)"
-    },
     "tensordict/nn/cudagraphs.py:_warn_if_interaction_type_changed": {
         "self._graph_interaction_types",
         "self._interaction_types()",
@@ -1193,29 +1349,8 @@ _WARNING_EXEMPT = {
     "tensordict/base.py:<module>": {"os.environ"},
     "tensordict/nn/functional_modules.py:<module>": {"os.environ"},
     # small ints, dims, dtypes, bools and file names
-    "tensordict/_base/reductions.py:_warn_negative_dim_with_reduce": {"dim"},
-    "tensordict/_base/reductions.py:_warn_tuple_dim": {"dim"},
     "tensordict/_base/serialization.py:consolidate": {"filename"},
-    "tensordict/_td_memmap.py:_warn_if_existing_file_smaller": {
-        "filename",
-        "os.path.getsize(filename)",
-        "value.dtype.itemsize * numel",
-        "value.dtype",
-    },
-    "tensordict/base.py:_warn_names_length": {"batch_dims"},
-    "tensordict/utils.py:_warn_batch_dims_ignored": {"batch_dims"},
-    "tensordict/base.py:_warn_tuple_dtype": {
-        "torch.as_tensor(array).dtype",
-        "torch.get_default_dtype()",
-        "{torch.float16: torch.complex32, torch.float32: torch.complex64}.get(new)",
-    },
-    "tensordict/base.py:_warn_unsupported_operand": {"result"},
     "tensordict/tensorclass.py:_warn_if_int_wraps": {"ctypes.c_longlong(val).value"},
-    "tensordict/tensorclass.py:_warn_exclusive_flags": {
-        "autocast",
-        "nocast",
-        "tensor_only",
-    },
     "tensordict/tensorclass.py:_update_shared_nontensor": {
         "len(nontensor)",
         "len(val)",
@@ -1367,200 +1502,6 @@ def test_warning_messages_hold_no_runtime_values():
         "built on every call, even when the warning is filtered out, and which "
         "makes Python warn again for each new value (#3232). Name the kind of "
         "value in a fixed text instead:\n" + "\n".join(violations)
-    )
-
-
-def _distinct_masks(width, count=50):
-    # count random boolean masks of the given width, distinct for width >= 16
-    generator = torch.Generator().manual_seed(0)
-    return list(torch.rand(count, width, generator=generator) > 0.5)
-
-
-def _past_batch_dims_get():
-    td = TensorDict(a=torch.zeros(8, 16), b=torch.zeros(8, 16), batch_size=[8])
-    return (lambda mask: td[:, mask]), _distinct_masks(16)
-
-
-def _past_batch_dims_set():
-    td = TensorDict(a=torch.zeros(8, 16), b=torch.zeros(8, 16), batch_size=[8])
-
-    def write(mask):
-        td[:, mask] = 0.0
-
-    return write, _distinct_masks(16)
-
-
-def _no_batch_dims_set():
-    td = TensorDict(a=torch.zeros(16), b=torch.zeros(16))
-
-    def write(mask):
-        td[mask] = 0.0
-
-    return write, _distinct_masks(16)
-
-
-def _lazy_split_sizes():
-    td = lazy_stack([TensorDict(a=torch.zeros(3)) for _ in range(60)])
-    return (lambda size: td.split([size, 1], 0)), range(1, 51)
-
-
-def _non_tensor_expand():
-    data = NonTensorData("a", batch_size=[2])
-    return (lambda size: data.expand(size, 3)), range(1, 51)
-
-
-# Each case returns a call and 50 values that make it warn with the same
-# warning: an index past the batch dims (#3206), a write into a tensordict
-# without batch dims (#3225), split sizes that do not add up (#2437) and a
-# shape that torch.Tensor.expand rejects (#2421).
-_WARNING_ONCE_CASES = [
-    pytest.param(_past_batch_dims_get, id="td[:, mask]-past-batch-dims"),
-    pytest.param(_past_batch_dims_set, id="td[:, mask]=v-past-batch-dims"),
-    pytest.param(_no_batch_dims_set, id="td[mask]=v-no-batch-dims"),
-    pytest.param(
-        _lazy_split_sizes,
-        id="LazyStackedTensorDict.split-sizes",
-    ),
-    pytest.param(
-        _non_tensor_expand,
-        id="NonTensorData.expand-shape",
-    ),
-]
-
-
-@pytest.mark.parametrize("case", _WARNING_ONCE_CASES)
-def test_warning_once_per_call_site(case):
-    # #3232: the same warning, from one call site, with 50 values, warns once
-    # under the default filters, not once per value.
-    call, values = case()
-    with warnings.catch_warnings(record=True) as record:
-        warnings.simplefilter("default")
-        for value in values:
-            call(value)
-    messages = [str(w.message) for w in record]
-    assert len(messages) == 1, (
-        f"{len(messages)} warnings from one call site for {len(values)} "
-        "values, instead of one: the message holds the value (#3232). The "
-        "first two:\n" + "\n".join(messages[:2])
-    )
-
-
-def _from_list_batch_sizes():
-    td = TensorDict(a=torch.zeros(3))
-    return (lambda size: TensorDict.from_list([td, td], batch_size=[2, size])), range(
-        1, 21
-    )
-
-
-def _empty_names_batch_sizes():
-    td = TensorDict()
-    return (lambda size: td.empty(batch_size=[size, 2], names=["a", "a"])), range(1, 21)
-
-
-def _update_prefix_batch_sizes():
-    def update(size):
-        TensorDict(x=torch.ones(size)).update(
-            TensorDict(x=torch.zeros(size), batch_size=[size]),
-            update_batch_size=True,
-        )
-
-    return update, range(1, 21)
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        pytest.param(_from_list_batch_sizes, id="from_list-tensor-collections"),
-        pytest.param(_empty_names_batch_sizes, id="empty-names"),
-        pytest.param(_update_prefix_batch_sizes, id="update-prefix-batch-size"),
-    ],
-)
-def test_future_warning_once_per_call_site(case):
-    # #3256: these FutureWarnings printed the batch sizes of the call, so one
-    # call site warned again for each new batch size.
-    call, values = case()
-    with warnings.catch_warnings(record=True) as record:
-        warnings.simplefilter("default")
-        for value in values:
-            call(value)
-    messages = [str(w.message) for w in record]
-    assert len(messages) == 1, "\n".join(messages[:2])
-
-
-def _min_time_interleaved(calls, values, rounds=7):
-    # The least time of each call over values, timed in turn in each round,
-    # so that a change in the machine's load affects them alike.
-    best = [float("inf")] * len(calls)
-    for _ in range(rounds):
-        for i, call in enumerate(calls):
-            start = time.perf_counter()
-            for value in values:
-                call(value)
-            best[i] = min(best[i], time.perf_counter() - start)
-    return best
-
-
-def _past_batch_dims_get_cost():
-    td = TensorDict(a=torch.zeros(8, 256), b=torch.zeros(8, 256), batch_size=[8])
-    plain = TensorDict(
-        a=torch.zeros(8, 256), b=torch.zeros(8, 256), batch_size=[8, 256]
-    )
-    return (lambda mask: td[:, mask]), (lambda mask: plain[:, mask])
-
-
-def _past_batch_dims_set_cost():
-    td = TensorDict(a=torch.zeros(8, 256), b=torch.zeros(8, 256), batch_size=[8])
-    plain = TensorDict(
-        a=torch.zeros(8, 256), b=torch.zeros(8, 256), batch_size=[8, 256]
-    )
-
-    def write(mask):
-        td[:, mask] = 0.0
-
-    def write_plain(mask):
-        plain[:, mask] = 0.0
-
-    return write, write_plain
-
-
-def _no_batch_dims_set_cost():
-    td = TensorDict(a=torch.zeros(256), b=torch.zeros(256))
-    plain = TensorDict(a=torch.zeros(256), b=torch.zeros(256), batch_size=[256])
-
-    def write(mask):
-        td[mask] = 0.0
-
-    def write_plain(mask):
-        plain[mask] = 0.0
-
-    return write, write_plain
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        pytest.param(_past_batch_dims_get_cost, id="td[:, mask]-past-batch-dims"),
-        pytest.param(_past_batch_dims_set_cost, id="td[:, mask]=v-past-batch-dims"),
-        pytest.param(_no_batch_dims_set_cost, id="td[mask]=v-no-batch-dims"),
-    ],
-)
-def test_ignored_warning_costs_little(case):
-    # #3232: with the warning filtered out, a call that warns costs about as
-    # much as the same index within the batch dims, which does not warn. The
-    # message held the index, whose repr made each call 25 to 75 times slower.
-    # A screen, with a generous bound: the call that warns also takes a
-    # longer path to the leaves, 2 to 3 times as long as the plain call, and
-    # more under load, so the bound is 10 times.
-    warn_call, plain_call = case()
-    masks = _distinct_masks(256)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        warn_time, plain_time = _min_time_interleaved([warn_call, plain_call], masks)
-    assert warn_time < 10 * plain_time, (
-        f"With the warning ignored, the call that warns takes "
-        f"{warn_time / len(masks) * 1e6:.0f} us, {warn_time / plain_time:.1f} "
-        f"times the {plain_time / len(masks) * 1e6:.0f} us of the plain call: "
-        "building the message costs too much (#3232)"
     )
 
 
@@ -2073,6 +2014,29 @@ def test_expand_as_right_shapes_and_messages():
         expand_as_right(torch.zeros(4), TensorDict(batch_size=[3, 2]))
 
 
+def test_serialization_workers_do_not_retain_the_first_save(monkeypatch):
+    monkeypatch.setattr(tensordict.utils, "_SHARED_EXECUTORS", {})
+    request = contextvars.ContextVar("request", default=None)
+    with _get_shared_executor(2) as executor:
+        token = request.set("first save")
+        try:
+            out = TensorDict(x=torch.ones(4)).memmap(num_threads=2)
+        finally:
+            request.reset(token)
+        ref = weakref.ref(out)
+        del out
+        barrier = threading.Barrier(2, timeout=10)
+
+        def worker_context():
+            barrier.wait()
+            return request.get()
+
+        tasks = [executor.submit(worker_context) for _ in range(2)]
+        assert all(task.result() is None for task in tasks)
+        gc.collect()
+        assert ref() is None
+
+
 def test_get_shared_executor():
     executor = _get_shared_executor(2)
     # repeated calls with the same thread count reuse the pool
@@ -2148,6 +2112,75 @@ def test_logging_level_env_var(level, expected_level, shows_debug):
     assert ("[tensordict][DEBUG] debug message" in result.stderr) is shows_debug
 
 
+@pytest.mark.skipif(
+    not (sysconfig.get_config_var("Py_GIL_DISABLED") and _can_defer_dynamo()),
+    reason="needs free-threaded Python and PyTorch 2.16 or later",
+)
+def test_eager_import_does_not_load_triton(tmp_path):
+    (tmp_path / "triton.py").write_text(
+        "raise AssertionError('eager import loaded Triton')"
+    )
+    code = (
+        "import sys, torch\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import tensordict, tensordict.nn\n"
+        "td = tensordict.TensorDict(x=torch.ones(4), batch_size=[4])\n"
+        "assert torch.equal((td + 1)['x'], torch.full((4,), 2.0))\n"
+        "assert 'triton' not in sys.modules\n"
+        "assert not sys._is_gil_enabled()\n"
+        "sys.path.pop(0)\n"
+        "def run(td):\n"
+        "    return torch.vmap(lambda row: row['x'] + 1)(td)\n"
+        "out = torch.compile(run, fullgraph=True, backend='eager')(td)\n"
+        "assert torch.equal(out, td['x'] + 1)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path)],
+        env={k: v for k, v in os.environ.items() if k != "PYTHON_GIL"},
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(
+    not _can_defer_dynamo(), reason="PyTorch 2.16 and later can import Dynamo late"
+)
+def test_eager_use_does_not_load_dynamo():
+    # Dynamo and SymPy take about as long to import as torch, and only
+    # torch.compile needs them.
+    code = (
+        "import sys, torch\n"
+        "import tensordict, tensordict.nn\n"
+        "td = tensordict.TensorDict(x=torch.ones(4, 3), batch_size=[4])\n"
+        "td = torch.stack([td, td.expand(4)])[0].reshape(2, 2).to(torch.float64)\n"
+        "module = tensordict.nn.TensorDictModule(torch.neg, ['x'], ['y'])\n"
+        "assert (module(td.lock_().unlock_())['y'] == -1).all()\n"
+        "print([m for m in ('torch._dynamo', 'sympy') if m in sys.modules])\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=300
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "[]"
+
+
+@pytest.mark.parametrize(
+    "version, can_defer",
+    [
+        ("2.15.1", False),
+        ("2.16.0a0+cba4a42aa4", False),
+        ("2.16.0+cu135", True),
+        ("2.17.0a0+git123", True),
+    ],
+)
+def test_can_defer_dynamo(monkeypatch, version, can_defer):
+    # A pre-release of 2.16 can lack the fix of pytorch/pytorch#201689
+    monkeypatch.setattr(torch, "__version__", type(torch.__version__)(version))
+    assert _can_defer_dynamo() is can_defer
+
+
 @pytest.mark.parametrize("scenario", ["import", "dynamo_first"])
 def test_import_registers_dynamo_functions(scenario):
     # tensordict registers some of its functions with Dynamo when it is
@@ -2161,7 +2194,7 @@ def test_import_registers_dynamo_functions(scenario):
         "import tensordict, tensordict.nn\n"
         "from tensordict import base\n"
         "from torch._dynamo import trace_rules\n"
-        "assert trace_rules.lookup_callable(base._foreach_copy_compiled) is not None\n"
+        "assert trace_rules.lookup(base._foreach_copy_compiled) is trace_rules.TorchInGraphFunctionVariable\n"
         "def lock(td):\n"
         "    td.lock_()\n"
         "    return td['a'] + 1\n"
@@ -2334,7 +2367,7 @@ _COMPILE_CHECKS = (
         "tensordict's Dynamo registrations",
         "from tensordict import base\n"
         "from torch._dynamo import trace_rules\n"
-        "assert trace_rules.lookup_callable(base._foreach_copy_compiled) is not None\n",
+        "assert trace_rules.lookup(base._foreach_copy_compiled) is trace_rules.TorchInGraphFunctionVariable\n",
     ),
     (
         "torch.compile of a locked TensorDict",
@@ -2509,15 +2542,6 @@ def test_pin_mem_stops_when_another_thread_took_the_last_input(monkeypatch):
 # Modules that another change turns into deprecated shims over private modules.
 _NOT_PUBLIC_MODULES = {"tensordict.tabular", "tensordict.testing"}
 
-# Public functions and classes that other changes of the API cleanup remove or
-# make private, and so are left out of ``__all__``. Remove the entries as those
-# changes land; entries for names that no longer exist are ignored.
-_NOT_IN_ALL_PENDING = {
-    "tensordict.nn.functional_modules": {"set_tensor", "set_tensor_dict"},
-    "tensordict.nn.params": {"implements_for_tdparam"},
-    "tensordict.nn.utils": {"StrEnum"},
-}
-
 # Public functions and classes that stay out of ``__all__`` on purpose.
 _NOT_IN_ALL = {
     # Python < 3.11 has no typing.dataclass_transform, so these modules define a
@@ -2525,7 +2549,7 @@ _NOT_IN_ALL = {
     "tensordict.tensorclass": {"dataclass_transform"},
     "tensordict.typedtensordict": {"dataclass_transform"},
     # The names in ``discrete.__all__`` are the classes of
-    # ``tensordict.nn.distributions.distributions_maps``. rand_one_hot is
+    # ``tensordict.nn.distributions._distributions_maps``. rand_one_hot is
     # public through ``tensordict.nn``.
     "tensordict.nn.distributions.discrete": {"rand_one_hot"},
 }
@@ -2558,9 +2582,7 @@ def test_public_module_all(module_name):
     # A name served by a module __getattr__ is not in vars(module).
     undefined = [name for name in module_all if name not in namespace]
     assert not undefined, f"{module_name}.__all__ lists undefined names: {undefined}"
-    exempt = _NOT_IN_ALL_PENDING.get(module_name, set()) | _NOT_IN_ALL.get(
-        module_name, set()
-    )
+    exempt = _NOT_IN_ALL.get(module_name, set())
     missing = sorted(
         name
         for name, obj in namespace.items()
@@ -2618,19 +2640,10 @@ def test_public_module_names():
     )
 
 
-def test_testing_module_is_deprecated():
-    import tensordict._testing
-    import tensordict.testing
-
-    with pytest.warns(
-        DeprecationWarning,
-        match=r"^tensordict\.testing\.MyDistData is deprecated and will be removed "
-        r"in TensorDict 0\.17\.$",
-    ) as record:
-        from tensordict.testing import MyDistData
-    assert record[0].filename == __file__
-    assert MyDistData is tensordict._testing.MyDistData
-    assert MyDistData.__module__ == "tensordict._testing"
+@pytest.mark.parametrize("name", ["tensordict.tabular", "tensordict.testing"])
+def test_removed_modules(name):
+    with pytest.raises(ModuleNotFoundError, match=f"No module named '{name}'"):
+        importlib.import_module(name)
 
 
 if __name__ == "__main__":

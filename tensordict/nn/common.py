@@ -8,6 +8,8 @@ from __future__ import annotations
 import contextlib
 import functools
 import inspect
+import os
+import threading
 import warnings
 from functools import wraps
 from textwrap import indent
@@ -24,13 +26,10 @@ from typing import (
 
 import torch
 from cloudpickle import dumps as cloudpickle_dumps, loads as cloudpickle_loads
-from functorch import (
-    FunctionalModule as _FunctionalModule,
-    FunctionalModuleWithBuffers as _FunctionalModuleWithBuffers,
-)
-from tensordict._deprecation import deprecated, deprecated_attributes
 from tensordict._td import TensorDict
 from tensordict.base import (
+    _add_packed_above,
+    _check_packed_above,
     _is_leaf_nontensor,
     is_tensor_collection,
     NO_DEFAULT,
@@ -45,7 +44,7 @@ from tensordict.utils import (
     unravel_key_list,
 )
 from torch import nn, Tensor
-from torch.compiler import is_compiling
+from torch.compiler import is_compiling, is_dynamo_compiling
 
 __all__ = [
     "TensorDictModule",
@@ -355,22 +354,6 @@ class dispatch:
 
         return wrapper
 
-    @deprecated("dispatch.get_source()", removal="0.17")
-    def get_source(self, func, self_func):
-        """Returns the input keys that ``source`` points to.
-
-        A string ``source`` is read as an attribute of ``self_func``. ``func``
-        is not used.
-
-        .. deprecated:: 0.15
-            This method will be removed in TensorDict 0.17. It has no
-            replacement.
-        """
-        source = self.source
-        if isinstance(source, str):
-            return getattr(self_func, source)
-        return source
-
 
 class _OutKeyNotFoundError(ValueError, RuntimeError):
     """The error raised when :meth:`~TensorDictModuleBase.select_out_keys` gets a key that is not in ``out_keys``.
@@ -505,6 +488,22 @@ class _OutKeysSelect:
         self.remove()
 
 
+# Taken by the first instantiation of a class with class-level in_keys or
+# out_keys, which turns them into properties
+_CLASS_KEYS_LOCK = threading.Lock()
+
+
+def _reset_class_keys_lock_after_fork() -> None:
+    # A thread that held the lock at fork() does not exist in the child, which
+    # would otherwise wait for it at its next first instantiation.
+    global _CLASS_KEYS_LOCK
+    _CLASS_KEYS_LOCK = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):  # not available on Windows, which cannot fork
+    os.register_at_fork(after_in_child=_reset_class_keys_lock_after_fork)
+
+
 class TensorDictModuleBase(nn.Module):
     """Base class of the tensordict modules, which read ``in_keys`` from a tensordict and write ``out_keys``.
 
@@ -548,34 +547,79 @@ class TensorDictModuleBase(nn.Module):
 
     def __new__(cls, *args, **kwargs):
         # check the out_keys and in_keys in the dict
-        if "in_keys" in cls.__dict__ and not isinstance(
-            cls.__dict__.get("in_keys"), property
+        if (
+            "in_keys" in cls.__dict__
+            and not isinstance(cls.__dict__.get("in_keys"), property)
+        ) or (
+            "out_keys" in cls.__dict__
+            and not isinstance(cls.__dict__.get("out_keys"), property)
         ):
-            in_keys = cls.__dict__.get("in_keys")
-            # now let's remove it
-            delattr(cls, "in_keys")
-            cls._in_keys = unravel_key_list(in_keys)
-            cls.in_keys = TensorDictModuleBase.in_keys
-        if "out_keys" in cls.__dict__ and not isinstance(
-            cls.__dict__.get("out_keys"), property
-        ):
-            out_keys = cls.__dict__.get("out_keys")
-            # now let's remove it
-            delattr(cls, "out_keys")
-            out_keys = unravel_key_list(out_keys)
-            cls._out_keys = out_keys
-            cls._out_keys_apparent = out_keys
-            cls.out_keys = TensorDictModuleBase.out_keys
+            if is_compiling():
+                # Compiled code converts the keys without the lock, as before
+                if "in_keys" in cls.__dict__ and not isinstance(
+                    cls.__dict__.get("in_keys"), property
+                ):
+                    in_keys = cls.__dict__.get("in_keys")
+                    # now let's remove it
+                    delattr(cls, "in_keys")
+                    cls._in_keys = unravel_key_list(in_keys)
+                    cls.in_keys = TensorDictModuleBase.in_keys
+                if "out_keys" in cls.__dict__ and not isinstance(
+                    cls.__dict__.get("out_keys"), property
+                ):
+                    out_keys = cls.__dict__.get("out_keys")
+                    # now let's remove it
+                    delattr(cls, "out_keys")
+                    out_keys = unravel_key_list(out_keys)
+                    cls._out_keys = out_keys
+                    cls._out_keys_apparent = out_keys
+                    cls.out_keys = TensorDictModuleBase.out_keys
+            else:
+                # One thread at a time, and the hidden keys are set before the
+                # class-level keys go, so that a thread that finds no in_keys or
+                # out_keys in the class finds them in the properties (#3622)
+                with _CLASS_KEYS_LOCK:
+                    if "in_keys" in cls.__dict__ and not isinstance(
+                        cls.__dict__.get("in_keys"), property
+                    ):
+                        in_keys = cls.__dict__.get("in_keys")
+                        try:
+                            cls._in_keys = unravel_key_list(in_keys)  # ty: ignore[invalid-attribute-access]  # as for compiled code above
+                        finally:
+                            # now let's remove it
+                            delattr(cls, "in_keys")
+                        cls.in_keys = TensorDictModuleBase.in_keys
+                    if "out_keys" in cls.__dict__ and not isinstance(
+                        cls.__dict__.get("out_keys"), property
+                    ):
+                        out_keys = cls.__dict__.get("out_keys")
+                        try:
+                            out_keys = unravel_key_list(out_keys)
+                            cls._out_keys = out_keys  # ty: ignore[invalid-attribute-access]  # as for compiled code above
+                            cls._out_keys_apparent = out_keys  # ty: ignore[invalid-attribute-access]  # as for compiled code above
+                        finally:
+                            # now let's remove it
+                            delattr(cls, "out_keys")
+                        cls.out_keys = TensorDictModuleBase.out_keys
         out = super().__new__(cls)
         # Give each instance its own copy of the class-level keys, so that an
         # in-place change on one instance does not show on the others (#3804).
         in_keys = getattr(cls, "_in_keys", None)
-        if isinstance(in_keys, list):
-            out.__dict__["_in_keys"] = list(in_keys)
         out_keys = getattr(cls, "_out_keys", None)
-        if isinstance(out_keys, list) and out_keys is getattr(
+        has_in_keys = isinstance(in_keys, list)
+        has_out_keys = isinstance(out_keys, list) and out_keys is getattr(
             cls, "_out_keys_apparent", None
-        ):
+        )
+        if (has_in_keys or has_out_keys) and is_dynamo_compiling():
+            # If the graph breaks before nn.Module.__init__ has run, Dynamo takes
+            # the module as an input. If a module has any attribute, Dynamo reads
+            # these three too. nn.Module.__init__ sets them again (#4004).
+            out.__dict__["_modules"] = {}
+            out.__dict__["_parameters"] = {}
+            out.__dict__["_buffers"] = {}
+        if has_in_keys:
+            out.__dict__["_in_keys"] = list(in_keys)
+        if has_out_keys:
             out.__dict__["_out_keys"] = out.__dict__["_out_keys_apparent"] = list(
                 out_keys
             )
@@ -1108,21 +1152,6 @@ class TensorDictModule(TensorDictModuleBase):
         self.method_kwargs = method_kwargs if method_kwargs is not None else {}
         self._get_kwargs = get_kwargs if get_kwargs is not None else {}
 
-    @property
-    @deprecated("TensorDictModule.is_functional", removal="0.17")
-    def is_functional(self) -> bool:
-        """Whether the wrapped module is a legacy functorch functional module.
-
-        .. deprecated:: 0.15
-            This property will be removed in TensorDict 0.17. It only checks
-            for the ``FunctionalModule`` classes of the legacy
-            ``functorch.make_functional`` API and has no replacement.
-        """
-        return isinstance(
-            self.module,
-            (_FunctionalModule, _FunctionalModuleWithBuffers),
-        )
-
     def _write_to_tensordict(
         self,
         tensordict: TensorDictBase,
@@ -1146,10 +1175,15 @@ class TensorDictModule(TensorDictModuleBase):
             )
         elif len(out_keys) > len(tensors):
             raise RuntimeError("There are more out_keys than tensors.")
+        below_packed = tensordict_out is not tensordict and _check_packed_above(
+            tensordict_out, tensordict, out_keys
+        )
         for _out_key, _tensor in zip(out_keys, tensors):
             if _out_key != "_":
                 if type(_tensor) is not Tensor:
                     _tensor = TensorDict.from_any(_tensor)
+                if below_packed:
+                    _add_packed_above(tensordict_out, tensordict, _out_key)
                 tensordict_out.set(_out_key, _tensor)
         return tensordict_out
 
@@ -1277,25 +1311,6 @@ class TensorDictModule(TensorDictModuleBase):
             raise err from RuntimeError(
                 f"TensorDictModule failed with operation\n{module}\n{in_keys}\n{out_keys}."
             )
-
-    @property
-    def device(self) -> torch.device:
-        """The device of the first parameter of the module, or ``cpu`` if it has no parameter.
-
-        .. deprecated:: 0.15
-            This property will be removed in TensorDict 0.17 because modules may
-            contain parameters and buffers on multiple devices.
-        """
-        warnings.warn(
-            "TensorDictModule.device is deprecated and will be removed in "
-            "TensorDict 0.17. Modules may contain parameters and buffers on "
-            "multiple devices; inspect the relevant module state explicitly instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        for p in self.parameters():
-            return p.device
-        return torch.device("cpu")
 
     def __getattr__(self, name: str) -> Any:
         if not is_compiling():
@@ -1611,16 +1626,3 @@ class as_tensordict_module:
                 return tdmodule(*args, **kwargs)
 
         return wrapped
-
-
-__getattr__ = deprecated_attributes(
-    __name__,
-    {
-        "FunctionalModule": (_FunctionalModule, "functorch.FunctionalModule"),
-        "FunctionalModuleWithBuffers": (
-            _FunctionalModuleWithBuffers,
-            "functorch.FunctionalModuleWithBuffers",
-        ),
-    },
-    removal="0.17",
-)

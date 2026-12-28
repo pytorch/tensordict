@@ -18,6 +18,27 @@ from torch.utils._pytree import tree_map
 __all__ = ["EnsembleModule", "functional_vmap"]
 
 
+class _VmappedMethod:
+    """``torch.vmap(method, in_dims)``, which can be pickled with the object of ``method``."""
+
+    def __init__(self, method, in_dims):
+        self._args = (method, in_dims)
+        self._vmapped = torch.vmap(method, in_dims)
+
+    def __call__(self, *args, **kwargs):
+        return self._vmapped(*args, **kwargs)
+
+    def __reduce__(self):
+        return type(self), self._args
+
+    # As copy does with a function. A deep copy of an ensemble thus runs the module
+    # of the original, with its own parameters. Its own module can be wrong: a
+    # function that a module keeps, such as a lambda over self, still calls the
+    # layers of the original after a deep copy.
+    def __deepcopy__(self, memo):
+        return self
+
+
 class EnsembleModule(TensorDictModuleBase):
     """Runs ``num_copies`` copies of a module, each with its own parameters, on the same input.
 
@@ -30,7 +51,12 @@ class EnsembleModule(TensorDictModuleBase):
 
     ``ensemble.parameters()`` returns the stacked copies, which an optimizer
     can train. It also returns the parameters of the original ``module``,
-    which the call does not use.
+    which the call does not use. The buffers of ``module`` are stacked in
+    ``ensemble.params_td`` too, and stay buffers.
+
+    A deep copy of an ensemble has its own parameters, but still runs the module
+    of the original: ``eval()`` on the copy, for example, has no effect. For an
+    independent copy, use ``pickle.loads(pickle.dumps(ensemble))``.
 
     Args:
         module (TensorDictModuleBase): the module to copy. Its ``in_keys`` and
@@ -79,15 +105,67 @@ class EnsembleModule(TensorDictModuleBase):
         super().__init__()
         self.in_keys = module.in_keys
         self.out_keys = module.out_keys
-        params_td = TensorDict.from_module(module).expand(num_copies).to_tensordict()
+        module_td = TensorDict.from_module(module)
+        # What the module registers decides, not the type of the tensor: to_module
+        # and torch.func.functional_call register plain tensors as parameters. The
+        # reset below can change where a plain tensor is registered.
+        buffers = set(module.buffers())
+        if buffers:
+            buffers.difference_update(module.parameters())
+        # The trainable parameters that TensorDictParams would make buffers, by their
+        # dtype. A parameter that the module registers only as a buffer stays a buffer.
+        # items() would give what a hook of a TensorDictParams returns instead.
+        keys = set()
+
+        def add_key(key, param):
+            if (
+                isinstance(param, nn.Parameter)
+                and param.requires_grad
+                and param.dtype not in (torch.float, torch.double, torch.half)
+                and param not in buffers
+            ):
+                keys.add(key)
+
+        module_td._fast_apply(add_key, named=True, nested_keys=True, filter_empty=True)
+        params_td = module_td.expand(num_copies).to_tensordict()
 
         self.module = module
         if expand_input:
-            self.vmapped_forward = torch.vmap(self._func_module_call, (None, 0))
+            self.vmapped_forward = _VmappedMethod(self._func_module_call, (None, 0))
         else:
-            self.vmapped_forward = torch.vmap(self._func_module_call, 0)
+            self.vmapped_forward = _VmappedMethod(self._func_module_call, 0)
 
         self.reset_parameters_recursive(params_td)
+        if buffers:
+            # The stacked tensors are plain tensors, and TensorDictParams makes a
+            # parameter of each plain float tensor: mark the buffers of the module.
+            module_td._fast_apply(
+                lambda orig, x: (
+                    nn.Buffer(x)
+                    if orig in buffers and not isinstance(orig, nn.Parameter)
+                    else x
+                ),
+                params_td,
+                out=params_td,
+            )
+        if keys:
+            # The reset of a subclass has the last word: it can delete entries, lock
+            # them, or replace them, for example with a frozen parameter. nn.Parameter
+            # rejects a memory-mapped tensor, but not the plain tensor of its detach().
+            with params_td.unlock_():
+                params_td._fast_apply(
+                    lambda key, x: (
+                        nn.Parameter(x.detach())
+                        if key in keys
+                        and isinstance(x, torch.Tensor)
+                        and not isinstance(x, (nn.Parameter, nn.Buffer))
+                        and (x.is_floating_point() or x.is_complex())
+                        else x
+                    ),
+                    named=True,
+                    nested_keys=True,
+                    out=params_td,
+                )
         self.params_td = TensorDictParams(params_td)
 
     def _func_module_call(self, input, params):

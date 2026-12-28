@@ -17,7 +17,6 @@ from typing import Any, overload, TYPE_CHECKING
 
 import numpy as np
 import torch
-from tensordict._deprecation import deprecated
 from tensordict._indexing import _expand_ellipsis, _INT, _NONE, _read_element, _SLICE
 from tensordict.utils import (
     _maybe_correct_neg_dim,
@@ -162,6 +161,18 @@ def _compose_index(shape, first, second) -> tuple:
     return tuple(index)
 
 
+def _nested_shape(shape):
+    """Returns ``shape``, the shapes of the elements of a nested tensor, in a form that torch can take.
+
+    Without rows, torch crashes (pytorch/pytorch#210755), unless there are no
+    columns either: it then returns early.
+    """
+    size = shape.shape
+    if len(size) < 2 or size[0] or not size[1]:
+        return shape
+    return shape.new_zeros(0, 0)
+
+
 def _raise_if_jagged(tensor: torch.Tensor, key: str | None = None) -> None:
     """Raise a clear error for a jagged nested tensor, which memmap cannot store."""
     if tensor.is_nested and tensor.layout == torch.jagged:
@@ -173,6 +184,11 @@ def _raise_if_jagged(tensor: torch.Tensor, key: str | None = None) -> None:
             "torch.nested.nested_tensor(list(tensor.unbind()), layout=torch.strided) "
             "for a tensor that is already jagged."
         )
+
+
+def _is_view(tensor: torch.Tensor) -> bool:
+    """Returns whether the storage of ``tensor`` does not start with its values in order, as for ``mmap[1:]``."""
+    return bool(tensor.storage_offset()) or not tensor.is_contiguous()
 
 
 class MemoryMappedTensor(torch.Tensor):
@@ -393,8 +409,9 @@ class MemoryMappedTensor(torch.Tensor):
         Raises:
             RuntimeError: if ``input`` requires gradients, if ``input`` has
                 a file, ``filename`` is another file and ``copy_existing`` is
-                ``False``, or if ``filename`` exists and ``existsok`` is
-                ``False``.
+                ``False``, if ``filename`` is the file of ``input`` but does
+                not start with its values, as for ``mmap[1:]``, or if
+                ``filename`` exists and ``existsok`` is ``False``.
             TypeError: if ``input`` is a NumPy array.
 
         Examples:
@@ -420,6 +437,16 @@ class MemoryMappedTensor(torch.Tensor):
             ):
                 # either location was not specified, or memmap is already in the
                 # correct location, so just return the MemmapTensor unmodified
+                if filename is not None and copy_data:
+                    if _is_view(input) and input.numel():  # #3431
+                        raise RuntimeError(
+                            "Cannot save a view of a memory-mapped tensor, such as "
+                            f"mmap[1:], over its own file ({filename}): the file would "
+                            "load with other values. Save it to another directory with "
+                            "copy_existing=True. Or save a copy, for example "
+                            "td[1:].clone().memmap(path), which also changes the "
+                            "tensordicts that read this file."
+                        )
                 return input
             elif not copy_existing and (
                 input._filename is not None
@@ -440,10 +467,18 @@ class MemoryMappedTensor(torch.Tensor):
                 "MemoryMappedTensor.from_tensor is incompatible with tensor.requires_grad."
             )
         _raise_if_jagged(input)
+        if input.is_nested and copy_data:
+            # the storage is copied as it is, so it must hold the values in order
+            input = input.contiguous()
         if shape is None:
             shape = _shape(input, nested_shape=True)
         if isinstance(shape, torch.Tensor):
+            shape = _nested_shape(shape)
             shape_numel = shape.prod(-1).sum()
+            if copy_data and not shape_numel and input.numel():
+                raise RuntimeError(
+                    f"shape has no values, but the input has {input.numel()}."
+                )
         elif isinstance(shape, torch.Size):
             shape_numel = shape.numel()
         else:
@@ -460,12 +495,13 @@ class MemoryMappedTensor(torch.Tensor):
             )
         if filename is None:
             if isinstance(shape, torch.Tensor):
-                handler = _FileHandler(input.dtype.itemsize * shape_numel)
+                # mmap cannot map 0 bytes: without values, map one element
+                handler = _FileHandler(input.dtype.itemsize * (shape_numel or 1))
                 offsets_strides = torch._nested_compute_contiguous_strides_offsets(
                     shape
                 )
                 result = torch.frombuffer(memoryview(handler.buffer), dtype=input.dtype)
-                if copy_data:
+                if copy_data and shape_numel:
                     result.untyped_storage().copy_(input.untyped_storage())
                 result = torch._nested_view_from_buffer(
                     result,
@@ -512,7 +548,7 @@ class MemoryMappedTensor(torch.Tensor):
                 offsets_strides = torch._nested_compute_contiguous_strides_offsets(
                     shape
                 )
-                if copy_data:
+                if copy_data and shape_numel:
                     result.untyped_storage().copy_(input.untyped_storage())
                 result = torch._nested_view_from_buffer(
                     result,
@@ -604,6 +640,7 @@ class MemoryMappedTensor(torch.Tensor):
         tensor = torch.tensor(storage, dtype=dtype, device=device)
         if shape is not None:
             if isinstance(shape, torch.Tensor):
+                shape = _nested_shape(shape)
                 offsets_strides = torch._nested_compute_contiguous_strides_offsets(
                     shape
                 )
@@ -951,11 +988,12 @@ class MemoryMappedTensor(torch.Tensor):
         dtype = result.dtype
         if isinstance(shape, torch.Tensor):
             # nested tensor
+            shape = _nested_shape(shape)
             shape_numel = shape.prod(-1).sum()
             existsok = kwargs.pop("existsok", False)
 
             if filename is None:
-                handler = _FileHandler(dtype.itemsize * shape_numel)
+                handler = _FileHandler(dtype.itemsize * (shape_numel or 1))
 
                 # buffer
                 offsets_strides = torch._nested_compute_contiguous_strides_offsets(
@@ -1121,6 +1159,17 @@ class MemoryMappedTensor(torch.Tensor):
             MemoryMappedTensor([[0, 1, 2],
                                 [3, 4, 5]])
         """
+        return cls._map_file(filename, dtype, shape, index, mode)
+
+    @classmethod
+    def _map_file(cls, filename, dtype, shape, index=None, mode=None, *, size=None):
+        """Maps a file for :meth:`from_filename`, which documents the arguments.
+
+        ``size`` is the size of the file in bytes, where the caller knows it. A
+        shared mapping would fill a file that is too short with zeros (#3597):
+        with ``size``, such a file raises the error that a read-only file
+        raises, and stays as it is.
+        """
         if mode not in (None, "r", "r+"):
             raise ValueError(f"mode must be 'r', 'r+' or None, got {mode!r}.")
         writable = mode != "r" and _is_writable(filename)
@@ -1129,32 +1178,36 @@ class MemoryMappedTensor(torch.Tensor):
                 f"Cannot open {filename} with mode='r+': the file is not writable."
             )
 
-        if isinstance(shape, torch.Tensor):
-            offsets_strides = torch._nested_compute_contiguous_strides_offsets(shape)
-            tensor = torch.from_file(
-                str(filename),
-                shared=writable,
-                dtype=dtype,
-                size=shape.prod(-1).sum().int(),
-                # needed when device ctx differs
-                device=torch.device("cpu"),
-            )
-            tensor = torch._nested_view_from_buffer(
-                tensor,
-                shape,
-                *offsets_strides,
-            )
+        nested = isinstance(shape, torch.Tensor)
+        if nested:
+            shape = _nested_shape(shape)
+            # raises for an invalid shape, before the mapping changes the file
+            strides_offsets = torch._nested_compute_contiguous_strides_offsets(shape)
+            numel = int(shape.prod(-1).sum())
+            if numel >= 2**31:
+                raise RuntimeError(
+                    f"A nested tensor with {numel} values cannot be memory-mapped: "
+                    "torch computes the offsets of its rows in 32 bits."
+                )
         else:
             shape = torch.Size(shape)
-            # whether the file already existed
-            tensor = torch.from_file(
-                str(filename),
-                shared=writable,
-                dtype=dtype,
-                size=shape.numel(),
-                # needed when device ctx differs
-                device=torch.device("cpu"),
+            numel = shape.numel()
+        if writable and size is not None and size < numel * dtype.itemsize:
+            raise RuntimeError(
+                f"file <{filename}> size <{size}> is smaller than the required "
+                f"mapping size <{numel * dtype.itemsize}>"
             )
+        tensor = torch.from_file(
+            str(filename),
+            shared=writable,
+            dtype=dtype,
+            size=numel,
+            # needed when device ctx differs
+            device=torch.device("cpu"),
+        )
+        if nested:
+            tensor = torch._nested_view_from_buffer(tensor, shape, *strides_offsets)
+        else:
             tensor = tensor.view(shape)
 
         if index is not None:
@@ -1169,31 +1222,10 @@ class MemoryMappedTensor(torch.Tensor):
         return out
 
     @classmethod
-    @deprecated("MemoryMappedTensor.from_handler()", removal="0.17")
-    def from_handler(cls, handler, dtype, shape, index=None):
-        """Rebuilds a MemoryMappedTensor from a shared-memory handler.
-
-        .. deprecated:: 0.15
-            This method will be removed in TensorDict 0.17. The handler is
-            private, and the method has no replacement.
-
-        Args:
-            handler: the shared-memory handler of the data.
-            dtype (torch.dtype): the dtype of the data.
-            shape (torch.Size or torch.Tensor): the shape of the tensor, or
-                a 2-D tensor with the shape of each element of a nested
-                tensor.
-            index (index, optional): an index applied to the result.
-                Defaults to ``None``.
-
-        """
-        # Pickles made with TensorDict 0.14 and earlier call this method.
-        return cls._from_handler(handler, dtype, shape, index)
-
-    @classmethod
     def _from_handler(cls, handler, dtype, shape, index=None):
         out = torch.frombuffer(memoryview(handler.buffer), dtype=dtype)
         if isinstance(shape, torch.Tensor):
+            shape = _nested_shape(shape)
             offsets_strides = torch._nested_compute_contiguous_strides_offsets(shape)
             out = torch._nested_view_from_buffer(
                 out,
@@ -1304,28 +1336,6 @@ class MemoryMappedTensor(torch.Tensor):
             # copies: pickle the last index, as earlier versions did
             return self._parent_shape, self._index
         return self._parent_shape, index
-
-    @property
-    @deprecated("MemoryMappedTensor.index", removal="0.17")
-    def index(self) -> Any:
-        """The index of this tensor in the tensor that it was built from.
-
-        .. deprecated:: 0.15
-            This is internal to pickling and has no replacement. This
-            property will be removed in TensorDict 0.17.
-        """
-        return self._index
-
-    @property
-    @deprecated("MemoryMappedTensor.parent_shape", removal="0.17")
-    def parent_shape(self) -> torch.Size:
-        """The shape of the tensor that this tensor was built from.
-
-        .. deprecated:: 0.15
-            This is internal to pickling and has no replacement. This
-            property will be removed in TensorDict 0.17.
-        """
-        return self._parent_shape
 
     def __getitem__(self, item: IndexType) -> Self | torch.Tensor:
         try:

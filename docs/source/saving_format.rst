@@ -116,6 +116,10 @@ sizes of the tensors: an ``int64`` array of shape ``[n, ndim]`` with one row
 for each of the ``n`` tensors. The ``"shape"`` of the entry is the shape of
 that array, ``[n, ndim]``, and not the shape of the nested tensor.
 
+If none of the tensors has elements, ``<key>.memmap`` can be missing: the
+reader creates the nested tensor from the sizes. A nested tensor of 0 tensors
+needs no file, and its ``"shape"`` can be ``[0, 0]``.
+
 ``memmap`` raises an error for a nested tensor with the ``torch.jagged``
 layout.
 
@@ -172,10 +176,13 @@ A :class:`~tensordict.LazyStackedTensorDict` is saved as a directory whose
 saved in the subdirectories ``0``, ``1``, and so on, in order.
 
 A tensordict indexed lazily (``_SubTensorDict``) is saved with its source,
-in a ``_source`` subdirectory, and the index in ``"index"``. A lazy view,
-such as the result of ``unsqueeze`` or ``permute`` on a lazy stack, is saved
-with its source in ``_source``, and the operation in ``"custom_op"``,
-``"inv_op"``, ``"custom_op_kwargs"`` and ``"inv_op_kwargs"``.
+in a ``_source`` subdirectory, and the index in ``"index"``.
+
+In TensorDict 0.16 and older, ``unsqueeze``, ``permute`` and other shape
+operations could return a lazy view. It was saved with its source in
+``_source``, and the operation in ``"custom_op"``, ``"inv_op"``,
+``"custom_op_kwargs"`` and ``"inv_op_kwargs"``. Since TensorDict 0.17,
+``load_memmap`` loads the source and applies the operation to it.
 
 Tensorclasses
 -------------

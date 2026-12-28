@@ -87,7 +87,7 @@ jobs:
           # Install tensordict runtime deps explicitly (except torch, which setup_env.sh installs),
           # then install tensordict without resolving dependencies to avoid any solver changing the
           # PyTorch build (stable vs nightly).
-          python -m pip install -U packaging pyvers --quiet --root-user-action=ignore
+          python -m pip install -U packaging --quiet --root-user-action=ignore
 
           # Set up versioning environment (conditional on release branch/tag)
           export GITHUB_REF_TYPE=${{ github.ref_type }}
@@ -102,7 +102,6 @@ jobs:
           fi
 
           # Install docs requirements
-          export TD_GET_DEFAULTS_TO_NONE='1'
           python -m pip install -r docs/requirements.txt --quiet --root-user-action=ignore
 
           # Test tensordict installation

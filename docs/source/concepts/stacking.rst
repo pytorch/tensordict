@@ -41,7 +41,7 @@ raises a ``KeyError`` if the keys differ:
   >>> torch.stack([a, c])
   Traceback (most recent call last):
   ...
-  RuntimeError: The shapes of the tensors to stack is incompatible: torch.Size([2, 2]) vs torch.Size([2, 3]) for key pos.
+  RuntimeError: The shapes of the tensors to stack is incompatible: torch.Size([2, 2]) vs torch.Size([2, 3]) for key pos. To stack samples of different sizes, use lazy_stack, or pad them with pad_sequence. To compute on all of them at once, wrap what differs in size in tensordict.Packed.
   >>> torch.stack([a, TensorDict({"vel": torch.zeros(2, 3)}, batch_size=[2])])
   Traceback (most recent call last):
   ...
@@ -156,10 +156,8 @@ If the stacked tensordicts have names, all of these methods keep every name.
 .. note::
 
    Only stacking is lazy. Shape operations such as ``squeeze``, ``unsqueeze``,
-   ``permute``, and ``view`` return a regular TensorDict. The legacy lazy
-   versions of these operations exist only with
-   :func:`~tensordict.set_lazy_legacy` set to ``True``. This mode is deprecated
-   and will be removed in TensorDict 0.17.
+   ``permute``, and ``view`` return a regular TensorDict. Since TensorDict
+   0.17, they have no lazy version.
 
 Different keys and batch sizes
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -291,6 +289,11 @@ Some data does not have the same shape for each element: sequences of
 different lengths, graphs with different numbers of nodes, strings. A dense
 TensorDict cannot hold it, because each entry is one tensor.
 
+A lazy stack keeps the samples apart, so a computation on it runs once per
+sample. To compute on all the samples in one call, put what varies in size in
+a :class:`~tensordict.Packed` entry. :ref:`variable-size-batches` shows how,
+and compares it with nested tensors and padding.
+
 Lazy stacks
 ~~~~~~~~~~~
 
@@ -315,10 +318,9 @@ arguments to :meth:`~tensordict.TensorDictBase.get`:
 - ``as_nested_tensor=True`` returns a nested tensor (:mod:`torch.nested`). The
   default layout is ``torch.jagged``. Set another one with ``layout``.
 
-A dense tensordict returns the stored tensor for ``as_list=True`` and
-``as_nested_tensor=True``, and warns. Starting with TensorDict 0.17, the
-default will change to returning ``list(tensor.unbind(0))`` and a nested
-tensor, as a lazy stack does.
+Since TensorDict 0.17, a dense tensordict with batch dimensions also returns a
+list, ``list(tensor.unbind(0))``, for ``as_list=True`` and a nested tensor of
+these rows for ``as_nested_tensor=True``.
 
 For example, with three graphs of 2, 3, and 1 nodes, and 2 features for each
 node:
@@ -423,6 +425,9 @@ A list of strings, one for each element of the batch, becomes a
 Choose an option
 ~~~~~~~~~~~~~~~~
 
+- To compute on all the elements in one call, or to save many of them, put what
+  varies in size in a :class:`~tensordict.Packed` entry: atoms, mesh nodes,
+  tokens, or the steps of time series.
 - To keep each element as it is, and to write into the elements, use a lazy
   stack.
 - To give a model one tensor with a mask, use ``pad_sequence``, or

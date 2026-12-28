@@ -5,10 +5,15 @@
     "url": "https://docs.pytorch.org/tensordict/main/"
   },
   {
-    "name": "0.15 (stable)",
-    "version": "0.15",
+    "name": "0.16 (stable)",
+    "version": "0.16",
     "url": "https://docs.pytorch.org/tensordict/stable/",
     "preferred": true
+  },
+  {
+    "name": "0.15",
+    "version": "0.15",
+    "url": "https://docs.pytorch.org/tensordict/0.15/"
   },
   {
     "name": "0.14",

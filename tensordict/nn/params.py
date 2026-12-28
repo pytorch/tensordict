@@ -8,6 +8,7 @@ import builtins
 import collections
 import functools
 import inspect
+import warnings
 import weakref
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -29,8 +30,8 @@ from typing import (
 )
 
 import torch
-from tensordict._deprecation import deprecated_attributes
-from tensordict._lazy import _CustomOpTensorDict, LazyStackedTensorDict
+from tensordict._archive import _td_method
+from tensordict._lazy import LazyStackedTensorDict
 from tensordict._nestedkey import NestedKey
 from tensordict._td import _SubTensorDict, TensorDict
 from tensordict._tensorcollection import TensorCollection
@@ -41,6 +42,8 @@ from tensordict.base import (
     _is_tensor_collection,
     _NESTED_TENSORS_AS_LISTS,
     _NESTED_TENSORS_AS_LISTS_NONTENSOR,
+    _new_parameter,
+    _refuse_packed,
     _register_tensor_class,
     _SELF_NESTING_ERROR,
     _SetMissingEntryError,
@@ -50,6 +53,7 @@ from tensordict.base import (
     T,
     TensorDictBase,
 )
+from tensordict.memmap import MemoryMappedTensor
 from tensordict.persistent import PersistentTensorDict
 from tensordict.store import TensorDictStore
 from tensordict.utils import (
@@ -60,8 +64,7 @@ from tensordict.utils import (
     _lock_blocked,
     _LOCK_ERROR,
     _unravel_key_to_tuple,
-    _UPDATE_IGNORE_LOCK_WARNED,
-    _warn_update_ignore_lock,
+    _user_stacklevel,
     _zip_strict,
     ftdim,
     IndexType,
@@ -109,9 +112,6 @@ def _apply_leaves(data, fn, *others):
         raise RuntimeError(
             "Using a LazyStackedTensorDict within a TensorDictParams isn't permitted."
         )
-    elif isinstance(data, _CustomOpTensorDict):
-        _apply_leaves(data._source, fn, *(other._source for other in others))
-        return data
     elif isinstance(data, _SubTensorDict):
         raise RuntimeError(
             "Using a _SubTensorDict within a TensorDictParams isn't permitted."
@@ -160,6 +160,29 @@ def _maybe_make_param_or_buffer(tensor):
     return tensor
 
 
+def _is_plain_float(value):
+    # Whether _maybe_make_param makes a parameter of value.
+    return (
+        isinstance(value, (Tensor, ftdim.Tensor))
+        and not isinstance(value, (nn.Parameter, Buffer, _BufferLegacy))
+        and value.dtype in (torch.float, torch.double, torch.half)
+    )
+
+
+def _plain_float_names(data, name=""):
+    # The names of the float tensors that the constructor converts, or would
+    # convert if it reached into tensorclasses as it does into nested
+    # tensordicts. The tensors that a lazy stack, a file or a
+    # TypedTensorDict gives can't become parameters.
+    if _is_tensorclass(type(data)):
+        data = data._tensordict
+    if isinstance(data, TensorDict):
+        for key, value in data.items():
+            yield from _plain_float_names(value, f"{name}.{key}" if name else key)
+    elif _is_plain_float(data):
+        yield name
+
+
 def _wrap_like(tensor, orig):
     # to(), cpu() and cuda() return plain tensors for the leaves they convert:
     # wrap each like the leaf it replaces. Parameters stay parameters with the
@@ -179,6 +202,11 @@ def _wrap_like(tensor, orig):
 # _param_td, so that results keep their nn.Parameters.
 class _unlock_and_set:
     # temporarily unlocks the nested tensordict to execute a function
+    if TYPE_CHECKING:
+        # __new__ returns the wrapped method. Type checkers read an instance of
+        # this class instead, and would reject every call of the method.
+        def __get__(self, instance: Any, owner: Any = None) -> Any: ...
+
     def __new__(cls, *args, **kwargs):
         if len(args) and callable(args[0]):
             return cls(**kwargs)(args[0])
@@ -211,6 +239,8 @@ class _unlock_and_set:
                         meth = getattr(_self._param_td, name)
                         out = meth(*args, **kwargs)
                         return out
+            for value in (*args, *kwargs.values()):
+                _refuse_packed(value, "TensorDictParams")
             locked = _self.is_locked
             if check_self:
                 if check_self == "set" and locked:
@@ -353,6 +383,31 @@ def _write_back_data(param_td, data, name):
         param_td._write_back(*data._items_list(True, True), name)
 
 
+def _write_back_files(param_td, data, name):
+    # As _write_back_data, also for the files and stores that param_td holds
+    # in nested TensorDicts or TensorDictParams, whose copies data holds under
+    # the same keys (#4234). Only the tensordicts are visited.
+    if type(param_td) is TensorDict:
+        # data is a TensorDict too
+        for key, value in param_td._tensordict.items():
+            cls = type(value)
+            if cls is TensorDict:
+                _write_back_files(value, data._tensordict[key], name)
+            elif (
+                cls is not Parameter
+                and cls is not Tensor
+                and _is_tensor_collection(cls)
+            ):
+                if isinstance(value, TensorDictParams):
+                    value = value._param_td
+                _write_back_files(value, data._tensordict[key], name)
+    elif param_td._reads_return_copies:
+        # With strict=False, data may hold keys that the file lacks: they
+        # are left out, as in memory.
+        data = data.select(*param_td.keys(True, True), strict=False)
+        _write_back_data(param_td, data, name)
+
+
 def _data_and_non_tensor(value):
     return value if is_non_tensor(value) else value.data
 
@@ -378,6 +433,46 @@ def _set_replaced_non_tensor(param_td, data):
         )
 
 
+def _flat_state_dict_keys(state_dict, metadata):
+    # The "."-joined keys of a flat state dict, each with its kind: a leaf,
+    # a non-tensor entry, or a tensordict (the last two are in metadata only).
+    keys = {(key, "leaf") for key in state_dict}
+    for key, meta in metadata.items():
+        if key and isinstance(meta, dict) and "batch_size" in meta:
+            keys.add((key, "non_tensor" if "_non_tensor" in meta else "node"))
+    return keys
+
+
+def _flat_keys(td):
+    # The keys of td as _flat_state_dict_keys gives those of its state dict,
+    # or None if a "." in a key would make two keys look alike, or if a
+    # tensordict in td reads copies (an h5 file, a store), which a load into
+    # td would not write.
+    if _reads_copies(td):
+        return None
+    keys = set()
+    for key, value in td.items(True, False, is_leaf=_is_leaf_nontensor):
+        key = _unravel_key_to_tuple(key)
+        if "." in key[-1]:
+            return None
+        if is_non_tensor(value):
+            kind = "non_tensor"
+        elif _is_tensor_collection(type(value)):
+            if _reads_copies(value):
+                return None
+            kind = "node"
+        else:
+            kind = "leaf"
+        keys.add((".".join(key), kind))
+    return keys
+
+
+def _reads_copies(td):
+    if isinstance(td, TensorDictParams):
+        td = td._param_td
+    return getattr(td, "_reads_return_copies", False)
+
+
 def _raise_if_entry_missing(td, key):
     # set_ runs on .data, a copy, where it would create a missing entry of a
     # nested key and lose the value: raise the KeyError of set_ for it (#3391).
@@ -391,6 +486,25 @@ def _raise_if_entry_missing(td, key):
         if not _is_tensor_collection(type(entry)):
             return
         td = entry
+
+
+def _read_state_dict(state_dict, values):
+    # A copy of a state dict, whose leaves are appended to values. Each nested
+    # tensordict becomes a dict, which load_state_dict(assign=True) merges into
+    # the entry, as assign=False does, where it would replace the entry by a
+    # tensordict. It is read once: a lazy stack, or a tensordict in a file, makes
+    # new tensors at every read.
+    state_dict = copy(state_dict)
+    for key, value in list(state_dict.items()):
+        if isinstance(value, dict):
+            state_dict[key] = _read_state_dict(value, values)
+        elif _is_tensor_collection(type(value)):
+            leaves = dict(value.items(True, True))
+            values.extend(leaves.values())
+            state_dict[key] = TensorDict(leaves).to_dict()
+        else:
+            values.append(value)
+    return state_dict
 
 
 def _node_at(root, path, nodes, owners):
@@ -511,6 +625,10 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         new value, but :meth:`.parameters` and :meth:`~.buffers` keep
         the old one. Write through the TensorDictParams, or pass
         ``lock=True``.
+        The entries of a tensordict that
+        :meth:`~tensordict.TensorDictBase.load_memmap` reads from a directory
+        stay on its files, so an optimizer step writes to them. Pass
+        ``mode="r"`` to ``load_memmap`` to leave the files as they are.
 
     .. warning:: A TensorDictParams reads its entries from the
         tensordict that it wraps, not from the ``_parameters`` and
@@ -541,6 +659,11 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
             :class:`~torch.nn.Parameter`, and tensors of all other dtypes
             become buffers. Tensors that already are parameters or buffers
             stay as they are. Defaults to ``False``.
+            The constructor keeps the float16, float32 and float64 tensors
+            inside a tensorclass as buffers, and emits a ``FutureWarning``.
+            Starting with TensorDict 0.18, the default will change to making
+            them parameters. Wrap each in :class:`~torch.nn.Parameter` to
+            train it now, or in :class:`~torch.nn.Buffer` to keep it a buffer.
         lock (bool, optional): if ``True``, locks the wrapped tensordict (see
             :ref:`keys-locking`), so that entries can no longer be added to it
             or removed from it directly. Writes through the TensorDictParams
@@ -639,7 +762,8 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         lock: bool = False,
         **kwargs,
     ):
-        if is_compiling():
+        compiling = is_compiling()
+        if compiling:
             # Dynamo does not trace the explicit nn.Module.__init__(self) call,
             # but traces it through super(). TensorCollection.__init__ is
             # skipped because it refuses direct instantiation.
@@ -653,6 +777,7 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
                 f"parameters cannot be passed along with extra keyword arguments, but got {kwargs.keys()} extra args."
             )
 
+        _refuse_packed(parameters, "TensorDictParams")
         params = None
         buffers = None
         copied = None
@@ -671,7 +796,47 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
                 func = _maybe_make_param
             else:
                 func = _maybe_make_param_or_buffer
-            self._param_td = _apply_leaves(parameters, lambda x: func(x))
+            if no_convert is not False or compiling:
+                self._param_td = _apply_leaves(parameters, lambda x: func(x))
+            else:
+                has_tensorclass = False
+                view_memmap = None
+
+                def convert(x):
+                    nonlocal has_tensorclass, view_memmap
+                    cls = type(x)
+                    if cls is not Parameter and cls is not Tensor:
+                        if cls is MemoryMappedTensor:
+                            if view_memmap is None and _is_plain_float(x):
+                                # nn.Parameter rejects a MemoryMappedTensor: use
+                                # a plain view of the same storage (#3807), but
+                                # not if other float tensors would stay buffers
+                                # without the warning below.
+                                view_memmap = sum(
+                                    map(_is_plain_float, parameters.values(True, True))
+                                ) == len([*_plain_float_names(parameters)])
+                            if view_memmap and _is_plain_float(x):
+                                x = x.as_subclass(Tensor)
+                        elif getattr(cls, "_is_tensorclass", False):
+                            has_tensorclass |= not cls._is_non_tensor
+                    return func(x)
+
+                self._param_td = _apply_leaves(parameters, convert)
+                if has_tensorclass:
+                    name = next(_plain_float_names(self._param_td), None)
+                    if name is not None:
+                        warnings.warn(
+                            "TensorDictParams keeps the float tensors inside a "
+                            f"tensorclass, here {name!r}, as buffers: "
+                            "parameters() leaves them out, so an optimizer does "
+                            "not train them. Starting with TensorDict 0.18, the "
+                            "default will change to making them parameters, as "
+                            "in a nested TensorDict. Wrap each tensor in "
+                            "nn.Parameter to train it now, or in nn.Buffer to "
+                            "keep it a buffer.",
+                            FutureWarning,
+                            stacklevel=_user_stacklevel(),
+                        )
         else:
             self._param_td = parameters
 
@@ -791,12 +956,23 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         # A non-persistent buffer has no key in a state dict, and the load
         # keeps it already: leave it out, so that the load takes the plain path.
         non_persistent = self._non_persistent_buffers_set
-        return {
+        # Assigning a Parameter to a leaf buffer moves its registration
+        # to the end of _parameters. Its leaf stays in the tensordict, and
+        # the first buffer added afterwards now lies inside the old count.
+        added = set()
+        for name in islice(self._parameters, n_params, None):
+            if "." in name:
+                continue
+            if n_buffers and name in self._param_td.keys():
+                n_buffers -= 1
+            else:
+                added.add(name)
+        added.update(
             name
-            for names, n in ((self._parameters, n_params), (self._buffers, n_buffers))
-            for name in islice(names, n, None)
+            for name in islice(self._buffers, n_buffers, None)
             if "." not in name and name not in non_persistent
-        } or None
+        )
+        return added or None
 
     def _count_leaves(self) -> tuple[int, int] | None:
         # The counts that _reset_params would record now, if each registry
@@ -889,14 +1065,13 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
 
     # Not @_lock_blocked: _unlock_and_set makes its check.
     @_unlock_and_set
-    def set(  # ty: ignore[invalid-attribute-override]  # _unlock_and_set returns the wrapped method
+    def set(
         self,
         key: NestedKey,
         item: CompatibleType,
         inplace: bool = False,
         *,
         non_blocking: bool = False,
-        **kwargs: Any,
     ) -> TensorDictBase: ...
 
     # Override: the base runs with _param_td unlocked, so that a lock=True
@@ -914,13 +1089,10 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         keys_to_update: Sequence[NestedKey] | None = None,
         is_leaf: Callable[[Type], bool] | None = None,
         update_batch_size: bool = False,
-        ignore_lock: bool = False,
         **kwargs,
     ) -> TensorDictBase:
-        if ignore_lock and ignore_lock is not _UPDATE_IGNORE_LOCK_WARNED:
-            _warn_update_ignore_lock(stacklevel=3)
         # inplace first: an update that is not in place reads no lock flag
-        if inplace and self._is_locked and not ignore_lock and self._param_td.is_locked:
+        if inplace and self._is_locked and self._param_td.is_locked:
             # The content is part of the locked graph and cannot be unlocked:
             # write in place through it, as a locked TensorDict does. The
             # entries stay the same tensors, so they need no new registration.
@@ -1210,7 +1382,13 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
                     # During some state-dict loads, we may encounter cases where pytorch does a getattr
                     #  with the module name
                     if item in self.keys():
-                        return TensorDictParams(self[item])
+                        # None converts as False does, but does not warn: the
+                        # constructor of self has.
+                        out = TensorDictParams(self[item], no_convert=None)
+                        if out.__dict__["no_convert"] is None:
+                            # not setattr: an entry can have this name
+                            out.__dict__["no_convert"] = False
+                        return out
                     raise e
         else:
             return super().__getattr__(item)
@@ -1385,11 +1563,23 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
     # Override: locks _param_td only if it is not locked already.
     def _propagate_lock(self, _lock_parents_weakrefs=None, *, is_compiling):
         """Registers the parent tensordict that handles the lock."""
+        if not is_compiling:
+            self._erase_late_cache()
         self._is_locked = True
         if not is_compiling:
             if _lock_parents_weakrefs is None:
                 _lock_parents_weakrefs = []
-            self._lock_parents_weakrefs += _lock_parents_weakrefs
+            # Extend one list in place, as _propagate_lock_dense does: of two
+            # threads that lock two parents of self, each keeps the parents
+            # that the other adds
+            d = self.__dict__
+            existing = d.get("__lock_parents_weakrefs")
+            if existing is None:
+                existing = d.setdefault("__lock_parents_weakrefs", [])
+                if existing is None:
+                    # a None stored by an unpickled state, as the getter reads it
+                    existing = d["__lock_parents_weakrefs"] = []
+            existing += _lock_parents_weakrefs
             _lock_parents_weakrefs.append(weakref.ref(self))
         # we don't want to double-lock the _param_td attrbute which is locked by default
         if not self._param_td.is_locked:
@@ -1414,13 +1604,13 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         if self._lock_content:
             return True
         param_td = self._param_td
+        if _is_tensorclass(type(param_td)):
+            # Nested fields refer to the backing TensorDict as their lock parent.
+            param_td = param_td._tensordict
         checked.append(param_td)
         if id(param_td) in unlocked:
             return True
         unlocked[id(param_td)] = param_td
-        if _is_tensorclass(type(param_td)):
-            # What the tensorclass fallback would call, without its warning.
-            return param_td._tensordict._unlock_dry_run(unlocked, checked)
         return param_td._unlock_dry_run(unlocked, checked)
 
     @property
@@ -1461,9 +1651,6 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         names=None,
     ): ...
 
-    @_carry_over
-    def _legacy_transpose(self, dim0, dim1): ...
-
     @_fallback
     def _transpose(self, dim0, dim1): ...
 
@@ -1485,24 +1672,11 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         dims: list[int] | None = None,
     ) -> TensorDictBase: ...
 
-    @_carry_over
-    def _legacy_permute(
-        self,
-        *dims_list: int,
-        dims: list[int] | None = None,
-    ) -> TensorDictBase: ...
-
     @_fallback
     def _squeeze(self, dim: int | None = None) -> TensorDictBase: ...
 
-    @_carry_over
-    def _legacy_squeeze(self, dim: int | None = None) -> TensorDictBase: ...
-
     @_fallback
     def _unsqueeze(self, dim: int) -> TensorDictBase: ...
-
-    @_carry_over
-    def _legacy_unsqueeze(self, dim: int) -> TensorDictBase: ...
 
     @_fallback
     def _cast_reduction(self, **kwargs): ...
@@ -1580,11 +1754,13 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
     @_fallback
     def _view(self, *args, **kwargs): ...
 
-    @_carry_over
-    def _legacy_view(self, *args, **kwargs): ...
-
     @_unlock_and_set
     def create_nested(self, key): ...
+
+    # Override: the wrapped tensordict creates every level of the path, also for
+    # a lazy stack that holds this instance (#4123)
+    def _create_nested_tuple(self, key):
+        self.create_nested(key)
 
     def __repr__(self):
         return f"TensorDictParams(params={self._param_td})"
@@ -1603,7 +1779,13 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
             return
         if is_leaf is None:
             is_leaf = _default_is_leaf
-        for v in self._param_td.values(include_nested, leaves_only, sort=sort):
+        # a field of a tensorclass can hide the method, and can hold a callable
+        td = self._param_td
+        if callable(getattr(type(td), "values", None)):
+            values = td.values
+        else:
+            values = _td_method(td, "values")
+        for v in values(include_nested, leaves_only, sort=sort):
             if not is_leaf(type(v)):
                 yield v
                 continue
@@ -1638,8 +1820,85 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         strict=True,
         assign=False,
         from_flatten=None,
-    ):
+    ) -> Self:
+        """Loads a state dict into the parameters and buffers, and returns ``self``.
+
+        Takes the state dicts that :meth:`~tensordict.TensorDictBase.load_state_dict`
+        takes. A call that raises because of the keys or the shapes of the
+        state dict changes nothing if ``assign=True``.
+
+        Args:
+            state_dict (OrderedDict): the state dict to load.
+            strict (bool, optional): if ``True``, a state dict whose keys are
+                not those of the tensordict raises a ``RuntimeError``. If
+                ``False``, the entries that the state dict does not have are
+                kept, and its other keys are ignored (they raise a
+                ``RuntimeError`` if the parameters are locked). Defaults to
+                ``True``.
+            assign (bool, optional): if ``False``, the values are copied in
+                place into the parameters and buffers. If ``True``, the
+                tensors of the state dict replace them, with their dtype and
+                device (but on the device of the tensordict, if it has one),
+                as in :meth:`torch.nn.Module.load_state_dict`. A tensor that
+                replaces a parameter becomes a parameter with the same
+                ``requires_grad``. A number, a tensor to broadcast, or an
+                integer tensor for a parameter that requires grad cannot be
+                the entry itself: it is copied into a new tensor with the
+                shape and the dtype of the entry. The entries are always
+                replaced, so build an optimizer after the call: one built
+                before keeps the old parameters, even with
+                :func:`torch.__future__.set_swap_module_params_on_conversion`.
+                The entries share the memory of the tensors of the state dict:
+                training after loading a memory-mapped checkpoint writes into
+                its files, which ``assign=False`` leaves alone. Defaults to
+                ``False``.
+            from_flatten (bool, optional): see
+                :meth:`~tensordict.TensorDictBase.load_state_dict`.
+
+        Returns:
+            ``self``.
+
+        Examples:
+            >>> import torch
+            >>> from tensordict import TensorDict
+            >>> from tensordict.nn import TensorDictParams
+            >>> params = TensorDictParams(TensorDict(w=torch.zeros(2)))
+            >>> weight = torch.ones(2, dtype=torch.float64)
+            >>> _ = params.load_state_dict({"w": weight}, assign=True)
+            >>> params["w"]
+            Parameter containing:
+            tensor([1., 1.], dtype=torch.float64, requires_grad=True)
+        """
         _metadata = getattr(state_dict, "_metadata", None)
+        has_non_tensor = False
+        if not assign and from_flatten is not False and _metadata is not None:
+            # A loop, not any(): every load that has _metadata runs it.
+            for meta in _metadata.values():
+                if isinstance(meta, dict) and "_non_tensor" in meta:
+                    has_non_tensor = True
+                    break
+        if has_non_tensor and _flat_state_dict_keys(
+            state_dict, _metadata
+        ) == _flat_keys(self._param_td):
+            # A flat state dict with the keys of the parameters, non-tensor
+            # entries included, which only its _metadata holds:
+            # TensorDict.load_state_dict reads it as it is (#3534). Load into a
+            # copy without values first, to raise before anything is written,
+            # then into a tensordict of the parameters and of the non-tensor
+            # entries themselves (#3540).
+            empty = self.data._fast_apply(
+                lambda x: torch.empty_like(x, device="meta"), propagate_lock=True
+            )
+            cast(TensorDictBase, empty).load_state_dict(
+                state_dict, strict=strict, from_flatten=from_flatten
+            )
+            data = self._param_td._fast_apply(
+                _data_and_non_tensor, is_leaf=_is_leaf_nontensor, propagate_lock=True
+            )
+            cast(TensorDictBase, data).load_state_dict(
+                state_dict, strict=strict, from_flatten=from_flatten
+            )
+            return self
 
         state_dict_tensors = {}
         state_dict = dict(state_dict)
@@ -1654,10 +1913,76 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         state_dict = collections.OrderedDict(state_dict)
         if _metadata is not None:
             state_dict._metadata = _metadata
-        self.data.load_state_dict(
+        if assign:
+            self._assign_state_dict(state_dict, strict, from_flatten)
+            return self
+        # load_state_dict returns the copy of the parameters that it loads.
+        data = self.data.load_state_dict(
             state_dict, strict=strict, assign=assign, from_flatten=from_flatten
         )
+        _write_back_files(self._param_td, data, "load_state_dict")
         return self
+
+    def _assign_state_dict(self, state_dict, strict, from_flatten):
+        # Raise what assign=False raises before anything is written: load into
+        # a copy without values.
+        # _fast_apply() returns a tensordict here, though its hint allows None.
+        empty = self.data._fast_apply(
+            lambda x: torch.empty_like(x, device="meta"), propagate_lock=True
+        )
+        cast(TensorDictBase, empty).load_state_dict(
+            state_dict, strict=strict, from_flatten=from_flatten
+        )
+        # Load into a tensordict of the entries, which reads every form of state
+        # dict. It has no device, so that the tensors stay as they are. The keys
+        # were checked above, and strict would refuse a nested tensordict that
+        # assign=False takes, now that it is a dict.
+        data = cast(TensorDictBase, self.data._fast_apply(lambda x: x, device=None))
+        entries: dict[NestedKey, Any] = dict(data.items(True, True))
+        # A list, which keeps the tensors, and so their ids, alive.
+        values: list[Any] = []
+        data.load_state_dict(
+            _read_state_dict(state_dict, values),
+            strict=False,
+            assign=True,
+            from_flatten=from_flatten,
+        )
+        loaded: dict[NestedKey, Any] = dict(data.items(True, True))
+        ids = {id(value) for value in values}
+        leaves = self._leaves_without_hooks(self._param_td, [])
+        assigned = {}
+        for name, key in self._leaf_keys().items():
+            dest = entries[key]
+            val = loaded.get(key, dest)
+            if val is dest:
+                continue
+            is_tensor = id(val) in ids
+            if not (
+                is_tensor
+                and val.shape == dest.shape
+                and (
+                    not leaves[name].requires_grad
+                    or (val.is_floating_point() or val.is_complex())
+                    and not val.is_inference()
+                )
+            ):
+                # A number, a tensor to broadcast, or one that can't require
+                # grad: copy it into a new tensor like the entry. A number has no
+                # device of its own, but an entry on meta could not hold it.
+                device = val.device if is_tensor or dest.is_meta else dest.device
+                val = torch.empty_like(dest, device=device).copy_(val.detach())
+            if isinstance(leaves[name], nn.Parameter) and not isinstance(
+                val, nn.Parameter
+            ):
+                # Here, and not in the loop that writes: it can raise.
+                val = _new_parameter(val, requires_grad=leaves[name].requires_grad)
+            assigned[name] = val
+        if assigned:
+            # Not through self: a subclass can override the method with torch's
+            # signature, without assign_only.
+            TensorDictParams._load_from_state_dict(
+                self, assigned, "", {}, strict, [], [], [], assign_only=True
+            )
 
     def _load_from_state_dict(
         self,
@@ -1668,12 +1993,19 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         missing_keys,
         unexpected_keys,
         error_msgs,
+        *,
+        assign_only=False,
     ):
+        # assign_only: only replace the leaves that state_dict names, whether
+        # they are registered or not, for load_state_dict(assign=True), which
+        # has checked the values.
         # Override: the leaves are registered under dotted names ("0.weight"),
         # which the base reads as submodules: it reports them as unexpected
         # keys, and its assign=True path cannot set them.
         # As in the base, None entries are not part of the state.
         names = {**self._parameters, **self._buffers}
+        if assign_only:
+            names = self._leaves_without_hooks(self._param_td, [])
         local_state = {name: dest for name, dest in names.items() if dest is not None}
         keys = None
         # The names that register_parameter and register_buffer added.
@@ -1722,7 +2054,7 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
                 state_dict[prefix + name] = dest
         # The tensordicts above the assigned leaves, by path.
         nodes = {}
-        if (
+        if assign_only or (
             local_metadata.get("assign_to_params_buffers", False)
             and not torch.__future__.get_swap_module_params_on_conversion()
         ):
@@ -1852,6 +2184,8 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
                             if plain or not isinstance(td, TensorDictParams):
                                 break
                             td = td._param_td
+        if assign_only:
+            return
         n = len(unexpected_keys)
         n_missing = len(missing_keys)
         n_errors = len(error_msgs)
@@ -2110,7 +2444,7 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
     @_apply_on_data
     def apply_(self, fn: Callable, *others, **kwargs) -> Self: ...
 
-    def _apply(self, fn, recurse=True):
+    def _erase_apply_caches(self):
         self._param_td._erase_cache()
         # A locked tensordict caches reads such as detach() and dtype: erase
         # them here and in the locked tensordicts that hold self (#3591).
@@ -2121,6 +2455,9 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
                 holder = ref()
                 if holder is not None and holder._cache is not None:
                     holder._erase_cache()
+
+    def _apply(self, fn, recurse=True):
+        self._erase_apply_caches()
         param_td = self._param_td
         self._param_td = param_td.copy()
         # Keep a list of buffers to update .data only
@@ -2207,6 +2544,13 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         cd = out._check_device(raise_exception=False)
         if not cd:
             out.auto_device_()
+        if param_td.is_locked:
+            # copy() above does not carry the lock: without it, module.to(...)
+            # or .double() would let the nested tensordicts take new keys.
+            self._param_td.lock_()
+        # A read in another thread while the parameters were swapped may have
+        # cached the old ones: erase the caches again.
+        self._erase_apply_caches()
         return out
 
 
@@ -2233,13 +2577,3 @@ def _empty_like(td: TensorDictBase, *args, **kwargs) -> TensorDictBase:
 
 
 _register_tensor_class(TensorDictParams)
-
-
-__getattr__ = deprecated_attributes(
-    __name__,
-    {
-        "TDPARAM_HANDLED_FUNCTIONS": (_TDPARAM_HANDLED_FUNCTIONS, None),
-        "implements_for_tdparam": (_implements_for_tdparam, None),
-    },
-    removal="0.17",
-)

@@ -12,11 +12,20 @@ from enum import Enum
 from typing import Any, Callable
 
 import torch
-from tensordict._deprecation import deprecated_attributes
 from tensordict._nestedkey import NestedKey
-from tensordict.utils import _ContextManager, _strtobool, unravel_key_list
+from tensordict.utils import (
+    _ContextManager,
+    _IN_THREAD,
+    _KEEPS_MODE,
+    _MAX_OPEN_BLOCKS,
+    _ModeManager,
+    _PROCESS_WIDE,
+    _strtobool,
+    _UNSET_MODE,
+    unravel_key_list,
+)
 from torch import nn
-from torch.compiler import is_compiling
+from torch.compiler import is_compiling, is_dynamo_compiling
 from torch.utils._contextlib import _DecoratorContextManager
 
 _dispatch_tdnn_modules = _ContextManager(
@@ -35,7 +44,18 @@ __all__ = [
     "set_composite_lp_aggregate",
 ]
 
-_skip_existing = _ContextManager(default=False)
+_skip_existing = _ModeManager(
+    default=False, what="skip-existing mode", setter="set_skip_existing"
+)
+
+
+# The largest whole number whose exp is finite in each dtype
+_EXP_LIMIT = {
+    torch.float16: 11,
+    torch.bfloat16: 88,
+    torch.float32: 88,
+    torch.float64: 709,
+}
 
 
 def inv_softplus(bias: float | torch.Tensor) -> float | torch.Tensor:
@@ -61,8 +81,22 @@ def inv_softplus(bias: float | torch.Tensor) -> float | torch.Tensor:
     is_tensor = True
     if not isinstance(bias, torch.Tensor):
         is_tensor = False
-        bias = torch.tensor(bias)
-    out = bias.expm1().clamp_min(1e-6).log()
+        number, bias = bias, torch.tensor(bias)
+        # type(), not isinstance(): an np.float64 is a float, but its tensor is
+        # float64 under any default dtype
+        if type(number) in (int, float):
+            dtype = torch.get_default_dtype()
+            if number >= _EXP_LIMIT[dtype]:
+                # exp(bias) can overflow, and log(exp(bias) - 1) rounds to bias (#3992)
+                return bias.to(dtype).item()
+            return bias.expm1().clamp_min(1e-6).log().item()
+    if not (bias.is_floating_point() or bias.is_complex()):
+        bias = bias.to(torch.get_default_dtype())
+    # The same for the entries of a tensor. The 0 in their place gives them a
+    # finite log, whose gradient torch.where drops: it would be nan
+    large = bias.expm1().isinf()
+    small = bias.masked_fill(large, 0)
+    out = torch.where(large, bias, small.expm1().clamp_min(1e-6).log())
     if not is_tensor and out.numel() == 1:
         return out.item()
     return out
@@ -246,10 +280,15 @@ class set_skip_existing(_DecoratorContextManager):
     Keyword Args:
         thread_local (bool, optional): if ``True``, the mode applies to the
             calling thread only, and blocks that other threads enter do not
-            change it. Inside the block, blocks without this flag that the
-            same thread enters stay in that thread too. Threads started inside
-            the block see the process-wide mode. If ``False``, the mode applies
-            to the whole process. Defaults to ``False``.
+            change it. Inside the block, blocks without this flag that the same
+            thread enters stay in that thread too. Threads started inside the
+            block see the process-wide mode. If ``False``, the mode applies to
+            the whole process. If unspecified (``None``), the mode applies to
+            the whole process, as with ``False``, and a thread that reads it
+            while the block is open in another thread, and that will read
+            another mode in TensorDict 0.18, gets a :class:`FutureWarning`, once
+            per thread. Starting with TensorDict 0.18, the default will change to
+            ``True``. See :ref:`thread-safety-modes`. Defaults to ``None``.
 
     Raises:
         RuntimeError: if a block with a mode other than ``False`` or ``None``
@@ -323,13 +362,25 @@ class set_skip_existing(_DecoratorContextManager):
         in_key_attr="in_keys",
         out_key_attr="out_keys",
         *,
-        thread_local: bool = False,
+        thread_local: bool | None = None,
     ):
         self.mode = unravel_key_list(mode) if isinstance(mode, list) else mode
         self.in_key_attr = in_key_attr
         self.out_key_attr = out_key_attr
         self.thread_local = thread_local
+        self._entered_compiled = False
         self._called = False
+
+    # The default block that eager code entered last with this instance, while it is
+    # open: its cell, or a mark (see _IN_THREAD). Threads can share an instance, so
+    # read it once per call.
+    _block: Any = None
+    # What a thread_local=False entry keeps for the exits: see enter_block
+    _token: Any = None
+    # Whether compiled code entered this instance, and no exit followed. Compiled
+    # code reads neither _block nor _token: it would compile again whenever eager
+    # code opens or closes a block
+    _entered_compiled: bool = False
 
     def clone(self) -> set_skip_existing:
         # override this method if your children class takes __init__ parameters
@@ -371,28 +422,115 @@ class set_skip_existing(_DecoratorContextManager):
         return super().__call__(wrapper)
 
     def __enter__(self) -> None:
-        if self.mode and is_compiling():
-            raise RuntimeError("skip_existing is not compatible with TorchDynamo.")
-        if self.thread_local:
-            self.prev = _skip_existing.get_thread_mode()
+        manager = _skip_existing
+        mode = self.mode
+        if mode:
+            if is_compiling():
+                raise RuntimeError("skip_existing is not compatible with TorchDynamo.")
+            eager = True
         else:
-            self.prev = _skip_existing.get_mode()
-        if self.mode is not None:
-            if self.thread_local:
-                _skip_existing.set_thread_mode(self.mode)
+            eager = mode is not None and not is_dynamo_compiling()
+        if self.thread_local:
+            self.prev = manager.get_thread_mode()
+        elif eager:
+            if self.thread_local is not None:
+                self.prev, self._token = manager.enter_block(mode)
+                return
+            # As in set_interaction_type
+            if not manager._has_thread_modes or manager._local.mode is _UNSET_MODE:
+                self.prev = manager._mode
+                stack = manager._local.stack
+                if stack and (manager._gave_up or len(stack) >= _MAX_OPEN_BLOCKS):
+                    manager.give_up()
+                    stack.clear()
+                self._block = cell = [mode]
+                stack.append(cell)
+                manager._open_default.append(None)
             else:
-                _skip_existing.set_mode(self.mode)
+                self.prev = manager._local.mode
+                self._block = _IN_THREAD
+            # Written through set_mode, as before
+            manager.set_mode(mode)
+            return
+        else:
+            self.prev = manager.get_mode()
+            if mode is None and not self._called:
+                pass  # raises below, and leaves no block open, as on main
+            elif is_dynamo_compiling():
+                self._entered_compiled = True
+            elif self.thread_local is None:
+                # A function decorated with set_skip_existing(None)
+                if manager._has_thread_modes and manager._local.mode is not _UNSET_MODE:
+                    self._block = _IN_THREAD
+                else:
+                    # It writes no mode; see _KEEPS_MODE
+                    stack = manager._local.stack
+                    view = stack[-1][0] if stack else manager._base_mode
+                    self._block = (
+                        _KEEPS_MODE,
+                        view if stack else _UNSET_MODE,
+                        # If prev is not the mode of 0.18 at entry (another
+                        # thread's block), a prev that differs from it at the
+                        # exit says nothing about the function
+                        self.prev is view or self.prev == view,
+                    )
+        if mode is not None:
+            if self.thread_local:
+                manager.set_thread_mode(mode)
+            else:
+                manager.set_mode(mode)
         elif not self._called:
             raise RuntimeError(
                 f"It seems you are using {type(self).__name__} as a context manager with ``None`` input. "
                 f"This behaviour is not allowed."
             )
+        elif self.thread_local and not is_dynamo_compiling():
+            if self.prev is _UNSET_MODE and manager._local.stack:
+                # A thread_local block that writes no mode, entered while this
+                # thread's default blocks are open: in 0.18 it saves their
+                # mode, which its exit restores as the thread's own, also when
+                # they end inside it
+                manager.give_up()
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        prev = self.prev
         if self.thread_local:
-            _skip_existing.set_thread_mode(self.prev)
+            _skip_existing.set_thread_mode(prev)
+            return
+        if is_dynamo_compiling():
+            _skip_existing.exit_compiled(self, prev)
+            return
+        block = self._block
+        if block.__class__ is list:
+            manager = _skip_existing
+            self._block = None
+            stack = manager._local.stack
+            if stack and stack[-1] is block:
+                # del, not pop(): no method lookup and no call
+                del stack[-1]
+                count = manager._open_default
+                if count:
+                    del count[-1]
+            else:
+                manager.close_out_of_order(stack, block)
+            if manager._has_thread_modes and manager._local.mode is not _UNSET_MODE:
+                # Out of order with a later thread_local block
+                manager.give_up()
+                manager._local.mode = prev
+            else:
+                manager._mode = prev
+        elif block is None and self._entered_compiled:
+            # Compiled code entered the block, and kept no record of it
+            self._entered_compiled = False
+            _ContextManager.set_mode(_skip_existing, prev)
+        elif self.thread_local is not None:
+            _skip_existing.exit_block(prev, self._token)
         else:
-            _skip_existing.set_mode(self.prev)
+            self._block = None
+            if block.__class__ is tuple:
+                _skip_existing.exit_keeps_mode(prev, block)
+            else:
+                _skip_existing.exit_in_thread(prev)
 
 
 class _set_skip_existing_None(set_skip_existing):
@@ -506,6 +644,22 @@ class _set_dispatch_td_nn_modules(_DecoratorContextManager):
             _dispatch_tdnn_modules.set_mode(prev)
 
 
+class _set_dispatch_td_nn_modules_thread_local(_set_dispatch_td_nn_modules):
+    """Like :class:`_set_dispatch_td_nn_modules`, but the mode applies to the calling thread only.
+
+    Blocks that other threads enter do not change it. Inside the block, blocks
+    of :class:`_set_dispatch_td_nn_modules` that the same thread enters stay in
+    that thread too. Threads started inside the block see the process-wide mode.
+    """
+
+    def __enter__(self):
+        self._saved_modes.append(_dispatch_tdnn_modules.get_thread_mode())
+        _dispatch_tdnn_modules.set_thread_mode(self.mode)
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        _dispatch_tdnn_modules.set_thread_mode(self._saved_modes.pop())
+
+
 # Reproduce StrEnum for python<3.11
 
 
@@ -538,12 +692,16 @@ class _StrEnum(str, Enum):
         return name.lower()
 
 
-_composite_lp_aggregate = _ContextManager(
+_composite_lp_aggregate = _ModeManager(
     default=(
         _strtobool(os.getenv("COMPOSITE_LP_AGGREGATE"))
         if os.getenv("COMPOSITE_LP_AGGREGATE") is not None
         else None
-    )
+    ),
+    what="log-prob aggregation mode",
+    setter="set_composite_lp_aggregate",
+    # composite_lp_aggregate() returns bool(mode): None and False read alike
+    normalize=bool,
 )
 
 
@@ -599,19 +757,26 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
     Keyword Args:
         thread_local (bool, optional): if ``True``, the mode applies to the
             calling thread only, and blocks that other threads enter do not
-            change it. Inside the block, blocks without this flag that the
-            same thread enters stay in that thread too. Threads started inside
-            the block see the process-wide mode. If ``False``, the mode applies
-            to the whole process. Defaults to ``False``.
+            change it. Inside the block, blocks without this flag that the same
+            thread enters stay in that thread too. Threads started inside the
+            block see the process-wide mode. If ``False``, the mode applies to
+            the whole process. If unspecified (``None``), the mode applies to
+            the whole process, as with ``False``, and a thread that reads it
+            while the block is open in another thread, and that will read
+            another mode in TensorDict 0.18, gets a :class:`FutureWarning`, once
+            per thread. Starting with TensorDict 0.18, the default will change to
+            ``True``. See :ref:`thread-safety-modes`. Defaults to ``None``.
 
     .. note:: Threads. The mode is process-wide by default, and is meant to
         be set once for the whole process, for example with :meth:`set`
         before you build the modules: it decides the keys of the
         log-probabilities, which the threads that write them and the threads
-        that read them must agree on. A ``with`` block in one thread also
-        changes the value in other threads at that time, unless it passes
-        ``thread_local=True``. A thread started inside a ``thread_local``
-        block reads the process-wide value, not the block's.
+        that read them must agree on. :meth:`set` sets the process-wide
+        default, now and after TensorDict 0.18. A ``with`` block in one thread
+        also changes the value in other threads at that time, unless it
+        passes ``thread_local=True``. A thread started inside a
+        ``thread_local=True`` block reads the process-wide value, not the
+        block's.
 
     Examples:
         >>> import torch
@@ -645,39 +810,118 @@ class set_composite_lp_aggregate(_DecoratorContextManager):
         self,
         mode: bool = True,
         *,
-        thread_local: bool = False,
+        thread_local: bool | None = None,
     ) -> None:
         super().__init__()
         self.mode = mode
         self.thread_local = thread_local
+        self._entered_compiled = False
+
+    # The default block that eager code entered last with this instance, while it is
+    # open: its cell, or a mark (see _IN_THREAD). Threads can share an instance, so
+    # read it once per call.
+    _block: Any = None
+    # What a thread_local=False entry keeps for the exits: see enter_block
+    _token: Any = None
+    # Whether compiled code entered this instance, and no exit followed. Compiled
+    # code reads neither _block nor _token: it would compile again whenever eager
+    # code opens or closes a block
+    _entered_compiled: bool = False
 
     def clone(self) -> set_composite_lp_aggregate:
         # override this method if your children class takes __init__ parameters
         return type(self)(self.mode, thread_local=self.thread_local)
 
     def __enter__(self) -> None:
-        if self.thread_local:
+        if self.thread_local is None and not is_dynamo_compiling():
+            manager = _composite_lp_aggregate
+            if not manager._has_thread_modes or manager._local.mode is _UNSET_MODE:
+                mode = self.mode
+                self.prev = manager._mode
+                stack = manager._local.stack
+                if stack and (manager._gave_up or len(stack) >= _MAX_OPEN_BLOCKS):
+                    manager.give_up()
+                    stack.clear()
+                # This thread's cell, and one count of an open default block
+                self._block = cell = [mode]
+                stack.append(cell)
+                manager._open_default.append(None)
+                manager._mode = mode
+            else:
+                # Inside this thread's own mode
+                self.prev = manager._local.mode
+                manager._local.mode = self.mode
+                self._block = _IN_THREAD
+        elif self.thread_local:
             self.prev = _composite_lp_aggregate.get_thread_mode()
             _composite_lp_aggregate.set_thread_mode(self.mode)
-        else:
+        elif is_dynamo_compiling():
+            # Compiled code sets the process-wide mode, as before
             self.prev = _composite_lp_aggregate.get_mode()
             _composite_lp_aggregate.set_mode(self.mode)
+            self._entered_compiled = True
+        else:
+            self.prev, self._token = _composite_lp_aggregate.enter_block(self.mode)
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        prev = self.prev
         if self.thread_local:
-            _composite_lp_aggregate.set_thread_mode(self.prev)
+            _composite_lp_aggregate.set_thread_mode(prev)
+            return
+        if is_dynamo_compiling():
+            _composite_lp_aggregate.exit_compiled(self, prev)
+            return
+        block = self._block
+        if block.__class__ is list:
+            manager = _composite_lp_aggregate
+            self._block = None
+            stack = manager._local.stack
+            if stack and stack[-1] is block:
+                # del, not pop(): no method lookup and no call
+                del stack[-1]
+                count = manager._open_default
+                if count:
+                    del count[-1]
+            else:
+                manager.close_out_of_order(stack, block)
+            if manager._has_thread_modes and manager._local.mode is not _UNSET_MODE:
+                # Out of order with a later thread_local block
+                manager.give_up()
+                manager._local.mode = prev
+            else:
+                manager._mode = prev
+        elif block is None and self._entered_compiled:
+            # Compiled code entered the block, and kept no record of it
+            self._entered_compiled = False
+            _ContextManager.set_mode(_composite_lp_aggregate, prev)
+        elif self.thread_local is None and block is not _PROCESS_WIDE:
+            self._block = None
+            _composite_lp_aggregate.exit_in_thread(prev)
         else:
-            _composite_lp_aggregate.set_mode(self.prev)
+            # thread_local=False, or set()
+            self._block = None
+            _composite_lp_aggregate.exit_block(prev, self._token)
 
     def set(self):
-        """Sets the mode, as entering the block does, until :meth:`unset` is called."""
-        self.__enter__()
+        """Sets the process-wide default, until :meth:`unset` is called.
+
+        Threads outside their own blocks with ``thread_local`` unspecified
+        read this value without a warning, now and in TensorDict 0.18. With
+        ``thread_local=True``, the value is set for the calling thread only.
+        """
+        if self.thread_local:
+            self.__enter__()
+        elif is_dynamo_compiling():
+            # The mode stays set, and compiled code keeps no record of the mode
+            # of 0.18: no thread gets a warning for this mode from now on
+            _composite_lp_aggregate._gave_up = True
+            self.__enter__()
+        else:
+            # As a thread_local=False block that stays open: __exit__ and
+            # unset() restore the mode, as after __enter__
+            self.prev, self._token = _composite_lp_aggregate.enter_block(self.mode)
+            self._block = _PROCESS_WIDE
 
     def unset(self):
         """Restores the mode that :meth:`set` replaced."""
         return self.__exit__(None, None, None)
-
-
-__getattr__ = deprecated_attributes(
-    __name__, {"StrEnum": (_StrEnum, None)}, removal="0.17"
-)

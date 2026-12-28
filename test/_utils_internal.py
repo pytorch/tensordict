@@ -8,8 +8,10 @@ import os
 import pathlib
 import shutil
 import tempfile
+import threading
 import types
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 from unittest import mock
 
@@ -28,17 +30,49 @@ from tensordict._lazy import LazyStackedTensorDict
 from tensordict.base import is_tensor_collection
 from tensordict.nn.params import TensorDictParams
 from tensordict.persistent import _has_h5 as _has_h5py
-from tensordict.utils import _check_recursive_properties, set_lazy_legacy
+from tensordict.utils import _check_recursive_properties
 
 
-def legacy_lazy_mode():
-    """Return ``set_lazy_legacy(True)``, without the warning that it is deprecated.
+class LockContention:
+    """Pause the first operation until the second blocks on the lock or finishes.
 
-    The legacy lazy mode stays tested until it is removed.
+    Wrap the real lock so a failed nonblocking acquire signals contention.
+    If the second operation bypasses the lock, it finishes while the first
+    is paused, exposing a stale read or a lost write without a timed join.
     """
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", "The legacy lazy mode", DeprecationWarning)
-        return set_lazy_legacy(True)
+
+    def __init__(self, monkeypatch, owner, name):
+        self._paused = threading.Event()
+        self._resume = threading.Event()
+        self._lock = getattr(owner, name, None)
+        if self._lock is not None:
+            monkeypatch.setattr(owner, name, self)
+
+    def __enter__(self):
+        if not self._lock.acquire(blocking=False):
+            self._resume.set()
+            self._lock.acquire()
+
+    def __exit__(self, *exc):
+        self._lock.release()
+
+    def pause(self):
+        if not self._paused.is_set():
+            self._paused.set()
+            if not self._resume.wait(timeout=10):
+                raise TimeoutError("Second operation did not reach the lock or finish")
+
+    def run(self, first, second):
+        with ThreadPoolExecutor(1) as pool:
+            worker = pool.submit(first)
+            try:
+                if not self._paused.wait(timeout=10):
+                    raise TimeoutError("First operation did not pause")
+                second_result = second()
+            finally:
+                self._resume.set()
+                first_result = worker.result(timeout=10)
+            return first_result, second_result
 
 
 def streaming_dataset(**kwargs):
@@ -336,63 +370,16 @@ class TestTensorDictsBase:
 
     @classmethod
     def memmap_td(cls, device):
-        path = pathlib.Path(cls.temp_path_memmap.name)
-        shutil.rmtree(path)
+        # One subdirectory per thread, so that tests running in several threads
+        # at once don't empty each other's
+        path = pathlib.Path(cls.temp_path_memmap.name) / str(threading.get_ident())
+        if path.exists():
+            shutil.rmtree(path)
         path.mkdir()
         return cls.td(device).memmap_(path)
 
     TYPES_DEVICES += [["memmap_td", torch.device("cpu")]]
     TYPES_DEVICES_NOLAZY += [["memmap_td", torch.device("cpu")]]
-
-    @classmethod
-    @legacy_lazy_mode()
-    def permute_td(cls, device):
-        return TensorDict(
-            source={
-                "a": torch.randn(3, 1, 4, 2, 5),
-                "b": torch.randn(3, 1, 4, 2, 10),
-                "c": torch.randint(10, (3, 1, 4, 2, 3)),
-            },
-            batch_size=[3, 1, 4, 2],
-            device=device,
-        ).permute(2, 0, 3, 1)
-
-    for device in get_available_devices():
-        TYPES_DEVICES += [["permute_td", device]]
-
-    @classmethod
-    @legacy_lazy_mode()
-    def unsqueezed_td(cls, device):
-        td = TensorDict(
-            source={
-                "a": torch.randn(4, 3, 2, 5),
-                "b": torch.randn(4, 3, 2, 10),
-                "c": torch.randint(10, (4, 3, 2, 3)),
-            },
-            batch_size=[4, 3, 2],
-            device=device,
-        )
-        return td.unsqueeze(-1)
-
-    for device in get_available_devices():
-        TYPES_DEVICES += [["unsqueezed_td", device]]
-
-    @classmethod
-    @legacy_lazy_mode()
-    def squeezed_td(cls, device):
-        td = TensorDict(
-            source={
-                "a": torch.randn(4, 3, 1, 2, 1, 5),
-                "b": torch.randn(4, 3, 1, 2, 1, 10),
-                "c": torch.randint(10, (4, 3, 1, 2, 1, 3)),
-            },
-            batch_size=[4, 3, 1, 2, 1],
-            device=device,
-        )
-        return td.squeeze(2)
-
-    for device in get_available_devices():
-        TYPES_DEVICES += [["squeezed_td", device]]
 
     @classmethod
     def td_reset_bs(cls, device):

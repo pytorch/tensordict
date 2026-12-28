@@ -13,7 +13,7 @@ from typing import Any, Literal, TYPE_CHECKING
 
 import torch
 from tensordict._td import TensorDict
-from tensordict.base import is_tensor_collection, TensorDictBase
+from tensordict.base import _refuse_packed, is_tensor_collection, TensorDictBase
 from tensordict.tensorclass import NonTensorStack
 from tensordict.utils import _user_stacklevel, is_non_tensor, NestedKey, unravel_key
 
@@ -518,6 +518,7 @@ def to_arrow(td: TensorDictBase) -> pyarrow.Table:
         obs: struct<y: int64>
           child 0, y: int64
     """
+    _refuse_packed(td, "to_arrow")
     pa = _import_pyarrow()
     _check_pyarrow_version(pa, "to_arrow")
     if td.batch_dims != 1:

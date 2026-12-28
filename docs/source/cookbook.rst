@@ -74,8 +74,8 @@ Variable-length attention kernels, such as FlashAttention's
 ``torch.nn.attention.varlen.varlen_attn``, take a batch without padding: the
 tokens of all the sequences one after the other in one dimension, the offsets
 where each sequence starts (``cu_seqlens``, which ends with the total number
-of tokens), and the longest length. Point clouds and graphs use the same
-packed layout, for example the ``ptr`` and ``batch`` tensors of PyG.
+of tokens), and the longest length. A :class:`~tensordict.Packed` entry holds
+the same layout and its offsets (:ref:`packed-entries`).
 
 From a list of samples
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -214,6 +214,57 @@ costly to the least, to the rank with the lowest total so far:
 With many sequences on each rank, this greedy is usually within a fraction
 of a percent of the best balance. For a tighter one, use the Karmarkar-Karp
 heuristic (the largest differencing method).
+
+.. _cookbook-packed-samples:
+
+Compute on molecules, meshes, or graphs of different sizes
+----------------------------------------------------------
+
+Put what varies in size in :class:`~tensordict.Packed` fields, to compute on
+all the samples in one call (:ref:`packed-entries` explains them). Bonds, like
+the edges of a graph or the faces of a mesh, hold atom numbers that start at 0
+in each molecule. ``global_index`` turns them into rows of ``atoms``. Without
+it, or with numbers that start at 1, you get wrong atoms and no error:
+
+  >>> from tensordict import Packed, TensorClass
+  >>> class Atoms(TensorClass):
+  ...     pos: torch.Tensor  # [atoms, 3]
+  >>> class Bonds(TensorClass):
+  ...     ends: torch.Tensor  # [bonds, 2], two atom numbers
+  >>> class Molecule(TensorClass):
+  ...     atoms: Packed[Atoms]
+  ...     bonds: Packed[Bonds]
+  >>> def chain(n):
+  ...     atoms = Atoms(torch.rand(n, 3), batch_size=[n])
+  ...     ends = torch.stack([torch.arange(n - 1), torch.arange(1, n)], -1)
+  ...     return Molecule(Packed(atoms), Packed(Bonds(ends, batch_size=[n - 1])), batch_size=[])
+  >>> batch = torch.stack([chain(3), chain(5), chain(2)])
+  >>> ends = batch.atoms.global_index(batch.bonds.rows.ends, batch.bonds)
+  >>> ends.tolist()
+  [[0, 1], [1, 2], [3, 4], [4, 5], [5, 6], [6, 7], [8, 9]]
+  >>> start, end = batch.atoms.rows.pos[ends].unbind(1)
+  >>> length = batch.bonds.segment_reduce((end - start).norm(dim=-1), "mean")  # NaN without bonds
+
+:doc:`tutorials/packed_crystals` trains a graph network on such batches.
+
+The rows of a packed entry can hold another one. A protein has residues, and
+each residue has atoms. Reduce from atoms to residues, then to proteins:
+
+  >>> class Residues(TensorClass):
+  ...     atoms: Packed[Atoms]
+  >>> class Protein(TensorClass):
+  ...     residues: Packed[Residues]
+  >>> def protein(*counts):  # the number of atoms of each residue
+  ...     atoms = Atoms(torch.rand(sum(counts), 3), batch_size=[sum(counts)])
+  ...     residues = Residues(Packed(atoms, counts=counts), batch_size=[len(counts)])
+  ...     return Protein(Packed(residues), batch_size=[])
+  >>> residues = torch.stack([protein(4, 6), protein(5, 1, 2)]).residues
+  >>> atoms = residues.rows.atoms
+  >>> residues.counts, atoms.counts
+  (tensor([2, 3]), tensor([4, 6, 5, 1, 2]))
+  >>> center = atoms.segment_reduce(atoms.rows.pos, "mean")  # one per residue
+  >>> residues.segment_reduce(center, "mean").shape  # the mean over residues, not over atoms
+  torch.Size([2, 3])
 
 Load a memory-mapped dataset with a DataLoader
 ----------------------------------------------
@@ -444,7 +495,6 @@ and run it with ``python``. It normalizes each image of a dataset on disk:
                num_workers=2,
                chunksize=100,
                out=out,
-               generator=torch.default_generator,
            )
            print(out["image"][0].mean().abs() < 1e-5)  # tensor(True)
 

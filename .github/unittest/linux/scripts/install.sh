@@ -41,7 +41,7 @@ printf "* Installing tensordict\n"
 # Install runtime deps explicitly (except torch/torchvision, which setup_env.sh installs),
 # then install tensordict without resolving dependencies to avoid any solver changing
 # the PyTorch build (stable vs nightly).
-python -m pip install -U packaging pyvers
+python -m pip install -U packaging
 python -m pip install redis pandas pyarrow
 # Test with the newest NumPy for this Python, or with NUMPY_SPEC (such as "<2")
 # when the job sets it. mosaicml-streaming caps NumPy below 2.2, but the to_mds

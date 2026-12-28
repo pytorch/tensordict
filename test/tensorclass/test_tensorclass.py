@@ -4,12 +4,14 @@
 # LICENSE file in the root directory of this source tree.
 from __future__ import annotations
 
+import _thread
 import argparse
 import ast
 import collections
 import contextlib
 import copy
 import dataclasses
+import functools
 import importlib.util
 import inspect
 import itertools
@@ -20,15 +22,18 @@ import pickle
 import re
 import runpy
 import shutil
+import signal
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 import types
 import warnings
 import weakref
 import zipfile
 from collections import UserDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import field
 from multiprocessing import Pool
 from pathlib import Path
@@ -51,11 +56,10 @@ import pytest
 import tensordict.base as tensordict_base
 import tensordict.utils
 import torch
-from _utils_internal import is_npu_available
+from _utils_internal import is_npu_available, LockContention
 from tensordict import (
     assert_allclose_td,
     is_tensorclass,
-    lazy_legacy,
     LazyStackedTensorDict,
     MemoryMappedTensor,
     MetaData,
@@ -64,7 +68,6 @@ from tensordict import (
     NonTensorStack,
     pad_sequence,
     set_capture_non_tensor_stack,
-    set_get_defaults_to_none,
     set_list_to_stack,
     set_printoptions,
     TensorClass,
@@ -74,17 +77,18 @@ from tensordict import (
     TypedTensorDict,
     UnbatchedTensor,
 )
-from tensordict._lazy import _PermutedTensorDict, _ViewedTensorDict
 from tensordict._td import lazy_stack
-from tensordict._utils_options import _set_capture_non_tensor_stack, _set_list_to_stack
+from tensordict._ucxx import _infer_device
 from tensordict.base import (
     _GENERIC_NESTED_ERR,
-    _get_defaults_to_none,
-    _set_get_defaults_to_none,
 )
 from tensordict.nn import TensorDictParams
-from tensordict.tensorclass import _TensorClassMeta, from_dataclass
-from tensordict.utils import _check_recursive_properties
+from tensordict.tensorclass import (
+    _METHOD_FIELD_NAMES,
+    _TensorClassMeta,
+    from_dataclass,
+)
+from tensordict.utils import _check_recursive_properties, _split_tensordict
 from torch import Tensor
 
 _has_streaming = importlib.util.find_spec("streaming", None) is not None
@@ -105,6 +109,10 @@ else:
 # Capture all warnings
 pytestmark = [
     pytest.mark.filterwarnings("error"),
+    # #3815: their tests wrap tensorclasses with float tensors
+    pytest.mark.filterwarnings(
+        "ignore:TensorDictParams keeps the float tensors inside a tensorclass"
+    ),
     pytest.mark.filterwarnings(
         "ignore:type_hints are none, cannot perform auto-casting"
     ),
@@ -308,19 +316,10 @@ def test_tensorclass_stub_methods():
         )
 
 
-# Names on which the TensorClass stub and runtime tensorclasses differ on purpose.
-_TENSORCLASS_STUB_EXCLUSIONS = {
-    # Deprecated (removed in TensorDict 0.17). It forwards to
-    # LazyStackedTensorDict.extend, so it works only when the tensorclass wraps
-    # a lazy stack; TensorDictBase has no extend.
-    "extend",
-}
-
-
 @pytest.mark.skipif(IS_FB, reason="not working on fbcode")
 @pytest.mark.parametrize("form", ["decorator", "subclass"])
 def test_tensorclass_instance_methods(form):
-    exclusions = set(_TENSORCLASS_STUB_EXCLUSIONS)
+    exclusions = set()
     if form == "decorator":
 
         @tensorclass
@@ -345,8 +344,6 @@ def test_tensorclass_instance_methods(form):
 @pytest.mark.skipif(IS_FB, reason="not working on fbcode")
 @pytest.mark.parametrize("cls", [NonTensorDataBase, NonTensorStack])
 def test_non_tensor_stub_maybe_to_stack(cls):
-    # The deprecation warning of NonTensorStack.from_nontensordata points to
-    # NonTensorData.maybe_to_stack.
     assert hasattr(cls, "maybe_to_stack")
     stub_attrs = _get_class_attrs_from_pyi(
         str(_TENSORDICT_DIR / "tensorclass.pyi"), cls.__name__
@@ -2867,6 +2864,35 @@ class _SetattrProperty(_SetattrPropertyBase):
         self.set("x", value * 2)
 
 
+# The classes of TestSubClassing.test_decorator_setattr_super_setattr (#3947),
+# at module level so that they pickle
+@tensorclass
+class _DecoratedSetattrSuper:
+    x: torch.Tensor
+    s: str = "a"
+
+    def __setattr__(self, key, value):
+        super().__setattr__(key, value)
+
+
+@tensorclass
+class _DecoratedSetattrTransform:
+    x: torch.Tensor
+
+    def __setattr__(self, key, value):
+        if key == "x":
+            value = value + 1
+        super().__setattr__(key, value)
+
+
+@tensorclass
+class _DecoratedSetattrDict:
+    x: torch.Tensor
+
+    def __setattr__(self, key, value):
+        self.__dict__[key] = value
+
+
 @pytest.mark.parametrize("form", ["subclass", "decorator"])
 def test_tensorclass_keeps_its_docstring(form):
     # A tensorclass keeps its own docstring (help(), IDEs and the API docs
@@ -2997,17 +3023,12 @@ class TestTensorClass:
             ):
                 Data(x=x, y=y, extra=x)
         else:
-            # Until TensorDict 0.17, a tensor_only class stores the argument
-            # and warns.
-            with pytest.warns(
-                DeprecationWarning,
-                match=re.escape(
-                    "Passing arguments that are not fields (['extra']) to the "
-                    "tensor_only tensorclass Data"
-                ),
-            ) as record:
+            # Since TensorDict 0.17, a tensor_only class raises too.
+            with pytest.raises(
+                AttributeError,
+                match=re.escape("Cannot set the attribute 'extra': Data has no such"),
+            ):
                 Data(x=x, y=y, extra=x)
-            assert record[0].filename == __file__
         # None values must still enter non-tensor storage.
         assert Data(x=x, y=None, batch_size=[3]).y is None
 
@@ -3099,12 +3120,10 @@ class TestTensorClass:
             batch_size=[3],
         )
         for key in [("x", "y"), ("x", "y", "z"), ("inner", "a", "y")]:
-            with pytest.warns(
-                FutureWarning, match="is a Tensor, not a tensordict.*TensorDict 0.17"
-            ):
-                assert data.get(key) is None
-            with pytest.warns(FutureWarning, match="TensorDict 0.17"):
-                assert data.get(key, as_list=True) is None
+            with pytest.raises(ValueError, match="is a Tensor, not a tensordict"):
+                data.get(key)
+            with pytest.raises(ValueError, match="is a Tensor, not a tensordict"):
+                data.get(key, as_list=True)
         with warnings.catch_warnings(record=True) as record:
             warnings.simplefilter("always")
             # an explicit default is returned, as TensorDict.get does
@@ -3123,29 +3142,14 @@ class TestTensorClass:
         with pytest.raises(ValueError, match="'t' is a Tensor, not a tensordict"):
             data.get(("td", "t", "y"))
 
-    @pytest.mark.parametrize("defaults_to_none", [True, False])
-    def test_get_default_set_get_defaults_to_none(self, defaults_to_none):
+    def test_get_default_none(self):
         @tensorclass
         class Data:
             a: torch.Tensor
 
         data = Data(a=torch.zeros(3), batch_size=[3])
-        set_back = _get_defaults_to_none()
-        try:
-            with pytest.warns(
-                DeprecationWarning, match="set_get_defaults_to_none.*0.17"
-            ):
-                set_get_defaults_to_none(defaults_to_none)
-            if defaults_to_none:
-                assert data.get("b") is None
-                assert data.get_at("b", 0) is None
-            else:
-                with pytest.raises(AttributeError):
-                    data.get("b")
-                with pytest.raises(AttributeError):
-                    data.get_at("b", 0)
-        finally:
-            _set_get_defaults_to_none(set_back)
+        assert data.get("b") is None
+        assert data.get_at("b", 0) is None
 
     def test_backward(self):
         @tensorclass
@@ -3356,13 +3360,12 @@ class TestTensorClass:
         data3 = MyData(D, B, A, C=C, E=E, batch_size=[3, 4])
         data4 = MyData(D, B, A, C, E=E, batch_size=[3, 4])
         data5 = MyData(D, B, A, C, E, batch_size=[3, 4])
-        with _set_capture_non_tensor_stack(True):
-            data = torch.stack([data1, data2, data3, data4, data5], 0)
+        data = torch.stack([data1, data2, data3, data4, data5], 0)
         assert (data.A == A).all()
         assert (data.B == B).all()
         assert (data.C == C).all()
         assert (data.D == D).all()
-        assert data.E == E
+        assert data.get("E") == [[[E] * 4] * 3] * 5
 
     def test_attributes(self):
         X = torch.ones(3, 4, 5)
@@ -3695,7 +3698,16 @@ class TestTensorClass:
         calls.clear()
         future = data.consolidate(num_threads=2, return_early=True)
         assert calls == []
+        start = threading.Barrier(8, timeout=10)
+
+        def wait(_):
+            start.wait()
+            return future.result()
+
+        with ThreadPoolExecutor(8) as pool:
+            results = list(pool.map(wait, range(8)))
         result = future.result()
+        assert all(other is result for other in results)
         assert isinstance(result, CheckedData)
         assert len(calls) == 1
         torch.testing.assert_close(calls[0], torch.ones(3))
@@ -3816,14 +3828,12 @@ class TestTensorClass:
         assert batch.x.dtype == torch.float32
 
     def test_default(self):
-        with pytest.warns(FutureWarning, match="MyData.y is shared"):
-
-            @tensorclass
-            class MyData:
-                X: torch.Tensor = (
-                    None  # TODO: do we want to allow any default, say an integer?
-                )
-                y: torch.Tensor = torch.ones(3, 4, 5)
+        @tensorclass
+        class MyData:
+            X: torch.Tensor = (
+                None  # TODO: do we want to allow any default, say an integer?
+            )
+            y: torch.Tensor = torch.ones(3, 4, 5)
 
         data = MyData(batch_size=[3, 4])
         assert (data.y == 1).all()
@@ -3875,7 +3885,8 @@ class TestTensorClass:
         assert len(calls) == 1
 
     def test_tensor_default_warns(self):
-        # A tensor default is shared by every instance; 0.17 copies it (#3095)
+        # Since TensorDict 0.17, each instance gets its own copy of a tensor
+        # default, without a warning (#3095)
         def messages(record):
             return [
                 str(w.message)
@@ -3893,20 +3904,13 @@ class TestTensorClass:
             class Deco:
                 weight: torch.Tensor = torch.nn.Parameter(torch.zeros(()))
 
-            class Child(Sub):  # the inherited field warned already
+            class Child(Sub):
                 x: torch.Tensor = None
 
-        found = messages(record)
-        assert len(found) == 2, found
-        assert found[0].startswith("The Tensor default of the field Sub.step ")
-        assert found[1].startswith("The Parameter default of the field Deco.weight ")
-        assert "default_factory=lambda: torch.tensor(0)" in found[0]
-        (sub_warning,) = (w for w in record if str(w.message) == found[0])
-        assert sub_warning.category is FutureWarning
-        assert sub_warning.filename == __file__
+        assert not messages(record)
         a, b = Sub(), Sub()
         a.step.add_(1)
-        assert b.step == 1  # unchanged until 0.17
+        assert b.step == 0 and Child().step == 0
 
         with warnings.catch_warnings(record=True) as record:
             warnings.simplefilter("always")
@@ -3930,10 +3934,8 @@ class TestTensorClass:
             # an instance's values are deep-copied: nothing changes in 0.17
             from_dataclass(Cfg())
             TensorDict.from_dataclass(Cfg(), as_tensorclass=True)
-        # only Silent() casting b to a 0-d tensor warns (#1199), not a default
-        assert [m.split(" is stored")[0] for m in messages(record)] == [
-            "The int given to the field 'b' of Silent"
-        ]
+        # Silent() keeps b as a Python value (#1199), and no default warns
+        assert messages(record) == []
 
     @pytest.mark.parametrize("pre_dataclass", [False, True])
     def test_defaultfactory_init_false_setattr(self, pre_dataclass):
@@ -3979,11 +3981,6 @@ class TestTensorClass:
             for name, option in [
                 ("y", "init=False: __init__ still takes the field as an argument."),
                 ("z", "compare=False: == and != still compare the field."),
-                (
-                    "w",
-                    "kw_only=True: __init__ still takes the field as a positional "
-                    "argument, and warns when it does.",
-                ),
             ]
         )
 
@@ -4031,10 +4028,8 @@ class TestTensorClass:
 
     @pytest.mark.parametrize("style", ["subclass", "decorator"])
     def test_positional_args_signature(self, style):
-        # Positional arguments go to the fields in order, keyword-only and
-        # init=False fields included. A call that this order makes raise
-        # follows the signature, and a call that the signature maps
-        # differently warns: 0.17 makes the signature the rule (#3100).
+        # Positional arguments follow the signature, as in dataclasses: it
+        # leaves out keyword-only and init=False fields (#3100).
         def make(name, annotations, namespace, base=None):
             namespace = {"__annotations__": annotations, **namespace}
             if style == "subclass":
@@ -4080,40 +4075,22 @@ class TestTensorClass:
             check(K(b=t1, a=t0, batch_size=[2]), a=0, b=1)
             check(L(t1, batch_size=[2]), a=1, b=None)
 
-        # calls that the signature maps differently keep their result and warn
-        for cls, args, expected, moved in [
-            (K, (t0, t1), {"a": 0, "b": 1}, ["a", "b"]),
-            (F, (t1,), {"a": 1, "b": None}, ["a"]),
-            (F, (t1, t0), {"a": 1, "b": 0}, ["a", "b"]),
-            (L, (t1, t0), {"a": 1, "b": 0}, ["b"]),
-            (KC, (t0, t1, t1), {"a": 0, "b": 1, "c": 1}, ["a", "b", "c"]),
-        ]:
-            with warnings.catch_warnings(record=True) as record:
-                warnings.simplefilter("always")
-                check(cls(*args, batch_size=[2]), **expected)
-            (warning,) = record
-            assert warning.category is FutureWarning
-            assert warning.filename == __file__
-            message = str(warning.message)
-            name = cls.__name__
-            assert message.startswith(
-                f"{name}() assigns positional arguments to the fields in the "
-                "order they are declared"
-            )
-            assert f"this call sets {', '.join(map(repr, moved))} by position" in (
-                message
-            )
-            assert "Starting with TensorDict 0.17, the default will change" in message
-            assert message.endswith(
-                f"pass these fields by keyword: "
-                f"{name}({', '.join(f'{key}=...' for key in moved)})."
-            )
+        # since TensorDict 0.17, positional arguments follow the signature
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            check(K(t0, a=t1, batch_size=[2]), a=1, b=0)
+            check(F(t1, batch_size=[2]), a=None, b=1)
+            check(L(t1, batch_size=[2]), a=1, b=None)
+            check(KC(t1, t0, a=t0, batch_size=[2]), a=0, b=1, c=0)
+            for cls, args in [(K, (t0, t1)), (F, (t1, t0)), (L, (t1, t0))]:
+                with pytest.raises(TypeError, match="positional arguments but 3"):
+                    cls(*args, batch_size=[2])
         # calls that raise either way raise as before, without a warning
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             with pytest.raises(TypeError, match="missing 1 required positional"):
                 K(t1, batch_size=[2])
-            with pytest.raises(TypeError, match="3 positional arguments but 4"):
+            with pytest.raises(TypeError, match="positional arguments but 4"):
                 K(t0, t1, t1, batch_size=[2])
 
         # A class with a custom __setattr__, whose dataclass __init__ rejects
@@ -4153,8 +4130,8 @@ class TestTensorClass:
             data = A(t1, 3.0, t0, batch_size=[2])
         check(data, x=1, y=0)
         assert scales == [3.0]
-        with pytest.warns(FutureWarning, match="this call sets 'y' by position"):
-            check(A(t1, t0, batch_size=[2]), x=1, y=0)
+        check(A(t1, t0, batch_size=[2]), x=1, y=None)
+        assert scales[-1] is t0
 
     @pytest.mark.parametrize("style", ["subclass", "decorator"])
     def test_class_kw_only(self, style):
@@ -4347,11 +4324,10 @@ class TestTensorClass:
         torch.testing.assert_close(data.x, ones)
         assert data.y is None
         assert "scale" not in data.to_dict()
-        # the signature would pass twos to scale (#3100)
-        with pytest.warns(FutureWarning, match="this call sets 'y' by position"):
-            data = MyNoPostInit(ones, twos, batch_size=[3])
+        # positional arguments follow the signature: twos goes to scale (#3100)
+        data = MyNoPostInit(ones, twos, batch_size=[3])
         torch.testing.assert_close(data.x, ones)
-        torch.testing.assert_close(data.y, twos)
+        assert data.y is None
 
     def test_init_var_post_init_default(self):
         # A __post_init__ that gives the InitVar a default of its own gets
@@ -4369,11 +4345,10 @@ class TestTensorClass:
         data = MyData(x=ones, batch_size=[3])
         torch.testing.assert_close(data.x, ones * 5)
         torch.testing.assert_close(data.clone().x, ones * 25)
-        # the signature would pass twos to scale (#3100)
-        with pytest.warns(FutureWarning, match="this call sets 'y' by position"):
-            data = MyData(ones, twos, batch_size=[3])
-        torch.testing.assert_close(data.x, ones * 5)
-        torch.testing.assert_close(data.y, twos)
+        # positional arguments follow the signature: twos goes to scale (#3100)
+        data = MyData(ones, twos, batch_size=[3])
+        torch.testing.assert_close(data.x, ones * 2)
+        assert data.y is None
         torch.testing.assert_close(
             MyData(x=ones, scale=3.0, batch_size=[3]).x, ones * 3
         )
@@ -4394,11 +4369,10 @@ class TestTensorClass:
                 super().__setattr__(key, value)
 
         ones, twos = torch.ones(3), torch.full((3,), 2.0)
-        # the signature would pass twos to scale (#3100)
-        with pytest.warns(FutureWarning, match="this call sets 'y' by position"):
-            data = MyData(ones, twos, batch_size=[3])
-        torch.testing.assert_close(data.x, ones)
-        torch.testing.assert_close(data.y, twos)
+        # positional arguments follow the signature: twos goes to scale (#3100)
+        data = MyData(ones, twos, batch_size=[3])
+        torch.testing.assert_close(data.x, ones * 2)
+        assert data.y is None
         torch.testing.assert_close(
             MyData(x=ones, scale=3.0, batch_size=[3]).x, ones * 3
         )
@@ -4444,11 +4418,10 @@ class TestTensorClass:
         )
         cls = from_dataclass(MyDataClass)
         ones, twos = torch.ones(3), torch.full((3,), 2.0)
-        # the signature would pass twos to scale (#3100)
-        with pytest.warns(FutureWarning, match="this call sets 'y' by position"):
-            data = cls(ones, twos, batch_size=[3])
+        # positional arguments follow the signature: twos goes to scale (#3100)
+        data = cls(ones, twos, batch_size=[3])
         torch.testing.assert_close(data.x, ones)
-        torch.testing.assert_close(data.y, twos)
+        assert data.y is None
         torch.testing.assert_close(cls(x=ones, scale=3.0, batch_size=[3]).x, ones)
 
     def test_field_repr_false(self):
@@ -4901,16 +4874,14 @@ class TestTensorClass:
             a: torch.Tensor
 
         x = MyDataClass(a=0, b=torch.zeros(()), c="c")
-        with pytest.warns(FutureWarning, match="TensorDict 0.17"):
-            cls = from_dataclass(MyDataClass, autocast=True, nocast=True)
-        assert cls._autocast and cls._nocast
-        with pytest.warns(FutureWarning, match="TensorDict 0.17"):
-            assert is_tensorclass(from_dataclass(x, autocast=True, nocast=True))
+        # Since TensorDict 0.17, as @tensorclass does
+        with pytest.raises(TypeError, match="exclusive"):
+            from_dataclass(MyDataClass, autocast=True, nocast=True)
+        with pytest.raises(TypeError, match="exclusive"):
+            from_dataclass(x, autocast=True, nocast=True)
         for flag in ("autocast", "nocast"):
-            with pytest.warns(FutureWarning, match="TensorDict 0.17"):
-                cls = from_dataclass(Tensors, tensor_only=True, **{flag: True})
-            assert cls._tensor_only and getattr(cls, f"_{flag}")
-            # An instance raises already.
+            with pytest.raises(TypeError, match="exclusive"):
+                from_dataclass(Tensors, tensor_only=True, **{flag: True})
             with pytest.raises(TypeError, match="exclusive"):
                 from_dataclass(
                     Tensors(torch.zeros(())), tensor_only=True, **{flag: True}
@@ -4922,11 +4893,10 @@ class TestTensorClass:
             from_dataclass(Tensors, tensor_only=True)
             # The flags are not used with dest_cls or for a tensorclass type.
             dest_cls = from_dataclass(MyDataClass)
-            with pytest.warns(FutureWarning, match="keeping the Python value"):
-                assert isinstance(
-                    from_dataclass(x, dest_cls=dest_cls, autocast=True, nocast=True),
-                    dest_cls,
-                )
+            assert isinstance(
+                from_dataclass(x, dest_cls=dest_cls, autocast=True, nocast=True),
+                dest_cls,
+            )
             assert from_dataclass(dest_cls, tensor_only=True, autocast=True) is dest_cls
             # Inputs that are not dataclasses raise as before.
             with pytest.raises(TypeError, match="Expected a obj input"):
@@ -4955,26 +4925,20 @@ class TestTensorClass:
         assert isinstance(x.b, int)
         assert isinstance(x.c, int)
 
-        with pytest.warns(FutureWarning, match="keeping the Python value"):
-            x = MyTensorClass(a=0, b=0, c=0)
-        assert isinstance(x.a, torch.Tensor)
+        x = MyTensorClass(a=0, b=0, c=0)
+        assert type(x.a) is int
         assert isinstance(x.b, torch.Tensor)
         assert isinstance(x.c, torch.Tensor)
 
-        with pytest.warns(FutureWarning, match="keeping the Python value"):
-            x = TensorDict.from_dataclass(MyTensorClass(a=0, b=0, c=0))
+        x = TensorDict.from_dataclass(MyTensorClass(a=0, b=0, c=0))
         assert isinstance(x, TensorDict)
         assert isinstance(x["a"], torch.Tensor)
         assert isinstance(x["b"], torch.Tensor)
         assert isinstance(x["c"], torch.Tensor)
 
-        with pytest.warns(FutureWarning, match="keeping the Python value") as record:
-            x = from_dataclass(MyTensorClass(a=0, b=0, c=0))
-        # it points at the call, so Python shows it once per call site, not
-        # once per call
-        assert {w.filename for w in record} == {__file__}
+        x = from_dataclass(MyTensorClass(a=0, b=0, c=0))
         assert is_tensorclass(x)
-        assert isinstance(x.a, torch.Tensor)
+        assert type(x.a) is int
         assert isinstance(x.b, torch.Tensor)
         assert isinstance(x.c, torch.Tensor)
 
@@ -4985,13 +4949,12 @@ class TestTensorClass:
             c: int = 0
 
         cls = from_dataclass(MyOtherDataClass)
-        with pytest.warns(FutureWarning, match="keeping the Python value"):
-            x = from_dataclass(MyOtherDataClass(), dest_cls=cls)
+        x = from_dataclass(MyOtherDataClass(), dest_cls=cls)
         assert is_tensorclass(x)
         assert type(x) is cls
-        assert isinstance(x.a, torch.Tensor)
-        assert isinstance(x.b, torch.Tensor)
-        assert isinstance(x.c, torch.Tensor)
+        assert type(x.a) is int
+        assert type(x.b) is int
+        assert type(x.c) is int
 
     @pytest.mark.parametrize(
         "conversion", ["from_dataclass", "inplace", "from_instance", "decorator"]
@@ -5005,8 +4968,9 @@ class TestTensorClass:
             )
             b: torch.Tensor = dataclasses.field(default=None, kw_only=True)
 
-        # The tensorclass ignores repr=False and kw_only=True (#3073)
-        with pytest.warns(UserWarning, match="tensorclasses ignore the field option"):
+        # The tensorclass honours kw_only=True since TensorDict 0.17 (#3100)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
             if conversion == "from_dataclass":
                 cls = from_dataclass(MyFieldsDataClass)
             elif conversion == "inplace":
@@ -5109,9 +5073,9 @@ class TestTensorClass:
         with pytest.raises(TypeError, match="unhashable"):
             _ = {x: 0}
         assert not x.is_locked
-        # a scalar over a NonTensorData entry: a tensor until 0.17 (gh-1199)
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            x.y = 0
+        # a scalar over a NonTensorData entry stays non-tensor data (gh-1199)
+        x.y = 0
+        assert type(x.y) is int and x.y == 0
 
     @pytest.mark.parametrize("from_torch", [True, False])
     def test_gather(self, from_torch):
@@ -5207,30 +5171,20 @@ class TestTensorClass:
         assert a[1, -1] == 0
 
     def test_get_dense_as_list_warns(self):
-        # over a dense tensordict, as_list and as_nested_tensor are ignored,
-        # and warn as TensorDict.get does (#2551)
+        # over a dense tensordict, as_list and as_nested_tensor return the
+        # rows, as TensorDict.get does (#2551)
         X = torch.arange(6.0).view(2, 3)
         obj = MyData2(X=X, y=torch.zeros(2), z=None, batch_size=[2])
-        for name in ("as_list", "as_nested_tensor"):
-            with pytest.warns(
-                FutureWarning,
-                match=rf"^MyData2\.get\(key, {name}=True\) returns the stored "
-                "tensor today. Starting with TensorDict 0.17",
-            ) as record:
-                out = obj.get("X", **{name: True})
-            assert len(record) == 1
-            assert record[0].filename == __file__
-            assert out is X
-        # a nested key warns once, from the tensordict that ignores it
-        outer = TensorDict(data=obj, batch_size=[2])
-        holder = MyData2(X=X, y=obj, z=outer, batch_size=[2])
-        for key, cls in (
-            (("y", "X"), "MyData2"),
-            (("z", "data", "X"), "TensorDict"),
-        ):
-            with pytest.warns(FutureWarning, match=rf"^{cls}\.get") as record:
-                assert holder.get(key, as_list=True) is X
-            assert len(record) == 1
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            out = obj.get("X", as_list=True)
+            assert type(out) is list and all((a == b).all() for a, b in zip(out, X))
+            assert obj.get("X", as_nested_tensor=True).is_nested
+            # a nested key too
+            outer = TensorDict(data=obj, batch_size=[2])
+            holder = MyData2(X=X, y=obj, z=outer, batch_size=[2])
+            for key in (("y", "X"), ("z", "data", "X")):
+                assert type(holder.get(key, as_list=True)) is list
         lazy = MyData2.from_tensordict(
             LazyStackedTensorDict(
                 TensorDict(X=torch.ones(3)), TensorDict(X=torch.ones(3))
@@ -5344,28 +5298,21 @@ class TestTensorClass:
         assert data.y.v == "test_nested"
         assert data.y.batch_size == torch.Size(batch_size)
 
-    @pytest.mark.parametrize("list_to_stack", [True, False])
-    def test_indexing(self, list_to_stack):
-        with _set_list_to_stack(list_to_stack):
+    def test_indexing(self):
+        @tensorclass
+        class MyDataNested:
+            X: torch.Tensor
+            z: tuple
+            y: "MyDataNested" = None
 
-            @tensorclass
-            class MyDataNested:
-                X: torch.Tensor
-                z: list
-                y: "MyDataNested" = None
-
-            X = torch.ones(3, 4, 5)
-            z = ["a", "b", "c"]
-            batch_size = [3, 4]
-            with (
-                pytest.raises(RuntimeError, match="batch dimension mismatch")
-                if list_to_stack
-                else contextlib.nullcontext()
-            ):
-                data_nest = MyDataNested(X=X, z=z, batch_size=batch_size)
-                data = MyDataNested(X=X, y=data_nest, z=z, batch_size=batch_size)
-            if list_to_stack:
-                return
+        X = torch.ones(3, 4, 5)
+        z = ("a", "b", "c")
+        batch_size = [3, 4]
+        # a list is stored as a stack, and this one does not fit the batch size
+        with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+            MyDataNested(X=X, z=list(z), batch_size=batch_size)
+        data_nest = MyDataNested(X=X, z=z, batch_size=batch_size)
+        data = MyDataNested(X=X, y=data_nest, z=z, batch_size=batch_size)
         assert data[:2].batch_size == torch.Size([2, 4])
         assert data[:2].X.shape == torch.Size([2, 4, 5])
         assert (data[:2].X == X[:2]).all()
@@ -5640,8 +5587,6 @@ class TestTensorClass:
         assert permuted_data.y.X.shape == torch.Size([4, 3, 5])
         assert permuted_data.shape == torch.Size([4, 3])
         assert (permuted_data.X == 1).all()
-        if lazy_legacy():
-            assert isinstance(permuted_data._tensordict, _PermutedTensorDict)
         assert permuted_data.z == permuted_data.y.z == z
 
     def test_pickle(self):
@@ -5876,21 +5821,14 @@ class TestTensorClass:
         assert out.batch_size == torch.Size([])
         assert z.batch_size == torch.Size([])
 
-        # names= goes through the names setter of the copy
+        # names= goes through the names setter of the copy, which raises for
+        # names on a 0-d batch (#2600)
         for source, changes in (
             (MyDataNoFit(X=torch.zeros(3)), {}),
             (data, {"X": torch.zeros(5)}),
         ):
-            with warnings.catch_warnings(record=True) as record:
-                warnings.simplefilter("always")
-                out = copy.replace(source, names=["m"], **changes)
-            assert any(
-                "Got the dimension names" in str(w.message)
-                and w.category is FutureWarning
-                for w in record
-            )
-            assert out.batch_size == torch.Size([])
-            assert out.names == []
+            with pytest.raises(ValueError, match="dimension names"):
+                copy.replace(source, names=["m"], **changes)
 
         # Names that do not match the batch dims raise
         with pytest.raises(ValueError, match="dimension names"):
@@ -6522,9 +6460,9 @@ class TestTensorClass:
         assert set(td_sel.keys()) == {"a"}
 
     def test_set__unexisting_nested(self):
-        # #3391: set_ creates the missing entry of a nested key and warns until
-        # TensorDict 0.17 raises, as it does on a TensorDict. A locked
-        # tensorclass raises now, and a missing leaf always did.
+        # #3391: set_ raises the KeyError for the missing entry of a nested
+        # key since TensorDict 0.17, as it does on a TensorDict, locked or
+        # not, and as for a missing leaf.
         class Foo(TensorClass):
             a: torch.Tensor
             n: TensorDict
@@ -6537,11 +6475,9 @@ class TestTensorClass:
             )
 
         foo = make()
-        with pytest.warns(FutureWarning, match="parent entry is missing") as record:
+        with pytest.raises(KeyError, match='key "x" not found'):
             foo.set_(("x", "y"), torch.ones(3))
-        assert len(record) == 1
-        assert record[0].filename == __file__
-        assert (foo.to_tensordict()["x", "y"] == 1).all()
+        assert "x" not in foo.to_tensordict().keys()
         with pytest.raises(KeyError, match='key "x" not found'):
             foo.set_(("n", "x"), torch.ones(3))
         foo = make().lock_()
@@ -6895,8 +6831,7 @@ class TestTensorClass:
             assert scenario == "locked"
         assert calls == ([key] if calls_set else [])
 
-    @pytest.mark.parametrize("list_to_stack", [True, False])
-    def test_setitem(self, list_to_stack):
+    def test_setitem(self):
         data = MyData(
             X=torch.ones(3, 4, 5),
             y=torch.zeros(3, 4, 5),
@@ -6949,86 +6884,58 @@ class TestTensorClass:
         @tensorclass
         class MyDataNested:
             X: torch.Tensor
-            z: list
+            z: tuple
             y: "MyDataNested" = None
 
         X = torch.randn(3, 4, 5)
-        z = ["a", "b", "c"]
+        z = ("a", "b", "c")
         batch_size = [3, 4]
-        with (
-            _set_list_to_stack(list_to_stack),
-            (
-                pytest.raises(RuntimeError, match="batch dimension mismatch")
-                if list_to_stack
-                else contextlib.nullcontext()
-            ),
-        ):
-            data_nest = MyDataNested(X=X, z=z, batch_size=batch_size)
-            data = MyDataNested(X=X, y=data_nest, z=z, batch_size=batch_size)
-            X2 = torch.ones(3, 4, 5)
-            data_nest2 = MyDataNested(X=X2, z=z, batch_size=batch_size)
-            data2 = MyDataNested(X=X2, y=data_nest2, z=z, batch_size=batch_size)
-            data[:2] = data2[:2].clone()
-            assert (data[:2].X == data2[:2].X).all()
-            assert (data[:2].y.X == data2[:2].y.X).all()
-            assert data[:2].z == z
+        data_nest = MyDataNested(X=X, z=z, batch_size=batch_size)
+        data = MyDataNested(X=X, y=data_nest, z=z, batch_size=batch_size)
+        X2 = torch.ones(3, 4, 5)
+        data_nest2 = MyDataNested(X=X2, z=z, batch_size=batch_size)
+        data2 = MyDataNested(X=X2, y=data_nest2, z=z, batch_size=batch_size)
+        data[:2] = data2[:2].clone()
+        assert (data[:2].X == data2[:2].X).all()
+        assert (data[:2].y.X == data2[:2].y.X).all()
+        assert data[:2].z == z
 
-            # Negative Scenario
-            data3 = MyDataNested(
-                X=X2, y=data_nest2, z=["e", "f"], batch_size=batch_size
-            )
-            data[:2] = data3[:2]
-            assert data[:2].z == data3[:2]._get_str("z", None).tolist()
+        # Negative Scenario
+        data3 = MyDataNested(X=X2, y=data_nest2, z=("e", "f"), batch_size=batch_size)
+        data[:2] = data3[:2]
+        assert data[:2].z == data3[:2]._get_str("z", None).tolist()
 
     @pytest.mark.parametrize(
         "broadcast_type",
         ["scalar", "tensor", "tensordict", "maptensor"],
     )
-    @pytest.mark.parametrize("list_to_stack", [True, False])
-    def test_setitem_broadcast(self, broadcast_type, list_to_stack):
+    def test_setitem_broadcast(self, broadcast_type):
         @tensorclass
         class MyDataNested:
             X: torch.Tensor
-            z: list
+            z: tuple
             y: "MyDataNested" = None
 
         X = torch.ones(3, 4, 5)
-        z = ["a", "b", "c"]
+        z = ("a", "b", "c")
         batch_size = [3, 4]
-        with (
-            _set_list_to_stack(list_to_stack),
-            (
-                pytest.raises(RuntimeError, match="batch dimension mismatch")
-                if list_to_stack
-                else contextlib.nullcontext()
-            ),
-        ):
-            data_nest = MyDataNested(X=X, z=z, batch_size=batch_size)
-            data = MyDataNested(X=X, y=data_nest, z=z, batch_size=batch_size)
+        data_nest = MyDataNested(X=X, z=z, batch_size=batch_size)
+        data = MyDataNested(X=X, y=data_nest, z=z, batch_size=batch_size)
 
-            if broadcast_type == "scalar":
-                val = 0
-            elif broadcast_type == "tensor":
-                val = torch.zeros(4, 5)
-            elif broadcast_type == "tensordict":
-                val = TensorDict({"X": torch.zeros(2, 4, 5)}, batch_size=[2, 4])
-            elif broadcast_type == "maptensor":
-                val = MemoryMappedTensor.from_tensor(torch.zeros(4, 5))
+        if broadcast_type == "scalar":
+            val = 0
+        elif broadcast_type == "tensor":
+            val = torch.zeros(4, 5)
+        elif broadcast_type == "tensordict":
+            val = TensorDict({"X": torch.zeros(2, 4, 5)}, batch_size=[2, 4])
+        elif broadcast_type == "maptensor":
+            val = MemoryMappedTensor.from_tensor(torch.zeros(4, 5))
 
-            if broadcast_type == "scalar":
-                # z is a non-tensor entry, where the scalar is cast to a
-                # tensor until 0.17, which leaves it unchanged (gh-2522). The
-                # call warns once, for z and y.z.
-                with pytest.warns(
-                    FutureWarning, match="leaving the non-tensor entries unchanged"
-                ) as w:
-                    data[:2] = val
-                assert len(w) == 1
-            else:
-                data[:2] = val
-            assert (data[:2] == 0).all()
-            assert (data.X[:2] == 0).all()
-            assert (data.y.X[:2] == 0).all()
+        # z is a non-tensor entry, which a scalar leaves unchanged (gh-2522)
+        data[:2] = val
+        assert (data[:2] == 0).all()
+        assert (data.X[:2] == 0).all()
+        assert (data.y.X[:2] == 0).all()
 
     def test_setitem_memmap(self):
         # regression test PR #203
@@ -7060,24 +6967,18 @@ class TestTensorClass:
         assert (data2.y[2:] == 0).all()
 
     def test_setitem_past_batch_dims_no_batch_dims(self):
-        # #3202: on a tensorclass without batch dims, data[0] = value writes
-        # into the first row of every field, and warns once that it raises
-        # from 0.17, as a tensordict does; data[...] = value does not warn
+        # #3202, #3221: on a tensorclass without batch dims, data[0] = value
+        # raises an IndexError before it writes anything, as a tensordict
+        # does, since TensorDict 0.17; data[...] = value writes every field
         @tensorclass
         class MyData:
             x: torch.Tensor
             y: torch.Tensor
 
         data = MyData(x=torch.zeros(3), y=torch.zeros(3, 4), batch_size=[])
-        with warnings.catch_warnings(record=True) as record:
-            warnings.simplefilter("always")
+        with pytest.raises(IndexError, match="td\\[...\\] = value"):
             data[0] = 1.0
-        messages = [w for w in record if "runs past the batch dims" in str(w.message)]
-        assert len(messages) == 1
-        assert messages[0].category is FutureWarning
-        assert messages[0].filename == __file__
-        assert (data.x == torch.tensor([1.0, 0.0, 0.0])).all()
-        assert (data.y[0] == 1).all() and (data.y[1:] == 0).all()
+        assert (data.x == 0).all() and (data.y == 0).all()
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             data[...] = 2.0
@@ -7400,9 +7301,10 @@ class TestTensorClass:
         nd.data = nd
         assert nd.data == "hi"
 
-    def test_update_ignore_lock_deprecated(self):
-        # #2260: ignore_lock=True warns once per call, also when the update
-        # goes on into the tensordict of the tensorclass and its nested entries
+    @pytest.mark.parametrize("ignore_lock", [False, True])
+    def test_update_ignore_lock_raises(self, ignore_lock):
+        # TensorDict 0.17 removed the argument: update() does not write it as an
+        # entry
         @tensorclass
         class TC:
             x: torch.Tensor
@@ -7416,21 +7318,14 @@ class TestTensorClass:
             )
 
         data = make(0.0)
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"^update\(ignore_lock=True\) is deprecated and will be removed in "
-            r"TensorDict 0\.17\.",
-        ) as record:
-            assert data.update(make(1.0), ignore_lock=True) is data
-        assert len(record) == 1
-        assert record[0].filename == __file__
-        assert (data.x == 1).all() and (data.y["z", "w"] == 1).all()
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", DeprecationWarning)
-            data.update(make(2.0))
-            data.update(make(3.0), ignore_lock=False)
-        assert (data.x == 3).all() and (data.y["z", "w"] == 3).all()
+        for args in ((make(1.0),), ({"x": torch.ones(3)},), ()):
+            with pytest.raises(
+                TypeError, match="unexpected keyword argument 'ignore_lock'"
+            ):
+                data.update(*args, ignore_lock=ignore_lock)
+        assert (data.x == 0).all() and (data.y["z", "w"] == 0).all()
+        data.update(make(2.0))
+        assert (data.x == 2).all() and (data.y["z", "w"] == 2).all()
 
     def test_update_kwargs(self):
         @tensorclass
@@ -7494,8 +7389,8 @@ class TestTensorClass:
         ],
     )
     def test_write_non_field_key(self, method, tensor_only):
-        # set() rejects keys that are not fields. These methods store them
-        # and warn until TensorDict 0.17, and write fields without a warning.
+        # set() rejects keys that are not fields. Since TensorDict 0.17, these
+        # methods do too, before they write anything, and write fields.
         @tensorclass(tensor_only=tensor_only)
         class TC:
             x: torch.Tensor
@@ -7529,21 +7424,14 @@ class TestTensorClass:
                     keys_to_update=[key],
                 )
 
-        name = "update" if method.startswith("update") else method
         tc = TC(x=torch.zeros(3), batch_size=[3])
-        with pytest.warns(
-            DeprecationWarning,
-            match=re.escape(
-                "Writing keys that are not fields (['nope']) with "
-                f"TC.{name}(), which set() rejects with "
-                "AttributeError, is deprecated and will be removed in "
-                "TensorDict 0.17."
-            ),
-        ) as record:
+        with pytest.raises(
+            AttributeError,
+            match=re.escape("Cannot set the attribute 'nope': TC has no such field."),
+        ):
             write(tc, "nope")
-        assert len(record) == 1
-        assert record[0].filename == __file__
-        assert "nope" in tc._tensordict.keys()
+        assert set(tc._tensordict.keys()) == {"x"}
+        assert (tc.x == 0).all()
 
         # a field, and a key that is not a field left out by keys_to_update
         key = "td" if method == "create_nested" else "x" if "update" in method else "y"
@@ -7554,12 +7442,39 @@ class TestTensorClass:
         assert "nope" not in tc._tensordict.keys()
         assert key in tc._tensordict.keys()
 
+    @pytest.mark.parametrize("key", [5, (), None, [1], ("x", 5)])
+    def test_write_invalid_key(self, key):
+        # #2171: a key that is not a valid key raises the error of TensorDict,
+        # not the AttributeError of a key that is not a field
+        @tensorclass
+        class TC:
+            x: torch.Tensor
+
+        calls = [
+            lambda c: c.set_non_tensor(key, "v"),
+            lambda c: c.setdefault(key, torch.ones(3)),
+            lambda c: c.create_nested(key),
+            lambda c: c.rename_key_("x", key),
+            lambda c: c.rename_key_(key, "nope"),
+            lambda c: c.update(
+                TensorDict(nope=torch.ones(3), batch_size=[3]),
+                keys_to_update=[key, "nope"],
+            ),
+        ]
+        for call in calls:
+            tc = TC(x=torch.zeros(3), batch_size=[3])
+            with pytest.raises(Exception) as td_error:
+                call(tc._tensordict)
+            with pytest.raises(Exception) as tc_error:
+                call(tc)
+            assert tc_error.type is td_error.type
+
     @pytest.mark.parametrize("index", ["int", "slice", "ellipsis", "mask"])
     @pytest.mark.parametrize("nested", [False, True])
     def test_setitem_non_field_key(self, index, nested):
-        # set() rejects keys that are not fields. An indexed write of a
-        # TensorDict stores them and warns until TensorDict 0.17, as update()
-        # does, and writes fields without a warning.
+        # set() rejects keys that are not fields. Since TensorDict 0.17, an
+        # indexed write of a TensorDict does too, as update() does, and writes
+        # fields without a warning.
         @tensorclass
         class TC:
             x: torch.Tensor
@@ -7576,19 +7491,12 @@ class TestTensorClass:
         value = TensorDict(
             {key: torch.ones(batch_size), "x": torch.ones(batch_size)}, batch_size
         )
-        with pytest.warns(
-            DeprecationWarning,
-            match=re.escape(
-                "Writing keys that are not fields (['nope']) with "
-                "TC.__setitem__(), which set() rejects with "
-                "AttributeError, is deprecated and will be removed in "
-                "TensorDict 0.17."
-            ),
-        ) as record:
+        with pytest.raises(
+            AttributeError,
+            match=re.escape("Cannot set the attribute 'nope': TC has no such field."),
+        ):
             tc[idx] = value
-        assert len(record) == 1
-        assert record[0].filename == __file__
-        assert "nope" in tc._tensordict.keys()
+        assert set(tc._tensordict.keys()) == {"x"}
 
         tc = TC(x=torch.zeros(3), batch_size=[3])
         with warnings.catch_warnings():
@@ -7692,8 +7600,7 @@ class TestTensorClass:
         elif lazy == "maybe":
             stacked_tc = LazyStackedTensorDict.maybe_dense_stack([data1, data2], 0)
         else:
-            with _set_capture_non_tensor_stack(True):
-                stacked_tc = torch.stack([data1, data2], 0)
+            stacked_tc = torch.stack([data1, data2], 0)
         assert type(stacked_tc) is type(data1)
         assert isinstance(stacked_tc.y, type(data1.y))
         if not lazy:
@@ -7710,13 +7617,12 @@ class TestTensorClass:
             assert (stacked_tc[0].X == 1).all()
             assert (stacked_tc[0].y.X == 1).all()
 
-        if lazy_legacy() or lazy:
+        if lazy:
             assert isinstance(stacked_tc._tensordict, LazyStackedTensorDict)
             assert isinstance(stacked_tc.y._tensordict, LazyStackedTensorDict)
         zlist = z
-        if lazy:
-            for d in range(stacked_tc.ndim - 1, -1, -1):
-                zlist = [zlist] * stacked_tc.batch_size[d]
+        for d in range(stacked_tc.ndim - 1, -1, -1):
+            zlist = [zlist] * stacked_tc.batch_size[d]
         assert stacked_tc.z == stacked_tc.y.z
         assert stacked_tc.z == zlist
 
@@ -8053,14 +7959,10 @@ class TestTensorClass:
         td = TensorDict(X=torch.arange(6).view(3, 2), batch_size=[3])
         expected = torch.tensor([0, 1])
         assert (td.get_at("X", 0, as_list=True) == expected).all()
-        # as_list=True reaches get, which warns that it ignores it on a dense
-        # tensorclass until TensorDict 0.17 (#2551)
-        with pytest.warns(FutureWarning, match=r"A\.get\(key, as_list=True\)"):
-            assert (a.get_at("X", 0, as_list=True) == expected).all()
-        with pytest.warns(FutureWarning, match=r"A\.get\(key, as_list=True\)"):
-            assert (a.get_at("X", 0, default=None, as_list=True) == expected).all()
-        with pytest.warns(FutureWarning, match=r"A\.get\(key, as_list=True\)"):
-            assert (a.get_at("X", index=0, as_list=True) == expected).all()
+        # as_list=True reaches get, which returns the rows (#2551)
+        assert (a.get_at("X", 0, as_list=True) == expected).all()
+        assert (a.get_at("X", 0, default=None, as_list=True) == expected).all()
+        assert (a.get_at("X", index=0, as_list=True) == expected).all()
         # the forms that worked before keep working
         assert (a.get_at("X", 0) == expected).all()
         assert (a.get_at("X", index=0) == expected).all()
@@ -8074,6 +7976,218 @@ class TestTensorClass:
         assert a.get_at("foo", 0, as_list=True) is None
         with pytest.raises(TypeError, match="index argument missing"):
             a.get_at("X")
+
+    @pytest.mark.parametrize(
+        "batch_size,index",
+        [
+            ([4], [True, False, True, False]),
+            ([4], [torch.tensor(True), torch.tensor(False)] * 2),
+            ([4], [0, 2]),
+            ([4], [torch.tensor(0), torch.tensor(2)]),
+            ([3, 4], [[0], [1]]),
+        ],
+    )
+    @pytest.mark.parametrize("stack", [False, True])
+    def test_tensorclass_get_at_list_of_tensors(self, batch_size, index, stack):
+        # #3917: get_at reads a bare list as one index, as TensorDict.get_at
+        # and obj[index] do, not as torch's deprecated tuple of indices
+        @tensorclass
+        class Data:
+            x: torch.Tensor
+
+        x = torch.arange(torch.Size(batch_size).numel() * 3).view(*batch_size, 3)
+        data = Data(x=x, batch_size=batch_size)
+        if stack:
+            data = lazy_stack(list(data.unbind(0)))
+        out = data.get_at("x", index)
+        for expected in [
+            data[index].x,
+            TensorDict(x=x, batch_size=batch_size).get_at("x", index),
+        ]:
+            assert out.shape == expected.shape
+            assert (out == expected).all()
+
+    def test_tensorclass_get_at_list_with_slice(self):
+        # #3917: a list that only torch's tuple reading can read keeps it
+        @tensorclass
+        class Data:
+            x: torch.Tensor
+
+        x = torch.arange(12).view(4, 3)
+        data = Data(x=x, batch_size=[4])
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "Using a non-tuple sequence", UserWarning)
+            out = data.get_at("x", [0, slice(None)])
+        assert (out == x[0]).all()
+
+    def test_tensorclass_get_at_list_of_tensors_parameter(self):
+        # #3917: a Parameter field reads a bare list as one index too
+        @tensorclass
+        class Data:
+            p: torch.Tensor
+
+        p = torch.nn.Parameter(torch.arange(12.0).view(4, 3))
+        data = Data(p=p, batch_size=[4])
+        index = [torch.tensor(0), torch.tensor(2)]
+        out = data.get_at("p", index)
+        assert out.shape == (2, 3)
+        assert (out == data[index].p).all()
+
+    def test_tensorclass_get_at_list_keeps_other_results(self):
+        # #3917: properties, nested keys, UnbatchedTensor fields and 0-d
+        # batches keep torch's reading of a list
+        @tensorclass
+        class Data:
+            x: torch.Tensor
+            td: TensorDict
+            u: Any = None
+
+            @property
+            def xt(self):
+                return self.x
+
+        x = torch.arange(12).view(4, 3)
+        data = Data(x=x, td=TensorDict(y=x, batch_size=[4]), batch_size=[4])
+        index = [torch.tensor(0), torch.tensor(2)]
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "Using a non-tuple sequence", UserWarning)
+            assert data.get_at("xt", index).tolist() == 2
+            assert data.get_at(("td", "y"), index).tolist() == 2
+            data.u = UnbatchedTensor(torch.arange(5))
+            assert data.get_at("u", [[0, 2]]).tolist() == [0, 2]
+            with pytest.raises(IndexError):
+                data.get_at("u", index)
+            data = Data(x=torch.arange(4), td=TensorDict(), batch_size=[])
+            with pytest.raises(IndexError, match="too many indices"):
+                data.get_at("x", index)
+            assert data.get_at("x", [[0, 2]]).shape == (2,)
+
+    def test_tensorclass_get_at_list_keeps_non_tensor_results(self):
+        # #3917: entries stored as non-tensor data (#3918) and tensors off
+        # the CPU keep torch's reading of a list
+        @tensorclass
+        class Data:
+            x: torch.Tensor
+            nd: Any = None
+
+        x = torch.arange(12).view(4, 3)
+        index = [torch.tensor(0), torch.tensor(2)]
+        with_set = Data(x=x, batch_size=[4])
+        with_set.set_non_tensor("nd", x)
+        wrapped = Data(x=x, nd=NonTensorData(x, batch_size=[4]), batch_size=[4])
+        meta = Data(x=torch.empty(4, 3, device="meta"), batch_size=[4])
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", "Using a non-tuple sequence", UserWarning)
+            assert with_set.get_at("nd", index).tolist() == 2
+            assert wrapped.get_at("nd", index).tolist() == 2
+            for cls in (NonTensorData, MetaData):
+                assert cls(data=x, batch_size=[4]).get_at("data", index).tolist() == 2
+            assert meta.get_at("x", index).shape == ()
+
+    @pytest.mark.parametrize(
+        "index",
+        [0, -1, slice(1, 3), slice(5, 9), [0, 2], [0], (0,), (-1, slice(None))],
+    )
+    def test_tensorclass_get_at_non_tensor(self, index):
+        # #3918: get_at gives what obj[index].field gives for a non-tensor
+        # field, the whole value, not the value indexed with the batch index
+        @tensorclass(nocast=True)
+        class Data:
+            x: torch.Tensor
+            s: Any = None
+
+        values = ["abcd", b"abcd", (1, 2, 3, 4), 5, 1.5, 1 + 2j, True]
+        values += [{0: "a", 1: "b"}]
+        values += [NonTensorData("abcd", batch_size=[3, 4])]
+        values += [MetaData("abcd", batch_size=[3, 4])]
+        for value in values:
+            data = Data(x=torch.zeros(3, 4), s=value, batch_size=[3, 4])
+            result = data.get_at("s", index)
+            assert result is data.s
+            assert result == data[index].s
+        # an entry of the instance __dict__ shadows the field: obj[index]
+        # doesn't copy it, so the value comes from the tensordict
+        data = Data(x=torch.zeros(3, 4), s="abcd", batch_size=[3, 4])
+        object.__setattr__(data, "s", "zzzz")
+        assert data.get_at("s", index) == data[index].s == "abcd"
+
+    def test_tensorclass_get_at_non_tensor_keeps_other_results(self):
+        # #3918: indices that don't fit the batch (#3955) keep main's error;
+        # numpy arrays and stacks keep their results
+        @tensorclass(nocast=True)
+        class Data:
+            x: torch.Tensor
+            s: Any = None
+
+        data = Data(x=torch.arange(4), s="abcd", batch_size=[4])
+        with pytest.raises(TypeError, match="string indices"):
+            data.get_at("s", [0, 9])
+        with pytest.raises(IndexError, match="string index out of range"):
+            data.get_at("s", 9)
+        with pytest.raises(IndexError, match="string index out of range"):
+            data.get_at("s", torch.tensor([9]))
+        with pytest.raises(TypeError, match="string indices"):
+            data.get_at("s", (0, slice(None)))
+        with pytest.raises(TypeError, match="string indices"):
+            data.get_at("s", ())
+        stack = lazy_stack([Data(x=torch.zeros(()), s=c) for c in ("ab", "cd")])
+        assert stack.get_at("s", 1) == "cd"
+        stack = torch.stack([Data(x=torch.zeros(()), s=c) for c in ("ab", "cd")])
+        assert stack.get_at("s", 1) == "cd"
+        arr = np.arange(4)
+        data = Data(x=torch.arange(4), s=arr, batch_size=[4])
+        assert data.get_at("s", 1) == 1
+        assert (data.get_at("s", [0, 2]) == arr[[0, 2]]).all()
+
+    @pytest.mark.parametrize(
+        "index",
+        [
+            [],
+            None,
+            Ellipsis,
+            (None,),
+            (None, Ellipsis),
+            (Ellipsis, 1),
+            (1, Ellipsis),
+            (0, None),
+            (None, -1, None, slice(1, 3)),
+            (Ellipsis, None, 1, 2),
+            (1, Ellipsis, 2),
+        ],
+    )
+    def test_tensorclass_get_at_non_tensor_none_ellipsis(self, index):
+        # #3918: an empty list, None and Ellipsis give the whole value of a
+        # non-tensor field, as obj[index].field does; a dict field whose keys
+        # are None and Ellipsis too
+        @tensorclass(nocast=True)
+        class Data:
+            x: torch.Tensor
+            s: Any = None
+
+        values = ["abcd", b"abcd", (1, 2, 3, 4), 5, 1.5, True]
+        values += [{None: "a", Ellipsis: "b", 0: "c"}]
+        values += [NonTensorData("abcd", batch_size=[3, 4])]
+        for value in values:
+            data = Data(x=torch.zeros(3, 4), s=value, batch_size=[3, 4])
+            result = data.get_at("s", index)
+            assert result is data.s
+            assert result == data[index].s
+
+    @pytest.mark.parametrize(
+        "index",
+        [(Ellipsis, Ellipsis), (0, 1, 2), (None, 0, 1, 2), (None, 3), (Ellipsis, 4)],
+    )
+    def test_tensorclass_get_at_non_tensor_none_ellipsis_errors(self, index):
+        # #3918: indices with None or Ellipsis that obj[index] rejects keep
+        # main's error
+        @tensorclass(nocast=True)
+        class Data:
+            x: torch.Tensor
+            s: Any = None
+
+        data = Data(x=torch.zeros(3, 4), s="abcd", batch_size=[3, 4])
+        with pytest.raises(TypeError, match="string indices"):
+            data.get_at("s", index)
 
     def test_tensorclass_set_at_(self):
         @tensorclass
@@ -8194,32 +8308,31 @@ class TestTensorClass:
         assert (tc.b == tc.a).all()
 
         if source_type == "tensorclass":
-            # a source whose values have the batch size of tc still replaces
-            # them, and warns until TensorDict 0.17
+            # since TensorDict 0.17, a source whose values have the batch size
+            # of tc is written at the index, where it does not fit
             tc = TC(a=torch.zeros(4, 3), b=torch.zeros(4), batch_size=[4])
             source = TC(a=torch.ones(4, 3), b=torch.ones(4), batch_size=[])
-            with pytest.warns(FutureWarning, match="whatever the index"):
+            with pytest.raises(RuntimeError):
                 tc.update_at_(source, 1)
-            assert tc.a is source.a and tc.b is source.b
+            assert tc.a is not source.a and tc.b is not source.b
 
             # an UnbatchedTensor does not have the batch size, but update()
-            # accepts it: the entries are still replaced
+            # accepts it, and update_at_ writes it in place at the index
             tc = TC(
                 a=torch.zeros(4, 3),
                 b=UnbatchedTensor(torch.zeros(5)),
                 batch_size=[4],
             )
             source = TC(
-                a=torch.ones(4, 3), b=UnbatchedTensor(torch.ones(5)), batch_size=[]
+                a=torch.ones(3), b=UnbatchedTensor(torch.ones(5)), batch_size=[]
             )
-            with pytest.warns(FutureWarning, match="whatever the index"):
-                tc.update_at_(source, 1)
-            assert tc.a is source.a
+            a = tc.a
+            tc.update_at_(source, 1)
+            assert tc.a is a and tc.a[:, 0].tolist() == [0.0, 1.0, 0.0, 0.0]
             assert (tc.b == 1).all()
 
     def test_update_at_idx_keyword(self):
-        # update_at_ names the index idx, as TensorDict.update_at_ does, and
-        # still takes index= until TensorDict 0.17
+        # update_at_ names the index idx, as TensorDict.update_at_ does
         @tensorclass
         class TC:
             a: torch.Tensor
@@ -8234,20 +8347,14 @@ class TestTensorClass:
         assert (tc.a == expected.a).all()
         assert tc.a.tolist() == [0.0, 1.0, 1.0, 0.0]
 
-        tc = TC(a=torch.zeros(4), batch_size=[4])
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"update_at_\(index=.*0\.17.*update_at_\(idx=",
-        ) as record:
-            assert tc.update_at_(source, index=slice(1, 3)) is tc
-        assert record[0].filename == __file__
+        with pytest.raises(TypeError, match="index"):
+            tc.update_at_(source, index=slice(0, 2))
         assert (tc.a == expected.a).all()
 
     @pytest.mark.parametrize("source_type", ["tensorclass", "dict"])
     def test_update_at_full_size_source(self, source_type):
-        # update_at_ sends a source that update() accepts to update(), which
-        # replaces the entries whatever the index. It warns until TensorDict
-        # 0.17, which writes the source at the index.
+        # Since TensorDict 0.17, update_at_ writes a source that update()
+        # accepts at the index too, and raises where it does not fit.
         @tensorclass
         class TC:
             a: torch.Tensor
@@ -8257,22 +8364,13 @@ class TestTensorClass:
         source = TC(a=torch.ones(4), batch_size=[4])
         if source_type == "dict":
             source = source.to_dict()
-        with pytest.warns(
-            FutureWarning,
-            match=re.escape(
-                "TC.update_at_() with a source that update() accepts, such as "
-                "one with the batch size of the tensorclass, replaces the entries "
-                "of the tensorclass by those of the source, whatever the index. "
-                "Starting with TensorDict 0.17, the default will change to "
-                "writing the source in place at the index"
-            ),
-        ) as record:
-            assert tc.update_at_(source, 0) is tc
-        assert len(record) == 1
-        assert record[0].filename == __file__
+        with pytest.raises(RuntimeError):
+            tc.update_at_(source, 0)
+        assert (tc.a == 0).all()
+        tc.update_at_(source, slice(None))
         assert (tc.a == 1).all()
         if source_type == "tensorclass":
-            assert tc.a is source.a
+            assert tc.a is not source.a
 
         # a source written at the index
         tc = TC(a=torch.zeros(4), b=torch.zeros(4), batch_size=[4])
@@ -8284,11 +8382,148 @@ class TestTensorClass:
             tc.update_at_(source, slice(1, 3))
         assert tc.a.tolist() == [0.0, 1.0, 1.0, 0.0]
 
+    def test_update_at_lazy_stack_of_tensorclasses(self):
+        # #4040: a source with the shape of the index is written at the index
+        @tensorclass
+        class Point:
+            x: torch.Tensor
+
+        members = [Point(x=torch.tensor(float(i)), batch_size=[]) for i in range(3)]
+        xs = [member.x for member in members]
+        points = lazy_stack(members)
+        assert points.update_at_(points[[2, 0]], [0, 2]) is points
+        assert points.get("x").tolist() == [2.0, 1.0, 0.0]
+        source = Point(x=torch.tensor([5.0, 6.0]), batch_size=[2])
+        points.lock_()
+        points.update_at_(source, [0, 2])
+        assert points.get("x").tolist() == [5.0, 1.0, 6.0]
+        # in place: the members keep their tensors, which hold the new values
+        assert [td.get("x").data_ptr() for td in points.tensordicts] == [
+            x.data_ptr() for x in xs
+        ]
+        assert [x.item() for x in xs] == [5.0, 1.0, 6.0]
+
+    def test_mutable_default_per_instance(self):
+        # #3095: each instance gets its own copy of a tensor default, and its
+        # own parameter for an nn.Parameter default
+        class Model(TensorClass):
+            step: torch.Tensor = torch.tensor(0)
+            weight: torch.Tensor = torch.nn.Parameter(torch.zeros(2))
+            state: TensorDict = None
+
+        default_weight = Model.__dataclass_fields__["weight"].default
+        a, b = Model(), Model()
+        a.step.add_(1)
+        assert b.step == 0 and Model().step == 0
+        assert type(a.weight) is torch.nn.Parameter and a.weight.is_leaf
+        assert a.weight is not b.weight and a.weight is not default_weight
+        a.weight.sum().backward()
+        assert a.weight.grad is not None
+        assert b.weight.grad is None and default_weight.grad is None
+        assert Model.from_dict({}).step is not Model.from_dict({}).step
+
+    def test_mutable_default_per_instance_old_file(self, tmp_path):
+        # #3095: a file from before a NonTensorData subclass had a field gives
+        # each loaded instance its own copy of the tensor default
+        default = torch.zeros(1)
+
+        class Tagged(NonTensorData):
+            extra: torch.Tensor = default
+
+        Tagged(data="x").memmap(tmp_path)
+        # the file that holds the field
+        (tmp_path / "other.pickle").unlink()
+        first, second = Tagged.load_memmap(tmp_path), Tagged.load_memmap(tmp_path)
+        assert (first.extra == default).all()
+        assert first.extra is not default and first.extra is not second.extra
+
+    @pytest.mark.parametrize("kwargs", [{"auto_batch_size": True}, {"batch_dims": 1}])
+    def test_from_dict_inferred_batch_size_default(self, kwargs):
+        # #2079: the batch size comes from the entries of the dict, and a
+        # default that does not fit it raises, as in the constructor
+        class Counter(TensorClass):
+            x: torch.Tensor
+            step: torch.Tensor = torch.tensor(0)
+
+        with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+            Counter.from_dict({"x": torch.zeros(3, 4)}, **kwargs)
+        with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+            Counter(x=torch.zeros(3, 4), batch_size=[3])
+        given = {"x": torch.zeros(3, 4), "step": torch.zeros(3)}
+        assert Counter.from_dict(given, **kwargs).batch_size == (3,)
+
+    @pytest.mark.parametrize("method", ["update", "update_", "update_at_"])
+    def test_update_custom_from_dict_keeps_fields(self, method):
+        # #2079: the update methods keep the fields that a dict misses, also
+        # through a from_dict() of the class that calls super()
+        in_thread = []
+
+        class Point(TensorClass):
+            x: torch.Tensor
+            norm: torch.Tensor = None
+            y: torch.Tensor = torch.zeros(3)
+            s: str = "default"
+
+            @classmethod
+            def from_dict(cls, input_dict, *, auto_batch_size=None, batch_size=None):
+                # a from_dict() in another thread fills the defaults
+                thread = threading.Thread(
+                    target=lambda: in_thread.append(
+                        super(Point, Point).from_dict({}, batch_size=[3]).s
+                    )
+                )
+                thread.start()
+                thread.join()
+                input_dict = {**input_dict, "norm": input_dict["x"].abs()}
+                return super().from_dict(
+                    input_dict, auto_batch_size=auto_batch_size, batch_size=batch_size
+                )
+
+        tc = Point(
+            x=torch.zeros(3),
+            norm=torch.zeros(3),
+            y=torch.full((3,), 7.0),
+            s="mine",
+            batch_size=[3],
+        )
+        source = {"x": torch.full((3,), -2.0)}
+        if method == "update_at_":
+            tc.update_at_(source, slice(None))
+        else:
+            getattr(tc, method)(source)
+        assert tc.x.tolist() == [-2.0] * 3
+        # the field that the override computes is written
+        assert tc.norm.tolist() == [2.0] * 3
+        assert tc.y.tolist() == [7.0] * 3
+        assert tc.s == "mine"
+        assert in_thread == ["default"]
+        built = Point.from_dict(source, batch_size=[3])
+        assert built.y.tolist() == [0.0] * 3 and built.s == "default"
+
+    def test_update__none_keys_to_update(self):
+        # #2179: with keys_to_update, a None for a tensor field raises when
+        # the dict holds nothing else, and leaves the field when it holds
+        # other entries, as without keys_to_update
+        @tensorclass
+        class TC:
+            x: torch.Tensor
+            y: torch.Tensor = None
+
+        tc = TC(x=torch.zeros(3), y=torch.ones(3), batch_size=[3])
+        for keys_to_update in (None, ["y"]):
+            with pytest.raises(TypeError):
+                tc.update_({"y": None}, keys_to_update=keys_to_update)
+            tc.update_({"x": torch.ones(3), "y": None}, keys_to_update=keys_to_update)
+            assert tc.y.tolist() == [1.0] * 3
+        # an entry that keys_to_update leaves out is not written
+        tc = TC(x=torch.zeros(3), batch_size=[3])
+        tc.update_({"y": None}, keys_to_update=["x"])
+        assert tc.y is None
+
     @pytest.mark.parametrize("source_type", ["tensorclass", "dict"])
     def test_update__keys_to_update(self, source_type):
-        # update_ ignores keys_to_update for a tensorclass or dict source. It
-        # warns when that changes the result, until TensorDict 0.17, which
-        # honours keys_to_update as for a TensorDict source.
+        # Since TensorDict 0.17, update_ honours keys_to_update for a
+        # tensorclass or dict source, as for a TensorDict source.
         @tensorclass
         class TC:
             a: torch.Tensor
@@ -8305,29 +8540,20 @@ class TestTensorClass:
                 }
             return source
 
-        # b is written although keys_to_update leaves it out
+        # b is not written: keys_to_update leaves it out
         tc = TC(a=torch.zeros(3), b=torch.zeros(3), batch_size=[3])
-        with pytest.warns(
-            FutureWarning,
-            match=re.escape(
-                "TC.update_() with a tensorclass or dict source ignores "
-                "keys_to_update, and writes the entries that it leaves out. "
-                "Starting with TensorDict 0.17, the default will change to "
-                "writing only the entries in keys_to_update"
-            ),
-        ) as record:
-            tc.update_(source(a=torch.ones(3), b=torch.ones(3)), keys_to_update=["a"])
-        assert len(record) == 1
-        assert record[0].filename == __file__
-        assert (tc.a == 1).all() and (tc.b == 1).all()
+        tc.update_(source(a=torch.ones(3), b=torch.ones(3)), keys_to_update=["a"])
+        assert (tc.a == 1).all() and (tc.b == 0).all()
 
-        # c is unset in tc: keys_to_update=["c"] will raise a KeyError
-        with pytest.warns(FutureWarning, match="raises a KeyError"):
+        # c is unset in tc: keys_to_update=["c"] raises a KeyError
+        with pytest.raises(KeyError):
             tc.update_(
                 source(a=torch.full((3,), 2.0), c=torch.ones(3)),
                 keys_to_update=["a", "c"],
             )
-        assert (tc.a == 2).all() and tc.c is None
+        assert tc.c is None
+        tc.update_(source(a=torch.full((3,), 2.0)), keys_to_update=["a"])
+        assert (tc.a == 2).all()
 
         # the result does not change: no warning
         with warnings.catch_warnings():
@@ -8465,8 +8691,6 @@ class TestTensorClass:
         assert viewed_td.y.X.shape == torch.Size([12, 5])
         assert viewed_td.shape == torch.Size([12])
         assert (viewed_td.X == 1).all()
-        if lazy_legacy():
-            assert isinstance(viewed_td._tensordict, _ViewedTensorDict)
         assert viewed_td.z == viewed_td.y.z == z
 
     def test_view_cm(self):
@@ -8549,9 +8773,9 @@ class TestTensorClass:
         y1 = Y(weakref.ref(obj), batch_size=[1])
         y = torch.cat([y0, y1])
         assert y.z.shape == torch.Size(())
-        with _set_capture_non_tensor_stack(True):
-            y = torch.stack([y0, y1])
-        assert y.z.shape == torch.Size(())
+        y = torch.stack([y0, y1])
+        # a stack, whose value is the shared one
+        assert y._tensordict.get("_z").data().shape == torch.Size(())
 
     def test_autograd_grad(self):
         @tensorclass
@@ -8658,6 +8882,130 @@ print("ok")
 """
 
 
+class TestClassRegistration:
+    @pytest.fixture(autouse=True)
+    def class_registry(self, monkeypatch):
+        monkeypatch.setattr(tensordict_base, "_DEFINED_CLASSES", {})
+        monkeypatch.setattr(tensordict_base, "_REDEFINED_CLASSES", {})
+        monkeypatch.setattr(tensordict_base, "_ACCEPTED_CLASSES", (torch.Tensor,))
+
+    def test_registration_keeps_registry_readable(self):
+        snapshots = []
+
+        class ObserveRegistry(type):
+            def __eq__(cls, other):
+                snapshots.append(tensordict_base._ACCEPTED_CLASSES)
+                return cls is other
+
+            def __hash__(cls):
+                snapshots.append(tensordict_base._ACCEPTED_CLASSES)
+                return type.__hash__(cls)
+
+        class Record(metaclass=ObserveRegistry):
+            pass
+
+        tensordict_base._register_tensor_class(Record)
+        assert snapshots
+        for snapshot in snapshots:
+            assert issubclass(torch.Tensor, snapshot)
+        assert issubclass(Record, tensordict_base._ACCEPTED_CLASSES)
+
+    def test_registration_preserves_both_definitions(self, monkeypatch):
+        race = LockContention(monkeypatch, tensordict_base, "_REGISTRATION_LOCK")
+
+        class Registry(tuple):
+            def __iter__(self):
+                race.pause()
+                return super().__iter__()
+
+        monkeypatch.setattr(
+            tensordict_base, "_ACCEPTED_CLASSES", Registry((torch.Tensor,))
+        )
+        first = type("Record", (), {})
+        second = type("Record", (), {})
+        race.run(
+            lambda: tensordict_base._register_tensor_class(first),
+            lambda: tensordict_base._register_tensor_class(second),
+        )
+        name = (__name__, "Record")
+        assert tensordict_base._DEFINED_CLASSES[name] is first
+        assert tensordict_base._REDEFINED_CLASSES[name] == [first, second]
+        assert tensordict_base._ACCEPTED_CLASSES == (torch.Tensor, first, second)
+
+    def test_registration_records_redefinition_once(self, monkeypatch):
+        race = LockContention(monkeypatch, tensordict_base, "_REGISTRATION_LOCK")
+
+        class Definitions(list):
+            def __contains__(self, cls):
+                found = super().__contains__(cls)
+                race.pause()
+                return found
+
+        first, second, third = (type("Record", (), {}) for _ in range(3))
+        register = tensordict_base._register_tensor_class
+        register(first)
+        register(second)
+        name = (__name__, "Record")
+        definitions = tensordict_base._REDEFINED_CLASSES
+        definitions[name] = Definitions(definitions[name])
+        race.run(lambda: register(third), lambda: register(third))
+        assert definitions[name] == [first, second, third]
+
+    def test_concurrent_class_registration(self):
+        start = threading.Barrier(8, timeout=10)
+
+        def register(classes):
+            start.wait()
+            for cls in classes:
+                tensordict_base._register_tensor_class(cls)
+                assert isinstance(tensordict_base._ACCEPTED_CLASSES, tuple)
+
+        groups = [[type("Record", (), {}) for _ in range(32)] for _ in range(8)]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(register, groups))
+        expected = {cls for group in groups for cls in group}
+        assert set(tensordict_base._ACCEPTED_CLASSES) == expected | {torch.Tensor}
+        assert set(tensordict_base._REDEFINED_CLASSES[(__name__, "Record")]) == expected
+
+    @pytest.mark.skipif(
+        sys.platform != "linux", reason="forks a process that runs other threads"
+    )
+    def test_registration_lock_reset_after_fork(self):
+        # #3957: after a fork while another thread holds the registration
+        # lock, the child's next registration must not wait for that thread,
+        # which does not exist in the child.
+        held, release = threading.Event(), threading.Event()
+
+        def hold():
+            with tensordict_base._REGISTRATION_LOCK:
+                held.set()
+                release.wait(30)
+
+        thread = threading.Thread(target=hold)
+        thread.start()
+        try:
+            assert held.wait(30)
+            with warnings.catch_warnings():
+                # Python 3.12+ warns that fork() in a process with threads may
+                # deadlock in the child: the case this test checks
+                warnings.simplefilter("ignore", DeprecationWarning)
+                pid = os.fork()
+            if pid == 0:
+                code = 1
+                try:
+                    # the child is killed, instead of hanging, if it waits
+                    signal.alarm(10)
+                    tensordict_base._register_tensor_class(type("Record", (), {}))
+                    code = 0
+                finally:
+                    os._exit(code)
+        finally:
+            release.set()
+            thread.join()
+        _, status = os.waitpid(pid, 0)
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+
+
 class TestMemmap:
     def test_empty_tensor_roundtrip(self, tmp_path):
         @tensorclass
@@ -8678,6 +9026,87 @@ class TestMemmap:
         assert loaded.vector.dtype is torch.int32
         assert loaded.matrix.shape == (2, 0)
         assert loaded.matrix.dtype is torch.float64
+
+    @pytest.mark.parametrize("kind", ["subclass", "child", "shadow"])
+    def test_memmap_refresh_subclass(self, kind, tmp_path):
+        # #4195: for a subclass of TensorClass, this raised after it had loaded
+        # the values, and left the object unlocked and not memory-mapped.
+        class Data4195(TensorClass):
+            x: torch.Tensor
+
+        class Child4195(Data4195):
+            y: torch.Tensor = None
+
+        class Shadow4195(TensorClass, shadow=True):
+            x: torch.Tensor
+
+        cls = {"subclass": Data4195, "child": Child4195, "shadow": Shadow4195}[kind]
+        obj = cls(x=torch.zeros(2)).memmap(tmp_path)
+        # another process saves a larger tensor there
+        cls(x=torch.ones(3)).memmap(tmp_path)
+        assert obj.memmap_refresh_() is obj
+        assert obj.x.tolist() == [1, 1, 1]
+        assert obj.is_locked
+        assert obj.is_memmap()
+        assert obj.load_memmap_(obj.saved_path) is obj
+
+    @pytest.mark.parametrize("how", ["static", "decorated", "subclass"])
+    def test_memmap_refresh_own_load(self, tmp_path, how):
+        # #4195: a load_memmap of the user is called, also if functools.wraps
+        # makes it look like the one that tensordict adds to a subclass
+        paths = []
+
+        def log(load):
+            @functools.wraps(load)
+            def load_memmap(prefix, **kwargs):
+                paths.append(prefix)
+                return load(prefix, **kwargs)
+
+            return staticmethod(load_memmap)
+
+        if how == "static":
+
+            class OwnLoad4195(TensorClass):
+                x: torch.Tensor
+                load_memmap = log(TensorDict.load_memmap)
+
+        elif how == "decorated":
+
+            @tensorclass
+            class OwnLoad4195:
+                x: torch.Tensor
+
+            OwnLoad4195.load_memmap = log(OwnLoad4195.load_memmap)
+
+        else:
+
+            class OwnLoad4195(TensorClass):
+                x: torch.Tensor
+
+            OwnLoad4195.load_memmap = log(OwnLoad4195.load_memmap)
+
+        obj = OwnLoad4195(x=torch.zeros(2)).memmap(tmp_path)
+        # the wrapper of a subclass gives a new instance
+        error = pytest.raises(ValueError, match="Cannot load")
+        with error if how == "subclass" else contextlib.nullcontext():
+            assert obj.memmap_refresh_() is obj
+        assert paths == [tmp_path / "_tensordict"]
+
+    def test_memmap_refresh_subclass_post_init(self, tmp_path):
+        # #4195: __post_init__ does not run on the refreshed values, and would
+        # write its result into the file.
+        class PostInit4195(TensorClass, skip_post_init_on_rebuild=True):
+            x: torch.Tensor
+
+            def __post_init__(self):
+                self.x = self.x + 1
+
+        obj = PostInit4195(x=torch.zeros(2)).memmap(tmp_path / "save")
+        assert obj.memmap_refresh_().x.tolist() == [1, 1]
+        # an entry that is not a field raises
+        TensorDict(x=torch.zeros(2), z=torch.zeros(2)).memmap(tmp_path / "other")
+        with pytest.raises(ValueError, match="do not belong to the class"):
+            obj.load_memmap_(tmp_path / "other")
 
     def test_from_memmap(self, tmpdir):
         td = TensorDict(
@@ -8732,15 +9161,14 @@ class TestMemmap:
         class MyOtherClass:
             Y: torch.Tensor
 
-        with pytest.warns(FutureWarning, match="keeping the Python value"):
-            data = MyClass(
-                X=torch.randn(10, 3),
-                td=TensorDict({"y": torch.randn(10)}, batch_size=[10]),
-                integer=3,
-                string="a string",
-                dictionary={"some_data": "a"},
-                batch_size=[],
-            )
+        data = MyClass(
+            X=torch.randn(10, 3),
+            td=TensorDict({"y": torch.randn(10)}, batch_size=[10]),
+            integer=3,
+            string="a string",
+            dictionary={"some_data": "a"},
+            batch_size=[],
+        )
 
         data.memmap_(tmpdir)
         data2 = MyClass.load_memmap(tmpdir)
@@ -9453,14 +9881,9 @@ class TestNesting:
     def get_nested(self):
         c = self.TensorClass(torch.ones(1), ("a", "b", "c"), "Hello", batch_size=[])
 
-        with _set_capture_non_tensor_stack(True):
-            td = torch.stack(
-                [
-                    TensorDict({"t": torch.ones(1), "c": c}, batch_size=[])
-                    for _ in range(3)
-                ]
-            )
-        return td
+        return torch.stack(
+            [TensorDict({"t": torch.ones(1), "c": c}, batch_size=[]) for _ in range(3)]
+        )
 
     def test_apply(self):
         td = self.get_nested()
@@ -9722,8 +10145,7 @@ class TestNoCasting:
         class X:
             a: int  # type is irrelevant
 
-        with pytest.warns(FutureWarning, match="keeping the Python value"):
-            assert isinstance(X(1).a, torch.Tensor)
+        assert type(X(1).a) is int
 
         @tensorclass(nocast=True)
         class X:
@@ -9749,8 +10171,7 @@ class TestNoCasting:
         class X:
             a: int  # type is irrelevant
 
-        with pytest.warns(FutureWarning, match="keeping the Python value"):
-            assert isinstance(X(True).a, torch.Tensor)
+        assert type(X(True).a) is bool
 
         @tensorclass(nocast=True)
         class X:
@@ -9812,10 +10233,9 @@ class TestNoCasting:
             x.update({"n": 9})
             assert type(x.n) is int and x.n == 9
         else:
-            with pytest.warns(FutureWarning, match="keeping the Python value"):
-                x = Default(a=torch.zeros(()), n=3, batch_size=batch_size)
+            x = Default(a=torch.zeros(()), n=3, batch_size=batch_size)
             x.update({"n": 9})
-            assert isinstance(x.n, torch.Tensor) and x.n == 9
+            assert type(x.n) is int and x.n == 9
 
         x = NC(a=torch.zeros(batch_size), n=3, batch_size=batch_size)
         x.update({"a": torch.ones(batch_size)})
@@ -9937,14 +10357,11 @@ class TestCastFilter:
         assert mesh.points.dtype == torch.float32
 
     def test_type_locked(self):
-        # type() of a locked tensorclass is unlocked, unlike to(dtype): a
-        # FutureWarning says it stays locked from 0.17 (#2959)
+        # type() of a locked tensorclass is locked, as to(dtype) is (#2959)
         mesh = self._mesh(self.Mesh).lock_()
-        with pytest.warns(FutureWarning, match="type\\(\\) returns an unlocked") as w:
-            out = mesh.type(torch.float64)
-        assert w[0].filename == __file__
+        out = mesh.type(torch.float64)
         self._check_mesh(out, self.Mesh, torch.float64)
-        assert not out.is_locked
+        assert out.is_locked
         assert mesh.to(torch.float64).is_locked
 
     def test_cast_filter_attrs(self):
@@ -10533,6 +10950,136 @@ class TestShadow:
         assert c.names == 0
         assert c.device == 0
 
+    @pytest.mark.parametrize("tensor_only", [False, True])
+    def test_shadow_set_batch_size(self, tensor_only):
+        # #4079: batch_size and names can be set if the class has no such field,
+        # also by the tensordict that holds the object
+        @tensorclass(shadow=True, tensor_only=tensor_only)
+        class Shadow:
+            x: torch.Tensor
+
+        def make():
+            return Shadow(x=torch.zeros(2, 3), batch_size=[])
+
+        value = make()
+        value.batch_size = [2]
+        value.names = ["t"]
+        assert value.batch_size == torch.Size([2])
+        assert value.names == ["t"]
+        for td in (
+            TensorDict(n=make()).auto_batch_size_(batch_dims=1),
+            TensorDict.from_dict({"n": make()}, batch_dims=1),
+            TensorDict(n=make(), batch_size=[2]),
+        ):
+            assert td.batch_size == td["n"].batch_size == torch.Size([2])
+        with pytest.raises(AttributeError, match="has no such field"):
+            value.y = torch.zeros(2)
+
+    @staticmethod
+    def _batch_size_field(
+        tensor_only=False, name="batch_size", field=(16, 32, 64), cls_name="Run"
+    ):
+        annotations = {"x": torch.Tensor, name: torch.Tensor}
+        Run = tensorclass(shadow=True, tensor_only=tensor_only)(
+            type(cls_name, (), {"__annotations__": annotations})
+        )
+        return Run(**{"x": torch.zeros(3, 2), name: torch.tensor(field)})
+
+    @pytest.mark.parametrize("tensor_only", [False, True])
+    @pytest.mark.parametrize(
+        "store",
+        [
+            lambda run: TensorDict(run=run, batch_size=[3]),
+            lambda run: TensorDict(run=run, batch_size=[3], device="cpu"),
+            lambda run: TensorDict(batch_size=[3]).set("run", run),
+            lambda run: TensorDict(batch_size=[3]).set(("a", "run"), run),
+            lambda run: TensorDict(batch_size=[3]).update({"run": run}),
+            lambda run: TensorDict.from_dict({"run": run}, batch_size=[3]),
+            lambda run: TensorDict(run=run).auto_batch_size_(),
+            lambda run: lazy_stack([TensorDict(run=run, batch_size=[3])] * 2),
+        ],
+        ids=[
+            "constructor",
+            "device",
+            "set",
+            "set_nested",
+            "update",
+            "from_dict",
+            "auto_batch_size_",
+            "lazy_stack",
+        ],
+    )
+    def test_shadow_batch_size_field_lost(self, store, tensor_only):
+        # #4138: a tensordict with a batch size overwrites the field
+        run = self._batch_size_field(tensor_only)
+        match = "stores this Run writes its batch size into the field 'batch_size'"
+        with pytest.warns(UserWarning, match=match) as record:
+            store(run)
+        assert [w.filename for w in record] == [__file__]
+        # with warnings as errors, as in this file, the value is not lost
+        run = self._batch_size_field(tensor_only)
+        with pytest.raises(UserWarning, match=match):
+            store(run)
+        assert run.batch_size.tolist() == [16, 32, 64]
+
+    def test_shadow_batch_size_field_lost_setter(self):
+        # #4138: also td.batch_size = ..., which writes into the stored object
+        td = TensorDict(run=self._batch_size_field(field=[16]))
+        with pytest.raises(UserWarning, match="Give the field another name"):
+            td.batch_size = [3, 2]
+        assert td["run"].batch_size.tolist() == [16]
+
+    def test_shadow_batch_size_field_lost_h5(self, tmp_path):
+        # #4138: also in an h5 file
+        pytest.importorskip("h5py")
+        td = TensorDict(y=torch.zeros(3), batch_size=[3])
+        with td.to_h5(tmp_path / "file.h5") as h5:
+            with pytest.raises(UserWarning, match="Give the field another name"):
+                h5["run"] = self._batch_size_field()
+            assert set(h5.keys()) == {"y"}
+
+    def test_shadow_batch_size_field_lost_memmap(self, tmp_path):
+        # #4138: loading the object writes the equal batch size without a warning
+        # a load finds the class by its name
+        run = self._batch_size_field(cls_name="SavedRun")
+        with pytest.warns(UserWarning, match="Give the field another name"):
+            td = TensorDict(run=run, batch_size=[3])
+        td.memmap(tmp_path)
+        assert TensorDict.load_memmap(tmp_path)["run"].batch_size == torch.Size([3])
+
+    def test_shadow_batch_size_field_kept(self):
+        # #4138: no warning (an error in this file) if no value is lost
+        run = self._batch_size_field()
+        assert TensorDict(run=run).clone()["run"].batch_size.tolist() == [16, 32, 64]
+        assert torch.stack([run, run]).batch_size.shape == (2, 3)
+        run.batch_size = torch.Size([5])
+        assert run.batch_size == torch.Size([5])
+        # the value written equals the old one
+        run.batch_size = torch.Size([3])
+        run._tensordict.batch_size = []
+        TensorDict(run=run, batch_size=[3])
+        # also where the field reads as a tensor
+        run = self._batch_size_field(tensor_only=True, field=[3])
+        for _ in range(2):
+            run = TensorDict(run=run, batch_size=[3])["run"]
+            assert isinstance(run.batch_size, torch.Tensor)
+            assert run.batch_size.tolist() == [3]
+        # a value that is no batch size does not come from tensordict
+        torch.utils._pytree.tree_map(functools.partial(setattr, run, "batch_size"), [7])
+        assert run.batch_size.tolist() == 7
+        # a write that no Python code calls
+        run = self._batch_size_field()
+        _thread.start_new_thread(setattr, (run, "batch_size", torch.Size([7])))
+        deadline = time.monotonic() + 30
+        while run.batch_size != torch.Size([7]) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert run.batch_size == torch.Size([7])
+        # the other names are not overwritten, and neither are other classes
+        for name in ("device", "other"):
+            td = TensorDict(run=self._batch_size_field(name=name), batch_size=[3])
+            assert getattr(td["run"], name).tolist() == [16, 32, 64]
+            assert type(td["run"]).__setattr__ is NonTensorData.__setattr__
+
     @set_printoptions(compact=False)
     def test_shadow_repr(self):
         @tensorclass(shadow=True)
@@ -10937,7 +11484,8 @@ class TestShadow:
         ]
         c = cls(indices=torch.arange(3), **{name: torch.ones(3)}, batch_size=[3])
         results = [
-            c.save(tmp_path / "atomic", atomic=True),
+            # atomic=True is not supported on Windows
+            c.save(tmp_path / "atomic", atomic=sys.platform != "win32"),
             c.save(tmp_path / "threads", num_threads=2),
             c.memmap_like(tmp_path / "like", num_threads=2),
         ]
@@ -11114,8 +11662,8 @@ class TestShadow:
         assert sorted(tmp_path.rglob("*")) == sorted([*before, *archives])
 
     def test_shadow_field_in_tensordict_calls_callable(self):
-        # #3694: where the lookup on the object gives something to call, the
-        # tensordict calls it, as before the fix
+        # #3694: the tensordict calls a method that a subclass defines over the
+        # field, but not a callable that the field holds
         calls = []
 
         @tensorclass(shadow=True)
@@ -11145,30 +11693,29 @@ class TestShadow:
 
         holder = Holder(x=torch.zeros(3), values=values, batch_size=[3])
         td = TensorDict(a=torch.zeros(3), inner=holder, batch_size=[3])
-        assert [leaf.shape for leaf in td.values(True, True)] == [(3,), ()]
-        assert calls == ["method", "field"]
+        assert [leaf.shape for leaf in td.values(True, True)] == [(3,), (3,)]
+        assert calls == ["method"]
 
     # A TensorClass subclass inherits TensorClass methods and properties, which
     # dataclass() used to take as the defaults of fields with the same name.
     @pytest.mark.parametrize("subclass", [False, True])
     def test_no_shadow_method_name(self, subclass):
-        with pytest.raises(AttributeError, match="Attribute name sum can't"):
+        with pytest.raises(AttributeError, match="Attribute name clone can't"):
             if subclass:
 
                 class MyClass(TensorClass):
-                    sum: torch.Tensor
+                    clone: torch.Tensor
                     other: torch.Tensor
 
             else:
 
                 @tensorclass
                 class MyClass:
-                    sum: torch.Tensor
+                    clone: torch.Tensor
                     other: torch.Tensor
 
-    # Every member of a tensorclass is a reserved field name, except "data" and
-    # "fields", which a field replaces, and the "_is_non_tensor" field of
-    # NonTensorData.
+    # Every member of a tensorclass is a reserved field name, except "data",
+    # which a field replaces, and the "_is_non_tensor" field of NonTensorData.
     @pytest.mark.parametrize(
         "make_cls",
         [
@@ -11196,14 +11743,13 @@ class TestShadow:
             for name in set(dir(MyClass)).union(vars(c))
             if not (name.startswith("__") and name.endswith("__"))
         }
-        names -= {"x", "data", "fields", "_is_non_tensor"}
+        names -= {"x", "data", "_is_non_tensor"}
         assert {name for name in names if not _is_reserved_field_name(name)} == set()
 
     @pytest.mark.parametrize(
         "name",
         [
             "from_tensordict",
-            "extend",
             "_tensordict",
             "_non_tensordict",
             "_type_hints",
@@ -11227,6 +11773,261 @@ class TestShadow:
                 type("MyClass", (TensorClass,), {"__annotations__": annotations})
             else:
                 tensorclass(type("MyClass", (), {"__annotations__": annotations}))
+
+    def test_no_shadow_batch_size(self):
+        # shadow=True allows the name, but the constructor then takes no batch size
+        with pytest.raises(AttributeError, match="pass batch_size= to the constr"):
+
+            class MyClass(TensorClass):
+                batch_size: torch.Tensor
+
+    @staticmethod
+    def _calls_with_field(name, path):
+        """Results of calls on a tensorclass with a field ``name``, and on a tensordict that holds it."""
+
+        def plain(result):
+            # values that == compares, with the field called "f"
+            if isinstance(result, (tuple, list)):
+                return [plain(item) for item in result]
+            if isinstance(result, Tensor):
+                return result.dtype, result.tolist()
+            if not tensordict.is_tensor_collection(result):
+                return result
+            entries = {}
+            for key, value in result.to_tensordict().items(True, True):
+                path = key if isinstance(key, tuple) else (key,)
+                path = tuple("f" if part == name else part for part in path)
+                entries[path] = plain(value)
+            return type(result).__name__, result.batch_size, entries
+
+        cls = type(
+            "MyClass", (TensorClass,), {"__annotations__": {"x": Tensor, name: Tensor}}
+        )
+        x = torch.arange(1.0, 9).view(4, 2)
+        c = cls(**{"x": x, name: x + 0.25}, batch_size=[4])
+        td = TensorDict(a=x, c=c, batch_size=[4])
+        flat = TensorDict(
+            c=cls(**{"x": x[:, 0], name: x[:, 1]}, batch_size=[4]), batch_size=[4]
+        )
+        stack = lazy_stack([td, td + 1])
+        # a lazy stack whose members are tensorclasses, not one in a tensorclass
+        members = LazyStackedTensorDict(flat["c"], flat["c"] + 1, stack_dim=0)
+        halves = [flat["c"][:2], flat["c"][2:]]
+        nested = TensorDict(c=lazy_stack([flat["c"], flat["c"]]), batch_size=[2])
+        ragged = lazy_stack(
+            [
+                TensorDict({"x": torch.zeros(n, 2), name: torch.zeros(n, 2)}, [n, 2])
+                for n in (3, 4)
+            ]
+        )
+        index = torch.tensor([1, 0, 3, 2])
+        operand = torch.full((2, 4), 3.0)
+        unbatched = UnbatchedTensor(torch.arange(4.0), batch_size=[4])
+        c.memmap(path)
+        calls = {
+            "field": lambda: getattr(c, name),
+            "index": lambda: [c[1:], c[0], c[index]],
+            "stack": lambda: [
+                torch.stack([c, c]),
+                torch.cat([c, c]),
+                stack.contiguous(),
+            ],
+            "arithmetic": lambda: [c + 1, c * c, (c == c).all(), td % 2],
+            "copies": lambda: [c.clone(), c.to(torch.float64), c.replace(x=x + 1)],
+            "load_memmap": lambda: cls.load_memmap(path),
+            "leaves": lambda: [*td.values(True, True), *stack.values(True, True)],
+            "views": lambda: [td.view(2, 2), td.view(2, 2).flatten(0, 1)],
+            "squeeze": lambda: [td.unsqueeze(1).squeeze(1), td.unsqueeze(1).squeeze()],
+            "parts": lambda: [*td.chunk(2), *td.split(2), *td.unbind(0)],
+            "gather": lambda: [
+                td.gather(0, index),
+                td.clone().gather(0, index, inplace=True),
+            ],
+            "reductions": lambda: [
+                getattr(td, reduction)(*args)
+                for reduction in ("amax", "mean", "prod", "std", "sum", "var")
+                for args in ((), (0,))
+                if args or reduction != "amax"
+            ],
+            "feature": lambda: td.sum(dim="feature"),
+            "extrema": lambda: [td.max(0).values, td.min(0).values],
+            "pointwise": lambda: [
+                *(getattr(td, op)() for op in ("ceil", "exp", "floor", "frac", "log")),
+                *(getattr(td, op)() for op in ("reciprocal", "round", "sign", "norm")),
+                *(getattr(td, op)(td + 1) for op in ("maximum", "minimum")),
+                td.type(torch.float64),
+            ],
+            "pad": lambda: tensordict.pad(td, [0, 1]),
+            "batch size": lambda: TensorDict(c=c.clone()).auto_batch_size_(),
+            "is_empty": lambda: TensorDict(c=cls(**{"x": None, name: None})).is_empty(),
+            "update_": lambda: [
+                td.clone().update_({"c": c + 1}),
+                td.clone().update_(td + 1, keys_to_update=["c"]),
+            ],
+            "where": lambda: lazy_stack([flat, flat + 1]).where(
+                torch.tensor([True, False]), torch.zeros(2, 4)
+            ),
+            "to meta": lambda: str(
+                td.clone().to("meta", inplace=True)["c", name].device
+            ),
+            "vmap": lambda: [torch.vmap(lambda t: t + 1)(v) for v in (td, c)],
+            "vmap chunks": lambda: [
+                torch.vmap(lambda t: t.x, chunk_size=3)(c),
+                torch.vmap(lambda t, u: t.x, chunk_size=2)(c, unbatched),
+            ],
+            "vmap lazy": lambda: [
+                torch.vmap(lambda t: t["a"] * 2)(stack),
+                torch.vmap(torch.mul)(lazy_stack([flat, flat]), torch.arange(2.0)),
+            ],
+            "jacrev": lambda: torch.func.jacrev(lambda t: t * 2)(c[0]),
+            "members": lambda: [
+                members.sum(reduce=True),
+                members.clone().exp_(),
+                torch.stack(
+                    [LazyStackedTensorDict(*halves, stack_dim=i) for i in range(2)]
+                ),
+            ],
+            "operand": lambda: [
+                getattr(torch, op)(*args)
+                for op in ("maximum", "minimum")
+                for args in ((members, operand), (nested, operand[:, 0]))
+            ],
+            "mod": lambda: [t.mod(other=operand) for t in (members, nested)],
+            "to other": lambda: flat.to(other=c.to(torch.float64)),
+            "params": lambda: list(TensorDictParams(c).values()),
+            "from tensordict": lambda: [
+                TensorDict.cat_from_tensordict(c, dim=0),
+                TensorDict.stack_from_tensordict(c, dim=0, sorted=True).sum(0),
+            ],
+            "split": lambda: _split_tensordict(c, None, 2, None, 0),
+            "device": lambda: str(_infer_device(c)),
+            "update_at_": lambda: ragged.update_at_(
+                flat["c"][:2], (slice(None), slice(None, 2))
+            )[0],
+        }
+        results = {key: plain(call()) for key, call in calls.items()}
+        with td.to(c.to(torch.float64)) as cast:
+            results["to block"] = plain(cast)
+        viewed = c.clone()
+        with TensorClass.view(viewed, 2, 2) as view:
+            view.x = view.x + 1
+        results["view block"] = plain(viewed)
+        return results
+
+    @pytest.mark.parametrize("name", sorted(_METHOD_FIELD_NAMES))
+    def test_method_name_as_field(self, name, tmp_path):
+        # tensordict's own calls find the method behind the field, so that each
+        # result is the one that another field name gives
+        result = self._calls_with_field(name, tmp_path / "field")
+        expected = self._calls_with_field("other", tmp_path / "other")
+        assert result == expected
+
+    @pytest.mark.parametrize(
+        "flavor", [None, "autocast", "nocast", "frozen", "tensor_only", "decorated"]
+    )
+    def test_method_name_as_field_flavors(self, flavor):
+        for name in _METHOD_FIELD_NAMES:
+            annotations = {"x": Tensor, name: Tensor}
+            if flavor == "decorated":
+                cls = tensorclass(type("MyClass", (), {"__annotations__": annotations}))
+            else:
+                base = TensorClass if flavor is None else TensorClass[flavor]
+                cls = type("MyClass", (base,), {"__annotations__": annotations})
+            child = type("Child", (cls,), {"__annotations__": {"y": Tensor}})
+            if flavor == "decorated":
+                child = tensorclass(child)
+            data = torch.arange(3.0)
+            c = cls(**{"x": data, name: data + 1}, batch_size=[3])
+            d = child(**{"x": data, name: data + 1, "y": data}, batch_size=[3])
+            for obj in (c, d):
+                assert (getattr(obj, name) == data + 1).all()
+                assert (getattr(torch.stack([obj, obj]), name)[1] == data + 1).all()
+                assert getattr(obj[1:], name).shape == (2,)
+
+    @pytest.mark.parametrize(
+        "function",
+        [lambda *args, **kwargs: pytest.fail("ran the field"), torch.nn.Identity()],
+        ids=["function", "module"],
+    )
+    def test_method_name_as_field_holds_function(self, function):
+        # #3694: a function in the field is data. No call of tensordict runs it,
+        # and each result is the one that another field name gives.
+        def calls(name):
+            cls = type(
+                "MyClass", (TensorClass,), {"__annotations__": {"x": Tensor, name: Any}}
+            )
+            c = cls(**{"x": torch.arange(1.0, 5), name: function}, batch_size=[4])
+            td = TensorDict(c=c, batch_size=[4])
+            members = LazyStackedTensorDict(c, c.clone(), stack_dim=0)
+            results = {
+                "leaves": [*td.values(True, True), *members.values(True, True)],
+                "parts": [part["c"].x for part in td.chunk(2)],
+                "sum": [td.sum(reduce=True), td.sum()["c"].x, members.sum(reduce=True)],
+                "view": td.view(2, 2)["c"].x,
+                "exp_": td.clone().exp_()["c"].x,
+                "vmap": torch.vmap(lambda t: t.x + 1)(c),
+                "from tensordict": [
+                    TensorDict.cat_from_tensordict(c, dim=0),
+                    TensorDict.stack_from_tensordict(c, dim=0),
+                ],
+                "params": list(TensorDictParams(c).values(True, True)),
+            }
+            results = {
+                key: torch.utils._pytree.tree_map(Tensor.tolist, value)
+                for key, value in results.items()
+            }
+            results["to"] = TensorDict(a=torch.zeros(4, dtype=torch.int)).to(other=c)
+            results["to"] = results["to"]["a"].dtype
+            results["bytes"] = td.bytes()
+            results["dtype"] = members.dtype
+            results["batch size"] = TensorDict(c=c.clone()).auto_batch_size_().shape
+            assert getattr(td.chunk(2)[0]["c"], name) is function
+            return results
+
+        expected = calls("other")
+        for name in _METHOD_FIELD_NAMES:
+            assert calls(name) == expected, name
+
+    def test_method_behind_field(self):
+        class Stats(TensorClass):
+            mean: Tensor
+            size: Any = None
+
+        stats = Stats(mean=torch.arange(3.0), batch_size=[3])
+        with pytest.raises(TypeError, match="not callable"):
+            stats.mean()
+        assert TensorClass.mean(stats).mean == 1
+        assert TensorClass.size(stats) == (3,)
+        # a callable in the field is not taken for the method
+        stats.size = lambda *args: pytest.fail("called the field")
+        td = TensorDict(stats=stats, batch_size=[3])
+        assert torch.vmap(lambda t: t["stats"].mean + 1)(td).shape == (3,)
+
+    @pytest.mark.parametrize("default", [{}, {"size": None}])
+    @pytest.mark.parametrize(
+        "member",
+        [
+            lambda self: 1,
+            property(lambda self: 1),
+            classmethod(lambda cls: 1),
+            staticmethod(lambda: 1),
+            functools.partialmethod(lambda self, x: x, 1),
+            functools.cached_property(lambda self: 1),
+            functools.wraps(TensorDict.size)(lambda self: 1),
+            Path().exists,
+        ],
+        ids=lambda member: type(member).__name__,
+    )
+    def test_own_method_name_as_field(self, member, default):
+        # The field would hide a method that a parent or the class defines
+        body = {"__annotations__": {"size": Any}, **default}
+        parent = type("Parent", (TensorClass,), {"size": member})
+        mixin = type("Mixin", (), {"size": member})
+        for bases in ((parent,), (mixin, TensorClass), (TensorClass, mixin)):
+            with pytest.raises(AttributeError, match="Attribute name size can't"):
+                type("Child", bases, dict(body))
+        with pytest.raises(AttributeError, match="Attribute name size can't"):
+            type("MyClass", (TensorClass,), {**body, "size": member})
 
     @pytest.mark.parametrize("tensor_only", [False, True])
     def test_private_tensordict_name_as_field(self, tensor_only):
@@ -11269,6 +12070,24 @@ class TestShadow:
         assert (getattr(c, name) == 1).all()
         assert getattr(c[0], name) == 1
         assert (getattr(torch.stack([c, c]), name) == 1).all()
+
+    @pytest.mark.parametrize("tensor_only", [False, True])
+    def test_removed_method_name_as_field(self, tensor_only, tmp_path):
+        # The names of methods that TensorDict 0.17 removed are ordinary field
+        # names, without shadow=True.
+        names = ["extend", "fields", "load_", "pin_memory_", "to_local"]
+        MyClass = tensorclass(tensor_only=tensor_only)(
+            type("MyClass", (), {"__annotations__": dict.fromkeys(names, torch.Tensor)})
+        )
+        assert [f.name for f in dataclasses.fields(MyClass)] == names
+        c = MyClass(**{name: torch.ones(3) for name in names}, batch_size=[3])
+        c.memmap(tmp_path)
+        loaded = MyClass.load_memmap(tmp_path)
+        for name in names:
+            assert (getattr(loaded, name) == 1).all()
+            assert (getattr(torch.stack([c, c])[0], name) == 1).all()
+            setattr(c, name, torch.zeros(3))
+            assert (c.get(name) == 0).all()
 
     @pytest.mark.parametrize("subclass", [False, True])
     @pytest.mark.parametrize("frozen", [False, True])
@@ -11395,7 +12214,7 @@ class TestRuntimeTypeCheckers:
 
 class TestDeprecations:
     @pytest.mark.parametrize("subclass", [False, True])
-    def test_fields(self, subclass):
+    def test_removed_methods(self, subclass):
         if subclass:
 
             class MyClass(TensorClass):
@@ -11408,42 +12227,13 @@ class TestDeprecations:
                 x: torch.Tensor
 
         c = MyClass(x=torch.zeros(3), batch_size=[3])
-        for obj in (MyClass, c):
-            with pytest.warns(
-                DeprecationWarning, match=r"fields\(\) .* removed in TensorDict 0\.17"
-            ) as record:
-                assert obj.fields() == dataclasses.fields(MyClass)
-            assert record[0].filename == __file__
-
-    def test_extend(self):
-        @tensorclass
-        class MyClass:
-            x: torch.Tensor
-
-        c = MyClass(x=torch.zeros(3), batch_size=[3])
-        stack = lazy_stack([c, c])
-        with pytest.warns(
-            DeprecationWarning, match=r"extend\(\) .* removed in TensorDict 0\.17"
-        ) as record:
-            stack.extend(lazy_stack([c])._tensordict)
-        assert record[0].filename == __file__
-        assert stack.batch_size == torch.Size([3, 3])
-
-    @pytest.mark.parametrize(
-        "args,kwargs", [((), {"safe": True}), ((None, False), {})], ids=["kw", "pos"]
-    )
-    def test_from_tensordict_safe(self, args, kwargs):
-        @tensorclass
-        class MyClass:
-            x: torch.Tensor
-
-        td = TensorDict(x=torch.zeros(3), batch_size=[3])
-        with pytest.warns(
-            DeprecationWarning, match=r"safe=\.\.\.\) .* removed in TensorDict 0\.17"
-        ) as record:
-            c = MyClass.from_tensordict(td, *args, **kwargs)
-        assert record[0].filename == __file__
-        assert c._tensordict is td
+        for name in ("fields", "extend", "load_", "pin_memory_"):
+            assert not hasattr(MyClass, name)
+            with pytest.raises(AttributeError, match=name):
+                getattr(c, name)
+        for args, kwargs in (((), {"safe": True}), ((None, False), {})):
+            with pytest.raises(TypeError):
+                MyClass.from_tensordict(c._tensordict, *args, **kwargs)
 
     @pytest.mark.parametrize(
         "base",
@@ -11465,15 +12255,15 @@ class TestDeprecations:
             MyClass = type("MyClass", (base,), namespace)
         defaults = {"b"} if base is not None else {"b", "s"}
         a = torch.zeros(2)
-        with pytest.warns(
-            FutureWarning, match=r"Starting with TensorDict 0\.17, the default"
-        ) as record:
+        # since TensorDict 0.17, from_dict fills the defaults, as the
+        # constructor does
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
             c = MyClass.from_dict({"a": a}, batch_size=[2])
-        assert record[0].filename == __file__
-        assert all(repr(key) in str(record[0].message) for key in defaults)
-        assert all(getattr(c, key) is None for key in (*defaults, "t"))
+        assert (c.b == 1).all() and c.t is None
+        if base is None:
+            assert c.s == "hi"
 
-        # no warning when the result stays the same in 0.17
         full = {
             "a": a,
             **{key: getattr(MyClass(a=a, batch_size=[2]), key) for key in defaults},
@@ -11513,17 +12303,12 @@ class TestDeprecations:
         MyClass = type(
             "MyClass", (TensorClass,), {"__annotations__": {"a": annotation}}
         )
-        match = r"Starting with TensorDict 0\.17, the default will change to keeping"
-        with pytest.warns(FutureWarning, match=match) as record:
-            c = MyClass(a=value)
-        assert record[0].filename == __file__
-        assert c.a.shape == () and c.a == value
-        with pytest.warns(FutureWarning, match=match) as record:
-            c.a = value
-        assert record[0].filename == __file__
-
-        # with a non-empty batch size, where a 0-d tensor raises, the value is
-        # kept already
+        # the Python value is kept, with any batch size (#1199)
+        c = MyClass(a=value)
+        assert type(c.a) is type(value) and c.a == value
+        assert isinstance(c._tensordict.get("a"), NonTensorData)
+        c.a = value
+        assert type(c.a) is type(value) and c.a == value
         c = MyClass(a=value, batch_size=[2])
         assert type(c.a) is type(value) and c.a == value
         assert isinstance(c._tensordict.get("a"), NonTensorData)
@@ -11535,8 +12320,8 @@ class TestDeprecations:
             x: torch.Tensor
             n: int = 3
 
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            assert MyClass(x=torch.zeros(())).n == torch.tensor(3)
+        assert type(MyClass(x=torch.zeros(())).n) is int
+        assert MyClass(x=torch.zeros(())).n == 3
         assert MyClass(x=torch.zeros(4), batch_size=[4]).n == 3
 
     @pytest.mark.parametrize("entry", ["tensor", "non_tensor"])
@@ -11616,16 +12401,72 @@ class TestDeprecations:
         assert c.a == 4
 
     def test_scalar_field_over_non_tensor(self):
-        # over a NonTensorData entry, only the warning of TensorDict.set (#2432)
+        # over a NonTensorData entry, the value stays non-tensor data (#1199)
         class MyClass(TensorClass):
             n: int
 
         c = MyClass(n=NonTensorData(3))
-        with pytest.warns(FutureWarning) as record:
-            c.n = 4
-        assert len(record) == 1
-        assert "written over the NonTensorData entry" in str(record[0].message)
-        assert c.n == torch.tensor(4)
+        c.n = 4
+        assert type(c.n) is int and c.n == 4
+
+    @pytest.mark.parametrize("batch_size", [[], [2]])
+    def test_scalar_field_routes(self, batch_size):
+        # #1199: every way to build or change an instance keeps the Python
+        # value of an int field, with any batch size
+        class MyClass(TensorClass):
+            n: int
+            x: torch.Tensor = None
+
+        def check(c, value=4):
+            assert type(c._tensordict.get("n")) is NonTensorData
+            assert type(c.n) is int and c.n == value
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            c = MyClass(n=4, batch_size=batch_size)
+            check(c)
+            check(MyClass.from_dict({"n": 4}, batch_size=batch_size))
+            check(dataclasses.replace(c, n=5), 5)
+            for update in (lambda: c.update({"n": 6}), lambda: c.update(n=6)):
+                update()
+                check(c, 6)
+            c.set("n", 7)
+            check(c, 7)
+            check(c.clone(), 7)
+            check(torch.stack([c, c])[0], 7)
+            check(c.to("cpu"), 7)
+        if not batch_size:
+            # in place, the tensor of the field takes the value
+            t = MyClass(n=torch.zeros((), dtype=torch.long))
+            t.set("n", 3, inplace=True)
+            assert isinstance(t.n, torch.Tensor) and t.n == 3
+
+    def test_state_dict_non_tensor_stack(self):
+        # #3721: a field with one value per element is stored in the state
+        # dict, also nested, and loads into another instance
+        class Row(TensorClass):
+            x: torch.Tensor
+            s: str
+
+        class Outer(TensorClass):
+            r: Row
+            y: torch.Tensor
+
+        def make(texts, value):
+            row = Row(
+                x=torch.full((3,), value), s=NonTensorStack(*texts), batch_size=[3]
+            )
+            return Outer(r=row, y=torch.full((3,), value), batch_size=[3])
+
+        for flatten in (True, False):
+            dst = make("xyz", 0.0)
+            dst.load_state_dict(make("abc", 1.0).state_dict(flatten=flatten))
+            assert dst.r.get("s").tolist() == ["a", "b", "c"]
+            assert (dst.r.x == 1).all()
+        # an instance without the field takes it
+        empty = Row(x=torch.zeros(3), s=None, batch_size=[3])
+        empty.load_state_dict(make("abc", 1.0).r.state_dict())
+        assert empty.get("s").tolist() == ["a", "b", "c"]
 
     def test_scalar_field_unchanged(self):
         # no warning and no change: a value of another type, a field that is not
@@ -11796,21 +12637,21 @@ class TestPointWise:
     @pytest.mark.parametrize("operand", [None, "abc"])
     def test_logic_unsupported_operand(self, operand):
         # ^ and | with an operand that is not a tensor, number, dict or tensor
-        # collection return False and warn that they return NotImplemented
-        # from 0.17, as on TensorDict (#2979)
+        # collection return NotImplemented, so Python raises a TypeError, as on
+        # TensorDict (#2979)
         @tensorclass
         class MyClass:
             x: torch.Tensor
 
         c = MyClass(torch.zeros(3, dtype=torch.bool), batch_size=[3])
-        for op in ("__xor__", "__or__"):
-            with pytest.warns(FutureWarning, match=f"{op} got an operand") as record:
-                assert getattr(c, op)(operand) is False
-            record = [w for w in record if "NotImplemented" in str(w.message)]
-            assert len(record) == 1
-            assert record[0].filename == __file__
         with warnings.catch_warnings():
             warnings.simplefilter("error")
+            for op in ("__xor__", "__or__"):
+                assert getattr(c, op)(operand) is NotImplemented
+            with pytest.raises(TypeError):
+                c ^ operand
+            with pytest.raises(TypeError):
+                c | operand
             assert (c == operand) is False
             assert (c != operand) is True
             zeros = torch.zeros(3, dtype=torch.bool)
@@ -11834,12 +12675,10 @@ class TestSubClassing:
         assert not SubClass._autocast
         assert not SubClass._nocast
         assert issubclass(SubClass, TensorClass)
-        with pytest.warns(FutureWarning, match="keeping the Python value"):
-            obj = SubClass(a=0)
+        obj = SubClass(a=0)
         assert is_called
         is_called = False
-        with pytest.warns(FutureWarning, match="keeping the Python value"):
-            obj.a = 1
+        obj.a = 1
         assert obj.a == 1
         assert is_called
 
@@ -12076,6 +12915,69 @@ class TestSubClassing:
         assert obj.s == "s"
         obj.s = "u"
         assert obj.s == "u"
+
+    def test_decorator_setattr_super_setattr(self, tmp_path):
+        # #3947: in a @tensorclass, super().__setattr__ is object.__setattr__,
+        # which stored the fields in the instance __dict__ and not in the
+        # tensordict, so keys() was empty and clone(), memmap() and pickle
+        # lost them.
+        x = torch.arange(3.0)
+        obj = _DecoratedSetattrSuper(x=x, batch_size=[3])
+        assert set(obj.keys()) == {"x", "s"}
+        assert not {"x", "s"} & set(vars(obj))
+        obj.x = x + 1
+        obj.s = "b"
+        assert set(obj.keys()) == {"x", "s"}
+        assert not {"x", "s"} & set(vars(obj))
+        assert (obj._tensordict["x"] == x + 1).all()
+        for other in (
+            obj.clone(),
+            obj[:2],
+            pickle.loads(pickle.dumps(obj)),
+            copy.deepcopy(obj),
+        ):
+            assert type(other) is _DecoratedSetattrSuper
+            assert (other.x == (x + 1)[: other.batch_size[0]]).all()
+            assert other.s == "b"
+        memmapped = obj.memmap(tmp_path)
+        loaded = TensorDict.load_memmap(tmp_path)
+        for other in (memmapped, loaded):
+            assert type(other) is _DecoratedSetattrSuper
+            assert (other.x == x + 1).all()
+            assert other.s == "b"
+
+        # a __setattr__ that changes the value first
+        transformed = _DecoratedSetattrTransform(x=x, batch_size=[3])
+        assert (transformed.clone().x == x + 1).all()
+        transformed.x = x + 1
+        assert (transformed.clone().x == x + 2).all()
+        assert "x" not in vars(transformed)
+
+        # A __setattr__ that writes the instance __dict__ keeps the field
+        # there, where it is read from, as before.
+        written = _DecoratedSetattrDict(x=x, batch_size=[3])
+        assert written.x is x
+        assert vars(written)["x"] is x
+        assert list(written.keys()) == []
+
+        # Before the tensordict exists, a field goes to the instance __dict__.
+        new = _DecoratedSetattrSuper.__new__(_DecoratedSetattrSuper)
+        new.x = x
+        assert new.x is x
+        assert vars(new)["x"] is x
+
+        # object.__setattr__ is the call that super().__setattr__ makes: it
+        # honours the lock.
+        locked = _DecoratedSetattrSuper(x=x, batch_size=[3]).lock_()
+        with pytest.raises(RuntimeError, match="Cannot modify locked TensorDict"):
+            object.__setattr__(locked, "x", x + 1)
+        assert (locked.x == x).all()
+
+        # object.__delattr__, as super().__delattr__ calls it, deletes the field
+        deleted = _DecoratedSetattrSuper(x=x, batch_size=[3])
+        object.__delattr__(deleted, "x")
+        assert deleted.x is None
+        assert set(deleted.keys()) == {"s"}
 
     _OPERATORS = (
         "__repr__",
@@ -12706,22 +13608,22 @@ class TestTensorOnly:
         self._check_none_is_missing_key(x, "c")
         y = self.TensorOnly.from_dict(x.to_dict(), batch_size=[3])
         self._check_none_is_missing_key(y, "c")
-        for update, warns in (
-            (lambda z: z.update({"c": None}), False),
-            (lambda z: z.update(c=None), False),
-            # update_at_ unsets the field whatever the index, and warns
-            (lambda z: z.update_at_({"c": None}, 0), True),
+        for update in (
+            lambda z: z.update({"c": None}),
+            lambda z: z.update(c=None),
         ):
             z = self.TensorOnly(
                 torch.zeros(3), torch.zeros(3), torch.ones(3), batch_size=[3]
             )
-            with (
-                pytest.warns(FutureWarning, match="whatever the index")
-                if warns
-                else contextlib.nullcontext()
-            ):
-                update(z)
+            update(z)
             self._check_none_is_missing_key(z, "c")
+        # update_at_ writes at the index, where a None cannot be written
+        z = self.TensorOnly(
+            torch.zeros(3), torch.zeros(3), torch.ones(3), batch_size=[3]
+        )
+        with pytest.raises(RuntimeError, match="Failed to update 'c'"):
+            z.update_at_({"c": None}, 0)
+        assert (z.c == 1).all()
         # keys_to_update still selects the entries
         z = self.TensorOnly(
             torch.zeros(3), torch.zeros(3), torch.ones(3), batch_size=[3]

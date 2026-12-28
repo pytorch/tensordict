@@ -21,22 +21,35 @@ from typing import Any, TYPE_CHECKING
 
 import tensordict.base as _td_base
 import torch
+from tensordict._archive import _td_method
 from tensordict._nestedkey import NestedKey
 from tensordict._tensorcollection import TensorCollection
 from tensordict.base import (
+    _add_packed_above,
     _apply_pointwise,
+    _check_packed_operands,
     _default_is_leaf,
     _has_lazy_stack,
+    _has_packed,
     _is_leaf_or_lazy_stack,
     _is_tensor_collection,
+    _keyword_operand,
+    _leaf_with_packed,
+    _match_stack_dims,
     _maybe_broadcast_other,
     _mixes_lazy_stacks,
     _NESTED_TENSORS_AS_LISTS,
+    _NESTED_TENSORS_AS_LISTS_NONTENSOR,
+    _NUMBERS,
+    _packed_operand,
+    _refuse_packed,
     _same_leaf_keys,
+    _StackedOther,
+    _unsupported_operand,
     _unwrap,
-    _warn_unsupported_operand,
     _write_back_inplace,
     CompatibleType,
+    is_compiling,
     is_tensor_collection,
     NO_DEFAULT,
     Self,
@@ -44,7 +57,9 @@ from tensordict.base import (
 from tensordict.utils import (
     _expand_as_right_by_shape,
     _foreach,
+    _is_non_tensor,
     _is_unbatched,
+    _LOCK_ERROR,
     _maybe_correct_neg_dim,
     _mismatch_keys,
     _unravel_key_to_tuple,
@@ -66,21 +81,202 @@ def _values_by_key(other: TensorCollection, keys: list) -> list:
     return other._values_list(True, True, sorting_keys=keys)
 
 
-def _pair_with_default(
-    keys: list, vals: list, other: TensorCollection, default: Any
-) -> tuple[list, list, list]:
-    """Pairs the leaves ``vals`` of a tensordict, under ``keys``, with those of ``other`` for a binary op with ``default``.
+def _values_per_leaf(td: TensorCollection, keys: list, other: Any, beside: Any) -> Any:
+    """The operand ``other`` for the leaves ``keys`` of ``td``, as the list that ``torch._foreach_addcmul`` needs.
 
-    Returns the keys of the result, the leaves of the tensordict under them
-    and the leaves of ``other`` under them. When ``default`` is not ``None``,
-    the keys are those that ``other._items_list`` returns for it, and
-    ``default`` stands in for the leaves that the tensordict lacks.
+    ``beside`` is the other one of the two operands. A tensor with dims gets here
+    only by keyword. It stays as it is, and raises.
+    """
+    if _is_tensor_collection(type(other)):
+        return _values_by_key(other, keys)
+    if (
+        isinstance(other, Tensor)
+        and not other.ndim
+        # the rows of such a lazy stack would meet the wrong ones: this raises too
+        and not (
+            _is_tensor_collection(type(beside))
+            and beside.batch_size != td.batch_size
+            and _has_lazy_stack(beside)
+        )
+        # each member of a lazy stack gets the whole of it: this raises, as
+        # before, and so does a tensordict that the first call marked (see
+        # tensordict.base._zero_d_ok)
+        and not getattr(beside, "_is_whole", False)
+    ):
+        return [other] * len(keys)
+    return other
+
+
+def _default_for_leaves(
+    td: TensorCollection, keys: list, vals: list, default: Any, *, keep_batch: bool
+) -> list:
+    """What stands in for the missing operand of each leaf ``vals`` of ``td``, under ``keys``.
+
+    A ``default`` with dims broadcasts from the right with each leaf, as in
+    torch: the leaves of a lazy stack's members get their part of it. With
+    ``keep_batch``, it raises a ``RuntimeError`` if a result would not keep the
+    batch dims of its node in ``td``.
+    """
+    if not isinstance(default, Tensor):
+        # as torch does if both operands have tensors
+        raise TypeError(f"expected Tensor as default, but got {type(default).__name__}")
+    if not default.ndim:
+        return [default] * len(vals)
+    parts = []
+    for key, val in zip(keys, vals):
+        node, path, part = _unwrap(td), (), default
+        for name in _unravel_key_to_tuple(key)[:-1]:
+            members = node._members_as_lists()
+            if members is None:
+                node = _unwrap(node._get_str(name, NO_DEFAULT))
+            else:
+                path += ((node.stack_dim, int(name), len(members)),)
+                node = _unwrap(members[int(name)])
+        if path:
+            part = _keyword_operand(default, val.shape, path)
+        if part is None or (
+            (keep_batch or path)
+            and not _is_unbatched(val)
+            and torch.broadcast_shapes(part.shape, val.shape)[: node.batch_dims]
+            != node.batch_size
+        ):
+            raise RuntimeError(
+                f"The default of shape {list(default.shape)} does not broadcast with "
+                f"the entry {key!r}, or the result would not keep its batch dims."
+            )
+        parts.append(part)
+    return parts
+
+
+def _add_items(result: TensorDictBase, items: dict, other: Any) -> None:
+    """Gives ``result`` the leaves ``items`` that it lacks, whose keys come from ``other``."""
+    if not _has_packed(other):
+        result.update(items)
+        return
+    for key, value in items.items():
+        _add_packed_above(result, other, key)
+        result.update({key: value})
+
+
+def _key_without_index(td: TensorCollection, key: NestedKey) -> tuple[str, ...]:
+    """The ``key`` of a leaf from ``td._items_list(True, True)``, without the indices of the members of lazy stacks."""
+    *path, leaf = _unravel_key_to_tuple(key)
+    names = []
+    for i, name in enumerate(path):
+        td = _unwrap(td)
+        if isinstance(td, torch.nn.Module):
+            # a TensorDictParams lists the lazy stacks in it whole
+            return (*names, *path[i:], leaf)
+        members = td._members_as_lists()
+        if members is None:
+            names.append(name)
+            td = td._get_str(name, NO_DEFAULT)
+        else:
+            td = members[int(name)]
+    return (*names, leaf)
+
+
+def _meets_lazy_stack(td: TensorCollection, paths: set[tuple[str, ...]]) -> bool:
+    """Whether one of ``paths`` leads to or through a lazy stack in ``td``, up to where ``td`` has it."""
+    dense = _td_base._TENSORDICT_TYPE
+    for path in paths:
+        node = td
+        for name in (*path, None):
+            if type(node) is not dense:
+                if not _is_tensor_collection(type(node)):
+                    break
+                node = _unwrap(node)
+                if isinstance(node, torch.nn.Module):
+                    # a TensorDictParams lists the lazy stacks in it whole
+                    break
+                if node._members_as_lists() is not None:
+                    return True
+                if node._reads_return_copies:
+                    # a file cannot hold a lazy stack: read none of its data
+                    break
+            if name is not None:
+                node = node._get_str(name, None)
+    return False
+
+
+def _check_stacks_pair(
+    td: TensorCollection, keys: dict, other: TensorCollection, new_keys: list
+) -> None:
+    """Raises a ``RuntimeError`` if a leaf that only ``other`` lists is in a lazy stack there, or in one of ``td``.
+
+    Its key, such as ``("0", "a")`` next to ``"a"``, does not pair (#4164).
+    """
+    for key in new_keys:
+        # digits sort before letters: only a key like ("0", "a") needs a closer look
+        if type(key) is tuple and min(key) < ":":
+            break
+    else:
+        return
+    extra = [key for key in new_keys if key not in keys]
+    # one lookup for all the leaves of a node: a module can have a name such as "0"
+    paths = {key[:-1] if type(key) is tuple else () for key in extra}
+    if not (_meets_lazy_stack(td, paths) or _meets_lazy_stack(other, paths)):
+        return
+    held = {_key_without_index(td, key) for key in keys}
+    for key in sorted(extra, key=str):
+        name = _key_without_index(other, key)
+        if name in held or name != _unravel_key_to_tuple(key):
+            raise RuntimeError(
+                f"Cannot pair the entry {(name if name[1:] else name[0])!r} with "
+                "default=: it is in a lazy stack in only one of the operands, or only "
+                "in the lazy stack of other. Call to_tensordict() on both operands "
+                "first or, to keep an entry that only some members of a stack hold, "
+                "call the method on each pair of members."
+            )
+
+
+def _meets_another_entry(td: TensorCollection, key: NestedKey) -> bool:
+    """Whether the new entry ``key`` meets one of another kind in ``td``, or no field of a tensorclass: one of them would be lost."""
+    for name in _unravel_key_to_tuple(key):
+        if (
+            not _is_tensor_collection(type(td))
+            or _is_non_tensor(type(td))
+            or (is_tensorclass(td) and name not in td.__expected_keys__)
+        ):
+            return True
+        td = td._get_str(name, None)
+        if td is None:
+            return False
+    return True
+
+
+def _pair_with_default(
+    td: TensorDictBase, keys: list, vals: list, other: TensorCollection, default: Any
+) -> tuple[list, list, list]:
+    """Pairs the leaves ``vals`` of ``td``, under ``keys``, with those of ``other`` for a binary op with ``default``.
+
+    Returns the keys of the result, the leaves of ``td`` under them and the
+    leaves of ``other`` under them. When ``default`` is not ``None``, the keys
+    are those that ``other._items_list`` returns for it, and ``default``
+    stands in for the leaves that ``td`` lacks.
     """
     new_keys, other_val = other._items_list(
         True, True, sorting_keys=keys, default=default
     )
-    if default is not None:
+    if new_keys and not other_val:
+        # other has no tensors
+        other_val = _default_for_leaves(td, keys, vals, default, keep_batch=True)
+    elif default is not None:
         as_dict = dict(zip(keys, vals))
+        # without keys, the op continues in _op_without_tensors()
+        if 0 < len(keys) < len(new_keys) and isinstance(default, Tensor):
+            # still an error where the result can be wrong
+            if td.is_locked and (
+                _has_lazy_stack(td)
+                or _has_lazy_stack(other)
+                or any(
+                    _meets_another_entry(td, key)
+                    for key in new_keys
+                    if key not in as_dict
+                )
+            ):
+                raise RuntimeError(_LOCK_ERROR)
+            _check_stacks_pair(td, as_dict, other, new_keys)
         vals = [as_dict.get(key, default) for key in new_keys]
         keys = new_keys
     return keys, vals, other_val
@@ -99,7 +295,7 @@ def _apply_keyword_tensor(
     def fn(x):
         if type(x) is Tensor or _default_is_leaf(type(x)):
             return leaf_fn(x)
-        return getattr(x, name)(other=other)
+        return _td_method(x, name)(other=other)
 
     return td._fast_apply(
         fn, is_leaf=_is_leaf_or_lazy_stack, propagate_lock=True, filter_empty=True
@@ -156,6 +352,33 @@ def _clamp_into_out(clamp: Callable) -> Callable:
     return wrapper
 
 
+def _clamp_leaves(td, min, max):
+    """Returns ``td`` with every leaf clamped between bounds that are not tensordicts."""
+
+    def clamp_leaf(x):
+        if type(x) is Tensor or _default_is_leaf(type(x)):
+            return x.clamp(min, max)
+        if _unwrap(x)._lazy:
+            # a nested lazy stack, or a tensorclass or TypedTensorDict on one,
+            # gives each member leaf its part of a tensor bound with dims,
+            # which comes by keyword (#3042)
+            return x.clamp(min=min, max=max)
+        return _clamp_leaves(x, min, max)
+
+    return td._fast_apply(clamp_leaf, is_leaf=_is_leaf_or_lazy_stack)
+
+
+# the ops of _compare that raise a TypeError for an unsupported operand
+_OPERATOR_SYMBOLS = {
+    "__lt__": "<",
+    "__le__": "<=",
+    "__gt__": ">",
+    "__ge__": ">=",
+    "__or__": "|",
+    "__xor__": "^",
+}
+
+
 class _PointwiseOps:
     """Elementwise arithmetic, comparison and logical operations."""
 
@@ -179,13 +402,15 @@ class _PointwiseOps:
             propagate_lock=True,
         )
 
-    def _rebuild_from_items_pop(self, keys: list, vals: list) -> Self:
+    def _rebuild_from_items_pop(
+        self, keys: list, vals: list, other: Any = None
+    ) -> Self:
         """Returns a tensordict with the structure of ``self`` and the leaves ``vals`` under ``keys``.
 
         Unlike :meth:`_rebuild_from_items`, the leaves of ``self`` that are
         not under ``keys`` are dropped, and the ``keys`` that ``self`` lacks
         are added: the binary ops call it after pairing the keys with
-        ``default``.
+        ``default``. These keys come from ``other``.
         """
         items = dict(zip(keys, vals))
 
@@ -197,13 +422,67 @@ class _PointwiseOps:
             named=True,
             nested_keys=True,
             is_leaf=_NESTED_TENSORS_AS_LISTS,
-            propagate_lock=True,
+            propagate_lock=False,
             filter_empty=True,
             default=None,
         )
+        # not is_empty(), which is True for a lazy stack whose members share no key
+        if result is None and not self._items_list(True, True)[0]:
+            # self has no entry: an empty tensordict, as td * 2 gives for one
+            result = self._fast_apply(lambda x: None, propagate_lock=False)
         if items:
-            result.update(items)
-        return result
+            _add_items(result, items, other)
+        # last: update() adds keys
+        return result.lock_() if self.is_locked and result is not None else result
+
+    def _op_without_tensors(
+        self, op: str, other: Any, default: Any, alpha: float | None = None
+    ) -> Self:
+        """Returns the binary op ``op`` of ``self``, which has no tensors, and ``other``.
+
+        ``default`` stands in for ``self`` next to each tensor of ``other``.
+        Without a tensor to compute, the result is a copy of ``self``.
+        """
+        if (
+            default is None
+            or (isinstance(default, str) and default == "intersection")
+            or not _is_tensor_collection(type(other))
+        ):
+            return self.copy()
+        keys, vals = other._items_list(True, True)
+        if not vals:
+            return self.copy()
+        # update() checks the results against the batch size of self
+        defaults = _default_for_leaves(other, keys, vals, default, keep_batch=False)
+        if op == "rsub":
+            # as rsub() computes it: torch.rsub has no sparse kernel
+            vals = [
+                torch.sub(d, v).neg() if alpha is None else torch.sub(v, d, alpha=alpha)
+                for d, v in zip(defaults, vals)
+            ]
+        else:
+            fn = getattr(torch, op)
+            kwargs = {} if alpha is None else {"alpha": alpha}
+            vals = [fn(d, v, **kwargs) for d, v in zip(defaults, vals)]
+        items = dict(zip(keys, vals))
+        tree = other._fast_apply(
+            lambda name, val: items.get(name),
+            named=True,
+            nested_keys=True,
+            is_leaf=_NESTED_TENSORS_AS_LISTS_NONTENSOR,
+            filter_empty=True,
+        )
+        # Without its empty nested tensordicts, as for a td with tensors, and
+        # not a copy of self: that of a file would write into the file.
+        result = self._fast_apply(lambda x: x, filter_empty=True)
+        if result is None:
+            result = self.empty()
+        # A lazy stack goes in whole: items has the index of each member.
+        if _has_lazy_stack(tree):
+            result.update(tree)
+        else:
+            _add_items(result, items, other)
+        return result.lock_() if self.is_locked else result
 
     def _unary_foreach(self, op: str) -> Self:
         """Returns a new tensordict with the unary op ``op`` (``"abs"``, ``"exp"``...) applied to every leaf by ``_foreach``, or a copy of ``self`` if it has no leaves."""
@@ -246,16 +525,15 @@ class _PointwiseOps:
         """
         return self._compare(other, "__ne__", "__ne__", default=True)
 
-    def __xor__(self, other: Any) -> Self | bool:
+    def __xor__(self, other: Any) -> Self:
         """Computes ``self ^ other`` leaf by leaf and returns a new tensordict.
 
         The operation is a logical XOR for boolean leaves and a bitwise XOR for
         integer leaves. ``other`` is paired as in :meth:`~.__eq__`: a
         tensordict or ``dict`` must have the same keys, or a ``KeyError`` is
         raised. An ``other`` of another type, such as ``None`` or a string,
-        gives ``True`` and a ``FutureWarning``. Starting with TensorDict 0.17,
-        the default will change to returning ``NotImplemented``, so that
-        Python raises a ``TypeError``, as it does for tensors and for ``&``.
+        raises a ``TypeError``, as for tensors and for ``&`` (since TensorDict
+        0.17).
 
         The result is a new tensordict that is not locked and, except with
         a tensor ``other`` of one or more dims, has no dim names. ``&``, ``~``
@@ -271,16 +549,15 @@ class _PointwiseOps:
         """Computes ``other ^ self``, which is the same as ``self ^ other``."""
         return self.__xor__(other)
 
-    def __or__(self, other: Any) -> Self | bool:
+    def __or__(self, other: Any) -> Self:
         """Computes ``self | other`` leaf by leaf and returns a new tensordict.
 
         The operation is a logical OR for boolean leaves and a bitwise OR for
         integer leaves. ``other`` is paired as in :meth:`~.__eq__`: a
         tensordict or ``dict`` must have the same keys, or a ``KeyError`` is
         raised. An ``other`` of another type, such as ``None`` or a string,
-        gives ``False`` and a ``FutureWarning``. Starting with TensorDict 0.17,
-        the default will change to returning ``NotImplemented``, so that
-        Python raises a ``TypeError``, as it does for tensors and for ``&``.
+        raises a ``TypeError``, as for tensors and for ``&`` (since TensorDict
+        0.17).
 
         The result is a new tensordict that is not locked and, except with
         a tensor ``other`` of one or more dims, has no dim names. ``&``, ``~``
@@ -331,7 +608,9 @@ class _PointwiseOps:
             return self._compare(other, "__and__", "__and__", default=False)
         keys, vals = self._items_list(True, True)
         if _is_tensor_collection(type(other)):
+            _check_packed_operands(self, (other,))
             try:
+                (other,) = _match_stack_dims(self, keys, other, default=None)
                 new_keys, other_val = other._items_list(True, True, sorting_keys=keys)
             except KeyError:
                 # a lazy stack nested in a dense tensordict gives keys such as
@@ -340,6 +619,9 @@ class _PointwiseOps:
                     raise
                 return _apply_pointwise(self, operator.and_, (other,), False)
             vals = [(v1 & v2) for v1, v2 in zip(vals, other_val)]
+        elif type(other) not in _NUMBERS and _has_packed(self):
+            # one value per element: bitwise_and lines it up with them
+            return self.bitwise_and(_packed_operand(self, other))
         else:
             vals = [(v & other) for v in vals]
         return self._rebuild_from_items_pop(keys, vals)
@@ -354,12 +636,10 @@ class _PointwiseOps:
         differ); a tensor, which is aligned with the batch dimensions of each
         leaf; or a number. A batch size that differs from the tensordict's is
         broadcast with it. An ``other`` of another type, such as ``None``,
-        gives ``False``. The other comparisons (``!=``, ``<``, ``<=``, ``>``,
-        ``>=``) work the same way, except for such an ``other``: ``!=`` gives
-        ``True``, and ``<``, ``<=``, ``>`` and ``>=`` give ``False`` and a
-        ``FutureWarning``. Starting with TensorDict 0.17, the default will
-        change to returning ``NotImplemented``, so that Python raises a
-        ``TypeError``, as it does for tensors and for ``&``.
+        gives ``False``, as for tensors. The other comparisons (``!=``,
+        ``<``, ``<=``, ``>``, ``>=``) work the same way, except for such an
+        ``other``: ``!=`` gives ``True``, and ``<``, ``<=``, ``>`` and ``>=``
+        raise a ``TypeError``, as for tensors (since TensorDict 0.17).
 
         The result is a new tensordict that is not locked and, except with
         a tensor ``other`` of one or more dims, has no dim names. ``&``, ``~``
@@ -387,75 +667,67 @@ class _PointwiseOps:
         """
         return self._compare(other, "__eq__", "__eq__", default=False)
 
-    def __ge__(self, other: Any) -> Self | bool:
+    def __ge__(self, other: Any) -> Self:
         """Compares the tensordict with ``other`` leaf by leaf with ``>=``.
 
         Works as :meth:`~.__eq__`, except that an ``other`` of another type,
-        such as ``None``, gives ``False`` and a ``FutureWarning``. Starting
-        with TensorDict 0.17, the default will change to returning
-        ``NotImplemented``, so that Python raises a ``TypeError``, as it does
-        for tensors and for ``&``.
+        such as ``None``, raises a ``TypeError``, as for tensors (since
+        TensorDict 0.17).
 
         Args:
             other (TensorDictBase, dict, torch.Tensor or Number): the value to
                 compare with.
 
         Returns:
-            A new tensordict of boolean leaves, or ``False``.
+            A new tensordict of boolean leaves.
         """
         return self._compare(other, "__ge__", "__le__", default=False)
 
-    def __gt__(self, other: Any) -> Self | bool:
+    def __gt__(self, other: Any) -> Self:
         """Compares the tensordict with ``other`` leaf by leaf with ``>``.
 
         Works as :meth:`~.__eq__`, except that an ``other`` of another type,
-        such as ``None``, gives ``False`` and a ``FutureWarning``. Starting
-        with TensorDict 0.17, the default will change to returning
-        ``NotImplemented``, so that Python raises a ``TypeError``, as it does
-        for tensors and for ``&``.
+        such as ``None``, raises a ``TypeError``, as for tensors (since
+        TensorDict 0.17).
 
         Args:
             other (TensorDictBase, dict, torch.Tensor or Number): the value to
                 compare with.
 
         Returns:
-            A new tensordict of boolean leaves, or ``False``.
+            A new tensordict of boolean leaves.
         """
         return self._compare(other, "__gt__", "__lt__", default=False)
 
-    def __le__(self, other: Any) -> Self | bool:
+    def __le__(self, other: Any) -> Self:
         """Compares the tensordict with ``other`` leaf by leaf with ``<=``.
 
         Works as :meth:`~.__eq__`, except that an ``other`` of another type,
-        such as ``None``, gives ``False`` and a ``FutureWarning``. Starting
-        with TensorDict 0.17, the default will change to returning
-        ``NotImplemented``, so that Python raises a ``TypeError``, as it does
-        for tensors and for ``&``.
+        such as ``None``, raises a ``TypeError``, as for tensors (since
+        TensorDict 0.17).
 
         Args:
             other (TensorDictBase, dict, torch.Tensor or Number): the value to
                 compare with.
 
         Returns:
-            A new tensordict of boolean leaves, or ``False``.
+            A new tensordict of boolean leaves.
         """
         return self._compare(other, "__le__", "__ge__", default=False)
 
-    def __lt__(self, other: Any) -> Self | bool:
+    def __lt__(self, other: Any) -> Self:
         """Compares the tensordict with ``other`` leaf by leaf with ``<``.
 
         Works as :meth:`~.__eq__`, except that an ``other`` of another type,
-        such as ``None``, gives ``False`` and a ``FutureWarning``. Starting
-        with TensorDict 0.17, the default will change to returning
-        ``NotImplemented``, so that Python raises a ``TypeError``, as it does
-        for tensors and for ``&``.
+        such as ``None``, raises a ``TypeError``, as for tensors (since
+        TensorDict 0.17).
 
         Args:
             other (TensorDictBase, dict, torch.Tensor or Number): the value to
                 compare with.
 
         Returns:
-            A new tensordict of boolean leaves, or ``False``.
+            A new tensordict of boolean leaves.
         """
         return self._compare(other, "__lt__", "__gt__", default=False)
 
@@ -466,8 +738,9 @@ class _PointwiseOps:
 
         The comparison dunders call this with their ``op``, the op that gives
         the same result with the operands swapped (``reflected_op``), called
-        on a tensorclass ``other``, and the value to return for an operand that
-        is not a tensor, number, dict or tensor collection (``default``).
+        on a tensorclass ``other``, and the value that ``==`` and ``!=`` return
+        for an operand that is not a tensor, number, dict or tensor collection
+        (``default``).
 
         The base broadcasts the batch shapes against a tensor or a tensor
         collection, then pairs the leaves by key into a new dense
@@ -475,8 +748,8 @@ class _PointwiseOps:
         key sets. :class:`~tensordict.LazyStackedTensorDict` compares each
         member and stacks the results lazily; it returns ``default`` only for
         ``==`` and ``!=``, and raises ``ValueError`` for the other ops. The
-        base warns before it returns ``default`` for the ops other than ``==``
-        and ``!=``, which return ``NotImplemented`` from TensorDict 0.17.
+        base returns ``NotImplemented`` for the other ops, so that Python
+        raises a ``TypeError``, and raises it in compiled code.
         """
         TensorDict = _td_base._TENSORDICT_TYPE
 
@@ -497,7 +770,8 @@ class _PointwiseOps:
                 return self_expand._fast_apply(
                     lambda x: getattr(x, op)(
                         _expand_as_right_by_shape(expanded, other, x)
-                    )
+                    ),
+                    is_leaf=_leaf_with_packed(),
                 )
             return getattr(self_expand, op)(other)
         compare = getattr(operator, op)
@@ -524,9 +798,13 @@ class _PointwiseOps:
                 self.batch_size,
                 device=self.device,
             )
-        if op not in ("__eq__", "__ne__"):
-            _warn_unsupported_operand(op, other, default)
-        return default
+        if op in ("__eq__", "__ne__"):
+            return default
+        if is_compiling():
+            # Dynamo can return NotImplemented to the caller instead of
+            # raising: raise as Python does
+            raise _unsupported_operand(_OPERATOR_SYMBOLS[op], self, other)
+        return NotImplemented
 
     def isfinite(self) -> Self:
         """Returns a new tensordict with :func:`torch.isfinite` applied to every leaf.
@@ -873,6 +1151,7 @@ class _PointwiseOps:
             dim = _maybe_correct_neg_dim(dim, self.batch_size)
         else:
             raise ValueError(f"Expected dim of type int, got {type(dim)}.")
+        _refuse_packed(self, "softmax()", "Build it from segment_reduce().")
         return self._softmax(dim, dtype)
 
     def _softmax(self, dim: int, dtype: torch.dtype | None) -> Self:
@@ -892,7 +1171,9 @@ class _PointwiseOps:
             if _has_lazy_stack(x):
                 # the leaves of the members of a lazy stack lack the stack dim
                 return x.softmax(dim, dtype)
-            return x._fast_apply(softmax, is_leaf=_is_leaf_or_lazy_stack)
+            # not softmax itself: a function that refers to itself is garbage
+            # that only the garbage collector frees
+            return _PointwiseOps._softmax(x, dim, dtype)
 
         return self._fast_apply(softmax, is_leaf=_is_leaf_or_lazy_stack)
 
@@ -1073,11 +1354,15 @@ class _PointwiseOps:
             )
         keys, vals = self._items_list(True, True)
         if _is_tensor_collection(type(other)):
-            keys, vals, other_val = _pair_with_default(keys, vals, other, default)
+            (other,) = _match_stack_dims(self, keys, other, default=default)
+            no_tensors = not vals
+            keys, vals, other_val = _pair_with_default(self, keys, vals, other, default)
+            if no_tensors and vals:
+                return self._op_without_tensors("bitwise_and", other, default)
             vals = [(v1.bitwise_and(v2)) for v1, v2 in zip(vals, other_val)]
         else:
             vals = [v.bitwise_and(other) for v in vals]
-        return self._rebuild_from_items_pop(keys, vals)
+        return self._rebuild_from_items_pop(keys, vals, other)
 
     @_maybe_broadcast_other("logical_and", keywords=("other",))
     def logical_and(
@@ -1115,11 +1400,15 @@ class _PointwiseOps:
             )
         keys, vals = self._items_list(True, True)
         if _is_tensor_collection(type(other)):
-            keys, vals, other_val = _pair_with_default(keys, vals, other, default)
+            (other,) = _match_stack_dims(self, keys, other, default=default)
+            no_tensors = not vals
+            keys, vals, other_val = _pair_with_default(self, keys, vals, other, default)
+            if no_tensors and vals:
+                return self._op_without_tensors("logical_and", other, default)
             vals = [(v1.logical_and(v2)) for v1, v2 in zip(vals, other_val)]
         else:
             vals = [v.logical_and(other) for v in vals]
-        return self._rebuild_from_items_pop(keys, vals)
+        return self._rebuild_from_items_pop(keys, vals, other)
 
     @_maybe_broadcast_other("add")
     def add(
@@ -1169,9 +1458,8 @@ class _PointwiseOps:
             ['a', 'b', 'c']
         """
         keys, vals = self._items_list(True, True)
-        # Empty tensordict (no tensors) - return a copy unchanged
         if not vals:
-            return self.copy()
+            return self._op_without_tensors("add", other, default, alpha)
         if any(_is_unbatched(v) for v in vals):
             if _is_tensor_collection(type(other)):
                 if alpha is not None:
@@ -1182,7 +1470,8 @@ class _PointwiseOps:
                     return self.apply(lambda x: x.add(other, alpha=alpha))
                 return self.apply(lambda x: x + other)
         if _is_tensor_collection(type(other)):
-            keys, vals, other_val = _pair_with_default(keys, vals, other, default)
+            (other,) = _match_stack_dims(self, keys, other, default=default)
+            keys, vals, other_val = _pair_with_default(self, keys, vals, other, default)
         else:
             other_val = other
         if alpha is not None and isinstance(other_val, numbers.Number):
@@ -1192,7 +1481,7 @@ class _PointwiseOps:
             vals = _foreach("add", vals, other_val, alpha=alpha)
         else:
             vals = _foreach("add", vals, other_val)
-        return self._rebuild_from_items_pop(keys, vals)
+        return self._rebuild_from_items_pop(keys, vals, other)
 
     @_write_back_inplace
     @_maybe_broadcast_other("add_")
@@ -1218,6 +1507,7 @@ class _PointwiseOps:
         """
         if _is_tensor_collection(type(other)):
             keys, vals = self._items_list(True, True)
+            (other,) = _match_stack_dims(self, keys, other)
             other_val = other._values_list(True, True, sorting_keys=keys)
         else:
             vals = self._values_list(True, True)
@@ -1265,12 +1555,7 @@ class _PointwiseOps:
             weight (TensorDictBase, torch.Tensor or float): the interpolation
                 weight: a number for all the leaves, or a tensordict or a
                 tensor paired like ``end``. One of ``end`` and ``weight`` can
-                be a tensordict and the other a tensor. Where a lazy stack
-                meets a tensordict that is not one, a ``weight`` tensor that
-                does not broadcast with the batch dims broadcasts with each
-                leaf from the right instead, with a ``FutureWarning``.
-                Starting with TensorDict 0.17, the default will change to
-                raising the error of the other tensordicts.
+                be a tensordict and the other a tensor.
 
         Examples:
             >>> import torch
@@ -1289,6 +1574,7 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         if not vals:
             return self.copy()
+        end, weight = _match_stack_dims(self, keys, end, weight)
         if _is_tensor_collection(type(end)):
             end_val = _values_by_key(end, keys)
         else:
@@ -1330,12 +1616,14 @@ class _PointwiseOps:
             # calls skip _maybe_broadcast_other, which costs a few us per call.
             lerp_ = _maybe_broadcast_other("lerp_", 2)(type(self).lerp_)
             return lerp_(self, end, weight)
+        _check_packed_operands(self, (end, weight))
         if _mixes_lazy_stacks(self, (end, weight)):
             return _apply_pointwise(self, Tensor.lerp_, (end, weight), inplace=True)
         # the leaves of the tensordict operands are paired by key, as in add_
         keys, vals = self._items_list(True, True)
         if not vals:
             return self
+        end, weight = _match_stack_dims(self, keys, end, weight)
         try:
             if _is_tensor_collection(type(end)):
                 end_val = _values_by_key(end, keys)
@@ -1388,14 +1676,9 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         if not vals:
             return self.copy()
-        if _is_tensor_collection(type(other1)):
-            other1_val = _values_by_key(other1, keys)
-        else:
-            other1_val = other1
-        if _is_tensor_collection(type(other2)):
-            other2_val = _values_by_key(other2, keys)
-        else:
-            other2_val = other2
+        other1, other2 = _match_stack_dims(self, keys, other1, other2)
+        other1_val = _values_per_leaf(self, keys, other1, other2)
+        other2_val = _values_per_leaf(self, keys, other2, other1)
         vals = _foreach("addcdiv", vals, other1_val, other2_val, value=value)
         return self._rebuild_from_items(keys, vals)
 
@@ -1420,14 +1703,9 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         if not vals:
             return self
-        if _is_tensor_collection(type(other1)):
-            other1_val = _values_by_key(other1, keys)
-        else:
-            other1_val = other1
-        if _is_tensor_collection(type(other2)):
-            other2_val = _values_by_key(other2, keys)
-        else:
-            other2_val = other2
+        other1, other2 = _match_stack_dims(self, keys, other1, other2)
+        other1_val = _values_per_leaf(self, keys, other1, other2)
+        other2_val = _values_per_leaf(self, keys, other2, other1)
         _foreach(
             "addcdiv_",
             vals,
@@ -1473,14 +1751,9 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         if not vals:
             return self.copy()
-        if _is_tensor_collection(type(other1)):
-            other1_val = _values_by_key(other1, keys)
-        else:
-            other1_val = other1
-        if _is_tensor_collection(type(other2)):
-            other2_val = _values_by_key(other2, keys)
-        else:
-            other2_val = other2
+        other1, other2 = _match_stack_dims(self, keys, other1, other2)
+        other1_val = _values_per_leaf(self, keys, other1, other2)
+        other2_val = _values_per_leaf(self, keys, other2, other1)
         vals = _foreach("addcmul", vals, other1_val, other2_val, value=value)
         return self._rebuild_from_items(keys, vals)
 
@@ -1505,14 +1778,9 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         if not vals:
             return self
-        if _is_tensor_collection(type(other1)):
-            other1_val = _values_by_key(other1, keys)
-        else:
-            other1_val = other1
-        if _is_tensor_collection(type(other2)):
-            other2_val = _values_by_key(other2, keys)
-        else:
-            other2_val = other2
+        other1, other2 = _match_stack_dims(self, keys, other1, other2)
+        other1_val = _values_per_leaf(self, keys, other1, other2)
+        other2_val = _values_per_leaf(self, keys, other2, other1)
         _foreach(
             "addcmul_",
             vals,
@@ -1559,12 +1827,12 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         no_tensors = not vals
         if _is_tensor_collection(type(other)):
-            keys, vals, other_val = _pair_with_default(keys, vals, other, default)
+            (other,) = _match_stack_dims(self, keys, other, default=default)
+            keys, vals, other_val = _pair_with_default(self, keys, vals, other, default)
         else:
             other_val = other
-        if no_tensors and not vals:
-            # No tensor in self, and default fills none in from other.
-            return self.copy()
+        if no_tensors:
+            return self._op_without_tensors("sub", other, default, alpha)
         if alpha is not None and isinstance(other_val, numbers.Number):
             # The _foreach overloads that take a number have no alpha
             other_val, alpha = other_val * alpha, None
@@ -1572,7 +1840,7 @@ class _PointwiseOps:
             vals = _foreach("sub", vals, other_val, alpha=alpha)
         else:
             vals = _foreach("sub", vals, other_val)
-        return self._rebuild_from_items_pop(keys, vals)
+        return self._rebuild_from_items_pop(keys, vals, other)
 
     @_write_back_inplace
     @_maybe_broadcast_other("sub_")
@@ -1593,6 +1861,7 @@ class _PointwiseOps:
         """
         if _is_tensor_collection(type(other)):
             keys, vals = self._items_list(True, True)
+            (other,) = _match_stack_dims(self, keys, other)
             other_val = other._values_list(True, True, sorting_keys=keys)
         else:
             vals = self._values_list(True, True)
@@ -1656,12 +1925,12 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         no_tensors = not vals
         if _is_tensor_collection(type(other)):
-            keys, vals, other_val = _pair_with_default(keys, vals, other, default)
+            (other,) = _match_stack_dims(self, keys, other, default=default)
+            keys, vals, other_val = _pair_with_default(self, keys, vals, other, default)
         else:
             other_val = other
-        if no_tensors and not vals:
-            # No tensor in self, and default fills none in from other.
-            return self.copy()
+        if no_tensors:
+            return self._op_without_tensors("rsub", other, default, alpha)
         if alpha is not None:
             if _is_tensor_collection(type(other)):
                 # torch.rsub(input, other, alpha=a) is torch.sub(other, input, alpha=a)
@@ -1671,7 +1940,7 @@ class _PointwiseOps:
                 vals = _foreach("add", _foreach("mul", vals, -alpha), other_val)
         else:
             vals = _foreach("neg", _foreach("sub", vals, other_val))
-        return self._rebuild_from_items_pop(keys, vals)
+        return self._rebuild_from_items_pop(keys, vals, other)
 
     @_maybe_broadcast_other("__mod__", keywords=("other",))
     def mod(self, other: TensorCollection | torch.Tensor) -> Self:
@@ -1691,6 +1960,7 @@ class _PointwiseOps:
             return _apply_keyword_tensor(self, "mod", lambda x: x % other, other)
         keys, vals = self._items_list(True, True)
         if _is_tensor_collection(type(other)):
+            (other,) = _match_stack_dims(self, keys, other, default=None)
             new_keys, other_val = other._items_list(True, True, sorting_keys=keys)
         else:
             other_val = other
@@ -1715,6 +1985,7 @@ class _PointwiseOps:
         """
         if _is_tensor_collection(type(other)):
             keys, vals = self._items_list(True, True)
+            (other,) = _match_stack_dims(self, keys, other)
             other_val = other._values_list(True, True, sorting_keys=keys)
         else:
             vals = self._values_list(True, True)
@@ -1762,20 +2033,20 @@ class _PointwiseOps:
 
         """
         keys, vals = self._items_list(True, True)
-        # Empty tensordict (no tensors) - return a copy unchanged
         if not vals:
-            return self.copy()
+            return self._op_without_tensors("mul", other, default)
         if any(_is_unbatched(v) for v in vals):
             if _is_tensor_collection(type(other)):
                 return self.apply(lambda x, y: x * y, other)
             else:
                 return self.apply(lambda x: x * other)
         if _is_tensor_collection(type(other)):
-            keys, vals, other_val = _pair_with_default(keys, vals, other, default)
+            (other,) = _match_stack_dims(self, keys, other, default=default)
+            keys, vals, other_val = _pair_with_default(self, keys, vals, other, default)
         else:
             other_val = other
         vals = _foreach("mul", vals, other_val)
-        return self._rebuild_from_items_pop(keys, vals)
+        return self._rebuild_from_items_pop(keys, vals, other)
 
     @_write_back_inplace
     def maximum_(self, other: TensorCollection | torch.Tensor) -> Self:
@@ -1794,12 +2065,15 @@ class _PointwiseOps:
                 every leaf broadcasts with it from the right, as in torch.
         """
         if _mixes_lazy_stacks(self, (other,)):
+            _check_packed_operands(self, (other,))
             return _apply_pointwise(
                 self, lambda x, y: torch.maximum(x, y, out=x), (other,), inplace=True
             )
         if _is_tensor_collection(type(other)):
+            _check_packed_operands(self, (other,))
             keys, vals = self._items_list(True, True)
             try:
+                (other,) = _match_stack_dims(self, keys, other)
                 other_val = other._values_list(True, True, sorting_keys=keys)
             except KeyError:
                 if not _same_leaf_keys(self, (other,)):
@@ -1858,20 +2132,20 @@ class _PointwiseOps:
 
         """
         keys, vals = self._items_list(True, True)
-        # Empty tensordict (no tensors) - return a copy unchanged
         if not vals:
-            return self.copy()
+            return self._op_without_tensors("maximum", other, default)
         if any(_is_unbatched(v) for v in vals):
             if _is_tensor_collection(type(other)):
                 return self.apply(lambda x, y: torch.clamp_min(x, y), other)
             else:
                 return self.apply(lambda x: torch.clamp_min(x, other))
         if _is_tensor_collection(type(other)):
-            keys, vals, other_val = _pair_with_default(keys, vals, other, default)
+            (other,) = _match_stack_dims(self, keys, other, default=default)
+            keys, vals, other_val = _pair_with_default(self, keys, vals, other, default)
         else:
             other_val = other
         vals = _foreach("maximum", vals, other_val)
-        return self._rebuild_from_items_pop(keys, vals)
+        return self._rebuild_from_items_pop(keys, vals, other)
 
     @_write_back_inplace
     def minimum_(self, other: TensorCollection | torch.Tensor) -> Self:
@@ -1890,12 +2164,15 @@ class _PointwiseOps:
                 every leaf broadcasts with it from the right, as in torch.
         """
         if _mixes_lazy_stacks(self, (other,)):
+            _check_packed_operands(self, (other,))
             return _apply_pointwise(
                 self, lambda x, y: torch.minimum(x, y, out=x), (other,), inplace=True
             )
         if _is_tensor_collection(type(other)):
+            _check_packed_operands(self, (other,))
             keys, vals = self._items_list(True, True)
             try:
+                (other,) = _match_stack_dims(self, keys, other)
                 other_val = other._values_list(True, True, sorting_keys=keys)
             except KeyError:
                 if not _same_leaf_keys(self, (other,)):
@@ -1954,20 +2231,20 @@ class _PointwiseOps:
 
         """
         keys, vals = self._items_list(True, True)
-        # Empty tensordict (no tensors) - return a copy unchanged
         if not vals:
-            return self.copy()
+            return self._op_without_tensors("minimum", other, default)
         if any(_is_unbatched(v) for v in vals):
             if _is_tensor_collection(type(other)):
                 return self.apply(lambda x, y: torch.clamp_max(x, y), other)
             else:
                 return self.apply(lambda x: torch.clamp_max(x, other))
         if _is_tensor_collection(type(other)):
-            keys, vals, other_val = _pair_with_default(keys, vals, other, default)
+            (other,) = _match_stack_dims(self, keys, other, default=default)
+            keys, vals, other_val = _pair_with_default(self, keys, vals, other, default)
         else:
             other_val = other
         vals = _foreach("minimum", vals, other_val)
-        return self._rebuild_from_items_pop(keys, vals)
+        return self._rebuild_from_items_pop(keys, vals, other)
 
     @_write_back_inplace
     def clamp_max_(self, other: TensorCollection | torch.Tensor) -> Self:
@@ -1986,10 +2263,13 @@ class _PointwiseOps:
                 every leaf broadcasts with it from the right, as in torch.
         """
         if _mixes_lazy_stacks(self, (other,)):
+            _check_packed_operands(self, (other,))
             return _apply_pointwise(self, Tensor.clamp_max_, (other,), inplace=True)
         if _is_tensor_collection(type(other)):
+            _check_packed_operands(self, (other,))
             keys, vals = self._items_list(True, True)
             try:
+                (other,) = _match_stack_dims(self, keys, other)
                 other_val = other._values_list(True, True, sorting_keys=keys)
             except KeyError:
                 if not _same_leaf_keys(self, (other,)):
@@ -2054,16 +2334,16 @@ class _PointwiseOps:
 
         """
         keys, vals = self._items_list(True, True)
-        # Empty tensordict (no tensors) - return a copy unchanged
         if not vals:
-            return self.copy()
+            return self._op_without_tensors("clamp_max", other, default)
         if any(_is_unbatched(v) for v in vals):
             if _is_tensor_collection(type(other)):
                 return self.apply(lambda x, y: x.clamp_max(y), other)
             else:
                 return self.apply(lambda x: x.clamp_max(other))
         if _is_tensor_collection(type(other)):
-            keys, vals, other_val = _pair_with_default(keys, vals, other, default)
+            (other,) = _match_stack_dims(self, keys, other, default=default)
+            keys, vals, other_val = _pair_with_default(self, keys, vals, other, default)
         else:
             other_val = other
         try:
@@ -2075,7 +2355,7 @@ class _PointwiseOps:
                     "Use `td.apply(lambda x: x.clamp_max(val)` instead."
                 )
             raise
-        return self._rebuild_from_items_pop(keys, vals)
+        return self._rebuild_from_items_pop(keys, vals, other)
 
     @_write_back_inplace
     def clamp_min_(self, other: TensorDictBase | torch.Tensor) -> Self:
@@ -2094,10 +2374,13 @@ class _PointwiseOps:
                 every leaf broadcasts with it from the right, as in torch.
         """
         if _mixes_lazy_stacks(self, (other,)):
+            _check_packed_operands(self, (other,))
             return _apply_pointwise(self, Tensor.clamp_min_, (other,), inplace=True)
         if _is_tensor_collection(type(other)):
+            _check_packed_operands(self, (other,))
             keys, vals = self._items_list(True, True)
             try:
+                (other,) = _match_stack_dims(self, keys, other)
                 other_val = other._values_list(True, True, sorting_keys=keys)
             except KeyError:
                 if not _same_leaf_keys(self, (other,)):
@@ -2160,16 +2443,16 @@ class _PointwiseOps:
 
         """
         keys, vals = self._items_list(True, True)
-        # Empty tensordict (no tensors) - return a copy unchanged
         if not vals:
-            return self.copy()
+            return self._op_without_tensors("clamp_min", other, default)
         if any(_is_unbatched(v) for v in vals):
             if _is_tensor_collection(type(other)):
                 return self.apply(lambda x, y: x.clamp_min(y), other)
             else:
                 return self.apply(lambda x: x.clamp_min(other))
         if _is_tensor_collection(type(other)):
-            keys, vals, other_val = _pair_with_default(keys, vals, other, default)
+            (other,) = _match_stack_dims(self, keys, other, default=default)
+            keys, vals, other_val = _pair_with_default(self, keys, vals, other, default)
         else:
             other_val = other
         try:
@@ -2182,7 +2465,7 @@ class _PointwiseOps:
                 )
             raise
 
-        return self._rebuild_from_items_pop(keys, vals)
+        return self._rebuild_from_items_pop(keys, vals, other)
 
     @_clamp_into_out
     @_maybe_broadcast_other("clamp", 2, keywords=("min", "max"))
@@ -2254,17 +2537,7 @@ class _PointwiseOps:
                 lambda x, low, high: x.clamp(low, high), min, max, default=None
             )
 
-        def clamp_leaf(x):
-            if type(x) is Tensor or _default_is_leaf(type(x)):
-                return x.clamp(min, max)
-            if _unwrap(x)._lazy:
-                # a nested lazy stack, or a tensorclass or TypedTensorDict on
-                # one, gives each member leaf its part of a tensor bound with
-                # dims, which comes by keyword (#3042)
-                return x.clamp(min=min, max=max)
-            return x._fast_apply(clamp_leaf, is_leaf=_is_leaf_or_lazy_stack)
-
-        return self._fast_apply(clamp_leaf, is_leaf=_is_leaf_or_lazy_stack)
+        return _clamp_leaves(self, min, max)
 
     @_write_back_inplace
     @_maybe_broadcast_other("pow_")
@@ -2281,6 +2554,7 @@ class _PointwiseOps:
         """
         if _is_tensor_collection(type(other)):
             keys, vals = self._items_list(True, True)
+            (other,) = _match_stack_dims(self, keys, other)
             other_val = other._values_list(True, True, sorting_keys=keys)
         else:
             vals = self._values_list(True, True)
@@ -2321,14 +2595,14 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         no_tensors = not vals
         if _is_tensor_collection(type(other)):
-            keys, vals, other_val = _pair_with_default(keys, vals, other, default)
+            (other,) = _match_stack_dims(self, keys, other, default=default)
+            keys, vals, other_val = _pair_with_default(self, keys, vals, other, default)
         else:
             other_val = other
-        if no_tensors and not vals:
-            # No tensor in self, and default fills none in from other.
-            return self.copy()
+        if no_tensors:
+            return self._op_without_tensors("pow", other, default)
         vals = _foreach("pow", vals, other_val)
-        return self._rebuild_from_items_pop(keys, vals)
+        return self._rebuild_from_items_pop(keys, vals, other)
 
     @_write_back_inplace
     @_maybe_broadcast_other("div_")
@@ -2345,6 +2619,7 @@ class _PointwiseOps:
         """
         if _is_tensor_collection(type(other)):
             keys, vals = self._items_list(True, True)
+            (other,) = _match_stack_dims(self, keys, other)
             other_val = other._values_list(True, True, sorting_keys=keys)
         else:
             vals = self._values_list(True, True)
@@ -2388,14 +2663,14 @@ class _PointwiseOps:
         keys, vals = self._items_list(True, True)
         no_tensors = not vals
         if _is_tensor_collection(type(other)):
-            keys, vals, other_val = _pair_with_default(keys, vals, other, default)
+            (other,) = _match_stack_dims(self, keys, other, default=default)
+            keys, vals, other_val = _pair_with_default(self, keys, vals, other, default)
         else:
             other_val = other
-        if no_tensors and not vals:
-            # No tensor in self, and default fills none in from other.
-            return self.copy()
+        if no_tensors:
+            return self._op_without_tensors("div", other, default)
         vals = _foreach("div", vals, other_val)
-        return self._rebuild_from_items_pop(keys, vals)
+        return self._rebuild_from_items_pop(keys, vals, other)
 
     @_write_back_inplace
     def sqrt_(self) -> Self:
@@ -2505,17 +2780,16 @@ class _PointwiseOps:
                 dimensions.
             other (TensorDictBase, torch.Tensor or Number): the values to take
                 where ``condition`` is ``False``. A tensordict is paired with
-                the tensordict key by key. On a
-                :class:`~tensordict.LazyStackedTensorDict`, a tensor ``other``
-                that starts with the batch shape up to the stack dimension is
-                split along that dimension, one piece per member, so it must
-                have the stack size there: expand it to the batch shape first.
-                The pieces line up with the leaves as in
-                :class:`~tensordict.TensorDict` only for the leaves with as
-                many dims as ``other``; for the others the lazy stack emits a
-                :class:`FutureWarning`: starting with TensorDict 0.17, the
-                default will change to broadcasting like TensorDict.where,
-                which aligns ``other`` with each leaf from the right.
+                the tensordict key by key. A tensor broadcasts from the right
+                with each leaf, as in :func:`torch.where`; on a
+                :class:`~tensordict.LazyStackedTensorDict`, with each stacked
+                leaf (since TensorDict 0.17). A tensor that does not start
+                with the batch shape up to the stack dim goes whole to each
+                member, as in 0.16. A lazy stack that holds a ``Packed`` entry
+                splits along the stack dim a tensor that starts with the batch
+                shape up to it, as 0.16 did. A lazy stack raises
+                a ``RuntimeError`` where a member cannot hold its row of the
+                result, or where that row mixes the data of several members.
 
         Keyword Args:
             out (TensorDictBase, optional): the tensordict to write the result
@@ -2530,10 +2804,9 @@ class _PointwiseOps:
                 stack ``out`` gets as many members as the result. When
                 ``other`` is not a tensordict, or ``self`` is a lazy stack, an
                 ``out`` whose batch size is a prefix of the result's
-                (``[]`` for ``[2]``) keeps it, with a :class:`FutureWarning`:
-                starting with TensorDict 0.17, the default will change to
-                giving ``out`` the batch size of the result, as
-                :meth:`~.update` does. Defaults to ``False``.
+                (``[]`` for ``[2]``) gets the batch size of the result, as
+                with :meth:`~.update`, since TensorDict 0.17. Defaults to
+                ``False``.
 
         Examples:
             >>> import torch
@@ -2554,6 +2827,9 @@ class _PointwiseOps:
                 pad=pad,
                 update_batch_size=update_batch_size,
             )
+        if out is not None and _is_tensor_collection(type(other)):
+            # before anything is written; out.update() checks the other results
+            _check_packed_operands(self, (other, out))
         return self._where(
             condition, other, out=out, pad=pad, update_batch_size=update_batch_size
         )
@@ -2572,8 +2848,12 @@ class _PointwiseOps:
         Takes the arguments of :meth:`where` as they are and returns its result,
         written into ``out`` when ``out`` is given. The base pairs the entries
         by key. :class:`~tensordict.LazyStackedTensorDict` splits ``condition``
-        (and a tensordict or batch-shaped tensor ``other``) along the stack dim,
-        runs :meth:`where` on each member and stacks the results lazily.
+        (and a tensordict ``other``) along the stack dim, runs :meth:`where` on
+        each member and stacks the results lazily. It splits a tensor ``other``
+        too where that gives the dense result, and else passes it as a
+        ``_StackedOther``, which gives each member leaf its row of the dense
+        result. A stack that holds a ``Packed`` entry splits a tensor ``other``
+        as 0.16 did.
         """
         expanded = {}
         if _is_tensor_collection(type(other)):
@@ -2646,15 +2926,48 @@ class _PointwiseOps:
                 )
             return result
         else:
+            if isinstance(other, _StackedOther):
+                parts = {}
 
-            def func(tensor):
-                return torch.where(
-                    condition=_expand_as_right_by_shape(expanded, condition, tensor),
-                    input=tensor,
-                    other=other,
+                def func(key, tensor):
+                    if not isinstance(tensor, Tensor):
+                        # None: 0.16 checked no lazy stack below a dense member
+                        return tensor.where(
+                            condition,
+                            other._replace(batch_sizes=(*other.batch_sizes, None)),
+                        )
+                    cond = _expand_as_right_by_shape(expanded, condition, tensor)
+                    # the leaf of a sub-tensordict keeps the batch dims of that
+                    # sub-tensordict, which holds it
+                    holder = (
+                        self if type(key) is str else self._get_tuple(key[:-1], None)
+                    )
+                    # through the class, as ty cannot narrow `other` here
+                    return _StackedOther.where(
+                        other, cond, tensor, holder.batch_dims, parts
+                    )
+
+                result = self._fast_apply(
+                    func,
+                    named=True,
+                    nested_keys=True,
+                    propagate_lock=True,
+                    is_leaf=_is_leaf_or_lazy_stack,
                 )
+            else:
 
-            result = self._fast_apply(func, propagate_lock=True)
+                def func(tensor):
+                    return torch.where(
+                        condition=_expand_as_right_by_shape(
+                            expanded, condition, tensor
+                        ),
+                        input=tensor,
+                        other=other,
+                    )
+
+                result = self._fast_apply(
+                    func, propagate_lock=True, is_leaf=_leaf_with_packed()
+                )
             if out is not None:
                 # As in LazyStackedTensorDict.where. A result without leaves
                 # has nothing to write, and out may be locked.

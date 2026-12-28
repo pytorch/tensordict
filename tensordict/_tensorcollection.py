@@ -35,6 +35,11 @@ class TensorCollection:
             # super().__init__() from the __init__ of a TensorClass subclass,
             # once the tensorclass constructor has built the instance.
             return
+        if type(self).__name__ == "TensorClass" and args and isinstance(args[0], type):
+            raise NotImplementedError(
+                "TensorClass is a base class, not a decorator. Write "
+                f"class {args[0].__name__}(TensorClass), or use the decorator @tensorclass."
+            )
         raise NotImplementedError(
             "TensorCollection is an abstract base class and cannot be instantiated directly."
         )

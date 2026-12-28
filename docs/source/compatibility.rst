@@ -31,9 +31,13 @@ How the classes relate
    ├── TypedTensorDict            (typed fields, wraps any TensorDictBase)
    ├── PersistentTensorDict       (HDF5 or zarr file)
    ├── TensorDictStore            (Redis, Dragonfly or KeyDB server)
-   └── LazyStackedTensorDict      (lazy stack of tensordicts)
+   ├── LazyStackedTensorDict      (lazy stack of tensordicts)
+   └── Packed                     (an entry with a different number of rows for each element)
 
    TensorClass                    (typed fields, has a TensorDictBase)
+
+A ``Packed`` is an entry of one of the others, and not a storage for them (see
+:ref:`packed-entries`).
 
 A ``TypedTensorDict`` is a :class:`~tensordict.TensorDictBase`. A
 ``TensorClass`` is not: it keeps its fields in a tensordict that it holds.
@@ -86,12 +90,12 @@ table:
    * - ``PersistentTensorDict`` opened read-only (the default of
        ``from_h5()`` and ``from_zarr()``)
      - In-place methods such as ``add_()``, ``update_(d)``, ``copy_(d)``
-     - Write nothing, and warn ``FutureWarning: Calling add_() on a
-       tensordict stored in a file opened read-only, which leaves the file
-       unchanged, is deprecated and will be removed in TensorDict 0.17``.
-       From 0.17 on, these calls raise, as ``zero_()`` and ``set_()`` already
-       do. Open the file with ``mode="r+"`` to write, or call
-       ``to_tensordict()`` to change a copy in memory.
+     - Raise ``RuntimeError: Calling add_() on a tensordict stored in a file
+       opened read-only writes nothing`` before they change the file, since
+       TensorDict 0.17. On the file itself, ``zero_()`` and ``set_()`` raise
+       the error of the storage library instead. Open the file with
+       ``mode="r+"`` to write, or call ``to_tensordict()`` to change a copy in
+       memory.
    * - ``PersistentTensorDict``, ``TensorDictStore``,
        ``LazyStackedTensorDict``
      - In-place operation on a field, such as ``w.a.add_(1)``
@@ -108,7 +112,8 @@ field is a tensordict, ``from_tensordict`` builds a ``Pose`` from that entry,
 recursively. The ``Pose`` goes into a shallow copy of the input. The leaves
 are shared, but the input keeps its tensordict entry, and it does not see the
 entries set later on the tensorclass. An entry with keys that ``Pose`` does
-not declare stays a tensordict. On the other backends, ``from_tensordict``
+not declare stays a tensordict. The rows of a field ``a: Packed[Pose]``
+become a ``Pose`` in the same way. On the other backends, ``from_tensordict``
 wraps the input as it is, and the nested entry stays a tensordict, so that
 the wrapper writes nothing to their storage.
 

@@ -236,8 +236,8 @@ a few KiB, a plain ``td.to("cuda")`` is usually faster than either form.
 ``to()`` pins on the calling thread unless you pass ``num_threads``. Threads
 start on every call, and the first pin on each new thread starts its own pool
 of ``torch.get_num_threads()`` OpenMP threads, so they are usually slower.
-:meth:`~tensordict.TensorDict.pin_memory_` is deprecated, and will be removed
-in TensorDict 0.17. Use ``pin_memory(inplace=True)``.
+``pin_memory(inplace=True)`` replaces the leaves of the tensordict itself, as
+``pin_memory_()`` did before TensorDict 0.17.
 
 Shared memory
 -------------

@@ -81,7 +81,7 @@ TensorDict raises a ``RuntimeError``:
   >>> data["offset"] = torch.zeros(2)
   Traceback (most recent call last):
   ...
-  RuntimeError: batch dimension mismatch, got self.batch_size=torch.Size([3, 4]) and value.shape=torch.Size([2]) for key 'offset'. The leading dimensions of a value must match the batch size.
+  RuntimeError: batch dimension mismatch, got self.batch_size=torch.Size([3, 4]) and value.shape=torch.Size([2]) for key 'offset'. The leading dimensions of a value must match the batch size. ...
 
 If you do not give ``batch_size``, it is ``torch.Size([])``: the TensorDict has
 no batch dimensions. TensorDict does not infer the batch size from the
@@ -321,8 +321,11 @@ tensor:
   >>> ragged.get("tokens", as_padded_tensor=True).shape
   torch.Size([2, 5])
 
-:ref:`stacking` explains lazy stacks and the other ways to store data of
-different sizes.
+An operation on a lazy stack runs once per sample. To compute on many
+molecules, meshes, or time series of different sizes in one call, use a
+:class:`~tensordict.Packed` entry. :ref:`stacking` explains lazy stacks, and
+:ref:`variable-size-batches` compares the ways to batch data of different
+sizes.
 
 Non-tensor data
 ---------------

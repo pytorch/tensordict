@@ -11,9 +11,8 @@ explains it.
 
 Run the examples in order in one Python session:
 
-  >>> import dataclasses
   >>> import torch
-  >>> from tensordict import NonTensorData, TensorClass, TensorDict, is_floating
+  >>> from tensordict import NonTensorData, TensorDict, is_floating
 
 ``len``, ``bool``, and ``==`` do not look at the keys
 -----------------------------------------------------
@@ -238,29 +237,33 @@ and masks. ``cast_filter`` selects the leaves to cast:
 The dtype methods, such as ``td.half()``, take ``cast_filter`` too.
 :ref:`devices` explains devices and dtypes.
 
-A tensor default of a tensorclass field is shared
--------------------------------------------------
+``apply`` keeps the device of the tensordict
+--------------------------------------------
 
-Python evaluates the default of a field once, when it creates the class. A
-tensor default is therefore one tensor that every instance shares, and an
-in-place change through one instance shows in all of them:
+If a tensordict has a device, the result of
+:meth:`~tensordict.TensorDict.apply` has the same one. For example,
+``td.apply(lambda x: x.cuda())`` returns leaves on the CPU if ``td.device`` is
+the CPU. To move the leaves, call ``to``, or pass ``device`` to ``apply``:
 
-  >>> class Counter(TensorClass):
-  ...     count: torch.Tensor = torch.zeros(3)
-  >>> a, b = Counter(), Counter()
-  >>> _ = a.count.add_(1)
-  >>> b.count
-  tensor([1., 1., 1.])
+  >>> td = TensorDict({"x": torch.zeros(2)}, batch_size=[2], device="cpu")
+  >>> td.to("meta")["x"].device
+  device(type='meta')
+  >>> td.apply(lambda x: x.to("meta"), device="meta")["x"].device
+  device(type='meta')
 
-To give each instance its own tensor, use
-:func:`dataclasses.field` with a ``default_factory``:
+A list holds one value for each row
+-----------------------------------
 
-  >>> class Counter(TensorClass):
-  ...     count: torch.Tensor = dataclasses.field(default_factory=lambda: torch.zeros(3))
-  >>> a, b = Counter(), Counter()
-  >>> _ = a.count.add_(1)
-  >>> b.count
-  tensor([0., 0., 0.])
+A list of strings is split over the batch, so it needs one string for each
+row. A list of numbers becomes a tensor. To store one list for the whole
+batch, wrap it in a :class:`~tensordict.NonTensorData`:
 
-A default of ``None`` that ``__post_init__`` replaces works too (see
-:ref:`tensorclass-post-init`).
+  >>> td = TensorDict(batch_size=[2])
+  >>> td["name"] = ["a", "b"]
+  >>> td[0]["name"]
+  'a'
+  >>> td["levels"] = NonTensorData([1000, 925, 850])
+  >>> td[0]["levels"]
+  [1000, 925, 850]
+
+:ref:`non-tensor-data` explains how strings and other objects are stored.

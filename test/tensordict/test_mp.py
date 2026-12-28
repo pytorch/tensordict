@@ -70,10 +70,6 @@ pytestmark = [
         "ignore:No PYTORCH_KERNEL_CACHE_PATH or HOME environment variable set"
     ),
     pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning"),
-    # map and map_iter without a generator, until TensorDict 0.17 (#2954)
-    pytest.mark.filterwarnings(
-        r"ignore:map(_iter)?\(\) got no generator:FutureWarning"
-    ),
 ]
 
 mp_ctx = "spawn"
@@ -255,6 +251,52 @@ class TestMPInplace:
             raise NotImplementedError
 
         self._driver_func(tensordict, tdunbind)
+
+    @staticmethod
+    def _send_back(q, out):
+        td = q.get(timeout=60)
+        out.put(td["a"].tolist())
+
+    @pytest.mark.parametrize("source", ["consolidate", "from_consolidated"])
+    def test_queue_consolidated_file(self, source, tmp_path):
+        # #3950: under the file_descriptor sharing strategy (the default on
+        # Linux), the queue's feeder thread failed with OSError (bad file
+        # descriptor) for a tensordict that maps its file, and dropped it
+        filename = tmp_path / "td.bin"
+        td = TensorDict(a=torch.zeros(3)).consolidate(filename=filename)
+        if source == "from_consolidated":
+            td = TensorDict.from_consolidated(filename)
+        td["a"].add_(1)
+        ctx = mp.get_context(mp_ctx)
+        q, out = ctx.Queue(), ctx.Queue()
+        proc = ctx.Process(target=self._send_back, args=(q, out))
+        proc.start()
+        try:
+            q.put(td)
+            assert out.get(timeout=60) == [1.0, 1.0, 1.0]
+        finally:
+            proc.join(timeout=10)
+            if proc.is_alive():
+                proc.terminate()
+
+    @pytest.mark.skipif(
+        mp.get_sharing_strategy() != "file_descriptor",
+        reason="torch can send a file map under the file_system strategy",
+    )
+    def test_spawn_arg_consolidated_file(self, tmp_path):
+        # #3950: a copy of the storage, as a queue sends, would be freed before
+        # a spawned process opens it, and the child would map a reused
+        # descriptor: the argument of a spawned process keeps the error that
+        # torch raises in the parent
+        td = TensorDict(a=torch.zeros(3)).consolidate(filename=tmp_path / "td.bin")
+        proc = mp.get_context("spawn").Process(target=self._send_back, args=(td,))
+        try:
+            with pytest.raises(OSError, match="Bad file descriptor"):
+                proc.start()
+        finally:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=10)
 
 
 @pytest.mark.slow
@@ -594,9 +636,9 @@ class TestMap:
         return td
 
     @pytest.mark.parametrize("method", ["map", "map_iter"])
-    def test_map_seed_default_warns(self, method):
-        # #2954: without a generator, every call seeds the workers alike. From
-        # 0.17 the base seed comes from the global RNG, so only that call warns.
+    def test_map_seed_default(self, method):
+        # #2954: without a generator, the base seed comes from the global RNG,
+        # which advances by one draw, and no call warns.
         gc.collect()
         td = TensorDict(a=torch.arange(4), batch_size=[4])
 
@@ -612,12 +654,14 @@ class TestMap:
                 out = torch.cat(list(out))
             assert (out["a"] == td["a"]).all()
 
-        with pytest.warns(FutureWarning, match="TensorDict 0.17") as record:
-            run()
-        (seed_warning,) = [w for w in record if "got no generator" in str(w.message)]
-        assert seed_warning.filename == __file__
         with warnings.catch_warnings(record=True) as record:
             warnings.simplefilter("always")
+            state = torch.get_rng_state()
+            run()
+            after = torch.get_rng_state()
+            torch.set_rng_state(state)
+            torch.empty((), dtype=torch.int64).random_()
+            assert torch.equal(torch.get_rng_state(), after)
             run(generator=torch.default_generator)
             run(generator=torch.Generator())
             with mp.get_context(mp_ctx).Pool(1) as pool:

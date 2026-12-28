@@ -191,11 +191,15 @@ a large file by accident. To copy the file, pass ``copy_existing=True``:
   >>> TensorDict.load_memmap(root / "second")["a"]
   MemoryMappedTensor(1)
 
-A view of a loaded tensordict, such as ``td[1:]`` or a transpose, written
-back to the directory that it maps with ``memmap``, ``memmap_`` or ``save``
-can leave wrong data in that directory, without an error. Pass
-``atomic=True`` and ``copy_existing=True``, which write a new directory
-first (not on Windows), or write to another directory:
+A view of a loaded tensordict that does not start at the first row, such as
+``td[1:]``, or that skips values, such as ``td[::2]``, cannot be written back
+to the directory that it maps: ``memmap``, ``memmap_`` and ``save`` raise an
+error before they write a file. Save a copy instead, such as
+``td[1:].clone()``. Or pass ``copy_existing=True`` and write to another
+directory, or pass ``atomic=True`` too, which writes a new directory first
+(not on Windows). If the tensordict was loaded with ``mode="r"``, such a view is
+written back, but a transpose can leave wrong data in the directory, without an
+error, unless you pass ``atomic=True``:
 
   >>> _ = TensorDict({"a": torch.arange(4.0)}, batch_size=[4]).save(root / "trim")
   >>> td = TensorDict.load_memmap(root / "trim")
@@ -692,17 +696,21 @@ fields. The non-tensor fields are in ``_metadata``:
   {'label': 'hello'}
 
 A :class:`~tensordict.NonTensorStack` entry, which holds one non-tensor value
-per batch element (``td["text"] = ["a", "b"]`` makes one), is left out of the
-state dict except for its metadata, so ``load_state_dict`` keeps the values
-that the tensordict already holds. ``state_dict()`` emits a ``FutureWarning``
-for such entries. Starting with TensorDict 0.17, the default will change to
-storing these values in the state dict, and ``load_state_dict`` will write
-them. Exclude such entries
-before calling ``state_dict()``, and load with ``strict=False`` into a
-tensordict that already holds them, to get the same result on both releases.
-Note that ``strict=False`` turns off the key check for every key. Save their
-values with ``memmap()``, or with ``tolist()`` beside the state dict and
-``set()`` after loading.
+per batch element (``td["text"] = ["a", "b"]`` makes one), stores the list of
+its values in ``_metadata`` too, and ``load_state_dict`` writes them:
+
+  >>> from tensordict import TensorDict
+  >>> td = TensorDict({"text": ["a", "b"]}, batch_size=[2])
+  >>> other = TensorDict({"text": ["x", "y"]}, batch_size=[2])
+  >>> other.load_state_dict(td.state_dict()).get("text").tolist()
+  ['a', 'b']
+
+Before TensorDict 0.17, a state dict left these values out. Such a state dict
+still loads, and keeps the values that the tensordict already holds.
+``torch.load`` with ``weights_only=True`` reads strings, numbers, tensors, and
+the lists, tuples and dicts of these. Other values, such as NumPy arrays and
+objects of your classes, need :func:`torch.serialization.add_safe_globals`, or
+``weights_only=False`` for a file that you trust.
 
 .. _safe-loading:
 
@@ -797,11 +805,10 @@ which round-trips them exactly without unpickling arbitrary objects:
 
 The zarr backend has a separate, additive ``allow_pickle`` read policy on
 ``from_zarr`` and ``PersistentTensorDict``. ``False`` rejects pickle before
-decoding; ``True`` permits it for trusted data; the current default,
-``None``, reads it with a ``FutureWarning`` only when a pickled field is
-accessed. Starting with TensorDict 0.17, the default will change to
-``allow_pickle=False`` for zarr. The memory-mapped loader already rejects
-pickle by default since 0.16. Tensor and JSON zarr entries need no opt-in.
+decoding; ``True`` permits it for trusted data. The default, ``None``,
+rejects it as ``False`` does (since TensorDict 0.17), when a pickled field
+is accessed. The memory-mapped loader rejects pickle by default since 0.16.
+Tensor and JSON zarr entries need no opt-in.
 See :ref:`storage-zarr` for the policy of newly written stores.
 
 tensordict also protects the paths that it writes:

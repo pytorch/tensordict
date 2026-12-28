@@ -17,9 +17,8 @@ hierarchy, and the places a new operation touches.
 
 - Avoid branching on dependency versions: such code is dead once the minimum
   version rises, so raise the minimum instead. If a branch is unavoidable (for
-  instance a small workaround for a torch bug), use `pyvers.implement_for`, not
-  a hand-rolled `if torch.__version__ >= …`. tensordict plans to drop pyvers
-  in 0.17, when its deprecated `implement_for` aliases go.
+  instance a small workaround for a torch bug), compare `torch.__version__` in
+  one place, with a comment that says which version ends it.
 - No `print()` in library code. Use
   `from tensordict.utils import logger as tensordict_logger`.
 - Time with `tensordict.utils.timeit`, not `time.time()`.
@@ -78,6 +77,11 @@ when an existing `test/<area>/test_*.py` covers the area — extend it.
   `Returns:` / `Examples:`), following "Writing docstrings" in
   [`CONTRIBUTING.md`](CONTRIBUTING.md), with a runnable `>>>` example for
   every new public class. Cite paper + arXiv link if applicable.
+- `tensordict/.agents/skills/tensordict/SKILL.md` is the guide that users' coding
+  agents read, shipped in the wheel. Update it with any change that makes it
+  untrue; `test_agent_skill` runs its code. Claude Code and Codex also install it
+  from `main`, for users of the latest release: name the version that a new
+  feature needs, and say what to use before it.
 - No emojis anywhere (code, docs, commits, PRs).
 
 ## Tutorials

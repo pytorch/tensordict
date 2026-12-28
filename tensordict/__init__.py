@@ -6,7 +6,7 @@
 import tensordict._reductions
 
 # Registers the tensordict classes with torch's pytree.
-from tensordict import _deprecation, _pytree
+from tensordict import _pytree
 from tensordict._archive import (
     is_memmap_archive,
     pack_memmap,
@@ -18,6 +18,7 @@ from tensordict._base.serialization import _seed_memmap_walk_kinds
 from tensordict._base.shape import PackLayout
 from tensordict._lazy import LazyStackedTensorDict
 from tensordict._nestedkey import NestedKey
+from tensordict._packed import Packed
 from tensordict._safetensors import from_safetensors, to_safetensors
 from tensordict._td import (
     append_memmap,
@@ -53,8 +54,6 @@ from tensordict.base import (
     from_struct_array,
     from_tuple,
     from_zarr,
-    get_defaults_to_none,
-    set_get_defaults_to_none,
     TensorDictBase,
 )
 from tensordict.functional import (
@@ -110,7 +109,6 @@ from tensordict.utils import (
     unravel_key_list,
     unravel_key_to_tuple,
 )
-from torch._C._functorch import is_batchedtensor as _is_batchedtensor
 
 # memmap_ checks the built-in types with no call (#3896).
 _seed_memmap_walk_kinds()
@@ -142,6 +140,7 @@ __all__ = [
     "TensorDictStore",
     "LazyStackedTensorDictStore",
     "NestedKey",
+    "Packed",
     "PackLayout",
     # Constants
     "KEY_SEPARATOR",
@@ -211,8 +210,6 @@ __all__ = [
     # Configuration
     "default_is_leaf",
     "is_leaf_nontensor",
-    "get_defaults_to_none",
-    "set_get_defaults_to_none",
     "capture_non_tensor_stack",
     "set_capture_non_tensor_stack",
     "lazy_legacy",
@@ -236,38 +233,3 @@ __all__ = [
     # Version
     "__version__",
 ]
-
-# Names that ``from tensordict._pytree import *`` used to leak into this
-# namespace, mapped to their replacements.
-_DEPRECATED_PYTREE_NAMES = {
-    "Any": "typing.Any",
-    "Context": "torch.utils._pytree.Context",
-    "Dict": "typing.Dict",
-    "List": "typing.List",
-    "MappingKey": "torch.utils._pytree.MappingKey",
-    "PYTREE_REGISTERED_LAZY_TDS": "tensordict.nn.functional_modules.PYTREE_REGISTERED_LAZY_TDS",
-    "PYTREE_REGISTERED_TDS": "tensordict.nn.functional_modules.PYTREE_REGISTERED_TDS",
-    "Tuple": "typing.Tuple",
-    "cls": "tensordict.LazyStackedTensorDict",
-    "defaultdict": "collections.defaultdict",
-    "implement_for": "pyvers.implement_for",
-    "is_compiling": "torch.compiler.is_compiling",
-    "register_pytree_node": "torch.utils._pytree.register_pytree_node",
-    "torch": "torch",
-}
-
-
-__getattr__ = _deprecation.deprecated_attributes(
-    __name__,
-    {
-        **{
-            name: (getattr(_pytree, name), replacement)
-            for name, replacement in _DEPRECATED_PYTREE_NAMES.items()
-        },
-        "is_batchedtensor": (
-            _is_batchedtensor,
-            "torch._C._functorch.is_batchedtensor",
-        ),
-    },
-    removal="0.17",
-)

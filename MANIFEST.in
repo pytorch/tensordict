@@ -8,3 +8,6 @@ recursive-exclude * *.py[co]
 exclude tutorials/*
 exclude docs/*
 prune test
+prune .claude-plugin
+prune tensordict/.agents/.claude-plugin
+exclude tensordict/.agents/README.md

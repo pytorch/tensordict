@@ -13,21 +13,22 @@ mixin imports in ``tensordict/base.py`` gives the other rules.
 
 from __future__ import annotations
 
-import warnings
 from typing import Callable, Iterable, Literal, overload, Tuple
 
 import tensordict.base as _td_base
 import torch
-from tensordict._deprecation import warn_deprecated
+from tensordict._archive import _td_method
 from tensordict._nestedkey import NestedKey
 from tensordict._tensorcollection import TensorCollection
 from tensordict.base import (
     _is_tensor_collection,
     _NESTED_TENSORS_AS_LISTS,
+    _refuse_packed,
     NO_DEFAULT,
     Self,
 )
-from tensordict.utils import _maybe_correct_neg_dim, _user_stacklevel
+from tensordict.utils import _maybe_correct_neg_dim
+from torch import Tensor
 
 # dim=() reduces over every element, as in torch.sum(x, dim=()), except in
 # these reductions, which keep raising for it
@@ -48,41 +49,6 @@ def _split_values_indices(result: TensorCollection, return_type: type) -> tuple:
     )
 
 
-def _warn_negative_dim_with_reduce(reduction_name: str, dim) -> None:
-    """Warns that ``reduce=True`` counts a negative dim from the end of the leaves (#2044)."""
-    warnings.warn(
-        f"{reduction_name}(dim={dim}, reduce=True) counts a negative dim from "
-        "the end of each leaf. Starting with TensorDict 0.17, the default will "
-        "change to counting it from the end of the batch dims, as with "
-        "reduce=False. Pass a non-negative dim to get the same result in every "
-        "version.",
-        FutureWarning,
-        stacklevel=_user_stacklevel(),
-    )
-
-
-def _warn_tuple_dim(reduction_name: str, dim: tuple) -> None:
-    """Warns that ``reduction_name`` reduces only the first dim of the tuple ``dim`` (#2044)."""
-    if reduction_name in ("amax", "amin"):
-        warnings.warn(
-            f"{reduction_name}(dim={dim}) reduces only the first dim of the "
-            "tuple, and does not check it against the batch dims. Starting with "
-            "TensorDict 0.17, the default will change to reducing every dim of "
-            f"the tuple, counted from the batch dims, as torch.{reduction_name} "
-            "does.",
-            FutureWarning,
-            stacklevel=_user_stacklevel(),
-        )
-    else:
-        warn_deprecated(
-            f"Passing a tuple as the dim of {reduction_name}(), which reduces "
-            "only its first dim,",
-            removal="0.17",
-            replacement=f"an int dim, as torch.{reduction_name} takes",
-            stacklevel=_user_stacklevel(),
-        )
-
-
 def _check_has_tensor_leaves(reduction_name: str, leaves: list) -> None:
     # reduce=True reduces the tensor leaves together; without any, torch.cat
     # would raise an error that does not say why
@@ -91,6 +57,22 @@ def _check_has_tensor_leaves(reduction_name: str, leaves: list) -> None:
             f"{reduction_name}(reduce=True) reduces the tensor leaves together, "
             "and this tensordict has no tensor leaves."
         )
+
+
+def _dims_as_tuple(dim, batch_dims: int, tuple_ok: bool = True):
+    """Returns ``dim`` as a tuple of non-negative dims.
+
+    ``None`` stays as is, and so does a tuple with ``tuple_ok=False``.
+    """
+    if dim is None:
+        return dim
+    if isinstance(dim, tuple):
+        if tuple_ok:
+            return tuple(
+                _d for d in dim for _d in _dims_as_tuple(d, batch_dims, tuple_ok=False)
+            )
+        return dim
+    return (_maybe_correct_neg_dim(dim, None, batch_dims),)
 
 
 class _Reductions:
@@ -204,14 +186,14 @@ class _Reductions:
     @overload
     def amin(
         self,
-        dim: int | NO_DEFAULT = NO_DEFAULT,
+        dim: int | Tuple[int, ...] | NO_DEFAULT = NO_DEFAULT,
         keepdim: bool = False,
     ) -> Self: ...
 
     @overload
     def amin(
         self,
-        dim: int | NO_DEFAULT = NO_DEFAULT,
+        dim: int | Tuple[int, ...] | NO_DEFAULT = NO_DEFAULT,
         keepdim: bool = False,
         *,
         reduce: bool,
@@ -219,7 +201,7 @@ class _Reductions:
 
     def amin(
         self,
-        dim: int | NO_DEFAULT = NO_DEFAULT,
+        dim: int | Tuple[int, ...] | NO_DEFAULT = NO_DEFAULT,
         keepdim: bool = False,
         *,
         reduce: bool | None = None,
@@ -230,25 +212,23 @@ class _Reductions:
         values only.
 
         Args:
-            dim (int, optional): the batch dimension to reduce. A negative ``dim``
-                counts from the end of the batch dimensions. A tuple reduces only
-                its first dimension and is not checked against the batch dimensions.
-                Starting with TensorDict 0.17, the default will change to reducing
-                every dimension of the tuple, as :func:`torch.amin` does. Defaults
-                to ``None``, which reduces every element of each leaf, and the
-                result has an empty batch size.
+            dim (int or tuple of int, optional): the batch dimension to reduce. A
+                negative ``dim`` counts from the end of the batch dimensions. A tuple
+                reduces each of its dimensions, counted from the batch dimensions, as
+                :func:`torch.amin` does (since TensorDict 0.17). Defaults to ``None``,
+                which reduces every element of each leaf, and the result has an empty
+                batch size.
             keepdim (bool, optional): if ``True``, the reduced batch dimension is
                 kept with size 1. Defaults to ``False``.
 
         Keyword Args:
-            reduce (bool, optional): if ``True``, reduces all the leaves together
-                and returns a single tensor. Without ``dim``, the result is a
-                scalar. With ``dim``, the leaves are concatenated along ``dim``
-                first, so they must have the same number of dimensions. With feature
-                dimensions, a negative ``dim`` counts from the end of each leaf.
-                Starting with TensorDict 0.17, the default will change to counting
-                it from the end of the batch dimensions, as with ``reduce=False``.
-                Defaults to ``False``.
+            reduce (bool, optional): if ``True``, reduces all the leaves together and
+                returns a single tensor. Without ``dim``, the result is a scalar. With
+                ``dim``, the leaves are concatenated along ``dim`` first, so they must
+                have the same number of dimensions. Since TensorDict 0.17, a negative
+                ``dim`` counts from the end of the batch dimensions, as with
+                ``reduce=False``, also when the leaves have feature dimensions. Defaults
+                to ``False``.
 
         Returns:
             A new tensordict, or a tensor if ``reduce=True``.
@@ -267,7 +247,8 @@ class _Reductions:
             dim=dim,
             keepdim=keepdim,
             further_reduce=reduce,
-            tuple_ok=False,
+            # an int dim takes the int path, which is faster
+            tuple_ok=not isinstance(dim, int),
             values_only=True,
             call_on_nested=False,
         )
@@ -307,22 +288,21 @@ class _Reductions:
 
         Args:
             dim (int, optional): the batch dimension to reduce. A negative ``dim``
-                counts from the end of the batch dimensions. A tuple reduces only
-                its first dimension; passing one is deprecated and will be removed
-                in TensorDict 0.17. Defaults to ``None``, which reduces every
-                element of each leaf, and the result has an empty batch size.
+                counts from the end of the batch dimensions. Since TensorDict 0.17, a
+                tuple raises a ``TypeError``, as in torch. Defaults to ``None``, which
+                reduces every element of each leaf, and the result has an empty batch
+                size.
             keepdim (bool, optional): if ``True``, the reduced batch dimension is
                 kept with size 1. Needs an int ``dim``. Defaults to ``False``.
 
         Keyword Args:
-            reduce (bool, optional): if ``True``, reduces all the leaves together
-                and returns a single tensor. Without ``dim``, the result is a
-                scalar. With ``dim``, the leaves are concatenated along ``dim``
-                first, so they must have the same number of dimensions. With feature
-                dimensions, a negative ``dim`` counts from the end of each leaf.
-                Starting with TensorDict 0.17, the default will change to counting
-                it from the end of the batch dimensions, as with ``reduce=False``.
-                Defaults to ``False``.
+            reduce (bool, optional): if ``True``, reduces all the leaves together and
+                returns a single tensor. Without ``dim``, the result is a scalar. With
+                ``dim``, the leaves are concatenated along ``dim`` first, so they must
+                have the same number of dimensions. Since TensorDict 0.17, a negative
+                ``dim`` counts from the end of the batch dimensions, as with
+                ``reduce=False``, also when the leaves have feature dimensions. Defaults
+                to ``False``.
             return_indices (bool, optional): if ``False`` and ``dim`` is given,
                 returns only the values tensordict. Defaults to ``True``.
 
@@ -370,14 +350,14 @@ class _Reductions:
     @overload
     def amax(
         self,
-        dim: int | NO_DEFAULT = NO_DEFAULT,
+        dim: int | Tuple[int, ...] | NO_DEFAULT = NO_DEFAULT,
         keepdim: bool = False,
     ) -> Self: ...
 
     @overload
     def amax(
         self,
-        dim: int | NO_DEFAULT = NO_DEFAULT,
+        dim: int | Tuple[int, ...] | NO_DEFAULT = NO_DEFAULT,
         keepdim: bool = False,
         *,
         reduce: bool,
@@ -385,7 +365,7 @@ class _Reductions:
 
     def amax(
         self,
-        dim: int | NO_DEFAULT = NO_DEFAULT,
+        dim: int | Tuple[int, ...] | NO_DEFAULT = NO_DEFAULT,
         keepdim: bool = False,
         *,
         reduce: bool | None = None,
@@ -396,25 +376,23 @@ class _Reductions:
         values only.
 
         Args:
-            dim (int, optional): the batch dimension to reduce. A negative ``dim``
-                counts from the end of the batch dimensions. A tuple reduces only
-                its first dimension and is not checked against the batch dimensions.
-                Starting with TensorDict 0.17, the default will change to reducing
-                every dimension of the tuple, as :func:`torch.amax` does. Defaults
-                to ``None``, which reduces every element of each leaf, and the
-                result has an empty batch size.
+            dim (int or tuple of int, optional): the batch dimension to reduce. A
+                negative ``dim`` counts from the end of the batch dimensions. A tuple
+                reduces each of its dimensions, counted from the batch dimensions, as
+                :func:`torch.amax` does (since TensorDict 0.17). Defaults to ``None``,
+                which reduces every element of each leaf, and the result has an empty
+                batch size.
             keepdim (bool, optional): if ``True``, the reduced batch dimension is
                 kept with size 1. Defaults to ``False``.
 
         Keyword Args:
-            reduce (bool, optional): if ``True``, reduces all the leaves together
-                and returns a single tensor. Without ``dim``, the result is a
-                scalar. With ``dim``, the leaves are concatenated along ``dim``
-                first, so they must have the same number of dimensions. With feature
-                dimensions, a negative ``dim`` counts from the end of each leaf.
-                Starting with TensorDict 0.17, the default will change to counting
-                it from the end of the batch dimensions, as with ``reduce=False``.
-                Defaults to ``False``.
+            reduce (bool, optional): if ``True``, reduces all the leaves together and
+                returns a single tensor. Without ``dim``, the result is a scalar. With
+                ``dim``, the leaves are concatenated along ``dim`` first, so they must
+                have the same number of dimensions. Since TensorDict 0.17, a negative
+                ``dim`` counts from the end of the batch dimensions, as with
+                ``reduce=False``, also when the leaves have feature dimensions. Defaults
+                to ``False``.
 
         Returns:
             A new tensordict, or a tensor if ``reduce=True``.
@@ -433,7 +411,8 @@ class _Reductions:
             dim=dim,
             keepdim=keepdim,
             further_reduce=reduce,
-            tuple_ok=False,
+            # an int dim takes the int path, which is faster
+            tuple_ok=not isinstance(dim, int),
             values_only=True,
             call_on_nested=False,
         )
@@ -473,22 +452,21 @@ class _Reductions:
 
         Args:
             dim (int, optional): the batch dimension to reduce. A negative ``dim``
-                counts from the end of the batch dimensions. A tuple reduces only
-                its first dimension; passing one is deprecated and will be removed
-                in TensorDict 0.17. Defaults to ``None``, which reduces every
-                element of each leaf, and the result has an empty batch size.
+                counts from the end of the batch dimensions. Since TensorDict 0.17, a
+                tuple raises a ``TypeError``, as in torch. Defaults to ``None``, which
+                reduces every element of each leaf, and the result has an empty batch
+                size.
             keepdim (bool, optional): if ``True``, the reduced batch dimension is
                 kept with size 1. Needs an int ``dim``. Defaults to ``False``.
 
         Keyword Args:
-            reduce (bool, optional): if ``True``, reduces all the leaves together
-                and returns a single tensor. Without ``dim``, the result is a
-                scalar. With ``dim``, the leaves are concatenated along ``dim``
-                first, so they must have the same number of dimensions. With feature
-                dimensions, a negative ``dim`` counts from the end of each leaf.
-                Starting with TensorDict 0.17, the default will change to counting
-                it from the end of the batch dimensions, as with ``reduce=False``.
-                Defaults to ``False``.
+            reduce (bool, optional): if ``True``, reduces all the leaves together and
+                returns a single tensor. Without ``dim``, the result is a scalar. With
+                ``dim``, the leaves are concatenated along ``dim`` first, so they must
+                have the same number of dimensions. Since TensorDict 0.17, a negative
+                ``dim`` counts from the end of the batch dimensions, as with
+                ``reduce=False``, also when the leaves have feature dimensions. Defaults
+                to ``False``.
             return_indices (bool, optional): if ``False`` and ``dim`` is given,
                 returns only the values tensordict. Defaults to ``True``.
 
@@ -564,19 +542,17 @@ class _Reductions:
         size of the tensordict.
 
         Args:
-            dim (int): the batch dimension along which to compute it. A negative
-                ``dim`` counts from the end of the batch dimensions. A tuple uses
-                only its first dimension; passing one is deprecated and will be
-                removed in TensorDict 0.17.
+            dim (int): the batch dimension along which to compute it. A negative ``dim``
+                counts from the end of the batch dimensions. Since TensorDict 0.17, a
+                tuple raises a ``TypeError``, as in torch.
 
         Keyword Args:
-            reduce (bool, optional): if ``True``, concatenates the leaves along
-                ``dim``, which requires them to have the same number of dimensions,
-                and returns what :func:`torch.cummin` returns for the result. With
-                feature dimensions, a negative ``dim`` counts from the end of each
-                leaf. Starting with TensorDict 0.17, the default will change to
-                counting it from the end of the batch dimensions, as with
-                ``reduce=False``. Defaults to ``False``.
+            reduce (bool, optional): if ``True``, concatenates the leaves along ``dim``,
+                which requires them to have the same number of dimensions, and returns
+                what :func:`torch.cummin` returns for the result. Since TensorDict 0.17,
+                a negative ``dim`` counts from the end of the batch dimensions, as with
+                ``reduce=False``, also when the leaves have feature dimensions. Defaults
+                to ``False``.
             return_indices (bool, optional): if ``False``, returns only the values
                 tensordict. Defaults to ``True``.
 
@@ -635,19 +611,17 @@ class _Reductions:
         size of the tensordict.
 
         Args:
-            dim (int): the batch dimension along which to compute it. A negative
-                ``dim`` counts from the end of the batch dimensions. A tuple uses
-                only its first dimension; passing one is deprecated and will be
-                removed in TensorDict 0.17.
+            dim (int): the batch dimension along which to compute it. A negative ``dim``
+                counts from the end of the batch dimensions. Since TensorDict 0.17, a
+                tuple raises a ``TypeError``, as in torch.
 
         Keyword Args:
-            reduce (bool, optional): if ``True``, concatenates the leaves along
-                ``dim``, which requires them to have the same number of dimensions,
-                and returns what :func:`torch.cummax` returns for the result. With
-                feature dimensions, a negative ``dim`` counts from the end of each
-                leaf. Starting with TensorDict 0.17, the default will change to
-                counting it from the end of the batch dimensions, as with
-                ``reduce=False``. Defaults to ``False``.
+            reduce (bool, optional): if ``True``, concatenates the leaves along ``dim``,
+                which requires them to have the same number of dimensions, and returns
+                what :func:`torch.cummax` returns for the result. Since TensorDict 0.17,
+                a negative ``dim`` counts from the end of the batch dimensions, as with
+                ``reduce=False``, also when the leaves have feature dimensions. Defaults
+                to ``False``.
             return_indices (bool, optional): if ``False``, returns only the values
                 tensordict. Defaults to ``True``.
 
@@ -731,15 +705,14 @@ class _Reductions:
             dtype (torch.dtype, optional): if given, each leaf is cast to this dtype
                 before the reduction, which helps to prevent overflows. Defaults to
                 ``None``.
-            reduce (bool, optional): if ``True``, reduces all the leaves together
-                and returns a single tensor. Without ``dim``, the result is a
-                scalar. With an int ``dim``, the leaves are concatenated along
-                ``dim`` first, so they must have the same number of dimensions. With
-                ``dim="feature"``, the result has the batch size as its shape. With
-                feature dimensions, a negative ``dim`` counts from the end of each
-                leaf. Starting with TensorDict 0.17, the default will change to
-                counting it from the end of the batch dimensions, as with
-                ``reduce=False``. Defaults to ``False``.
+            reduce (bool, optional): if ``True``, reduces all the leaves together and
+                returns a single tensor. Without ``dim``, the result is a scalar. With
+                an int ``dim``, the leaves are concatenated along ``dim`` first, so they
+                must have the same number of dimensions. With ``dim="feature"``, the
+                result has the batch size as its shape. Since TensorDict 0.17, a
+                negative ``dim`` counts from the end of the batch dimensions, as with
+                ``reduce=False``, also when the leaves have feature dimensions. Defaults
+                to ``False``.
             key_transform (Callable, optional): a function applied to the name of
                 every entry of the result, at every level of nesting, such as
                 ``lambda key: f"avg_{key}"``. Ignored when ``reduce=True``. Defaults
@@ -841,15 +814,14 @@ class _Reductions:
             dtype (torch.dtype, optional): if given, each leaf is cast to this dtype
                 before the reduction, which helps to prevent overflows. Defaults to
                 ``None``.
-            reduce (bool, optional): if ``True``, reduces all the leaves together
-                and returns a single tensor. Without ``dim``, the result is a
-                scalar. With an int ``dim``, the leaves are concatenated along
-                ``dim`` first, so they must have the same number of dimensions. With
-                ``dim="feature"``, the result has the batch size as its shape. With
-                feature dimensions, a negative ``dim`` counts from the end of each
-                leaf. Starting with TensorDict 0.17, the default will change to
-                counting it from the end of the batch dimensions, as with
-                ``reduce=False``. Defaults to ``False``.
+            reduce (bool, optional): if ``True``, reduces all the leaves together and
+                returns a single tensor. Without ``dim``, the result is a scalar. With
+                an int ``dim``, the leaves are concatenated along ``dim`` first, so they
+                must have the same number of dimensions. With ``dim="feature"``, the
+                result has the batch size as its shape. Since TensorDict 0.17, a
+                negative ``dim`` counts from the end of the batch dimensions, as with
+                ``reduce=False``, also when the leaves have feature dimensions. Defaults
+                to ``False``.
 
         Returns:
             A new tensordict, or a tensor if ``reduce=True``.
@@ -876,7 +848,7 @@ class _Reductions:
     @overload
     def prod(
         self,
-        dim: int | Tuple[int] | Literal["feature"] = NO_DEFAULT,
+        dim: int | Literal["feature"] = NO_DEFAULT,
         keepdim: bool = NO_DEFAULT,
         *,
         dtype: torch.dtype | None = None,
@@ -885,7 +857,7 @@ class _Reductions:
     @overload
     def prod(
         self,
-        dim: int | Tuple[int] | Literal["feature"] = NO_DEFAULT,
+        dim: int | Literal["feature"] = NO_DEFAULT,
         keepdim: bool = NO_DEFAULT,
         *,
         dtype: torch.dtype | None = None,
@@ -894,7 +866,7 @@ class _Reductions:
 
     def prod(
         self,
-        dim: int | Tuple[int] | Literal["feature"] = NO_DEFAULT,
+        dim: int | Literal["feature"] = NO_DEFAULT,
         keepdim: bool = NO_DEFAULT,
         *,
         dtype: torch.dtype | None = None,
@@ -906,10 +878,9 @@ class _Reductions:
             dim (int or str, optional): the batch dimension to reduce. A negative
                 ``dim`` counts from the end of the batch dimensions. ``"feature"``
                 reduces the feature dimensions of each leaf instead, and the result
-                keeps the batch size. A tuple reduces only its first dimension;
-                passing one is deprecated and will be removed in TensorDict 0.17.
-                Defaults to ``None``, which reduces every element of each leaf, and
-                the result has an empty batch size.
+                keeps the batch size. Since TensorDict 0.17, a tuple raises a
+                ``TypeError``, as in torch. Defaults to ``None``, which reduces every
+                element of each leaf, and the result has an empty batch size.
             keepdim (bool, optional): if ``True``, the reduced batch dimensions are
                 kept with size 1. Not allowed with ``dim="feature"``. Defaults to
                 ``False``.
@@ -918,15 +889,14 @@ class _Reductions:
             dtype (torch.dtype, optional): if given, each leaf is cast to this dtype
                 before the reduction, which helps to prevent overflows. Defaults to
                 ``None``.
-            reduce (bool, optional): if ``True``, reduces all the leaves together
-                and returns a single tensor. Without ``dim``, the result is a
-                scalar. With an int ``dim``, the leaves are concatenated along
-                ``dim`` first, so they must have the same number of dimensions. With
-                ``dim="feature"``, the result has the batch size as its shape. With
-                feature dimensions, a negative ``dim`` counts from the end of each
-                leaf. Starting with TensorDict 0.17, the default will change to
-                counting it from the end of the batch dimensions, as with
-                ``reduce=False``. Defaults to ``False``.
+            reduce (bool, optional): if ``True``, reduces all the leaves together and
+                returns a single tensor. Without ``dim``, the result is a scalar. With
+                an int ``dim``, the leaves are concatenated along ``dim`` first, so they
+                must have the same number of dimensions. With ``dim="feature"``, the
+                result has the batch size as its shape. Since TensorDict 0.17, a
+                negative ``dim`` counts from the end of the batch dimensions, as with
+                ``reduce=False``, also when the leaves have feature dimensions. Defaults
+                to ``False``.
 
         Returns:
             A new tensordict, or a tensor if ``reduce=True``.
@@ -956,6 +926,10 @@ class _Reductions:
             if isinstance(dim, tuple):
                 dim = dim[0]
             if dim is not None and dim is not NO_DEFAULT:
+                if isinstance(dim, int) and dim < 0:
+                    # count from the end of the batch dims, as the reduction
+                    # did, not of the result's feature dims (#2044)
+                    dim = _maybe_correct_neg_dim(dim, self.batch_size)
                 result = result.unsqueeze(dim)
                 if not reduce and self._has_names():
                     # keep the name of the reduced dim, as sum and mean do
@@ -1020,15 +994,14 @@ class _Reductions:
             dtype (torch.dtype, optional): if given, each leaf is cast to this dtype
                 before the reduction, which helps to prevent overflows. Defaults to
                 ``None``.
-            reduce (bool, optional): if ``True``, reduces all the leaves together
-                and returns a single tensor. Without ``dim``, the result is a
-                scalar. With an int ``dim``, the leaves are concatenated along
-                ``dim`` first, so they must have the same number of dimensions. With
-                ``dim="feature"``, the result has the batch size as its shape. With
-                feature dimensions, a negative ``dim`` counts from the end of each
-                leaf. Starting with TensorDict 0.17, the default will change to
-                counting it from the end of the batch dimensions, as with
-                ``reduce=False``. Defaults to ``False``.
+            reduce (bool, optional): if ``True``, reduces all the leaves together and
+                returns a single tensor. Without ``dim``, the result is a scalar. With
+                an int ``dim``, the leaves are concatenated along ``dim`` first, so they
+                must have the same number of dimensions. With ``dim="feature"``, the
+                result has the batch size as its shape. Since TensorDict 0.17, a
+                negative ``dim`` counts from the end of the batch dimensions, as with
+                ``reduce=False``, also when the leaves have feature dimensions. Defaults
+                to ``False``.
             key_transform (Callable, optional): a function applied to the name of
                 every entry of the result, at every level of nesting, such as
                 ``lambda key: f"sum_{key}"``. Ignored when ``reduce=True``. Defaults
@@ -1127,15 +1100,14 @@ class _Reductions:
             dtype (torch.dtype, optional): if given, each leaf is cast to this dtype
                 before the reduction, which helps to prevent overflows. Defaults to
                 ``None``.
-            reduce (bool, optional): if ``True``, reduces all the leaves together
-                and returns a single tensor. Without ``dim``, the result is a
-                scalar. With an int ``dim``, the leaves are concatenated along
-                ``dim`` first, so they must have the same number of dimensions. With
-                ``dim="feature"``, the result has the batch size as its shape. With
-                feature dimensions, a negative ``dim`` counts from the end of each
-                leaf. Starting with TensorDict 0.17, the default will change to
-                counting it from the end of the batch dimensions, as with
-                ``reduce=False``. Defaults to ``False``.
+            reduce (bool, optional): if ``True``, reduces all the leaves together and
+                returns a single tensor. Without ``dim``, the result is a scalar. With
+                an int ``dim``, the leaves are concatenated along ``dim`` first, so they
+                must have the same number of dimensions. With ``dim="feature"``, the
+                result has the batch size as its shape. Since TensorDict 0.17, a
+                negative ``dim`` counts from the end of the batch dimensions, as with
+                ``reduce=False``, also when the leaves have feature dimensions. Defaults
+                to ``False``.
 
         Returns:
             A new tensordict, or a tensor if ``reduce=True``.
@@ -1214,15 +1186,14 @@ class _Reductions:
         Keyword Args:
             correction (int, optional): the difference between the sample size and
                 the degrees of freedom. Defaults to ``1``, Bessel's correction.
-            reduce (bool, optional): if ``True``, reduces all the leaves together
-                and returns a single tensor. Without ``dim``, the result is a
-                scalar. With an int ``dim``, the leaves are concatenated along
-                ``dim`` first, so they must have the same number of dimensions. With
-                ``dim="feature"``, the result has the batch size as its shape. With
-                feature dimensions, a negative ``dim`` counts from the end of each
-                leaf. Starting with TensorDict 0.17, the default will change to
-                counting it from the end of the batch dimensions, as with
-                ``reduce=False``. Defaults to ``False``.
+            reduce (bool, optional): if ``True``, reduces all the leaves together and
+                returns a single tensor. Without ``dim``, the result is a scalar. With
+                an int ``dim``, the leaves are concatenated along ``dim`` first, so they
+                must have the same number of dimensions. With ``dim="feature"``, the
+                result has the batch size as its shape. Since TensorDict 0.17, a
+                negative ``dim`` counts from the end of the batch dimensions, as with
+                ``reduce=False``, also when the leaves have feature dimensions. Defaults
+                to ``False``.
             key_transform (Callable, optional): a function applied to the name of
                 every entry of the result, at every level of nesting, such as
                 ``lambda key: f"std_{key}"``. Ignored when ``reduce=True``. Defaults
@@ -1334,15 +1305,14 @@ class _Reductions:
         Keyword Args:
             correction (int, optional): the difference between the sample size and
                 the degrees of freedom. Defaults to ``1``, Bessel's correction.
-            reduce (bool, optional): if ``True``, reduces all the leaves together
-                and returns a single tensor. Without ``dim``, the result is a
-                scalar. With an int ``dim``, the leaves are concatenated along
-                ``dim`` first, so they must have the same number of dimensions. With
-                ``dim="feature"``, the result has the batch size as its shape. With
-                feature dimensions, a negative ``dim`` counts from the end of each
-                leaf. Starting with TensorDict 0.17, the default will change to
-                counting it from the end of the batch dimensions, as with
-                ``reduce=False``. Defaults to ``False``.
+            reduce (bool, optional): if ``True``, reduces all the leaves together and
+                returns a single tensor. Without ``dim``, the result is a scalar. With
+                an int ``dim``, the leaves are concatenated along ``dim`` first, so they
+                must have the same number of dimensions. With ``dim="feature"``, the
+                result has the batch size as its shape. Since TensorDict 0.17, a
+                negative ``dim`` counts from the end of the batch dimensions, as with
+                ``reduce=False``, also when the leaves have feature dimensions. Defaults
+                to ``False``.
             key_transform (Callable, optional): a function applied to the name of
                 every entry of the result, at every level of nesting, such as
                 ``lambda key: f"var_{key}"``. Ignored when ``reduce=True``. Defaults
@@ -1403,7 +1373,7 @@ class _Reductions:
     def quantile(
         self,
         q: float | torch.Tensor,
-        dim: int | Tuple[int] | Literal["feature"] = NO_DEFAULT,
+        dim: int | Literal["feature"] = NO_DEFAULT,
         keepdim: bool = NO_DEFAULT,
         *,
         interpolation: str = "linear",
@@ -1413,7 +1383,7 @@ class _Reductions:
     def quantile(
         self,
         q: float | torch.Tensor,
-        dim: int | Tuple[int] | Literal["feature"] = NO_DEFAULT,
+        dim: int | Literal["feature"] = NO_DEFAULT,
         keepdim: bool = NO_DEFAULT,
         *,
         interpolation: str = "linear",
@@ -1424,7 +1394,7 @@ class _Reductions:
     def quantile(
         self,
         q: float | torch.Tensor,
-        dim: int | Tuple[int] | Literal["feature"] = NO_DEFAULT,
+        dim: int | Literal["feature"] = NO_DEFAULT,
         keepdim: bool = NO_DEFAULT,
         *,
         interpolation: str = "linear",
@@ -1435,7 +1405,7 @@ class _Reductions:
     def quantile(
         self,
         q: float | torch.Tensor,
-        dim: int | Tuple[int] | Literal["feature"] = NO_DEFAULT,
+        dim: int | Literal["feature"] = NO_DEFAULT,
         keepdim: bool = NO_DEFAULT,
         *,
         interpolation: str = "linear",
@@ -1452,10 +1422,9 @@ class _Reductions:
             dim (int or str, optional): the batch dimension to reduce. A negative
                 ``dim`` counts from the end of the batch dimensions. ``"feature"``
                 reduces the feature dimensions of each leaf instead, and the result
-                keeps the batch size. A tuple reduces only its first dimension;
-                passing one is deprecated and will be removed in TensorDict 0.17.
-                Defaults to ``None``, which reduces every element of each leaf, and
-                the result has an empty batch size.
+                keeps the batch size. Since TensorDict 0.17, a tuple raises a
+                ``TypeError``, as in torch. Defaults to ``None``, which reduces every
+                element of each leaf, and the result has an empty batch size.
             keepdim (bool, optional): if ``True``, the reduced batch dimensions are
                 kept with size 1. Not allowed with ``dim="feature"``. Defaults to
                 ``False``.
@@ -1464,15 +1433,14 @@ class _Reductions:
             interpolation (str, optional): the method used when the quantile lies
                 between two data points: ``"linear"``, ``"lower"``, ``"higher"``,
                 ``"midpoint"`` or ``"nearest"``. Defaults to ``"linear"``.
-            reduce (bool, optional): if ``True``, reduces all the leaves together
-                and returns a single tensor. Without ``dim``, the result is a
-                scalar. With an int ``dim``, the leaves are concatenated along
-                ``dim`` first, so they must have the same number of dimensions. With
-                ``dim="feature"``, the result has the batch size as its shape. With
-                feature dimensions, a negative ``dim`` counts from the end of each
-                leaf. Starting with TensorDict 0.17, the default will change to
-                counting it from the end of the batch dimensions, as with
-                ``reduce=False``. Defaults to ``False``.
+            reduce (bool, optional): if ``True``, reduces all the leaves together and
+                returns a single tensor. Without ``dim``, the result is a scalar. With
+                an int ``dim``, the leaves are concatenated along ``dim`` first, so they
+                must have the same number of dimensions. With ``dim="feature"``, the
+                result has the batch size as its shape. Since TensorDict 0.17, a
+                negative ``dim`` counts from the end of the batch dimensions, as with
+                ``reduce=False``, also when the leaves have feature dimensions. Defaults
+                to ``False``.
             key_transform (Callable, optional): a function applied to the name of
                 every entry of the result, at every level of nesting, such as
                 ``lambda key: f"median_{key}"``. Ignored when ``reduce=True``.
@@ -1495,6 +1463,7 @@ class _Reductions:
         result = self._cast_reduction(
             reduction_name="quantile",
             dim=dim,
+            tuple_ok=False,
             keepdim=keepdim,
             q=q,
             interpolation=interpolation,
@@ -1530,6 +1499,11 @@ class _Reductions:
             # dim=None reduces over all the elements, as an omitted dim does
             dim = NO_DEFAULT
         if further_reduce:
+            _refuse_packed(
+                self,
+                f"{reduction_name}(reduce=True)",
+                "Use segment_reduce() for one value per element.",
+            )
             # It is not very memory-efficient to do this, but it's the easiest to cover all use cases
             if dim is NO_DEFAULT:
                 agglomerate = [
@@ -1543,16 +1517,16 @@ class _Reductions:
                 return getattr(torch, reduction_name)(agglomerate, **kwargs)
             else:
                 agglomerate = list(self._values_list(True, True))
-                # With feature dims, a negative dim counts from the end of the
-                # leaves, not of the batch dims
-                warn_negative_dim = (
-                    bool(agglomerate)
-                    and agglomerate[0].ndim != self.ndim
-                    and any(
-                        isinstance(d, int) and d < 0
+                if agglomerate and agglomerate[0].ndim != self.ndim:
+                    # A negative dim counts from the end of the batch dims,
+                    # not of the leaves with their feature dims (#2044)
+                    dims = tuple(
+                        _maybe_correct_neg_dim(d, self.batch_size)
+                        if isinstance(d, int) and d < 0
+                        else d
                         for d in (dim if isinstance(dim, tuple) else (dim,))
                     )
-                )
+                    dim = dims if isinstance(dim, tuple) else dims[0]
                 if dim == "feature":
                     agglomerate = [
                         (
@@ -1577,17 +1551,13 @@ class _Reductions:
                 if reduction_name == "quantile":
                     q = kwargs.pop("q")
                     kwargs_copy.update(kwargs)
-                    result = getattr(torch, reduction_name)(
+                    return getattr(torch, reduction_name)(
                         agglomerate, q, dim=dim, **kwargs_copy
                     )
-                else:
-                    kwargs_copy.update(kwargs)
-                    result = getattr(torch, reduction_name)(
-                        agglomerate, dim=dim, **kwargs_copy
-                    )
-                if warn_negative_dim:
-                    _warn_negative_dim_with_reduce(reduction_name, dim)
-                return result
+                kwargs_copy.update(kwargs)
+                return getattr(torch, reduction_name)(
+                    agglomerate, dim=dim, **kwargs_copy
+                )
 
         # With a 1-d tensor q, torch.quantile adds a first dim of size len(q)
         # to each leaf, so the batch size of the result starts with it too.
@@ -1597,45 +1567,15 @@ class _Reductions:
             if isinstance(q, torch.Tensor) and q.ndim == 1:
                 q_dims = [q.shape[0]]
 
-        # IMPORTANT: do not directly access batch_dims (or any other property)
-        # via self.batch_dims otherwise a reference cycle is introduced
-        def proc_dim(dim, batch_dims, tuple_ok=True):
-            if dim is None:
-                return dim
-            if isinstance(dim, tuple):
-                if tuple_ok:
-                    return tuple(
-                        _d
-                        for d in dim
-                        for _d in proc_dim(d, batch_dims, tuple_ok=False)
-                    )
-                return dim
-            return (_maybe_correct_neg_dim(dim, None, batch_dims),)
-
         dim_needs_proc = (dim is not NO_DEFAULT) and (dim not in ("feature",))
-        # Only the first dim of the tuple is reduced, as is. amax and amin
-        # give the same result as torch for one dim inside the batch dims.
-        tuple_dim = None
-        if isinstance(dim, tuple) and dim:
-            if reduction_name in (
-                "max",
-                "min",
-                "prod",
-                "cummax",
-                "cummin",
-                "quantile",
-            ) or (
-                reduction_name in ("amax", "amin")
-                and (len(dim) > 1 or not 0 <= dim[0] < self.batch_dims)
-            ):
-                tuple_dim = dim
+        if isinstance(dim, tuple) and dim and not tuple_ok:
+            raise TypeError(
+                f"{reduction_name}() takes an int dim, as torch.{reduction_name} "
+                f"does, not the tuple {dim}."
+            )
         if dim_needs_proc:
-            dim = proc_dim(dim, self.batch_dims, tuple_ok=tuple_ok)
+            dim = _dims_as_tuple(dim, self.batch_dims, tuple_ok=tuple_ok)
             if not tuple_ok and dim is not None:
-                dim = dim[0]
-            elif reduction_name == "quantile" and dim:
-                # torch.quantile takes one dim, so the leaves and the batch
-                # size are reduced over the first dim of the tuple only
                 dim = dim[0]
         if dim in ("feature",):
             if keepdim:
@@ -1657,8 +1597,10 @@ class _Reductions:
                     kwargs_copy = kwargs.copy()
                     q = kwargs_copy.pop("q")
                     result = getattr(val, reduction_name)(q, local_dim, **kwargs_copy)
-                else:
+                elif isinstance(val, Tensor):
                     result = getattr(val, reduction_name)(dim=local_dim, **kwargs)
+                else:
+                    result = _td_method(val, reduction_name)(dim=local_dim, **kwargs)
                 if isinstance(result, tuple):
                     if values_only:
                         result = result.values
@@ -1707,19 +1649,15 @@ class _Reductions:
                     # Make a copy of kwargs to avoid consuming q multiple times
                     kwargs_copy = kwargs.copy()
                     q = kwargs_copy.pop("q")
-                    # Handle dim parameter properly for quantile
                     if "dim" in kwargs_copy:
                         dim_val = kwargs_copy.pop("dim")
-                        # torch.quantile doesn't support tuple dimensions, so we need to handle this
-                        if isinstance(dim_val, tuple):
-                            # For tuple dimensions, we'll use the first dimension
-                            # This is a limitation of torch.quantile compared to other reductions
-                            dim_val = dim_val[0]
                         result = getattr(val, reduction_name)(q, dim_val, **kwargs_copy)
                     else:
                         result = getattr(val, reduction_name)(q, **kwargs_copy)
-                else:
+                elif isinstance(val, Tensor):
                     result = getattr(val, reduction_name)(**kwargs)
+                else:
+                    result = _td_method(val, reduction_name)(**kwargs)
                 if isinstance(result, tuple):
                     if values_only:
                         result = result.values
@@ -1753,16 +1691,13 @@ class _Reductions:
             else:
                 batch_size = [1 for b in self.batch_size]
 
-            result = self._fast_apply(
+            return self._fast_apply(
                 reduction,
                 call_on_nested=call_on_nested,
                 batch_size=torch.Size([*q_dims, *batch_size]),
                 device=self.device,
                 names=names,
             )
-            if tuple_dim is not None:
-                _warn_tuple_dim(reduction_name, tuple_dim)
-            return result
 
         def reduction(val):
             if reduction_name == "quantile":
@@ -1770,7 +1705,9 @@ class _Reductions:
                 kwargs_copy = kwargs.copy()
                 q = kwargs_copy.pop("q")
                 return getattr(val, reduction_name)(q, **kwargs_copy)
-            return getattr(val, reduction_name)(**kwargs)
+            if isinstance(val, Tensor):
+                return getattr(val, reduction_name)(**kwargs)
+            return _td_method(val, reduction_name)(**kwargs)
 
         return self._fast_apply(
             reduction,
@@ -1809,6 +1746,7 @@ class _Reductions:
             >>> td.logsumexp()["a"]  # log(exp(0) + exp(0))
             tensor([0.6931, 0.6931, 0.6931])
         """
+        _refuse_packed(self, "logsumexp()", "Use segment_reduce().")
         if isinstance(dim, int):
             if dim < 0:
                 new_dim = (self.ndim + dim,)

@@ -15,9 +15,11 @@ try:
 except ImportError:
     from typing_extensions import NotRequired
 
+import gc
 import pickle
 import tempfile
 import warnings
+import weakref
 
 import pytest
 import torch
@@ -113,12 +115,13 @@ class TestConstruction:
         assert other.batch_size == (4,)
         assert (other.X == 2).all()
         assert (state.X == 1).all()
-        # a missing required field warns (it raises from 0.17) and gives an
-        # instance without it; check=False gives the same instance silently
-        with pytest.warns(FutureWarning, match="misses the required field.*X, beta"):
-            partial = PredictorState.from_dict({"eta": torch.zeros(4)}, batch_size=[4])
-        assert type(partial) is PredictorState
-        assert list(partial.keys()) == ["eta"]
+        # since TensorDict 0.17, a missing required field raises the TypeError
+        # of the constructor; check=False gives an instance without it
+        with pytest.raises(
+            TypeError,
+            match=r"PredictorState\.from_dict\(\) missing required field\(s\): X, beta",
+        ):
+            PredictorState.from_dict({"eta": torch.zeros(4)}, batch_size=[4])
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             partial = PredictorState.from_dict(
@@ -141,10 +144,12 @@ class TestConstruction:
             assert type(outer["inner"]) is PredictorState
             assert (outer["inner", "X"][1:3] == 3).all()
             assert (outer["inner", "X"][::3] == 1).all()
-        # the positional constructor warns the same way
-        with pytest.warns(FutureWarning, match=r"PredictorState\(dict\).*X, beta"):
-            partial = PredictorState({"eta": torch.zeros(4)}, batch_size=[4])
-        assert list(partial.keys()) == ["eta"]
+        # the positional constructor raises the same way
+        with pytest.raises(
+            TypeError,
+            match=r"PredictorState\(\) missing required field\(s\): X, beta",
+        ):
+            PredictorState({"eta": torch.zeros(4)}, batch_size=[4])
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             assert sorted(PredictorState(data, batch_size=[4]).keys()) == sorted(data)
@@ -672,6 +677,10 @@ class _LockHolder:
     m: TensorDictBase
 
 
+class _LockSubTD(TensorDict):
+    pass
+
+
 def _held_by_stack(member, consolidate=False):
     stack = lazy_stack([member, member.clone()])
     stack = stack.consolidate() if consolidate else stack.lock_()
@@ -939,6 +948,23 @@ class TestTensorDictOps:
         assert set(_collection_types(loaded).values()) == {TensorDict}
         assert type(loaded) is TensorDict
 
+    def test_memmap_tensorclass_source_over_longer_lazy_stack(self, tmp_path):
+        # #4002: a save over a longer lazy stack wrote its id among the fields
+        # of the tensorclass that the wrapper is over, and did not load back
+        @tensorclass
+        class Source:
+            x: object
+
+        class Wrapper(TypedTensorDict):
+            x: object
+
+        for n in (3, 2):
+            stack = lazy_stack([TensorDict(a=torch.tensor(i)) for i in range(n)])
+            source = Source(x=stack, batch_size=[])
+            Wrapper.from_tensordict(source, check=False).memmap(tmp_path)
+        loaded = TensorDict.load_memmap(tmp_path)
+        assert loaded.x["a"].tolist() == [0, 1]
+
     def test_lock_reaches_nested_typed_issue(self):
         # #3858: a parent's lock_() left a nested TypedTensorDict writable,
         # so a pickle after consolidate() returned the old values
@@ -1117,6 +1143,187 @@ class TestTensorDictOps:
                 m.rename_key_("x", "z")
             assert list(h5.keys()) == ["z"]
 
+    @pytest.mark.parametrize("consolidated", [True, False])
+    def test_parent_unlock_typed_over_consolidated_subclass(self, consolidated):
+        # #3980: a parent's unlock_() raised AttributeError when it held a
+        # TypedTensorDict over a consolidated TensorDict subclass, and left the
+        # tensordicts after it locked. The source keeps its own lock and its
+        # consolidated record, as a locked subclass source does
+        source = _LockSubTD(x=torch.zeros(3), batch_size=[3])
+        source = source.consolidate() if consolidated else source.lock_()
+        m = _LockMember.from_tensordict(source)
+        td = TensorDict(m=m, other=TensorDict(y=torch.zeros(3)), batch_size=[3])
+        td.unlock_()
+        td.lock_()
+        for _ in range(2):
+            td.unlock_()
+            assert not td.is_locked
+            assert not td["other"].is_locked
+            assert source.is_locked
+            assert source.is_consolidated() is consolidated
+        td.set(("other", "z"), torch.ones(3))
+        td.lock_()
+        with td.unlock_():
+            td.set("z", torch.ones(3))
+        assert td.is_locked
+        assert td["other"].is_locked
+
+    @pytest.mark.parametrize("entry", ["td", "non_tensor"])
+    @pytest.mark.parametrize("root_locked", [True, False])
+    @pytest.mark.parametrize("consolidated", [True, False])
+    def test_parent_unlock_typed_over_consolidated_subclass_nested(
+        self, consolidated, root_locked, entry
+    ):
+        # #3980: with a nested tensordict or a non-tensor entry in the source,
+        # the parent's unlock_() raises RuntimeError, as for a locked subclass
+        # source, and a locked parent stays locked
+        if entry == "td":
+            extra = {"n": TensorDict(y=torch.zeros(3), batch_size=[3])}
+        else:
+            extra = {"s": "hi"}
+        source = _LockSubTD(x=torch.zeros(3), **extra, batch_size=[3])
+        source = source.consolidate() if consolidated else source.lock_()
+        m = _LockMember.from_tensordict(source)
+        td = TensorDict(m=m, other=TensorDict(y=torch.zeros(3)), batch_size=[3])
+        if root_locked:
+            td.lock_()
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="part of a locked graph"):
+                td.unlock_()
+            if root_locked:
+                assert td.is_locked
+                assert td["other"].is_locked
+            assert source.is_locked
+            assert source.is_consolidated() is consolidated
+
+    @pytest.mark.parametrize(
+        "route", ["src", "m1", "parent", "nested", "chain", "lazy"]
+    )
+    def test_cache_erased_when_source_unlocked_elsewhere(self, route):
+        # #3931: a wrapper kept the results it cached while its source was
+        # locked when another call unlocked the source, and returned them
+        # after a write once the source was locked again
+        def member():
+            return TensorDict(x=torch.zeros(3), batch_size=[3])
+
+        if route == "lazy":
+            src = lazy_stack(list(member().unbind(0)))
+        else:
+            src = member()
+        m1 = _LockMember.from_tensordict(src)
+        m2 = _LockMember.from_tensordict(src)
+        locker = {"m1": m1, "parent": TensorDict(m=m1, batch_size=[3])}.get(route, src)
+        if route == "nested":
+            locker = TensorDict(n=src, batch_size=[3])
+            m2 = _LockMember.from_tensordict(locker["n"])
+        elif route == "chain":
+            m2 = _LockMember.from_tensordict(_LockMember.from_tensordict(src))
+        for value in (1.0, 2.0):
+            locker.lock_()
+            assert m2.is_locked
+            m2.detach()
+            m2.flatten_keys()
+            locker.unlock_()
+            m2.set("x", torch.full((3,), value))
+            locker.lock_()
+            assert (m2.detach()["x"] == value).all()
+            assert (m2.flatten_keys()["x"] == value).all()
+            locker.unlock_()
+
+    def test_cache_erased_for_each_wrapper(self):
+        # #3931: the unlock of a source erases the cache of every wrapper over
+        # it, also when some were freed and others built while it was locked
+        src = TensorDict(x=torch.zeros(3), batch_size=[3])
+        wrappers = [_LockMember.from_tensordict(src) for _ in range(3)]
+        for value in (1.0, 2.0):
+            src.lock_()
+            for m in wrappers:
+                m.detach()
+            del m, wrappers[0]
+            wrappers.append(_LockMember.from_tensordict(src))
+            wrappers[-1].detach()
+            src.unlock_()
+            src.set("x", torch.full((3,), value))
+            src.lock_()
+            assert all((m.detach()["x"] == value).all() for m in wrappers)
+            src.unlock_()
+
+    def test_cache_erase_frees_results(self):
+        # #3931: the unlock of the source erases the cache of a wrapper over
+        # it; neither keeps the results of the other alive
+        src = TensorDict(x=torch.zeros(3), batch_size=[3]).lock_()
+        m = _LockMember.from_tensordict(src)
+        src_leaf = weakref.ref(src.detach()["x"])
+        m_leaf = weakref.ref(m.detach()["x"])
+        assert src.detach()["x"] is src_leaf()
+        assert m.detach()["x"] is m_leaf()
+        src.unlock_()
+        src.set("x", torch.ones(3))
+        gc.collect()
+        assert src_leaf() is None
+        assert m_leaf() is None
+
+        src.lock_()
+        m = _LockMember.from_tensordict(src)
+        m_leaf = weakref.ref(m.detach()["x"])
+        assert m.detach()["x"] is m_leaf()
+        del m
+        gc.collect()
+        assert m_leaf() is None
+
+    @pytest.mark.parametrize("route", ["tensorclass", "load_state_dict"])
+    def test_cache_registered_once(self, route):
+        # #3931: a wrapper registers with its source each time it caches again.
+        # Here only its own cache is erased in between, and the source must not
+        # collect one more weakref to it per round
+        if route == "tensorclass":
+
+            @tensorclass
+            class Source:
+                x: Tensor
+
+            m = _LockMember.from_tensordict(Source(x=torch.zeros(3), batch_size=[3]))
+
+            def step():
+                m.lock_()
+                m.detach()
+                m.unlock_()
+
+        else:
+            m = _LockMember(x=torch.nn.Parameter(torch.zeros(3)), batch_size=[3])
+            module = torch.nn.Module()
+            module.params = TensorDictParams(TensorDict(m=m, batch_size=[3]), lock=True)
+            state = {k: v.clone() for k, v in module.state_dict().items()}
+            assert module.params["m"] is m and m.is_locked
+
+            def step():
+                m.detach()
+                module.load_state_dict(state, assign=True)
+
+        counts = []
+        for _ in range(6):
+            step()
+            counts.append(weakref.getweakrefcount(m))
+        assert counts[-1] == counts[1]
+
+    def test_cache_kept_apart_from_source(self):
+        # #3931: a wrapper keeps its own cache, apart from its source's and
+        # from another wrapper's, and returns the same result while locked
+        src = TensorDict(x=torch.zeros(3), batch_size=[3]).lock_()
+        m1 = _LockMember.from_tensordict(src)
+        m2 = _LockMember.from_tensordict(src)
+        keys = src._sorted_keys()
+        keys1 = m1._sorted_keys()
+        keys2 = m2._sorted_keys()
+        assert keys1 is not keys and keys2 is not keys and keys1 is not keys2
+        assert src._sorted_keys() is keys
+        assert m1._sorted_keys() is keys1
+        assert m2._sorted_keys() is keys2
+        assert type(m1.detach()) is _LockMember
+        assert type(src.detach()) is TensorDict
+        pickle.loads(pickle.dumps(src))
+        pickle.loads(pickle.dumps(m1))
+
 
 # ---------------------------------------------------------------------------
 # Class options
@@ -1188,26 +1395,14 @@ class TestClassOptions:
             TypedTensorDict["invalid_option"]
 
     @pytest.mark.parametrize("option", ["autocast", "nocast", "tensor_only"])
-    def test_ignored_option_deprecated(self, option):
-        match = rf"option '{option}' has no effect.*removed in TensorDict 0\.17"
-        with pytest.warns(DeprecationWarning, match=match) as record:
-            base = TypedTensorDict[option]
-        assert record[0].filename == __file__
-        with pytest.warns(DeprecationWarning, match=match) as record:
+    def test_removed_option_raises(self, option):
+        with pytest.raises(ValueError, match="Unknown TypedTensorDict option"):
+            TypedTensorDict[option]
+        for value in (False, True):
+            with pytest.raises(TypeError, match="takes no keyword arguments"):
 
-            class Keyword(TypedTensorDict, **{option: True}):
-                x: Tensor
-
-        assert record[0].filename == __file__
-        # a subclass inherits the option without a new warning
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-
-            class Child(base):
-                x: Tensor
-
-        assert getattr(Child, f"_{option}") is True
-        assert getattr(Keyword, f"_{option}") is True
+                class Keyword(TypedTensorDict, **{option: value}):
+                    x: Tensor
 
     def test_supported_options_do_not_warn(self):
         with warnings.catch_warnings():
@@ -1298,6 +1493,18 @@ class _StackedOuter(TypedTensorDict):
 class _StackedPair(TypedTensorDict):
     x: Tensor
     y: Tensor
+
+
+class _PairFromDict(TypedTensorDict):
+    # its own from_dict(), without check or **kwargs (#2661)
+    x: Tensor
+    y: Tensor
+
+    @classmethod
+    def from_dict(cls, input_dict, *, batch_size=None, device=None, names=None):
+        return super().from_dict(
+            input_dict, batch_size=batch_size, device=device, names=names
+        )
 
 
 class TestFromTensordict:
@@ -1445,16 +1652,16 @@ class TestFromTensordict:
 
     @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
     def test_from_tensordict_lazy_stack_read_only_inplace(self, tmp_path):
-        # A stack of files opened read-only stays unchanged, and warns
+        # A stack of files opened read-only raises and stays unchanged
         files = []
         for i in range(2):
             self._make_td().to_h5(tmp_path / f"{i}.h5").close()
             files.append(PersistentTensorDict.from_h5(tmp_path / f"{i}.h5"))
         state = PredictorState.from_tensordict(LazyStackedTensorDict(*files))
         before = state.to_tensordict()
-        with pytest.warns(FutureWarning, match="leaves the file unchanged"):
+        with pytest.raises(RuntimeError, match="opened read-only writes nothing"):
             state.add_(1.0)
-        with pytest.warns(FutureWarning, match="leaves the file unchanged"):
+        with pytest.raises(RuntimeError, match="opened read-only writes nothing"):
             state.update_(before + 1)
         torch.testing.assert_close(state.to_tensordict(), before)
 
@@ -2274,12 +2481,13 @@ class TestFromTensordict:
         torch.testing.assert_close(result["x"], state["x"])
 
     def test_from_tensordict_lazy_stack_consolidated_missing_field(self):
-        # #3890: with check=False and a missing field, the load raised; now it
-        # warns as from_dict does, as for the same instance over a TensorDict.
+        # #3890: with check=False and a missing field, the load raised. It
+        # loads, without a check, as for the same instance over a TensorDict.
         tds = [TensorDict(x=torch.full((3,), float(i))) for i in range(2)]
         state = _StackedPair.from_tensordict(lazy_stack(tds), check=False)
         td = TensorDict(m=state, batch_size=[2]).consolidate()
-        with pytest.warns(FutureWarning, match="misses the required field"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
             result = pickle.loads(pickle.dumps(td))["m"]
         assert type(result) is _StackedPair
         assert type(result._source) is LazyStackedTensorDict
@@ -2305,6 +2513,42 @@ class TestFromTensordict:
         assert type(rebuilt) is _StackedState
         assert type(rebuilt._source) is TensorDict
         assert rebuilt.batch_size == torch.Size([2])
+
+    def test_from_dict_validated_calls_from_dict(self):
+        # #2661: a dense record is rebuilt through the class's from_dict, with
+        # the arguments of the record, and does not check for the required
+        # fields that the saved instance misses
+        calls = []
+
+        class Pair(TypedTensorDict):
+            x: Tensor
+            y: Tensor
+
+            @classmethod
+            def from_dict(cls, *args, **kwargs):
+                calls.append(sorted(kwargs))
+                return super().from_dict(*args, **kwargs)
+
+        rebuilt = Pair._from_dict_validated(
+            {"x": torch.zeros(2, 3)}, batch_size=[2], device=None, names=None
+        )
+        assert calls == [["batch_size", "device", "names"]]
+        assert type(rebuilt) is Pair
+        assert set(rebuilt.keys()) == {"x"}
+        # outside of a rebuild, from_dict checks
+        with pytest.raises(TypeError, match="missing required field"):
+            Pair.from_dict({"x": torch.zeros(2, 3)}, batch_size=[2])
+
+    @pytest.mark.parametrize("route", ["pickle", "save", "mmap", "twice"])
+    def test_load_from_dict_without_check(self, route, tmp_path):
+        # #2661: a saved instance of a class whose from_dict() takes no check
+        # loads, as it did before
+        pair = _PairFromDict(x=torch.zeros(2, 3), y=torch.ones(2), batch_size=[2])
+        td = TensorDict(m=pair, batch_size=[2]).consolidate()
+        result = self._consolidated_round_trip(td, route, tmp_path)["m"]
+        assert type(result) is _PairFromDict
+        torch.testing.assert_close(result["x"], pair["x"])
+        torch.testing.assert_close(result["y"], pair["y"])
 
 
 # ---------------------------------------------------------------------------
@@ -2617,14 +2861,14 @@ class TestBackends:
         "pad_stack_dim": (lambda s: s.pad([1, 0], inplace=True), "raise"),
         "gather_out_of_bounds": (
             lambda s: s.gather(1, torch.full((4, 3), 5), inplace=True),
-            "error",
+            "raise",
         ),
         "flatten_same": (lambda s: s.flatten(1, 1, inplace=True), "self"),
         "unflatten_same": (lambda s: s.unflatten(1, (3,), inplace=True), "self"),
         "repeat_ones": (lambda s: s.repeat(1, 1, inplace=True), "self"),
         "gather_same_shape": (
             lambda s: s.gather(1, torch.tensor([[2, 0, 1]] * 4), inplace=True),
-            "warn",
+            "raise",
         ),
     }
 
@@ -2670,6 +2914,56 @@ class TestBackends:
         for td in tds:
             assert td.batch_size == (3,)
             assert td["a"].shape == (3,)
+
+    def test_gather_inplace_sub_source_parent(self):
+        # Only a lazy stack under the typed tensordict refuses gather(inplace=True)
+        # through a parent: over a sub-tensordict, the parent gives the error of
+        # the direct call.
+        class Flat(TypedTensorDict):
+            a: Tensor
+
+        def typed():
+            big = TensorDict(a=torch.arange(24.0).view(2, 4, 3), batch_size=[2, 4, 3])
+            return Flat.from_tensordict(big._get_sub_tensordict(0))
+
+        index = torch.tensor([[2, 0, 1]] * 4)
+        with pytest.raises(Exception) as direct:
+            typed().gather(1, index, inplace=True)
+        parent = TensorDict(x=torch.zeros(4, 3), t=typed(), batch_size=[4, 3])
+        with pytest.raises(Exception) as nested:
+            parent.gather(1, index, inplace=True)
+        assert type(nested.value) is type(direct.value)
+
+    @pytest.mark.parametrize("parent", [False, True])
+    @pytest.mark.parametrize("wrap", ["typed", "typed2", "tensorclass"])
+    def test_gather_inplace_wrapper_of_lazy_source(self, wrap, parent):
+        # Only a lazy stack right under the typed tensordict refuses
+        # gather(inplace=True): over another wrapper of a lazy stack, it
+        # gathers the rows, as in 0.16.
+        class Flat(TypedTensorDict):
+            a: Tensor
+
+        class Flat2(TypedTensorDict):
+            a: Tensor
+
+        @tensorclass
+        class TC:
+            a: Tensor
+
+        lazy = lazy_stack(
+            [TensorDict(a=torch.arange(3.0) + 10 * i, batch_size=[3]) for i in range(4)]
+        )
+        inner = {"typed": Flat, "typed2": Flat, "tensorclass": TC}[wrap]
+        outer = Flat2 if wrap == "typed2" else Flat
+        obj = outer.from_tensordict(inner.from_tensordict(lazy))
+        if parent:
+            obj = TensorDict(x=torch.zeros(4, 3), t=obj, batch_size=[4, 3])
+        index = torch.tensor([[2, 0, 1]] * 4)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert obj.gather(1, index, inplace=True) is obj
+        a = obj["t", "a"] if parent else obj["a"]
+        assert a[1].tolist() == [12.0, 10.0, 11.0]
 
     @pytest.mark.parametrize(
         "op",
@@ -2830,14 +3124,14 @@ class TestBackends:
 
     @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
     def test_rename_key_locked_h5_source(self, tmp_path):
-        # a locked file renames, with a FutureWarning, as the file does
+        # a locked file raises, as the file does (#2349)
         td = _h5_source(tmp_path)
         td.lock_()
         state = _BackendState.from_tensordict(td, check=False)
-        with pytest.warns(FutureWarning, match="renames keys of a locked"):
-            assert state.rename_key_("a", "z") is state
-        assert "z" in td.keys()
-        assert "a" not in td.keys()
+        with pytest.raises(RuntimeError, match="locked"):
+            state.rename_key_("a", "z")
+        assert "a" in td.keys()
+        assert "z" not in td.keys()
         dense = _BackendState.from_tensordict(_dense_source().lock_())
         with pytest.raises(RuntimeError, match="locked"):
             dense.rename_key_("a", "z")

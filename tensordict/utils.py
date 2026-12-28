@@ -4,6 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 from __future__ import annotations
 
+import _thread
 import collections
 import concurrent.futures
 import contextvars
@@ -12,6 +13,7 @@ import html
 import itertools
 import logging
 import math
+import multiprocessing.managers
 import os
 import queue
 import re
@@ -39,21 +41,15 @@ from typing import (
 )
 
 import numpy as np
-import pyvers
 import torch
-from tensordict import _indexing, _utils_key_json
-from tensordict._deprecation import (
-    deprecated_attributes,
-    deprecation_message,
-    warn_deprecated,
-)
+from tensordict import _indexing
 from tensordict._indexing import _getitem_batch_size  # noqa: F401
 from tensordict._nestedkey import NestedKey
-from torch import Tensor
+from torch import _check, Tensor
 from torch._C._functorch import (  # noqa: F401  # @manual=fbcode//caffe2:torch
     is_batchedtensor,
 )
-from torch.compiler import allow_in_graph, assume_constant_result, is_compiling
+from torch.compiler import allow_in_graph, is_compiling, is_dynamo_compiling
 from torch.nn.parameter import (
     Buffer,
     UninitializedBuffer,
@@ -118,9 +114,33 @@ __all__ = [
 ]
 
 
-# Dynamo cannot trace these C++ functions: allow_in_graph lets torch.compile call them
-_add_batch_dim = allow_in_graph(torch._C._functorch._add_batch_dim)
-_remove_batch_dim = allow_in_graph(torch._C._functorch._remove_batch_dim)
+# Before PyTorch 2.16, importing torch._functorch._aot_autograd.runtime_wrappers
+# before Dynamo makes every later torch.compile call raise (#3231). There,
+# tensordict must import Dynamo itself.
+def _can_defer_dynamo() -> bool:
+    # A pre-release of 2.16 counts as older: vendors ship pre-releases that
+    # were built before the fix.
+    return torch.__version__ >= "2.16"
+
+
+# Importing Dynamo takes about as long as importing torch. It also imports
+# Triton, whose native extension can enable the GIL on free-threaded Python.
+_DEFER_DYNAMO = _can_defer_dynamo()
+if _DEFER_DYNAMO and not TYPE_CHECKING:
+    from torch._functorch.vmap import _add_batch_dim, _remove_batch_dim
+
+    _disable_compile = torch._disable_dynamo
+
+    def _assume_constant_result(fn):
+        # The marker set by torch.compiler.assume_constant_result.
+        fn._dynamo_marked_constant = True
+        return fn
+
+else:
+    _add_batch_dim = allow_in_graph(torch._C._functorch._add_batch_dim)
+    _remove_batch_dim = allow_in_graph(torch._C._functorch._remove_batch_dim)
+    _disable_compile = torch.compiler.disable
+    _assume_constant_result = torch.compiler.assume_constant_result
 
 
 if not _has_funcdim:
@@ -251,11 +271,6 @@ def _sub_index(tensor: Tensor, idx: IndexType) -> Tensor:
 
 def _copy(self: list[int]) -> list[int]:
     return list(self)
-
-
-# The deprecated tensordict.utils.prod, which, unlike math.prod, takes no start.
-def _prod(sequence):
-    return math.prod(sequence)
 
 
 def expand_as_right(
@@ -404,25 +419,6 @@ _TORCH_TO_NUMPY_DTYPE_DICT = {
 }
 
 
-def _is_nested_key(key: NestedKey) -> bool:
-    """Returns True if key is a NestedKey."""
-    if isinstance(key, str):
-        return True
-    if key and isinstance(key, (list, tuple)):
-        return all(isinstance(subkey, str) for subkey in key)
-    return False
-
-
-def _is_seq_of_nested_key(seq: Sequence[NestedKey]) -> bool:
-    """Returns True if seq is a Sequence[NestedKey]."""
-    if seq and isinstance(seq, Sequence):
-        return all(_is_nested_key(k) for k in seq)
-    elif isinstance(seq, Sequence):
-        # we allow empty inputs
-        return True
-    return False
-
-
 def _shape(tensor: Tensor, nested_shape=False) -> torch.Size:
     if isinstance(tensor, UninitializedTensorMixin):
         return torch.Size([*getattr(tensor, "batch_size", ()), -1])
@@ -430,7 +426,9 @@ def _shape(tensor: Tensor, nested_shape=False) -> torch.Size:
         return tensor.shape
     if tensor.is_nested:
         if nested_shape:
-            return tensor._nested_tensor_size()
+            sizes = tensor._nested_tensor_size()
+            # without elements, torch gives a float tensor with no dims
+            return sizes if sizes.dim() else sizes.new_zeros(0, 0, dtype=torch.long)
         shape = []
         for i in range(tensor.ndim):
             try:
@@ -758,6 +756,13 @@ def _jagged_cat(tensors: Sequence[Tensor]) -> Tensor | None:
 def _cast_scalar(value, tensor):
     """Return a Python scalar ``value`` as torch writes it into ``tensor``: in its dtype and on its device."""
     if isinstance(value, Number) and isinstance(tensor, Tensor):
+        # is_cuda first: a compiled write to another device then reads no new
+        # global, and gets no new guard
+        if tensor.is_cuda and not is_compiling() and not _indexing._is_jit_tracing():
+            # Cast on the CPU and fill the result on the device: the copy that
+            # torch.tensor makes to a CUDA device waits for the GPU (#3637)
+            value = torch.tensor(value, dtype=tensor.dtype, device="cpu").item()
+            return torch.full((), value, dtype=tensor.dtype, device=tensor.device)
         return torch.tensor(value, dtype=tensor.dtype, device=tensor.device)
     return value
 
@@ -779,9 +784,9 @@ def _set_item(
         else:
             tensor[index] = value
         return tensor
-    from tensordict.tensorclass import NonTensorData, NonTensorStack
-
     if is_non_tensor(tensor):
+        from tensordict.tensorclass import NonTensorData, NonTensorStack
+
         if isinstance(value, NonTensorData) and isinstance(tensor, NonTensorData):
             try:
                 is_same = bool(tensor.data == value.data)
@@ -843,31 +848,43 @@ class timeit:
     """
 
     _REG = {}
+    # An RLock: a signal handler or a finalizer that uses timeit can run in
+    # the thread that holds it
+    _lock = threading.RLock()
 
     def __init__(self, name) -> None:
         self.name = name
 
     def __call__(self, fn):
+        if type(self) is not timeit:
+            # A subclass keeps its single timer: its __init__ may take other
+            # arguments, and its instance may hold state
+            @wraps(fn)
+            def decorated_fn(*args, **kwargs):
+                with self:
+                    return fn(*args, **kwargs)
+
+            return decorated_fn
+
         @wraps(fn)
         def decorated_fn(*args, **kwargs):
-            with self:
-                out = fn(*args, **kwargs)
-                return out
+            # a timer per call, so that recursive and concurrent calls do not
+            # share a start time
+            with timeit(self.name):
+                return fn(*args, **kwargs)
 
         return decorated_fn
 
     def __enter__(self):
-        self.t0 = time.time()
+        self.t0 = time.perf_counter()
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        t = time.time() - self.t0
-        val = self._REG.setdefault(self.name, [0.0, 0.0, 0])
-
-        count = val[2]
-        N = count + 1
-        val[0] = val[0] * (count / N) + t / N
-        val[1] += t
-        val[2] = N
+        elapsed = time.perf_counter() - self.t0
+        with self._lock:
+            val = self._REG.setdefault(self.name, [0.0, 0.0, 0])
+            val[1] += elapsed
+            val[2] += 1
+            val[0] = val[1] / val[2]
 
     @staticmethod
     def print(prefix=None):  # noqa: T202
@@ -877,22 +894,31 @@ class timeit:
             prefix (str, optional): a string put before each line. Defaults
                 to ``None``.
         """
-        keys = list(timeit._REG)
-        keys.sort()
-        for name in keys:
+        with timeit._lock:
+            records = timeit._REG.copy()
+        for name, (mean, total, _) in sorted(records.items()):
             strings = []
             if prefix:
                 strings.append(prefix)
-            strings.append(
-                f"{name} took {timeit._REG[name][0] * 1000:4.4} msec (total = {timeit._REG[name][1]} sec)"
-            )
+            strings.append(f"{name} took {mean * 1000:4.4} msec (total = {total} sec)")
             logger.info(" -- ".join(strings))
 
     @staticmethod
     def erase():
         """Resets the count and the times of every name to zero."""
-        for k in timeit._REG:
-            timeit._REG[k] = [0.0, 0.0, 0]
+        with timeit._lock:
+            for k in timeit._REG:
+                timeit._REG[k] = [0.0, 0.0, 0]
+
+
+def _reset_timeit_lock_after_fork() -> None:
+    # A thread that held the lock at fork() does not exist in the child, which
+    # would otherwise wait for it on its next timeit exit, print or erase.
+    timeit._lock = threading.RLock()
+
+
+if hasattr(os, "register_at_fork"):  # not available on Windows, which cannot fork
+    os.register_at_fork(after_in_child=_reset_timeit_lock_after_fork)
 
 
 def _int_generator(seed):
@@ -1053,14 +1079,38 @@ def _cache_while_locked(fun):
         cache = _self._cache
         if cache is None:
             cache = _self._cache = defaultdict(dict)
+            if _self._registers_cache:
+                _self._register_cache()
         cache = cache[fun.__name__]
         key = _make_cache_key(args, kwargs)
         if key not in cache:
+            # The lists with copies of the entries of a nested file are kept
+            # apart: an in-place method must not change them (#4118)
+            with_copies = cache.get("with_copies")
+            if with_copies is not None and (held := with_copies.get(key)) is not None:
+                out, raise_if_inplace_call, update_plan_code = held
+                frame = sys._getframe().f_back
+                # _update_plan checks the leaves that it pairs
+                if frame is not None and frame.f_code is not update_plan_code:
+                    raise_if_inplace_call(_self, frame)
+                return out
+            # filled by _raise_if_inplace_call if fun lists such copies
+            copies = []
             out = fun(_self, *args, **kwargs)
             if key is not None and not isinstance(out, Tensor):
                 # we don't cache tensors to avoid filling the mem and / or
                 # stacking them from their origin
-                cache[key] = out
+                if (
+                    copies
+                    and isinstance(out, (list, tuple))
+                    # these write back what an in-place method changes
+                    and not _self._reads_return_copies
+                ):
+                    held = copies[0](_self, out)
+                    out = held[0]
+                    cache.setdefault("with_copies", {})[key] = held
+                else:
+                    cache[key] = out
         else:
             out = cache[key]
         return out
@@ -1099,22 +1149,6 @@ def _erase_cache_first(fun):
 
 _NON_STR_KEY_ERR = "TensorDict keys are always strings. Membership checks are only supported for strings or non-empty tuples of strings (for nested TensorDicts)"
 _GENERIC_NESTED_ERR = "Only NestedKeys are supported: a key must be a string or a non-empty, possibly nested tuple of strings. Got key {!r}."
-
-
-def _warn_nested_key_in_flat_keys(key: tuple[str, ...], tensordict) -> None:
-    """Warns that ``key in tensordict.keys()`` finds the nested ``key`` today, and returns False in 0.17."""
-    warnings.warn(
-        deprecation_message(
-            f"Finding the nested key {key} in {type(tensordict).__name__}.keys() "
-            "without include_nested=True",
-            removal="0.17",
-        )
-        + " Starting with TensorDict 0.17, the check returns False, as it does "
-        "for TensorDict. Use keys(include_nested=True) to look up a nested key.",
-        FutureWarning,
-        # point to the code that runs `key in view`
-        stacklevel=3,
-    )
 
 
 class _StringKeys(KeysView):
@@ -1183,51 +1217,11 @@ def _lock_blocked(func):
 
     @wraps(func)
     def new_func(self, *args, **kwargs):
-        if (
-            not kwargs.get("ignore_lock", False)
-            and self.is_locked
-            and not kwargs.get("inplace")
-        ):
+        if self.is_locked and not kwargs.get("inplace"):
             raise RuntimeError(_LOCK_ERROR)
         return func(self, *args, **kwargs)
 
     return new_func
-
-
-class _UpdateIgnoreLockWarned:
-    """The type of :data:`_UPDATE_IGNORE_LOCK_WARNED`."""
-
-    __slots__ = ()
-
-    def __bool__(self) -> bool:
-        return True
-
-    def __repr__(self) -> str:
-        return "_UPDATE_IGNORE_LOCK_WARNED"
-
-
-# A truthy ``ignore_lock`` value. A public ``update`` method that warns about
-# ``ignore_lock=True`` passes it down instead of ``True``, so that the nested
-# ``update`` calls behave the same but do not warn again.
-_UPDATE_IGNORE_LOCK_WARNED = _UpdateIgnoreLockWarned()
-
-
-def _warn_update_ignore_lock(stacklevel: int = 2) -> _UpdateIgnoreLockWarned:
-    """Warns that ``update(ignore_lock=True)`` is deprecated.
-
-    Call it from a public ``update`` method only when ``ignore_lock`` is truthy
-    and is not :data:`_UPDATE_IGNORE_LOCK_WARNED`, and pass the returned value
-    down as ``ignore_lock``. ``stacklevel`` counts as in :func:`warnings.warn`
-    from that ``update`` method: ``2`` points to its caller, ``3`` to the
-    caller of a decorated ``update``.
-    """
-    warn_deprecated(
-        "update(ignore_lock=True)",
-        removal="0.17",
-        replacement="'with td.unlock_(): td.update(...)'",
-        stacklevel=stacklevel + 1,
-    )
-    return _UPDATE_IGNORE_LOCK_WARNED
 
 
 def _strong_ref(obj):
@@ -1368,7 +1362,9 @@ def _split_tensordict(
                     idx_end += chunksize
 
         else:
-            return td.chunk(num_chunks, dim=dim)
+            from tensordict._archive import _td_method
+
+            return _td_method(td, "chunk")(num_chunks, dim=dim)
     else:
         if chunksize == 0:
             if use_generator:
@@ -1458,7 +1454,14 @@ def _parse_to(*args, **kwargs):
         if device is not None and device != other.device:
             raise ValueError("other and device cannot be both passed")
         device = other.device
-        dtypes = {val.dtype for val in other.values(True, True)}
+        # a field of a tensorclass can hide the method, and can hold a callable
+        if callable(getattr(type(other), "values", None)):
+            values = other.values
+        else:
+            from tensordict._archive import _td_method
+
+            values = _td_method(other, "values")
+        dtypes = {val.dtype for val in values(True, True)}
         if len(dtypes) > 1 or len(dtypes) == 0:
             dtype = None
         elif len(dtypes) == 1:
@@ -1481,21 +1484,7 @@ def _positional_non_blocking(args):
     # first is not non_blocking: torch.Tensor.to does not read it as one
     for arg in args[1:]:
         if type(arg) is bool:
-            if not arg:
-                return False
-            if not is_compiling():
-                warnings.warn(
-                    "to() ignores a positional non_blocking=True: it copies as "
-                    "for the default non_blocking=None, which synchronizes "
-                    "after a copy to a device other than CUDA. Starting with "
-                    "TensorDict 0.17, the default will change to honoring it "
-                    "as the keyword non_blocking=True is, without that "
-                    "synchronization. Pass non_blocking=True by keyword to get "
-                    "the new behaviour now, or drop it to keep the current one.",
-                    FutureWarning,
-                    stacklevel=_user_stacklevel(),
-                )
-            return None
+            return arg
     return None
 
 
@@ -2029,7 +2018,7 @@ def assert_close(
         ...
 
     """
-    from tensordict.base import _is_tensor_collection
+    from tensordict.base import _is_packed, _is_tensor_collection
 
     if not _is_tensor_collection(type(actual)) or not _is_tensor_collection(
         type(expected)
@@ -2037,6 +2026,12 @@ def assert_close(
         raise TypeError(
             f"assert_allclose inputs must be of TensorDict type, got {type(actual)} and {type(expected)}"
         )
+    if _is_packed(type(actual)) or _is_packed(type(expected)):
+        if type(actual) is not type(expected) or actual._segments != expected._segments:
+            raise AssertionError(
+                f"key {prefix} does not match: only one is a Packed entry, or their "
+                "elements have different numbers of rows."
+            )
 
     from tensordict._lazy import LazyStackedTensorDict
 
@@ -2914,6 +2909,16 @@ def _html_repr(obj) -> str | None:
     return f"<pre>{html.escape(repr(obj))}</pre>"
 
 
+def _key_mismatch_error(
+    i: int, keys: set[str] | KeysView[str], keys_0: set[str] | KeysView[str]
+) -> KeyError:
+    return KeyError(
+        f"tensordict {i} has keys {sorted(keys, key=str)} but tensordict 0 "
+        f"has keys {sorted(keys_0, key=str)}; all tensordicts must have "
+        f"the same keys"
+    )
+
+
 def _check_keys(
     list_of_tensordicts: Sequence[TensorDictBase],
     strict: bool = False,
@@ -2952,11 +2957,7 @@ def _check_keys(
             else:
                 k = set(k)
             if k != keys_set:
-                raise KeyError(
-                    f"tensordict {i} has keys {sorted(k, key=str)} but tensordict 0 "
-                    f"has keys {sorted(keys_set, key=str)}; all tensordicts must have "
-                    f"the same keys"
-                )
+                raise _key_mismatch_error(i, k, keys_set)
     if strict:
         if is_comp:
             return [key for key in keys]  # noqa: C416
@@ -2969,11 +2970,20 @@ def _set_max_batch_size(
     source: T, batch_dims: int | None = None, keep_compliant_size: bool = False
 ):
     """Updates a tensordict with its maximum batch size."""
-    from tensordict.base import _is_tensor_collection
+    from tensordict.base import _is_packed, _is_tensor_collection, _td_method
 
+    if _is_packed(type(source)):
+        # the batch size of a Packed entry is the shape of its counts
+        return source
+
+    # a field of a tensorclass can hide the method, and can hold a callable
+    if callable(getattr(type(source), "values", None)):
+        values = source.values
+    else:
+        values = _td_method(source, "values")
     tensor_data = [
         val
-        for val in source.values()
+        for val in values()
         if not _is_unbatched(val) and not (_pass_through(val) and not val.batch_size)
     ]
 
@@ -3028,7 +3038,11 @@ def _get_shape_from_args(*args, kwarg_name="size", **kwargs):
     if not args and not kwargs:
         return ()
     if args:
-        if len(args) > 1 or isinstance(args[0], Number):
+        # perf: rule out a tuple first, as isinstance() with an abstract class
+        # looks in a cache that all threads share
+        if len(args) > 1 or (
+            not isinstance(args[0], tuple) and isinstance(args[0], (int, Number))
+        ):
             size = args
         else:
             size = args[0]
@@ -3056,6 +3070,35 @@ def _expands_to(batch_size: torch.Size, shape: Sequence[int]) -> bool:
         old == 1 or new == old
         for old, new in zip(batch_size, shape[len(shape) - ndim :])
     )
+
+
+def _has_minus_one(sizes: Sequence[int]) -> bool:
+    """Whether a size is ``-1``: a ragged dim of a lazy stack, or a size to infer.
+
+    Under Dynamo, ``-1 in sizes`` raises for a data-dependent size, such as one
+    from ``Tensor.item()``, and torch 2.11 misses a symbolic ``-1``. A
+    data-dependent size counts as not ``-1`` here, and the compiled function
+    raises if it is ``-1`` when it runs.
+
+    Where ``sizes`` may hold a tensor, test ``is_dynamo_compiling()`` before the
+    call: after a graph break, Dynamo can trace this function on its own.
+    """
+    if not is_dynamo_compiling():
+        return -1 in sizes
+    # Imported here because the module imports SymPy, which takes long.
+    from torch.fx.experimental.symbolic_shapes import guard_or_false, guard_or_true
+
+    for size in sizes:
+        if not isinstance(size, int):
+            # a NumPy integer or a tensor, which guard_or_false() does not take
+            return -1 in sizes
+        if guard_or_false(size == -1):
+            return True
+        if guard_or_true(size == -1):
+            # undecided while tracing. Not torch._check: a function that names
+            # torch is compiled on its own after a graph break.
+            _check(size != -1)
+    return False
 
 
 def _resolve_expand_shape(shape: Sequence[int], batch_size: torch.Size) -> torch.Size:
@@ -3257,12 +3300,24 @@ class TensorDictFuture:
     def __init__(self, futures, resulting_td):
         self.futures = futures
         self.resulting_td = resulting_td
+        self._result_lock = threading.Lock()
+        self._result = concurrent.futures.Future()
 
     def result(self):
         """Waits for the writes to finish and returns the tensordict.
 
-        If a write failed, raises the first error of the writes.
+        All callers receive the same result or the same error, including
+        errors while finalizing the save.
         """
+        with self._result_lock:
+            if not self._result.done():
+                try:
+                    self._result.set_result(self._finish())
+                except Exception as error:
+                    self._result.set_exception(error)
+        return self._result.result()
+
+    def _finish(self):
         concurrent.futures.wait(self.futures)
         for future in self.futures:
             future.result()
@@ -3270,6 +3325,13 @@ class TensorDictFuture:
         if on_result is not None:
             on_result()
         return self.resulting_td
+
+
+class _SerializationExecutor(concurrent.futures.ThreadPoolExecutor):
+    def submit(self, fn, /, *args, **kwargs):
+        # submit starts workers lazily. Inheriting the caller's context would
+        # keep the first save and its tensors alive for the life of the pool.
+        return contextvars.Context().run(super().submit, fn, *args, **kwargs)
 
 
 _SHARED_EXECUTORS: dict[int, concurrent.futures.ThreadPoolExecutor] = {}
@@ -3287,8 +3349,8 @@ def _get_shared_executor(num_threads: int) -> concurrent.futures.ThreadPoolExecu
     with _SHARED_EXECUTORS_LOCK:
         executor = _SHARED_EXECUTORS.get(num_threads)
         if executor is None:
-            executor = _SHARED_EXECUTORS[num_threads] = (
-                concurrent.futures.ThreadPoolExecutor(max_workers=num_threads)
+            executor = _SHARED_EXECUTORS[num_threads] = _SerializationExecutor(
+                max_workers=num_threads
             )
         return executor
 
@@ -3304,6 +3366,33 @@ def _reset_shared_executors_after_fork() -> None:
 
 if hasattr(os, "register_at_fork"):  # not available on Windows, which cannot fork
     os.register_at_fork(after_in_child=_reset_shared_executors_after_fork)
+
+
+# A thread of the manager process runs this. Python stops a manager in an exit handler,
+# which a killed program never runs: its manager would wait forever and, if forked, keep
+# the program's memory. A manager that holds a dict or a list stays, since another
+# process may still read it. This is a string because a spawned manager would import
+# torch to find a function of this module.
+_END_WITH_PARENT = """
+import multiprocessing
+import time
+
+multiprocessing.parent_process().join()
+process = multiprocessing.current_process()
+while (
+    not hasattr(process, "_manager_server")  # it doesn't serve yet
+    or process._manager_server.number_of_objects(None)
+):
+    time.sleep(1)
+process._manager_server.stop_event.set()
+"""
+
+
+def _start_manager() -> multiprocessing.managers.SyncManager:
+    # multiprocessing.Manager(), but one that holds nothing ends with its parent
+    manager = multiprocessing.managers.SyncManager(ctx=multiprocessing.get_context())
+    manager.start(_thread.start_new_thread, (exec, (_END_WITH_PARENT, {})))
+    return manager
 
 
 def _is_json_serializable(item):
@@ -3903,25 +3992,6 @@ def _pass_through_cls(cls: type):
     return out
 
 
-class _KeyDependentDefaultDict(collections.defaultdict):
-    """A key-dependent default dict.
-
-    Examples:
-        >>> my_dict = _KeyDependentDefaultDict(lambda key: "foo_" + key)
-        >>> print(my_dict["bar"])
-        foo_bar
-    """
-
-    def __init__(self, fun):
-        self.fun = fun
-        super().__init__()
-
-    def __missing__(self, key):
-        value = self.fun(key)
-        self[key] = value
-        return value
-
-
 def _is_namedtuple(obj):
     """Check if obj is a namedtuple."""
     return isinstance(obj, tuple) and hasattr(obj, "_fields")
@@ -4188,13 +4258,6 @@ def unravel_key(key):
     return result[0] if len(result) == 1 else tuple(result)
 
 
-def _unravel_keys(*keys):
-    """Unravels a sequence of keys."""
-    if len(keys) == 1:
-        return unravel_key(keys[0])
-    return tuple(unravel_key(key) for key in keys)
-
-
 def unravel_key_list(keys):
     """Unravels every key of a list, as :func:`~tensordict.unravel_key` does.
 
@@ -4265,13 +4328,6 @@ def _prefix_last_key(key, prefix):
     return key[:-1] + (_prefix_last_key(key[-1], prefix),)
 
 
-_NESTED_TENSOR_ERR = (
-    "The PyTorch version isn't compatible with "
-    "nested tensors. Please upgrade to a more recent "
-    "version."
-)
-
-
 def _lock_warn():
     warnings.warn(
         "Using lock_() inside a compiled graph: the parent/child unlock "
@@ -4283,7 +4339,7 @@ def _lock_warn():
     )
 
 
-_lock_warn = assume_constant_result(_lock_warn)
+_lock_warn = _assume_constant_result(_lock_warn)
 
 
 _zip_strict = functools.partial(zip, strict=True)
@@ -4658,6 +4714,33 @@ def _is_list_tensor_compatible(t) -> Tuple[bool, tuple | None, type | None]:
 
 # The per-thread mode of a thread that set none, which reads the process-wide one
 _UNSET_MODE = object()
+# What the setters of tensordict.nn's modes keep in _block while eager code holds
+# them open: a default block's cell, the list that it adds to the stack of
+# _ModeThreadMode; or one of these.
+# A default block entered inside this thread's own mode (a thread_local=True
+# block): it writes that mode only, as in 0.18
+_IN_THREAD = object()
+# set_composite_lp_aggregate.set()
+_PROCESS_WIDE = object()
+# The first item of (_KEEPS_MODE, mode of 0.18 at entry, whether prev was that
+# mode), for a set_skip_existing(None) default block entered outside this
+# thread's own mode: it writes no mode, and its exit restores prev today, and in
+# 0.18 the thread's own mode as it was at entry
+_KEEPS_MODE = object()
+
+
+class _NotCounted(tuple):
+    # In place of _ModeManager._open_default after give_up(): always empty, and
+    # append() only calls id() on its argument. Not a deque(maxlen=0), which is
+    # not empty for a moment while a thread appends to it, without the GIL.
+    __slots__ = ()
+    append = staticmethod(id)
+
+
+# A thread with this many default blocks of one mode open stops tracking them, and
+# so does a new thread when all threads together left this many open: code that
+# enters blocks and never leaves them must not fill the memory
+_MAX_OPEN_BLOCKS = 1000
 
 
 class _ThreadMode(threading.local):
@@ -4665,6 +4748,91 @@ class _ThreadMode(threading.local):
     # reads never miss the attribute (a miss costs an AttributeError)
     def __init__(self):
         self.mode = _UNSET_MODE
+
+
+class _ModeThreadMode(_ThreadMode):
+    # The per-thread state of a _ModeManager
+    def __init__(self):
+        super().__init__()
+        # The cells of this thread's open blocks with thread_local unspecified,
+        # newest last: lists, compared by identity, whose first item is the
+        # mode that the thread reads in TensorDict 0.18
+        self.stack = []
+        # Whether this thread was warned about this manager
+        self.warned = False
+        for manager in _MODE_MANAGERS:
+            if len(manager._open_default) >= _MAX_OPEN_BLOCKS:
+                # Left open by many threads, also ended ones
+                manager.give_up()
+
+
+# The _ContextManager instances, whose locks a forked child replaces
+_CONTEXT_MANAGERS: weakref.WeakSet[_ContextManager] = weakref.WeakSet()
+
+
+# The managers of the tensordict.nn modes, which tensordict's thread pools
+# pass on to their workers
+_MODE_MANAGERS: list[_ModeManager] = []
+
+# The warning of a read whose value will differ starting with TensorDict 0.18.
+# The text names no thread, so that Python shows it once per call site.
+_THREAD_LOCAL_WARNING = (
+    "This thread read the {what} that another thread set, and that differs from "
+    "the one this thread will read with the same code in TensorDict 0.18. A "
+    "{setter} block with thread_local unspecified applies to the whole process "
+    "today. Starting with TensorDict 0.18, the default will change to "
+    "thread_local=True, and such a block will apply to its own thread only. "
+    "Pass thread_local=False to keep today's behavior, or thread_local=True to "
+    "get the new one now."
+)
+
+
+def _pass_modes_to_pool(fn: Callable) -> Callable:
+    # A pool task reads the modes of the thread that submitted it, as it will
+    # in TensorDict 0.18: the worker gets a copy of the caller's stacks.
+    # Cheap when no block is open: the function is returned as is. Workers
+    # start each task with empty stacks, so only the modes with blocks open
+    # in the caller need one.
+    if is_dynamo_compiling():
+        return fn
+    for manager in _MODE_MANAGERS:
+        if manager._open_default:
+            break
+    else:
+        return fn
+    stacks = [
+        (manager._local, [cell[0] for cell in manager._local.stack])
+        for manager in _MODE_MANAGERS
+        if manager._local.stack
+    ]
+    if not stacks:
+        return fn
+    if len(stacks) == 1:
+        # The usual case: one mode with blocks open in the caller
+        ((local, modes),) = stacks
+
+        def run(*args: Any, **kwargs: Any) -> Any:
+            saved = local.stack
+            local.stack = [[mode] for mode in modes]
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                local.stack = saved
+
+        return run
+
+    def run(*args: Any, **kwargs: Any) -> Any:
+        saved = []
+        for local, modes in stacks:
+            saved.append(local.stack)
+            local.stack = [[mode] for mode in modes]
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            for (local, _), stack in zip(stacks, saved):
+                local.stack = stack
+
+    return run
 
 
 class _ContextManager:
@@ -4675,6 +4843,11 @@ class _ContextManager:
         self._local = _ThreadMode()
         # Until a thread sets its own mode, reads skip the slower per-thread slot
         self._has_thread_modes = False
+        # set_thread_mode turns the slot on for good, _OwnModeBlock while open
+        self._thread_modes_set = False
+        self._own_blocks = 0
+        self._lock = threading.Lock()
+        _CONTEXT_MANAGERS.add(self)
 
     def get_mode(self) -> Any | None:
         if self._has_thread_modes:
@@ -4694,8 +4867,331 @@ class _ContextManager:
         return self._local.mode
 
     def set_thread_mode(self, type: Any) -> None:
+        if not is_dynamo_compiling() and not self._thread_modes_set:
+            # Under the lock, so that an _OwnModeBlock exit cannot clear the
+            # slot between the two writes and the read of this thread's mode
+            with self._lock:
+                self._thread_modes_set = True
+                self._has_thread_modes = True
+        self._thread_modes_set = True
         self._has_thread_modes = True
         self._local.mode = type
+
+
+class _ModeManager(_ContextManager):
+    # A mode of tensordict.nn whose blocks take thread_local.
+    #
+    # Blocks with thread_local unspecified ("default blocks") apply to the
+    # whole process, and will apply to their own thread in TensorDict 0.18.
+    # To warn about reads that 0.18 will change, the manager also keeps, in
+    # eager code, the mode of 0.18: _base_mode, the process-wide mode that all
+    # writes but default blocks give, and each thread's stack of its own
+    # default blocks' modes. A thread reads in 0.18 the top of its stack, else
+    # _base_mode. A write that is not a default block's goes, as set_mode will
+    # do in 0.18, to the top of the writing thread's stack if it has one, else
+    # to _base_mode. _open_default holds one None per open default block of
+    # any thread: its append and del are atomic, with or without the GIL, so no
+    # lock is needed. After an event that this record cannot follow, give_up()
+    # stops the warnings and the counting.
+    def __init__(self, default=None, *, what: str, setter: str, normalize=None):
+        super().__init__(default)
+        self._local = _ModeThreadMode()
+        self._base_mode: Any | None = default
+        # Maps a mode to the value that its reader returns, for modes whose
+        # reader gives two modes the same value (None and False)
+        self._normalize = normalize
+        self._gave_up = False
+        self._open_default: Any = []  # _NotCounted() after give_up()
+        self._warning_what = _THREAD_LOCAL_WARNING.format(what=what, setter=setter)
+        _MODE_MANAGERS.append(self)
+
+    def get_mode(self) -> Any | None:
+        if self._has_thread_modes:
+            mode = self._local.mode
+            if mode is not _UNSET_MODE:
+                return mode
+        # is_dynamo_compiling() first, so that compiled code reads no more
+        # than before
+        if not is_dynamo_compiling() and self._open_default:
+            mode = self._mode
+            local = self._local
+            stack = local.stack
+            if mode is (stack[-1][0] if stack else self._base_mode) or local.warned:
+                # The mode of 0.18, or this thread got the warning already
+                return mode
+            return self._get_mode_watched()
+        return self._mode
+
+    def set_mode(self, type: Any | None) -> None:
+        # In a thread that set its own mode, a change stays in that thread
+        if self._has_thread_modes:
+            local = self._local
+            if local.mode is not _UNSET_MODE:
+                local.mode = type
+                return
+        self._mode = type
+        if not is_dynamo_compiling():
+            # The mode of 0.18, which set_mode will write in the same place:
+            # the top of this thread's stack, which only exists while a
+            # default block of this mode is open somewhere
+            if self._open_default:
+                stack = self._local.stack
+                if stack:
+                    stack[-1][0] = type
+                    return
+            self._base_mode = type
+
+    def set_thread_mode(self, type: Any) -> None:
+        # _ContextManager.set_thread_mode, with no call more, and one check
+        if not is_dynamo_compiling():
+            if not self._thread_modes_set:
+                # Under the lock, so that an _OwnModeBlock exit cannot clear
+                # the slot between the two writes and the read of this thread's
+                # mode
+                with self._lock:
+                    self._thread_modes_set = True
+                    self._has_thread_modes = True
+            if type is _UNSET_MODE and self._open_default:
+                local = self._local
+                if local.mode is _UNSET_MODE and local.stack:
+                    # The slot is already unset: this exit doesn't end an open
+                    # thread_local=True block of this thread (an extra exit, or
+                    # one that another thread entered, as a generator can), and
+                    # in 0.18 it would end this thread's default block
+                    self.give_up()
+        self._thread_modes_set = True
+        self._has_thread_modes = True
+        self._local.mode = type
+
+    def _get_mode_watched(self) -> Any | None:
+        # Reads both modes again, as a thread that writes them does so one after
+        # the other, and _gave_up after them
+        mode = self._mode
+        local = self._local
+        stack = local.stack
+        expected = stack[-1][0] if stack else self._base_mode
+        if mode is not expected and mode != expected:
+            normalize = self._normalize
+            if normalize is not None and normalize(mode) == normalize(expected):
+                # The reader returns the same value now and in 0.18
+                return mode
+            if self._gave_up:
+                # Compiled code only sets the flag
+                self.give_up()
+                return mode
+            if (
+                threading.active_count() == 1
+                and threading.get_ident() == threading.main_thread().ident
+            ):
+                # The program runs no other thread, which the warning blames.
+                # Compiled code, whose writes the record leaves out, or a
+                # thread that has ended left this mode set.
+                return mode
+            local.warned = True
+            warnings.warn(self._warning_what, FutureWarning, stacklevel=4)
+        return mode
+
+    def give_up(self) -> None:
+        """Stops the warnings of this mode, in every thread and for good.
+
+        For events whose effect on the mode of 0.18 the record does not follow.
+        Call it before the write that the record misses, so that no reader sees
+        the write and warns. The blocks are no longer counted, so that reads
+        take their short path, and each thread drops its cells when it next
+        enters a nested block: a program whose threads share or hand over blocks
+        collects none.
+        """
+        self._gave_up = True
+        self._open_default = _NotCounted()
+
+    def exit_keeps_mode(self, prev: Any, token: tuple) -> None:
+        """Exits a set_skip_existing(None) default block (see _KEEPS_MODE)."""
+        _, before, agreed = token
+        local = self._local
+        if self._has_thread_modes and local.mode is not _UNSET_MODE:
+            # A thread_local block entered since is open, whose mode 0.18
+            # overwrites here
+            self.give_up()
+            local.mode = prev
+            return
+        stack = local.stack
+        if before is _UNSET_MODE:
+            if stack:
+                # 0.18 unsets the thread's own mode, which holds the blocks
+                # entered since
+                self.give_up()
+        elif stack:
+            stack[-1][0] = before
+        else:
+            # 0.18 keeps this mode as the thread's own from now on
+            self.give_up()
+        # Today the exit restores prev, and 0.18 leaves the thread's mode as it
+        # was: when the two agreed at entry and differ now (the block's function
+        # wrote the mode), _mode and the record part in this thread
+        expected = stack[-1][0] if stack else self._base_mode
+        if agreed and prev is not expected and prev != expected:
+            # Compared as _get_mode_watched compares
+            normalize = self._normalize
+            if normalize is None or normalize(prev) != normalize(expected):
+                self.give_up()
+        self._mode = prev
+
+    def exit_compiled(self, setter: Any, prev: Any) -> None:
+        """Exits, in compiled code, a block without ``thread_local=True``.
+
+        Compiled code that read the thread's stack or the count would compile
+        again for each number of open blocks, up to the recompile limit.
+        """
+        if setter._entered_compiled:
+            setter._entered_compiled = False
+        else:
+            # Eager code entered the block, whose cell or write stays in the
+            # record: give_up() before the write, without its reads
+            setter._block = None
+            self._gave_up = True
+        self.set_mode(prev)
+
+    def exit_in_thread(self, prev: Any) -> None:
+        """Exits a default block that has no cell on this thread's stack.
+
+        It was entered inside a thread_local=True block; or this exit is not the
+        first since the object's last entry, in any thread. In 0.18 the exit
+        restores this thread's own mode only. If the thread has none now, the
+        exit writes the process-wide mode, as before, and leaves the mode of 0.18
+        to the other threads. In 0.18 this thread would keep prev as its own from
+        now on.
+        """
+        local = self._local
+        if self._has_thread_modes and local.mode is not _UNSET_MODE:
+            local.mode = prev
+        else:
+            self.give_up()
+            self._mode = prev
+
+    def close_out_of_order(self, stack: list, cell: list) -> None:
+        """Ends a default block that is not the newest on this thread's stack."""
+        if self._gave_up:
+            # Compiled code only sets the flag
+            self.give_up()
+            return
+        for i in range(len(stack) - 1, -1, -1):
+            if stack[i] is cell:
+                # The blocks that it left open end with it, as the thread's mode
+                # goes back to the one from before it in 0.18. Each of them
+                # still restores, at its own exit, the mode of 0.18 from before
+                # it: the cell below it, unchanged since its entry, as writes go
+                # to the top. Its cell keeps that mode, and the stack it was on.
+                for k in range(i + 1, len(stack)):
+                    stack[k] += [stack[k - 1][0], stack]
+                closed = len(stack) - i
+                del stack[i:]
+                count = self._open_default
+                for _ in range(closed):
+                    if count:
+                        del count[-1]
+                return
+        if stack and len(cell) > 1 and cell[2] is stack:
+            # An earlier exit ended this block already. Its exit still
+            # restores its prev of 0.18, as a thread_local=True exit does: the
+            # open block below gets it.
+            stack[-1][0] = cell[1]
+        else:
+            # A block that another thread entered, or one whose exit comes after
+            # its thread's first open block ended: in 0.18, the thread keeps
+            # prev as its own mode from now on
+            self.give_up()
+
+    def enter_block(self, mode: Any) -> tuple[Any, Any]:
+        """Enters a block with thread_local=False.
+
+        Returns what :meth:`exit_block` needs: the previous mode and a token.
+        """
+        local = self._local
+        if self._has_thread_modes and local.mode is not _UNSET_MODE:
+            # Inside a thread_local block, the block stays in the thread
+            prev = local.mode
+            local.mode = mode
+            return prev, None
+        prev = self._mode
+        # The mode of 0.18, written where set_mode writes it
+        stack = local.stack
+        if stack:
+            cell = stack[-1]
+            token = (cell[0],)
+            cell[0] = mode
+        else:
+            token = (self._base_mode,)
+            self._base_mode = mode
+        self._mode = mode
+        return prev, token
+
+    def exit_block(self, prev: Any, token: Any) -> None:
+        """Exits a block that :meth:`enter_block` entered."""
+        if token is None:
+            self.set_mode(prev)
+            return
+        local = self._local
+        if self._has_thread_modes and local.mode is not _UNSET_MODE:
+            # Inside a later thread_local block, the exit writes that block's
+            # mode only, now and in 0.18 (as set_mode): the record is left
+            local.mode = prev
+            return
+        stack = local.stack
+        if stack:
+            stack[-1][0] = token[0]
+        else:
+            self._base_mode = token[0]
+        self._mode = prev
+
+
+def _reset_context_manager_locks_after_fork() -> None:
+    # A thread that held one of these locks at fork() does not exist in the
+    # child, which would otherwise wait for it at its next internal block.
+    for manager in list(_CONTEXT_MANAGERS):
+        manager._lock = threading.Lock()
+        if isinstance(manager, _ModeManager):
+            if manager._gave_up:
+                manager.give_up()
+            else:
+                # Only the forking thread's default blocks are open in the child
+                manager._open_default = [None] * len(manager._local.stack)
+
+
+if hasattr(os, "register_at_fork"):  # not available on Windows, which cannot fork
+    os.register_at_fork(after_in_child=_reset_context_manager_locks_after_fork)
+
+
+class _OwnModeBlock:
+    # A block that tensordict enters by itself, inside a call: the mode changes
+    # for the calling thread only, so that blocks that other threads enter are
+    # left alone (#3622). Compiled code sets the process-wide mode, as before.
+    def __init__(self, manager: _ContextManager, mode: Any) -> None:
+        self.manager = manager
+        self.mode = mode
+
+    def __enter__(self) -> None:
+        manager = self.manager
+        if is_dynamo_compiling():
+            self.prev = manager.get_mode()
+            manager.set_mode(self.mode)
+            return
+        with manager._lock:
+            manager._own_blocks += 1
+            manager._has_thread_modes = True
+        self.prev = manager._local.mode
+        manager._local.mode = self.mode
+
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
+        manager = self.manager
+        if is_dynamo_compiling():
+            manager.set_mode(self.prev)
+            return
+        manager._local.mode = self.prev
+        with manager._lock:
+            manager._own_blocks -= 1
+            if not manager._own_blocks and not manager._thread_modes_set:
+                # Reads skip the slot again, unless set_thread_mode ran
+                manager._has_thread_modes = False
 
 
 def _maybe_correct_neg_dim(
@@ -4711,10 +5207,10 @@ def _maybe_correct_neg_dim(
     if new_dim < 0 or new_dim >= ndim:
         if shape is not None:
             raise IndexError(
-                f"Incompatible dim {new_dim} for tensordict with shape {shape}."
+                f"Incompatible dim {dim} for tensordict with shape {shape}."
             )
         raise IndexError(
-            f"Incompatible dim {new_dim} for tensordict with batch dims {ndim}."
+            f"Incompatible dim {dim} for tensordict with batch dims {ndim}."
         )
     return new_dim
 
@@ -4724,8 +5220,8 @@ def _check_unflatten_size(
 ) -> None:
     """Raises as torch.unflatten does when the sizes don't multiply up to the dim size."""
     if (
-        -1 not in unflattened_size
-        and -1 not in batch_size
+        not _has_minus_one(unflattened_size)
+        and not _has_minus_one(batch_size)
         and math.prod(unflattened_size) != batch_size[dim]
     ):
         raise RuntimeError(
@@ -4773,62 +5269,24 @@ def _warn_unbatched_saved_as_plain() -> None:
     )
 
 
-def _warn_dim_past_batch_dims(op: str) -> None:
-    """Warns that ``op`` got a dim outside the batch dims, which raises from 0.17 (#2148)."""
-    warnings.warn(
-        f"{op} got a dim outside the batch dims, and uses it on the dims of "
-        "the leaves instead. Starting with TensorDict 0.17, the default will "
-        "change to raising an IndexError, as torch does for a tensor of the "
-        "batch size.",
-        FutureWarning,
-        stacklevel=_user_stacklevel(),
+def _dim_out_of_range(dim: int, ndim: int) -> IndexError:
+    """The error that torch raises for a ``dim`` outside ``[-ndim, ndim - 1]`` (#2148)."""
+    return IndexError(
+        f"Dimension out of range (expected to be in range of [{-ndim}, "
+        f"{ndim - 1}], but got {dim})"
     )
 
 
-def _warn_batch_dims_ignored(op: str, result, batch_dims, batch_size) -> None:
-    """Warns that ``op`` ignored ``batch_dims`` without ``auto_batch_size``, where turning it on, as from 0.17, changes ``result`` (#2979)."""
-    from tensordict.base import _is_tensor_collection
-
-    if batch_size is None:
-        # with a batch_size, auto_batch_size raises: the result changes
-        try:
-            expected = result.copy().auto_batch_size_(batch_dims=batch_dims)
-        except Exception:
-            expected = None
-        if expected is not None and (
-            expected.batch_size == result.batch_size
-            and all(
-                expected.get(key).batch_size == value.batch_size
-                for key, value in result.items(include_nested=True)
-                if _is_tensor_collection(type(value))
-            )
-        ):
-            return
-    # with a batch_size, auto_batch_size=True raises: advise it only without
-    advice = (
-        "Drop batch_dims to keep today's result."
-        if batch_size is not None
-        else "Pass auto_batch_size=True to get that result now, or drop batch_dims."
-    )
+def _warn_unwritten_copy() -> None:
+    """Warns that an in-place op broadcast a lazy stack or a file to a larger batch size and changed only a copy of it, which raises from 0.18 (#4178)."""
     warnings.warn(
-        f"{op} ignores batch_dims={batch_dims} without auto_batch_size=True. "
-        "Starting with TensorDict 0.17, the default will change to turning "
-        f"auto_batch_size on when batch_dims is given, as from_dict does. {advice}",
-        FutureWarning,
-        stacklevel=_user_stacklevel(),
-    )
-
-
-def _warn_lazy_shape_args(op: str, what: str) -> None:
-    """Warns that a lazy stack accepted arguments of ``op`` that ``TensorDict`` rejects, which raises from 0.17.
-
-    ``what`` describes the arguments in a fixed text, without their values.
-    """
-    warnings.warn(
-        f"LazyStackedTensorDict.{op} got {what}, which TensorDict.{op} "
-        "rejects, and returns the result of its members. Starting with "
-        "TensorDict 0.17, the default will change to raising a ValueError, "
-        f"as TensorDict.{op} does.",
+        "An in-place operation got an operand with a larger batch size than the "
+        "lazy stack or the file that it changes: the lazy stack or file keeps its "
+        "values, and only the result, a copy, has the new ones. Starting with "
+        "TensorDict 0.18, the default will change to raising a RuntimeError. For "
+        "the larger result, use the operation that isn't in-place, such as "
+        "stack + x for stack.add_(x). To change the stack, pass an operand with "
+        "its batch size.",
         FutureWarning,
         stacklevel=_user_stacklevel(),
     )
@@ -4906,9 +5364,6 @@ def _create_segments_from_list(
         )
 
     return splits
-
-
-from tensordict._utils_key_json import _json_dumps  # noqa: F401
 
 
 class LinkedList(list):
@@ -5052,45 +5507,4 @@ torch.utils._pytree.register_pytree_node(
     torch.utils._pytree._list_unflatten,
     serialized_type_name="tensordict.utils.LinkedList",
     flatten_with_keys_fn=torch.utils._pytree._list_flatten_with_keys,
-)
-
-
-__getattr__ = deprecated_attributes(
-    __name__,
-    {
-        "BufferLegacy": (_BufferLegacy, None),
-        "KeyDependentDefaultDict": (_KeyDependentDefaultDict, None),
-        "NESTED_TENSOR_ERR": (_NESTED_TENSOR_ERR, None),
-        "NUMPY_TO_TORCH_DTYPE_DICT": (_NUMPY_TO_TORCH_DTYPE_DICT, None),
-        "TORCH_TO_NUMPY_DTYPE_DICT": (_TORCH_TO_NUMPY_DTYPE_DICT, None),
-        "cache": (_cache_while_locked, None),
-        "convert_ellipsis_to_idx": (_indexing.convert_ellipsis_to_idx, None),
-        "erase_cache": (_erase_cache_first, None),
-        "get_json_backend": (_utils_key_json.get_json_backend, None),
-        # tensordict depends on pyvers only for this alias and for the
-        # implement_for aliases of tensordict and tensordict.tensordict: drop
-        # pyvers from pyproject.toml with them.
-        "implement_for": (pyvers.implement_for, "pyvers.implement_for"),
-        "infer_size_impl": (_infer_size_impl, None),
-        "int_generator": (_int_generator, None),
-        "is_nested_key": (
-            _is_nested_key,
-            "isinstance(key, tensordict.NestedKey) (which rejects lists and "
-            "accepts nested tuples)",
-        ),
-        "is_namedtuple": (_is_namedtuple, None),
-        "is_namedtuple_class": (_is_namedtuple_class, None),
-        "is_seq_of_nested_key": (
-            _is_seq_of_nested_key,
-            "isinstance(key, tensordict.NestedKey) on each key (which rejects "
-            "lists and accepts nested tuples)",
-        ),
-        "json_dumps": (_utils_key_json.json_dumps, "json.dumps or orjson.dumps"),
-        "lock_blocked": (_lock_blocked, None),
-        "prod": (_prod, "math.prod"),
-        "set_json_backend": (_utils_key_json.set_json_backend, None),
-        "strtobool": (_strtobool, None),
-        "unravel_keys": (_unravel_keys, "unravel_key or unravel_key_list"),
-    },
-    removal="0.17",
 )

@@ -3,13 +3,11 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 import contextlib
-import warnings
 
 import numpy as np
 import torch
 from tensordict.utils import (
     _parse_to,
-    _user_stacklevel,
     is_tensorclass,
     KEY_SEPARATOR,
 )
@@ -23,21 +21,6 @@ def _changed_in_place(self, out):
     # With inplace=True, the op changes the tensordict it was called on and
     # returns it: the reversal must undo the op on ``out`` itself.
     return (self._tensordict if is_tensorclass(self) else self) is out
-
-
-def _warn_kept_in_place(op, result):
-    """Warns that a with-block around ``op(..., inplace=True)`` keeps ``result``, until 0.17 (gh-2700)."""
-    if is_compiling():
-        return
-    warnings.warn(
-        f"A with-block around {op}(..., inplace=True) leaves the tensordict "
-        f"with {result} after the block. Starting with TensorDict 0.17, the "
-        "default will change to restoring it on exit, as without "
-        f"inplace=True. To keep {result}, call {op}(..., inplace=True) "
-        "outside a with-block.",
-        FutureWarning,
-        stacklevel=_user_stacklevel(),
-    )
 
 
 def _reverse_lock(self, args, kwargs, out):
@@ -71,18 +54,39 @@ def _reverse_flatten_keys(self, args, kwargs, out):
     sep = args[0] if args else KEY_SEPARATOR
     if _changed_in_place(self, out):
         separator = kwargs.get("separator", sep)
-        # flatten_keys(inplace=True) records whether unflatten_keys undoes it
-        exact, out._inplace_flatten_keys_exact = out._inplace_flatten_keys_exact, None
-        if separator != sep:
-            # the reversal below reads a positional separator only, and
-            # leaves these keys flat
-            if any(separator in key for key in out.keys()):
-                _warn_kept_in_place("flatten_keys", "its keys flat")
-            return out
-        if exact:
-            return out.unflatten_keys(sep, inplace=True)
-        # A key held the separator before the block, so unflatten_keys
-        # cannot tell it from a flattened nested key: keep main's result.
+        # flatten_keys(inplace=True) records the keys that it flattened
+        record, out._inplace_flatten_keys = out._inplace_flatten_keys, None
+        if record is not None:
+            record, nodes = record
+            keys = set(out.keys())
+            if separator != sep and any(separator in key for key in keys):
+                # Where TensorDict 0.16 warned, put back the nested
+                # tensordicts that flatten_keys removed, as without
+                # inplace=True, unless the block set their keys
+                for key, node in nodes.items():
+                    if key not in keys:
+                        out._set_str(key, node, validated=False, inplace=False)
+            if separator and all(
+                flat.split(separator) == list(key) for flat, key in record.items()
+            ):
+                # No key held the separator. As without inplace=True,
+                # unflatten with it if a key was nested or held sep.
+                if any(len(key) > 1 or sep in key[0] for key in record.values()):
+                    return out.unflatten_keys(separator, inplace=True)
+                # flatten_keys changed no key. TensorDict 0.16 warned if a
+                # key held the separator, and kept the keys otherwise.
+                if separator == sep or any(separator in key for key in out.keys()):
+                    return out.unflatten_keys(sep, inplace=True)
+                return out
+            if separator != sep:
+                # unflatten_keys cannot tell a key that held the separator
+                # from a flattened nested key: rename the keys back
+                keys = set(out.keys())
+                for flat, key in record.items():
+                    if flat in keys:
+                        out.rename_key_(flat, key)
+                return out
+        # Otherwise keep the result of TensorDict 0.16, which did not warn.
     separator = kwargs.get("separator", sep)
     if (
         isinstance(separator, str)
@@ -279,17 +283,20 @@ def _reverse_flatten(self, args, kwargs, out):
         # flatten(inplace=True) records the sizes that it merged
         record, out._inplace_flatten_sizes = out._inplace_flatten_sizes, None
         if record is not None:
-            start_dim, sizes = record
+            start_dim, sizes, names = record
+            if len(sizes) == 1:
+                # a flatten of one dim changed nothing
+                return out
             ndim = out.ndim
             d0 = dim0 + ndim if dim0 < 0 else dim0
             d1 = dim1 + ndim if dim1 < 0 else dim1
-            if -ndim <= d0 < ndim and len(out.shape[d0 : d1 + 1]) == 1:
-                # The reversal below unflattens d0 into the one size that it
-                # has, and keeps the flat shape.
-                if len(sizes) > 1:
-                    _warn_kept_in_place("flatten", "its flattened shape")
-                return out
-            return out.unflatten(start_dim, sizes, inplace=True)
+            # TensorDict 0.16 warned and kept the flat shape here. Restore
+            # the dim names too, as without inplace=True.
+            warned = -ndim <= d0 < ndim and len(out.shape[d0 : d1 + 1]) == 1
+            out.unflatten(start_dim, sizes, inplace=True)
+            if warned and names is not None:
+                out.names = names
+            return out
     if dim1 < 0:
         dim1 = out.ndim + dim1
     if dim0 < 0:
@@ -452,10 +459,13 @@ LAST_OP_MAPS["atleast_3d"] = _reverse_atleast_1d
 
 
 def _reverse_view(self, args, kwargs, out):
+    from tensordict._archive import _td_method
+
+    result = _td_method(self, "view")(out.shape)
     if not out.is_locked:
-        return out.update(self.view(out.shape), inplace=False)
+        return out.update(result, inplace=False)
     else:
-        return out.update_(self.view(out.shape))
+        return out.update_(result)
 
 
 LAST_OP_MAPS["view"] = _reverse_view
@@ -533,7 +543,7 @@ def _reverse_to(self, args, kwargs, out):
     """
     if out is None:
         return self
-    from tensordict.base import _is_tensor_collection, _warn_read_only
+    from tensordict.base import _is_tensor_collection, _raise_read_only, _td_method
     from tensordict.tensorclass import TensorAttrs
 
     if getattr(out, "_masking_on_dense_copy", False):
@@ -548,8 +558,7 @@ def _reverse_to(self, args, kwargs, out):
             # _masking_on_dense_copy returns a copy of its own type from to().
             return self
         if out._storage_is_read_only():
-            _warn_read_only("to")
-            return self
+            _raise_read_only("to")
         # a tensorclass forwards the attribute to its tensordict, but is
         # written back by apply() below
         if out._to_writes_back_in_place and not is_tensorclass(out):
@@ -562,7 +571,7 @@ def _reverse_to(self, args, kwargs, out):
     if args and _is_tensor_collection(type(args[0])):
         restore_dtype = any(
             attrs.tgt_dtype is not None
-            for attrs in args[0].values(
+            for attrs in _td_method(args[0], "values")(
                 True, True, is_leaf=lambda cls: issubclass(cls, TensorAttrs)
             )
         )

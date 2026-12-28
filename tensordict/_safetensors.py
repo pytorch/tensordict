@@ -19,6 +19,7 @@ from tensordict._unbatched import UnbatchedTensor
 from tensordict.base import (
     _current_definition,
     _REDEFINED_CLASSES,
+    _refuse_packed,
     is_tensor_collection,
 )
 from tensordict.tensorclass import NonTensorStack
@@ -186,6 +187,7 @@ def to_safetensors(data: TensorDictBase, path: str | Path) -> None:
         >>> loaded.batch_size, loaded["sub", "bias"]
         (torch.Size([2]), tensor([0., 0.]))
     """
+    _refuse_packed(data, "to_safetensors")
     _check_safetensors()
     from safetensors.torch import save_file
 

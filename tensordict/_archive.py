@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import functools
 import io
-import math
 import os
 import posixpath
 import shutil
@@ -36,7 +35,11 @@ from pathlib import Path, PurePosixPath
 
 import numpy as np
 import torch
-from tensordict.memmap import _raise_if_jagged, MemoryMappedTensor
+from tensordict.memmap import (
+    _nested_shape,
+    _raise_if_jagged,
+    MemoryMappedTensor,
+)
 from tensordict.utils import (
     _is_tensorclass,
     _is_unbatched,
@@ -44,6 +47,7 @@ from tensordict.utils import (
     _warn_unbatched_saved_as_plain,
     _zip_strict,
 )
+from torch import Tensor
 
 # Suffix that triggers archive mode by default in ``save``/``memmap``.
 TENSORDICT_ARCHIVE_SUFFIX = ".tdz"
@@ -724,6 +728,15 @@ class _ArchiveReader:
         nested-tensor view is returned, mirroring
         :meth:`~tensordict.MemoryMappedTensor.from_filename`.
         """
+        if isinstance(shape, torch.Tensor):
+            shape = _nested_shape(shape)
+            if name not in self.entries and not shape.prod(-1).any():
+                # a nested tensor without values has no entry (#4134)
+                return torch._nested_view_from_buffer(
+                    torch.empty(0, dtype=dtype, device="cpu"),
+                    shape,
+                    *torch._nested_compute_contiguous_strides_offsets(shape),
+                )
         flat = self.flat_view(name, dtype)
         if isinstance(shape, torch.Tensor):
             if self.writable:
@@ -842,6 +855,28 @@ def _file_size(path) -> int | None:
         return os.stat(path).st_size if path.exists() else None
 
 
+def _empty_nested_sizes(path, shape: torch.Size) -> torch.Tensor | None:
+    """Returns the shapes of the elements of a nested tensor without values.
+
+    ``path`` is the file that holds them, and ``shape`` their shape. Returns
+    ``None`` if the tensor has values, or if the save does not tell.
+    """
+    data = b""
+    try:
+        if shape.numel():
+            with path.open("rb") as f:
+                data = f.read(8 * shape.numel())
+        sizes = np.frombuffer(data, dtype=np.int64).reshape(shape)
+    except Exception:
+        # no file, one that cannot be read, or one too short for the shape
+        return None
+    # reshape takes a -1
+    if sizes.shape != shape or sizes.ndim != 2 or (sizes.min(1, initial=1) != 0).any():
+        return None
+    # a copy on the CPU, whatever the default device
+    return torch.tensor(sizes, device="cpu")
+
+
 def _memmap_tensor_from_path(
     path,
     *,
@@ -860,26 +895,7 @@ def _memmap_tensor_from_path(
     """
     if isinstance(path, _ArchivePath):
         return path.reader.leaf_tensor(path.at, dtype, shape)
-    if (
-        mode in (None, "r+")
-        and size is not None
-        and not isinstance(shape, torch.Tensor)
-    ):
-        # A shared mapping extends a short file with zeros (#3597): raise the
-        # error that the mapping of a read-only file raises, and leave the
-        # file alone. A missing or read-only file keeps the errors of
-        # from_filename. Nested tensors (whose shape is a tensor) and callers
-        # that do not pass the size are not checked: for them the check would
-        # cost more than the stat that the load already makes.
-        needed = math.prod(shape) * dtype.itemsize
-        if size < needed and os.access(path, os.W_OK):
-            raise RuntimeError(
-                f"file <{path}> size <{size}> is smaller than the required "
-                f"mapping size <{needed}>"
-            )
-    return MemoryMappedTensor.from_filename(
-        filename=str(path), dtype=dtype, shape=shape, mode=mode
-    )
+    return MemoryMappedTensor._map_file(str(path), dtype, shape, mode=mode, size=size)
 
 
 def _check_archive_target(archive_path: Path, existsok: bool) -> None:
@@ -898,24 +914,27 @@ def _check_archive_target(archive_path: Path, existsok: bool) -> None:
 def _td_method(td, name: str):
     """Returns ``getattr(td, name)``, or the method that a field of that name hides.
 
-    The fields of a shadow tensorclass hide the methods that they are named
-    after (#3676, #3695).
+    A field of a tensorclass hides the method that it is named after (#3676,
+    #3695). Library code that calls a method on what can be a nested
+    tensorclass gets it here, if a field can have its name. Code that runs for
+    each leaf tests for a Tensor first, which saves this call.
     """
     cls = type(td)
     if (
-        # a tensorclass of its own, not a plain subclass of one, which can
-        # define a method over a field of its parent
-        "_is_tensorclass" in vars(cls)
-        and name in cls.__expected_keys__
-        and not callable(getattr(cls, name, None))
+        # Tensors first: Dynamo cannot tell whether a method of Tensor is callable
+        isinstance(td, Tensor)
+        # the class, not the instance: the field can hold a callable
+        or callable(getattr(cls, name, None))
+        or not _is_tensorclass(cls)
+        or name not in cls.__expected_keys__
     ):
-        # circular import: tensorclass imports base, which imports this module
-        from tensordict.tensorclass import TensorClass
+        return getattr(td, name)
+    # circular import: tensorclass imports base, which imports this module
+    from tensordict.tensorclass import TensorClass
 
-        # TensorClass holds the method that every tensorclass gets under
-        # that name, and it works on a class that is only decorated too
-        return functools.partial(getattr(TensorClass, name), td)
-    return getattr(td, name)
+    # TensorClass holds the method that every tensorclass gets under that name,
+    # and it works on a class that is only decorated too
+    return functools.partial(getattr(TensorClass, name), td)
 
 
 def _write_archive_from_td(
