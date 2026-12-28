@@ -22,7 +22,7 @@ the groups already on the path. Any other entry on the path, such as a
 tensor, a lazy stack, a tensorclass, a typed tensordict or a locked
 tensordict, is replaced by a new empty tensordict, and so is every
 level of the path when the tensordict is of any other type, such as a
-lazy view or a store.
+store.
 
 Parameters:
 

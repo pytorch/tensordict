@@ -83,9 +83,7 @@ with TensorDict 0.17, the default will change to returning a list
 or a nested tensor, as a lazy stack does.
 
 Changed in version 0.7: A missing key returns `None` instead of raising `KeyError`.
-`set_get_defaults_to_none(False)` and `TD_GET_DEFAULTS_TO_NONE=0`
-restore the old behavior. They are deprecated and will be removed
-in TensorDict 0.17.
+Use `td[key]` to raise a `KeyError`.
 
 Examples
 

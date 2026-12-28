@@ -674,29 +674,19 @@ tensordict from its printed form. See [Printing and display](../printing.html#pr
 | [`get_printoptions`](generated/tensordict.get_printoptions.html#tensordict.get_printoptions)() | Returns the current print options of tensordicts as a dict. |
 | [`parse_tensor_dict_string`](generated/tensordict.parse_tensor_dict_string.html#tensordict.parse_tensor_dict_string)(s) | Builds a [`TensorDict`](generated/tensordict.TensorDict.html#tensordict.TensorDict) from its printed form. |
 
-### Global settings
+### Settings with one value left
 
-These functions read or change a behavior of tensordict, for the whole
-process or inside a `with` block. `set_list_to_stack(False)` and
-`set_capture_non_tensor_stack(True)` are deprecated, and their pages say
-what to use instead.
+TensorDict 0.17 removed the other value of each of these settings. The setters
+accept the value that is left, and do nothing, so that code written for older
+versions still runs. Their pages say what replaces the removed value.
 
-| [`list_to_stack`](generated/tensordict.list_to_stack.html#tensordict.list_to_stack)([allow_none]) | Returns whether assigning a list to a key stores a [`NonTensorStack`](generated/tensordict.NonTensorStack.html#tensordict.NonTensorStack). |
+| [`list_to_stack`](generated/tensordict.list_to_stack.html#tensordict.list_to_stack)([allow_none]) | Returns `True`: assigning a list to a key stores a [`NonTensorStack`](generated/tensordict.NonTensorStack.html#tensordict.NonTensorStack). |
 | --- | --- |
-| [`set_list_to_stack`](generated/tensordict.set_list_to_stack.html#tensordict.set_list_to_stack)(mode) | Sets whether assigning a list to a key stores a stack of non-tensor data. |
-| [`capture_non_tensor_stack`](generated/tensordict.capture_non_tensor_stack.html#tensordict.capture_non_tensor_stack)([allow_none]) | Returns whether stacking identical non-tensor data gives one value instead of a stack. |
-| [`set_capture_non_tensor_stack`](generated/tensordict.set_capture_non_tensor_stack.html#tensordict.set_capture_non_tensor_stack)(mode) | Sets whether stacking identical non-tensor data gives one value instead of a stack. |
-
-### Deprecated functions
-
-These functions still work. Their pages name the replacement and the
-release that removes them.
-
-| [`get_defaults_to_none`](generated/tensordict.get_defaults_to_none.html#tensordict.get_defaults_to_none)([set_to_none]) | Returns whether [`get()`](generated/tensordict.TensorDictBase.get.html#tensordict.TensorDictBase.get) returns `None` for a missing key. |
-| --- | --- |
-| [`set_get_defaults_to_none`](generated/tensordict.set_get_defaults_to_none.html#tensordict.set_get_defaults_to_none)([set_to_none]) | Sets whether [`get()`](generated/tensordict.TensorDictBase.get.html#tensordict.TensorDictBase.get) returns `None` or raises for a missing key. |
-| [`lazy_legacy`](generated/tensordict.lazy_legacy.html#tensordict.lazy_legacy)([allow_none]) | Returns whether the legacy lazy mode is on. |
-| [`set_lazy_legacy`](generated/tensordict.set_lazy_legacy.html#tensordict.set_lazy_legacy)(mode) | Turns the legacy lazy mode on or off. |
+| [`set_list_to_stack`](generated/tensordict.set_list_to_stack.html#tensordict.set_list_to_stack)(mode) | Does nothing: a list assigned to a key is always stored as a stack. |
+| [`capture_non_tensor_stack`](generated/tensordict.capture_non_tensor_stack.html#tensordict.capture_non_tensor_stack)([allow_none]) | Returns `False`: stacking identical non-tensor data gives a stack, not one value. |
+| [`set_capture_non_tensor_stack`](generated/tensordict.set_capture_non_tensor_stack.html#tensordict.set_capture_non_tensor_stack)(mode) | Does nothing: a stack of identical non-tensor data is always a stack. |
+| [`lazy_legacy`](generated/tensordict.lazy_legacy.html#tensordict.lazy_legacy)([allow_none]) | Returns `False`: TensorDict 0.17 removed the legacy lazy mode. |
+| [`set_lazy_legacy`](generated/tensordict.set_lazy_legacy.html#tensordict.set_lazy_legacy)(mode) | Does nothing: TensorDict 0.17 removed the legacy lazy mode. |
 
 ## Package constants
 

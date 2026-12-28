@@ -140,11 +140,8 @@ such a nested tensor, once in the main thread. Small example data is enough.
 - A mode block entered without `thread_local=True`, or a function decorated
 with one: the mode applies to all threads while the block or the call lasts
 (see Mode blocks).
-[`set_printoptions`](reference/generated/tensordict.set_printoptions.html#tensordict.set_printoptions),
-[`set_list_to_stack`](reference/generated/tensordict.set_list_to_stack.html#tensordict.set_list_to_stack),
-[`set_capture_non_tensor_stack`](reference/generated/tensordict.set_capture_non_tensor_stack.html#tensordict.set_capture_non_tensor_stack), and
-[`set_lazy_legacy`](reference/generated/tensordict.set_lazy_legacy.html#tensordict.set_lazy_legacy) have no such argument, and always
-apply to all threads.
+[`set_printoptions`](reference/generated/tensordict.set_printoptions.html#tensordict.set_printoptions) has no such argument, and always
+applies to all threads.
 - One mode block object that several threads enter, such as a module-level
 `MEAN = set_interaction_type("mean", thread_local=True)`: it keeps one
 previous mode, which each entry overwrites, so an exit can restore another
@@ -230,14 +227,6 @@ of the global one. Two threads that sample with `generator=` at the same
 time can draw from each other's generator or from the global one, and can
 leave each generator, and the global one, in another's state. To avoid this,
 hold one lock around such sampling and around every other random draw.
-- [`from_modules()`](reference/generated/tensordict.TensorDictBase.from_modules.html#tensordict.TensorDictBase.from_modules) with its default arguments turns
-the deprecated lazy legacy mode off during the call, and
-[`map()`](reference/generated/tensordict.TensorDictBase.map.html#tensordict.TensorDictBase.map) with `chunksize=0` turns off the
-deprecated capture of non-tensor stacks. If you turned one of these modes on,
-other threads read it as off during the call, calls or blocks that overlap can
-leave it changed, and two [`from_modules()`](reference/generated/tensordict.TensorDictBase.from_modules.html#tensordict.TensorDictBase.from_modules) calls at
-the same time can raise an `IndexError`. Make such calls before you start
-threads.
 - [`from_zarr()`](reference/generated/tensordict.TensorDictBase.from_zarr.html#tensordict.TensorDictBase.from_zarr) and
 [`to_zarr()`](reference/generated/tensordict.TensorDictBase.to_zarr.html#tensordict.TensorDictBase.to_zarr) turn off all warnings in all
 threads for part of the call, except on free-threaded Python, where
