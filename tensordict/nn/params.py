@@ -31,7 +31,7 @@ from typing import (
 
 import torch
 from tensordict._archive import _td_method
-from tensordict._lazy import _CustomOpTensorDict, LazyStackedTensorDict
+from tensordict._lazy import LazyStackedTensorDict
 from tensordict._nestedkey import NestedKey
 from tensordict._td import _SubTensorDict, TensorDict
 from tensordict._tensorcollection import TensorCollection
@@ -112,9 +112,6 @@ def _apply_leaves(data, fn, *others):
         raise RuntimeError(
             "Using a LazyStackedTensorDict within a TensorDictParams isn't permitted."
         )
-    elif isinstance(data, _CustomOpTensorDict):
-        _apply_leaves(data._source, fn, *(other._source for other in others))
-        return data
     elif isinstance(data, _SubTensorDict):
         raise RuntimeError(
             "Using a _SubTensorDict within a TensorDictParams isn't permitted."
@@ -175,7 +172,7 @@ def _is_plain_float(value):
 def _plain_float_names(data, name=""):
     # The names of the float tensors that the constructor converts, or would
     # convert if it reached into tensorclasses as it does into nested
-    # tensordicts. The tensors that a lazy stack, a lazy view, a file or a
+    # tensordicts. The tensors that a lazy stack, a file or a
     # TypedTensorDict gives can't become parameters.
     if _is_tensorclass(type(data)):
         data = data._tensordict
@@ -959,12 +956,23 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         # A non-persistent buffer has no key in a state dict, and the load
         # keeps it already: leave it out, so that the load takes the plain path.
         non_persistent = self._non_persistent_buffers_set
-        return {
+        # Assigning a Parameter to a leaf buffer moves its registration
+        # to the end of _parameters. Its leaf stays in the tensordict, and
+        # the first buffer added afterwards now lies inside the old count.
+        added = set()
+        for name in islice(self._parameters, n_params, None):
+            if "." in name:
+                continue
+            if n_buffers and name in self._param_td.keys():
+                n_buffers -= 1
+            else:
+                added.add(name)
+        added.update(
             name
-            for names, n in ((self._parameters, n_params), (self._buffers, n_buffers))
-            for name in islice(names, n, None)
+            for name in islice(self._buffers, n_buffers, None)
             if "." not in name and name not in non_persistent
-        } or None
+        )
+        return added or None
 
     def _count_leaves(self) -> tuple[int, int] | None:
         # The counts that _reset_params would record now, if each registry
@@ -1643,9 +1651,6 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         names=None,
     ): ...
 
-    @_carry_over
-    def _legacy_transpose(self, dim0, dim1): ...
-
     @_fallback
     def _transpose(self, dim0, dim1): ...
 
@@ -1667,24 +1672,11 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
         dims: list[int] | None = None,
     ) -> TensorDictBase: ...
 
-    @_carry_over
-    def _legacy_permute(
-        self,
-        *dims_list: int,
-        dims: list[int] | None = None,
-    ) -> TensorDictBase: ...
-
     @_fallback
     def _squeeze(self, dim: int | None = None) -> TensorDictBase: ...
 
-    @_carry_over
-    def _legacy_squeeze(self, dim: int | None = None) -> TensorDictBase: ...
-
     @_fallback
     def _unsqueeze(self, dim: int) -> TensorDictBase: ...
-
-    @_carry_over
-    def _legacy_unsqueeze(self, dim: int) -> TensorDictBase: ...
 
     @_fallback
     def _cast_reduction(self, **kwargs): ...
@@ -1761,9 +1753,6 @@ class TensorDictParams(TensorDictBase, nn.Module):  # type: ignore[override,misc
 
     @_fallback
     def _view(self, *args, **kwargs): ...
-
-    @_carry_over
-    def _legacy_view(self, *args, **kwargs): ...
 
     @_unlock_and_set
     def create_nested(self, key): ...

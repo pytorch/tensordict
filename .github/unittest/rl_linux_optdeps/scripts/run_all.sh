@@ -62,8 +62,6 @@ export PYTORCH_TEST_WITH_SLOW='1'
 export MKL_THREADING_LAYER=GNU
 export CKPT_BACKEND=torch
 export TORCHDYNAMO_INLINE_INBUILT_NN_MODULES=1
-# RL should work with the new API
-export TD_GET_DEFAULTS_TO_NONE='1'
 
 # ==================================================================================== #
 # ================================ Install dependencies ============================== #

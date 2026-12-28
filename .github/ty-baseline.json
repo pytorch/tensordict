@@ -47,7 +47,7 @@
   "invalid-parameter-default": 1,
   "invalid-return-type": 23,
   "no-matching-overload": 4,
-  "unresolved-attribute": 170,
+  "unresolved-attribute": 160,
   "unsupported-operator": 2
  },
  "tensordict/_base/reductions.py": {
@@ -68,13 +68,13 @@
   "unsupported-operator": 6
  },
  "tensordict/_base/shape.py": {
-  "invalid-argument-type": 13,
-  "invalid-assignment": 4,
+  "invalid-argument-type": 12,
+  "invalid-assignment": 2,
   "invalid-overload": 3,
   "invalid-parameter-default": 1,
-  "invalid-return-type": 9,
+  "invalid-return-type": 4,
   "not-iterable": 1,
-  "unresolved-attribute": 209,
+  "unresolved-attribute": 188,
   "unresolved-attribute-on-none": 6
  },
  "tensordict/_base/unsupported.py": {
@@ -93,19 +93,18 @@
  },
  "tensordict/_lazy.py": {
   "call-non-callable": 4,
-  "invalid-argument-type": 67,
-  "invalid-assignment": 27,
-  "invalid-method-override": 25,
+  "invalid-argument-type": 59,
+  "invalid-assignment": 23,
+  "invalid-method-override": 15,
   "invalid-parameter-default": 6,
-  "invalid-property-type-override": 6,
-  "invalid-return-type": 37,
+  "invalid-property-type-override": 3,
+  "invalid-return-type": 28,
   "invalid-type-form": 3,
   "no-matching-overload": 2,
   "not-iterable": 2,
-  "not-subscriptable": 1,
   "unresolved-attribute": 42,
   "unresolved-attribute-on-none": 7,
-  "unsupported-operator": 10
+  "unsupported-operator": 5
  },
  "tensordict/_pytree.py": {
   "import-not-found": 2,
@@ -256,7 +255,6 @@
  "tensordict/nn/params.py": {
   "invalid-argument-type": 4,
   "invalid-assignment": 4,
-  "invalid-attribute-override": 7,
   "invalid-method-override": 28,
   "invalid-parameter-default": 7,
   "invalid-property-type-override": 4,
@@ -281,9 +279,8 @@
  "tensordict/nn/sequence.py": {
   "call-non-callable": 2,
   "invalid-argument-type": 2,
-  "invalid-assignment": 2,
+  "invalid-assignment": 1,
   "invalid-overload": 2,
-  "invalid-property-type-override": 1,
   "no-matching-overload": 1
  },
  "tensordict/nn/tensorclass_module.py": {
@@ -346,7 +343,7 @@
   "invalid-property-type-override": 1,
   "invalid-return-type": 20,
   "invalid-super-argument": 1,
-  "invalid-type-form": 5,
+  "invalid-type-form": 4,
   "no-matching-overload": 1,
   "not-subscriptable": 8,
   "possibly-missing-submodule": 1,
@@ -379,12 +376,11 @@
   "conflicting-declarations": 1,
   "import-not-found": 4,
   "invalid-argument-type": 8,
-  "invalid-assignment": 9,
+  "invalid-assignment": 8,
   "invalid-method-override": 3,
   "invalid-return-type": 3,
   "no-matching-overload": 2,
   "not-iterable": 1,
-  "not-subscriptable": 1,
   "possibly-missing-submodule": 4,
   "unresolved-attribute": 21,
   "unresolved-attribute-on-none": 3,
