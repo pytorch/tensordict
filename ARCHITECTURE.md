@@ -216,7 +216,7 @@ is `TensorDictStore`, *lazy store* is `LazyStackedTensorDictStore`,
 | `_reduction_parts()` | `all()`, `any()` without a dim | return the parts to reduce: the values, or the members of a lazy stack | lazy |
 | `_reduced_names(dim)` | `all(dim)`, `any(dim)` | return the names of the result | lazy, packed |
 | `_softmax(dim, dtype)` | `softmax` | return the softmax along the batch dim `dim`; the default calls `softmax` on the nested lazy stacks, whose members lack the stack dim | lazy, typed |
-| `_masked_fill_(mask, value)` | `masked_fill_` | fill in place where `mask` is True | sub, lazy, file, lazy store, params, typed, packed |
+| `_masked_fill_(mask, value)` | `masked_fill_` | fill in place where `mask` is True | sub, lazy, file, params, typed, packed |
 | `_masked_fill(mask, value)` | `masked_fill`, without `_masking_on_dense_copy` | return a filled copy; the default fills a clone in place | lazy |
 | `_fill_(key, value)` | `fill_`, and `zero_` with `_fills_without_reading` | fill the entry at the tuple `key`; raise `KeyError` if it is missing | file |
 | `_detach_()` | `detach_`, without `_storage_holds_no_gradients` | detach the leaves in place | sub (raises), lazy, params, typed |
@@ -233,7 +233,7 @@ is `TensorDictStore`, *lazy store* is `LazyStackedTensorDictStore`,
 | `_get_tuple(key, default)` | `get` | return the entry, or `default`; raise `ValueError` for a path through a tensor (files and the store return `default`) | every class but element and packed |
 | `_get_at_tuple(key, idx, default)` | `get_at` | read the entry at `idx` | file, store, lazy store, element, params |
 | `_create_nested_tuple(key)` | `create_nested` | add an empty tensordict at the tuple `key`; a plain `TensorDict` keeps the plain, unlocked `TensorDict`s already on the path, and every other class replaces each level | lazy (a stack of plain `TensorDict`s, or of such stacks, hands the key to each member), sub and typed (follow the rule of a plain source), file (keeps the groups on the path), packed |
-| `_del(key)` | `del_` | delete the entry at the tuple `key`; raise `KeyError` for a missing key and `ValueError` for a path through a tensor (for `()`, the file and the stores keep their own behaviour until 0.17) | every class but params and typed (sub forwards it) |
+| `_del(key)` | `del_` | delete the entry at the tuple `key`; raise `KeyError` for a missing key and `ValueError` for a path through a tensor (`KeyError` in a file; for `()`, an h5 `PersistentTensorDict` raises `ValueError`, the store `IndexError` and the lazy store `KeyError`) | every class but params and typed (sub forwards it) |
 | `_members_as_lists()` | `items`, `values` with `_NESTED_TENSORS_AS_LISTS` | return the members to walk one by one, or `None` | lazy |
 | `_contains_key(key)` | `key in td`, for a str key and an unravelled, non-empty tuple key | say whether `key` is in `keys(True, is_leaf=_is_leaf_nontensor)`, without reading the leaves | `TensorDict` (not its subclasses) |
 | `_contains_tensordict(item)` | `item in td`, when `item` is not a key | say whether `item` is in `self`; the default raises | lazy |
@@ -351,8 +351,8 @@ classes, the `@_write_back_inplace` decorator runs the method on a
 stack, a lazy store and `TypedTensorDict` override), and `_write_back`
 writes each leaf back with `_set_tuple(..., inplace=True)`; `update_` calls
 `_write_back` itself. A new in-place method that changes the leaves takes
-the decorator. A file opened read-only stays unchanged, with a warning
-(`_storage_is_read_only`).
+the decorator. A write into a file opened read-only raises a
+`RuntimeError` and leaves the file unchanged (`_raise_if_read_only`).
 
 The leaves of a `Packed` entry are rows, which do not start with the batch
 dims. Its hooks move the elements with their rows, so no code may walk through

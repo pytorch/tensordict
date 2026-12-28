@@ -53,7 +53,6 @@ from tensordict._contextlib import LAST_OP_MAPS
 # isort: split
 from tensordict._archive import _td_method
 from tensordict._base.unsupported import _NoSelectExclude, _unsupported
-from tensordict._deprecation import deprecation_message
 from tensordict._indexing import (
     _entry_index,
     _expand_batch_ellipsis,
@@ -3201,9 +3200,6 @@ def _leaf_data(leaf):
     return leaf.data
 
 
-# Set while an in-place method runs on a tensordict whose file is opened
-# read-only, so that the nested calls it makes do not warn again.
-_READ_ONLY_CALL = local()
 # Set while empty() builds a result for the names it was given, so that the
 # empty() calls it makes do not warn of the names again.
 _EMPTY_NAMES_CALL = local()
@@ -3270,22 +3266,23 @@ def _has_top_level_exclusive_keys(td: TensorDictBase) -> bool:
     return any(set(member.keys()) != keys for member in td.tensordicts)
 
 
-def _warn_read_only(method: str) -> None:
-    """Warns that the in-place ``method`` leaves a file opened read-only unchanged."""
-    if getattr(_READ_ONLY_CALL, "running", False):
-        return
-    warnings.warn(
-        deprecation_message(
-            f"Calling {method}() on a tensordict stored in a file opened "
-            "read-only, which leaves the file unchanged,",
-            removal="0.17",
-        )
-        + " From then on, the call raises. Open the file with mode='r+' to "
-        "write the result, or call to_tensordict() first to change a copy in "
-        "memory.",
-        FutureWarning,
-        stacklevel=_user_stacklevel(),
+def _raise_read_only(method: str) -> None:
+    """Raises because the in-place ``method`` can't write to a file opened read-only."""
+    raise RuntimeError(
+        f"Calling {method}() on a tensordict stored in a file opened read-only "
+        "writes nothing. Open the file with mode='r+' to write the result, or "
+        "call to_tensordict() first to change a copy in memory."
     )
+
+
+def _raise_if_read_only(written: list, method: str) -> None:
+    """Raises before the in-place ``method`` runs if a tensordict in ``written`` is opened read-only.
+
+    ``written`` holds the ``(td, leaves)`` pairs of ``_write_back_members``:
+    the method would change the other leaves before a write to ``td`` fails.
+    """
+    if any(_unwrap(td)._storage_is_read_only() for td, _ in written):
+        _raise_read_only(method)
 
 
 def _warn_names_length(names: list, batch_dims: int) -> None:
@@ -5260,33 +5257,24 @@ def _write_back_members(written: list, method: str) -> None:
     """Writes back the copies of the leaves that the in-place ``method`` changed.
 
     ``written`` holds ``(td, leaves)`` pairs: ``leaves`` is the changed copy
-    of the leaves of ``td``, which reads copies. A ``td`` opened read-only is
-    left unchanged, with one warning for the call, as for one file.
+    of the leaves of ``td``, which reads copies.
     """
     from tensordict._td import _SubTensorDict
 
-    read_only = False
     for td, leaves in written:
         file = _unwrap(td)
-        if file._storage_is_read_only():
-            read_only = True
-        else:
-            file._write_back(*_unwrap(leaves)._items_list(True, True), method)
-            # The lock caches of the groups in the file, and of the tensordicts
-            # that hold them or td, have copies of the old leaves. A
-            # TypedTensorDict has its own lock parents: start from td. Rows of a
-            # file can't be locked.
-            rows = isinstance(file, _SubTensorDict)
-            nodes = [] if rows else file._lock_sub_tensordicts()
-            while nodes:
-                node = nodes.pop()
-                node._erase_cache_and_parents()
-                nodes.extend(node._lock_sub_tensordicts())
-            (
-                td._tensordict if _is_tensorclass(type(td)) else td
-            )._erase_cache_and_parents()
-    if read_only:
-        _warn_read_only(method)
+        file._write_back(*_unwrap(leaves)._items_list(True, True), method)
+        # The lock caches of the groups in the file, and of the tensordicts
+        # that hold them or td, have copies of the old leaves. A
+        # TypedTensorDict has its own lock parents: start from td. Rows of a
+        # file can't be locked.
+        rows = isinstance(file, _SubTensorDict)
+        nodes = [] if rows else file._lock_sub_tensordicts()
+        while nodes:
+            node = nodes.pop()
+            node._erase_cache_and_parents()
+            nodes.extend(node._lock_sub_tensordicts())
+        (td._tensordict if _is_tensorclass(type(td)) else td)._erase_cache_and_parents()
 
 
 def _expand_to_match_shape(
@@ -7811,13 +7799,11 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
         If the storage has a file, it must be the file of the new entry in the
         directory of the tensordict, or the call raises a ``RuntimeError``. A
-        storage without a file is used as it is: its data is not written to
-        the directory. If the tensordict has a directory and the storage is
-        not empty, :meth:`~.load_memmap` and
-        :meth:`~tensordict.TensorDictBase.memmap_refresh_` drop the entry, and
-        the call emits a ``FutureWarning``: starting with TensorDict 0.17, the
-        default will change to raising a ``RuntimeError``. Use
-        :meth:`~.make_memmap_from_tensor` to copy the data into the directory.
+        storage without a file is used as it is only if the tensordict has
+        no directory, or if the storage is empty: otherwise the call raises a
+        ``RuntimeError`` (since TensorDict 0.17), because its data would not
+        be written to the directory. Use :meth:`~.make_memmap_from_tensor` to
+        copy the data into the directory.
 
         Args:
             key (NestedKey): the key of the new entry. A tuple key creates
@@ -9780,6 +9766,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         has_non_tensor = input_dict_or_td._has_non_tensor
         if not self._reads_return_copies and not has_non_tensor and not new_rows:
             return vals, other_val, None
+        if self._storage_is_read_only():
+            # finish() can't write back: raise before the other plans copy
+            _raise_read_only("update_")
         if has_non_tensor and _PACKED is not None and _stacks_packed(self):
             # finish() cannot read a Packed entry from a lazy stack: pair the
             # members, which can raise, before anything is written
@@ -10684,15 +10673,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         # the public name of a hook such as _masked_fill_
         name = method.__name__.lstrip("_")
         if self._storage_is_read_only():
-            # the method runs on self, which writes nothing
-            running = getattr(_READ_ONLY_CALL, "running", False)
-            _READ_ONLY_CALL.running = True
-            try:
-                result = method(self, *args, **kwargs)
-            finally:
-                _READ_ONLY_CALL.running = running
-            _warn_read_only(name)
-            return result
+            _raise_read_only(name)
         try:
             leaves = self._copy_of_leaves()
         except RuntimeError:
@@ -10754,8 +10735,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         if not keys:
             return
         if self._storage_is_read_only():
-            _warn_read_only(method)
-            return
+            _raise_read_only(method)
         for key, value in zip(keys, values):
             self._set_tuple(
                 _unravel_key_to_tuple(key),
@@ -11310,10 +11290,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         Args:
             key (NestedKey): the key to delete. A missing key raises
                 ``KeyError``, and a key whose path runs through an entry that
-                is not a tensordict raises ``ValueError``. Until TensorDict
-                0.17, the stores and the zarr backend of
-                :class:`~tensordict.PersistentTensorDict` warn and do nothing
-                for a missing key.
+                is not a tensordict raises ``ValueError`` (``KeyError`` in an
+                h5 or zarr file).
 
         Returns:
             ``self``.
@@ -11335,12 +11313,12 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         :meth:`del_` has checked the lock and unravelled ``key`` to a tuple of
         str, and returns ``self``. It does not check for an empty key. An empty
         or missing key raises ``KeyError``; a key whose path runs through an
-        entry that is not a tensordict raises ``ValueError``. Until 0.17, the
-        backends keep their former errors: for ``()``,
+        entry that is not a tensordict raises ``ValueError`` (``KeyError`` in
+        :class:`~tensordict.PersistentTensorDict`). For ``()``, an h5
         :class:`~tensordict.PersistentTensorDict` raises ``ValueError``,
         :class:`~tensordict.store.TensorDictStore` raises ``IndexError`` and
-        :class:`~tensordict.store.LazyStackedTensorDictStore` warns; for a
-        missing key, the stores and the zarr backend warn and return.
+        :class:`~tensordict.store.LazyStackedTensorDictStore` raises
+        ``KeyError``.
         """
         raise NotImplementedError(f"del_ is not implemented for {type(self).__name__}.")
 

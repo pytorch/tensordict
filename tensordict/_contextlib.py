@@ -543,7 +543,7 @@ def _reverse_to(self, args, kwargs, out):
     """
     if out is None:
         return self
-    from tensordict.base import _is_tensor_collection, _td_method, _warn_read_only
+    from tensordict.base import _is_tensor_collection, _raise_read_only, _td_method
     from tensordict.tensorclass import TensorAttrs
 
     if getattr(out, "_masking_on_dense_copy", False):
@@ -558,8 +558,7 @@ def _reverse_to(self, args, kwargs, out):
             # _masking_on_dense_copy returns a copy of its own type from to().
             return self
         if out._storage_is_read_only():
-            _warn_read_only("to")
-            return self
+            _raise_read_only("to")
         # a tensorclass forwards the attribute to its tensordict, but is
         # written back by apply() below
         if out._to_writes_back_in_place and not is_tensorclass(out):

@@ -10,7 +10,6 @@ import importlib
 import inspect
 import io
 import pickle
-import re
 import ssl
 import uuid
 import warnings
@@ -124,12 +123,6 @@ def test_element_keys_inplace_raises(name):
     element = _StoreStackElementView.__new__(_StoreStackElementView)
     with pytest.raises(ValueError, match=f"Cannot call {name} in_place"):
         getattr(element, name)(inplace=True)
-
-
-_MISSING_KEY_WARNING = (
-    r"of a missing key .* does nothing today\. Starting with TensorDict 0\.17, "
-    r"the default will change to raising a KeyError"
-)
 
 
 def _rename_source():
@@ -776,19 +769,14 @@ class TestTensorDictStore:
 
     @pytest.mark.parametrize("method", ["del_", "rename_key_"])
     @pytest.mark.parametrize("key", ["missing", ("nested", "missing")])
-    def test_missing_key_warns(self, store_td, method, key):
+    def test_missing_key_raises(self, store_td, method, key):
         # https://github.com/pytorch/tensordict/issues/2062
         store_td["nested", "a"] = torch.randn(10, 2)
         args = (key,) if method == "del_" else (key, "renamed")
-        with pytest.warns(
-            FutureWarning, match=rf"^TensorDictStore\.{method} {_MISSING_KEY_WARNING}"
-        ) as record:
-            assert getattr(store_td, method)(*args) is store_td
-        # count only FutureWarnings: under xdist on free-threaded Python, the
-        # record once held 12 other warnings from code outside the call
-        warned = [w for w in record if issubclass(w.category, FutureWarning)]
-        assert len(warned) == 1, [str(w.message) for w in record]
-        assert warned[0].filename == __file__
+        with pytest.raises(
+            KeyError, match=rf"^.TensorDictStore\.{method} of a missing key"
+        ):
+            getattr(store_td, method)(*args)
         assert set(store_td.keys(True, True)) == {("nested", "a")}
 
     def test_locking(self, store_td):
@@ -4054,12 +4042,7 @@ class TestLazyStackedTensorDictStore:
 
     @pytest.mark.parametrize("batch_size,mask_shape", [[(5, 4), (4,)], [(5, 5), (5,)]])
     def test_masked_fill_trailing_mask(self, store_kwargs, batch_size, mask_shape):
-        """A mask that is not batch-shaped still broadcasts from the right, with a warning.
-
-        TensorDict.masked_fill_ aligns a mask with the leading batch dims, but
-        the store has always broadcast these masks from the right. This is
-        kept until TensorDict 0.17.
-        """
+        """A mask that is not batch-shaped is aligned with the leading batch dims, as in TensorDict.masked_fill_."""
         lazy_td = lazy_stack(
             [
                 TensorDict(b=torch.zeros(batch_size[1:]), batch_size=batch_size[1:])
@@ -4070,20 +4053,14 @@ class TestLazyStackedTensorDictStore:
         try:
             mask = torch.zeros(mask_shape, dtype=torch.bool)
             mask[1] = True
-            match = (
-                r"^Calling LazyStackedTensorDictStore\.masked_fill_ with a mask of "
-                r"shape .* broadcasts the mask from the right .* will be removed "
-                r"in TensorDict 0\.17\."
-            )
-            with pytest.warns(FutureWarning, match=match) as record:
+            expected = torch.zeros(batch_size)
+            if mask_shape[0] != batch_size[0]:
+                with pytest.raises(RuntimeError, match="incompatible with dest shape"):
+                    store_td.masked_fill_(mask, 1.0)
+            else:
                 assert store_td.masked_fill_(mask, 1.0) is store_td
-            # The redis client can record a warning of its own first (seen on
-            # free-threaded Python 3.14t), so check the warning under test.
-            (warning,) = [w for w in record if re.search(match, str(w.message))]
-            assert warning.filename == __file__
-            torch.testing.assert_close(
-                store_td["b"], torch.zeros(batch_size).masked_fill(mask, 1.0)
-            )
+                expected[mask] = 1.0
+            torch.testing.assert_close(store_td["b"], expected)
         finally:
             store_td.clear_redis()
             store_td.close()
@@ -4118,8 +4095,35 @@ class TestLazyStackedTensorDictStore:
             store_td.clear_redis()
             store_td.close()
 
-    def test_masked_fill_warns_before_writing(self, store_kwargs):
-        """The FutureWarning for a mask that is not batch-shaped comes before any write."""
+    def test_masked_fill_entry_shaped_mask_nested(self, store_kwargs):
+        # #2224: a mask of the shape of every leaf fills the nested leaves too
+        lazy_td = lazy_stack(
+            [
+                TensorDict(
+                    a=torch.zeros(3, 2),
+                    n=TensorDict(b=torch.zeros(3, 2), batch_size=[3]),
+                    batch_size=[3],
+                )
+                for _ in range(4)
+            ]
+        )
+        store_td = LazyStackedTensorDictStore.from_lazy_stack(lazy_td, **store_kwargs)
+        try:
+            mask = torch.zeros(4, 3, 2, dtype=torch.bool)
+            mask[1, 2, 0] = True
+            mask[3, 0, 1] = True
+            expected = torch.zeros(4, 3, 2).masked_fill(mask, 1.0)
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", FutureWarning)
+                assert store_td.masked_fill_(mask, 1.0) is store_td
+            torch.testing.assert_close(store_td["a"], expected)
+            torch.testing.assert_close(store_td["n", "b"], expected)
+        finally:
+            store_td.clear_redis()
+            store_td.close()
+
+    def test_masked_fill_mixed_ndim_mask(self, store_kwargs):
+        """A mask with the ndim of only some entries is aligned with their leading dims, as in TensorDict.masked_fill_."""
         lazy_td = lazy_stack(
             [
                 TensorDict(a=torch.zeros(3, 2), d=torch.zeros(3, 2, 5), batch_size=[3])
@@ -4128,12 +4132,13 @@ class TestLazyStackedTensorDictStore:
         )
         store_td = LazyStackedTensorDictStore.from_lazy_stack(lazy_td, **store_kwargs)
         try:
-            mask = torch.ones(4, 3, 2, dtype=torch.bool)
+            mask = torch.zeros(4, 3, 2, dtype=torch.bool)
+            mask[1, 2, 0] = True
+            expected = lazy_td.to_tensordict().masked_fill_(mask, 1.0)
             with warnings.catch_warnings():
                 warnings.simplefilter("error", FutureWarning)
-                with pytest.raises(FutureWarning, match="broadcasts the mask"):
-                    store_td.masked_fill_(mask, 1.0)
-            assert_allclose_td(store_td.to_tensordict(), lazy_td.to_tensordict())
+                assert store_td.masked_fill_(mask, 1.0) is store_td
+            assert_allclose_td(store_td.to_tensordict(), expected)
         finally:
             store_td.clear_redis()
             store_td.close()
@@ -4808,22 +4813,17 @@ class TestLazyStackedTensorDictStore:
 
     @pytest.mark.parametrize("method", ["del_", "rename_key_"])
     @pytest.mark.parametrize("key", ["missing", ("n", "missing")])
-    def test_missing_key_warns(self, store_kwargs, method, key):
+    def test_missing_key_raises(self, store_kwargs, method, key):
         # https://github.com/pytorch/tensordict/issues/2062
         lazy_td = self._nested_lazy_td()
         store_td = LazyStackedTensorDictStore.from_lazy_stack(lazy_td, **store_kwargs)
         args = (key,) if method == "del_" else (key, "renamed")
         try:
-            with pytest.warns(
-                FutureWarning,
-                match=rf"^LazyStackedTensorDictStore\.{method} {_MISSING_KEY_WARNING}",
-            ) as record:
-                assert getattr(store_td, method)(*args) is store_td
-            # count only FutureWarnings: under xdist on free-threaded Python, the
-            # record once held 12 other warnings from code outside the call
-            warned = [w for w in record if issubclass(w.category, FutureWarning)]
-            assert len(warned) == 1, [str(w.message) for w in record]
-            assert warned[0].filename == __file__
+            with pytest.raises(
+                KeyError,
+                match=rf"^.LazyStackedTensorDictStore\.{method} of a missing key",
+            ):
+                getattr(store_td, method)(*args)
             assert set(store_td.keys(True, True)) == set(lazy_td.keys(True, True))
         finally:
             store_td.clear_redis()
@@ -4943,7 +4943,7 @@ class TestLazyStackedTensorDictStore:
                 with pytest.raises(IndexError):
                     store.del_(())
             else:
-                with pytest.warns(FutureWarning, match="missing key"):
+                with pytest.raises(KeyError, match="missing key"):
                     store.del_(())
             assert list(store.keys(True, True)) == ["a", ("n", "x")]
         finally:
@@ -5036,7 +5036,7 @@ class TestLazyStackedTensorDictStore:
 
     def test_store_device_setter_moves_reads(self, store_stack):
         """The device of the store is the device of what it reads; the device
-        of an element is a label for its leaf reads."""
+        of an element cannot be set, as on TensorDict."""
         store_td, _, _ = store_stack
         store_td.device = "meta"
         assert store_td.device == torch.device("meta")
@@ -5044,18 +5044,10 @@ class TestLazyStackedTensorDictStore:
         assert store_td[0]["a"].device == torch.device("meta")
         store_td.device = None
         element = store_td[0]
-        with pytest.warns(
-            FutureWarning,
-            match=r"the leaves that it reads stay on the device of the store, while "
-            r"its nested tensordicts, to_tensordict\(\) and contiguous\(\) use the "
-            r"new device\. Starting with TensorDict 0\.17, the default will change "
-            r"to raising",
-        ):
+        with pytest.raises(RuntimeError, match="device cannot be set"):
             element.device = "meta"
-        assert element.device == torch.device("meta")
+        assert element.device is None
         assert element["a"].device == torch.device("cpu")
-        assert element.to_tensordict()["a"].device == torch.device("meta")
-        assert element.contiguous()["a"].device == torch.device("meta")
 
     def test_batch_size_setter(self, store_stack, monkeypatch):
         """The new batch size is checked against the stored shapes, without

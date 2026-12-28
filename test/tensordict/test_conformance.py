@@ -685,7 +685,6 @@ _ALLOWED_OVERRIDES = {
         "unflatten_keys": _FLATTEN_COPY,
     },
     "_StoreStackElementView": {
-        "device": "settable, but leaf reads ignore it (FutureWarning until 0.17)",
         "flatten_keys": "works on an in-memory copy",
         "unflatten_keys": "works on an in-memory copy",
     },
@@ -1293,24 +1292,11 @@ _ROUND_TRIP_OUTCOMES = {
 
 # The pairs that filed bugs still break, as {(member, path): xfail reason}.
 _ROUND_TRIP_BUGS = {
-    **{
-        (member, "h5"): "#3263: from_h5 infers the batch sizes and loses the dim names"
-        for member in (
-            "dense_nested",
-            "unbatched",
-            "non_tensor",
-            "tensorclass",
-            "tensorclass_nested",
-            "tensorclass_in_td",
-            "dim_names",
-            "empty_batched",
-            "zero_dim_batch",
-            "zero_length_batch",
-        )
-    },
+    ("non_tensor", "h5"): "#4246: from_h5 gives a stored int back as a NumPy scalar",
     **{
         pair: "#3264: h5, zarr and .tdz files lose the UnbatchedTensor class"
         for pair in (
+            ("unbatched", "h5"),
             ("unbatched", "zarr"),
             ("unbatched", "memmap_archive"),
             ("unbatched_batch_shaped", "h5"),

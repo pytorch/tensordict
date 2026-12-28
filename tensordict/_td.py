@@ -24,7 +24,6 @@ from typing import (
     Type,
     TYPE_CHECKING,
 )
-from warnings import warn
 
 import numpy as np
 import tensordict.base as _td_base
@@ -70,6 +69,7 @@ from tensordict.base import (
     _NESTED_TENSORS_AS_LISTS,
     _packed_above,
     _raise_if_not_a_tensordict,
+    _raise_if_read_only,
     _register_tensor_class,
     _SCALAR_OR_LIST_TYPES,
     _SCALAR_TYPES,
@@ -132,7 +132,6 @@ from tensordict.utils import (
     _StringKeys,
     _StringOnlyDict,
     _unravel_key_to_tuple,
-    _user_stacklevel,
     _zip_strict,
     DeviceType,
     expand_as_right,
@@ -2637,10 +2636,9 @@ class TensorDict(TensorDictBase):
                     )
                 else:
                     if like and existsok and prefix is not None:
-                        # Warn on the calling thread: the executor's threads
-                        # do not see the caller's warning filters on
-                        # free-threaded builds.
-                        _warn_if_existing_file_smaller(
+                        # Check on the calling thread, before the job maps and
+                        # grows the file, so that the error comes at the call.
+                        _raise_if_existing_file_smaller(
                             value, key, _memmap_filename(prefix, key, robust_key)
                         )
                     fut = executor.submit(
@@ -2653,7 +2651,7 @@ class TensorDict(TensorDictBase):
                         like=like,
                         existsok=existsok,
                         robust_key=robust_key,
-                        warn_existing_size=False,
+                        check_existing_size=False,
                     )
                     futures.append(fut)
                     if own_futures is not None:
@@ -3020,19 +3018,14 @@ class TensorDict(TensorDictBase):
             if getattr(storage, "filename", None) is None and (
                 isinstance(shape, Tensor) or storage.nbytes()
             ):
-                # load_memmap and memmap_refresh_ drop such an entry, or load a
-                # stale file left at its path (#2952).
-                key = unravel_key(key)
-                warn(
+                # load_memmap and memmap_refresh_ would drop such an entry, or
+                # load a stale file left at its path (#2952).
+                raise RuntimeError(
                     "make_memmap_from_storage got a storage without a file, so "
-                    f"the entry {key!r} is not written to the directory of the "
-                    "tensordict: load_memmap and memmap_refresh_ drop it, or "
-                    "load a stale file left at its path. "
-                    "Starting with TensorDict 0.17, the default will change to "
-                    "raising a RuntimeError. Use make_memmap_from_tensor to "
-                    "copy the data into the directory.",
-                    FutureWarning,
-                    stacklevel=_user_stacklevel(),
+                    f"the entry {unravel_key(key)!r} would not be written to "
+                    "the directory of the tensordict. Use "
+                    "make_memmap_from_tensor to copy the data into the "
+                    "directory."
                 )
             metadata = _load_metadata(last_node._memmap_prefix)
             memmap_tensor = _populate_storage(
@@ -3074,7 +3067,7 @@ class TensorDict(TensorDictBase):
                 like=not copy_data,
                 existsok=existsok,
                 robust_key=robust_key,
-                warn_existing_size=False,
+                check_existing_size=False,
             )
         else:
             metadata = None
@@ -3499,6 +3492,7 @@ class TensorDict(TensorDictBase):
         name = method.__name__.lstrip("_")
         written = _Written(name, (*args, *kwargs.values()))
         copies = self._tree_of_copies(written)
+        _raise_if_read_only(written, name)
         result = method(copies, *args, **kwargs)
         if result is not copies:
             # broadcasting self returns a new tensordict and writes nothing
@@ -4513,10 +4507,8 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
     def _detach_(self) -> None:
         raise RuntimeError("Detaching a sub-tensordict in-place cannot be done.")
 
-    # Override: writes each filled entry with set_, which raises on a file
-    # opened read-only, where the base write-back would warn and skip it.
-    # Delete in 0.17, when in-place writes to read-only storage raise
-    # everywhere.
+    # Override: writes each filled entry with set_, which raises the error of
+    # the storage on a file opened read-only.
     def _masked_fill_(self, mask: Tensor, value: float | bool) -> Self:
         if _has_packed(self._source):
             raise NotImplementedError(_NO_PACKED_VIEW)
@@ -5048,8 +5040,8 @@ from tensordict._td_memmap import (
     _populate_empty,
     _populate_memmap,
     _populate_storage,
+    _raise_if_existing_file_smaller,
     _save_metadata,
     _TOP_LEVEL_SAVE,
     _update_metadata,
-    _warn_if_existing_file_smaller,
 )
