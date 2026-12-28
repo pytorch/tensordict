@@ -12911,6 +12911,57 @@ class TestLazyStackedTensorDict:
         assert result.stack_dim == stack_dim
         assert (result == expected).all()
 
+    @pytest.mark.parametrize("stack_dim", [0, 2])
+    @pytest.mark.parametrize("all_ones", [True, False])
+    def test_where_condition_size_one_stack_dim(self, stack_dim, all_ones):
+        # #2056: a condition of size 1 along the stack dim broadcasts to all
+        # members, as in TensorDict.where
+        lazy = lazy_stack(
+            [
+                TensorDict(
+                    a=torch.arange(6.0).view(2, 3) + i,
+                    b=torch.ones(2, 3, 2) * i,
+                    batch_size=[2, 3],
+                )
+                for i in range(2)
+            ],
+            stack_dim,
+        )
+        shape = [1] * 3 if all_ones else list(lazy.batch_size)
+        shape[stack_dim] = 1
+        cond = torch.arange(math.prod(shape)).view(shape) % 2 == 0
+        for other in (
+            -torch.ones(2, 1, 1) if stack_dim == 0 else -torch.ones(2),
+            -lazy.to_tensordict().double(),
+        ):
+            expected = lazy.to_tensordict().where(cond, other)
+            result = lazy.where(cond, other)
+            assert isinstance(result, LazyStackedTensorDict)
+            assert result.stack_dim == stack_dim
+            assert result.batch_size == expected.batch_size
+            for key in ("a", "b"):
+                assert result[key].dtype == expected[key].dtype
+                assert result[key].shape == expected[key].shape
+            assert (result == expected).all()
+
+    def test_where_tensordict_condition_tensor_other(self):
+        # #2056: a tensordict condition with a tensor `other` raises the
+        # TypeError of TensorDict.where
+        lazy = lazy_stack(
+            [
+                TensorDict(a=torch.arange(6.0).view(2, 3), batch_size=[2, 3])
+                for _ in range(2)
+            ]
+        )
+        cond = TensorDict(
+            a=torch.ones(2, 2, 3, dtype=torch.bool), batch_size=lazy.batch_size
+        )
+        for other in (-torch.ones(2), -torch.ones(2, 2, 3)):
+            with pytest.raises(TypeError):
+                lazy.to_tensordict().where(cond, other)
+            with pytest.raises(TypeError):
+                lazy.where(cond, other)
+
     def test_lazy_mask_nested_stack(self):
         # Boolean-masking a lazy stack whose constituents are themselves lazy
         # stacks: the per-constituent scalar masks must behave like new-axis

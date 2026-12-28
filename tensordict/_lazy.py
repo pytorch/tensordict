@@ -6593,7 +6593,18 @@ class LazyStackedTensorDict(TensorDictBase):
     def _where(self, condition, other, *, out, pad, update_batch_size):
         if condition.ndim < self.ndim:
             condition = expand_right(condition, self.batch_size)
-        condition = condition.unbind(self.stack_dim)
+        stack_dim = self.stack_dim
+        size = len(self.tensordicts)
+        if condition.shape[stack_dim] == 1 < size:
+            # a dense tensordict broadcasts a condition of size 1 along the stack
+            # dim: expand it to the batch shape, so that each member gets its part
+            condition = condition.expand(
+                *self.batch_size, *condition.shape[self.ndim :]
+            )
+        # with a tensordict condition, each member gets all of a tensor `other`,
+        # whose where raises the TypeError of the dense where
+        tensor_condition = not _is_tensor_collection(type(condition))
+        condition = condition.unbind(stack_dim)
         if _is_tensor_collection(type(other)):
             other = other.unbind(self.stack_dim)
 
@@ -6622,8 +6633,7 @@ class LazyStackedTensorDict(TensorDictBase):
         else:
             others = [other] * len(self.tensordicts)
             # A 0-dim tensor goes whole to each member, as a scalar does
-            if isinstance(other, Tensor) and other.ndim:
-                stack_dim = self.stack_dim
+            if isinstance(other, Tensor) and other.ndim and tensor_condition:
                 shape = tuple(other.shape)
                 if _has_packed(self):
                     # The checks below read the leaves of a Packed entry, which
@@ -6658,7 +6668,6 @@ class LazyStackedTensorDict(TensorDictBase):
                     other = _StackedOther(other)
             if isinstance(other, _StackedOther):
                 # each member broadcasts with its part of the tensor
-                size = len(self.tensordicts)
                 batch_sizes = (*other.batch_sizes, self.batch_size)
                 others = [
                     other._replace(
