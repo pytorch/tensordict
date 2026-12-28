@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import copy
 import dataclasses
+import enum
 import gc
 import importlib.util
 import inspect
@@ -390,8 +391,8 @@ def test_where_non_tensor_data():
 @pytest.mark.parametrize("value", [3, [1, 2]], ids=type)
 @pytest.mark.parametrize("setitem", [False, True], ids=["set_at_", "setitem"])
 def test_set_at_cast_non_tensor(setitem, value, lazy):
-    # The FutureWarning for a value cast to a tensor in a non-tensor entry
-    # (gh-2522) is skipped under compile, which traces no warnings.warn
+    # A number or a list goes into a non-tensor entry as non-tensor data with
+    # set_at_, and td[index] = value leaves the entry unchanged (gh-2522)
     def fn(td):
         if setitem:
             td[:2] = value
@@ -405,7 +406,32 @@ def test_set_at_cast_non_tensor(setitem, value, lazy):
     if lazy:
         td = lazy_stack(td.unbind(0))
     torch.compile(fn, fullgraph=True, backend="eager")(td)
-    assert torch.equal(td[1]["a"], torch.as_tensor(value))
+    assert td[1]["a"] == ("s" if setitem else value)
+
+
+@pytest.mark.parametrize(
+    "value", [3, 1.5, True, enum.IntEnum("Level", ["A"]).A], ids=type
+)
+def test_set_at_number_non_tensor_mask_graphs(value):
+    # #2522: set_at_ of a number with a mask into a non-tensor entry builds
+    # as many graphs as with NonTensorData(number), also for an int subclass
+    mask = torch.tensor([True, False, True])
+    frames = []
+    for written in (value, NonTensorData(value)):
+
+        def fn(td, written=written):
+            td.set_at_("a", written, mask)
+            return td
+
+        td = TensorDict(
+            a=NonTensorData("s", batch_size=[3]), b=torch.zeros(3), batch_size=[3]
+        )
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("eager")
+        torch.compile(fn, backend=counter)(td)
+        assert td.get("a").tolist() == [value, "s", value]
+        frames.append(counter.frame_count)
+    assert frames[0] == frames[1]
 
 
 @pytest.mark.parametrize("lazy", [False, True], ids=["dense", "lazy"])
@@ -530,8 +556,8 @@ def test_setitem_past_batch_dims_raises_compiled():
 @pytest.mark.parametrize("where", ["top", "nested", "lazy"])
 @pytest.mark.parametrize("flatten", [False, True])
 def test_state_dict_non_tensor_stack_compiles(where, flatten):
-    # #3721: the FutureWarning for a NonTensorStack that the state dict leaves
-    # out is skipped under compile, so the call compiles without a graph break
+    # #3721: the state dict of a NonTensorStack, which stores its values,
+    # compiles without a graph break
     if where == "lazy":
         td = lazy_stack(
             [
@@ -546,14 +572,30 @@ def test_state_dict_non_tensor_stack_compiles(where, flatten):
             batch_size=[2],
         )
         td["s" if where == "top" else ("n", "s")] = NonTensorStack("x", "y")
-    with pytest.warns(FutureWarning, match="NonTensorStack"):
-        expected = td.state_dict(flatten=flatten)["a"] + 1
+    expected = td.state_dict(flatten=flatten)["a"] + 1
     out = torch.compile(
         lambda td: td.state_dict(flatten=flatten)["a"] + 1,
         fullgraph=True,
         backend="eager",
     )(td)
     torch.testing.assert_close(out, expected)
+
+
+def test_load_flat_state_dict_non_tensor_stack_compiled_missing():
+    # #3721: compiled, a flat state dict leaves out a NonTensorStack that the
+    # destination lacks, as in 0.16, rather than adding an empty tensordict
+    src = TensorDict(x=torch.zeros(2), t=NonTensorStack("a", "b"), batch_size=[2])
+    sd = src.state_dict()
+
+    def load(td):
+        td.load_state_dict(sd)
+        return td
+
+    td = torch.compile(load, backend="eager")(
+        TensorDict(x=torch.ones(2), batch_size=[2])
+    )
+    assert list(td.keys()) == ["x"]
+    assert (td["x"] == 0).all()
 
 
 @pytest.mark.parametrize("op", ["copy_", "update_"])
@@ -2538,6 +2580,27 @@ class TestTD:
         assert data.get(("a", "b"))[0] == 10
         assert type(data).load_memmap(tmpdir).get(("a", "b"))[0] == 10
 
+    @pytest.mark.parametrize("kind", ["memmap", "mixed", "plain"])
+    def test_as_tensor_memmap(self, kind, mode, tmpdir):
+        # #2979: compiled as_tensor() gives plain tensors over the storage of
+        # the memory-mapped leaves, as eager code does, and keeps the others
+        data = TensorDict(a=torch.arange(3.0), b={"c": torch.ones(3)}, batch_size=[3])
+        if kind == "memmap":
+            data.memmap_(tmpdir)
+        elif kind == "mixed":
+            data["m"] = MemoryMappedTensor.from_tensor(torch.arange(3.0))
+        result = torch.compile(lambda td: td.as_tensor(), fullgraph=True, mode=mode)(
+            data
+        )
+        assert result.is_locked is data.is_locked
+        for key, leaf in data.items(True, True):
+            out = result.get(key)
+            assert type(out) is torch.Tensor
+            assert out.untyped_storage().data_ptr() == leaf.untyped_storage().data_ptr()
+            assert (out == leaf).all()
+            if type(leaf) is torch.Tensor:
+                assert out is leaf
+
     def test_split_across_batch_sizes(self, mode):
         # From the second batch size on, the batch size is dynamic: the split
         # sizes must be computed from a symbolic size under fullgraph=True.
@@ -3114,8 +3177,50 @@ class TestTD:
         assert result["nested"].batch_size == torch.Size(batch_size)
         assert result["nested", "a"].device == torch.device("meta")
 
+    @pytest.mark.parametrize("inner_batch_size", [[2, 3], [2], [], None])
+    def test_to_batch_size_new_device_deep(self, mode, inner_batch_size):
+        # #2374: the setter also sets the batch size of the nested tensordicts
+        # that the graph builds. None: a string entry, stored as NonTensorData
+        def to_meta(td):
+            return td.to("meta", batch_size=[2, 3])
+
+        if inner_batch_size is None:
+            m = "hello"
+        else:
+            m = TensorDict(x=torch.ones(2, 3, 5), batch_size=inner_batch_size)
+        td = TensorDict(n=TensorDict(m=m, batch_size=[2]), batch_size=[2])
+        to_meta_c = torch.compile(to_meta, fullgraph=True, mode=mode)
+        result = to_meta_c(td)
+        assert result["n"].batch_size == (2, 3)
+        assert result.get(("n", "m")).batch_size == (2, 3)
+        if inner_batch_size is None:
+            assert result["n", "m"] == "hello"
+        else:
+            assert result["n", "m", "x"].device == torch.device("meta")
+
+    @pytest.mark.parametrize("fullgraph", [True, False])
+    def test_to_batch_size_new_dtype_root_setattr(self, mode, fullgraph):
+        # #2374: a root TensorDict subclass with its own __setattr__, holding a
+        # nested tensordict with fewer batch dims
+        class Logged(TensorDict):
+            def __setattr__(self, key, value):
+                super().__setattr__(key, value)
+
+        def to_double(td):
+            return td.to(torch.float64, batch_size=[2, 3])
+
+        td = Logged(n=TensorDict(x=torch.zeros(2, 3), batch_size=[2]), batch_size=[2])
+        to_double_c = torch.compile(to_double, fullgraph=fullgraph, mode=mode)
+        result = to_double_c(td)
+        assert type(result) is Logged
+        assert result.batch_size == (2, 3)
+        assert result["n"].batch_size == (2, 3)
+        assert result["n", "x"].dtype == torch.float64
+        assert td["n"].batch_size == (2,)
+
     def test_to_batch_size_new_device_future_warning(self, mode):
-        # eager mode warns on this call; compiled code skips the warning
+        # compiled code sets the batch size as eager code does: the nested
+        # batch size and the names are kept (#2374)
         def to_meta(td):
             return td.to("meta", batch_size=[2, 3])
 
@@ -3125,8 +3230,9 @@ class TestTD:
             batch_size=[2],
             names=["r"],
         )
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            expected = to_meta(td)
+        expected = to_meta(td)
+        assert expected["nested"].batch_size == (2, 3, 4)
+        assert expected.names == ["r", None]
         to_meta_c = torch.compile(to_meta, fullgraph=True, mode=mode)
         result = to_meta_c(td)
         assert result.batch_size == expected.batch_size
@@ -3146,6 +3252,12 @@ class TestTD:
             batch_size=[2],
         ).lock_()
         to_double_c = torch.compile(to_double, fullgraph=True, mode=mode)
+        if batch_size == [2, 3]:
+            # the nested lazy stack would need more batch dims, as with the
+            # batch-size setter
+            with pytest.raises(RuntimeError):
+                to_double_c(td)
+            return
         result = to_double_c(td)
         assert result.batch_size == torch.Size(batch_size)
         assert result.is_locked

@@ -2020,13 +2020,14 @@ class TestGeneric:
         assert pin_memory_args == [True]
         assert out.is_consolidated()
         assert (out == td).all()
-        # Without pin_memory, with inplace=True, return_early=True, an
-        # accelerator device or a filename, self is still returned
+        # Without pin_memory, with inplace=True, return_early=True or a
+        # filename, self is still returned; another device is honored (#3116)
         assert td.consolidate() is td
         assert td.consolidate(pin_memory=True, inplace=True) is td
         assert td.consolidate(pin_memory=True, num_threads=2, return_early=True) is td
-        with pytest.warns(FutureWarning, match="ignores device='cuda'"):
-            assert td.consolidate(pin_memory=True, device="cuda") is td
+        meta = td.consolidate(pin_memory=True, device="meta")
+        assert meta is not td
+        assert meta.is_consolidated() and meta["b", "c"].device.type == "meta"
         filename = Path(tmpdir) / "file.td"
         td_file = td.contiguous().consolidate(filename=filename)
         assert td_file.consolidate(filename=filename, pin_memory=True) is td_file
@@ -2035,16 +2036,18 @@ class TestGeneric:
         assert td.consolidate(pin_memory=True) is td
 
     def test_consolidate_consolidated_ignored_args_warn(self, tmpdir):
-        # An already consolidated tensordict returns self and ignores device,
-        # share_memory and another filename: it warns about them, and announces
-        # that device and share_memory are honoured from TensorDict 0.17 (#3116)
+        # An already consolidated tensordict honors device and share_memory
+        # as one that is not consolidated does (#3116), and returns self for
+        # another filename, with a warning
         td = TensorDict(a=torch.zeros(3), b={"c": torch.ones(3)}).consolidate()
-        with pytest.warns(
-            FutureWarning, match="ignores device='meta'.*TensorDict 0.17"
-        ):
-            assert td.consolidate(device="meta") is td
-        with pytest.warns(FutureWarning, match="ignores share_memory=True"):
-            assert td.consolidate(share_memory=True) is td
+        meta = td.consolidate(device="meta")
+        assert meta is not td and meta.is_consolidated()
+        assert meta._consolidated["storage"].device == torch.device("meta")
+        assert meta["b", "c"].device == torch.device("meta")
+        shared_td = td.consolidate(share_memory=True)
+        assert shared_td is not td and shared_td.is_consolidated()
+        assert shared_td._consolidated["storage"].is_shared()
+        assert (shared_td == td).all()
         filename = Path(tmpdir) / "file.td"
         td_file = td.contiguous().consolidate(filename=filename)
         other = Path(tmpdir) / "other.td"
@@ -2064,6 +2067,24 @@ class TestGeneric:
         assert shared.consolidate(share_memory=True) is shared
         assert td_file.consolidate(filename=filename, share_memory=True) is td_file
         assert td_file.consolidate(share_memory=True) is td_file
+
+    def test_consolidate_consolidated_inplace(self, tmpdir):
+        # #3116: with inplace=True, a new device or shared memory is honored
+        # as for a tensordict that is not consolidated: a locked one raises,
+        # an unlocked one is consolidated in place
+        td = TensorDict(a=torch.zeros(3), b={"c": torch.ones(3)}).consolidate()
+        for kwargs in ({"device": "meta"}, {"share_memory": True}):
+            with pytest.raises(RuntimeError, match="Cannot modify locked TensorDict"):
+                td.consolidate(inplace=True, **kwargs)
+        assert td.consolidate(inplace=True) is td
+        filename = Path(tmpdir) / "file.td"
+        td.contiguous().consolidate(filename=filename)
+        loaded = TensorDict.from_consolidated(filename)
+        assert not loaded.is_locked
+        assert loaded.consolidate(device="meta", inplace=True) is loaded
+        assert loaded.is_consolidated()
+        assert loaded["b", "c"].device == torch.device("meta")
+        assert loaded._consolidated["storage"].device == torch.device("meta")
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
     def test_consolidate_pin_memory_consolidated_cuda(self):
@@ -4567,10 +4588,9 @@ print("done")
             ),
             batch_size=[2],
         )
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            result = td.to("meta", batch_size=[2, 3])
-        assert result.batch_size == (2, 3)
-        assert result["nested"].batch_size == (2, 3)
+        # a nested lazy stack keeps its batch size, as with the setter (#2374)
+        with pytest.raises(RuntimeError, match="Modifying the batch size of a lazy"):
+            td.to("meta", batch_size=[2, 3])
 
     @pytest.mark.parametrize("dest", ["meta", torch.float64])
     def test_to_device_batch_size_inplace(self, dest):
@@ -4599,12 +4619,12 @@ print("done")
     @pytest.mark.parametrize(
         "names,nested_batch_size,batch_size,result_nested_batch_size,warns",
         [
-            # nested batch sizes that the setter would keep and names warn
-            (None, [2, 3, 4], [2, 3], [2, 3], True),
+            # the setter keeps these nested batch sizes and the names
+            (None, [2, 3, 4], [2, 3], [2, 3, 4], True),
             (["r"], [2], [2, 3], [2, 3], True),
             (["r"], [2], [2], [2], True),
-            (None, [2, 3], [2], [2], True),
-            # the result stays the same in 0.17
+            (None, [2, 3], [2], [2, 3], True),
+            # results that 0.17 did not change
             (None, [2], [2, 3], [2, 3], False),
             (None, [2, 3], [2, 3], [2, 3], False),
             (None, [2], [2], [2], False),
@@ -4620,24 +4640,21 @@ print("done")
         warns,
         dest,
     ):
-        # When the device or dtype changes, to(batch_size=...) will keep the
-        # nested batch sizes and the names in 0.17 (#2374)
+        # When the device or dtype changes, to(batch_size=...) keeps the
+        # nested batch sizes and the names, as the setter does (#2374)
         td = TensorDict(
             a=torch.zeros(2, 3, 4),
             nested=TensorDict(b=torch.zeros(2, 3, 4), batch_size=nested_batch_size),
             batch_size=[2],
             names=names,
         )
-        if warns:
-            with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-                result = td.to(dest, batch_size=batch_size)
-        else:
-            with warnings.catch_warnings():
-                warnings.simplefilter("error")
-                result = td.to(dest, batch_size=batch_size)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            result = td.to(dest, batch_size=batch_size)
         assert result.batch_size == torch.Size(batch_size)
         assert result["nested"].batch_size == torch.Size(result_nested_batch_size)
-        assert result.names == [None] * len(batch_size)
+        expected_names = (names or [None]) + [None] * (len(batch_size) - 1)
+        assert result.names == expected_names
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             td.to(dest)
@@ -4717,8 +4734,8 @@ print("done")
             (("meta", torch.float64), {"non_blocking": False}, False, False),
             (("meta", torch.float64), {}, True, True),
             (("meta", torch.float64), {"non_blocking": True}, True, False),
-            # A positional True is ignored (the 0.17 FutureWarning)
-            (("meta", torch.float64, True), {}, True, True),
+            # A positional True is honored as the keyword is (#2958)
+            (("meta", torch.float64, True), {}, True, False),
         ],
     )
     @pytest.mark.parametrize("kind", ["td", "sub"])
@@ -4750,12 +4767,7 @@ print("done")
             warnings.simplefilter("always")
             result = td.to(*args, **kwargs)
         future = [x for x in w if issubclass(x.category, FutureWarning)]
-        if args[-1] is True:
-            assert len(future) == 1
-            assert "positional non_blocking=True" in str(future[0].message)
-            assert future[0].filename == __file__
-        else:
-            assert future == []
+        assert future == []
         assert calls and set(calls) == {leaf_non_blocking}
         assert bool(syncs) is synced
         assert result["a"].dtype == torch.float64
@@ -4937,7 +4949,7 @@ print("done")
     @pytest.mark.parametrize("dest", ["meta", torch.float64])
     def test_to_device_batch_size_nested_lazy(self, locked, batch_size, dest):
         # to(device_or_dtype, batch_size=...) moves the leaves of a nested
-        # lazy stack, locked or not (#2374)
+        # lazy stack, locked or not, and keeps it a lazy stack (#2374)
         td = TensorDict(
             lazy=lazy_stack(
                 [
@@ -4953,8 +4965,13 @@ print("done")
         )
         if locked:
             td.lock_()
-        with pytest.warns(FutureWarning, match="turns nested lazy stacks into"):
-            result = td.to(dest, batch_size=batch_size)
+        if batch_size == [2, 3]:
+            # the lazy stack would need more batch dims, as with the setter
+            with pytest.raises(RuntimeError, match="Modifying the batch size"):
+                td.to(dest, batch_size=batch_size)
+            return
+        result = td.to(dest, batch_size=batch_size)
+        assert isinstance(result["lazy"], LazyStackedTensorDict)
         assert result.batch_size == torch.Size(batch_size)
         assert result.is_locked is locked
         leaves = list(result.values(True, True))
@@ -4964,6 +4981,47 @@ print("done")
                 assert leaf.device == torch.device("meta")
             else:
                 assert leaf.dtype == torch.float64
+
+    @pytest.mark.parametrize("deep", [False, True])
+    @pytest.mark.parametrize("dest", ["meta", torch.float64, "cpu"])
+    def test_to_device_batch_size_nested_frozen(self, dest, deep):
+        # #2374: to(device_or_dtype, batch_size=...) gives a nested frozen
+        # tensorclass with fewer batch dims the batch size, as it builds the
+        # result, and leaves the input as it is
+        @tensorclass(frozen=True)
+        class Frozen:
+            x: torch.Tensor
+
+        inner = Frozen(x=torch.zeros(2, 3), batch_size=[2])
+        if deep:
+            inner = Frozen(x=inner, batch_size=[2])
+        td = TensorDict(t=inner, batch_size=[2])
+        result = td.to(dest, batch_size=[2, 3])
+        assert result.batch_size == (2, 3)
+        assert result["t"].batch_size == (2, 3)
+        assert td["t"].batch_size == (2,)
+        if deep:
+            assert result["t"].x.batch_size == (2, 3)
+            assert td["t"].x.batch_size == (2,)
+        # the setter of a frozen tensorclass still raises
+        with pytest.raises(AttributeError, match="cannot assign to field"):
+            td.batch_size = [2, 3]
+
+    def test_to_device_batch_size_root_setattr(self):
+        # #2374: to(device, batch_size=...) sets the batch size of the result
+        # through the __setattr__ of its class
+        seen = []
+
+        class Logged(TensorDict):
+            def __setattr__(self, key, value):
+                seen.append(key)
+                super().__setattr__(key, value)
+
+        td = Logged(a=torch.zeros(2, 3), batch_size=[2])
+        result = td.to("meta", batch_size=[2, 3])
+        assert type(result) is Logged
+        assert result.batch_size == (2, 3)
+        assert "batch_size" in seen
 
     @pytest.mark.skipif(not _has_h5py, reason="h5py needed for persistent tensordicts")
     def test_persistent_to_batch_size_same_device(self, tmp_path):
@@ -7608,8 +7666,7 @@ print("done")
 
         obj = MyClass(a=0, b=1)
         obj_td = TensorDict.from_dataclass(obj)
-        with pytest.warns(FutureWarning, match="keeping the Python value"):
-            obj_tc = TensorDict.from_dataclass(obj, as_tensorclass=True)
+        obj_tc = TensorDict.from_dataclass(obj, as_tensorclass=True)
         assert is_tensorclass(obj_tc)
         assert not is_tensorclass(obj_td)
 
@@ -11531,10 +11588,9 @@ print("done")
 
     @pytest.mark.parametrize("flatten", [True, False])
     @pytest.mark.parametrize("keep_vars", [True, False])
-    def test_state_dict_non_tensor_stack_warns(self, flatten, keep_vars):
-        # #3721: state_dict() leaves out the values of a NonTensorStack, and
-        # warns at the caller's line, once for each level that holds one,
-        # that 0.17 stores them
+    def test_state_dict_non_tensor_stack(self, flatten, keep_vars):
+        # #3721: state_dict() stores the values of a NonTensorStack, without a
+        # warning, and load_state_dict() writes them
         def make(texts):
             return TensorDict(
                 obs=torch.arange(3.0),
@@ -11544,31 +11600,22 @@ print("done")
             )
 
         src = make("abc")
-        with warnings.catch_warnings(record=True) as record:
-            warnings.simplefilter("always")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
             sd = src.state_dict(flatten=flatten, keep_vars=keep_vars)
-        # one warning for the top level, one for the level of ("n", "m")
-        assert [type(w.message) for w in record] == [FutureWarning, FutureWarning]
-        for w in record:
-            assert w.filename == __file__
-            assert "Starting with TensorDict 0.17, the default will change to" in str(
-                w.message
-            )
-        with pytest.warns(FutureWarning, match="leaves out the values"):
-            src.state_dict(flatten=flatten, keep_vars=keep_vars)
-        # The result is unchanged: the strings are not in the state dict
+        # the strings are in the metadata, not in the keys
         if flatten:
             assert list(sd.keys()) == ["obs"]
             assert set(sd._metadata) == {"", "text", "n", "n.m", "n.m.u"}
-            assert "_non_tensor" not in sd._metadata["text"]
+            assert sd._metadata["text"]["_non_tensor_stack"] == ["a", "b", "c"]
         else:
             assert list(sd.keys()) == ["obs", "text", "n"]
             assert list(sd["text"].keys()) == []
         dst = make("xyz")
         dst.load_state_dict(sd)
         assert dst["obs"].tolist() == [0.0, 1.0, 2.0]
-        assert dst.get("text").tolist() == ["x", "y", "z"]
-        assert dst.get(("n", "m", "u")).tolist() == ["x", "y", "z"]
+        assert dst.get("text").tolist() == ["a", "b", "c"]
+        assert dst.get(("n", "m", "u")).tolist() == ["a", "b", "c"]
 
     @pytest.mark.parametrize(
         "make",
@@ -11595,7 +11642,7 @@ print("done")
 
     def test_state_dict_non_tensor_stack_raise_does_not_warn(self):
         # #3721: a state_dict() call that raises does not warn, and the
-        # next call warns again
+        # next call stores the values
         td = TensorDict(
             {
                 "a.b": torch.zeros(3),
@@ -11608,8 +11655,65 @@ print("done")
             warnings.simplefilter("error", FutureWarning)
             with pytest.raises(KeyError, match="collide"):
                 td.state_dict()
-        with pytest.warns(FutureWarning, match="leaves out the values"):
-            td.state_dict(flatten=False)
+            sd = td.state_dict(flatten=False)
+        assert sd["text"]._metadata[""]["_non_tensor_stack"] == ["a", "b", "c"]
+
+    @pytest.mark.parametrize("flatten", [True, False])
+    def test_state_dict_non_tensor_stack_old_state_dict(self, flatten):
+        # #3721: a state dict without the values of a NonTensorStack, as
+        # TensorDict 0.16 wrote it, still loads, strict or not, and keeps the
+        # values of the destination
+        src = TensorDict(
+            obs=torch.arange(3.0), text=NonTensorStack("a", "b", "c"), batch_size=[3]
+        )
+        sd = src.state_dict(flatten=flatten)
+        metadata = sd._metadata["text"] if flatten else sd["text"]._metadata[""]
+        assert metadata.pop("_non_tensor_stack") == ["a", "b", "c"]
+        for strict in (True, False):
+            dst = TensorDict(
+                obs=torch.zeros(3), text=NonTensorStack("x", "y", "z"), batch_size=[3]
+            )
+            dst.load_state_dict(sd, strict=strict)
+            assert dst["obs"].tolist() == [0.0, 1.0, 2.0]
+            assert dst.get("text").tolist() == ["x", "y", "z"]
+
+    def test_state_dict_non_tensor_stack_weights_only(self):
+        # #3721: the values of a NonTensorStack survive torch.load with
+        # weights_only=True, and load into a NonTensorData entry
+        src = TensorDict(
+            obs=torch.arange(3.0),
+            text=NonTensorStack("a", "b", "c"),
+            n={"m": NonTensorStack.from_list([[1, 2], [3, 4], [5, 6]])},
+            batch_size=[3],
+        )
+        buffer = io.BytesIO()
+        torch.save(src.state_dict(), buffer)
+        buffer.seek(0)
+        sd = torch.load(buffer, weights_only=True)
+        dst = TensorDict(
+            obs=torch.zeros(3),
+            text="x",
+            n={"m": NonTensorData(0, batch_size=[3, 2])},
+            batch_size=[3],
+        ).lock_()
+        dst.load_state_dict(sd)
+        assert dst.get("text").tolist() == ["a", "b", "c"]
+        assert dst.get(("n", "m")).tolist() == [[1, 2], [3, 4], [5, 6]]
+        assert TensorDict().load_state_dict(sd, strict=False).get(
+            "text"
+        ).tolist() == list("abc")
+
+    @pytest.mark.parametrize("strict", [True, False])
+    def test_state_dict_non_tensor_stack_dotted_key(self, strict):
+        # #3721: a flat state dict with a dotted key loads into a destination
+        # without the NonTensorStack as before, with the dotted key kept whole
+        src = TensorDict(
+            {"a.b": torch.ones(2), "s": NonTensorStack("p", "q")}, batch_size=[2]
+        )
+        dst = TensorDict({"a.b": torch.zeros(2)}, batch_size=[2])
+        dst.load_state_dict(src.state_dict(), strict=strict)
+        assert list(dst.keys(True, True)) == ["a.b"]
+        assert dst["a.b"].tolist() == [1.0, 1.0]
 
     def test_state_dict_non_tensor_stack_017_spellings(self, tmp_path):
         # #3721: the ways that the warning names to keep the values run
@@ -12026,24 +12130,22 @@ print("done")
                 dtype=torch.float32,
             )
 
-    def test_make_memmap_from_storage_no_file_warns(self, tmpdir):
-        # #2952: load_memmap and memmap_refresh_ drop an entry made from a
-        # storage without a file in a tensordict with a directory.
+    def test_make_memmap_from_storage_no_file_raises(self, tmpdir):
+        # #2952: load_memmap and memmap_refresh_ would drop an entry made from
+        # a storage without a file in a tensordict with a directory.
         td_base = TensorDict({"a": torch.zeros(3)}).memmap_(Path(tmpdir) / "base")
         td = TensorDict().memmap_(Path(tmpdir) / "base")
         src = torch.arange(4.0)
-        with pytest.warns(FutureWarning, match="TensorDict 0.17, the default"):
-            entry = td.make_memmap_from_storage(
+        with pytest.raises(RuntimeError, match="storage without a file"):
+            td.make_memmap_from_storage(
                 "b", src.untyped_storage(), shape=[4], dtype=torch.float32
             )
-        # The entry still shares the storage of the caller.
-        src[0] = 10
-        assert entry[0] == 10
-        assert td["b"][0] == 10
-        with pytest.warns(FutureWarning, match="make_memmap_from_tensor"):
+        with pytest.raises(RuntimeError, match="make_memmap_from_tensor"):
             td.make_memmap_from_storage(
                 ("n", "c"), torch.ones(2).untyped_storage(), shape=[2]
             )
+        assert "b" not in td.keys()
+        assert ("n", "c") not in td.keys(True)
 
         with warnings.catch_warnings(record=True) as record:
             warnings.simplefilter("always")
@@ -16554,8 +16656,8 @@ print("done")
     @pytest.mark.parametrize("num_threads", [0, 2])
     def test_memmap_like_existing_file_size(self, tmpdir, num_threads):
         # https://github.com/pytorch/tensordict/issues/2968
-        # memmap_like maps an existing file as it is, and warns when its size
-        # is not that of the new leaf, which raises from TensorDict 0.17.
+        # memmap_like maps an existing file as it is, and raises when it is
+        # smaller than the new leaf.
         def memmap_like(prefix, **kwargs):
             with warnings.catch_warnings(record=True) as record:
                 warnings.simplefilter("always")
@@ -16581,13 +16683,10 @@ print("done")
         assert out["a"].tolist() == [1.0, 2.0]
         assert out["b"].tolist() == [1.0]
         assert messages == []
-        # a larger leaf grows the file with zeros, and warns
-        out, messages = memmap_like(prefix, a=torch.zeros(5), b=torch.zeros(2))
-        assert out["a"].tolist() == [1.0, 2.0, 3.0, 0.0, 0.0]
-        assert out["b"].tolist() == [1.0, 1.0]
-        assert len(messages) == 1
-        assert "TensorDict 0.17" in messages[0]
-        assert "a.memmap from 12 to 20 bytes" in messages[0]
+        # a larger leaf raises, and leaves the file as it is
+        with pytest.raises(RuntimeError, match=r"a\.memmap of 12 bytes, smaller"):
+            memmap_like(prefix, a=torch.zeros(5), b=torch.zeros(2))
+        assert (prefix / "a.memmap").stat().st_size == 12
         # new files are zero-filled, silently
         out, messages = memmap_like(Path(tmpdir) / "new", a=torch.ones(3))
         assert out["a"].tolist() == [0.0, 0.0, 0.0]
@@ -17801,9 +17900,7 @@ print("done")
         ],
     )
     def test_set_tuple_of_numbers_dtype(self, value, default_dtype):
-        # A tuple of numbers keeps NumPy's dtype until 0.17, with a
-        # FutureWarning where torch.tensor gives another dtype (#2679)
-        old = torch.as_tensor(np.asarray(value)).dtype
+        # A tuple of numbers gets the dtype that torch.tensor gives (#2679)
         default = torch.get_default_dtype()
         torch.set_default_dtype(default_dtype)
         try:
@@ -17814,22 +17911,9 @@ print("done")
                 td["b"] = value
         finally:
             torch.set_default_dtype(default)
-        assert td["a"].dtype == td["b"].dtype == old
+        assert td["a"].dtype == td["b"].dtype == new
         assert (td["a"] == torch.tensor(value)).all()
-        record = [w for w in record if issubclass(w.category, FutureWarning)]
-        if default_dtype == torch.float64 or old in (torch.int64, torch.bool):
-            assert old == new
-            assert not record
-        else:
-            assert old != new
-            assert len(record) == 2
-            for w in record:
-                assert w.filename == __file__
-                assert (
-                    f"stored as a {old} tensor today. Starting with TensorDict "
-                    f"0.17, the default will change to the tensor that "
-                    f"torch.tensor(value) gives ({new})"
-                ) in str(w.message)
+        assert not [w for w in record if issubclass(w.category, FutureWarning)]
 
     def test_set_unknown_kwargs_raises(self):
         # set raises a TypeError for unknown keywords, as set_ does (#2979)
@@ -17844,6 +17928,12 @@ print("done")
             warnings.simplefilter("error", FutureWarning)
             td.set("a", x, inplace=True, non_blocking=False)
             td.set("b", x)
+
+    def test_set_tuple_of_numbers_overflow(self):
+        # #2679: a tuple with an int that torch.tensor cannot hold keeps the
+        # dtype that NumPy gives it
+        td = TensorDict(a=(2**63, 1))
+        assert td["a"].dtype == torch.float64
 
     def test_set_tuple_no_warning(self):
         # Tuples that do not hold only Python numbers, and lists, do not warn (#2679)
@@ -19749,12 +19839,7 @@ print("done")
             return tensordict.is_inexact(value)
 
         name, args, kwargs = call
-        with (
-            pytest.warns(FutureWarning, match="type\\(\\) returns an unlocked")
-            if name == "type" and td_type == "locked"
-            else contextlib.nullcontext()
-        ):
-            out = getattr(td, name)(*args, cast_filter=cast_filter, **kwargs)
+        out = getattr(td, name)(*args, cast_filter=cast_filter, **kwargs)
         assert set(seen) == {
             ("x",),
             ("cells",),
@@ -19772,9 +19857,9 @@ print("done")
             # The leaves left out are not copied
             assert out["cells"] is td["cells"]
             assert out.get_non_tensor("info") == "info"
-        if td_type == "locked" and name != "type":
-            # type() does not propagate the lock until 0.17 (#2959), with or
-            # without cast_filter
+        if td_type == "locked":
+            # type() propagates the lock too (#2959), with or without
+            # cast_filter
             assert out.is_locked
         elif td_type == "lazy":
             assert isinstance(out, LazyStackedTensorDict)

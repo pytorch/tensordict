@@ -1652,16 +1652,16 @@ class TestFromTensordict:
 
     @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
     def test_from_tensordict_lazy_stack_read_only_inplace(self, tmp_path):
-        # A stack of files opened read-only stays unchanged, and warns
+        # A stack of files opened read-only raises and stays unchanged
         files = []
         for i in range(2):
             self._make_td().to_h5(tmp_path / f"{i}.h5").close()
             files.append(PersistentTensorDict.from_h5(tmp_path / f"{i}.h5"))
         state = PredictorState.from_tensordict(LazyStackedTensorDict(*files))
         before = state.to_tensordict()
-        with pytest.warns(FutureWarning, match="leaves the file unchanged"):
+        with pytest.raises(RuntimeError, match="opened read-only writes nothing"):
             state.add_(1.0)
-        with pytest.warns(FutureWarning, match="leaves the file unchanged"):
+        with pytest.raises(RuntimeError, match="opened read-only writes nothing"):
             state.update_(before + 1)
         torch.testing.assert_close(state.to_tensordict(), before)
 

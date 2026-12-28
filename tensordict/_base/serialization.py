@@ -715,6 +715,39 @@ def _check_flat_state_dict_keys(td, prefix: str) -> None:
         )
 
 
+def _build_non_tensor_stack(
+    values: list, ndim: int, device: torch.device | None
+) -> TensorDictBase:
+    """The ``NonTensorStack`` with ``ndim`` batch dims whose ``tolist()`` is ``values``."""
+    from tensordict.tensorclass import NonTensorData, NonTensorStack
+
+    if ndim > 1:
+        members = [_build_non_tensor_stack(item, ndim - 1, device) for item in values]
+    else:
+        members = [NonTensorData(data=item, device=device) for item in values]
+    return NonTensorStack(*members)
+
+
+def _load_non_tensor_stack(
+    td: TensorDictBase, key: str, metadata: dict[str, Any], assign: bool
+) -> None:
+    """Writes the ``NonTensorStack`` that ``state_dict`` stored as ``metadata`` under ``key`` of ``td``, for ``load_state_dict``."""
+    stack = _build_non_tensor_stack(
+        metadata["_non_tensor_stack"], len(metadata["batch_size"]), td.device
+    )
+    try:
+        td.set(key, stack, inplace=not assign)
+    except (RuntimeError, ValueError):
+        dest = td.get(key, None)
+        if assign or td._is_shared or td._is_memmap or not _is_non_tensor(type(dest)):
+            raise
+        # A NonTensorData holds one value for all its elements: put the stack in
+        # its place, also in a locked tensordict, as set_at_ does.
+        if td.is_locked:
+            stack.lock_()
+        td._set_str(key, stack, inplace=False, validated=False, ignore_lock=True)
+
+
 class _SavedFolder(weakref.ref):
     """A weakref to the tensordict of a tensorclass loaded from ``folder``."""
 
@@ -848,15 +881,12 @@ class _Serialization:
         ``"n"`` for the nested tensordict ``"n"``). In a nested state dict,
         each nested ``OrderedDict`` has its own ``_metadata``.
 
-        A :class:`~tensordict.NonTensorStack` entry, which holds one
-        non-tensor value per batch element, is left out except for its
-        metadata, and the call emits a ``FutureWarning``. Starting with
-        TensorDict 0.17, the default will change to storing these values in
-        the state dict, and :meth:`~.load_state_dict` will write them.
-        Excluding such entries before calling ``state_dict()``, and loading
-        with ``strict=False`` into a tensordict that already holds them,
-        gives the same result on both releases. :meth:`~.memmap` and
-        :meth:`~.load_memmap` save and read their values.
+        Non-tensor values are stored in ``_metadata`` too, and are not keys of
+        the state dict. A :class:`~tensordict.NonTensorStack` entry, which
+        holds one value per batch element, stores the list of its values
+        (since TensorDict 0.17), and :meth:`~.load_state_dict` writes them. To
+        keep the values of the destination, exclude such entries before
+        calling ``state_dict()``, and load with ``strict=False``.
 
         Args:
             destination (OrderedDict, optional): an ``OrderedDict`` to write the
@@ -904,27 +934,20 @@ class _Serialization:
             "batch_size": self.batch_size,
             "device": self.device,
         }
+        if self._is_non_tensor and (values := self.tolist()):
+            # a NonTensorStack has no keys: its values are part of the metadata
+            destination._metadata[metadata_key]["_non_tensor_stack"] = values
 
         dotted = False
-        # Set when this level leaves out the values of a NonTensorStack (#3721)
-        dropped = False
         for key, item in self.items():
             if "." in key:
                 dotted = True
-            cls = type(item)
-            if not _is_tensor_collection(cls):
+            if not _is_tensor_collection(type(item)):
                 if not keep_vars:
                     destination[prefix + key] = item.detach()
                 else:
                     destination[prefix + key] = item
                 continue
-            # A NonTensorStack writes its metadata but not its values. These
-            # are the reads of _is_non_tensor and _is_tensorclass, without
-            # their memo.
-            if getattr(cls, "_is_non_tensor", False) and not getattr(
-                cls, "_is_tensorclass", False
-            ):
-                dropped = True
             if flatten:
                 item.state_dict(
                     destination=destination,
@@ -938,27 +961,6 @@ class _Serialization:
                 )
         if flatten and (dotted or (not prefix.endswith(".") and "" in self.keys())):
             _check_flat_state_dict_keys(self, prefix)
-        # Dynamo can trace neither the frame walk of _user_stacklevel nor
-        # warnings.warn, so compiled calls skip the warning, as torch.var's
-        # does (#3720)
-        if dropped and not is_dynamo_compiling():
-            warnings.warn(
-                "state_dict() leaves out the values of NonTensorStack entries, "
-                "which hold one non-tensor value per batch element (as "
-                "td['text'] = ['a', 'b'] does), so load_state_dict() keeps the "
-                "values that the tensordict already holds. Starting with "
-                "TensorDict 0.17, the default will change to storing these "
-                "values in the state dict, and load_state_dict() will write "
-                "them. To get today's result when loading into a tensordict "
-                "that already holds these entries, without this warning, "
-                "exclude them before calling state_dict(), and pass "
-                "strict=False to load_state_dict(). To keep their "
-                "values, save with memmap() and read with load_memmap(), or "
-                "save their tolist() beside the state dict and set them after "
-                "load_state_dict().",
-                FutureWarning,
-                stacklevel=_user_stacklevel(),
-            )
         return destination
 
     def load_state_dict(
@@ -1016,7 +1018,24 @@ class _Serialization:
             if _metadata is not None:
                 sd_keys = set(state_dict.keys())
                 self_keys = set(self.keys())
-                from_flatten = sd_keys != self_keys
+                from_flatten = sd_keys != self_keys or (
+                    # the values of a NonTensorStack that self does not have
+                    # are in no key: only a flat state dict has them here.
+                    # Unflattening would split a dotted key of self (#3133).
+                    # Compiled code can't load them and would add an empty
+                    # tensordict, so it leaves the entry out, as 0.16 did.
+                    not is_compiling()
+                    # perf: skip the any() below, False when "" is the only
+                    # level, as for a tensordict without nested entries
+                    and (len(_metadata) > 1 or "" not in _metadata)
+                    and any(
+                        level
+                        and isinstance(level_metadata, dict)
+                        and "_non_tensor_stack" in level_metadata
+                        for level, level_metadata in _metadata.items()
+                    )
+                    and not any("." in key for key in sd_keys)
+                )
             else:
                 from_flatten = False
 
@@ -1086,8 +1105,24 @@ class _Serialization:
         if device is not None and self.device is not None and device != self.device:
             raise RuntimeError("Loading data from another device is not yet supported.")
 
+        if (
+            self._is_non_tensor
+            and _metadata is not None
+            and "_non_tensor_stack" in local_metadata
+        ):
+            self.update_(
+                _build_non_tensor_stack(
+                    local_metadata["_non_tensor_stack"], len(batch_size), self.device
+                )
+            )
+            return self
+
         for key, item in state_dict.items():
             if isinstance(item, dict):
+                item_metadata = getattr(item, "_metadata", {}).get("", {})
+                if "_non_tensor_stack" in item_metadata:
+                    _load_non_tensor_stack(self, key, item_metadata, assign)
+                    continue
                 dest = self.get(key, None)
                 if dest is None:
                     dest = self.empty()
@@ -1409,22 +1444,20 @@ class _Serialization:
         ``consolidate()`` on it first
         (see :ref:`Consolidated files <saving-torch-save-views>`).
 
-        If the tensordict is already consolidated, ``self`` is returned and
-        the other arguments are ignored, except ``pin_memory=True``: a
+        If the tensordict is already consolidated, a ``device`` other than
+        the one of its storage, and ``share_memory=True`` with a storage that
+        is not in shared memory, are honored as for a tensordict that is not
+        consolidated (since TensorDict 0.17): the call returns a new
+        consolidated tensordict, or with ``inplace=True`` consolidates it in
+        place, which raises if it is locked. Otherwise ``self`` is returned
+        and the other arguments are ignored, except ``pin_memory=True``: a
         storage on the CPU that is not pinned is then copied into a pinned
         one, and a new tensordict is returned, unless ``filename``,
         ``inplace=True``, ``return_early=True`` with ``num_threads > 1`` or a
         ``device`` other than the CPU is given, or no accelerator is
         available. A ``filename`` other than its own
         file writes nothing and emits a :class:`UserWarning`:
-        ``td.contiguous().consolidate(filename=other)`` writes a new file. A
-        ``device`` other than the one of the storage, and
-        ``share_memory=True`` with a storage that is not in shared memory,
-        are ignored with a :class:`FutureWarning`. Starting with TensorDict
-        0.17, the default will change to honouring them, as for a tensordict
-        that is not consolidated: the call will return a new consolidated
-        tensordict. ``td.contiguous().consolidate(...)`` gives that result
-        now.
+        ``td.contiguous().consolidate(filename=other)`` writes a new file.
 
         Args:
             filename (str or Path, optional): a file to use as the storage. The
@@ -1556,68 +1589,55 @@ class _Serialization:
             self._update_consolidated_metadata()
             consolidated = self._consolidated
             storage = consolidated["storage"]
-            if (
-                filename is not None
-                and consolidated.get("filename") == Path(filename).resolve()
-                and consolidated["file_id"] == _file_id(filename)
-            ):
-                _write_consolidated_metadata(
-                    filename,
-                    consolidated["metadata"],
-                    data_size=consolidated["storage"].numel(),
-                )
-                consolidated["file_id"] = _file_id(filename)
-            elif filename is not None:
-                if consolidated.get("filename") is None:
-                    reason = (
-                        "it has no file of its own to rewrite (it was "
-                        "consolidated in memory or loaded with "
-                        "from_consolidated)"
-                    )
-                else:
-                    reason = "only the file it was consolidated into is rewritten"
-                warnings.warn(
-                    f"consolidate(filename={str(filename)!r}) writes nothing: "
-                    f"the tensordict is already consolidated, and {reason}. "
-                    "Call td.contiguous().consolidate(filename=...) to write a "
-                    "new file.",
-                    UserWarning,
-                    stacklevel=_user_stacklevel(),
-                )
-            ignored = []
-            if device is not None:
-                try:
-                    device = torch.device(device)
-                except (RuntimeError, TypeError):
-                    # An invalid device is ignored as well, as before
-                    device = storage.device
-                if device.type != storage.device.type or (
-                    device.type != "cpu"
-                    and device.index is not None
-                    and device.index != storage.device.index
-                ):
-                    ignored.append(f"device={str(device)!r}")
-            if (
+            # A new device, or shared memory, is honored as for a tensordict
+            # that is not consolidated
+            moves = (
                 share_memory
                 and filename is None
                 and storage.device.type == "cpu"
                 and not storage.is_shared()
-            ):
-                ignored.append("share_memory=True")
-            if ignored:
-                warnings.warn(
-                    f"consolidate() ignores {' and '.join(ignored)} on a "
-                    "tensordict that is already consolidated, and returns it "
-                    "as is. Starting with TensorDict 0.17, the default will "
-                    "change to honouring "
-                    f"{'them' if len(ignored) > 1 else 'it'}, as for a "
-                    "tensordict that is not consolidated, and returning a new "
-                    "consolidated tensordict. Call "
-                    "td.contiguous().consolidate(...) to get that result now.",
-                    FutureWarning,
-                    stacklevel=_user_stacklevel(),
+            )
+            if device is not None and not moves:
+                try:
+                    target = torch.device(device)
+                except (RuntimeError, TypeError):
+                    # An invalid device is ignored, as before
+                    target = storage.device
+                moves = target.type != storage.device.type or (
+                    target.type != "cpu"
+                    and target.index is not None
+                    and target.index != storage.device.index
                 )
-            return self
+            if not moves:
+                if (
+                    filename is not None
+                    and consolidated.get("filename") == Path(filename).resolve()
+                    and consolidated["file_id"] == _file_id(filename)
+                ):
+                    _write_consolidated_metadata(
+                        filename,
+                        consolidated["metadata"],
+                        data_size=consolidated["storage"].numel(),
+                    )
+                    consolidated["file_id"] = _file_id(filename)
+                elif filename is not None:
+                    if consolidated.get("filename") is None:
+                        reason = (
+                            "it has no file of its own to rewrite (it was "
+                            "consolidated in memory or loaded with "
+                            "from_consolidated)"
+                        )
+                    else:
+                        reason = "only the file it was consolidated into is rewritten"
+                    warnings.warn(
+                        f"consolidate(filename={str(filename)!r}) writes nothing: "
+                        f"the tensordict is already consolidated, and {reason}. "
+                        "Call td.contiguous().consolidate(filename=...) to write a "
+                        "new file.",
+                        UserWarning,
+                        stacklevel=_user_stacklevel(),
+                    )
+                return self
 
         (
             metadata_dict,
@@ -2836,10 +2856,9 @@ class _Serialization:
         value first. New files are filled with zeros. A file that already
         exists at the path of a leaf (with ``existsok=True``) is mapped as it
         is and keeps its content, which lets you reopen a buffer, or its
-        start with a smaller leaf. If the file is smaller than the leaf, it
-        is grown with zeros and a ``FutureWarning`` is emitted. Starting with
-        TensorDict 0.17, the default will change to raising a
-        ``RuntimeError`` in that case. A file written with another dtype or
+        start with a smaller leaf. If the file is smaller than the leaf, the
+        call raises a ``RuntimeError`` (since TensorDict 0.17). A file
+        written with another dtype or
         shape is not detected otherwise, and its bytes are read as the new
         dtype. An archive (``".tdz"``) is always
         rebuilt with zeros. The tensordict is not changed. See

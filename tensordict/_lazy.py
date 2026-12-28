@@ -87,18 +87,18 @@ from tensordict.base import (
     _NestedReadsCopies,
     _on_copies,
     _packed_above,
-    _READ_ONLY_CALL,
+    _raise_if_read_only,
+    _raise_read_only,
+    _reads_copies_under,
     _register_tensor_class,
     _rename_entries,
+    _SCALAR_OR_LIST_TYPES,
     _SELF_NESTING_ERROR,
-    _SET_AT_CAST_TYPES,
     _set_at_each_key,
     _set_lazy_stack_type,
     _StackedOther,
     _unwrap,
     _UPDATE_ROOT,
-    _warn_read_only,
-    _warn_set_at_cast,
     _write_back_members,
     _Written,
     CompatibleType,
@@ -1192,6 +1192,40 @@ def _is_plain_tensor(tensor) -> bool:
     )
 
 
+def _holds_read_only_file(td: TensorDictBase, keys: list | None) -> bool:
+    """Whether ``td`` is or holds a tensordict stored in a file opened read-only, such as an h5 file, that ``td.update_(..., keys_to_update=keys)`` can write.
+
+    With ``keys``, only the entries that ``_reads_copies_under`` reads are
+    read where ``td`` reads no copies itself. No data of a file is read.
+    """
+    if type(td) is not TensorDict:
+        td = _unwrap(td)
+        if td._reads_return_copies:
+            return td._storage_is_read_only()
+    elif keys is not None:
+        # the walk of _reads_copies_under, for the common case at less cost
+        for key in keys:
+            node = td
+            for part in key:
+                node = node._tensordict.get(part)
+                if type(node) is not TensorDict:
+                    break
+            if type(node) is not Tensor:
+                break
+        else:
+            # each key leads through exact TensorDicts to a tensor
+            return False
+    if keys is not None and not _reads_copies_under(td, keys):
+        return False
+    if isinstance(td, LazyStackedTensorDict):
+        return any(_holds_read_only_file(member, None) for member in td.tensordicts)
+    return any(
+        _holds_read_only_file(value, None)
+        for value in td.values()
+        if _is_tensor_collection(type(value)) and not _is_non_tensor(type(value))
+    )
+
+
 def _reorders_members(sources, dests, *, traced_by_is: bool = False) -> bool:
     """Whether a source of ``sources`` is a member of ``dests`` at another position.
 
@@ -1967,7 +2001,7 @@ class LazyStackedTensorDict(TensorDictBase):
     # stack dim. None if these dims have no names.
     _empty_stack_names = None
     _lazy = True
-    _set_at_warns_cast = True
+    _set_at_each_key_skips_non_tensor = True
     _leaves_built_on_read = True
     _inplace_shape_ops_unsupported = True
     _flatten_lenient = True
@@ -3266,14 +3300,7 @@ class LazyStackedTensorDict(TensorDictBase):
         )
 
     def _set_at_str(
-        self,
-        key,
-        value,
-        index,
-        *,
-        validated,
-        non_blocking: bool,
-        warn_cast: bool = True,
+        self, key, value, index, *, validated, non_blocking: bool, index_read=False
     ):
         if not self._is_vmapped and self._ellipsis_covers_entry_dims(key, index):
             # torch reads the index on the entry, where the Ellipsis also
@@ -3287,15 +3314,14 @@ class LazyStackedTensorDict(TensorDictBase):
             return self
         if not validated and not self._is_vmapped and isinstance(value, numbers.Number):
             # each member writes a Python scalar in the dtype of its entry, as
-            # torch does. A non-tensor entry casts it to a tensor: only the
-            # first member warns, once for the whole stack.
+            # torch does, or as non-tensor data into a non-tensor entry
             self._set_at_members(
                 key,
                 value,
                 index,
                 validated=False,
                 non_blocking=non_blocking,
-                warn_cast=warn_cast,
+                index_read=index_read,
             )
             return self
         converted = False
@@ -3361,22 +3387,29 @@ class LazyStackedTensorDict(TensorDictBase):
             if is_tensor_collection(entry) and not is_non_tensor(entry):
                 # the value is written to each entry of the nested tensordicts
                 if (
-                    warn_cast
-                    and isinstance(original, _SET_AT_CAST_TYPES)
+                    isinstance(original, _SCALAR_OR_LIST_TYPES)
                     and entry._has_non_tensor
                     and not (self._is_shared or self._is_memmap)
                 ):
-                    _warn_set_at_cast(None, original)
-                self._get_str(key, NO_DEFAULT)[index] = value
+                    # as td[index] = value does, which leaves the non-tensor
+                    # entries unchanged
+                    value = original
+                dest = self._get_str(key, NO_DEFAULT)
+                if is_tensorclass(dest):
+                    dest = dest._tensordict
+                dest[index] = value
                 return self
             if (
-                warn_cast
-                and getattr(type(entry), "_is_non_tensor", False)
-                and isinstance(original, _SET_AT_CAST_TYPES)
+                getattr(type(entry), "_is_non_tensor", False)
+                and isinstance(original, _SCALAR_OR_LIST_TYPES)
                 # shared and memmap members refuse the write
                 and not (self._is_shared or self._is_memmap)
             ):
-                _warn_set_at_cast(key, original)
+                # each member stores the whole value as non-tensor data
+                self._set_at_members(
+                    key, original, index, validated=False, non_blocking=non_blocking
+                )
+                return self
             feature_ndim = entry.ndim
             if not _is_unbatched(entry):
                 feature_ndim -= entry_batch_dims
@@ -3424,28 +3457,29 @@ class LazyStackedTensorDict(TensorDictBase):
         )
 
     def _set_at_members(
-        self, key, value, index, *, validated, non_blocking: bool, warn_cast=False
+        self, key, value, index, *, validated, non_blocking: bool, index_read=False
     ):
         """Write ``value``, the same for every element, at ``index`` of each member that the index reaches.
 
-        With ``warn_cast``, the first member may warn of a cast to a tensor in
-        a non-tensor entry, and the others do not.
+        With ``index_read``, from ``td[index] = value``, the members that take
+        it write a number into their nested collections directly.
         """
         for member, member_index, _ in self._split_index(index).parts:
             td = self.tensordicts[member]
             member_index = () if member_index is None else member_index
-            # the members of a NonTensorStack are NonTensorData tensorclasses,
-            # which do not have the attribute
-            if getattr(type(td), "_set_at_warns_cast", False):
+            # only TensorDict and LazyStackedTensorDict members take
+            # index_read; tensorclasses do not have the attribute
+            if index_read and getattr(
+                type(td), "_set_at_each_key_skips_non_tensor", False
+            ):
                 td._set_at_str(
                     key,
                     value,
                     member_index,
                     validated=validated,
                     non_blocking=non_blocking,
-                    warn_cast=warn_cast,
+                    index_read=True,
                 )
-                warn_cast = False
             else:
                 td._set_at_str(
                     key,
@@ -4029,7 +4063,7 @@ class LazyStackedTensorDict(TensorDictBase):
     def _add_batch_dim(self, *, in_dim, vmap_level):
         if self.is_memmap():
             td = LazyStackedTensorDict.lazy_stack(
-                [td.cpu()._as_tensor(warn=False) for td in self.tensordicts], 0
+                [td.cpu().as_tensor() for td in self.tensordicts], 0
             )
         else:
             td = self
@@ -4564,24 +4598,15 @@ class LazyStackedTensorDict(TensorDictBase):
 
     # Override: where a member reads copies, each member zeros itself, so that
     # a file member writes zeros without reading its data, as one file does
-    # (_fills_without_reading). A read-only member is left unchanged, with one
-    # warning for the call, as in the other in-place methods of a stack.
+    # (_fills_without_reading). A read-only member raises before any member
+    # is written, as in the other in-place methods of a stack.
     def zero_(self) -> Self:
         if not self._reads_return_copies:
             return self._zero_()
-        running = getattr(_READ_ONLY_CALL, "running", False)
-        _READ_ONLY_CALL.running = True
-        try:
-            for td in self.tensordicts:
-                # a nested stack skips its own read-only members
-                if isinstance(td, LazyStackedTensorDict) or not (
-                    td._storage_is_read_only()
-                ):
-                    td.zero_()
-        finally:
-            _READ_ONLY_CALL.running = running
         if self._storage_is_read_only():
-            _warn_read_only("zero_")
+            _raise_read_only("zero_")
+        for td in self.tensordicts:
+            td.zero_()
         return self
 
     # Override: the base implementation reads the leaves of the stack under
@@ -4594,6 +4619,7 @@ class LazyStackedTensorDict(TensorDictBase):
         name = method.__name__.lstrip("_")
         written = _Written(name, (*args, *kwargs.values()))
         copies = self._stack_of_copies(written)
+        _raise_if_read_only(written, name)
         result = method(copies, *args, **kwargs)
         if result is not copies:
             # broadcasting self returns a new tensordict and writes nothing
@@ -6137,17 +6163,30 @@ class LazyStackedTensorDict(TensorDictBase):
                 _UPDATE_ROOT.roots = (*roots, [self, None])
         try:
             # the members on other routes are written first: one that raises
-            # leaves the planned members unchanged
-            for td_dest, td_source, plan in _zip_strict(
-                self.tensordicts, pieces, plans
+            # leaves the planned members unchanged. Of these, the members that
+            # hold a file opened read-only go first, so that their error comes
+            # before any other member is written.
+            tds = self.tensordicts
+            others = [i for i, plan in enumerate(plans) if plan is None]
+            if (
+                len(others) > 1
+                # is_compiling() first: compiled code never reads the flag.
+                # Only a PersistentTensorDict, which sets it, is read-only.
+                and (is_compiling() or _td_base._FILES_OPENED)
+                and any(
+                    _holds_read_only_file(tds[i], keys_to_update) for i in others[1:]
+                )
             ):
-                if plan is None:
-                    td_dest.update_(
-                        td_source,
-                        clone=clone,
-                        non_blocking=non_blocking,
-                        keys_to_update=keys_to_update,
-                    )
+                others.sort(
+                    key=lambda i: not _holds_read_only_file(tds[i], keys_to_update)
+                )
+            for i in others:
+                tds[i].update_(
+                    pieces[i],
+                    clone=clone,
+                    non_blocking=non_blocking,
+                    keys_to_update=keys_to_update,
+                )
             if dests:
                 try:
                     _copy_leaves(dests, sources, non_blocking)

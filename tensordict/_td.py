@@ -24,7 +24,6 @@ from typing import (
     Type,
     TYPE_CHECKING,
 )
-from warnings import warn
 
 import numpy as np
 import tensordict.base as _td_base
@@ -68,11 +67,12 @@ from tensordict.base import (
     _NESTED_TENSORS_AS_LISTS,
     _packed_above,
     _raise_if_not_a_tensordict,
+    _raise_if_read_only,
     _register_tensor_class,
+    _SCALAR_OR_LIST_TYPES,
     _SCALAR_TYPES,
     _select_entry,
     _SELF_NESTING_ERROR,
-    _SET_AT_CAST_TYPES,
     _set_at_each_key,
     _set_subtensordict_type,
     _set_tensordict_type,
@@ -80,8 +80,6 @@ from tensordict.base import (
     _UNSET,
     _unwrap,
     _update_selected_entry,
-    _warn_scalar_over_non_tensor,
-    _warn_set_at_cast,
     _wrap_extra_state,
     _write_back_members,
     _Written,
@@ -130,7 +128,6 @@ from tensordict.utils import (
     _StringKeys,
     _StringOnlyDict,
     _unravel_key_to_tuple,
-    _user_stacklevel,
     _zip_strict,
     DeviceType,
     expand_as_right,
@@ -478,7 +475,7 @@ class TensorDict(TensorDictBase):
     """
 
     _td_dim_names = None
-    _set_at_warns_cast = True
+    _set_at_each_key_skips_non_tensor = True
 
     def __init__(
         self,
@@ -1862,26 +1859,22 @@ class TensorDict(TensorDictBase):
                 device = self._device
                 validated = device is None or value._device == device
             if not validated:
-                original = value
-                value = self._validate_value(
-                    value, check_shape=True, non_blocking=non_blocking, key=key
-                )
-                # a scalar is converted to a tensor: check the type only when it
-                # replaces a NonTensorData entry, not a NonTensorStack, and the
-                # write below goes through (not in place, not locked)
                 if (
                     not inplace
-                    and original is not value
                     and not self._batch_size
-                    and not (self._is_locked and not ignore_lock)
+                    and isinstance(value, _SCALAR_TYPES)
+                    and is_non_tensor(dest := self._tensordict.get(key))
+                    and is_tensorclass(dest)
                 ):
-                    dest = self._tensordict.get(key)
-                    if (
-                        is_non_tensor(dest)
-                        and is_tensorclass(dest)
-                        and isinstance(original, _SCALAR_TYPES)
-                    ):
-                        _warn_scalar_over_non_tensor(key, original)
+                    # a number stays non-tensor data over a NonTensorData
+                    # entry, but not over a NonTensorStack (#1199)
+                    from tensordict.tensorclass import NonTensorData
+
+                    value = self._validate_value(NonTensorData(data=value))
+                else:
+                    value = self._validate_value(
+                        value, check_shape=True, non_blocking=non_blocking, key=key
+                    )
         if not inplace:
             if self._is_locked and not ignore_lock:
                 raise RuntimeError(_LOCK_ERROR)
@@ -1993,7 +1986,7 @@ class TensorDict(TensorDictBase):
     )
 
     def _set_at_str(
-        self, key, value, idx, *, validated, non_blocking: bool, warn_cast: bool = True
+        self, key, value, idx, *, validated, non_blocking: bool, index_read=False
     ):
         tensor_in = self._get_str(key, NO_DEFAULT)
         converted = False
@@ -2004,16 +1997,39 @@ class TensorDict(TensorDictBase):
                 and not is_non_tensor(tensor_in)
             ):
                 # each entry of the nested tensordict casts the scalar
-                nested = (
-                    tensor_in._tensordict if is_tensorclass(tensor_in) else tensor_in
-                )
-                if warn_cast or not type(nested)._set_at_warns_cast:
-                    tensor_in[idx] = value
-                else:
-                    # td[index] = value has decided whether to warn
-                    _set_at_each_key(nested, value, idx, warn_cast=False)
+                if index_read:
+                    # td[index] = value has read the index: write the fields
+                    # directly, as 0.16 did, and not through the __setitem__
+                    # of the nested class, which may be its own
+                    nested = (
+                        tensor_in._tensordict
+                        if is_tensorclass(tensor_in)
+                        else tensor_in
+                    )
+                    if type(nested)._set_at_each_key_skips_non_tensor:
+                        _set_at_each_key(nested, value, idx)
+                        return self
+                tensor_in[idx] = value
                 return self
             original = value
+            if (
+                # perf: the entry first, a tensor for most writes
+                type(tensor_in) is not Tensor
+                and getattr(type(tensor_in), "_is_non_tensor", False)
+                # the numbers that the cast below holds: others still raise
+                and (
+                    isinstance(value, float)
+                    or (isinstance(value, int) and -(2**63) <= value < 2**63)
+                )
+                # shared and memmap containers refuse the write below
+                and not (self._is_shared or self._is_memmap)
+            ):
+                # a number is stored whole in each element, as non-tensor
+                # data (#2522): wrapped before the cast, which would put an
+                # op in a compiled graph
+                from tensordict.tensorclass import NonTensorData
+
+                value = NonTensorData(data=value)
             value = _cast_scalar(value, tensor_in)
             converted = not is_tensor_collection(value)
             value = self._validate_value(
@@ -2021,19 +2037,30 @@ class TensorDict(TensorDictBase):
             )
             validated = True
             if (
-                warn_cast
-                and type(tensor_in) is not Tensor
-                and isinstance(original, _SET_AT_CAST_TYPES)
+                type(tensor_in) is not Tensor
+                and isinstance(original, _SCALAR_OR_LIST_TYPES)
                 and not is_tensor_collection(value)
                 # shared and memmap containers refuse the write below
                 and not (self._is_shared or self._is_memmap)
             ):
                 if getattr(type(tensor_in), "_is_non_tensor", False):
-                    _warn_set_at_cast(key, original)
+                    # so is a list of numbers, which only the cast tells from
+                    # a list of strings
+                    from tensordict.tensorclass import NonTensorData
+
+                    value = self._validate_value(
+                        NonTensorData(data=original), check_shape=False
+                    )
                 elif is_tensor_collection(tensor_in) and tensor_in._has_non_tensor:
-                    # written into each entry of the nested tensordict, as
-                    # td[index] = value does
-                    _warn_set_at_cast(None, original)
+                    # as td[index] = value does, which leaves the non-tensor
+                    # entries unchanged
+                    nested = (
+                        tensor_in._tensordict
+                        if is_tensorclass(tensor_in)
+                        else tensor_in
+                    )
+                    nested[idx] = original
+                    return self
 
         if is_non_tensor(value) and not (self._is_shared or self._is_memmap):
             if (
@@ -2140,7 +2167,7 @@ class TensorDict(TensorDictBase):
             #         inplace=False,
             #         ignore_lock=True,
             #     )
-            return
+            return self
 
         # torch reads a tuple inside an index as a list (#3632)
         tensor_out = _set_item(
@@ -2585,10 +2612,9 @@ class TensorDict(TensorDictBase):
                     )
                 else:
                     if like and existsok and prefix is not None:
-                        # Warn on the calling thread: the executor's threads
-                        # do not see the caller's warning filters on
-                        # free-threaded builds.
-                        _warn_if_existing_file_smaller(
+                        # Check on the calling thread, before the job maps and
+                        # grows the file, so that the error comes at the call.
+                        _raise_if_existing_file_smaller(
                             value, key, _memmap_filename(prefix, key, robust_key)
                         )
                     fut = executor.submit(
@@ -2601,7 +2627,7 @@ class TensorDict(TensorDictBase):
                         like=like,
                         existsok=existsok,
                         robust_key=robust_key,
-                        warn_existing_size=False,
+                        check_existing_size=False,
                     )
                     futures.append(fut)
                     if own_futures is not None:
@@ -2968,19 +2994,14 @@ class TensorDict(TensorDictBase):
             if getattr(storage, "filename", None) is None and (
                 isinstance(shape, Tensor) or storage.nbytes()
             ):
-                # load_memmap and memmap_refresh_ drop such an entry, or load a
-                # stale file left at its path (#2952).
-                key = unravel_key(key)
-                warn(
+                # load_memmap and memmap_refresh_ would drop such an entry, or
+                # load a stale file left at its path (#2952).
+                raise RuntimeError(
                     "make_memmap_from_storage got a storage without a file, so "
-                    f"the entry {key!r} is not written to the directory of the "
-                    "tensordict: load_memmap and memmap_refresh_ drop it, or "
-                    "load a stale file left at its path. "
-                    "Starting with TensorDict 0.17, the default will change to "
-                    "raising a RuntimeError. Use make_memmap_from_tensor to "
-                    "copy the data into the directory.",
-                    FutureWarning,
-                    stacklevel=_user_stacklevel(),
+                    f"the entry {unravel_key(key)!r} would not be written to "
+                    "the directory of the tensordict. Use "
+                    "make_memmap_from_tensor to copy the data into the "
+                    "directory."
                 )
             metadata = _load_metadata(last_node._memmap_prefix)
             memmap_tensor = _populate_storage(
@@ -3022,7 +3043,7 @@ class TensorDict(TensorDictBase):
                 like=not copy_data,
                 existsok=existsok,
                 robust_key=robust_key,
-                warn_existing_size=False,
+                check_existing_size=False,
             )
         else:
             metadata = None
@@ -3447,6 +3468,7 @@ class TensorDict(TensorDictBase):
         name = method.__name__.lstrip("_")
         written = _Written(name, (*args, *kwargs.values()))
         copies = self._tree_of_copies(written)
+        _raise_if_read_only(written, name)
         result = method(copies, *args, **kwargs)
         if result is not copies:
             # broadcasting self returns a new tensordict and writes nothing
@@ -3770,7 +3792,11 @@ _NO_PACKED_MEMBERS = (
 
 
 class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
-    """A TensorDict that only sees an index of the stored tensors."""
+    """A TensorDict that only sees an index of the stored tensors.
+
+    ``sub[index] = number`` writes the number into the non-tensor entries
+    too, where a :class:`~tensordict.TensorDict` leaves them unchanged.
+    """
 
     _lazy = True
     _masking_on_dense_copy = True
@@ -4457,10 +4483,8 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
     def _detach_(self) -> None:
         raise RuntimeError("Detaching a sub-tensordict in-place cannot be done.")
 
-    # Override: writes each filled entry with set_, which raises on a file
-    # opened read-only, where the base write-back would warn and skip it.
-    # Delete in 0.17, when in-place writes to read-only storage raise
-    # everywhere.
+    # Override: writes each filled entry with set_, which raises the error of
+    # the storage on a file opened read-only.
     def _masked_fill_(self, mask: Tensor, value: float | bool) -> Self:
         if _has_packed(self._source):
             raise NotImplementedError(_NO_PACKED_VIEW)
@@ -4992,8 +5016,8 @@ from tensordict._td_memmap import (
     _populate_empty,
     _populate_memmap,
     _populate_storage,
+    _raise_if_existing_file_smaller,
     _save_metadata,
     _TOP_LEVEL_SAVE,
     _update_metadata,
-    _warn_if_existing_file_smaller,
 )
