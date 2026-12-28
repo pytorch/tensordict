@@ -10234,6 +10234,161 @@ class TestLazyStackedTensorDict:
         expected[(slice(None),) * stack_dim + (0,)]["a"].add_(10)
         assert (out.to_tensordict() == expected).all()
 
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    def test_repeat_zero_stack_dim(self, stack_dim):
+        td = TensorDict(
+            a=torch.zeros(2, 3, 4),
+            batch_size=[2, 3],
+            names=["r", "c"],
+        )
+        stack_dim_name = "r" if stack_dim == 0 else "c"
+        lazy = lazy_stack(
+            list(td.unbind(stack_dim)), stack_dim, stack_dim_name=stack_dim_name
+        )
+        counts_list = (
+            [(0, 1), (0, 2), (0, 0)] if stack_dim == 0 else [(1, 0), (2, 0), (0, 0)]
+        )
+        for counts in counts_list:
+            out = lazy.repeat(*counts)
+            expected = td.repeat(*counts)
+            assert out.batch_size == expected.batch_size
+            assert out.names == expected.names
+            assert set(out.keys(True)) == set(expected.keys(True))
+            assert out["a"].shape == expected["a"].shape
+            assert out["a"].dtype == expected["a"].dtype
+            if counts[1 - stack_dim] == 1:
+                recat = torch.cat([lazy, out], stack_dim)
+                assert isinstance(recat, LazyStackedTensorDict)
+                assert (recat.to_tensordict() == td).all()
+
+            parent = TensorDict(s=lazy, batch_size=[2, 3]).repeat(*counts)
+            assert parent.batch_size == expected.batch_size
+            assert parent["s"].batch_size == expected.batch_size
+            assert list(parent["s"].keys()) == ["a"]
+            assert parent["s", "a"].shape == expected["a"].shape
+
+        zero_counts = (0, 1) if stack_dim == 0 else (1, 0)
+        assert lazy.clone().lock_().repeat(*zero_counts).is_locked is True
+
+        other_two = (0, 2) if stack_dim == 0 else (2, 0)
+        excl = LazyStackedTensorDict(
+            TensorDict(a=torch.zeros(3), b=torch.ones(3), batch_size=[3]),
+            TensorDict(a=torch.zeros(3), c=torch.ones(3), batch_size=[3]),
+            stack_dim=stack_dim,
+        )
+        excl_out = excl.repeat(*other_two)
+        expected_bs = torch.Size([0, 6] if stack_dim == 0 else [6, 0])
+        assert set(excl_out.keys()) == {"a"}
+        assert excl_out.batch_size == expected_bs
+        assert excl_out["a"].shape == expected_bs
+
+        ntd_stack = LazyStackedTensorDict(
+            *[
+                TensorDict(a=torch.zeros(3), b=f"s{i}", batch_size=[3])
+                for i in range(2)
+            ],
+            stack_dim=stack_dim,
+        )
+        ntd_out = ntd_stack.repeat(*other_two)
+        assert ntd_out.batch_size == expected_bs
+        assert ntd_out.get("b").batch_size == expected_bs
+        assert ntd_out["b"] == []
+
+        if stack_dim == 0:
+            nts1 = NonTensorStack("a", "b", "c").repeat(0)
+            assert isinstance(nts1, NonTensorStack)
+            assert nts1.batch_size == torch.Size([0])
+            assert nts1.tolist() == []
+
+            nts2 = NonTensorStack(NonTensorStack("a", "b"), NonTensorStack("c", "d"))
+            nts2.names = ["r", "c"]
+            nts2_out = nts2.repeat(0, 2)
+            assert isinstance(nts2_out, NonTensorStack)
+            assert nts2_out.batch_size == torch.Size([0, 4])
+            assert nts2_out.names == ["r", "c"]
+
+            ragged_nts = NonTensorStack(NonTensorStack("a"), NonTensorStack("b", "c"))
+            assert ragged_nts.repeat(0, 2).batch_size == torch.Size([0, -1])
+            assert ragged_nts.repeat(0, 0).batch_size == torch.Size([0, 0])
+
+            empty = LazyStackedTensorDict._new_lazy_unsafe(stack_dim=0, batch_size=[3])
+            assert empty.repeat(2, 2).batch_size == torch.Size([0, 6])
+            assert empty.repeat(0, 2).batch_size == torch.Size([0, 6])
+            assert empty.repeat(-1, 2).batch_size == torch.Size([0, 6])
+
+            zero_inner = lazy_stack(
+                [TensorDict(a=torch.zeros(0, 4), batch_size=[0]) for _ in range(2)], 0
+            )
+            assert zero_inner.repeat(0, -1).batch_size == torch.Size([0, 0])
+            assert zero_inner.repeat(1, -1).batch_size == torch.Size([2, 0])
+
+            @tensorclass
+            class _TC:
+                x: torch.Tensor
+
+            tc_ls = lazy_stack(
+                [_TC(x=torch.zeros(3, 4), batch_size=[3]) for _ in range(2)], 0
+            )
+            tc_out = tc_ls.repeat(0, 2)
+            assert type(tc_out) is _TC
+            assert tc_out.batch_size == torch.Size([0, 6])
+            assert tc_out.x.shape == torch.Size([0, 6, 4])
+
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    def test_repeat_negative_count_raises(self, stack_dim):
+        td = TensorDict(a=torch.zeros(2, 3, 4), batch_size=[2, 3])
+        lazy = lazy_stack(list(td.unbind(stack_dim)), stack_dim)
+        for counts in [(-1, 1), (1, -1), (0, -1), (-1, 0), (-1, -1)]:
+            with pytest.raises(
+                RuntimeError, match="Trying to create tensor with negative dimension"
+            ):
+                lazy.repeat(*counts)
+        with pytest.raises(RuntimeError):
+            TensorDict(s=lazy, batch_size=[2, 3]).repeat(-1, 1)
+
+        if stack_dim == 0:
+            with pytest.raises(
+                RuntimeError, match="Trying to create tensor with negative dimension"
+            ):
+                NonTensorStack("a", "b").repeat(-1)
+            nts2 = NonTensorStack(NonTensorStack("a", "b"), NonTensorStack("c", "d"))
+            for counts in [(-1, 1), (0, -1), (1, -1)]:
+                with pytest.raises(
+                    RuntimeError,
+                    match="Trying to create tensor with negative dimension",
+                ):
+                    nts2.repeat(*counts)
+
+            ragged = lazy_stack(
+                [
+                    TensorDict(a=torch.zeros(0, 4), batch_size=[0]),
+                    TensorDict(a=torch.zeros(3, 4), batch_size=[3]),
+                ],
+                0,
+            )
+            for counts in [(-1, 1), (0, -1), (1, -1)]:
+                with pytest.raises(
+                    RuntimeError,
+                    match="Trying to create tensor with negative dimension",
+                ):
+                    ragged.repeat(*counts)
+
+            empty = LazyStackedTensorDict._new_lazy_unsafe(stack_dim=0, batch_size=[3])
+            for counts in [(2, -1), (0, -1)]:
+                with pytest.raises(
+                    RuntimeError,
+                    match="Trying to create tensor with negative dimension",
+                ):
+                    empty.repeat(*counts)
+
+            zero_inner = lazy_stack(
+                [TensorDict(a=torch.zeros(0, 4), batch_size=[0]) for _ in range(2)], 0
+            )
+            with pytest.raises(
+                RuntimeError, match="Trying to create tensor with negative dimension"
+            ):
+                zero_inner.repeat(-1, 1)
+
     def test_densify_paths(self):
         # an exclusive key is stacked with empty entries for the members that
         # lack it

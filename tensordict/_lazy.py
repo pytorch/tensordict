@@ -7256,16 +7256,76 @@ class LazyStackedTensorDict(TensorDictBase):
         return result
 
     def _repeat(self, *repeats: int) -> TensorDictBase:
-        repeats = list(repeats)
+        orig_repeats = repeats
+        for i, (s, r) in enumerate(zip(self.batch_size, orig_repeats)):
+            if r < 0:
+                if s > 0:
+                    neg_dim = s * r
+                elif s == -1:
+                    member_dim = i if i < self.stack_dim else i - 1
+                    pos = next(
+                        (
+                            td.batch_size[member_dim]
+                            for td in self.tensordicts
+                            if td.batch_size[member_dim] > 0
+                        ),
+                        1,
+                    )
+                    neg_dim = pos * r
+                else:
+                    neg_dim = 0
+                if neg_dim < 0:
+                    new_shape = [
+                        dim_s * dim_r if dim_s >= 0 else dim_s
+                        for dim_s, dim_r in zip(self.batch_size, orig_repeats)
+                    ]
+                    raise RuntimeError(
+                        f"Trying to create tensor with negative dimension {neg_dim}: {new_shape}"
+                    )
+        repeats = list(orig_repeats)
         r_dim = repeats.pop(self.stack_dim)
+        if not self.tensordicts or (r_dim == 0 and is_non_tensor(self)):
+            constituent_sizes = (
+                self.batch_size[: self.stack_dim]
+                + self.batch_size[self.stack_dim + 1 :]
+            )
+            constituent_batch_size = torch.Size(
+                s * r if s >= 0 else (0 if r == 0 else -1)
+                for s, r in zip(constituent_sizes, repeats)
+            )
+            try:
+                names = self.names
+            except ValueError:
+                names = None
+            if names is not None and len(names) == len(self.batch_size):
+                names = names[: self.stack_dim] + names[self.stack_dim + 1 :]
+                if not any(name is not None for name in names):
+                    names = None
+            else:
+                names = None
+            result = self._new_lazy_unsafe(
+                stack_dim=self.stack_dim,
+                device=self.device,
+                names=names,
+                stack_dim_name=self._td_dim_name,
+                batch_size=constituent_batch_size,
+                _hook_in=self._hook_in,
+                _hook_out=self._hook_out,
+            )
+            if self.is_locked:
+                result.lock_()
+            return result
+        if r_dim == 0:
+            index = (slice(None),) * self.stack_dim + (slice(0, 0),)
+            empty = self._empty_getitem_result(index, self.stack_dim)
+            if self.is_locked:
+                empty.lock_()
+            return empty._repeat(*orig_repeats)
         tds = [td.repeat(*repeats) for td in self.tensordicts]
         # each further repetition is a copy of its own, as torch copies
-        tds = (
-            tds
-            + [td.repeat(*repeats) for _ in range(r_dim - 1) for td in self.tensordicts]
-            if r_dim > 0
-            else []
-        )
+        tds = tds + [
+            td.repeat(*repeats) for _ in range(r_dim - 1) for td in self.tensordicts
+        ]
         result = type(self)(
             *tds,
             stack_dim=self.stack_dim,
