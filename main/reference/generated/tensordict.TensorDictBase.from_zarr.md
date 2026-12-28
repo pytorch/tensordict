@@ -41,10 +41,9 @@ array. Defaults to `False`.
 - **allow_pickle** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - whether to decode pickled
 non-tensor values. `False` rejects them before decoding.
 `True` permits them: use it only for data you trust.
-`None` permits them with a `FutureWarning` when read.
-Starting with TensorDict 0.17, the default will change to
-`allow_pickle=False`. Tensor and JSON entries are unaffected.
-Defaults to `None`.
+`None` rejects them, as `False` does (since TensorDict
+0.17). Tensor and JSON entries are unaffected. Defaults to
+`None`.
 
 Returns:
 

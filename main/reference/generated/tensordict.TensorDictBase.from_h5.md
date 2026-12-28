@@ -25,18 +25,17 @@ Turns on `auto_batch_size` (since TensorDict 0.17). Defaults
 to `None`.
 - **batch_size** ([*Size*](https://docs.pytorch.org/docs/stable/size.html#torch.Size)*or*[*list*](https://docs.python.org/3/builtins/stdtypes.html#list)*of*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the batch size of
 the result: the leading dimensions that all its entries share.
-Exclusive with `auto_batch_size`. Defaults to `None`, which
-gives each nested tensordict the largest batch size that its
-entries share, and every nested tensordict `batch_size` when
-it is passed. A file written by [`to_h5()`](tensordict.TensorDictBase.to_h5.html#tensordict.TensorDictBase.to_h5) stores the
-batch sizes and the dim names. Starting with TensorDict 0.17,
-the default will change to restoring the stored ones, as
-`from_zarr` does: with `batch_size`, the nested
+Exclusive with `auto_batch_size`. A file written by
+[`to_h5()`](tensordict.TensorDictBase.to_h5.html#tensordict.TensorDictBase.to_h5) stores the batch sizes and the dim names, and
+`from_h5` restores them, as `from_zarr` does (since
+TensorDict 0.17): with `batch_size`, only the nested
 tensordicts get their stored batch sizes, and with
-`auto_batch_size=True`, the stored names are kept and the
-batch sizes are inferred from the stored ones, which an empty
-tensordict or a non-tensor entry keeps. `from_h5` warns when
-this changes its result.
+`auto_batch_size=True`, the batch sizes are inferred from the
+stored ones, which an empty tensordict or a non-tensor entry
+keeps. Defaults to `None`: in a file that another program
+or an older tensordict wrote, each nested tensordict gets the
+largest batch size that its entries share, and every nested
+tensordict gets `batch_size` when it is passed.
 - **non_tensor_as_stack** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, a non-tensor
 dataset that tensordict did not write, such as a string column
 with one string per row, reads as a

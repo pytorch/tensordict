@@ -11,10 +11,8 @@ Parameters:
 
 **key** ([*NestedKey*](tensordict.NestedKey.html#tensordict.NestedKey)) - the key to delete. A missing key raises
 `KeyError`, and a key whose path runs through an entry that
-is not a tensordict raises `ValueError`. Until TensorDict
-0.17, the stores and the zarr backend of
-[`PersistentTensorDict`](tensordict.PersistentTensorDict.html#tensordict.PersistentTensorDict) warn and do nothing
-for a missing key.
+is not a tensordict raises `ValueError` (`KeyError` in an
+h5 or zarr file).
 
 Returns:
 

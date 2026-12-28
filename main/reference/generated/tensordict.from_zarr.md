@@ -33,9 +33,8 @@ array that tensordict did not write reads as a
 dimensions equal the batch size. Defaults to `False`.
 - **allow_pickle** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - whether to decode pickled non-tensor
 values. `False` rejects them. `True` permits them, only for
-data you trust. `None` permits them with a `FutureWarning`.
-Starting with TensorDict 0.17, the default will change to
-`allow_pickle=False`. Defaults to `None`.
+data you trust. `None` rejects them, as `False` does (since
+TensorDict 0.17). Defaults to `None`.
 
 Returns:
 

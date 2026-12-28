@@ -981,7 +981,7 @@ into the backend.
 | Memory-mapped `TensorDict` | Write a field, `update(d)` | `memmap_()` locks the tensordict, so these raise `RuntimeError: Cannot modify locked TensorDict`. Use `set_()`, `update_()`, or `update(d, inplace=True)`, which write into the existing files. |
 | `PersistentTensorDict` | Write a field, `update(d)` | Each write replaces the dataset in the file and warns `UserWarning: Replacing an array with another one is inefficient`. To write into the existing dataset, use `set_()` or `update(d, inplace=True)`. |
 | `PersistentTensorDict` | `clone()` | Without a destination, it warns `A destination should be provided when cloning a PersistentTensorDict`. An HDF5 clone goes to a temporary file that is not deleted. A zarr clone raises `FileExistsError`. Pass a destination: `w.clone(newfile=path)`. To copy the data into memory, use `to_tensordict()`. |
-| `PersistentTensorDict` opened read-only (the default of `from_h5()` and `from_zarr()`) | In-place methods such as `add_()`, `update_(d)`, `copy_(d)` | Write nothing, and warn `FutureWarning: Calling add_() on a tensordict stored in a file opened read-only, which leaves the file unchanged, is deprecated and will be removed in TensorDict 0.17`. From 0.17 on, these calls raise, as `zero_()` and `set_()` already do. Open the file with `mode="r+"` to write, or call `to_tensordict()` to change a copy in memory. |
+| `PersistentTensorDict` opened read-only (the default of `from_h5()` and `from_zarr()`) | In-place methods such as `add_()`, `update_(d)`, `copy_(d)` | Raise `RuntimeError: Calling add_() on a tensordict stored in a file opened read-only writes nothing` before they change the file, since TensorDict 0.17. On the file itself, `zero_()` and `set_()` raise the error of the storage library instead. Open the file with `mode="r+"` to write, or call `to_tensordict()` to change a copy in memory. |
 | `PersistentTensorDict`, `TensorDictStore`, `LazyStackedTensorDict` | In-place operation on a field, such as `w.a.add_(1)` | Reading an entry returns a new tensor with a copy of the data, so the operation does not change the storage. Write the result back with `w.a = ...`, `set_()`, or an indexed assignment. |
 
 ### Nested tensorclass fields
@@ -9052,9 +9052,8 @@ The detailed display prints the value of each non-tensor entry
 ([`NonTensorData`](reference/generated/tensordict.NonTensorData.html#tensordict.NonTensorData), [`NonTensorStack`](reference/generated/tensordict.NonTensorStack.html#tensordict.NonTensorStack)) on
 every container, so it reads the non-tensor entries of an h5 or zarr file to
 print them. Their values are usually short strings, but a
-[`NonTensorStack`](reference/generated/tensordict.NonTensorStack.html#tensordict.NonTensorStack) is read in full. On h5, a string entry
-prints as bytes (`data=b'text'`), and reading it emits the
-`FutureWarning` about the type of h5 strings. The compact display of a file
+[`NonTensorStack`](reference/generated/tensordict.NonTensorStack.html#tensordict.NonTensorStack) is read in full. On h5, a string that
+tensordict wrote prints as `str` (`data=text`). The compact display of a file
 prints these entries as `NonTensorData` or `NonTensorStack` and reads
 nothing.
 
@@ -9062,7 +9061,7 @@ An indexed view of a file, such as `h5[0]`, and a lazy stack of views
 still read some leaves:
 
 - The compact display of a view reads its non-tensor entries and prints
-their data type, such as `s: bytes`.
+their data type, such as `s: str`.
 - A view with an index tensor, a mask, a list, a range or `None`, and a
 view of a view, read every tensor leaf when `show_is_contiguous`,
 `show_is_view` or `show_storage_size` is set.
@@ -11724,10 +11723,9 @@ Like other [`TensorDictBase`](tensordict.TensorDictBase.html#tensordict.TensorDi
 mean that the data is stored on that device: the entries are cast to it
 when they are read.
 
-With the h5 backend, a string comes back as `bytes`. Starting with
-TensorDict 0.17, the default will change to `str` for the strings that
-tensordict wrote, which it marks with an attribute; reading one as
-`bytes` warns until then. Strings that other tools wrote stay `bytes`.
+With the h5 backend, a string that tensordict wrote, which it marks with
+an attribute, comes back as `str` (since TensorDict 0.17, as with the
+other backends). Strings that other tools wrote come back as `bytes`.
 
 With the h5 backend, a Python `int`, `float`, `bool` or `complex`
 comes back as a NumPy scalar, such as `numpy.int64`. Starting with
@@ -11772,10 +11770,9 @@ Defaults to `False`.
 - **allow_pickle** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - with the zarr backend, whether
 pickled non-tensor entries can be read. Pickle can run arbitrary
 code: pass `True` only for trusted data. `False` raises
-before decoding a pickle. Defaults to `None`, which reads them
-with a `FutureWarning`. Starting with TensorDict 0.17, the
-default will change to `allow_pickle=False`. Tensor and JSON
-entries, and the h5 backend, are not affected.
+before decoding a pickle. Defaults to `None`, which raises as
+`False` does (since TensorDict 0.17). Tensor and JSON entries,
+and the h5 backend, are not affected.
 - ****kwargs** - passed to `h5py.Group.create_dataset()` (h5 backend) or
 [`zarr.Group.create_array()`](https://zarr.readthedocs.io/en/stable/api/zarr/group/#zarr.Group.create_array) (zarr backend) when an entry is
 written. With the zarr backend, arrays are stored as a single
@@ -16278,10 +16275,8 @@ Parameters:
 
 **key** ([*NestedKey*](tensordict.NestedKey.html#tensordict.NestedKey)) - the key to delete. A missing key raises
 `KeyError`, and a key whose path runs through an entry that
-is not a tensordict raises `ValueError`. Until TensorDict
-0.17, the stores and the zarr backend of
-[`PersistentTensorDict`](tensordict.PersistentTensorDict.html#tensordict.PersistentTensorDict) warn and do nothing
-for a missing key.
+is not a tensordict raises `ValueError` (`KeyError` in an
+h5 or zarr file).
 
 Returns:
 
@@ -17924,18 +17919,17 @@ Turns on `auto_batch_size` (since TensorDict 0.17). Defaults
 to `None`.
 - **batch_size** ([*Size*](https://docs.pytorch.org/docs/stable/size.html#torch.Size)*or*[*list*](https://docs.python.org/3/builtins/stdtypes.html#list)*of*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the batch size of
 the result: the leading dimensions that all its entries share.
-Exclusive with `auto_batch_size`. Defaults to `None`, which
-gives each nested tensordict the largest batch size that its
-entries share, and every nested tensordict `batch_size` when
-it is passed. A file written by [`to_h5()`](tensordict.TensorDictBase.to_h5.html#tensordict.TensorDictBase.to_h5) stores the
-batch sizes and the dim names. Starting with TensorDict 0.17,
-the default will change to restoring the stored ones, as
-`from_zarr` does: with `batch_size`, the nested
+Exclusive with `auto_batch_size`. A file written by
+[`to_h5()`](tensordict.TensorDictBase.to_h5.html#tensordict.TensorDictBase.to_h5) stores the batch sizes and the dim names, and
+`from_h5` restores them, as `from_zarr` does (since
+TensorDict 0.17): with `batch_size`, only the nested
 tensordicts get their stored batch sizes, and with
-`auto_batch_size=True`, the stored names are kept and the
-batch sizes are inferred from the stored ones, which an empty
-tensordict or a non-tensor entry keeps. `from_h5` warns when
-this changes its result.
+`auto_batch_size=True`, the batch sizes are inferred from the
+stored ones, which an empty tensordict or a non-tensor entry
+keeps. Defaults to `None`: in a file that another program
+or an older tensordict wrote, each nested tensordict gets the
+largest batch size that its entries share, and every nested
+tensordict gets `batch_size` when it is passed.
 - **non_tensor_as_stack** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, a non-tensor
 dataset that tensordict did not write, such as a string column
 with one string per row, reads as a
@@ -18940,10 +18934,9 @@ array. Defaults to `False`.
 - **allow_pickle** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - whether to decode pickled
 non-tensor values. `False` rejects them before decoding.
 `True` permits them: use it only for data you trust.
-`None` permits them with a `FutureWarning` when read.
-Starting with TensorDict 0.17, the default will change to
-`allow_pickle=False`. Tensor and JSON entries are unaffected.
-Defaults to `None`.
+`None` rejects them, as `False` does (since TensorDict
+0.17). Tensor and JSON entries are unaffected. Defaults to
+`None`.
 
 Returns:
 
@@ -20962,13 +20955,11 @@ processes, see it only after
 
 If the storage has a file, it must be the file of the new entry in the
 directory of the tensordict, or the call raises a `RuntimeError`. A
-storage without a file is used as it is: its data is not written to
-the directory. If the tensordict has a directory and the storage is
-not empty, [`load_memmap()`](tensordict.TensorDictBase.load_memmap.html#tensordict.TensorDictBase.load_memmap) and
-[`memmap_refresh_()`](tensordict.TensorDictBase.memmap_refresh_.html#tensordict.TensorDictBase.memmap_refresh_) drop the entry, and
-the call emits a `FutureWarning`: starting with TensorDict 0.17, the
-default will change to raising a `RuntimeError`. Use
-[`make_memmap_from_tensor()`](tensordict.TensorDictBase.make_memmap_from_tensor.html#tensordict.TensorDictBase.make_memmap_from_tensor) to copy the data into the directory.
+storage without a file is used as it is only if the tensordict has
+no directory, or if the storage is empty: otherwise the call raises a
+`RuntimeError` (since TensorDict 0.17), because its data would not
+be written to the directory. Use [`make_memmap_from_tensor()`](tensordict.TensorDictBase.make_memmap_from_tensor.html#tensordict.TensorDictBase.make_memmap_from_tensor) to
+copy the data into the directory.
 
 Parameters:
 
@@ -21984,10 +21975,9 @@ Use it to preallocate a large buffer on disk, then fill it with
 value first. New files are filled with zeros. A file that already
 exists at the path of a leaf (with `existsok=True`) is mapped as it
 is and keeps its content, which lets you reopen a buffer, or its
-start with a smaller leaf. If the file is smaller than the leaf, it
-is grown with zeros and a `FutureWarning` is emitted. Starting with
-TensorDict 0.17, the default will change to raising a
-`RuntimeError` in that case. A file written with another dtype or
+start with a smaller leaf. If the file is smaller than the leaf, the
+call raises a `RuntimeError` (since TensorDict 0.17). A file
+written with another dtype or
 shape is not detected otherwise, and its bytes are read as the new
 dtype. An archive (`".tdz"`) is always
 rebuilt with zeros. The tensordict is not changed. See
@@ -26746,8 +26736,8 @@ Each leaf becomes a dataset of the file, and each nested tensordict a
 group. An existing file at `filename` is overwritten. The returned
 tensordict keeps the batch size and the names of the batch dimensions,
 and the file stores them in the attributes of each group. Requires
-`h5py`. [`from_h5()`](tensordict.TensorDictBase.from_h5.html#tensordict.TensorDictBase.from_h5) opens the file again, but infers the batch
-sizes until TensorDict 0.17. See [Save and load tensordicts](../../saving.html#saving).
+`h5py`. [`from_h5()`](tensordict.TensorDictBase.from_h5.html#tensordict.TensorDictBase.from_h5) opens the file again and restores them
+(since TensorDict 0.17). See [Save and load tensordicts](../../saving.html#saving).
 
 For a lazy stack, only the keys that [`keys()`](tensordict.TensorDictBase.keys.html#tensordict.TensorDictBase.keys) lists, the keys
 that every stacked tensordict has, are written: the other keys are
@@ -30606,9 +30596,14 @@ Turns on `auto_batch_size` (since TensorDict 0.17). Defaults to
 `None`.
 - **batch_size** ([*Size*](https://docs.pytorch.org/docs/stable/size.html#torch.Size)*or*[*list*](https://docs.python.org/3/builtins/stdtypes.html#list)*of*[*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the batch size of
 the result: the leading dimensions that all its entries share.
-Exclusive with `auto_batch_size`. Defaults to `None`, which
-gives each nested tensordict the largest batch size that its
-entries share.
+Exclusive with `auto_batch_size`. A file written by
+[`to_h5()`](tensordict.TensorDictBase.to_h5.html#tensordict.TensorDictBase.to_h5) stores the batch sizes and
+the dim names, and `from_h5` restores them, as `from_zarr`
+does (since TensorDict 0.17): with `batch_size`, only the
+nested tensordicts get their stored batch sizes. Defaults to
+`None`: in a file that another program or an older tensordict
+wrote, each nested tensordict gets the largest batch size that
+its entries share.
 - **non_tensor_as_stack** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, a non-tensor
 dataset that tensordict did not write reads as a
 [`NonTensorStack`](tensordict.NonTensorStack.html#tensordict.NonTensorStack) of its rows when its leading
@@ -31158,9 +31153,8 @@ array that tensordict did not write reads as a
 dimensions equal the batch size. Defaults to `False`.
 - **allow_pickle** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - whether to decode pickled non-tensor
 values. `False` rejects them. `True` permits them, only for
-data you trust. `None` permits them with a `FutureWarning`.
-Starting with TensorDict 0.17, the default will change to
-`allow_pickle=False`. Defaults to `None`.
+data you trust. `None` rejects them, as `False` does (since
+TensorDict 0.17). Defaults to `None`.
 
 Returns:
 
@@ -41806,11 +41800,10 @@ True
 
 The zarr backend has a separate, additive `allow_pickle` read policy on
 `from_zarr` and `PersistentTensorDict`. `False` rejects pickle before
-decoding; `True` permits it for trusted data; the current default,
-`None`, reads it with a `FutureWarning` only when a pickled field is
-accessed. Starting with TensorDict 0.17, the default will change to
-`allow_pickle=False` for zarr. The memory-mapped loader already rejects
-pickle by default since 0.16. Tensor and JSON zarr entries need no opt-in.
+decoding; `True` permits it for trusted data. The default, `None`,
+rejects it as `False` does (since TensorDict 0.17), when a pickled field
+is accessed. The memory-mapped loader rejects pickle by default since 0.16.
+Tensor and JSON zarr entries need no opt-in.
 See [zarr](storage.html#storage-zarr) for the policy of newly written stores.
 
 tensordict also protects the paths that it writes:
@@ -42246,25 +42239,25 @@ have a different layout that this page does not specify.
 
 # Computation times
 
-**01:30.397** total execution time for 16 files **from all galleries**:
+**01:23.491** total execution time for 16 files **from all galleries**:
 
 | Example | Time | Mem (MB) |
 | --- | --- | --- |
-| [Benchmarking TensorDict serialization speed](tutorials/serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`reference/generated/tutorials/serialization_speed.py`) | 00:38.416 | 0.0 |
-| [Building models with TensorDictModule](tutorials/tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`reference/generated/tutorials/tensordict_module.py`) | 00:17.222 | 0.0 |
-| [Using TensorDict for datasets](tutorials/data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`reference/generated/tutorials/data_fashion.py`) | 00:16.283 | 0.0 |
-| [Building tensordicts from streams](tutorials/streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`reference/generated/tutorials/streamed_tensordict.py`) | 00:06.338 | 0.0 |
-| [Training on crystals of different sizes](tutorials/packed_crystals.html#sphx-glr-tutorials-packed-crystals-py) (`reference/generated/tutorials/packed_crystals.py`) | 00:05.056 | 0.0 |
-| [Using tensorclasses for datasets](tutorials/tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`reference/generated/tutorials/tensorclass_fashion.py`) | 00:04.058 | 0.0 |
-| [Batched data loading with tensorclasses](tutorials/tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`reference/generated/tutorials/tensorclass_imagenet.py`) | 00:01.520 | 0.0 |
-| [Simulating particles with a tensorclass](tutorials/tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`reference/generated/tutorials/tensorclass_particles.py`) | 00:00.844 | 0.0 |
-| [Changing the shape of a TensorDict](tutorials/tensordict_shapes.html#sphx-glr-tutorials-tensordict-shapes-py) (`reference/generated/tutorials/tensordict_shapes.py`) | 00:00.380 | 0.0 |
-| [Exporting tensordict modules](tutorials/export.html#sphx-glr-tutorials-export-py) (`reference/generated/tutorials/export.py`) | 00:00.125 | 0.0 |
-| [Storing TensorDicts in zarr](tutorials/zarr_storage.html#sphx-glr-tutorials-zarr-storage-py) (`reference/generated/tutorials/zarr_storage.py`) | 00:00.124 | 0.0 |
-| [Functional calls and ensembles with TensorDict](tutorials/functional.html#sphx-glr-tutorials-functional-py) (`reference/generated/tutorials/functional.py`) | 00:00.010 | 0.0 |
+| [Benchmarking TensorDict serialization speed](tutorials/serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`reference/generated/tutorials/serialization_speed.py`) | 00:32.016 | 0.0 |
+| [Building models with TensorDictModule](tutorials/tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`reference/generated/tutorials/tensordict_module.py`) | 00:16.697 | 0.0 |
+| [Using TensorDict for datasets](tutorials/data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`reference/generated/tutorials/data_fashion.py`) | 00:16.585 | 0.0 |
+| [Building tensordicts from streams](tutorials/streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`reference/generated/tutorials/streamed_tensordict.py`) | 00:06.307 | 0.0 |
+| [Training on crystals of different sizes](tutorials/packed_crystals.html#sphx-glr-tutorials-packed-crystals-py) (`reference/generated/tutorials/packed_crystals.py`) | 00:04.884 | 0.0 |
+| [Using tensorclasses for datasets](tutorials/tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`reference/generated/tutorials/tensorclass_fashion.py`) | 00:04.136 | 0.0 |
+| [Batched data loading with tensorclasses](tutorials/tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`reference/generated/tutorials/tensorclass_imagenet.py`) | 00:01.407 | 0.0 |
+| [Simulating particles with a tensorclass](tutorials/tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`reference/generated/tutorials/tensorclass_particles.py`) | 00:00.825 | 0.0 |
+| [Changing the shape of a TensorDict](tutorials/tensordict_shapes.html#sphx-glr-tutorials-tensordict-shapes-py) (`reference/generated/tutorials/tensordict_shapes.py`) | 00:00.358 | 0.0 |
+| [Exporting tensordict modules](tutorials/export.html#sphx-glr-tutorials-export-py) (`reference/generated/tutorials/export.py`) | 00:00.124 | 0.0 |
+| [Storing TensorDicts in zarr](tutorials/zarr_storage.html#sphx-glr-tutorials-zarr-storage-py) (`reference/generated/tutorials/zarr_storage.py`) | 00:00.122 | 0.0 |
+| [Functional calls and ensembles with TensorDict](tutorials/functional.html#sphx-glr-tutorials-functional-py) (`reference/generated/tutorials/functional.py`) | 00:00.009 | 0.0 |
 | [Getting, setting, and nesting keys](tutorials/tensordict_keys.html#sphx-glr-tutorials-tensordict-keys-py) (`reference/generated/tutorials/tensordict_keys.py`) | 00:00.008 | 0.0 |
 | [Devices and memory-mapped tensors](tutorials/tensordict_memory.html#sphx-glr-tutorials-tensordict-memory-py) (`reference/generated/tutorials/tensordict_memory.py`) | 00:00.006 | 0.0 |
-| [Slicing, indexing, and masking](tutorials/tensordict_slicing.html#sphx-glr-tutorials-tensordict-slicing-py) (`reference/generated/tutorials/tensordict_slicing.py`) | 00:00.005 | 0.0 |
+| [Slicing, indexing, and masking](tutorials/tensordict_slicing.html#sphx-glr-tutorials-tensordict-slicing-py) (`reference/generated/tutorials/tensordict_slicing.py`) | 00:00.004 | 0.0 |
 | [Filling a TensorDict row by row](tutorials/tensordict_preallocation.html#sphx-glr-tutorials-tensordict-preallocation-py) (`reference/generated/tutorials/tensordict_preallocation.py`) | 00:00.003 | 0.0 |
 
 ---
@@ -42595,7 +42588,7 @@ Each backend stores non-tensor values, such as strings (see
 | Backend | Stored as | A string comes back as |
 | --- | --- | --- |
 | `"memmap"` | JSON in `meta.json`, or pickle in `other.pickle` (see [Save and load tensordicts](saving.html#saving)) | `str` |
-| `"h5"` | an HDF5 string or opaque dataset | `bytes`: call `.decode()`. Starting with TensorDict 0.17, the default will change to `str` for the strings that tensordict wrote; reading one as `bytes` warns until then ([#2255](https://github.com/pytorch/tensordict/issues/2255)) |
+| `"h5"` | an HDF5 string or opaque dataset | `str` for the strings that tensordict wrote, since TensorDict 0.17 ([#2255](https://github.com/pytorch/tensordict/issues/2255)). Strings that another tool wrote come back as `bytes`: call `.decode()` |
 | `"zarr"` | JSON or pickle in a `uint8` array | `str` |
 | `"redis"` | a JSON string or pickle bytes | `str` |
 
@@ -42625,13 +42618,14 @@ memory-mapped tensordict cannot get a new entry:
 'cat'
 ```
 
-HDF5 returns the string as `bytes`:
+HDF5 returns a string that tensordict wrote as `str` (since TensorDict
+0.17):
 
 ```
 >>> td_h5 = PersistentTensorDict(filename=root / "labels.h5", mode="w", batch_size=[4])
 >>> td_h5["label"] = NonTensorData("cat", batch_size=[4])
 >>> td_h5["label"]
-b'cat'
+'cat'
 ```
 
 On Redis, a value that JSON can represent goes to the server as JSON. A
@@ -42664,12 +42658,11 @@ torch.Size([500, 4])
 ```
 
 `from_dict` and [`to_h5()`](reference/generated/tensordict.TensorDictBase.to_h5.html#tensordict.TensorDictBase.to_h5) also store the
-batch size and the dimension names of each group in its attributes.
-`from_h5` does not read them yet: it infers each batch size from the
-entries (`[500, 4]` here), or gives every nested tensordict the
-`batch_size` that is passed, and warns when the stored ones differ.
-Starting with TensorDict 0.17, the default will change to restoring the
-stored ones, as `from_zarr` does.
+batch size and the dimension names of each group in its attributes, and
+`from_h5` restores them, as `from_zarr` does (since TensorDict 0.17):
+the batch size is `[500]` here. In a file that another program or an older
+tensordict wrote, `from_h5` infers each batch size from the entries, or
+gives every nested tensordict the `batch_size` that is passed.
 
 HDF5 holds dense tensors with numpy dtypes only: writing a `bfloat16` or
 nested tensor raises an error that names the entry. The `"memmap"` backend
@@ -42701,10 +42694,9 @@ torch.Size([500])
 Non-tensor values use JSON where possible and pickle otherwise. Pass
 `allow_pickle=False` to `from_zarr` (or to `PersistentTensorDict`) to
 reject pickled values before decoding them, or `allow_pickle=True` only
-for data you trust. The current default, `None`, still reads pickle but
-emits a `FutureWarning` when a pickled field is read, not when the store
-is opened. Starting with TensorDict 0.17, the default will change to
-`allow_pickle=False`. Tensor and JSON entries are unaffected, as is HDF5.
+for data you trust. The default, `None`, rejects pickle as `False` does
+(since TensorDict 0.17), when a pickled field is read, not when the store
+is opened. Tensor and JSON entries are unaffected, as is HDF5.
 Unknown non-tensor encodings raise `ValueError`.
 
 `to_zarr` and `PersistentTensorDict.from_dict(..., backend="zarr")`
@@ -44528,39 +44520,41 @@ test_data = datasets.FashionMNIST(
 
 ```
 0%| | 0.00/26.4M [00:00<?, ?B/s]
- 0%| | 32.8k/26.4M [00:00<01:52, 234kB/s]
- 0%| | 65.5k/26.4M [00:00<01:52, 234kB/s]
- 0%| | 131k/26.4M [00:00<01:17, 341kB/s]
- 1%| | 197k/26.4M [00:00<01:07, 391kB/s]
- 1%|▏ | 360k/26.4M [00:00<00:38, 673kB/s]
- 3%|▎ | 721k/26.4M [00:00<00:19, 1.32MB/s]
- 6%|▌ | 1.47M/26.4M [00:00<00:09, 2.65MB/s]
- 11%|█ | 2.92M/26.4M [00:01<00:04, 5.09MB/s]
- 22%|██▏ | 5.83M/26.4M [00:01<00:02, 10.0MB/s]
- 36%|███▌ | 9.50M/26.4M [00:01<00:01, 15.0MB/s]
- 50%|████▉ | 13.2M/26.4M [00:01<00:00, 18.5MB/s]
- 64%|██████▍ | 16.9M/26.4M [00:01<00:00, 20.8MB/s]
- 78%|███████▊ | 20.5M/26.4M [00:01<00:00, 22.4MB/s]
- 92%|█████████▏| 24.2M/26.4M [00:01<00:00, 23.6MB/s]
-100%|██████████| 26.4M/26.4M [00:01<00:00, 13.2MB/s]
+ 0%| | 32.8k/26.4M [00:00<01:54, 230kB/s]
+ 0%| | 65.5k/26.4M [00:00<01:54, 230kB/s]
+ 0%| | 131k/26.4M [00:00<01:18, 335kB/s]
+ 1%| | 197k/26.4M [00:00<01:08, 384kB/s]
+ 1%|▏ | 360k/26.4M [00:00<00:39, 660kB/s]
+ 2%|▏ | 655k/26.4M [00:00<00:22, 1.14MB/s]
+ 5%|▍ | 1.28M/26.4M [00:00<00:11, 2.19MB/s]
+ 10%|▉ | 2.56M/26.4M [00:01<00:05, 4.35MB/s]
+ 19%|█▉ | 5.14M/26.4M [00:01<00:02, 8.66MB/s]
+ 32%|███▏ | 8.32M/26.4M [00:01<00:01, 12.9MB/s]
+ 44%|████▎ | 11.5M/26.4M [00:01<00:00, 15.8MB/s]
+ 56%|█████▌ | 14.8M/26.4M [00:01<00:00, 17.9MB/s]
+ 68%|██████▊ | 18.0M/26.4M [00:01<00:00, 19.3MB/s]
+ 80%|████████ | 21.2M/26.4M [00:01<00:00, 20.2MB/s]
+ 92%|█████████▏| 24.4M/26.4M [00:02<00:00, 20.9MB/s]
+100%|██████████| 26.4M/26.4M [00:02<00:00, 12.3MB/s]
 
  0%| | 0.00/29.5k [00:00<?, ?B/s]
-100%|██████████| 29.5k/29.5k [00:00<00:00, 210kB/s]
-100%|██████████| 29.5k/29.5k [00:00<00:00, 210kB/s]
+100%|██████████| 29.5k/29.5k [00:00<00:00, 208kB/s]
+100%|██████████| 29.5k/29.5k [00:00<00:00, 208kB/s]
 
  0%| | 0.00/4.42M [00:00<?, ?B/s]
  1%| | 32.8k/4.42M [00:00<00:18, 231kB/s]
  1%|▏ | 65.5k/4.42M [00:00<00:18, 231kB/s]
- 3%|▎ | 131k/4.42M [00:00<00:12, 337kB/s]
- 4%|▍ | 197k/4.42M [00:00<00:10, 386kB/s]
- 8%|▊ | 360k/4.42M [00:00<00:06, 664kB/s]
- 16%|█▌ | 688k/4.42M [00:00<00:03, 1.22MB/s]
- 31%|███ | 1.38M/4.42M [00:00<00:01, 2.41MB/s]
- 62%|██████▏ | 2.72M/4.42M [00:01<00:00, 4.25MB/s]
-100%|██████████| 4.42M/4.42M [00:01<00:00, 3.75MB/s]
+ 2%|▏ | 98.3k/4.42M [00:00<00:18, 231kB/s]
+ 4%|▎ | 164k/4.42M [00:00<00:13, 322kB/s]
+ 6%|▌ | 262k/4.42M [00:00<00:09, 456kB/s]
+ 10%|█ | 459k/4.42M [00:00<00:05, 772kB/s]
+ 20%|██ | 885k/4.42M [00:00<00:02, 1.50MB/s]
+ 39%|███▊ | 1.70M/4.42M [00:01<00:00, 2.86MB/s]
+ 76%|███████▌ | 3.34M/4.42M [00:01<00:00, 5.57MB/s]
+100%|██████████| 4.42M/4.42M [00:01<00:00, 3.45MB/s]
 
  0%| | 0.00/5.15k [00:00<?, ?B/s]
-100%|██████████| 5.15k/5.15k [00:00<00:00, 35.1MB/s]
+100%|██████████| 5.15k/5.15k [00:00<00:00, 40.2MB/s]
 ```
 
 Create two tensordicts, one for the training data and one for the test
@@ -44668,7 +44662,7 @@ print(f"TensorDict DataLoader: {time_one_pass(train_dataloader_td):.2f} s")
 ```
 
 ```
-torchvision DataLoader: 1.93 s
+torchvision DataLoader: 2.01 s
 TensorDict DataLoader: 0.06 s
 ```
 
@@ -44831,7 +44825,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-TensorDict training done! time: 1.7206 s
+TensorDict training done! time: 1.6821 s
 Epoch 1
 -------------------------
 loss: 2.305311 [ 0/60000]
@@ -44841,7 +44835,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-Training done! time: 4.0445 s
+Training done! time: 4.0762 s
 ```
 
 ## Conclusion
@@ -44870,7 +44864,7 @@ transforms to whole batches, for a larger image dataset.
 - [Save and load tensordicts](../saving.html#saving) explains how to save the memory-mapped tensordict to disk
 and load it again.
 
-**Total running time of the script:** (0 minutes 16.283 seconds)
+**Total running time of the script:** (0 minutes 16.585 seconds)
 
 [`Download Jupyter notebook: data_fashion.ipynb`](../_downloads/e330622d5b746a093c669dc804b45baf/data_fashion.ipynb)
 
@@ -45229,7 +45223,7 @@ built on `torch.export`.
 [AOTInductor](https://pytorch.org/docs/main/torch.compiler_aot_inductor.html)
 documentation.
 
-**Total running time of the script:** (0 minutes 0.125 seconds)
+**Total running time of the script:** (0 minutes 0.124 seconds)
 
 [`Download Jupyter notebook: export.ipynb`](../_downloads/4e8ac58ef63f1e596d49d1b7366ef9bc/export.ipynb)
 
@@ -45469,7 +45463,7 @@ the other modules of `tensordict.nn`.
 from [`TensorDictModule`](../reference/generated/tensordict.nn.TensorDictModule.html#tensordict.nn.TensorDictModule).
 - [tensordict.nn](../reference/nn.html#api-nn) lists all the classes of `tensordict.nn`.
 
-**Total running time of the script:** (0 minutes 0.010 seconds)
+**Total running time of the script:** (0 minutes 0.009 seconds)
 
 [`Download Jupyter notebook: functional.ipynb`](../_downloads/105b30183ad4a9afd272c38cb842a9b7/functional.ipynb)
 
@@ -45627,7 +45621,7 @@ torch.manual_seed(0)
 ```
 
 ```
-<torch._C.Generator object at 0x7fdbda58a6d0>
+<torch._C.Generator object at 0x7f00d21a26d0>
 ```
 
 ## One crystal
@@ -45841,7 +45835,7 @@ stacks, and padding.
 simulation, with the same number of particles in each system.
 - [TensorClass: a dataclass of tensors](../tensorclass.html#tensorclass-guide) describes tensorclasses.
 
-**Total running time of the script:** (0 minutes 5.056 seconds)
+**Total running time of the script:** (0 minutes 4.884 seconds)
 
 [`Download Jupyter notebook: packed_crystals.ipynb`](../_downloads/f4a259015e6395c2cd4d1df34ad98d04/packed_crystals.ipynb)
 
@@ -46344,7 +46338,7 @@ tracks these operations with `pytest-benchmark`.
 offline version of the format comparison, with larger payloads, more
 layouts, and read timings.
 
-**Total running time of the script:** (0 minutes 38.416 seconds)
+**Total running time of the script:** (0 minutes 32.016 seconds)
 
 [`Download Jupyter notebook: serialization_speed.ipynb`](../_downloads/7587cc1b855a09e68c4f61c6c20f4220/serialization_speed.ipynb)
 
@@ -46358,25 +46352,25 @@ layouts, and read timings.
 
 # Computation times
 
-**01:30.397** total execution time for 16 files **from tutorials**:
+**01:23.491** total execution time for 16 files **from tutorials**:
 
 | Example | Time | Mem (MB) |
 | --- | --- | --- |
-| [Benchmarking TensorDict serialization speed](serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`serialization_speed.py`) | 00:38.416 | 0.0 |
-| [Building models with TensorDictModule](tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`tensordict_module.py`) | 00:17.222 | 0.0 |
-| [Using TensorDict for datasets](data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`data_fashion.py`) | 00:16.283 | 0.0 |
-| [Building tensordicts from streams](streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`streamed_tensordict.py`) | 00:06.338 | 0.0 |
-| [Training on crystals of different sizes](packed_crystals.html#sphx-glr-tutorials-packed-crystals-py) (`packed_crystals.py`) | 00:05.056 | 0.0 |
-| [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`tensorclass_fashion.py`) | 00:04.058 | 0.0 |
-| [Batched data loading with tensorclasses](tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`tensorclass_imagenet.py`) | 00:01.520 | 0.0 |
-| [Simulating particles with a tensorclass](tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`tensorclass_particles.py`) | 00:00.844 | 0.0 |
-| [Changing the shape of a TensorDict](tensordict_shapes.html#sphx-glr-tutorials-tensordict-shapes-py) (`tensordict_shapes.py`) | 00:00.380 | 0.0 |
-| [Exporting tensordict modules](export.html#sphx-glr-tutorials-export-py) (`export.py`) | 00:00.125 | 0.0 |
-| [Storing TensorDicts in zarr](zarr_storage.html#sphx-glr-tutorials-zarr-storage-py) (`zarr_storage.py`) | 00:00.124 | 0.0 |
-| [Functional calls and ensembles with TensorDict](functional.html#sphx-glr-tutorials-functional-py) (`functional.py`) | 00:00.010 | 0.0 |
+| [Benchmarking TensorDict serialization speed](serialization_speed.html#sphx-glr-tutorials-serialization-speed-py) (`serialization_speed.py`) | 00:32.016 | 0.0 |
+| [Building models with TensorDictModule](tensordict_module.html#sphx-glr-tutorials-tensordict-module-py) (`tensordict_module.py`) | 00:16.697 | 0.0 |
+| [Using TensorDict for datasets](data_fashion.html#sphx-glr-tutorials-data-fashion-py) (`data_fashion.py`) | 00:16.585 | 0.0 |
+| [Building tensordicts from streams](streamed_tensordict.html#sphx-glr-tutorials-streamed-tensordict-py) (`streamed_tensordict.py`) | 00:06.307 | 0.0 |
+| [Training on crystals of different sizes](packed_crystals.html#sphx-glr-tutorials-packed-crystals-py) (`packed_crystals.py`) | 00:04.884 | 0.0 |
+| [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) (`tensorclass_fashion.py`) | 00:04.136 | 0.0 |
+| [Batched data loading with tensorclasses](tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) (`tensorclass_imagenet.py`) | 00:01.407 | 0.0 |
+| [Simulating particles with a tensorclass](tensorclass_particles.html#sphx-glr-tutorials-tensorclass-particles-py) (`tensorclass_particles.py`) | 00:00.825 | 0.0 |
+| [Changing the shape of a TensorDict](tensordict_shapes.html#sphx-glr-tutorials-tensordict-shapes-py) (`tensordict_shapes.py`) | 00:00.358 | 0.0 |
+| [Exporting tensordict modules](export.html#sphx-glr-tutorials-export-py) (`export.py`) | 00:00.124 | 0.0 |
+| [Storing TensorDicts in zarr](zarr_storage.html#sphx-glr-tutorials-zarr-storage-py) (`zarr_storage.py`) | 00:00.122 | 0.0 |
+| [Functional calls and ensembles with TensorDict](functional.html#sphx-glr-tutorials-functional-py) (`functional.py`) | 00:00.009 | 0.0 |
 | [Getting, setting, and nesting keys](tensordict_keys.html#sphx-glr-tutorials-tensordict-keys-py) (`tensordict_keys.py`) | 00:00.008 | 0.0 |
 | [Devices and memory-mapped tensors](tensordict_memory.html#sphx-glr-tutorials-tensordict-memory-py) (`tensordict_memory.py`) | 00:00.006 | 0.0 |
-| [Slicing, indexing, and masking](tensordict_slicing.html#sphx-glr-tutorials-tensordict-slicing-py) (`tensordict_slicing.py`) | 00:00.005 | 0.0 |
+| [Slicing, indexing, and masking](tensordict_slicing.html#sphx-glr-tutorials-tensordict-slicing-py) (`tensordict_slicing.py`) | 00:00.004 | 0.0 |
 | [Filling a TensorDict row by row](tensordict_preallocation.html#sphx-glr-tutorials-tensordict-preallocation-py) (`tensordict_preallocation.py`) | 00:00.003 | 0.0 |
 
 ---
@@ -46472,7 +46466,7 @@ print("lengths of stream0:", data_cont["stream0"].offsets().diff())
 ```
 
 ```
-TensorDict(batch_size=[2], fields={stream0: f32[j2], stream1: f32[j1]})
+TensorDict(batch_size=[2], fields={stream0: f32[j1], stream1: f32[j2]})
 lengths of stream0: tensor([5, 4])
 ```
 
@@ -46610,7 +46604,7 @@ print("TensorDict from stream", td)
 ```
 
 ```
-TensorDict from stream TensorDict(batch_size=[5], fields={bucket0: i64[j4], bucket1: i64[j3]})
+TensorDict from stream TensorDict(batch_size=[5], fields={bucket0: i64[j3], bucket1: i64[j4]})
 ```
 
 Print the data of both streams. Each stream counts up from 0, so the values
@@ -46649,7 +46643,7 @@ operations of a lazy stack.
 - The [torch.nested documentation](https://pytorch.org/docs/stable/nested.html)
 explains the jagged layout of nested tensors.
 
-**Total running time of the script:** (0 minutes 6.338 seconds)
+**Total running time of the script:** (0 minutes 6.307 seconds)
 
 [`Download Jupyter notebook: streamed_tensordict.ipynb`](../_downloads/ea350b8ef859f0797dd9ceffacb742e6/streamed_tensordict.ipynb)
 
@@ -46915,7 +46909,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-Tensorclass training done! time: 1.7246 s
+Tensorclass training done! time: 1.7525 s
 ```
 
 ## Conclusion
@@ -46936,7 +46930,7 @@ share it between processes.
 - [Batched data loading with tensorclasses](tensorclass_imagenet.html#sphx-glr-tutorials-tensorclass-imagenet-py) applies random
 transforms to whole batches, for a larger image dataset.
 
-**Total running time of the script:** (0 minutes 4.058 seconds)
+**Total running time of the script:** (0 minutes 4.136 seconds)
 
 [`Download Jupyter notebook: tensorclass_fashion.ipynb`](../_downloads/5a8f2d6b38b250cbfadc2a295255dde6/tensorclass_fashion.ipynb)
 
@@ -47299,8 +47293,8 @@ measure(train_dataloader_tc, "train, tensorclass DataLoader")
 ```
 
 ```
-train, regular DataLoader: 971 images per second, 0.23 s
-train, tensorclass DataLoader: 2988 images per second, 0.07 s
+train, regular DataLoader: 1068 images per second, 0.21 s
+train, tensorclass DataLoader: 2443 images per second, 0.09 s
 ```
 
 The tensorclass data loader reads `uint8` batches from the memory-mapped
@@ -47317,8 +47311,8 @@ measure(val_dataloader_tc, "val, tensorclass DataLoader")
 ```
 
 ```
-val, regular DataLoader: 578 images per second, 0.22 s
-val, tensorclass DataLoader: 17237 images per second, 0.01 s
+val, regular DataLoader: 626 images per second, 0.21 s
+val, tensorclass DataLoader: 20993 images per second, 0.01 s
 ```
 
 The rates above come from the machine that built this page. They depend on
@@ -47365,7 +47359,7 @@ again.
 - [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) applies the same idea to
 a smaller dataset and trains a model on it.
 
-**Total running time of the script:** (0 minutes 1.520 seconds)
+**Total running time of the script:** (0 minutes 1.407 seconds)
 
 [`Download Jupyter notebook: tensorclass_imagenet.ipynb`](../_downloads/a4db2295c156dd86b1f4437d354c9744/tensorclass_imagenet.ipynb)
 
@@ -47412,7 +47406,7 @@ torch.manual_seed(0)
 ```
 
 ```
-<torch._C.Generator object at 0x7fdbda58a6d0>
+<torch._C.Generator object at 0x7f00d21a26d0>
 ```
 
 ## The state of a system
@@ -47645,7 +47639,7 @@ step by step.
 - [Using tensorclasses for datasets](tensorclass_fashion.html#sphx-glr-tutorials-tensorclass-fashion-py) uses a tensorclass to
 load a dataset.
 
-**Total running time of the script:** (0 minutes 0.844 seconds)
+**Total running time of the script:** (0 minutes 0.825 seconds)
 
 [`Download Jupyter notebook: tensorclass_particles.ipynb`](../_downloads/5e4a1de83fdd13c95fcfa6bf4edda621/tensorclass_particles.ipynb)
 
@@ -48552,13 +48546,13 @@ for name, module in [
 
 ```
 Eager
- Regular: 134.7 us
- TDM: 147.0 us
- Sequential: 195.7 us
+ Regular: 132.3 us
+ TDM: 146.1 us
+ Sequential: 194.1 us
 Compiled
- Regular: 139.7 us
- TDM: 154.3 us
- Sequential: 169.1 us
+ Regular: 137.1 us
+ TDM: 151.1 us
+ Sequential: 161.6 us
 ```
 
 The numbers above come from the machine that built this page, which runs on
@@ -48701,7 +48695,7 @@ graph that takes and returns plain tensors.
 and runs ensembles with [`torch.vmap()`](https://docs.pytorch.org/docs/stable/generated/torch.vmap.html#torch.vmap).
 - [tensordict.nn](../reference/nn.html#api-nn) lists all the classes of `tensordict.nn`.
 
-**Total running time of the script:** (0 minutes 17.222 seconds)
+**Total running time of the script:** (0 minutes 16.697 seconds)
 
 [`Download Jupyter notebook: tensordict_module.ipynb`](../_downloads/ba42555713e16dc342a5f3e550dec192/tensordict_module.ipynb)
 
@@ -48886,7 +48880,7 @@ torch.manual_seed(0)
 ```
 
 ```
-<torch._C.Generator object at 0x7fdbda58a6d0>
+<torch._C.Generator object at 0x7f00d21a26d0>
 ```
 
 ## Indexing
@@ -49227,7 +49221,7 @@ form of a tensordict with typed fields (see [TensorClass: a dataclass of tensors
 and writing into a tensordict with an index.
 - [Shape, batch dimensions, and stacking](../reference/td.html#api-methods-shape) lists all the shape methods.
 
-**Total running time of the script:** (0 minutes 0.380 seconds)
+**Total running time of the script:** (0 minutes 0.358 seconds)
 
 [`Download Jupyter notebook: tensordict_shapes.ipynb`](../_downloads/11a23e1bafc489334eaf020bf977a5bb/tensordict_shapes.ipynb)
 
@@ -49415,7 +49409,7 @@ operations: reshape, split, stack, permute.
 tensordict row by row with an index.
 - [Indexing, masking, and splitting](../reference/td.html#api-methods-indexing) lists the indexing methods.
 
-**Total running time of the script:** (0 minutes 0.005 seconds)
+**Total running time of the script:** (0 minutes 0.004 seconds)
 
 [`Download Jupyter notebook: tensordict_slicing.ipynb`](../_downloads/245c7aad3c5052fda391900ac51962d9/tensordict_slicing.ipynb)
 
@@ -49642,7 +49636,7 @@ the other on-disk formats.
 - The [zarr documentation](https://zarr.readthedocs.io) covers stores,
 codecs, and the v3 format in depth.
 
-**Total running time of the script:** (0 minutes 0.124 seconds)
+**Total running time of the script:** (0 minutes 0.122 seconds)
 
 [`Download Jupyter notebook: zarr_storage.ipynb`](../_downloads/299d79c6946d13f056a08f21d56a241b/zarr_storage.ipynb)
 

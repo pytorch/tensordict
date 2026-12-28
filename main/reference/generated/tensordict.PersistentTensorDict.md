@@ -34,10 +34,9 @@ Like other [`TensorDictBase`](tensordict.TensorDictBase.html#tensordict.TensorDi
 mean that the data is stored on that device: the entries are cast to it
 when they are read.
 
-With the h5 backend, a string comes back as `bytes`. Starting with
-TensorDict 0.17, the default will change to `str` for the strings that
-tensordict wrote, which it marks with an attribute; reading one as
-`bytes` warns until then. Strings that other tools wrote stay `bytes`.
+With the h5 backend, a string that tensordict wrote, which it marks with
+an attribute, comes back as `str` (since TensorDict 0.17, as with the
+other backends). Strings that other tools wrote come back as `bytes`.
 
 With the h5 backend, a Python `int`, `float`, `bool` or `complex`
 comes back as a NumPy scalar, such as `numpy.int64`. Starting with
@@ -82,10 +81,9 @@ Defaults to `False`.
 - **allow_pickle** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - with the zarr backend, whether
 pickled non-tensor entries can be read. Pickle can run arbitrary
 code: pass `True` only for trusted data. `False` raises
-before decoding a pickle. Defaults to `None`, which reads them
-with a `FutureWarning`. Starting with TensorDict 0.17, the
-default will change to `allow_pickle=False`. Tensor and JSON
-entries, and the h5 backend, are not affected.
+before decoding a pickle. Defaults to `None`, which raises as
+`False` does (since TensorDict 0.17). Tensor and JSON entries,
+and the h5 backend, are not affected.
 - ****kwargs** - passed to `h5py.Group.create_dataset()` (h5 backend) or
 [`zarr.Group.create_array()`](https://zarr.readthedocs.io/en/stable/api/zarr/group/#zarr.Group.create_array) (zarr backend) when an entry is
 written. With the zarr backend, arrays are stored as a single

@@ -324,7 +324,7 @@ Each backend stores non-tensor values, such as strings (see
 | Backend | Stored as | A string comes back as |
 | --- | --- | --- |
 | `"memmap"` | JSON in `meta.json`, or pickle in `other.pickle` (see [Save and load tensordicts](saving.html#saving)) | `str` |
-| `"h5"` | an HDF5 string or opaque dataset | `bytes`: call `.decode()`. Starting with TensorDict 0.17, the default will change to `str` for the strings that tensordict wrote; reading one as `bytes` warns until then ([#2255](https://github.com/pytorch/tensordict/issues/2255)) |
+| `"h5"` | an HDF5 string or opaque dataset | `str` for the strings that tensordict wrote, since TensorDict 0.17 ([#2255](https://github.com/pytorch/tensordict/issues/2255)). Strings that another tool wrote come back as `bytes`: call `.decode()` |
 | `"zarr"` | JSON or pickle in a `uint8` array | `str` |
 | `"redis"` | a JSON string or pickle bytes | `str` |
 
@@ -354,13 +354,14 @@ memory-mapped tensordict cannot get a new entry:
 'cat'
 ```
 
-HDF5 returns the string as `bytes`:
+HDF5 returns a string that tensordict wrote as `str` (since TensorDict
+0.17):
 
 ```
 >>> td_h5 = PersistentTensorDict(filename=root / "labels.h5", mode="w", batch_size=[4])
 >>> td_h5["label"] = NonTensorData("cat", batch_size=[4])
 >>> td_h5["label"]
-b'cat'
+'cat'
 ```
 
 On Redis, a value that JSON can represent goes to the server as JSON. A
@@ -393,12 +394,11 @@ torch.Size([500, 4])
 ```
 
 `from_dict` and [`to_h5()`](reference/generated/tensordict.TensorDictBase.to_h5.html#tensordict.TensorDictBase.to_h5) also store the
-batch size and the dimension names of each group in its attributes.
-`from_h5` does not read them yet: it infers each batch size from the
-entries (`[500, 4]` here), or gives every nested tensordict the
-`batch_size` that is passed, and warns when the stored ones differ.
-Starting with TensorDict 0.17, the default will change to restoring the
-stored ones, as `from_zarr` does.
+batch size and the dimension names of each group in its attributes, and
+`from_h5` restores them, as `from_zarr` does (since TensorDict 0.17):
+the batch size is `[500]` here. In a file that another program or an older
+tensordict wrote, `from_h5` infers each batch size from the entries, or
+gives every nested tensordict the `batch_size` that is passed.
 
 HDF5 holds dense tensors with numpy dtypes only: writing a `bfloat16` or
 nested tensor raises an error that names the entry. The `"memmap"` backend
@@ -430,10 +430,9 @@ torch.Size([500])
 Non-tensor values use JSON where possible and pickle otherwise. Pass
 `allow_pickle=False` to `from_zarr` (or to `PersistentTensorDict`) to
 reject pickled values before decoding them, or `allow_pickle=True` only
-for data you trust. The current default, `None`, still reads pickle but
-emits a `FutureWarning` when a pickled field is read, not when the store
-is opened. Starting with TensorDict 0.17, the default will change to
-`allow_pickle=False`. Tensor and JSON entries are unaffected, as is HDF5.
+for data you trust. The default, `None`, rejects pickle as `False` does
+(since TensorDict 0.17), when a pickled field is read, not when the store
+is opened. Tensor and JSON entries are unaffected, as is HDF5.
 Unknown non-tensor encodings raise `ValueError`.
 
 `to_zarr` and `PersistentTensorDict.from_dict(..., backend="zarr")`
