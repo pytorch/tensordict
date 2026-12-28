@@ -3381,23 +3381,27 @@ class TestZarrWriteOps:
         assert set(ztd.keys(True, True)) == {"a", ("b", "c")}
 
     @pytest.mark.parametrize(
-        "key", [(), "", ("",), ("n", ""), "/", ("", "a"), ("n", "/")], ids=repr
-    )
-    @pytest.mark.parametrize(
-        "level,op",
+        "key,level,op",
         [
-            (level, op)
-            for level in ("root", "nested")
+            (key, level, op)
+            for key in [(), "", ("",), ("n", ""), "/", ("", "a"), ("n", "/")]
+            for level in ("root", "nested", "group")
             for op in ("del_", "delitem", "pop", "pop_default")
-        ]
-        # a group opened on its own: pop does not find these keys
-        + [("group", "del_"), ("group", "delitem")],
+            # pop raises for () before it deletes, as on TensorDict. A group
+            # opened on its own reads its consolidated metadata, where get
+            # does not find the keys that name the group itself, so pop
+            # deletes nothing for them. It finds the others: ("n", "") is
+            # "n/n", which pop deleted
+            if not (
+                op.startswith("pop")
+                and (key == () or (level == "group" and key in ("", ("",), "/")))
+            )
+        ],
+        ids=repr,
     )
     def test_del_empty_key_part_deletes_nothing(self, tmp_path, key, level, op):
         # #4273: the path of an empty key named the group itself, so del_(())
         # deleted the whole store, and ("n", "") deleted "n"
-        if key == () and op.startswith("pop"):
-            pytest.skip("pop raises for () before it deletes, as on TensorDict")
         td = TensorDict(
             a=torch.zeros(3),
             n={"a": torch.ones(3), "n": {"a": torch.full((3,), 2.0)}},
