@@ -1810,7 +1810,8 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
         # Whether get_dist runs the modules of the last module, a sequence with
         # modules before its distribution. Not when an earlier module holds it
         # (they ran already), nor when a method that get_dist relies on is
-        # overridden, which main calls or skips.
+        # overridden: get_dist_params followed by build_dist_from_params then
+        # calls each override.
         last = modules[-1]
         if not (
             isinstance(last, ProbabilisticTensorDictSequential)
@@ -2020,7 +2021,8 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
         last module. The method runs the modules before it with
         :meth:`get_dist_params`, so the intermediate entries are written into
         ``tensordict``. Without ``tensordict_out``, it also runs the modules of
-        a nested sequence in the last position, before its distribution.
+        a nested sequence in the last position, before its distribution, unless
+        a module before it holds that sequence or one of its modules.
 
         If ``return_composite`` is ``True``, this is a
         :class:`~tensordict.nn.distributions.CompositeDistribution` that holds
