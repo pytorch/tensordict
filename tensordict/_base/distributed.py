@@ -611,7 +611,7 @@ class _Distributed:
 
         td_c = self.consolidate(metadata=True)
         storage = td_c._consolidated["storage"]
-        metadata = td_c._consolidated["metadata"]
+        metadata = dict(td_c._consolidated["metadata"])
         metadata["_total_bytes"] = storage.numel()
         if _tensorclass_type is not None:
             metadata["_tensorclass_type"] = _tensorclass_type
@@ -1214,7 +1214,7 @@ class _Distributed:
                 kwargs["device"] = torch.device(device)
             td_c = self if self.is_consolidated() else self.consolidate(**kwargs)
             storage = td_c._consolidated["storage"]
-            metadata = td_c._consolidated["metadata"]
+            metadata = dict(td_c._consolidated["metadata"])
             metadata["_total_bytes"] = storage.numel()
             metadata["_storage_device"] = str(storage.device)
             if _tensorclass_type is not None:
@@ -1382,7 +1382,7 @@ class _Distributed:
         world_size = dist.get_world_size(group=group)
         td_c = self if self.is_consolidated() else self.consolidate(metadata=True)
         storage = td_c._consolidated["storage"]
-        metadata = td_c._consolidated["metadata"]
+        metadata = dict(td_c._consolidated["metadata"])
         metadata["_total_bytes"] = storage.numel()
 
         all_meta = [None] * world_size

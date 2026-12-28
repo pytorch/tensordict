@@ -3187,6 +3187,18 @@ class TestGeneric:
         assert_allclose_td(copy, expected)
         assert_allclose_td(data, expected)
 
+    def test_consolidated_file_use_buffer_pickles(self, tmp_path):
+        # The result of use_buffer=True pickles and saves, as with use_buffer=False
+        expected = TensorDict(
+            a=torch.arange(3.0), b=torch.ones(3, dtype=torch.int64), batch_size=[3]
+        )
+        saved = expected.consolidate(filename=tmp_path / "td.bin", use_buffer=True)
+        assert_allclose_td(pickle.loads(pickle.dumps(saved)), expected)
+        buffer = io.BytesIO()
+        torch.save(saved, buffer)
+        buffer.seek(0)
+        assert_allclose_td(torch.load(buffer, weights_only=True), expected)
+
     @pytest.mark.skipif(
         _IS_WINDOWS, reason="Windows cannot replace a file while a tensordict maps it"
     )
@@ -11676,6 +11688,31 @@ print("done")
             dst.load_state_dict(sd, strict=strict)
             assert dst["obs"].tolist() == [0.0, 1.0, 2.0]
             assert dst.get("text").tolist() == ["x", "y", "z"]
+
+    @pytest.mark.parametrize("flatten", [True, False])
+    @pytest.mark.parametrize("assign", [False, True])
+    def test_load_state_dict_one_string_into_non_tensor_stack(self, flatten, assign):
+        # One string for all rows loads into a NonTensorStack entry, as into a
+        # string entry, instead of leaving the old strings
+        src = TensorDict(
+            obs=torch.ones(2),
+            text="new",
+            n=TensorDict(u="new", batch_size=[2]),
+            batch_size=[2],
+        )
+        dst = TensorDict(
+            obs=torch.zeros(2),
+            text=NonTensorStack("x", "y"),
+            n=TensorDict(u=NonTensorStack("x", "y"), batch_size=[2]),
+            batch_size=[2],
+        )
+        dst.load_state_dict(src.state_dict(flatten=flatten), assign=assign)
+        assert dst["obs"].tolist() == [1.0, 1.0]
+        assert dst.get("text").tolist() == ["new", "new"]
+        assert dst.get(("n", "u")).tolist() == ["new", "new"]
+        stack = NonTensorStack("x", "y")
+        assert stack.load_state_dict(src.get("text").state_dict()) is stack
+        assert stack.tolist() == ["new", "new"]
 
     def test_state_dict_non_tensor_stack_weights_only(self):
         # #3721: the values of a NonTensorStack survive torch.load with

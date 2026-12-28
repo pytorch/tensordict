@@ -11,6 +11,7 @@ from tensordict.base import is_tensor_collection
 from tensordict.persistent import PersistentTensorDict
 from tensordict.utils import (
     _is_tensorclass,
+    _is_unbatched,
     _shape,
     is_compiling,
     is_non_tensor,
@@ -217,16 +218,31 @@ def _tensordict_unflatten(values: List[Any], context: Context) -> Dict[Any, Any]
             # TensorDict should be created with batch_size=[] or the tensors
             # should be given at least one feature dimension (e.g. via unsqueeze).
             has_basis_dim = all(s[1 : batch_dims + 1] == batch_size for s in shapes)
-            min_dims = min(len(s) for s in shapes)
-            max_prefix_len = min(min_dims, batch_dims + has_basis_dim)
-            common_dims = 0
-            for i in range(max_prefix_len):
-                if all(s[i] == shapes[0][i] for s in shapes):
-                    common_dims = i + 1
-                else:
-                    break
-            batch_size = torch.Size(shapes[0][:common_dims])
-            context["names"] = None
+            keep_batch_size = False
+            if (
+                not has_basis_dim
+                and (shapes[0][:batch_dims] == batch_size or _is_unbatched(values[0]))
+                and any(map(_is_unbatched, values))
+            ):
+                # An unbatched entry has a shape of its own: leave it out
+                shapes = [
+                    _shape(v)
+                    for v in values
+                    if hasattr(v, "shape") and not _is_unbatched(v)
+                ]
+                keep_batch_size = not any(s[:batch_dims] != batch_size for s in shapes)
+                has_basis_dim = all(s[1 : batch_dims + 1] == batch_size for s in shapes)
+            if not keep_batch_size:
+                min_dims = min(len(s) for s in shapes)
+                max_prefix_len = min(min_dims, batch_dims + has_basis_dim)
+                common_dims = 0
+                for i in range(max_prefix_len):
+                    if all(s[i] == shapes[0][i] for s in shapes):
+                        common_dims = i + 1
+                    else:
+                        break
+                batch_size = torch.Size(shapes[0][:common_dims])
+                context["names"] = None
     names = context["names"]
     keys = context["keys"]
     constructor = context["constructor"]

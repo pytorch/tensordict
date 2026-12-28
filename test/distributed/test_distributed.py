@@ -1996,6 +1996,27 @@ class TestBroadcast:
         members = ranks if ranks is not None else [0, 1, 2]
         assert results == {rank: [float(root)] * 2 for rank in members}
 
+    @staticmethod
+    def pickle_case(rank, root, members, group):
+        td = TensorDict(a=torch.full((2,), float(rank)))
+        result = td.broadcast(src=root, group=group)
+        gathered = result.all_gather(group=group)
+        if rank == root:
+            result.init_remote(dst=members[0], group=group)
+        elif rank == members[0]:
+            TensorDict.from_remote_init(src=root, group=group)
+        return (
+            pickle.loads(pickle.dumps(result))["a"].tolist(),
+            [td["a"].tolist() for td in gathered],
+        )
+
+    # The consolidated result of broadcast still pickles and gathers after
+    # all_gather and init_remote
+    @pytest.mark.timeout(2 * TIMEOUT)
+    def test_broadcast_result_pickles(self, set_context):
+        results = _run_group_case(type(self).pickle_case, None, 2)
+        assert results == {rank: ([2.0, 2.0], [[2.0, 2.0]] * 3) for rank in range(3)}
+
 
 class TestScatter:
     port = "29511"

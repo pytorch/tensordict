@@ -25,6 +25,7 @@ from tensordict import (
     NonTensorStack,
     tensorclass,
     TensorDict,
+    UnbatchedTensor,
 )
 from tensordict.nn import TensorDictModule, TensorDictSequential
 from tensordict.utils import is_non_tensor
@@ -575,6 +576,29 @@ class TestPyTree(TestTensorDictsBase):
         assert tree_map(lambda a, b: b, td4, td6).batch_size == torch.Size([6])
         out = tree_map(lambda a, b: torch.cat([a, b]), td4, td6)
         assert out.batch_size == torch.Size([10])
+
+    def test_pytree_map_unbatched(self):
+        # An UnbatchedTensor has a shape of its own: the batch size and the
+        # names stay, as with apply
+        td = TensorDict(
+            a=torch.zeros(3, 2),
+            u=UnbatchedTensor(torch.zeros(5)),
+            batch_size=[3, 2],
+            names=["r", "c"],
+        )
+        for out in (tree_map(lambda x: x + 1, td), tree_unflatten(*tree_flatten(td))):
+            assert out.batch_size == torch.Size([3, 2])
+            assert out.names == ["r", "c"]
+            assert type(out.get("u")) is UnbatchedTensor
+        # A map that changes the leading dims of every batched leaf reads the
+        # shapes without the UnbatchedTensor only when it is the first entry:
+        # after another entry, the batch size is the one of main (a known limit)
+        for first in (True, False):
+            entries = {"a": torch.zeros(3), "u": UnbatchedTensor(torch.zeros(5))}
+            if first:
+                entries = {"u": entries["u"], "a": entries["a"]}
+            out = tree_map(lambda x: x.unsqueeze(0), TensorDict(entries, [3]))
+            assert out.batch_size == torch.Size([1, 3] if first else [1])
 
     def test_pytree_lazy(self):
         td0 = TensorDict(

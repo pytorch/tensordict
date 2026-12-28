@@ -2131,6 +2131,45 @@ def assert_close(
                 equal_nan=equal_nan,
                 msg=lambda torch_msg, _msg=new_msg: f"{_msg}\n{torch_msg}",
             )
+            # The same values can make other rows: if the offsets or the
+            # lengths differ, compare the rows
+            if not all(
+                (x is None and y is None)
+                or (
+                    x is not None
+                    and y is not None
+                    and x.shape == y.shape
+                    and bool((x == y).all())
+                )
+                for x, y in ((input1o, input2o), (input1.lengths(), input2.lengths()))
+            ):
+                # the rows as torch defines them, also for offsets that do
+                # not start at 0, which unbind() does not take
+                rows1, rows2 = (
+                    [
+                        nt.values().narrow(nt._ragged_idx - 1, start, length)
+                        for start, length in zip(
+                            nt.offsets()[:-1].tolist(),
+                            (
+                                nt.offsets().diff()
+                                if nt.lengths() is None
+                                else nt.lengths()
+                            ).tolist(),
+                        )
+                    ]
+                    for nt in (input1, input2)
+                )
+                row_msg = lambda torch_msg, _msg=new_msg: f"{_msg}\n{torch_msg}"  # noqa: E731
+                torch.testing.assert_close(len(rows1), len(rows2), msg=row_msg)
+                for row1, row2 in zip(rows1, rows2):
+                    torch.testing.assert_close(
+                        row1,
+                        row2,
+                        rtol=rtol,
+                        atol=atol,
+                        equal_nan=equal_nan,
+                        msg=row_msg,
+                    )
         else:
             torch.testing.assert_close(
                 input1.data,
@@ -3665,11 +3704,7 @@ def remove_duplicates(
 
     # Find first occurrence of each index  (e.g. [0, 1, 3])
     _, unique_indices_sorted = torch.sort(unique_indices, stable=True)
-    cum_sum = counts.cumsum(0, dtype=torch.long)
-    cum_sum = torch.cat(
-        (torch.zeros(1, device=input.device, dtype=torch.long), cum_sum[:-1])
-    )
-    first_indices = unique_indices_sorted[cum_sum]
+    first_indices = unique_indices_sorted[counts.cumsum(0) - counts]
 
     # Remove duplicate elements in the TensorDict
     output = input[(slice(None),) * dim + (first_indices,)]
