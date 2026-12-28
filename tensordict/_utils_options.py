@@ -6,12 +6,8 @@
 from __future__ import annotations
 
 import os
-import threading
-import warnings
 from typing import Any
 
-from tensordict._deprecation import warn_deprecated, warn_deprecated_env_var
-from torch.compiler import is_compiling
 from torch.utils._contextlib import _DecoratorContextManager
 
 __all__ = [
@@ -27,69 +23,17 @@ __all__ = [
 ]
 
 
+_TRUE_VALUES = ("y", "yes", "t", "true", "on", "1")
+_FALSE_VALUES = ("n", "no", "f", "false", "off", "0")
+
+
 def _strtobool(val: str) -> bool:
     val = val.lower()
-    if val in ("y", "yes", "t", "true", "on", "1"):
+    if val in _TRUE_VALUES:
         return True
-    if val in ("n", "no", "f", "false", "off", "0"):
+    if val in _FALSE_VALUES:
         return False
     raise ValueError(f"invalid truth value {val!r}")
-
-
-# Returned by _set_env when it leaves the environment alone.
-_ENV_UNTOUCHED = object()
-
-
-def _has_mode(getter, mode) -> bool:
-    # Whether the option already has ``mode``, so that a block setting it
-    # changes nothing.
-    try:
-        return getter() == bool(mode)
-    except ValueError:
-        # an invalid environment value: let the block set the mode
-        return False
-
-
-def _set_env(name: str, value: str):
-    # Writes the option to the environment, which subprocesses inherit, and
-    # returns the old value. Dynamo cannot trace environment writes, so
-    # under torch.compile the environment is left alone.
-    if is_compiling():
-        return _ENV_UNTOUCHED
-    old = os.environ.get(name)
-    os.environ[name] = value
-    return old
-
-
-def _restore_env(name: str, old) -> None:
-    if old is _ENV_UNTOUCHED:
-        return
-    if old is None:
-        # not os.environ.pop(name, None): it reads, then deletes, and raises
-        # KeyError when another thread deletes the variable in between
-        try:
-            del os.environ[name]
-        except KeyError:
-            pass
-    else:
-        os.environ[name] = old
-
-
-def _restore_env_from_mode(name: str, mode) -> None:
-    # The environment holds str(mode), or nothing while the option was never
-    # set (the module globals start as the environment's value at import).
-    # Writes it back after a .set() call changed the mode inside a block that
-    # left the environment alone.
-    if is_compiling():
-        return
-    if mode is None:
-        # not os.environ.pop(name, None), as in _restore_env
-        try:
-            del os.environ[name]
-        except KeyError:
-            pass
-    else:
-        os.environ[name] = str(mode)
 
 
 _REPR_OPTIONS = {
@@ -242,412 +186,193 @@ def get_printoptions() -> dict:
     return dict(_REPR_OPTIONS)
 
 
-def _warn_lazy_legacy(
-    stacklevel: int, category: type[Warning] = DeprecationWarning
-) -> None:
-    warnings.warn(
-        "The legacy lazy mode, turned on with set_lazy_legacy(True) or "
-        "LAZY_LEGACY_OP=1, is deprecated and will be removed in TensorDict 0.17. "
-        "Shape operations such as unsqueeze and permute will then always return "
-        "a tensordict, and torch.stack will stack densely: use lazy_stack to "
-        "build a lazy stack.",
-        category,
-        stacklevel=stacklevel + 1,
-    )
+def _check_env_mode(name: str, removed: tuple[str, ...], message: str) -> None:
+    # Raises at import if the environment variable asks for a removed mode
+    value = os.environ.get(name)
+    if value is not None and value.lower() in removed:
+        raise ValueError(f"{name}={value}: {message}")
 
 
-_DEFAULT_LAZY_OP = False
-_LAZY_OP = os.environ.get("LAZY_LEGACY_OP")
-if _LAZY_OP is not None and _LAZY_OP.lower() in ("y", "yes", "t", "true", "on", "1"):
-    # A FutureWarning, as warn_deprecated_env_var emits for the other variables.
-    _warn_lazy_legacy(stacklevel=1, category=FutureWarning)
+_LAZY_LEGACY_REMOVED = (
+    "TensorDict 0.17 removed the legacy lazy mode. Shape operations such as "
+    "unsqueeze and permute always return a tensordict, and torch.stack stacks "
+    "densely: use lazy_stack to build a lazy stack."
+)
+_CAPTURE_NONTENSOR_STACK_REMOVED = (
+    "TensorDict 0.17 removed the capture of identical non-tensor data. Use "
+    "NonTensorStack.data to get the single value of a stack of identical values."
+)
+_LIST_TO_STACK_REMOVED = (
+    "TensorDict 0.17 always stores a list as a stack. Use "
+    "td.set_non_tensor(key, value) to store it as one value."
+)
+
+_check_env_mode("LAZY_LEGACY_OP", _TRUE_VALUES, _LAZY_LEGACY_REMOVED)
+_check_env_mode(
+    "CAPTURE_NONTENSOR_STACK", _TRUE_VALUES, _CAPTURE_NONTENSOR_STACK_REMOVED
+)
+_check_env_mode("LIST_TO_STACK", _FALSE_VALUES, _LIST_TO_STACK_REMOVED)
+_check_env_mode(
+    "TD_GET_DEFAULTS_TO_NONE",
+    _FALSE_VALUES,
+    "TensorDict 0.17 removed this variable: get() returns None for a missing key. "
+    "Use td[key] to raise a KeyError.",
+)
 
 
-class set_lazy_legacy(_DecoratorContextManager):
-    """Turns the legacy lazy mode on or off.
-
-    In the legacy lazy mode, :meth:`~tensordict.TensorDictBase.unsqueeze`,
-    :meth:`~tensordict.TensorDictBase.squeeze`,
-    :meth:`~tensordict.TensorDictBase.view`,
-    :meth:`~tensordict.TensorDictBase.transpose` and
-    :meth:`~tensordict.TensorDictBase.permute` return lazy views of the
-    tensordict instead of tensordicts, and :func:`torch.stack` returns a lazy
-    stack. The mode is off by default, and the ``LAZY_LEGACY_OP``
-    environment variable sets it at import. Use it as a context manager or a
-    decorator, or call ``set_lazy_legacy(mode).set()`` to change the mode for
-    the rest of the program.
-
-    .. deprecated:: 0.15
-        The legacy lazy mode (``set_lazy_legacy(True)``) is deprecated and will
-        be removed in TensorDict 0.17. ``set_lazy_legacy(False)`` will then do
-        nothing. Use :func:`~tensordict.lazy_stack` to build a lazy stack.
-
-    Args:
-        mode (bool): if ``True``, turns the legacy lazy mode on, and emits a
-            ``DeprecationWarning``.
-    """
+class _OnlyMode(_DecoratorContextManager):
+    # The setter of an option that has one mode left, so that it does nothing
 
     def __init__(self, mode: bool) -> None:
         super().__init__()
-        if mode:
-            _warn_lazy_legacy(stacklevel=2)
         self.mode = mode
 
-    def clone(self) -> set_lazy_legacy:
-        # used for each call of a decorated function: only the decorator warns
-        clone = type(self).__new__(type(self))
-        clone.mode = self.mode
-        return clone
+    def clone(self) -> _OnlyMode:
+        return type(self)(self.mode)
 
     def __enter__(self) -> None:
-        global _LAZY_OP
-        if _has_mode(lazy_legacy, self.mode):
-            # the block changes nothing: leave the environment alone
-            self._old_mode, self._old_env = _LAZY_OP, _ENV_UNTOUCHED
-            _LAZY_OP = bool(self.mode)
-        else:
-            self.set()
+        pass
 
     def set(self) -> None:
-        """Applies the mode for the rest of the program."""
-        global _LAZY_OP
-        self._old_mode = _LAZY_OP
-        _LAZY_OP = bool(self.mode)
-        self._old_env = _set_env("LAZY_LEGACY_OP", str(_LAZY_OP))
+        """Does nothing."""
 
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
-        global _LAZY_OP
-        if self._old_env is _ENV_UNTOUCHED and _LAZY_OP != bool(self.mode):
-            # a .set() call inside the block changed the mode
-            _restore_env_from_mode("LAZY_LEGACY_OP", self._old_mode)
-        _LAZY_OP = self._old_mode
-        _restore_env("LAZY_LEGACY_OP", self._old_env)
+        pass
+
+
+class set_lazy_legacy(_OnlyMode):
+    """Does nothing: TensorDict 0.17 removed the legacy lazy mode.
+
+    Shape operations such as :meth:`~tensordict.TensorDictBase.unsqueeze` and
+    :meth:`~tensordict.TensorDictBase.permute` always return a tensordict, and
+    :func:`torch.stack` stacks densely. ``set_lazy_legacy(False)`` stays valid as
+    a context manager, a decorator, and with ``.set()``, for code that runs with
+    older versions too. Use :func:`~tensordict.lazy_stack` to build a lazy stack.
+
+    Args:
+        mode (bool): must be ``False``.
+
+    Raises:
+        ValueError: if ``mode`` is ``True``.
+    """
+
+    def __init__(self, mode: bool) -> None:
+        if mode:
+            raise ValueError(f"set_lazy_legacy(True): {_LAZY_LEGACY_REMOVED}")
+        super().__init__(mode)
 
 
 def lazy_legacy(allow_none=False):
-    """Returns whether the legacy lazy mode is on.
+    """Returns ``False``: TensorDict 0.17 removed the legacy lazy mode.
 
     See :class:`~tensordict.set_lazy_legacy`.
 
-    .. deprecated:: 0.15
-        The legacy lazy mode is deprecated and will be removed in TensorDict 0.17,
-        see :class:`~tensordict.set_lazy_legacy`.
-
     Args:
-        allow_none (bool, optional): if ``True`` and the option was never
-            set, returns ``None`` instead of the default (``False``).
-            Defaults to ``False``.
+        allow_none (bool, optional): ignored. Defaults to ``False``.
 
     Examples:
         >>> from tensordict import lazy_legacy
         >>> lazy_legacy()
         False
     """
-    # read the global once: another thread's block may switch it from the
-    # environment's string to a bool between two reads
-    lazy_op = _LAZY_OP
-    if lazy_op is None and allow_none:
-        return None
-    if lazy_op is None:
-        return _DEFAULT_LAZY_OP
-    return _strtobool(lazy_op) if isinstance(lazy_op, str) else lazy_op
+    return False
 
 
-_CAPTURE_NONTENSOR_STACK_REPLACEMENT = (
-    "NonTensorStack.data to get the single value of a stack of identical values"
-)
+class set_capture_non_tensor_stack(_OnlyMode):
+    """Does nothing: a stack of identical non-tensor data is always a stack.
 
-
-def _warn_capture_non_tensor_stack(what: str, stacklevel: int) -> None:
-    warn_deprecated(
-        what,
-        removal="0.17",
-        replacement=_CAPTURE_NONTENSOR_STACK_REPLACEMENT,
-        stacklevel=stacklevel + 1,
-    )
-
-
-_DEFAULT_CAPTURE_NONTENSOR_STACK = False
-_CAPTURE_NONTENSOR_STACK = os.environ.get("CAPTURE_NONTENSOR_STACK")
-if _CAPTURE_NONTENSOR_STACK is not None and _CAPTURE_NONTENSOR_STACK.lower() in (
-    "y",
-    "yes",
-    "t",
-    "true",
-    "on",
-    "1",
-):
-    warn_deprecated_env_var(
-        "CAPTURE_NONTENSOR_STACK",
-        _CAPTURE_NONTENSOR_STACK,
-        removal="0.17",
-        replacement=_CAPTURE_NONTENSOR_STACK_REPLACEMENT,
-    )
-
-
-class _CaptureInThread(threading.local):
-    value = False
-
-
-# Turns the capture mode on in this thread only, in eager: NonTensorStack.data
-# and torch.cat(..., out=NonTensorData) set it, so that they do not change what
-# other threads stack
-_CAPTURE_IN_THREAD = _CaptureInThread()
-
-
-class _set_capture_non_tensor_stack(_DecoratorContextManager):
-    # Sets the capture mode without warning: tensordict uses it internally.
-
-    def __init__(self, mode: bool) -> None:
-        super().__init__()
-        self.mode = mode
-
-    def clone(self) -> _set_capture_non_tensor_stack:
-        return type(self)(self.mode)
-
-    def __enter__(self) -> None:
-        global _CAPTURE_NONTENSOR_STACK
-        if not is_compiling():
-            # inside NonTensorStack.data, the block gives the mode it sets
-            self._old_in_thread = _CAPTURE_IN_THREAD.value
-            _CAPTURE_IN_THREAD.value = False
-        if _has_mode(capture_non_tensor_stack, self.mode):
-            # the block changes nothing: leave the environment alone
-            self._old_mode, self._old_env = _CAPTURE_NONTENSOR_STACK, _ENV_UNTOUCHED
-            _CAPTURE_NONTENSOR_STACK = bool(self.mode)
-        else:
-            self.set()
-
-    def set(self) -> None:
-        """Applies the mode for the rest of the program."""
-        global _CAPTURE_NONTENSOR_STACK
-        self._old_mode = _CAPTURE_NONTENSOR_STACK
-        _CAPTURE_NONTENSOR_STACK = bool(self.mode)
-        self._old_env = _set_env(
-            "CAPTURE_NONTENSOR_STACK", str(_CAPTURE_NONTENSOR_STACK)
-        )
-
-    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
-        global _CAPTURE_NONTENSOR_STACK
-        if self._old_env is _ENV_UNTOUCHED and _CAPTURE_NONTENSOR_STACK != bool(
-            self.mode
-        ):
-            # a .set() call inside the block changed the mode
-            _restore_env_from_mode("CAPTURE_NONTENSOR_STACK", self._old_mode)
-        _CAPTURE_NONTENSOR_STACK = self._old_mode
-        _restore_env("CAPTURE_NONTENSOR_STACK", self._old_env)
-        if not is_compiling():
-            _CAPTURE_IN_THREAD.value = self._old_in_thread
-
-
-class set_capture_non_tensor_stack(_set_capture_non_tensor_stack):
-    """Sets whether stacking identical non-tensor data gives one value instead of a stack.
-
-    By default, :func:`torch.stack` of :class:`~tensordict.NonTensorData`
-    returns a :class:`~tensordict.NonTensorStack`, even when all the values
-    are equal. With ``mode=True``, a stack of equal values gives a single
-    :class:`~tensordict.NonTensorData`. The ``CAPTURE_NONTENSOR_STACK``
-    environment variable sets the mode at import. Use it as a context manager
-    or a decorator, or call ``set_capture_non_tensor_stack(mode).set()`` to
-    change the mode for the rest of the program.
-
-    .. deprecated:: 0.15
-        Capturing identical non-tensor data (``set_capture_non_tensor_stack(True)``
-        or ``CAPTURE_NONTENSOR_STACK=1``) is deprecated and will be removed in
-        TensorDict 0.17. Use :attr:`NonTensorStack.data <tensordict.NonTensorStack.data>`
-        to get the single value of a stack of identical values.
-        ``set_capture_non_tensor_stack(False)``, the default, does not warn,
-        and will keep working, doing nothing, after the removal.
+    :func:`torch.stack` of :class:`~tensordict.NonTensorData` returns a
+    :class:`~tensordict.NonTensorStack`, even when all the values are equal.
+    TensorDict 0.17 removed the mode that gave a single
+    :class:`~tensordict.NonTensorData`. ``set_capture_non_tensor_stack(False)`` stays valid as a
+    context manager, a decorator, and with ``.set()``, for code that runs with
+    older versions too. Use :attr:`NonTensorStack.data
+    <tensordict.NonTensorStack.data>` to get the single value of a stack of
+    identical values.
 
     Args:
-        mode (bool): if ``True``, stacking identical non-tensor data gives one
-            value, and the call emits a ``DeprecationWarning``.
+        mode (bool): must be ``False``.
+
+    Raises:
+        ValueError: if ``mode`` is ``True``.
 
     Examples:
         >>> import torch
-        >>> from tensordict import NonTensorData, set_capture_non_tensor_stack
-        >>> with set_capture_non_tensor_stack(False):
-        ...     stack = torch.stack([NonTensorData("a"), NonTensorData("a")])
+        >>> from tensordict import NonTensorData
+        >>> stack = torch.stack([NonTensorData("a"), NonTensorData("a")])
         >>> type(stack).__name__, stack.data
         ('NonTensorStack', 'a')
     """
 
     def __init__(self, mode: bool) -> None:
-        super().__init__(mode)
         if mode:
-            _warn_capture_non_tensor_stack(
-                "set_capture_non_tensor_stack(True)", stacklevel=2
+            raise ValueError(
+                f"set_capture_non_tensor_stack(True): {_CAPTURE_NONTENSOR_STACK_REMOVED}"
             )
-
-    def clone(self) -> set_capture_non_tensor_stack:
-        # used for each call of a decorated function: only the decorator warns
-        clone = type(self).__new__(type(self))
-        clone.mode = self.mode
-        return clone
+        super().__init__(mode)
 
 
 def capture_non_tensor_stack(allow_none=False):
-    """Returns whether stacking identical non-tensor data gives one value instead of a stack.
+    """Returns ``False``: stacking identical non-tensor data gives a stack, not one value.
 
     See :class:`~tensordict.set_capture_non_tensor_stack`.
 
     Args:
-        allow_none (bool, optional): if ``True`` and the option was never
-            set, returns ``None`` instead of the default (``False``).
-            Defaults to ``False``.
+        allow_none (bool, optional): ignored. Defaults to ``False``.
 
     Examples:
         >>> from tensordict import capture_non_tensor_stack
         >>> capture_non_tensor_stack()
         False
     """
-    if not is_compiling() and _CAPTURE_IN_THREAD.value:
-        return True
-    # read the global once, as in lazy_legacy
-    capture = _CAPTURE_NONTENSOR_STACK
-    if capture is None and allow_none:
-        return None
-    if capture is None:
-        return _DEFAULT_CAPTURE_NONTENSOR_STACK
-    if isinstance(capture, str) and capture.lower() == "none":
-        return _DEFAULT_CAPTURE_NONTENSOR_STACK
-    return _strtobool(capture) if isinstance(capture, str) else capture
+    return False
 
 
-_LIST_TO_STACK_REPLACEMENT = (
-    "td.set_non_tensor(key, value) to store a list as one value"
-)
+class set_list_to_stack(_OnlyMode):
+    """Does nothing: a list assigned to a key is always stored as a stack.
 
-
-def _warn_list_to_stack(what: str, stacklevel: int) -> None:
-    warn_deprecated(
-        what,
-        removal="0.17",
-        replacement=_LIST_TO_STACK_REPLACEMENT,
-        stacklevel=stacklevel + 1,
-    )
-
-
-_DEFAULT_LIST_TO_STACK = True
-_LIST_TO_STACK = os.environ.get("LIST_TO_STACK")
-if _LIST_TO_STACK is not None and _LIST_TO_STACK.lower() in (
-    "n",
-    "no",
-    "f",
-    "false",
-    "off",
-    "0",
-):
-    warn_deprecated_env_var(
-        "LIST_TO_STACK",
-        _LIST_TO_STACK,
-        removal="0.17",
-        replacement=_LIST_TO_STACK_REPLACEMENT,
-    )
-
-
-class _set_list_to_stack(_DecoratorContextManager):
-    # Sets the list-to-stack mode without warning.
-
-    def __init__(self, mode: bool) -> None:
-        super().__init__()
-        self.mode = mode
-
-    def clone(self) -> _set_list_to_stack:
-        return type(self)(self.mode)
-
-    def __enter__(self) -> None:
-        global _LIST_TO_STACK
-        if _has_mode(list_to_stack, self.mode):
-            # the block changes nothing: leave the environment alone
-            self._old_mode, self._old_env = _LIST_TO_STACK, _ENV_UNTOUCHED
-            _LIST_TO_STACK = bool(self.mode)
-        else:
-            self.set()
-
-    def set(self) -> None:
-        """Applies the mode for the rest of the program."""
-        global _LIST_TO_STACK
-        self._old_mode = _LIST_TO_STACK
-        _LIST_TO_STACK = bool(self.mode)
-        self._old_env = _set_env("LIST_TO_STACK", str(_LIST_TO_STACK))
-
-    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None:
-        global _LIST_TO_STACK
-        if self._old_env is _ENV_UNTOUCHED and _LIST_TO_STACK != bool(self.mode):
-            # a .set() call inside the block changed the mode
-            _restore_env_from_mode("LIST_TO_STACK", self._old_mode)
-        _LIST_TO_STACK = self._old_mode
-        _restore_env("LIST_TO_STACK", self._old_env)
-
-
-class set_list_to_stack(_set_list_to_stack):
-    """Sets whether assigning a list to a key stores a stack of non-tensor data.
-
-    By default (``mode=True``), ``td[key] = ["a", "b"]`` stores a
-    :class:`~tensordict.NonTensorStack` with one value per element along the
-    first batch dimension. With ``mode=False``, the list is stored as one
-    :class:`~tensordict.NonTensorData` value. The ``LIST_TO_STACK``
-    environment variable sets the mode at import. Use it as a context manager
-    or a decorator, or call ``set_list_to_stack(mode).set()`` to change the
-    mode for the rest of the program.
-
-    .. deprecated:: 0.15
-        Turning list-to-stack conversion off (``set_list_to_stack(False)`` or
-        ``LIST_TO_STACK=0``) is deprecated and will be removed in TensorDict 0.17.
-        Use :meth:`td.set_non_tensor(key, value) <tensordict.TensorDictBase.set_non_tensor>`
-        to store a list as one value. ``set_list_to_stack(True)``, the default,
-        does not warn, and will keep working, doing nothing, after the removal.
+    ``td[key] = ["a", "b"]`` stores a :class:`~tensordict.NonTensorStack` with
+    one value per element along the first batch dimension. TensorDict 0.17
+    removed the mode that stored the list as one value.
+    ``set_list_to_stack(True)`` stays valid as a context manager, a decorator,
+    and with ``.set()``, for code that runs with older versions too. Use
+    :meth:`td.set_non_tensor(key, value) <tensordict.TensorDictBase.set_non_tensor>`
+    to store a list as one value.
 
     Args:
-        mode (bool): if ``True``, a list is stored as a stack. ``False``
-            stores it as one value, and emits a ``DeprecationWarning``.
+        mode (bool): must be ``True``.
+
+    Raises:
+        ValueError: if ``mode`` is ``False``.
 
     Examples:
-        >>> from tensordict import TensorDict, set_list_to_stack
+        >>> from tensordict import TensorDict
         >>> td = TensorDict(batch_size=[2])
-        >>> with set_list_to_stack(True):
-        ...     td["x"] = ["a", "b"]
+        >>> td["x"] = ["a", "b"]
         >>> type(td.get("x")).__name__, td["x"]
         ('NonTensorStack', LinkedList(['a', 'b']))
     """
 
     def __init__(self, mode: bool) -> None:
-        super().__init__(mode)
         if not mode:
-            _warn_list_to_stack("set_list_to_stack(False)", stacklevel=2)
-
-    def clone(self) -> set_list_to_stack:
-        # used for each call of a decorated function: only the decorator warns
-        clone = type(self).__new__(type(self))
-        clone.mode = self.mode
-        return clone
+            raise ValueError(f"set_list_to_stack(False): {_LIST_TO_STACK_REMOVED}")
+        super().__init__(mode)
 
 
 def list_to_stack(allow_none=False):
-    """Returns whether assigning a list to a key stores a :class:`~tensordict.NonTensorStack`.
+    """Returns ``True``: assigning a list to a key stores a :class:`~tensordict.NonTensorStack`.
 
     See :class:`~tensordict.set_list_to_stack`.
 
     Args:
-        allow_none (bool, optional): if ``True`` and the option was never
-            set, returns ``None`` instead of the default (``True``). Defaults
-            to ``False``.
+        allow_none (bool, optional): ignored. Defaults to ``False``.
 
     Examples:
         >>> from tensordict import list_to_stack
         >>> list_to_stack()
         True
     """
-    # read the global once, as in lazy_legacy
-    to_stack = _LIST_TO_STACK
-    if to_stack is None and allow_none:
-        return None
-    if to_stack is None:
-        return _DEFAULT_LIST_TO_STACK
-    if isinstance(to_stack, str) and to_stack.lower() == "none":
-        return _DEFAULT_LIST_TO_STACK
-    return _strtobool(to_stack) if isinstance(to_stack, str) else to_stack
+    return True
 
 
 for _name in __all__:

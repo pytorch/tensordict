@@ -521,9 +521,6 @@ class TestContainersMatchDense:
 # The types and operations that TestContainersCompile leaves out, with the reason.
 _NOT_COMPILED_CONTAINERS = {
     "td_h5": "Dynamo does not trace the h5py calls that read and write the file",
-    "permute_td": "legacy lazy view, removed in 0.17",
-    "squeezed_td": "legacy lazy view, removed in 0.17",
-    "unsqueezed_td": "legacy lazy view, removed in 0.17",
 }
 _NOT_COMPILED_OPS = {
     "any()": "returns a Python bool, so it needs the values of the tensors",
@@ -615,7 +612,6 @@ _DENSE_FAST_PATH = "dense fast path over the dict of entries"
 _DENSE_MEMMAP = "only dense storage can hold the new memory-mapped tensor"
 _FLATTEN_COPY = "one to_tensordict() read, without the cache of a locked tensordict"
 _TD_PARAMS = "an nn.Module that forwards to the tensordict it wraps"
-_LEGACY_VIEW = "legacy lazy view, removed in 0.17"
 _ALLOWED_OVERRIDES = {
     "TensorDict": {
         "del_": "dense fast path: a top-level key is deleted without the call to _del",
@@ -785,38 +781,6 @@ _ALLOWED_OVERRIDES = {
         ),
         _TD_PARAMS,
     ),
-    "_CustomOpTensorDict": dict.fromkeys(
-        (
-            "__repr__",
-            "batch_size",
-            "contiguous",
-            "del_",
-            "detach_",
-            "device",
-            "is_empty",
-            "is_locked",
-            "is_memmap",
-            "is_shared",
-            "lock_",
-            "make_memmap",
-            "make_memmap_from_storage",
-            "make_memmap_from_tensor",
-            "masked_fill_",
-            "pin_memory",
-            "popitem",
-            "rename_key_",
-            "share_memory_",
-            "sorted_keys",
-            "to",
-            "unlock_",
-        ),
-        _LEGACY_VIEW,
-    ),
-    "_PermutedTensorDict": {"names": _LEGACY_VIEW},
-    "_SqueezedTensorDict": {"names": _LEGACY_VIEW},
-    "_TransposedTensorDict": {"names": _LEGACY_VIEW},
-    "_UnsqueezedTensorDict": {"names": _LEGACY_VIEW},
-    "_ViewedTensorDict": {"names": _LEGACY_VIEW},
 }
 
 
@@ -862,16 +826,6 @@ _UNDOCUMENTED_HOOKS = {
             "_update_at_fast",
         ),
         "older than the one-implementation series; document it when it changes",
-    ),
-    **dict.fromkeys(
-        (
-            "_legacy_permute",
-            "_legacy_squeeze",
-            "_legacy_transpose",
-            "_legacy_unsqueeze",
-            "_legacy_view",
-        ),
-        "used by the legacy lazy views, removed in 0.17",
     ),
 }
 

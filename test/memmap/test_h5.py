@@ -23,7 +23,6 @@ import numpy as np
 import pytest
 import tensordict.persistent as tensordict_persistent
 import torch
-from _utils_internal import legacy_lazy_mode
 from tensordict import (
     lazy_stack,
     LazyStackedTensorDict,
@@ -2020,17 +2019,6 @@ class TestH5Serialization:
             with pytest.raises(KeyError):
                 call()
         assert set(h5td.keys(True)) == set(td.keys(True))
-        assert (h5td == td).all()
-        h5td.close()
-
-    # #4090: a lazy view creates the first group of a new nested key itself
-    def test_h5_lazy_view_write_key_with_nul_raises(self, tmp_path):
-        td = TensorDict(old={"x": torch.zeros(2)}, batch_size=[2])
-        h5td = td.to_h5(tmp_path / "file.h5")
-        with legacy_lazy_mode():
-            view = h5td.unsqueeze(0)
-        with pytest.raises(ValueError, match="cannot hold a NUL character"):
-            view.set(("old\0new", "x"), torch.ones(1, 2))
         assert (h5td == td).all()
         h5td.close()
 
@@ -6285,17 +6273,14 @@ def test_to_raises(tmp_path):
 def test_to_memory_format(tmp_path):
     td = TensorDict(a=torch.arange(120.0).view(2, 3, 4, 5), batch_size=[2])
     h5td = PersistentTensorDict.from_dict(td, filename=tmp_path / "file.h5")
-    # without a dtype, the memory format is ignored: the file itself is
-    # returned, with a warning
-    match = r"to\(memory_format=\.\.\.\) without a dtype ignores the memory format"
-    with pytest.warns(FutureWarning, match=match) as record:
-        out = h5td.to(memory_format=torch.channels_last)
-    assert record[0].filename == __file__
-    assert out is h5td
-    assert not out["a"].is_contiguous(memory_format=torch.channels_last)
-    with pytest.warns(FutureWarning, match=match):
-        meta = h5td.to("meta", memory_format=torch.channels_last)
-    assert type(meta) is PersistentTensorDict and meta.device == torch.device("meta")
+    # without a dtype too, a dense copy takes the memory format
+    out = h5td.to(memory_format=torch.channels_last)
+    assert type(out) is TensorDict
+    assert out["a"].is_contiguous(memory_format=torch.channels_last)
+    assert (out["a"] == td["a"]).all()
+    meta = h5td.to("meta", memory_format=torch.channels_last)
+    assert type(meta) is TensorDict and meta.device == torch.device("meta")
+    assert meta["a"].is_contiguous(memory_format=torch.channels_last)
     # with a dtype, the dense copy takes the memory format
     out = h5td.to(torch.float64, memory_format=torch.channels_last)
     assert type(out) is TensorDict

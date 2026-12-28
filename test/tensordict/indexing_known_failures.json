@@ -26,10 +26,6 @@
  "nested_tensorclass setitem": [],
  "nested_typed_td getitem": [],
  "nested_typed_td setitem": [],
- "permute_td getitem": [],
- "permute_td setitem": [],
- "squeezed_td getitem": [],
- "squeezed_td setitem": [],
  "stacked_td getitem": [],
  "stacked_td setitem": [],
  "sub_td getitem": [],
@@ -50,7 +46,5 @@
  "td_with_unbatched getitem": [],
  "td_with_unbatched setitem": [],
  "typed_td getitem": [],
- "typed_td setitem": [],
- "unsqueezed_td getitem": [],
- "unsqueezed_td setitem": []
+ "typed_td setitem": []
 }

@@ -47,7 +47,6 @@ from tensordict.utils import (
     DeviceType,
     is_non_tensor,
     is_tensorclass,
-    lazy_legacy,
 )
 from torch import Tensor
 from torch.compiler import is_compiling, is_dynamo_compiling
@@ -801,13 +800,10 @@ def _stack(
     dim: int = 0,
     out: T | None = None,
     strict: bool = False,
-    contiguous: bool = False,
-    maybe_dense_stack: bool | None = None,
+    maybe_dense_stack: bool = False,
 ) -> TensorDictBase:
     if not len(list_of_tensordicts):
         raise RuntimeError("list_of_tensordicts cannot be empty")
-    if maybe_dense_stack is None:
-        maybe_dense_stack = lazy_legacy()
     clz = type(list_of_tensordicts[0])
     # perf: no list or set of the classes, as all threads would count their
     # references to TensorDict in one place
@@ -829,12 +825,10 @@ def _stack(
         if packed is not None and len(types) > 1:
             # raises: another item is no Packed entry
             return packed._join(list_of_tensordicts, dim, torch.stack)
-    # Read lazy_legacy
-    _lazy_legacy = lazy_legacy()
     keep_items = False
     if is_tc:
         # An item that is not a tensorclass has a dict in there, or nothing
-        may_keep_items = maybe_dense_stack and not _lazy_legacy and out is None
+        may_keep_items = maybe_dense_stack and out is None
         try:
             list_of_tensordicts = [tc._tensordict for tc in list_of_tensordicts]
         except AttributeError:
@@ -862,29 +856,28 @@ def _stack(
         dim = len(batch_size) + dim + 1
 
     # check that all tensordict match
-    if not _lazy_legacy:
-        for i, td in enumerate(list_of_tensordicts[1:]):
-            if td.batch_size != list_of_tensordicts[0].batch_size:
-                if not maybe_dense_stack:
-                    raise RuntimeError(
-                        "stacking tensordicts requires them to have congruent batch sizes, "
-                        f"got td[{i + 1}].batch_size={td.batch_size} and td[0].batch_size="
-                        f"{list_of_tensordicts[0].batch_size}. {_DIFFERENT_SIZES}"
-                    )
-                elif td.batch_dims == list_of_tensordicts[0].batch_dims:
-                    from tensordict import lazy_stack
+    for i, td in enumerate(list_of_tensordicts[1:]):
+        if td.batch_size != list_of_tensordicts[0].batch_size:
+            if not maybe_dense_stack:
+                raise RuntimeError(
+                    "stacking tensordicts requires them to have congruent batch sizes, "
+                    f"got td[{i + 1}].batch_size={td.batch_size} and td[0].batch_size="
+                    f"{list_of_tensordicts[0].batch_size}. {_DIFFERENT_SIZES}"
+                )
+            elif td.batch_dims == list_of_tensordicts[0].batch_dims:
+                from tensordict import lazy_stack
 
-                    return lazy_stack(
-                        list_of_tensordicts_orig,
-                        dim=dim,
-                        out=out,
-                    )
-                else:
-                    raise RuntimeError(
-                        "Lazy stacking of tensordicts requires them to have congruent batch dimensions, "
-                        f"got td[{i + 1}].batch_dims={td.batch_dims} and td[0].batch_dims="
-                        f"{list_of_tensordicts[0].batch_dims}"
-                    )
+                return lazy_stack(
+                    list_of_tensordicts_orig,
+                    dim=dim,
+                    out=out,
+                )
+            else:
+                raise RuntimeError(
+                    "Lazy stacking of tensordicts requires them to have congruent batch dimensions, "
+                    f"got td[{i + 1}].batch_dims={td.batch_dims} and td[0].batch_dims="
+                    f"{list_of_tensordicts[0].batch_dims}"
+                )
 
     if keep_items:
         return LazyStackedTensorDict(*list_of_tensordicts, stack_dim=dim)
@@ -896,270 +889,254 @@ def _stack(
         # don't match exactly.
         # The second requires a check over the tensor shapes.
         device = list_of_tensordicts[0].device
-        if contiguous or not _lazy_legacy:
-            if packed is not None:
-                return packed._join(list_of_tensordicts, dim, torch.stack)
-            # perf: exact TensorDicts compare the key views of their dicts and
-            # read their dense leaves from them in the loop below
-            dicts = None
-            if all_exact:
-                dicts = [td._tensordict for td in list_of_tensordicts]
-            try:
-                if dicts is not None and all(
-                    d.keys() == dicts[0].keys() for d in dicts[1:]
-                ):
-                    keys = list(dicts[0])
-                else:
-                    keys = _check_keys(list_of_tensordicts, strict=True)
-            except KeyError:
-                if not _lazy_legacy and not contiguous:
-                    if maybe_dense_stack:
-                        out = _lazy_stack_result(list_of_tensordicts, dim, clz, is_tc)
-                        if is_tc:
-                            _warn_lost_data(list_of_tensordicts_orig, is_tc, True)
-                        return out
-                    else:
-                        raise RuntimeError(
-                            "The sets of keys in the tensordicts to stack are exclusive. "
-                            "Consider using `LazyStackedTensorDict.maybe_dense_stack` instead."
-                        )
-                raise
-
-            if dicts is None and all(
-                isinstance(td, LazyStackedTensorDict) for td in list_of_tensordicts
+        if packed is not None:
+            return packed._join(list_of_tensordicts, dim, torch.stack)
+        # perf: exact TensorDicts compare the key views of their dicts and
+        # read their dense leaves from them in the loop below
+        dicts = None
+        if all_exact:
+            dicts = [td._tensordict for td in list_of_tensordicts]
+        try:
+            if dicts is not None and all(
+                d.keys() == dicts[0].keys() for d in dicts[1:]
             ):
-                # Let's try to see if all tensors have the same shape
-                # If so, we can assume that we can densly stack the sub-tds
-                leaves = [tree_leaves(td) for td in list_of_tensordicts]
-                unique_leaves_len = len({len(leaf) for leaf in leaves}) == 1
-                unique_leaves_len &= (
-                    len({len(td.tensordicts) for td in list_of_tensordicts}) == 1
+                keys = list(dicts[0])
+            else:
+                keys = _check_keys(list_of_tensordicts, strict=True)
+        except KeyError:
+            if maybe_dense_stack:
+                out = _lazy_stack_result(list_of_tensordicts, dim, clz, is_tc)
+                if is_tc:
+                    _warn_lost_data(list_of_tensordicts_orig, is_tc, True)
+                return out
+            else:
+                raise RuntimeError(
+                    "The sets of keys in the tensordicts to stack are exclusive. "
+                    "Consider using `LazyStackedTensorDict.maybe_dense_stack` instead."
                 )
-                if unique_leaves_len:
-                    # If the number of sub-tensordicts is the same, we can stack them internally
-                    # and lazy stack them on the outside.
-                    lazy_stack_dim = list_of_tensordicts[0].stack_dim
-                    same_stack_dim = True
-                    # Not under torch.compile, also not in a frame that
-                    # Dynamo runs eagerly: a traced frame reads no other
-                    # input's stack_dim.
-                    if (
-                        not is_compiling()
-                        and _get_eval_frame_callback is not None
-                        and _get_eval_frame_callback() is None
-                    ):
-                        for td in list_of_tensordicts:
-                            if td.stack_dim != lazy_stack_dim:
-                                same_stack_dim = False
-                                break
-                    result = None
-                    if (
-                        not same_stack_dim
-                        and all(
-                            0 <= td.stack_dim < len(batch_size)
-                            for td in list_of_tensordicts
-                        )
-                        and not any(
-                            # A lazy stack comes before its entries and ends
-                            # the scan: reading them would stack them, which
-                            # raises for ragged ones.
-                            isinstance(
-                                getattr(value, "_tensordict", value),
-                                LazyStackedTensorDict,
-                            )
-                            or _pass_through(value)
-                            for td in list_of_tensordicts
-                            for member in td.tensordicts
-                            for value in itertools.chain(
-                                (member,), _td_method(member, "values")(True)
-                            )
-                        )
-                    ):
-                        # Member i of the first stack pairs with member i of
-                        # another stack only if both are stacked along one
-                        # dim. Otherwise it pairs with slice i of the other
-                        # stack along the first one's stack dim. Members that
-                        # hold lazy stacks or non-tensor data, inputs that
-                        # cannot be stacked densely that way, and compiled
-                        # calls are paired member by member as before.
-                        try:
-                            result = LazyStackedTensorDict(
-                                *[
-                                    _stack(
-                                        list(subtds),
-                                        dim=dim - (dim > lazy_stack_dim),
-                                        maybe_dense_stack=False,
-                                    )
-                                    for subtds in _zip_strict(
-                                        *[
-                                            td.tensordicts
-                                            if td.stack_dim == lazy_stack_dim
-                                            else td.unbind(lazy_stack_dim)
-                                            for td in list_of_tensordicts
-                                        ]
-                                    )
-                                ],
-                                stack_dim=lazy_stack_dim + (dim <= lazy_stack_dim),
-                            )
-                        except Exception:
-                            result = None
-                    if result is not None:
-                        if is_tc:
-                            return clz._from_tensordict(result)
-                        return result
-                    if dim <= lazy_stack_dim:
-                        lazy_stack_dim += 1
-                    else:
-                        dim = dim - 1
-                    result = LazyStackedTensorDict(
-                        *[
-                            _stack(
-                                list(subtds),
-                                dim=dim,
-                                maybe_dense_stack=maybe_dense_stack,
-                            )
-                            for subtds in _zip_strict(
-                                *[td.tensordicts for td in list_of_tensordicts]
-                            )
-                        ],
-                        stack_dim=lazy_stack_dim,
+
+        if dicts is None and all(
+            isinstance(td, LazyStackedTensorDict) for td in list_of_tensordicts
+        ):
+            # Let's try to see if all tensors have the same shape
+            # If so, we can assume that we can densly stack the sub-tds
+            leaves = [tree_leaves(td) for td in list_of_tensordicts]
+            unique_leaves_len = len({len(leaf) for leaf in leaves}) == 1
+            unique_leaves_len &= (
+                len({len(td.tensordicts) for td in list_of_tensordicts}) == 1
+            )
+            if unique_leaves_len:
+                # If the number of sub-tensordicts is the same, we can stack them internally
+                # and lazy stack them on the outside.
+                lazy_stack_dim = list_of_tensordicts[0].stack_dim
+                same_stack_dim = True
+                # Not under torch.compile, also not in a frame that
+                # Dynamo runs eagerly: a traced frame reads no other
+                # input's stack_dim.
+                if (
+                    not is_compiling()
+                    and _get_eval_frame_callback is not None
+                    and _get_eval_frame_callback() is None
+                ):
+                    for td in list_of_tensordicts:
+                        if td.stack_dim != lazy_stack_dim:
+                            same_stack_dim = False
+                            break
+                result = None
+                if (
+                    not same_stack_dim
+                    and all(
+                        0 <= td.stack_dim < len(batch_size)
+                        for td in list_of_tensordicts
                     )
+                    and not any(
+                        # A lazy stack comes before its entries and ends
+                        # the scan: reading them would stack them, which
+                        # raises for ragged ones.
+                        isinstance(
+                            getattr(value, "_tensordict", value),
+                            LazyStackedTensorDict,
+                        )
+                        or _pass_through(value)
+                        for td in list_of_tensordicts
+                        for member in td.tensordicts
+                        for value in itertools.chain(
+                            (member,), _td_method(member, "values")(True)
+                        )
+                    )
+                ):
+                    # Member i of the first stack pairs with member i of
+                    # another stack only if both are stacked along one
+                    # dim. Otherwise it pairs with slice i of the other
+                    # stack along the first one's stack dim. Members that
+                    # hold lazy stacks or non-tensor data, inputs that
+                    # cannot be stacked densely that way, and compiled
+                    # calls are paired member by member as before.
+                    try:
+                        result = LazyStackedTensorDict(
+                            *[
+                                _stack(
+                                    list(subtds),
+                                    dim=dim - (dim > lazy_stack_dim),
+                                    maybe_dense_stack=False,
+                                )
+                                for subtds in _zip_strict(
+                                    *[
+                                        td.tensordicts
+                                        if td.stack_dim == lazy_stack_dim
+                                        else td.unbind(lazy_stack_dim)
+                                        for td in list_of_tensordicts
+                                    ]
+                                )
+                            ],
+                            stack_dim=lazy_stack_dim + (dim <= lazy_stack_dim),
+                        )
+                    except Exception:
+                        result = None
+                if result is not None:
                     if is_tc:
                         return clz._from_tensordict(result)
                     return result
+                if dim <= lazy_stack_dim:
+                    lazy_stack_dim += 1
                 else:
-                    from tensordict import lazy_stack
-
-                    return lazy_stack(list_of_tensordicts_orig, dim=dim, out=out)
-
-            out = {}
-            for key in keys:
-                if dicts is not None:
-                    # The loop below gives the same entry when every value
-                    # is a dense tensor of one shape; it handles any other key.
-                    values = [d[key] for d in dicts]
-                    v0 = values[0]
-                    if type(v0) is Tensor and not v0.is_nested:
-                        shape = v0.shape
-                        for v in values[1:]:
-                            if type(v) is not Tensor or v.is_nested or v.shape != shape:
-                                break
-                        else:
-                            out[key] = (values, False, True)
-                            continue
-                out[key] = []
-                is_not_init = None
-                tensor_shape = None
-                is_tensor = None
-                for _tensordict in list_of_tensordicts:
-                    tensor = _tensordict._get_str(key, default=NO_DEFAULT)
-                    if is_tensor is None:
-                        tensor_cls = type(tensor)
-                        # is_tensor = (
-                        #     not _is_tensor_collection(tensor_cls)
-                        # ) or is_tensorclass(tensor_cls)
-                        # TODO: make sense of this, dynamo cannot pass through stack (and it's unsafe)
-                        # only tensors should be tensors
-                        is_tensor = not _is_tensor_collection(tensor_cls)
-                    if is_not_init is None:
-                        is_not_init = isinstance(tensor, UninitializedTensorMixin)
-                    if not is_not_init:
-                        # perf: _shape asks isinstance() twice before that
-                        new_tensor_shape = (
-                            tensor.batch_size
-                            if type(tensor) is TensorDict
-                            else _shape(tensor)
+                    dim = dim - 1
+                result = LazyStackedTensorDict(
+                    *[
+                        _stack(
+                            list(subtds),
+                            dim=dim,
+                            maybe_dense_stack=maybe_dense_stack,
                         )
-                        if tensor_shape is not None:
-                            # _shape gives -1 for the ragged dims of nested tensors
-                            if (
-                                new_tensor_shape != tensor_shape
-                                or -1 in new_tensor_shape
-                            ):
-                                # Nested tensors will require a lazy stack
-                                if maybe_dense_stack:
-                                    return _lazy_stack_result(
-                                        list_of_tensordicts, dim, clz, is_tc
-                                    )
-                                else:
-                                    raise RuntimeError(
-                                        f"The shapes of the tensors to stack is incompatible: {new_tensor_shape} vs {tensor_shape} for key {key}. "
-                                        + _DIFFERENT_SIZES
-                                    )
-                        else:
-                            tensor_shape = new_tensor_shape
-
-                    out[key].append(tensor)
-                out[key] = (out[key], is_not_init, is_tensor)
-
-            result_batch_size = LazyStackedTensorDict._compute_batch_size(
-                batch_size, dim, len(list_of_tensordicts)
-            )
-
-            def stack_fn(key, values, is_not_init, is_tensor):
-                if is_not_init:
-                    return _stack_uninit_params(values, dim)
-                if is_tensor:
-                    if _is_unbatched(values[0]):
-                        return _unbatched_with_batch_size(
-                            type(values[0])._stack_non_tensor(values, dim),
-                            result_batch_size,
+                        for subtds in _zip_strict(
+                            *[td.tensordicts for td in list_of_tensordicts]
                         )
-                    try:
-                        return torch.stack(values, dim)
-                    except RuntimeError as err:
-                        if (
-                            dim == 0
-                            and getattr(values[0], "layout", None) is torch.jagged
-                        ):
-                            raise RuntimeError(
-                                f"Cannot stack the tensordicts: the entry {key!r} is a "
-                                "jagged nested tensor, and stacking jagged nested "
-                                "tensors along their batch dim would need a second "
-                                "ragged dim, which torch.jagged does not have. Use "
-                                "torch.cat, or tensordict.lazy_stack to keep the "
-                                "tensordicts apart."
-                            ) from err
-                        raise
-                with (
-                    _ErrorInteceptor(
-                        key, "Attempted to stack tensors on different devices at key"
+                    ],
+                    stack_dim=lazy_stack_dim,
+                )
+                if is_tc:
+                    return clz._from_tensordict(result)
+                return result
+            else:
+                from tensordict import lazy_stack
+
+                return lazy_stack(list_of_tensordicts_orig, dim=dim, out=out)
+
+        out = {}
+        for key in keys:
+            if dicts is not None:
+                # The loop below gives the same entry when every value
+                # is a dense tensor of one shape; it handles any other key.
+                values = [d[key] for d in dicts]
+                v0 = values[0]
+                if type(v0) is Tensor and not v0.is_nested:
+                    shape = v0.shape
+                    for v in values[1:]:
+                        if type(v) is not Tensor or v.is_nested or v.shape != shape:
+                            break
+                    else:
+                        out[key] = (values, False, True)
+                        continue
+            out[key] = []
+            is_not_init = None
+            tensor_shape = None
+            is_tensor = None
+            for _tensordict in list_of_tensordicts:
+                tensor = _tensordict._get_str(key, default=NO_DEFAULT)
+                if is_tensor is None:
+                    tensor_cls = type(tensor)
+                    # is_tensor = (
+                    #     not _is_tensor_collection(tensor_cls)
+                    # ) or is_tensorclass(tensor_cls)
+                    # TODO: make sense of this, dynamo cannot pass through stack (and it's unsafe)
+                    # only tensors should be tensors
+                    is_tensor = not _is_tensor_collection(tensor_cls)
+                if is_not_init is None:
+                    is_not_init = isinstance(tensor, UninitializedTensorMixin)
+                if not is_not_init:
+                    # perf: _shape asks isinstance() twice before that
+                    new_tensor_shape = (
+                        tensor.batch_size
+                        if type(tensor) is TensorDict
+                        else _shape(tensor)
                     )
-                    if not is_compiling()
-                    else contextlib.nullcontext()
-                ):
-                    return _stack(values, dim, maybe_dense_stack=maybe_dense_stack)
+                    if tensor_shape is not None:
+                        # _shape gives -1 for the ragged dims of nested tensors
+                        if new_tensor_shape != tensor_shape or -1 in new_tensor_shape:
+                            # Nested tensors will require a lazy stack
+                            if maybe_dense_stack:
+                                return _lazy_stack_result(
+                                    list_of_tensordicts, dim, clz, is_tc
+                                )
+                            else:
+                                raise RuntimeError(
+                                    f"The shapes of the tensors to stack is incompatible: {new_tensor_shape} vs {tensor_shape} for key {key}. "
+                                    + _DIFFERENT_SIZES
+                                )
+                    else:
+                        tensor_shape = new_tensor_shape
 
-            out = {
-                key: stack_fn(key, values, is_not_init, is_tensor)
-                for key, (values, is_not_init, is_tensor) in out.items()
-            }
-            # Add names if all tensordicts have the same `names`
-            names = list_of_tensordicts[0]._maybe_names()
-            if names is not None:
-                if all(td._maybe_names() == names for td in list_of_tensordicts[1:]):
-                    names.insert(dim, None)
-                else:
-                    names = None
+                out[key].append(tensor)
+            out[key] = (out[key], is_not_init, is_tensor)
 
-            if (
-                not keys
-                and (is_tc or not all_exact)
-                and maybe_dense_stack
-                and not _lazy_legacy
+        result_batch_size = LazyStackedTensorDict._compute_batch_size(
+            batch_size, dim, len(list_of_tensordicts)
+        )
+
+        def stack_fn(key, values, is_not_init, is_tensor):
+            if is_not_init:
+                return _stack_uninit_params(values, dim)
+            if is_tensor:
+                if _is_unbatched(values[0]):
+                    return _unbatched_with_batch_size(
+                        type(values[0])._stack_non_tensor(values, dim),
+                        result_batch_size,
+                    )
+                try:
+                    return torch.stack(values, dim)
+                except RuntimeError as err:
+                    if dim == 0 and getattr(values[0], "layout", None) is torch.jagged:
+                        raise RuntimeError(
+                            f"Cannot stack the tensordicts: the entry {key!r} is a "
+                            "jagged nested tensor, and stacking jagged nested "
+                            "tensors along their batch dim would need a second "
+                            "ragged dim, which torch.jagged does not have. Use "
+                            "torch.cat, or tensordict.lazy_stack to keep the "
+                            "tensordicts apart."
+                        ) from err
+                    raise
+            with (
+                _ErrorInteceptor(
+                    key, "Attempted to stack tensors on different devices at key"
+                )
+                if not is_compiling()
+                else contextlib.nullcontext()
             ):
-                _warn_lost_data(list_of_tensordicts_orig, is_tc, not all_exact)
-            result = clz._new_unsafe(
-                out,
-                batch_size=result_batch_size,
-                device=device,
-                names=names,
-            )
-            if is_tc and not is_tensorclass(result):
-                return clz._from_tensordict(result)
-            return result
-        else:
-            return _lazy_stack_result(list_of_tensordicts, dim, clz, is_tc)
+                return _stack(values, dim, maybe_dense_stack=maybe_dense_stack)
+
+        out = {
+            key: stack_fn(key, values, is_not_init, is_tensor)
+            for key, (values, is_not_init, is_tensor) in out.items()
+        }
+        # Add names if all tensordicts have the same `names`
+        names = list_of_tensordicts[0]._maybe_names()
+        if names is not None:
+            if all(td._maybe_names() == names for td in list_of_tensordicts[1:]):
+                names.insert(dim, None)
+            else:
+                names = None
+
+        if not keys and (is_tc or not all_exact) and maybe_dense_stack:
+            _warn_lost_data(list_of_tensordicts_orig, is_tc, not all_exact)
+        result = clz._new_unsafe(
+            out,
+            batch_size=result_batch_size,
+            device=device,
+            names=names,
+        )
+        if is_tc and not is_tensorclass(result):
+            return clz._from_tensordict(result)
+        return result
     else:
         keys = _check_keys(list_of_tensordicts)
         batch_size = list(batch_size)

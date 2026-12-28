@@ -98,73 +98,6 @@
  "nested_typed_td setitem": [],
  "nested_typed_td shape": [],
  "nested_typed_td update": [],
- "permute_td apply": [],
- "permute_td empty": [],
- "permute_td filling": [],
- "permute_td key_edits": [
-  "flatten_keys(inplace=True)"
- ],
- "permute_td keys": [
-  "clear_device_()"
- ],
- "permute_td masking": [
-  "masked_fill_(mask[:, 0, 0, 0], -1)",
-  "masked_fill_(tensor(True), -1)"
- ],
- "permute_td pointwise": [],
- "permute_td reductions": [],
- "permute_td select": [
-  "contiguous(inplace=True)"
- ],
- "permute_td serialization": [],
- "permute_td setitem": [],
- "permute_td shape": [
-  "permute(3, 2, 1, 0)",
-  "squeeze()",
-  "squeeze(-1)",
-  "transpose(0, 1)",
-  "transpose(0, 2)",
-  "transpose(1, 3)",
-  "unsqueeze(-1)",
-  "unsqueeze(0)"
- ],
- "permute_td update": [
-  "update(dense[0], update_batch_size=True)"
- ],
- "squeezed_td apply": [],
- "squeezed_td empty": [],
- "squeezed_td filling": [],
- "squeezed_td key_edits": [
-  "flatten_keys(inplace=True)"
- ],
- "squeezed_td keys": [
-  "clear_device_()"
- ],
- "squeezed_td masking": [
-  "masked_fill_(mask[:, 0, 0, 0], -1)",
-  "masked_fill_(tensor(True), -1)"
- ],
- "squeezed_td pointwise": [],
- "squeezed_td reductions": [],
- "squeezed_td select": [
-  "contiguous(inplace=True)"
- ],
- "squeezed_td serialization": [],
- "squeezed_td setitem": [],
- "squeezed_td shape": [
-  "permute(3, 2, 1, 0)",
-  "squeeze()",
-  "squeeze(-1)",
-  "transpose(0, 1)",
-  "transpose(0, 2)",
-  "transpose(1, 3)",
-  "unsqueeze(-1)",
-  "unsqueeze(0)",
-  "view(-1)"
- ],
- "squeezed_td update": [
-  "update(dense[0], update_batch_size=True)"
- ],
  "stacked_td apply": [],
  "stacked_td empty": [],
  "stacked_td filling": [],
@@ -419,39 +352,5 @@
  "typed_td serialization": [],
  "typed_td setitem": [],
  "typed_td shape": [],
- "typed_td update": [],
- "unsqueezed_td apply": [],
- "unsqueezed_td empty": [],
- "unsqueezed_td filling": [],
- "unsqueezed_td key_edits": [
-  "flatten_keys(inplace=True)"
- ],
- "unsqueezed_td keys": [
-  "clear_device_()"
- ],
- "unsqueezed_td masking": [
-  "masked_fill_(mask[:, 0, 0, 0], -1)",
-  "masked_fill_(tensor(True), -1)"
- ],
- "unsqueezed_td pointwise": [],
- "unsqueezed_td reductions": [],
- "unsqueezed_td select": [
-  "contiguous(inplace=True)"
- ],
- "unsqueezed_td serialization": [],
- "unsqueezed_td setitem": [],
- "unsqueezed_td shape": [
-  "permute(3, 2, 1, 0)",
-  "squeeze()",
-  "squeeze(-1)",
-  "transpose(0, 1)",
-  "transpose(0, 2)",
-  "transpose(1, 3)",
-  "unsqueeze(-1)",
-  "unsqueeze(0)",
-  "view(-1)"
- ],
- "unsqueezed_td update": [
-  "update(dense[0], update_batch_size=True)"
- ]
+ "typed_td update": []
 }

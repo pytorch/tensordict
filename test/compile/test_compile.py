@@ -28,7 +28,7 @@ import pytest
 import tensordict.base
 import tensordict.utils
 import torch
-from _utils_internal import is_npu_available, legacy_lazy_mode
+from _utils_internal import is_npu_available
 from packaging import version
 from tensordict import (
     assert_close,
@@ -51,11 +51,7 @@ from tensordict import (
     TypedTensorDict,
 )
 from tensordict._unbatched import _HAS_WRAPPER_SUBCLASS_FIX, UnbatchedTensor
-from tensordict.base import (
-    _get_defaults_to_none,
-    _maybe_broadcast_other,
-    _set_get_defaults_to_none,
-)
+from tensordict.base import _maybe_broadcast_other
 from tensordict.nn import (
     composite_lp_aggregate,
     CompositeDistribution,
@@ -2388,24 +2384,21 @@ class TestTD:
         assert (data_transpose == data_transpose_c).all()
 
     @pytest.mark.parametrize("dims", [(1, 0), (0, 1)])
-    @pytest.mark.parametrize("legacy", [False, True])
-    def test_permute(self, dims, legacy, mode):
+    def test_permute(self, dims, mode):
         def permute(td):
             return td.permute(*dims)["a", "b"]
 
         def permute_twice(td):
-            # In legacy mode, the second permute is applied to a permuted td.
             return td.permute(*dims).permute(*dims)["a", "b"]
 
         permute_c = torch.compile(permute, fullgraph=True, mode=mode)
         permute_twice_c = torch.compile(permute_twice, fullgraph=True, mode=mode)
         data = TensorDict({"a": {"b": torch.arange(6).view(2, 3)}}, [2, 3])
-        with legacy_lazy_mode() if legacy else contextlib.nullcontext():
-            data_permute = permute(data)
-            _ = permute_c(data)
-            data_permute_c = permute_c(data)
-            data_permute_twice = permute_twice(data)
-            data_permute_twice_c = permute_twice_c(data)
+        data_permute = permute(data)
+        _ = permute_c(data)
+        data_permute_c = permute_c(data)
+        data_permute_twice = permute_twice(data)
+        data_permute_twice_c = permute_twice_c(data)
         torch.testing.assert_close(data_permute_c, data_permute)
         torch.testing.assert_close(data_permute_twice_c, data_permute_twice)
 
@@ -2587,6 +2580,27 @@ class TestTD:
         result[0].get(("a", "b")).add_(10)
         assert data.get(("a", "b"))[0] == 10
         assert type(data).load_memmap(tmpdir).get(("a", "b"))[0] == 10
+
+    @pytest.mark.parametrize("kind", ["memmap", "mixed", "plain"])
+    def test_as_tensor_memmap(self, kind, mode, tmpdir):
+        # #2979: compiled as_tensor() gives plain tensors over the storage of
+        # the memory-mapped leaves, as eager code does, and keeps the others
+        data = TensorDict(a=torch.arange(3.0), b={"c": torch.ones(3)}, batch_size=[3])
+        if kind == "memmap":
+            data.memmap_(tmpdir)
+        elif kind == "mixed":
+            data["m"] = MemoryMappedTensor.from_tensor(torch.arange(3.0))
+        result = torch.compile(lambda td: td.as_tensor(), fullgraph=True, mode=mode)(
+            data
+        )
+        assert result.is_locked is data.is_locked
+        for key, leaf in data.items(True, True):
+            out = result.get(key)
+            assert type(out) is torch.Tensor
+            assert out.untyped_storage().data_ptr() == leaf.untyped_storage().data_ptr()
+            assert (out == leaf).all()
+            if type(leaf) is torch.Tensor:
+                assert out is leaf
 
     def test_split_across_batch_sizes(self, mode):
         # From the second batch size on, the batch size is dynamic: the split
@@ -3164,8 +3178,50 @@ class TestTD:
         assert result["nested"].batch_size == torch.Size(batch_size)
         assert result["nested", "a"].device == torch.device("meta")
 
+    @pytest.mark.parametrize("inner_batch_size", [[2, 3], [2], [], None])
+    def test_to_batch_size_new_device_deep(self, mode, inner_batch_size):
+        # #2374: the setter also sets the batch size of the nested tensordicts
+        # that the graph builds. None: a string entry, stored as NonTensorData
+        def to_meta(td):
+            return td.to("meta", batch_size=[2, 3])
+
+        if inner_batch_size is None:
+            m = "hello"
+        else:
+            m = TensorDict(x=torch.ones(2, 3, 5), batch_size=inner_batch_size)
+        td = TensorDict(n=TensorDict(m=m, batch_size=[2]), batch_size=[2])
+        to_meta_c = torch.compile(to_meta, fullgraph=True, mode=mode)
+        result = to_meta_c(td)
+        assert result["n"].batch_size == (2, 3)
+        assert result.get(("n", "m")).batch_size == (2, 3)
+        if inner_batch_size is None:
+            assert result["n", "m"] == "hello"
+        else:
+            assert result["n", "m", "x"].device == torch.device("meta")
+
+    @pytest.mark.parametrize("fullgraph", [True, False])
+    def test_to_batch_size_new_dtype_root_setattr(self, mode, fullgraph):
+        # #2374: a root TensorDict subclass with its own __setattr__, holding a
+        # nested tensordict with fewer batch dims
+        class Logged(TensorDict):
+            def __setattr__(self, key, value):
+                super().__setattr__(key, value)
+
+        def to_double(td):
+            return td.to(torch.float64, batch_size=[2, 3])
+
+        td = Logged(n=TensorDict(x=torch.zeros(2, 3), batch_size=[2]), batch_size=[2])
+        to_double_c = torch.compile(to_double, fullgraph=fullgraph, mode=mode)
+        result = to_double_c(td)
+        assert type(result) is Logged
+        assert result.batch_size == (2, 3)
+        assert result["n"].batch_size == (2, 3)
+        assert result["n", "x"].dtype == torch.float64
+        assert td["n"].batch_size == (2,)
+
     def test_to_batch_size_new_device_future_warning(self, mode):
-        # eager mode warns on this call; compiled code skips the warning
+        # compiled code sets the batch size as eager code does: the nested
+        # batch size and the names are kept (#2374)
         def to_meta(td):
             return td.to("meta", batch_size=[2, 3])
 
@@ -3175,8 +3231,9 @@ class TestTD:
             batch_size=[2],
             names=["r"],
         )
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            expected = to_meta(td)
+        expected = to_meta(td)
+        assert expected["nested"].batch_size == (2, 3, 4)
+        assert expected.names == ["r", None]
         to_meta_c = torch.compile(to_meta, fullgraph=True, mode=mode)
         result = to_meta_c(td)
         assert result.batch_size == expected.batch_size
@@ -3196,6 +3253,12 @@ class TestTD:
             batch_size=[2],
         ).lock_()
         to_double_c = torch.compile(to_double, fullgraph=True, mode=mode)
+        if batch_size == [2, 3]:
+            # the nested lazy stack would need more batch dims, as with the
+            # batch-size setter
+            with pytest.raises(RuntimeError):
+                to_double_c(td)
+            return
         result = to_double_c(td)
         assert result.batch_size == torch.Size(batch_size)
         assert result.is_locked
@@ -4477,24 +4540,12 @@ class TestTC:
         assert (where(mask, data0, data1) == result_c).all()
 
     def test_tc_get_defaults_to_none(self, mode):
-        # The AttributeError is caught in the compiled function: with
-        # fullgraph=True, dynamo reports an uncaught one as Unsupported.
         def get_missing(td):
-            try:
-                return td.get("missing")
-            except AttributeError:
-                return "AttributeError"
+            return td.get("missing")
 
         get_missing_c = torch.compile(get_missing, fullgraph=True, mode=mode)
         data = MyClass(a=None, b=torch.zeros(()))
-        set_back = _get_defaults_to_none()
-        try:
-            _set_get_defaults_to_none(True)
-            assert get_missing_c(data) is None
-            _set_get_defaults_to_none(False)
-            assert get_missing_c(data) == "AttributeError"
-        finally:
-            _set_get_defaults_to_none(set_back)
+        assert get_missing_c(data) is None
 
     def test_tc_get_through_tensor_field(self, mode):
         # since TensorDict 0.17, get raises, as TensorDict.get does (#2979),
@@ -4504,19 +4555,14 @@ class TestTC:
 
         get_c = torch.compile(get, fullgraph=True, mode=mode)
         data = MyClass(a=None, b=torch.zeros(3))
-        set_back = _get_defaults_to_none()
-        try:
-            _set_get_defaults_to_none(True)
-            with pytest.raises(ValueError, match="is a Tensor, not a tensordict"):
-                get(data)
-            # under fullgraph=True, Dynamo reports the error as Unsupported
-            with pytest.raises(
-                (ValueError, torch._dynamo.exc.Unsupported),
-                match="is a Tensor, not a tensordict",
-            ):
-                get_c(data)
-        finally:
-            _set_get_defaults_to_none(set_back)
+        with pytest.raises(ValueError, match="is a Tensor, not a tensordict"):
+            get(data)
+        # under fullgraph=True, Dynamo reports the error as Unsupported
+        with pytest.raises(
+            (ValueError, torch._dynamo.exc.Unsupported),
+            match="is a Tensor, not a tensordict",
+        ):
+            get_c(data)
 
     def test_tc_unbind(self, mode):
         def unbind(td):
@@ -5165,15 +5211,13 @@ class TestNN:
         for key in expected.keys(True, True):
             torch.testing.assert_close(result[key], expected[key])
 
-    @pytest.mark.parametrize("op", ["clone", "init", "unsqueeze"])
+    @pytest.mark.parametrize("op", ["clone", "init"])
     def test_tdparams_new(self, mode, op):
         # Building a new TensorDictParams in the compiled region (gh-2791).
         def fn(params):
             if op == "clone":
                 return params.clone(recurse=False)
-            if op == "init":
-                return TensorDictParams(params)
-            return params._legacy_unsqueeze(0)
+            return TensorDictParams(params)
 
         fn_c = torch.compile(fn, fullgraph=True, mode=mode)
         params = TensorDictParams(

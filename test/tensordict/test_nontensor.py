@@ -36,7 +36,6 @@ import numpy as np
 import pytest
 import torch
 from tensordict import (
-    _utils_options,
     capture_non_tensor_stack,
     is_leaf_nontensor,
     lazy_stack,
@@ -49,7 +48,6 @@ from tensordict import (
     TensorDict,
     UnbatchedTensor,
 )
-from tensordict._utils_options import _set_capture_non_tensor_stack
 from tensordict.tensorclass import (
     MetaData,
     NonTensorData,
@@ -73,7 +71,6 @@ if os.getenv("PYTORCH_TEST_FBCODE"):
         DummyPicklableClass,
         get_available_devices,
         is_npu_available,
-        legacy_lazy_mode,
         LockContention,
     )
 else:
@@ -82,7 +79,6 @@ else:
         DummyPicklableClass,
         get_available_devices,
         is_npu_available,
-        legacy_lazy_mode,
         LockContention,
     )
 
@@ -301,15 +297,6 @@ class TestNonTensorData:
         assert isinstance(result.get("query"), NonTensorStack)
         assert result.get("query").tolist() == expected.tolist()
         assert (result.get("x") == expected).all()
-
-    def test_shape_ops_non_tensor_stack_legacy_lazy(self):
-        # the entries move in the legacy lazy mode too, where permute is lazy
-        values = [[0, 1, 2], [3, 4, 5]]
-        columns = [NonTensorStack.from_list(list(col)) for col in zip(*values)]
-        stack = torch.stack(columns, dim=1)
-        assert stack.stack_dim == 1
-        with legacy_lazy_mode():
-            assert stack.flip(1).tolist() == torch.tensor(values).flip(1).tolist()
 
     def test_shape_ops_non_tensor_stack_semantics(self):
         stack = NonTensorStack("walk", "jump", "stand")
@@ -585,61 +572,57 @@ class TestNonTensorData:
         td.gather(1, torch.tensor([[1, 0, 1], [0, 0, 1]]), out=out)
         assert out.get("query").tolist() == [["new"] * 3] * 2
 
-    @pytest.mark.parametrize("capture", [False, True])
     @pytest.mark.parametrize("dim", [0, 1, -1])
     @pytest.mark.parametrize("layout", ["dense", "lazy", "stack_dim1"])
     @pytest.mark.parametrize("with_out", [False, True])
-    def test_gather_preserves_non_tensor_values(self, capture, dim, layout, with_out):
+    def test_gather_preserves_non_tensor_values(self, dim, layout, with_out):
         values = [[0, 1, 2], [3, 4, 5]]
         if dim == 0:
             index = torch.tensor([[1, 0, 1], [0, 0, 1]])
         else:
             index = torch.tensor([[2, 0, 1], [1, 1, 0]])
         expected = torch.gather(torch.tensor(values), dim, index)
-        with _set_capture_non_tensor_stack(capture):
-            if layout == "lazy":
-                td = lazy_stack(
-                    [
-                        TensorDict(
-                            query=NonTensorStack.from_list(row),
-                            x=torch.tensor(row),
-                            batch_size=[3],
-                        )
-                        for row in values
-                    ]
-                )
-            elif layout == "stack_dim1":
-                # stacking the columns along dim=1 gives a non-tensor stack
-                # whose stack_dim is not the first dimension
-                td = torch.stack(
-                    [
-                        TensorDict(
-                            query=NonTensorStack.from_list(list(col)),
-                            x=torch.tensor(col),
-                            batch_size=[2],
-                        )
-                        for col in zip(*values)
-                    ],
-                    dim=1,
-                )
-                assert td.get("query").stack_dim == 1
-            else:
-                td = TensorDict(
-                    query=NonTensorStack.from_list(values),
-                    x=torch.tensor(values),
-                    batch_size=[2, 3],
-                )
-            out = None
-            if with_out:
-                out = TensorDict(
-                    query=NonTensorStack.from_list(
-                        torch.full_like(expected, -1).tolist()
-                    ),
-                    x=torch.full_like(expected, -1),
-                    batch_size=expected.shape,
-                )
-                out_query = out.get("query")
-            result = td.gather(dim, index, out=out)
+        if layout == "lazy":
+            td = lazy_stack(
+                [
+                    TensorDict(
+                        query=NonTensorStack.from_list(row),
+                        x=torch.tensor(row),
+                        batch_size=[3],
+                    )
+                    for row in values
+                ]
+            )
+        elif layout == "stack_dim1":
+            # stacking the columns along dim=1 gives a non-tensor stack
+            # whose stack_dim is not the first dimension
+            td = torch.stack(
+                [
+                    TensorDict(
+                        query=NonTensorStack.from_list(list(col)),
+                        x=torch.tensor(col),
+                        batch_size=[2],
+                    )
+                    for col in zip(*values)
+                ],
+                dim=1,
+            )
+            assert td.get("query").stack_dim == 1
+        else:
+            td = TensorDict(
+                query=NonTensorStack.from_list(values),
+                x=torch.tensor(values),
+                batch_size=[2, 3],
+            )
+        out = None
+        if with_out:
+            out = TensorDict(
+                query=NonTensorStack.from_list(torch.full_like(expected, -1).tolist()),
+                x=torch.full_like(expected, -1),
+                batch_size=expected.shape,
+            )
+            out_query = out.get("query")
+        result = td.gather(dim, index, out=out)
         if with_out:
             assert result is out
             # the entries are written into the destination stack, as the
@@ -681,11 +664,10 @@ class TestNonTensorData:
             assert gathered.batch_size == expected.shape
             assert gathered.tolist() == expected.tolist()
 
-    @pytest.mark.parametrize("capture", [False, True])
     @pytest.mark.parametrize("dim", [0, 1, -1])
     @pytest.mark.parametrize("stacked", [(False, False), (False, True), (True, False)])
     @pytest.mark.parametrize("with_out", [False, True])
-    def test_cat_preserves_non_tensor_values(self, capture, dim, stacked, with_out):
+    def test_cat_preserves_non_tensor_values(self, dim, stacked, with_out):
         items = [
             (
                 NonTensorStack.from_list([[value, value + 1], [value + 2, value + 3]])
@@ -696,19 +678,16 @@ class TestNonTensorData:
         ]
         expected = torch.cat([torch.tensor(item.tolist()) for item in items], dim)
         out = NonTensorStack.from_list(torch.full_like(expected, -1).tolist())
-        with _set_capture_non_tensor_stack(capture):
-            result = torch.cat(items, dim=dim, out=out if with_out else None)
+        result = torch.cat(items, dim=dim, out=out if with_out else None)
         if with_out:
             assert result is out
         assert result.batch_size == expected.shape
         assert result.tolist() == expected.tolist()
 
-    @pytest.mark.parametrize("capture", [False, True])
-    def test_cat_non_tensor_data_out(self, capture):
+    def test_cat_non_tensor_data_out(self):
         items = [NonTensorData("value", batch_size=[2])] * 2
         out = NonTensorData("old", batch_size=[4])
-        with _set_capture_non_tensor_stack(capture):
-            assert torch.cat(items, out=out) is out
+        assert torch.cat(items, out=out) is out
         assert out.tolist() == ["value"] * 4
 
     def test_cat_non_tensor_data_of_equal_tensorclasses(self):
@@ -728,19 +707,17 @@ class TestNonTensorData:
         assert result.batch_size == (4,)
         assert (result.data == data).all()
 
-    @pytest.mark.parametrize("capture", [False, True])
-    def test_cat_pads_nested_non_tensor_values(self, capture):
-        with _set_capture_non_tensor_stack(capture):
-            batch = lazy_stack(
-                [
-                    TensorDict(
-                        observation=torch.tensor([float(index)]),
-                        metadata=TensorDict(index=NonTensorData(index)),
-                    )
-                    for index in range(2)
-                ]
-            ).contiguous()
-            result = torch.cat([batch, batch[-1:].expand(2)])
+    def test_cat_pads_nested_non_tensor_values(self):
+        batch = lazy_stack(
+            [
+                TensorDict(
+                    observation=torch.tensor([float(index)]),
+                    metadata=TensorDict(index=NonTensorData(index)),
+                )
+                for index in range(2)
+            ]
+        ).contiguous()
+        result = torch.cat([batch, batch[-1:].expand(2)])
         assert result.batch_size == (4,)
         assert result.get(("metadata", "index")).tolist() == [0, 1, 1, 1]
         torch.testing.assert_close(
@@ -2059,26 +2036,12 @@ class TestNonTensorData:
         assert torch.stack([non_tensor_data, non_tensor_data], 0).get_non_tensor(
             ("nested", "int")
         ) == [3, 3]
-        with pytest.warns(
-            DeprecationWarning,
-            match=r"set_capture_non_tensor_stack\(True\) is deprecated",
-        ):
-            capture = set_capture_non_tensor_stack(True)
-        with capture:
-            assert capture_non_tensor_stack()
-            assert (
-                torch.stack([non_tensor_data, non_tensor_data], 0).get_non_tensor(
-                    ("nested", "int")
-                )
-                == 3
-            )
         with set_capture_non_tensor_stack(False):
             assert not capture_non_tensor_stack()
             assert torch.stack([non_tensor_data, non_tensor_data], 0).get_non_tensor(
                 ("nested", "int")
             ) == [3, 3]
 
-        assert capture_non_tensor_stack(allow_none=True) is None
         assert isinstance(
             torch.stack([non_tensor_data, non_tensor_data], 0).get(("nested", "int")),
             NonTensorStack,
@@ -3592,10 +3555,8 @@ class TestNonTensorData:
         def state():
             stack = torch.stack([NonTensorData("y"), NonTensorData("y")])
             env = os.environ.get("CAPTURE_NONTENSOR_STACK")
-            return capture_non_tensor_stack(), env, type(stack).__name__
+            return env, type(stack).__name__
 
-        saved = _utils_options._CAPTURE_NONTENSOR_STACK
-        saved_env = os.environ.get("CAPTURE_NONTENSOR_STACK")
         before = state()
         in_1, out_1, in_2, out_2 = (threading.Event() for _ in range(4))
         results = [[], []]
@@ -3621,11 +3582,6 @@ class TestNonTensorData:
                 if thread.is_alive():
                     thread.join(timeout=30)
             after = state()
-            _utils_options._CAPTURE_NONTENSOR_STACK = saved
-            if saved_env is None:
-                os.environ.pop("CAPTURE_NONTENSOR_STACK", None)
-            else:
-                os.environ["CAPTURE_NONTENSOR_STACK"] = saved_env
         assert not any(thread.is_alive() for thread in threads)
         assert during == before
         assert results == [["Slow"], ["Slow"]]
@@ -3662,7 +3618,6 @@ class TestNonTensorData:
             assert inside.wait(timeout=30)
             # the cat is in progress
             stack = torch.stack([NonTensorData("y"), NonTensorData("y")])
-            mode = capture_non_tensor_stack()
         finally:
             release.set()
             thread.join(timeout=30)
@@ -3670,9 +3625,7 @@ class TestNonTensorData:
         assert errors == []
         assert isinstance(stack, NonTensorStack)
         assert stack.tolist() == ["y", "y"]
-        assert mode is False
         assert out.data is value
-        assert not capture_non_tensor_stack()
 
     def test_stack_data_non_unique_dim1_rows(self):
         # #3622: .data of a stack whose member is a stack_dim=1 stack checks
@@ -3718,8 +3671,7 @@ class TestNonTensorData:
         td = TensorDict(s=stack(values), batch_size=[2])
         with pytest.raises(AttributeError, match="non-unique data"):
             td.get("s").data
-        with _set_capture_non_tensor_stack(True):
-            assert td.get_non_tensor("s") == values
+        assert td.get_non_tensor("s") == values
         first = values[0][0]
         while isinstance(first, list):
             first = first[0]
@@ -4971,17 +4923,13 @@ class TestNonTensorData:
             "float",
         ],
     )
-    @pytest.mark.parametrize("capture", [False, True])
-    def test_nontensorstack_advanced_index_fast_path(
-        self, kind, index, capture, monkeypatch
-    ):
+    def test_nontensorstack_advanced_index_fast_path(self, kind, index, monkeypatch):
         # the fast path of an advanced index gives what the general path gives
         def get(stack):
-            with _set_capture_non_tensor_stack(capture):
-                try:
-                    result = stack[index]
-                except Exception as err:
-                    return type(err), str(err)
+            try:
+                result = stack[index]
+            except Exception as err:
+                return type(err), str(err)
             return self._describe_index_result(result, stack)
 
         fast_stack = self._advanced_index_stack(kind)
@@ -5000,11 +4948,8 @@ class TestNonTensorData:
             assert result is not None
             assert type(result) is NonTensorStack
             assert result.tolist() == stack[index].tolist()
-        # members of another type, and capture_non_tensor_stack, take the
-        # general path
+        # members of another type take the general path
         assert self._advanced_index_stack("metadata")._getitem_copies([0]) is None
-        with _set_capture_non_tensor_stack(True):
-            assert stack._getitem_copies([0]) is None
 
     # The fast paths of flat stacks build the objects that the general paths
     # build, with the same shared objects and the same pickles.
@@ -6493,12 +6438,13 @@ class TestUnbatchedTensor:
             n=TensorDict(v=UnbatchedTensor(torch.ones(7)), batch_size=[3, 2]),
             batch_size=[3, 2],
         )
-        with pytest.warns(FutureWarning, match="batch_size"):
-            out = td.to(torch.float64, batch_size=[3])
+        out = td.to(torch.float64, batch_size=[3])
         for key in ("u", ("n", "v")):
             assert isinstance(out.get(key), UnbatchedTensor)
             assert out.get(key).dtype == torch.float64
-            assert out.get(key).batch_size == (3,)
+        assert out.get("u").batch_size == (3,)
+        # Since 0.17, "n" keeps its batch size, which its leaf takes
+        assert out.get(("n", "v")).batch_size == out.get("n").batch_size
         out = td.to(torch.float64, batch_size=[3, 2])
         assert out.get("u").dtype == torch.float64
 
@@ -6506,6 +6452,144 @@ class TestUnbatchedTensor:
         out = td.reshape(6)
         assert out["u"].shape == (5,)
         assert out.get("u").batch_size == (6,)
+
+    def test_unbatched_to_batch_size_nested(self):
+        # #2374: to(dtype, batch_size=...) gives each UnbatchedTensor leaf the
+        # batch size of the tensordict that holds it, and keeps the nested
+        # batch sizes and lazy stacks
+        td = TensorDict(
+            a=torch.ones(3, 2),
+            u=UnbatchedTensor(torch.ones(5)),
+            n=TensorDict(v=UnbatchedTensor(torch.ones(7)), batch_size=[3, 2]),
+            s=LazyStackedTensorDict(
+                *[TensorDict(w=torch.ones(2), batch_size=[2]) for _ in range(3)]
+            ),
+            batch_size=[3, 2],
+        )
+        out = td.to(torch.float64, batch_size=[3])
+        assert out.batch_size == (3,)
+        for key in ("u", ("n", "v")):
+            assert isinstance(out.get(key), UnbatchedTensor)
+            assert out.get(key).dtype == torch.float64
+        assert out.get("u").batch_size == (3,)
+        assert out.get("n").batch_size == (3, 2)
+        assert out.get(("n", "v")).batch_size == (3, 2)
+        assert isinstance(out.get("s"), LazyStackedTensorDict)
+        assert out.get("s").batch_size == (3, 2)
+        assert out.get(("s", "w")).dtype == torch.float64
+        # the input is left as it is
+        assert td.get("u").batch_size == (3, 2)
+        assert td.get(("n", "v")).batch_size == (3, 2)
+        out = td.lock_().to("cpu", batch_size=[3])
+        assert out.get("u").batch_size == (3,)
+        assert out.get(("n", "v")).batch_size == (3, 2)
+
+    @pytest.mark.parametrize("fullgraph", [True, False])
+    def test_unbatched_to_batch_size_nested_compile(self, fullgraph):
+        # #2374: the constructor gives s the root's batch size [2] and leaves
+        # its UnbatchedTensor at (). to(dtype, batch_size=<current>) keeps the
+        # batch size of s and gives it to the leaf, compiled or not
+        def fn(td):
+            return td.to(torch.float64, batch_size=[2])
+
+        for f in (fn, torch.compile(fn, backend="eager", fullgraph=fullgraph)):
+            td = TensorDict(
+                u=UnbatchedTensor(torch.ones(5)),
+                s=TensorDict(v=UnbatchedTensor(torch.ones(7)), batch_size=[]),
+                batch_size=[2],
+            )
+            out = f(td)
+            assert out.get("u").batch_size == (2,)
+            assert out.get("s").batch_size == (2,)
+            assert isinstance(out.get(("s", "v")), UnbatchedTensor)
+            assert out.get(("s", "v")).dtype == torch.float64
+            assert out.get(("s", "v")).batch_size == (2,)
+
+    @pytest.mark.parametrize("to_arg", [torch.float64, "cpu"])
+    def test_unbatched_to_batch_size_nested_shadow(self, to_arg):
+        # #2374: to(..., batch_size=<current>) reads the batch size of a nested
+        # shadow tensorclass from its tensordict, not from its batch_size field
+        @tensorclass(shadow=True)
+        class WithIntField:
+            batch_size: int
+            a: torch.Tensor
+
+        @tensorclass(shadow=True)
+        class WithTensorField:
+            batch_size: torch.Tensor
+            u: torch.Tensor
+
+        def nested(cls, field, **fields):
+            fields["batch_size"] = torch.zeros(3)
+            tc = cls._from_tensordict(TensorDict(fields, batch_size=[3]))
+            with warnings.catch_warnings():
+                # storing tc writes [3] into its field: set the field after
+                warnings.simplefilter("ignore", UserWarning)
+                td = TensorDict(t=tc, batch_size=[3])
+            td.get("t").batch_size = field
+            return td
+
+        out = nested(WithIntField, 7, a=torch.zeros(3)).to(to_arg, batch_size=[3])
+        assert out.get("t")._tensordict.batch_size == (3,)
+        assert out.get("t").batch_size == 7
+
+        td = nested(WithTensorField, torch.ones(3), u=UnbatchedTensor(torch.ones(4)))
+        out = td.to(to_arg, batch_size=[3])
+        assert out.get("t")._tensordict.batch_size == (3,)
+        assert (out.get("t").batch_size == 1).all()
+        u = out.get("t")._tensordict.get("u")
+        assert isinstance(u, UnbatchedTensor)
+        assert u.batch_size == (3,)
+
+    @pytest.mark.parametrize("to_arg", [torch.float64, "cpu"])
+    def test_to_batch_size_extend_nested_shadow(self, to_arg):
+        # #2374: to(..., batch_size=...) with more dims neither reads nor
+        # writes the batch_size field of a nested shadow tensorclass
+        @tensorclass(shadow=True)
+        class WithIntField:
+            batch_size: int
+            a: torch.Tensor
+
+        @tensorclass(shadow=True)
+        class WithAnyField:
+            batch_size: Any
+            u: torch.Tensor
+
+        def nested(cls, field, **fields):
+            fields["batch_size"] = torch.zeros(3, 2)
+            tc = cls._from_tensordict(TensorDict(fields, batch_size=[3, 2]))
+            with warnings.catch_warnings():
+                # storing tc writes [3, 2] into its field: set the field after
+                warnings.simplefilter("ignore", UserWarning)
+                td = TensorDict(t=tc, batch_size=[3])
+            td.get("t").batch_size = field
+            return td
+
+        td = nested(WithIntField, 7, a=torch.zeros(3, 2))
+        out = td.to(to_arg, batch_size=[3, 2])
+        assert out.batch_size == (3, 2)
+        assert out.get("t")._tensordict.batch_size == (3, 2)
+        assert out.get("t").batch_size == 7
+
+        td = nested(WithAnyField, torch.Size([5]), u=UnbatchedTensor(torch.ones(4)))
+        out = td.to(to_arg, batch_size=[3, 2])
+        assert out.batch_size == (3, 2)
+        assert out.get("t")._tensordict.batch_size == (3, 2)
+        assert out.get("t").batch_size == torch.Size([5])
+
+        # a nested shadow tensorclass with fewer batch dims gets the new size
+        # on its inner tensordict, and its field stays
+        tc = WithIntField._from_tensordict(
+            TensorDict({"a": torch.zeros(3, 2), "batch_size": torch.zeros(3)}, [3])
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            td = TensorDict(t=tc, b=torch.zeros(3, 2), batch_size=[3])
+        td.get("t").batch_size = 7
+        out = td.to(to_arg, batch_size=[3, 2])
+        assert out.batch_size == (3, 2)
+        assert out.get("t")._tensordict.batch_size == (3, 2)
+        assert out.get("t").batch_size == 7
 
     def test_unbatched_apply_batch_size(self):
         # https://github.com/pytorch/tensordict/issues/2499
