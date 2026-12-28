@@ -331,6 +331,20 @@ class TestTensorDictStore:
             assert result.dtype == dtype, f"Failed for dtype {dtype}"
             assert result.shape == (10, 5)
 
+    @pytest.mark.parametrize(
+        "dtype", [torch.bfloat16, torch.float8_e4m3fn, torch.complex32]
+    )
+    def test_dtypes_without_numpy(self, store_td, dtype):
+        # NumPy has no such dtype: the store raised a TypeError
+        tensor = torch.randn(10, 5).to(dtype)
+        store_td["x"] = tensor
+        store_td.set_at_("x", tensor[1], 0)
+        expected = tensor.clone()
+        expected[0] = tensor[1]
+        result = store_td["x"]
+        assert result.dtype == dtype
+        assert torch.equal(result.view(torch.uint8), expected.view(torch.uint8))
+
     def test_nested_keys(self, store_td):
         """Store and retrieve tensors with nested keys."""
         tensor = torch.randn(10, 4)
@@ -802,6 +816,51 @@ class TestTensorDictStore:
         result = store_td["obs"]
         assert torch.allclose(result[0], new_vals)
         assert torch.allclose(result[1:], torch.zeros(9, 3))
+
+    def test_set__casts_into_entry(self, store_kwargs):
+        # set_ copies into the entry as TensorDict.set_ does: the store took
+        # the dtype and the shape of the value instead
+        dense = TensorDict(
+            a=torch.zeros(10, 3),
+            n=TensorDict(b=torch.zeros(10, dtype=torch.long), batch_size=[10]),
+            batch_size=[10],
+        )
+        store_td = TensorDictStore.from_tensordict(dense, **store_kwargs)
+        try:
+            for td in (dense, store_td):
+                td.set_("a", torch.full((10, 1), 1 / 3, dtype=torch.float64))
+                td.set_(("n", "b"), torch.full((10,), 2.7))
+                with pytest.raises(ValueError, match="Failed to update 'a'"):
+                    td.set_("a", torch.ones(10, 5))
+            for key in ("a", ("n", "b")):
+                torch.testing.assert_close(store_td[key], dense[key])
+        finally:
+            store_td.clear_redis()
+            store_td.close()
+
+    def test_set__without_metadata_cache(self, store_kwargs):
+        # without a metadata cache, set_ writes the value as given, as before:
+        # casting would cost a round trip on each call
+        store_td = TensorDictStore(
+            batch_size=[10], cache_metadata=False, **store_kwargs
+        )
+        try:
+            store_td["a"] = torch.zeros(10, 3)
+            store_td.set_("a", torch.ones(10, 3))
+            torch.testing.assert_close(store_td["a"], torch.ones(10, 3))
+        finally:
+            store_td.clear_redis()
+            store_td.close()
+
+    def test_set__casts_on_new_handle(self, store_td, store_kwargs):
+        # a new handle has no metadata in its cache: set_ reads it first
+        store_td["a"] = torch.zeros(10, 3)
+        reader = TensorDictStore.from_store(td_id=store_td._td_id, **store_kwargs)
+        try:
+            reader.set_("a", torch.full((10, 3), 1 / 3, dtype=torch.float64))
+            torch.testing.assert_close(store_td["a"], torch.full((10, 3), 1 / 3))
+        finally:
+            reader.close()
 
     def test_update(self, store_td):
         """Test batch update from a dict."""
@@ -3008,6 +3067,79 @@ class TestLazyStackedTensorDictStore:
         store_td.set_at_("a", -2, index)
         expected[index] = -2
         torch.testing.assert_close(store_td["a"], expected)
+
+    @pytest.mark.parametrize(
+        "dtype", [torch.bfloat16, torch.float8_e4m3fn, torch.complex32]
+    )
+    def test_dtypes_without_numpy(self, store_kwargs, dtype):
+        # NumPy has no such dtype: the store raised a TypeError
+        tensor = torch.randn(5, 4, 3).to(dtype)
+        store_td = LazyStackedTensorDictStore.from_lazy_stack(
+            lazy_stack([TensorDict(x=t, batch_size=[4]) for t in tensor]),
+            **store_kwargs,
+        )
+        try:
+            store_td.set_at_("x", tensor[1], 0)
+            expected = tensor.clone()
+            expected[0] = tensor[1]
+            result = store_td["x"]
+            assert result.dtype == dtype
+            assert torch.equal(result.view(torch.uint8), expected.view(torch.uint8))
+        finally:
+            store_td.clear_redis()
+            store_td.close()
+
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    def test_set__casts_into_entry(self, store_kwargs, stack_dim):
+        # set_ copies into the entry as on a lazy stack: the store took the
+        # dtype and the shape of the value instead
+        tds = [
+            TensorDict(
+                a=torch.zeros(4, 3),
+                b=torch.zeros(4),
+                n=TensorDict(c=torch.zeros(4, dtype=torch.long), batch_size=[4]),
+                batch_size=[4],
+            )
+            for _ in range(5)
+        ]
+        lazy_td = lazy_stack(tds, stack_dim)
+        store_td = LazyStackedTensorDictStore.from_lazy_stack(lazy_td, **store_kwargs)
+        try:
+            shape = lazy_td.batch_size
+            for td in (lazy_td, store_td):
+                td.set_("a", torch.full((*shape, 1), 1 / 3, dtype=torch.float64))
+                td.set_("b", torch.full(shape, 2.7).long())
+                td.set_(("n", "c"), torch.full(shape, 2.7))
+            for key in ("a", "b", ("n", "c")):
+                torch.testing.assert_close(store_td[key], lazy_td[key])
+        finally:
+            store_td.clear_redis()
+            store_td.close()
+
+    def test_set__misfit_keeps_layout(self, store_kwargs):
+        # a new handle reads the metadata of the entry for set_: with it, the
+        # layout of an entry stored stack dim first, so that reads and writes
+        # after a set_ that does not fit keep finding the data
+        tds = [
+            TensorDict(a=torch.arange(12.0).reshape(4, 3) + 100 * i, batch_size=[4])
+            for i in range(4)
+        ]
+        lazy_td = lazy_stack(tds, 1)
+        store_td = LazyStackedTensorDictStore.from_lazy_stack(lazy_td, **store_kwargs)
+        handle = LazyStackedTensorDictStore.from_store(
+            td_id=store_td._td_id, **store_kwargs
+        )
+        try:
+            with pytest.raises(ValueError, match="Failed to update 'a'"):
+                handle.set_("a", torch.ones(4, 4, 5))
+            torch.testing.assert_close(handle["a"], lazy_td["a"])
+            handle.set_at_("a", torch.full((3,), -1.0), (0, 1))
+            lazy_td.set_at_("a", torch.full((3,), -1.0), (0, 1))
+            torch.testing.assert_close(store_td.to_tensordict()["a"], lazy_td["a"])
+        finally:
+            handle.close()
+            store_td.clear_redis()
+            store_td.close()
 
     @pytest.mark.parametrize(
         "index",

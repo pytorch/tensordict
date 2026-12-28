@@ -1781,6 +1781,9 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
             return self
 
         if isinstance(value, torch.Tensor):
+            if inplace is True and not validated:
+                # set_ copies into the entry, as on TensorDictStore
+                value = self._cast_into_entry(key, key_path, value)
             self._run_sync(self._aset_full_tensor(key_path, value, inplace))
             return self
 
@@ -1843,6 +1846,8 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
         ):
             raise RuntimeError(_LOCK_ERROR)
         if isinstance(value, torch.Tensor):
+            if inplace is True and not validated:
+                value = self._cast_into_entry(key, key_path, value)
             self._run_sync(self._aset_full_tensor(key_path, value, inplace))
         elif is_tensor_collection(value):
             for sub_key in value.keys(include_nested=True, leaves_only=True):
