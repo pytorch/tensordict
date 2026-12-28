@@ -209,7 +209,8 @@ def _trace_tensordictsequential(td_sequential: TensorDictSequential) -> TDGraphM
     for i, td_module in enumerate(td_sequential.module):
         # trace the submodule
         if isinstance(td_module, TensorDictSequential):
-            graph = _trace_tensordictsequential(td_module).graph
+            traced = _trace_tensordictsequential(td_module)
+            graph = traced.graph
             node_iter = iter(graph.nodes)
             _td = next(node_iter)  # tensordict placeholder from submodule graph
 
@@ -250,6 +251,14 @@ def _trace_tensordictsequential(td_sequential: TensorDictSequential) -> TDGraphM
                 # if the submodule has multiple outputs, args has structure
                 # ((out1, out2,),), so we need to do some extra unpacking
                 args = args[0] if isinstance(args[0], tuple) else args
+
+                if isinstance(td_module, TensorDictSequential):
+                    # the graph returns its outputs in the order of its own keys,
+                    # where a key written twice keeps the place of its first write
+                    by_key = dict(_zip_strict(traced.out_keys, args))
+                    args = [
+                        by_key[_unravel_key_to_tuple(k)] for k in td_module.out_keys
+                    ]
 
                 for out_key, arg in _zip_strict(td_module.out_keys, args):
                     # any outputs of submodules will need to be returned at the end

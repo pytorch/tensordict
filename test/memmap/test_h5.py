@@ -8147,6 +8147,32 @@ def test_sequence_copy_does_not_write_into_file(tmp_path, kind, source):
     assert set(data.keys(True, True)) == {"x", ("n", "z")}
 
 
+class _XAndN(TensorClass):
+    x: torch.Tensor
+    n: TensorDict
+    w: torch.Tensor | None = None
+    s: torch.Tensor | None = None
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize(
+    "kind", [False, "empty", "selected_out_keys", "tensordict_out", "probabilistic"]
+)
+@pytest.mark.parametrize("holder", [TensorDict, _XAndN])
+def test_sequence_copy_does_not_write_into_nested_file(tmp_path, kind, holder):
+    # #4244: a file nested in the input got the outputs
+    x = torch.arange(4.0).reshape(2, 2)
+    n = TensorDict(z=torch.ones(2, 2), batch_size=[2])
+    seq, kwargs = _sequence_and_args(kind)
+    expected = seq(holder(x=x, n=n.clone(), batch_size=[2]), **kwargs)
+    seq, kwargs = _sequence_and_args(kind)
+    file = n.to_h5(tmp_path / "file.h5")
+    out = seq(holder(x=x, n=file, batch_size=[2]), **kwargs)
+    for key in expected.keys(True, True):
+        assert (out.get(key) == expected.get(key)).all()
+    assert set(file.keys(True, True)) == {"z"}
+
+
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 @pytest.mark.parametrize("source", ["file", "locked", "slice"])
 @pytest.mark.parametrize("group", ["with_entries", "empty"])

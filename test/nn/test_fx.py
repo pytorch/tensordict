@@ -212,6 +212,28 @@ def test_nested_tensordictsequential_trace_consistency():
     assert (module_out["probabilities"] == graph_module_out["probabilities"]).all()
 
 
+@pytest.mark.parametrize("selected", [False, True])
+def test_nested_tensordictsequential_trace_rewritten_key(selected):
+    # A nested sequence that writes a key twice returns its outputs in the
+    # order of its out_keys, by the last write of each key. With
+    # selected_out_keys, its out_keys are fewer than the outputs of its graph.
+    inner = TensorDictSequential(
+        TensorDictModule(nn.Linear(2, 2), ["x"], ["a"]),
+        TensorDictModule(nn.Linear(2, 3), ["a"], ["b"]),
+        TensorDictModule(nn.Linear(3, 2), ["b"], ["a"]),
+        selected_out_keys=["a"] if selected else None,
+    )
+    outer = TensorDictSequential(inner, TensorDictModule(nn.Identity(), ["a"], ["c"]))
+    tensordict = TensorDict(x=torch.randn(4, 2), batch_size=[4])
+
+    module_out = outer(tensordict.clone())
+    graph_module_out = symbolic_trace(outer)(tensordict.clone())
+
+    assert set(module_out.keys()) <= set(graph_module_out.keys())
+    for key in module_out.keys():
+        torch.testing.assert_close(graph_module_out[key], module_out[key])
+
+
 if __name__ == "__main__":
     args, unknown = argparse.ArgumentParser().parse_known_args()
     pytest.main([__file__, "--capture", "no", "--exitfirst"] + unknown)

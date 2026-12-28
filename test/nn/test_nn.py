@@ -5124,6 +5124,50 @@ class TestTDSequence:
             lp["sample0_log_prob"], Normal(out["loc0"], 1.0).log_prob(out["sample0"])
         )
 
+    @pytest.mark.parametrize(
+        "build", ["nested", "nested_twice", "set_item", "raw_input"]
+    )
+    def test_probtdseq_nested_last_get_dist_runs_its_modules(self, build):
+        # get_dist and log_prob run the modules of a nested sequence in the
+        # last position, instead of reading the parameters stored in the input.
+        net = nn.Linear(1, 1, bias=False)
+
+        def prob():
+            return ProbabilisticTensorDictModule(
+                ["loc"],
+                ["action"],
+                distribution_class=Normal,
+                distribution_kwargs={"scale": 1.0},
+            )
+
+        # raw_input: the nested module reads a key of the input, not of pre
+        in_key = "x" if build == "raw_input" else "obs"
+        actor = ProbabilisticTensorDictSequential(
+            TensorDictModule(net, [in_key], ["loc"]), prob()
+        )
+        if build == "nested_twice":
+            actor = ProbabilisticTensorDictSequential(actor)
+        pre = TensorDictModule(lambda x: x, ["x"], ["obs"])
+        if build == "set_item":
+            policy = ProbabilisticTensorDictSequential(pre, prob())
+            policy[1] = actor
+        else:
+            policy = ProbabilisticTensorDictSequential(pre, actor)
+        nn.init.constant_(net.weight, 1.0)
+        data = policy(TensorDict(x=torch.ones(1, 1), batch_size=[1]))
+        nn.init.constant_(net.weight, 3.0)
+        expected = Normal(3.0, 1.0).log_prob(torch.ones(1, 1))
+        torch.testing.assert_close(policy.log_prob(data.copy()), expected)
+        torch.testing.assert_close(policy.get_dist(data.copy()).loc, 3 * data["x"])
+        out = TensorDict(batch_size=[1])
+        torch.testing.assert_close(policy.log_prob(data.copy(), out), expected)
+        fresh = TensorDict(x=torch.ones(1, 1), batch_size=[1])
+        torch.testing.assert_close(policy.get_dist(fresh).loc, 3 * fresh["x"])
+        # With tensordict_out, get_dist builds the distribution from it, which
+        # lacks the input keys and the parameters, as before
+        with pytest.raises(ValueError):
+            policy.get_dist(fresh, TensorDict(batch_size=[1]))
+
     @pytest.mark.parametrize("nested", [False, True])
     @pytest.mark.parametrize("lazy", [False, True])
     @pytest.mark.parametrize("interaction", [None, "random"])
