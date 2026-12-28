@@ -3059,12 +3059,13 @@ class PersistentTensorDict(
         return renames
 
     # Override: deletes the node in the file.
-    def _del(self, key: tuple[str, ...]) -> None:
+    def _del(self, key: tuple[str, ...], *, _check_path: bool = True) -> None:
         path = self._process_key(key)
         # h5py raises a KeyError for a missing key, zarr does not
         missing = self.backend == "zarr" and not self._backend.contains(self.file, path)
         if (
-            "" in path.split("/")
+            _check_path
+            and "" in path.split("/")
             # h5py raises for a missing entry, and for the root or "."
             and (
                 self.backend == "zarr"
@@ -3419,7 +3420,9 @@ class PersistentTensorDict(
         # delete first would raise a KeyError instead).
         path = self._process_key(key, new=True)
         if not self._storage_is_read_only() and self._backend.contains(self.file, path):
-            self._del((key,))
+            # #4273: create_nested replaces the entry as on main; only del_
+            # and pop refuse an empty key part
+            self._del((key,), _check_path=False)
         self._backend.create_group(self.file, path)
         target_td = self._get_str(key, default=NO_DEFAULT)
         return target_td
