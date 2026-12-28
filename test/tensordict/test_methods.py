@@ -8830,6 +8830,92 @@ def test_leaves_no_reference_cycle(call):
         gc.enable()
 
 
+@pytest.mark.parametrize("as_td", [False, True])
+@pytest.mark.parametrize("other_shape", [(2,), (3, 4, 1)])
+def test_where_rejects_batch_broadcast(as_td, other_shape):
+    td = TensorDict(x=torch.zeros(4, 1), batch_size=[4, 1])
+    mask = torch.tensor([True, False, True, False])
+    other = torch.ones(other_shape)
+    if as_td:
+        other = TensorDict(x=other)
+    with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+        torch.where(mask, td, other)
+
+
+def test_where_broadcast_respects_nested_batch_size():
+    mask = torch.tensor([True, False])
+    td = TensorDict(x=torch.zeros(2, 1), batch_size=[2])
+    expected = torch.tensor([[0.0, 0.0], [1.0, 2.0]])
+    other = torch.tensor([1.0, 2.0])
+    torch.testing.assert_close(td.where(mask, other)["x"], expected)
+
+    # The same size-one dimension is a batch dimension inside the child.
+    td["child"] = TensorDict(x=torch.zeros(2, 1), batch_size=[2, 1])
+    with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+        td.where(mask, other)
+
+
+@pytest.mark.parametrize("as_td", [False, True])
+def test_where_broadcast_with_str_subclass_key(as_td):
+    class Key(str):
+        pass
+
+    key = Key("x")
+    td = TensorDict({key: torch.zeros(2, 1)}, batch_size=[2])
+    other = torch.ones(3)
+    if as_td:
+        other = TensorDict({key: other})
+    result = td.where(torch.tensor([True, False]), other)
+    torch.testing.assert_close(result[key], torch.tensor([[0.0] * 3, [1.0] * 3]))
+
+
+def test_where_broadcast_inside_lazy_stack_with_str_subclass_key():
+    class Key(str):
+        pass
+
+    key = Key("item")
+    child = LazyStackedTensorDict.lazy_stack(
+        [TensorDict({key: torch.zeros(2, 1)}, batch_size=[2, 1]) for _ in range(3)]
+    )
+    td = TensorDict(child=child, batch_size=[])
+    mask = torch.zeros(3, 2, 1, dtype=torch.bool)
+    result = td.where(mask, torch.ones(1))
+    torch.testing.assert_close(result["child", key], torch.ones(3, 2, 1))
+    with pytest.raises(RuntimeError, match="does not broadcast"):
+        td.where(mask, torch.ones(3))
+
+
+def test_where_broadcast_inside_lazy_stack():
+    child = LazyStackedTensorDict.lazy_stack(
+        [TensorDict(x=torch.zeros(2, 1), batch_size=[2]) for _ in range(3)], dim=1
+    )
+    td = TensorDict(child=child, batch_size=[2])
+    mask = torch.tensor([True, False])
+    other = torch.ones(4)
+    result = td.where(mask, other)
+    expected = torch.where(mask[:, None, None], td["child", "x"], other)
+    torch.testing.assert_close(result["child", "x"], expected)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_where_checks_padded_batch_size(nested):
+    td = TensorDict(x=torch.zeros(2, 1), batch_size=[2, 1])
+    other = TensorDict(y=torch.ones(2, 4), batch_size=[2])
+    if nested:
+        other = TensorDict(child=other)
+    with pytest.raises(RuntimeError, match="batch"):
+        td.where(torch.tensor([True, False]), other, pad=0)
+
+
+def test_where_checks_out_batch_size():
+    td = TensorDict(x=torch.zeros(2, 1), batch_size=[2])
+    other = TensorDict(x=torch.ones(2, 4))
+    out = TensorDict(x=torch.ones(2, 1), batch_size=[2, 1])
+    with pytest.raises(RuntimeError, match="batch dimension mismatch"):
+        td.where(torch.tensor([True, False]), other, out=out)
+    torch.testing.assert_close(out["x"], torch.ones(2, 1))
+
+
 if __name__ == "__main__":
     args, unknown = argparse.ArgumentParser().parse_known_args()
     pytest.main([__file__, "--capture", "no", "--exitfirst"] + unknown)

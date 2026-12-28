@@ -2773,7 +2773,9 @@ class _PointwiseOps:
 
         :func:`torch.where` is applied to every leaf. ``condition`` is aligned
         with the batch dimensions of each leaf and expanded over its feature
-        dimensions.
+        dimensions. Broadcasting may change a leaf's feature dimensions. If
+        the result no longer starts with the batch size of the tensordict
+        that holds the leaf, ``where`` raises a ``RuntimeError``.
 
         Args:
             condition (torch.Tensor): a boolean mask over the leading batch
@@ -2856,39 +2858,51 @@ class _PointwiseOps:
         as 0.16 did.
         """
         expanded = {}
-        if _is_tensor_collection(type(other)):
 
-            def func(tensor, _other, key):
+        def where_leaf(key, tensor, operand=other):
+            if tensor is None or operand is None:
+                if pad is None:
+                    raise KeyError(f"Key {key} not found and no pad value provided.")
                 if tensor is None:
-                    if pad is not None:
-                        tensor = _other
-                        _other = torch.tensor(
-                            pad, dtype=_other.dtype, device=_other.device
-                        )
-                    else:
-                        raise KeyError(
-                            f"Key {key} not found and no pad value provided."
-                        )
+                    tensor = operand
                     cond = expand_as_right(~condition, tensor)
-                elif _other is None:
-                    if pad is not None:
-                        _other = torch.tensor(
-                            pad, dtype=tensor.dtype, device=tensor.device
-                        )
-                    else:
-                        raise KeyError(
-                            f"Key {key} not found and no pad value provided."
-                        )
-                    cond = _expand_as_right_by_shape(expanded, condition, tensor)
                 else:
                     cond = _expand_as_right_by_shape(expanded, condition, tensor)
                 return torch.where(
-                    condition=cond,
-                    input=tensor,
-                    other=_other,
+                    cond,
+                    tensor,
+                    torch.tensor(pad, dtype=tensor.dtype, device=tensor.device),
                 )
+            if not isinstance(tensor, Tensor):
+                # A lazy stack's members don't include the stack dimension.
+                return tensor.where(condition, operand)
+            # Reuse the shape for the mask lookup and the broadcast check.
+            shape = tensor.shape
+            try:
+                cond = expanded.get(shape) if expanded else None
+            except TypeError:
+                # Symbolic sizes may be unhashable.
+                cond = None
+            if cond is None:
+                cond = _expand_as_right_by_shape(expanded, condition, tensor)
+            value = torch.where(cond, tensor, operand)
+            out_shape = value.shape
+            if out_shape != shape:
+                # A nested tensordict can have extra batch dimensions.
+                holder = (
+                    self if isinstance(key, str) else self._get_tuple(key[:-1], None)
+                )
+                batch_size = holder.batch_size
+                if out_shape[: len(batch_size)] != batch_size:
+                    raise RuntimeError(
+                        f"where: batch dimension mismatch for key {key!r}, "
+                        f"got shape {out_shape}, expected batch size {batch_size}."
+                    )
+            return value
 
+        if _is_tensor_collection(type(other)):
             result = self.empty() if out is None else out
+            same_batch = out is None or out.batch_size == self.batch_size
             other_keys = dict.fromkeys(other.keys())
             # we turn into a list because out could be = to self!
             for key in list(self.keys()):
@@ -2902,9 +2916,9 @@ class _PointwiseOps:
                         condition=condition, other=_other, out=_out, pad=pad
                     )
                 else:
-                    val = func(tensor, _other, key)
+                    val = where_leaf(key, tensor, _other)
                 result._set_str(
-                    key, val, inplace=False, validated=True, non_blocking=False
+                    key, val, inplace=False, validated=same_batch, non_blocking=False
                 )
                 other_keys.pop(key, None)
             for key in other_keys:
@@ -2920,9 +2934,10 @@ class _PointwiseOps:
                         condition=~condition, other=tensor, out=None, pad=pad
                     )
                 else:
-                    val = func(tensor, _other, key)
+                    val = where_leaf(key, tensor, _other)
+                # A key found only in other has no matching leaf in self.
                 result._set_str(
-                    key, val, inplace=False, validated=True, non_blocking=False
+                    key, val, inplace=False, validated=False, non_blocking=False
                 )
             return result
         else:
@@ -2940,7 +2955,9 @@ class _PointwiseOps:
                     # the leaf of a sub-tensordict keeps the batch dims of that
                     # sub-tensordict, which holds it
                     holder = (
-                        self if type(key) is str else self._get_tuple(key[:-1], None)
+                        self
+                        if isinstance(key, str)
+                        else self._get_tuple(key[:-1], None)
                     )
                     # through the class, as ty cannot narrow `other` here
                     return _StackedOther.where(
@@ -2955,18 +2972,12 @@ class _PointwiseOps:
                     is_leaf=_is_leaf_or_lazy_stack,
                 )
             else:
-
-                def func(tensor):
-                    return torch.where(
-                        condition=_expand_as_right_by_shape(
-                            expanded, condition, tensor
-                        ),
-                        input=tensor,
-                        other=other,
-                    )
-
                 result = self._fast_apply(
-                    func, propagate_lock=True, is_leaf=_leaf_with_packed()
+                    where_leaf,
+                    named=True,
+                    nested_keys=True,
+                    propagate_lock=True,
+                    is_leaf=_is_leaf_or_lazy_stack,
                 )
             if out is not None:
                 # As in LazyStackedTensorDict.where. A result without leaves
