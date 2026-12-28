@@ -12943,6 +12943,7 @@ class TestLazyStackedTensorDict:
                 assert result[key].dtype == expected[key].dtype
                 assert result[key].shape == expected[key].shape
             assert (result == expected).all()
+        # pins main's bug, where a dense tensordict returns empty: its fix changes this
         # on a stack without members, it raises as the expanded condition does
         empty = LazyStackedTensorDict(stack_dim=stack_dim, batch_size=[2, 3])
         for cond in (

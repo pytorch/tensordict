@@ -1125,7 +1125,7 @@ def _where_selects_whole(td: LazyStackedTensorDict, condition: Tensor) -> bool:
     # split the condition as LazyStackedTensorDict._where does
     if condition.ndim < td.ndim:
         condition = expand_right(condition, td.batch_size)
-    if condition.shape[td.stack_dim] == 1 != len(td.tensordicts):
+    if condition.size(td.stack_dim) == 1 != len(td.tensordicts):
         condition = condition.expand(*td.batch_size, *condition.shape[td.ndim :])
     for member, cond in zip(td.tensordicts, condition.unbind(td.stack_dim)):
         if cond.numel() <= 1 or (
@@ -6599,7 +6599,7 @@ class LazyStackedTensorDict(TensorDictBase):
             condition = expand_right(condition, self.batch_size)
         stack_dim = self.stack_dim
         size = len(self.tensordicts)
-        if condition.shape[stack_dim] == 1 != size:
+        if condition.size(stack_dim) == 1 != size:
             # a dense tensordict broadcasts a condition of size 1 along the stack
             # dim: expand it to the batch shape, so that each member gets its part.
             # All dims, not only the stack dim: a piece of one element would
