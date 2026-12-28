@@ -863,18 +863,17 @@ class _Conversion:
                 to ``None``.
             batch_size (torch.Size or list of int, optional): the batch size of
                 the result: the leading dimensions that all its entries share.
-                Exclusive with ``auto_batch_size``. Defaults to ``None``, which
-                gives each nested tensordict the largest batch size that its
-                entries share, and every nested tensordict ``batch_size`` when
-                it is passed. A file written by :meth:`~.to_h5` stores the
-                batch sizes and the dim names. Starting with TensorDict 0.17,
-                the default will change to restoring the stored ones, as
-                ``from_zarr`` does: with ``batch_size``, the nested
+                Exclusive with ``auto_batch_size``. A file written by
+                :meth:`~.to_h5` stores the batch sizes and the dim names, and
+                ``from_h5`` restores them, as ``from_zarr`` does (since
+                TensorDict 0.17): with ``batch_size``, only the nested
                 tensordicts get their stored batch sizes, and with
-                ``auto_batch_size=True``, the stored names are kept and the
-                batch sizes are inferred from the stored ones, which an empty
-                tensordict or a non-tensor entry keeps. ``from_h5`` warns when
-                this changes its result.
+                ``auto_batch_size=True``, the batch sizes are inferred from the
+                stored ones, which an empty tensordict or a non-tensor entry
+                keeps. Defaults to ``None``: in a file that another program
+                or an older tensordict wrote, each nested tensordict gets the
+                largest batch size that its entries share, and every nested
+                tensordict gets ``batch_size`` when it is passed.
             non_tensor_as_stack (bool, optional): if ``True``, a non-tensor
                 dataset that tensordict did not write, such as a string column
                 with one string per row, reads as a
@@ -903,10 +902,7 @@ class _Conversion:
             ...     print(td)
             PersistentTensorDict(batch_size=[3], fields={key1: f32[], key2: f32[]})
         """
-        from tensordict.persistent import (
-            _warn_h5_metadata_differs,
-            PersistentTensorDict,
-        )
+        from tensordict.persistent import PersistentTensorDict
 
         if not issubclass(cls, PersistentTensorDict):
             cls = PersistentTensorDict
@@ -915,12 +911,12 @@ class _Conversion:
             mode=mode,
             batch_size=batch_size,
             non_tensor_as_stack=non_tensor_as_stack,
+            auto_batch_size=auto_batch_size or batch_dims is not None,
         )
         if auto_batch_size or batch_dims is not None:
             if batch_size is not None:
                 raise TypeError(cls._CONFLICTING_BATCH_SIZES.format("from_h5"))
             result.auto_batch_size_(batch_dims=batch_dims)
-        _warn_h5_metadata_differs(result, batch_size, auto_batch_size, batch_dims)
         return result
 
     @classmethod
@@ -972,10 +968,9 @@ class _Conversion:
             allow_pickle (bool, optional): whether to decode pickled
                 non-tensor values. ``False`` rejects them before decoding.
                 ``True`` permits them: use it only for data you trust.
-                ``None`` permits them with a ``FutureWarning`` when read.
-                Starting with TensorDict 0.17, the default will change to
-                ``allow_pickle=False``. Tensor and JSON entries are unaffected.
-                Defaults to ``None``.
+                ``None`` rejects them, as ``False`` does (since TensorDict
+                0.17). Tensor and JSON entries are unaffected. Defaults to
+                ``None``.
 
         Returns:
             A :class:`~tensordict.PersistentTensorDict` backed by the store.
@@ -1007,6 +1002,7 @@ class _Conversion:
             batch_size=batch_size,
             non_tensor_as_stack=non_tensor_as_stack,
             allow_pickle=allow_pickle,
+            auto_batch_size=auto_batch_size or batch_dims is not None,
         )
         if auto_batch_size or batch_dims is not None:
             if batch_size is not None:
@@ -3422,8 +3418,8 @@ class _Conversion:
         group. An existing file at ``filename`` is overwritten. The returned
         tensordict keeps the batch size and the names of the batch dimensions,
         and the file stores them in the attributes of each group. Requires
-        ``h5py``. :meth:`~.from_h5` opens the file again, but infers the batch
-        sizes until TensorDict 0.17. See :ref:`saving`.
+        ``h5py``. :meth:`~.from_h5` opens the file again and restores them
+        (since TensorDict 0.17). See :ref:`saving`.
 
         For a lazy stack, only the keys that :meth:`~.keys` lists, the keys
         that every stacked tensordict has, are written: the other keys are

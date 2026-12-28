@@ -690,12 +690,6 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
         source = self._source
         return source._inplace_batch_size_change and not source._lazy
 
-    # Override: a lazy source writes a gather with an index of the batch shape
-    # into its members; the lazy stacks refuse it.
-    @property
-    def _gather_inplace_warns(self):
-        return isinstance(self._source, LazyStackedTensorDict)
-
     # ------------------------------------------------------------------
     # Internal helper: wrap a TensorDictBase without key validation
     # ------------------------------------------------------------------

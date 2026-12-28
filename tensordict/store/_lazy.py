@@ -14,13 +14,11 @@ import json
 import math
 import struct
 import uuid
-import warnings
 from numbers import Number
 from typing import Any, Callable, Sequence, Type
 
 import torch
 from tensordict._base.unsupported import _StoreUnsupported
-from tensordict._deprecation import deprecation_message
 from tensordict._indexing import _as_tuple, _getitem_batch_size, convert_ellipsis_to_idx
 from tensordict._td import (
     _TensorDictKeysView,
@@ -68,9 +66,9 @@ from tensordict.store._utils import (
     _LUA_SETRANGES,
     _normalize_index,
     _prepare_indexed_value,
+    _raise_missing_key,
     _str_to_dtype,
     _tensor_to_bytes,
-    _warn_missing_key,
 )
 from tensordict.utils import (
     _as_context_manager,
@@ -251,22 +249,6 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
             else:
                 shape = json.loads(meta["shapes"])[self._element_idx]
             _check_shape_fits(key_path, shape, new_size)
-
-    # Override: the device can be set, but leaf reads ignore it (a
-    # FutureWarning until 0.17, where it raises as on TensorDict).
-    @TensorDictBase.device.setter
-    def device(self, value):
-        warnings.warn(
-            "Setting the device of LazyStackedTensorDictStore[i] is applied only "
-            "in part: the leaves that it reads stay on the device of the store, "
-            "while its nested tensordicts, to_tensordict() and contiguous() use "
-            "the new device. Starting with TensorDict 0.17, the default will "
-            "change to raising a RuntimeError, as TensorDict does. Call "
-            ".to(device) instead.",
-            FutureWarning,
-            stacklevel=2,
-        )
-        self._device = torch.device(value) if value is not None else None
 
     # ---- reads ----
 
@@ -1977,10 +1959,7 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
                 found = True
                 self._run_sync(self._adel_key(k))
         if not found:
-            # stacklevel 4: skip del_ and its _lock_blocked wrapper
-            _warn_missing_key(
-                self, "del_", key[0] if len(key) == 1 else key, stacklevel=4
-            )
+            _raise_missing_key(self, "del_", key[0] if len(key) == 1 else key)
 
     # Override: renames the keys on the server, without reading the data.
     def _rename_key(self, old_key: NestedKey, new_key: NestedKey) -> None:
@@ -2043,8 +2022,7 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
                 self._meta_cache.pop(src_kp, None)
                 self._meta_cache.pop(dst_kp, None)
         if plan is None:
-            # stacklevel 3: skip rename_key_
-            _warn_missing_key(self, "rename_key_", old_key, stacklevel=3)
+            _raise_missing_key(self, "rename_key_", old_key)
 
     def entry_class(self, key: NestedKey) -> type:
         if isinstance(key, str):
@@ -2487,32 +2465,18 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
     # Override: a TensorDict skeleton, built from the stored keys without reading data.
     _empty = _empty_from_key_registry
 
-    # Override: until 0.17, a mask that is not batch-shaped broadcasts from
-    # the right, as before 0.15.
+    # Override: a mask with the shape of every leaf fills each leaf, nested
+    # ones too. The base method aligns the mask with the batch dims of each
+    # nested tensordict, which raises for such a mask.
     def _masked_fill_(self, mask, value):
         if mask.shape == self.batch_size or not mask.ndim:
             return super()._masked_fill_(mask, value)
-        # an entry with as many dims as the mask is filled the same way when the
-        # mask is aligned with its leading dims; the warning comes before any
-        # write
         entries = [
             (key, self.get(key))
             for key in self.keys(include_nested=True, leaves_only=True)
         ]
         if any(tensor.ndim != mask.ndim for _, tensor in entries):
-            warnings.warn(
-                deprecation_message(
-                    f"Calling {type(self).__name__}.masked_fill_ with a mask of "
-                    "shape other than the batch size broadcasts the mask from the right "
-                    "against each entry. This",
-                    removal="0.17",
-                )
-                + " From then on, the mask is aligned with the leading batch dims, "
-                "as in TensorDict.masked_fill_. Expand the mask to the shape of "
-                "the entries to keep today's result.",
-                FutureWarning,
-                stacklevel=3,
-            )
+            return super()._masked_fill_(mask, value)
         for key, tensor in entries:
             self.set_(key, tensor.masked_fill(mask, value))
         return self

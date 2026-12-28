@@ -84,9 +84,9 @@ from tensordict.store._utils import (  # noqa: F401
     _non_tensor_write_positions,
     _normalize_index,
     _prepare_indexed_value,
+    _raise_missing_key,
     _str_to_dtype,
     _tensor_to_bytes,
-    _warn_missing_key,
 )
 
 
@@ -1580,10 +1580,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         self._nested_tensordicts.pop(key[0], None)
 
         if not found and not nested_to_delete:
-            # stacklevel 4: skip del_ and its _lock_blocked wrapper
-            _warn_missing_key(
-                self, "del_", key[0] if len(key) == 1 else key, stacklevel=4
-            )
+            _raise_missing_key(self, "del_", key[0] if len(key) == 1 else key)
 
     def _popped_value(self, value):
         # Override: a nested entry is a view that reads from the store, and
@@ -1637,8 +1634,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
                 self._meta_cache.pop(src, None)
                 self._meta_cache.pop(dst, None)
         if plan is None:
-            # stacklevel 3: skip rename_key_
-            _warn_missing_key(self, "rename_key_", old_key, stacklevel=3)
+            _raise_missing_key(self, "rename_key_", old_key)
 
     def entry_class(self, key: NestedKey) -> type:
         if isinstance(key, str):

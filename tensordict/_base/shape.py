@@ -16,7 +16,6 @@ from __future__ import annotations
 import dataclasses
 import math
 import operator
-import warnings
 from collections.abc import Iterable
 from typing import Callable, List, overload, Sequence, TYPE_CHECKING
 
@@ -50,8 +49,6 @@ from tensordict.utils import (
     _jagged_split,
     _maybe_correct_neg_dim,
     _resolve_expand_shape,
-    _user_stacklevel,
-    _warn_lazy_shape_args,
     _zip_strict,
     is_compiling,
     is_non_tensor,
@@ -1678,12 +1675,6 @@ class _ShapeOps:
 
         The pieces hold views of the original tensors, and keep the names.
 
-        On a :class:`~tensordict.LazyStackedTensorDict`, sizes along the stack
-        dim that are negative or do not add up to the stack size emit a
-        :class:`FutureWarning`, and the pieces miss members or have a wrong
-        batch size. Starting with TensorDict 0.17, the default will change to
-        raising a ``RuntimeError``, as ``TensorDict.split`` does.
-
         Args:
             split_size (int or list of int): the size of each piece (the last
                 one can be smaller), or the list of the sizes of the pieces,
@@ -1695,8 +1686,8 @@ class _ShapeOps:
             A tuple of tensordicts.
 
         Raises:
-            RuntimeError: if the sizes of a list do not add up to
-                ``batch_size[dim]``.
+            RuntimeError: if the sizes of a list are negative or do not add up
+                to ``batch_size[dim]``.
 
         Examples:
             >>> import torch
@@ -1749,12 +1740,10 @@ class _ShapeOps:
 
         Called by :meth:`split` (and so by the default :meth:`_chunk`) after it
         has checked the type of ``split_size``, made ``dim`` non-negative and
-        turned an int ``split_size`` into the list of sizes. The default
-        raises, as :func:`torch.split` does, when the sizes are empty or do
-        not add up to ``batch_size[dim]``; a ``LazyStackedTensorDict`` split
-        along its stack dim warns instead until TensorDict 0.17. Each piece
-        keeps the names, device and lock of ``self``, and its leaves are views
-        of the leaves of ``self``.
+        turned an int ``split_size`` into the list of sizes. It raises, as
+        :func:`torch.split` does, when the sizes are empty or do not add up to
+        ``batch_size[dim]``. Each piece keeps the names, device and lock of
+        ``self``, and its leaves are views of the leaves of ``self``.
 
         The default splits each leaf. ``LazyStackedTensorDict`` slices its
         list of members along the stack dim and splits each member along the
@@ -1883,7 +1872,13 @@ class _ShapeOps:
                 raise ValueError(
                     "`out` and `inplace=True` are mutually exclusive in gather."
                 )
-            if self._lazy:
+            from tensordict._lazy import LazyStackedTensorDict
+
+            # also a TypedTensorDict whose source is a lazy stack
+            if self._lazy or (
+                (attr := type(self)._wrapped_attr) is not None
+                and isinstance(getattr(self, attr), LazyStackedTensorDict)
+            ):
                 raise NotImplementedError(
                     f"gather(inplace=True) is not supported on {type(self).__name__}; "
                     "call .to_tensordict() first or use inplace=False."
@@ -1923,18 +1918,7 @@ class _ShapeOps:
                 )
 
             self._raise_if_holds_lazy_stack("gather", new_batch_size=new_batch_size)
-            warns = self._gather_inplace_warns and new_batch_size == self.batch_size
             self._inplace_rebind_leaves(leaf_fn, nested_fn, new_batch_size)
-            if warns:
-                # after the write, so that a call that raises does not warn
-                warnings.warn(
-                    f"gather(inplace=True) on a {type(self).__name__} over a "
-                    "lazy tensordict works when the index has the batch shape. "
-                    "Starting with TensorDict 0.17, the default will change to "
-                    "raising a NotImplementedError, as LazyStackedTensorDict does.",
-                    FutureWarning,
-                    stacklevel=_user_stacklevel(),
-                )
             return self
         return torch.gather(self, dim, index, out=out)
 
@@ -2904,15 +2888,9 @@ class _ShapeOps:
                 )
             end_dim = self.ndim + end_dim
         if end_dim < start_dim:
-            if not self._flatten_lenient:
-                raise ValueError(
-                    "The end dimension must be greater or equal to the start dim."
-                )
-            # LazyStackedTensorDict.flatten inserted a dim of size 1
-            _warn_lazy_shape_args("flatten", "an end_dim before its start_dim")
-            batch_size = list(self.batch_size)
-            batch_size.insert(start_dim, 1)
-            return self._reshape(torch.Size(batch_size), None)
+            raise ValueError(
+                "The end dimension must be greater or equal to the start dim."
+            )
         if start_dim < 0:
             raise _dim_out_of_range(start_dim - self.ndim, self.ndim)
         if end_dim >= self.ndim:

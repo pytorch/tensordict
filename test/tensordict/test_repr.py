@@ -1916,9 +1916,6 @@ _PRINT_XFAILS = {
         )
         for mode in _DETAILED_MODES
     },
-    ("h5_non_tensor", "plain"): (
-        "#3257: printing an h5 string leaf emits the h5 string FutureWarning"
-    ),
 }
 
 

@@ -1652,16 +1652,16 @@ class TestFromTensordict:
 
     @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
     def test_from_tensordict_lazy_stack_read_only_inplace(self, tmp_path):
-        # A stack of files opened read-only stays unchanged, and warns
+        # A stack of files opened read-only raises and stays unchanged
         files = []
         for i in range(2):
             self._make_td().to_h5(tmp_path / f"{i}.h5").close()
             files.append(PersistentTensorDict.from_h5(tmp_path / f"{i}.h5"))
         state = PredictorState.from_tensordict(LazyStackedTensorDict(*files))
         before = state.to_tensordict()
-        with pytest.warns(FutureWarning, match="leaves the file unchanged"):
+        with pytest.raises(RuntimeError, match="opened read-only writes nothing"):
             state.add_(1.0)
-        with pytest.warns(FutureWarning, match="leaves the file unchanged"):
+        with pytest.raises(RuntimeError, match="opened read-only writes nothing"):
             state.update_(before + 1)
         torch.testing.assert_close(state.to_tensordict(), before)
 
@@ -2861,14 +2861,14 @@ class TestBackends:
         "pad_stack_dim": (lambda s: s.pad([1, 0], inplace=True), "raise"),
         "gather_out_of_bounds": (
             lambda s: s.gather(1, torch.full((4, 3), 5), inplace=True),
-            "error",
+            "raise",
         ),
         "flatten_same": (lambda s: s.flatten(1, 1, inplace=True), "self"),
         "unflatten_same": (lambda s: s.unflatten(1, (3,), inplace=True), "self"),
         "repeat_ones": (lambda s: s.repeat(1, 1, inplace=True), "self"),
         "gather_same_shape": (
             lambda s: s.gather(1, torch.tensor([[2, 0, 1]] * 4), inplace=True),
-            "warn",
+            "raise",
         ),
     }
 
@@ -2914,6 +2914,56 @@ class TestBackends:
         for td in tds:
             assert td.batch_size == (3,)
             assert td["a"].shape == (3,)
+
+    def test_gather_inplace_sub_source_parent(self):
+        # Only a lazy stack under the typed tensordict refuses gather(inplace=True)
+        # through a parent: over a sub-tensordict, the parent gives the error of
+        # the direct call.
+        class Flat(TypedTensorDict):
+            a: Tensor
+
+        def typed():
+            big = TensorDict(a=torch.arange(24.0).view(2, 4, 3), batch_size=[2, 4, 3])
+            return Flat.from_tensordict(big._get_sub_tensordict(0))
+
+        index = torch.tensor([[2, 0, 1]] * 4)
+        with pytest.raises(Exception) as direct:
+            typed().gather(1, index, inplace=True)
+        parent = TensorDict(x=torch.zeros(4, 3), t=typed(), batch_size=[4, 3])
+        with pytest.raises(Exception) as nested:
+            parent.gather(1, index, inplace=True)
+        assert type(nested.value) is type(direct.value)
+
+    @pytest.mark.parametrize("parent", [False, True])
+    @pytest.mark.parametrize("wrap", ["typed", "typed2", "tensorclass"])
+    def test_gather_inplace_wrapper_of_lazy_source(self, wrap, parent):
+        # Only a lazy stack right under the typed tensordict refuses
+        # gather(inplace=True): over another wrapper of a lazy stack, it
+        # gathers the rows, as in 0.16.
+        class Flat(TypedTensorDict):
+            a: Tensor
+
+        class Flat2(TypedTensorDict):
+            a: Tensor
+
+        @tensorclass
+        class TC:
+            a: Tensor
+
+        lazy = lazy_stack(
+            [TensorDict(a=torch.arange(3.0) + 10 * i, batch_size=[3]) for i in range(4)]
+        )
+        inner = {"typed": Flat, "typed2": Flat, "tensorclass": TC}[wrap]
+        outer = Flat2 if wrap == "typed2" else Flat
+        obj = outer.from_tensordict(inner.from_tensordict(lazy))
+        if parent:
+            obj = TensorDict(x=torch.zeros(4, 3), t=obj, batch_size=[4, 3])
+        index = torch.tensor([[2, 0, 1]] * 4)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert obj.gather(1, index, inplace=True) is obj
+        a = obj["t", "a"] if parent else obj["a"]
+        assert a[1].tolist() == [12.0, 10.0, 11.0]
 
     @pytest.mark.parametrize(
         "op",
