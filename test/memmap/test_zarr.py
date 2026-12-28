@@ -769,6 +769,27 @@ class TestZarrRoundTrip:
         td_recon = TensorDict.from_zarr(tmp_path / "s.zarr")
         assert td_recon.names == ["x", "y"]
 
+    def test_named_store_new_batch_dims(self, tmp_path):
+        # a store written with names raised in reshape, apply with a batch size
+        # of other dims, and sum over all dims: they give the dense result
+        td = TensorDict(
+            a=torch.arange(12.0).reshape(4, 3), batch_size=[4, 3], names=["t", "e"]
+        )
+        td.to_zarr(tmp_path / "s.zarr")
+        ztd = PersistentTensorDict.from_zarr(tmp_path / "s.zarr")
+        for op in (
+            lambda t: t.reshape(-1),
+            lambda t: t.apply(lambda x: x[:, 0], batch_size=[4]),
+            lambda t: t.apply(lambda x: x.unsqueeze(-1), batch_size=[4, 3, 1]),
+            lambda t: t.sum(0),
+            lambda t: t.sum(),
+        ):
+            result, expected = op(ztd), op(td)
+            assert result.batch_size == expected.batch_size
+            assert result.names == expected.names
+            torch.testing.assert_close(result["a"], expected["a"])
+        ztd.close()
+
     def test_explicit_batch_size(self, tmp_path):
         td = TensorDict({"a": torch.randn(3, 4)}, batch_size=[3, 4])
         td.to_zarr(tmp_path / "s.zarr")

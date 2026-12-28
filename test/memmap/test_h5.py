@@ -3207,6 +3207,28 @@ class TestH5Serialization:
         assert h5td["nested"].batch_size == torch.Size([3, 1, 2])
         h5td.close()
 
+    def test_named_file_new_batch_dims(self, tmp_path):
+        # a file written with names raised in reshape, apply with a batch size
+        # of other dims, and sum over all dims: they give the dense result
+        td = TensorDict(
+            a=torch.arange(12.0).reshape(4, 3), batch_size=[4, 3], names=["t", "e"]
+        )
+        path = tmp_path / "file.h5"
+        td.to_h5(path).close()
+        h5td = PersistentTensorDict.from_h5(path)
+        for op in (
+            lambda t: t.reshape(-1),
+            lambda t: t.apply(lambda x: x[:, 0], batch_size=[4]),
+            lambda t: t.apply(lambda x: x.unsqueeze(-1), batch_size=[4, 3, 1]),
+            lambda t: t.sum(0),
+            lambda t: t.sum(),
+        ):
+            result, expected = op(h5td), op(td)
+            assert result.batch_size == expected.batch_size
+            assert result.names == expected.names
+            torch.testing.assert_close(result["a"], expected["a"])
+        h5td.close()
+
     @pytest.mark.parametrize(
         "root_attr,nested_attr,nested",
         [

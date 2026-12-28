@@ -3109,8 +3109,12 @@ class PersistentTensorDict(
             {},
             device=self.device if device is NO_DEFAULT else device,
             batch_size=self.batch_size if batch_size is None else batch_size,
-            names=self.names if names is None and self._has_names() else names,
+            names=names,
         )
+        # names=None keeps the names only for as many dims: a shape op or a
+        # reduction passes it with a new number of dims to drop them
+        if names is None and self._has_names() and out.batch_dims == self.batch_dims:
+            out.names = self.names
         if recurse:
             for key in self.keys():
                 if self.entry_class(key) is torch.Tensor:
