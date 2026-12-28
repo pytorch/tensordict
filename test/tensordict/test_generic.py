@@ -6245,9 +6245,8 @@ print("done")
         assert not td.empty(batch_size=[3])._has_names()
 
     def test_empty_names_misfit_warns(self, monkeypatch):
-        # empty() keeps names that the names setter would reject or drop, with
-        # a FutureWarning: from 0.17 it applies them as the setter does (#2711)
-        # Those names do not fit the batch size, which TD_CHECK_INVARIANTS rejects.
+        # empty() applies the names as the names setter does, which raises for
+        # these (#2711, #2600)
         monkeypatch.setattr(tensordict._td, "_CHECK_INVARIANTS", False)
 
         @tensorclass
@@ -6259,8 +6258,8 @@ print("done")
 
         td = TensorDict(a=torch.zeros(3), batch_size=[3])
         lazy = lazy_stack([td, td])
-        for obj, kwargs, batch_size, names, future in (
-            (td, {"batch_size": [], "names": ["a"]}, [], ["a"], "drops"),
+        for obj, kwargs, _batch_size, _names, _future in (
+            (td, {"batch_size": [], "names": ["a"]}, [], ["a"], "raises"),
             (td, {"batch_size": [5, 3], "names": ["a"]}, [5, 3], ["a"], "raises"),
             (td, {"names": ["a", "b"]}, [3], ["a", "b"], "raises"),
             (
@@ -6286,7 +6285,7 @@ print("done")
                 "raises",
             ),
             # the empty stack of the members, kept for names of another length
-            (lazy, {"batch_size": [], "names": ["a"]}, [2], ["a"], "drops"),
+            (lazy, {"batch_size": [], "names": ["a"]}, [2], ["a"], "raises"),
             (
                 lazy,
                 {"recurse": True, "batch_size": [4], "names": ["x", "y"]},
@@ -6295,23 +6294,8 @@ print("done")
                 "raises",
             ),
         ):
-            # the members of a stack may also warn of their names, as before
-            with warnings.catch_warnings(record=True) as record:
-                warnings.simplefilter("always")
-                empty = obj.empty(**kwargs)
-            ours = [w for w in record if str(w.message).startswith("empty(")]
-            assert len(ours) == 1
-            assert ours[0].category is FutureWarning
-            assert re.search(
-                r"empty\(batch_size=.*\) returns a tensordict with the "
-                r"(batch size .* and the )?names .*Starting with TensorDict 0\.17, "
-                r"the default will change to (returning the batch size .* and )?"
-                rf"applying the names as the names setter does, which {future}",
-                str(ours[0].message),
-            )
-            assert ours[0].filename == __file__
-            assert empty.batch_size == torch.Size(batch_size)
-            assert empty.names == names
+            with pytest.raises(ValueError, match="dimension names"):
+                obj.empty(**kwargs)
         # names that fit do not warn
         params = TensorDictParams(TensorDict(a=torch.zeros(3), batch_size=[3]))
         typed = Typed(a=torch.zeros(3), batch_size=[3])
@@ -6329,13 +6313,10 @@ print("done")
             for obj, recurse in ((td, True), (params, False), (typed, False)):
                 with pytest.raises(ValueError, match="length of the dimension"):
                     obj.empty(recurse, names=["a", "b"])
-        # and on a 0-d batch, it drops the names as before, with the warning of
-        # the names setter only
+        # and on a 0-d batch too, as the names setter does
         for obj, recurse in ((td, True), (params, False), (typed, False)):
-            with pytest.warns(FutureWarning, match="Got the dimension names") as record:
-                empty = obj.empty(recurse, batch_size=[], names=["a"])
-            assert empty.names == []
-            assert not any(str(w.message).startswith("empty(") for w in record)
+            with pytest.raises(ValueError, match="length of the dimension names"):
+                obj.empty(recurse, batch_size=[], names=["a"])
 
     @pytest.mark.parametrize("lock", [False, True])
     def test_empty_recurse_without_tensors_is_new(self, lock):
@@ -10459,11 +10440,10 @@ print("done")
     def test_is_empty_non_tensor_only(self):
         # a non-tensor counts as a leaf on a dense tensordict; the lazy stack
         # and the sub-tensordict, which use TensorDictBase.is_empty, do not
-        # count it, and the lazy stack warns that it counts it from 0.17
+        # count it; the lazy stack counts it in its members (#2807)
         td = TensorDict(x=NonTensorData("a", batch_size=[2]), batch_size=[2])
         assert not td.is_empty()
-        with pytest.warns(FutureWarning, match="returning True only if every"):
-            assert lazy_stack([td[0], td[1]]).is_empty()
+        assert not lazy_stack([td[0], td[1]]).is_empty()
         assert td._get_sub_tensordict(0).is_empty()
 
     @pytest.mark.parametrize(
@@ -10479,14 +10459,12 @@ print("done")
     )
     def test_is_empty_lazy_members_hold_leaves(self, make):
         # gh-2807: a lazy stack lists only the leaves that its members share.
-        # is_empty() keeps returning True when they share none, and warns that
-        # it returns False from 0.17.
+        # is_empty() returns False when its members hold leaves.
         s = lazy_stack([TensorDict(a=torch.ones(())), TensorDict(b=torch.ones(()))])
         td = make(s)
-        with pytest.warns(FutureWarning, match="returning True only if every") as w:
-            assert td.is_empty()
-        assert len(w) == 1
-        assert w[0].filename == __file__
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            assert not td.is_empty()
 
     def test_is_empty_lazy_wrappers(self):
         @tensorclass
@@ -10499,8 +10477,7 @@ print("done")
         s = lazy_stack([TensorDict(a=torch.ones(())), TensorDict(b=torch.ones(()))])
         tc = lazy_stack([TC(x=s[0]), TC(x=s[1])])
         for td in (tc, Typed.from_tensordict(s)):
-            with pytest.warns(FutureWarning, match="returning True only if every"):
-                assert td.is_empty()
+            assert not td.is_empty()
 
     @pytest.mark.parametrize(
         "make,expected",
@@ -10537,6 +10514,23 @@ print("done")
         with warnings.catch_warnings():
             warnings.simplefilter("error", FutureWarning)
             assert td.is_empty() is expected
+
+    def test_is_empty_typed_over_tensorclass_of_lazy_no_warning(self):
+        # #2807: a shared key answers is_empty() before the members are
+        # read, so a wrapper chain gives no new warning.
+        @tensorclass
+        class TC:
+            a: torch.Tensor
+
+        class Typed(TypedTensorDict):
+            a: torch.Tensor
+
+        s = lazy_stack([TensorDict(a=torch.zeros(3), batch_size=[3])] * 4)
+        typed = Typed.from_tensordict(TC.from_tensordict(s))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            assert not typed.is_empty()
+            assert not TensorDict(t=typed, batch_size=[4]).is_empty()
 
     def test_items_values_sort_flat(self):
         td = TensorDict(b=torch.ones(()), a=torch.zeros(()))
@@ -23598,7 +23592,7 @@ print("done")
     @staticmethod
     def _nontensor_stack_names_taken():
         # a 3-D stack whose stack dim name is also used by its members, which
-        # is deprecated but still accepted
+        # raises since 0.17 (#2690)
         mids = [
             NonTensorStack(
                 *[
@@ -23609,18 +23603,13 @@ print("done")
             )
             for i in range(2)
         ]
-        with pytest.warns(FutureWarning, match="is also the name of a dim"):
-            return NonTensorStack(*mids, stack_dim_name="x")
+        with pytest.raises(ValueError, match="already taken"):
+            NonTensorStack(*mids, stack_dim_name="x")
 
     def test_pad_nontensor_stack_inplace_names_taken(self):
-        # #2187: on a stack whose stack dim name is also used by its members,
-        # an in-place pad of the stack dim left .names raising
-        stack = self._nontensor_stack_names_taken()
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            pad(stack, [0, 1], inplace=True)
-        assert stack.batch_size == (3, 3, 2)
-        assert stack.names == ["x", "x", "z"]
+        # #2187, #2690: a stack whose stack dim name is also used by its
+        # members raises when it is built
+        self._nontensor_stack_names_taken()
         members = [
             NonTensorStack(NonTensorData(f"{i}0"), NonTensorData(f"{i}1"))
             for i in range(3)
@@ -23634,41 +23623,20 @@ print("done")
         assert stack.names == ["x", "x"]
 
     def test_pad_nontensor_stack_inplace_names_taken_unchanged(self):
-        # #2187 changes nothing where the names are already right: the inner
-        # pad returns with the same names and the same single warning
-        stack = self._nontensor_stack_names_taken()
-        with pytest.warns(FutureWarning, match="is also the name of a dim") as record:
-            pad(stack, [0, 0, 0, 1], inplace=True)
-        assert len(record) == 1
-        assert stack.batch_size == (2, 4, 2)
-        assert stack.names == ["x", "x", "z"]
+        # #2690: the stack of this test cannot be built since 0.17
+        self._nontensor_stack_names_taken()
 
     def test_pad_nontensor_stack_inplace_names_member_dup_unchanged(self):
-        # #2187 leaves alone a stack whose members use a name twice (their
-        # stack dim name is also their leaves' name, which is deprecated):
-        # the in-place pad adds no warning and keeps the values. Its names
-        # are not checked: they are still wrong, as before this fix
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            mids = [
-                NonTensorStack(
-                    *[
-                        NonTensorData(f"{i}{j}", batch_size=[2], names=["z"])
-                        for j in range(3)
-                    ],
-                    stack_dim_name="z",
-                )
-                for i in range(2)
-            ]
-            stack = NonTensorStack(*mids, stack_dim_name="x")
-        assert stack.names == ["x", "z", "z"]
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            pad(stack, [1, 0, 1, 0, 1, 0], inplace=True)
-        assert stack.batch_size == (3, 4, 3)
-        assert stack[1:, 1:, 1:].tolist() == [
-            [[f"{i}{j}"] * 2 for j in range(3)] for i in range(2)
-        ]
+        # #2187, #2690: members whose stack dim name is also their leaves'
+        # name raise when they are built
+        with pytest.raises(ValueError, match="already taken"):
+            NonTensorStack(
+                *[
+                    NonTensorData(f"0{j}", batch_size=[2], names=["z"])
+                    for j in range(3)
+                ],
+                stack_dim_name="z",
+            )
 
 
 class TestPRClaims:

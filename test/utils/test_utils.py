@@ -1350,7 +1350,6 @@ _WARNING_EXEMPT = {
     "tensordict/nn/functional_modules.py:<module>": {"os.environ"},
     # small ints, dims, dtypes, bools and file names
     "tensordict/_base/serialization.py:consolidate": {"filename"},
-    "tensordict/base.py:_warn_names_length": {"batch_dims"},
     "tensordict/tensorclass.py:_warn_if_int_wraps": {"ctypes.c_longlong(val).value"},
     "tensordict/tensorclass.py:_update_shared_nontensor": {
         "len(nontensor)",
@@ -1504,61 +1503,6 @@ def test_warning_messages_hold_no_runtime_values():
         "makes Python warn again for each new value (#3232). Name the kind of "
         "value in a fixed text instead:\n" + "\n".join(violations)
     )
-
-
-def _lazy_split_sizes():
-    td = lazy_stack([TensorDict(a=torch.zeros(3)) for _ in range(60)])
-    return (lambda size: td.split([size, 1], 0)), range(1, 51)
-
-
-# Each case returns a call and 50 values that make it warn with the same
-# warning: split sizes that do not add up (#2437).
-_WARNING_ONCE_CASES = [
-    pytest.param(
-        _lazy_split_sizes,
-        id="LazyStackedTensorDict.split-sizes",
-    ),
-]
-
-
-@pytest.mark.parametrize("case", _WARNING_ONCE_CASES)
-def test_warning_once_per_call_site(case):
-    # #3232: the same warning, from one call site, with 50 values, warns once
-    # under the default filters, not once per value.
-    call, values = case()
-    with warnings.catch_warnings(record=True) as record:
-        warnings.simplefilter("default")
-        for value in values:
-            call(value)
-    messages = [str(w.message) for w in record]
-    assert len(messages) == 1, (
-        f"{len(messages)} warnings from one call site for {len(values)} "
-        "values, instead of one: the message holds the value (#3232). The "
-        "first two:\n" + "\n".join(messages[:2])
-    )
-
-
-def _empty_names_batch_sizes():
-    td = TensorDict()
-    return (lambda size: td.empty(batch_size=[size, 2], names=["a", "a"])), range(1, 21)
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        pytest.param(_empty_names_batch_sizes, id="empty-names"),
-    ],
-)
-def test_future_warning_once_per_call_site(case):
-    # #3256: these FutureWarnings printed the batch sizes of the call, so one
-    # call site warned again for each new batch size.
-    call, values = case()
-    with warnings.catch_warnings(record=True) as record:
-        warnings.simplefilter("default")
-        for value in values:
-            call(value)
-    messages = [str(w.message) for w in record]
-    assert len(messages) == 1, "\n".join(messages[:2])
 
 
 @pytest.mark.parametrize("key", ("tensor1", "tensor3"))

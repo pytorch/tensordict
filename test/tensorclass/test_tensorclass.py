@@ -5171,30 +5171,20 @@ class TestTensorClass:
         assert a[1, -1] == 0
 
     def test_get_dense_as_list_warns(self):
-        # over a dense tensordict, as_list and as_nested_tensor are ignored,
-        # and warn as TensorDict.get does (#2551)
+        # over a dense tensordict, as_list and as_nested_tensor return the
+        # rows, as TensorDict.get does (#2551)
         X = torch.arange(6.0).view(2, 3)
         obj = MyData2(X=X, y=torch.zeros(2), z=None, batch_size=[2])
-        for name in ("as_list", "as_nested_tensor"):
-            with pytest.warns(
-                FutureWarning,
-                match=rf"^MyData2\.get\(key, {name}=True\) returns the stored "
-                "tensor today. Starting with TensorDict 0.17",
-            ) as record:
-                out = obj.get("X", **{name: True})
-            assert len(record) == 1
-            assert record[0].filename == __file__
-            assert out is X
-        # a nested key warns once, from the tensordict that ignores it
-        outer = TensorDict(data=obj, batch_size=[2])
-        holder = MyData2(X=X, y=obj, z=outer, batch_size=[2])
-        for key, cls in (
-            (("y", "X"), "MyData2"),
-            (("z", "data", "X"), "TensorDict"),
-        ):
-            with pytest.warns(FutureWarning, match=rf"^{cls}\.get") as record:
-                assert holder.get(key, as_list=True) is X
-            assert len(record) == 1
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            out = obj.get("X", as_list=True)
+            assert type(out) is list and all((a == b).all() for a, b in zip(out, X))
+            assert obj.get("X", as_nested_tensor=True).is_nested
+            # a nested key too
+            outer = TensorDict(data=obj, batch_size=[2])
+            holder = MyData2(X=X, y=obj, z=outer, batch_size=[2])
+            for key in (("y", "X"), ("z", "data", "X")):
+                assert type(holder.get(key, as_list=True)) is list
         lazy = MyData2.from_tensordict(
             LazyStackedTensorDict(
                 TensorDict(X=torch.ones(3)), TensorDict(X=torch.ones(3))
@@ -5831,21 +5821,14 @@ class TestTensorClass:
         assert out.batch_size == torch.Size([])
         assert z.batch_size == torch.Size([])
 
-        # names= goes through the names setter of the copy
+        # names= goes through the names setter of the copy, which raises for
+        # names on a 0-d batch (#2600)
         for source, changes in (
             (MyDataNoFit(X=torch.zeros(3)), {}),
             (data, {"X": torch.zeros(5)}),
         ):
-            with warnings.catch_warnings(record=True) as record:
-                warnings.simplefilter("always")
-                out = copy.replace(source, names=["m"], **changes)
-            assert any(
-                "Got the dimension names" in str(w.message)
-                and w.category is FutureWarning
-                for w in record
-            )
-            assert out.batch_size == torch.Size([])
-            assert out.names == []
+            with pytest.raises(ValueError, match="dimension names"):
+                copy.replace(source, names=["m"], **changes)
 
         # Names that do not match the batch dims raise
         with pytest.raises(ValueError, match="dimension names"):
@@ -7976,14 +7959,10 @@ class TestTensorClass:
         td = TensorDict(X=torch.arange(6).view(3, 2), batch_size=[3])
         expected = torch.tensor([0, 1])
         assert (td.get_at("X", 0, as_list=True) == expected).all()
-        # as_list=True reaches get, which warns that it ignores it on a dense
-        # tensorclass until TensorDict 0.17 (#2551)
-        with pytest.warns(FutureWarning, match=r"A\.get\(key, as_list=True\)"):
-            assert (a.get_at("X", 0, as_list=True) == expected).all()
-        with pytest.warns(FutureWarning, match=r"A\.get\(key, as_list=True\)"):
-            assert (a.get_at("X", 0, default=None, as_list=True) == expected).all()
-        with pytest.warns(FutureWarning, match=r"A\.get\(key, as_list=True\)"):
-            assert (a.get_at("X", index=0, as_list=True) == expected).all()
+        # as_list=True reaches get, which returns the rows (#2551)
+        assert (a.get_at("X", 0, as_list=True) == expected).all()
+        assert (a.get_at("X", 0, default=None, as_list=True) == expected).all()
+        assert (a.get_at("X", index=0, as_list=True) == expected).all()
         # the forms that worked before keep working
         assert (a.get_at("X", 0) == expected).all()
         assert (a.get_at("X", index=0) == expected).all()
