@@ -12943,6 +12943,14 @@ class TestLazyStackedTensorDict:
                 assert result[key].dtype == expected[key].dtype
                 assert result[key].shape == expected[key].shape
             assert (result == expected).all()
+        # on a stack without members, it raises as the expanded condition does
+        empty = LazyStackedTensorDict(stack_dim=stack_dim, batch_size=[2, 3])
+        for cond in (
+            torch.ones(empty.batch_size, dtype=torch.bool),
+            torch.ones(1, 1, 1, dtype=torch.bool),
+        ):
+            with pytest.raises(RuntimeError, match="items cannot be empty"):
+                empty.where(cond, 0.0)
 
     def test_where_tensordict_condition_tensor_other(self):
         # #2056: a tensordict condition with a tensor `other` raises the
