@@ -26,12 +26,10 @@ value for the whole batch, use [`MetaData`](tensordict.MetaData.html#tensordict.
 
 Note
 
-`torch.utils._pytree.tree_unflatten` and `tree_map` rebuild a
-`NonTensorStack` entry of a tensordict whose values are all equal
-from the input, as a [`NonTensorData`](tensordict.NonTensorData.html#tensordict.NonTensorData), and drop the value
-that the function returned for it; they warn when that changes the result.
-Starting with TensorDict 0.17, the default will change to keeping the
-returned value, as they do when the values differ.
+`torch.utils._pytree.tree_unflatten` and `tree_map` keep the
+non-tensor data that the function returned for a `NonTensorStack`
+entry of a tensordict. Before TensorDict 0.17, they rebuilt a stack whose values
+are all equal from the input, as a [`NonTensorData`](tensordict.NonTensorData.html#tensordict.NonTensorData).
 
 Examples
 

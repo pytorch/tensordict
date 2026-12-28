@@ -86,32 +86,35 @@ True
 
 In a tensordict without batch dimensions, a number or a boolean, as a Python or
 a NumPy scalar, written over an existing [`NonTensorData`](../reference/generated/tensordict.NonTensorData.html#tensordict.NonTensorData)
-entry also becomes a tensor, and the write emits a [`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning).
-Starting with TensorDict 0.17, the default will change to keeping it as
-[`NonTensorData`](../reference/generated/tensordict.NonTensorData.html#tensordict.NonTensorData), like the entry it replaces
-([#1199](https://github.com/pytorch/tensordict/issues/1199)).
-In the same way, [`set_at_()`](../reference/generated/tensordict.TensorDictBase.set_at_.html#tensordict.TensorDictBase.set_at_) casts a list or a
-number written at an index of a non-tensor entry to a tensor, and emits a
-[`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning). Starting with TensorDict 0.17, the default will change
-to storing it as non-tensor data
-([#2522](https://github.com/pytorch/tensordict/issues/2522)).
-
-`td[index] = value`, with a list or a number, writes the value into every
-entry, and casts it to a tensor in the non-tensor entries too. The write emits a
-[`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning). Starting with TensorDict 0.17, the default will change
-to leaving the non-tensor entries unchanged, as a
-[`TensorDictStore`](../reference/generated/tensordict.store.TensorDictStore.html#tensordict.store.TensorDictStore) does for a number. To reset the
-tensor entries of a tensordict with a string entry, for example:
+entry also stays non-tensor data, like the entry it replaces (since TensorDict
+0.17). Write `torch.tensor(value)` to replace the entry by a tensor. In the
+same way, [`set_at_()`](../reference/generated/tensordict.TensorDictBase.set_at_.html#tensordict.TensorDictBase.set_at_) stores a number or a list of
+numbers written at an index of a non-tensor entry as non-tensor data. A list is
+stored whole in each element that the index selects:
 
 ```
-td = TensorDict(x=torch.ones(3), name=NonTensorStack("a", "b", "c"), batch_size=[3])
-td[mask] = 0
-# today: td["x"][mask] is 0 and td["name"][mask] holds tensor(0), with a FutureWarning
-# from 0.17: td["x"][mask] is 0 and td["name"] is still ["a", "b", "c"]
+>>> td = TensorDict({"flag": NonTensorData(True)})
+>>> td["flag"] = False
+>>> td["flag"]
+False
+>>> td = TensorDict({"box": NonTensorStack("a", "b", "c")}, batch_size=[3])
+>>> _ = td.set_at_("box", [1, 2], 0)
+>>> td.get("box").tolist()
+[[1, 2], 'b', 'c']
 ```
 
-To leave the non-tensor entries unchanged now, write into
-`td.exclude("name")[mask]`, which shares the tensors of `td`.
+`td[index] = value`, with a number or a list of numbers, writes the value into
+the tensor entries, and leaves the non-tensor entries unchanged (since
+TensorDict 0.17). This resets the tensor entries of some rows, for example:
+
+```
+>>> td = TensorDict(
+... x=torch.ones(3), name=NonTensorStack("a", "b", "c"), batch_size=[3]
+... )
+>>> td[torch.tensor([True, False, True])] = 0
+>>> td["x"], td.get("name").tolist()
+(tensor([0., 1., 0.]), ['a', 'b', 'c'])
+```
 
 ### Read a non-tensor entry
 

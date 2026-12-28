@@ -97,7 +97,7 @@ differences follow from this:
 | `obj["key"]` | Raises `ValueError`. Use `obj.key` or `obj.get("key")`. | Returns the entry. |
 | `**obj` | Raises `ValueError`. Use `**obj.to_dict()`, which also turns nested tensorclasses into dicts. | Works: a `TypedTensorDict` is a `MutableMapping`. |
 | A `str` field | Attribute access returns the `str`. | Attribute access returns a `NonTensorData` wrapper. `obj["key"]` returns the `str`. |
-| A Python number | Becomes a tensor, unless the class has the `nocast` flag. | Becomes a tensor. |
+| A Python number | Becomes a tensor, unless the field is annotated `int`, `float` or `bool`, or the class has the `nocast` flag. | Becomes a tensor. |
 | Optional fields | `x: Tensor \| None = None`. A field that is not set is not in `keys()`. | The same as for `TensorClass`. |
 | Class options | `autocast`, `nocast`, `tensor_only`, `frozen`, `shadow` | `shadow` and `frozen`. The other three have no effect, and are deprecated. |
 | `frozen` | Attribute assignment raises `dataclasses.FrozenInstanceError`. | Locks the tensordict: attribute assignment raises `RuntimeError`. |

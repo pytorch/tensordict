@@ -94,7 +94,7 @@ Examples
 >>> x = X(0, 0)
 >>> x2 = from_dataclass(x)
 >>> print(x2)
-X_tc(batch_size=[], fields={a: i64[], b: i64[]})
+X_tc(batch_size=[], fields={a: int, b: i64[]})
 >>> X2 = from_dataclass(X, autocast=True)
 >>> print(X2(a=0, b=0))
 X_tc(batch_size=[], fields={a: int, b: i64[]})

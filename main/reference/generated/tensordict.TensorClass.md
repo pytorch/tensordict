@@ -97,11 +97,17 @@ tensor(1)
 ```
 
 A Python scalar given to a field annotated `int`, `float` or
-`bool` (or an optional or union of these) is cast too, with a
-`FutureWarning`: starting with TensorDict 0.17, the default will
-change to keeping the Python value of fields annotated int/float/bool,
-as [`NonTensorData`](tensordict.NonTensorData.html#tensordict.NonTensorData). With a non-empty batch size,
-where a 0-d tensor does not fit, the value is kept already.
+`bool` (or an optional or union of these) stays a Python value,
+stored as [`NonTensorData`](tensordict.NonTensorData.html#tensordict.NonTensorData) (since TensorDict 0.17,
+also with an empty batch size). Annotate the field `torch.Tensor` to
+cast it.
+
+```
+>>> class Foo(TensorClass):
+... n: int
+>>> Foo(n=1).n
+1
+```
 - `autocast`: when a field is set, the value is converted to the
 annotated type. For example, an `int` field set to
 `torch.ones(())` holds `1`.
@@ -489,7 +495,8 @@ Works as [`state_dict()`](tensordict.TensorDictBase.state_dict.html#tensordict.T
 the arguments. The tensor fields are the entries of the state dict. The
 non-tensor fields and the name of the class go to the `_metadata`
 attribute, under the `"_non_tensor"` and `"_type"` keys of their
-level.
+level. A field that holds one value per batch element goes under
+`"_non_tensor_stacks"`.
 
 Examples
 
