@@ -4857,22 +4857,10 @@ class _TensorDictKeysView:
         if isinstance(tensordict, TensorDictParams):
             assert tensordict._param_td is not None
             return tensordict._param_td.items()
-        from tensordict._lazy import (
-            _CustomOpTensorDict,
-            _iter_items_lazystack,
-            LazyStackedTensorDict,
-        )
+        from tensordict._lazy import _iter_items_lazystack, LazyStackedTensorDict
 
         if isinstance(tensordict, LazyStackedTensorDict):
             return _iter_items_lazystack(tensordict)
-        if isinstance(tensordict, _CustomOpTensorDict):
-            # it's possible that a TensorDict contains a nested LazyStackedTensorDict,
-            # or _CustomOpTensorDict, so as we iterate through the contents we need to
-            # be careful to not rely on tensordict._tensordict existing.
-            return (
-                (key, tensordict._get_str(key, NO_DEFAULT))
-                for key in tensordict._source.keys()
-            )
         from tensordict.persistent import PersistentTensorDict
 
         if isinstance(tensordict, PersistentTensorDict):

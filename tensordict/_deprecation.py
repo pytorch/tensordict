@@ -40,7 +40,7 @@ def warn_deprecated(
 
     Args:
         what (str): the deprecated name, written as users write it, for
-            instance ``"tensordict.utils.cache"`` or ``"set_list_to_stack(False)"``.
+            instance ``"tensordict.utils.cache"`` or ``"TensorDictBase.qint8()"``.
 
     Keyword Args:
         removal (str): the release that removes ``what``, for instance ``"0.17"``.
@@ -73,8 +73,7 @@ def warn_deprecated_env_var(
     points to that code.
 
     Args:
-        name (str): the name of the environment variable, for instance
-            ``"LIST_TO_STACK"``.
+        name (str): the name of the environment variable, without its value.
         value (str): the deprecated value, as read from :data:`os.environ`.
 
     Keyword Args:

@@ -30,7 +30,7 @@ from tensordict._lazy import LazyStackedTensorDict
 from tensordict.base import is_tensor_collection
 from tensordict.nn.params import TensorDictParams
 from tensordict.persistent import _has_h5 as _has_h5py
-from tensordict.utils import _check_recursive_properties, set_lazy_legacy
+from tensordict.utils import _check_recursive_properties
 
 
 class LockContention:
@@ -73,16 +73,6 @@ class LockContention:
                 self._resume.set()
                 first_result = worker.result(timeout=10)
             return first_result, second_result
-
-
-def legacy_lazy_mode():
-    """Return ``set_lazy_legacy(True)``, without the warning that it is deprecated.
-
-    The legacy lazy mode stays tested until it is removed.
-    """
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", "The legacy lazy mode", DeprecationWarning)
-        return set_lazy_legacy(True)
 
 
 def streaming_dataset(**kwargs):
@@ -390,56 +380,6 @@ class TestTensorDictsBase:
 
     TYPES_DEVICES += [["memmap_td", torch.device("cpu")]]
     TYPES_DEVICES_NOLAZY += [["memmap_td", torch.device("cpu")]]
-
-    @classmethod
-    @legacy_lazy_mode()
-    def permute_td(cls, device):
-        return TensorDict(
-            source={
-                "a": torch.randn(3, 1, 4, 2, 5),
-                "b": torch.randn(3, 1, 4, 2, 10),
-                "c": torch.randint(10, (3, 1, 4, 2, 3)),
-            },
-            batch_size=[3, 1, 4, 2],
-            device=device,
-        ).permute(2, 0, 3, 1)
-
-    for device in get_available_devices():
-        TYPES_DEVICES += [["permute_td", device]]
-
-    @classmethod
-    @legacy_lazy_mode()
-    def unsqueezed_td(cls, device):
-        td = TensorDict(
-            source={
-                "a": torch.randn(4, 3, 2, 5),
-                "b": torch.randn(4, 3, 2, 10),
-                "c": torch.randint(10, (4, 3, 2, 3)),
-            },
-            batch_size=[4, 3, 2],
-            device=device,
-        )
-        return td.unsqueeze(-1)
-
-    for device in get_available_devices():
-        TYPES_DEVICES += [["unsqueezed_td", device]]
-
-    @classmethod
-    @legacy_lazy_mode()
-    def squeezed_td(cls, device):
-        td = TensorDict(
-            source={
-                "a": torch.randn(4, 3, 1, 2, 1, 5),
-                "b": torch.randn(4, 3, 1, 2, 1, 10),
-                "c": torch.randint(10, (4, 3, 1, 2, 1, 3)),
-            },
-            batch_size=[4, 3, 1, 2, 1],
-            device=device,
-        )
-        return td.squeeze(2)
-
-    for device in get_available_devices():
-        TYPES_DEVICES += [["squeezed_td", device]]
 
     @classmethod
     def td_reset_bs(cls, device):
