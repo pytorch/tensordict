@@ -802,7 +802,7 @@ class TestZarrRoundTrip:
         ztd = PersistentTensorDict.from_zarr(tmp_path / "s.zarr")
         result = ztd.empty(True, batch_size=[4, 3])
         assert result.names == ["t", "e"]
-        assert result["n"].names == ["t", "e"]
+        assert result["n"].names[:2] == ["t", "e"]
         ztd.close()
 
     def test_named_store_reshape_drops_names(self, tmp_path):

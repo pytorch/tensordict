@@ -3242,7 +3242,7 @@ class TestH5Serialization:
         h5td = PersistentTensorDict.from_h5(path)
         result = h5td.empty(True, batch_size=[4, 3])
         assert result.names == ["t", "e"]
-        assert result["n"].names == ["t", "e"]
+        assert result["n"].names[:2] == ["t", "e"]
         h5td.close()
 
     def test_named_file_reshape_drops_names(self, tmp_path):

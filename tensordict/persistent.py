@@ -3105,18 +3105,23 @@ class PersistentTensorDict(
     # Override: a TensorDict skeleton, built without reading the tensors: only
     # the sub-tensordicts and the non-tensor entries are read.
     def _empty(self, recurse, batch_size, device, names):
+        keep = names is None and self._td_dim_names is not None
+        if keep and batch_size is not None:
+            # names=None keeps the names only for as many dims: a shape op or a
+            # reduction passes it with a new number of dims to drop them
+            try:
+                keep = len(batch_size) == len(self._batch_size)
+            except TypeError:
+                # an int batch size
+                keep = len(self._batch_size) == 1
         out = TensorDict(
             {},
             device=self.device if device is NO_DEFAULT else device,
             batch_size=self.batch_size if batch_size is None else batch_size,
-            names=names,
+            names=self.names if keep else names,
         )
-        # names=None keeps the names only for as many dims: a shape op or a
-        # reduction passes it with a new number of dims to drop them
-        if names is None and self._has_names() and out.batch_dims == self.batch_dims:
-            out.names = self.names
         if recurse:
-            if names is None and batch_size is not None and out._has_names():
+            if keep and batch_size is not None:
                 # each group gets the new batch size: give it the names of out,
                 # as the names setter of a TensorDict does
                 names = out.names
@@ -3142,7 +3147,7 @@ class PersistentTensorDict(
     # Override: names=None reaches _empty as "keep the names", which are those
     # of other dims after a reshape. The result has no names, as for a TensorDict.
     def _reshape(self, shape, names, leaf_fn=None):
-        if names is None:
+        if names is None and self._td_dim_names is not None:
             names = [None] * len(shape)
         return super()._reshape(shape, names, leaf_fn)
 
