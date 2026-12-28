@@ -9673,6 +9673,20 @@ class TestLazyStackedTensorDict:
         torch.testing.assert_close(result["a"], expected["a"])
 
     @pytest.mark.parametrize("stack_dim", [0, 1])
+    @pytest.mark.parametrize("in_dim", [0, 1, -1])
+    def test_vmap_memmap_stack_dim(self, tmp_path, stack_dim, in_dim):
+        # a memory-mapped stack maps over the same dim as a dense copy
+        dense = TensorDict(a=torch.arange(6.0).view(2, 3), batch_size=[2, 3])
+        lazy = lazy_stack(list(dense.unbind(stack_dim)), stack_dim)
+        memmap = lazy.memmap(tmp_path)
+
+        def fn(td):
+            return td["a"] * 1
+
+        expected = torch.vmap(fn, (in_dim,))(dense)
+        torch.testing.assert_close(torch.vmap(fn, (in_dim,))(memmap), expected)
+
+    @pytest.mark.parametrize("stack_dim", [0, 1])
     def test_softmax_stack_dim_ragged(self, stack_dim):
         # Along the stack dim, members whose entries have different shapes
         # have no dense copy: each leaf of each member is normalised along its
@@ -10205,6 +10219,20 @@ class TestLazyStackedTensorDict:
         )
         with pytest.raises(IndexError, match="Dimension out of range"):
             td.repeat_interleave(2, 1)
+
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    def test_repeat_stack_dim_copies_rows(self, stack_dim):
+        # repeat copies the data along the stack dim too: a write into one row
+        # of the result changes no other row, as in a TensorDict
+        td = TensorDict(a=torch.arange(6.0).view(2, 3), batch_size=[2, 3])
+        lazy = lazy_stack(list(td.unbind(stack_dim)), stack_dim)
+        repeats = (2, 1) if stack_dim == 0 else (1, 2)
+        out = lazy.repeat(*repeats)
+        expected = td.repeat(*repeats)
+        assert type(out) is LazyStackedTensorDict
+        out.tensordicts[0]["a"].add_(10)
+        expected[(slice(None),) * stack_dim + (0,)]["a"].add_(10)
+        assert (out.to_tensordict() == expected).all()
 
     def test_densify_paths(self):
         # an exclusive key is stacked with empty entries for the members that
@@ -12422,6 +12450,23 @@ class TestLazyStackedTensorDict:
                     **kwargs,
                 )
             assert lazy.batch_size == (2, 3) and (lazy["a"] == before).all()
+
+    @pytest.mark.parametrize("n", [1, 3])
+    @pytest.mark.parametrize("clone", [False, True])
+    def test_lazy_update_batch_size_keeps_source_members(self, n, clone):
+        # update(..., update_batch_size=True) from a lazy stack of another
+        # length leaves the members of the source out of self, and clone=True
+        # copies their leaves, as a TensorDict does
+        source = lazy_stack(self._members(n, 10.0))
+        lazy = lazy_stack(self._members(2))
+        lazy.update(source, update_batch_size=True, clone=clone)
+        assert lazy.batch_size == source.batch_size == (n, 3)
+        assert (lazy["a"] == source["a"]).all()
+        member, src = lazy.tensordicts[-1], source.tensordicts[-1]
+        assert member is not src
+        assert (member["a"].data_ptr() == src["a"].data_ptr()) is not clone
+        lazy["b"] = torch.zeros(n, 3)
+        assert list(source.keys()) == ["a"]
 
     @pytest.mark.parametrize("members", ["lazy0", "lazy1", "dense"])
     def test_lazy_update_batch_size_members_grow(self, members):

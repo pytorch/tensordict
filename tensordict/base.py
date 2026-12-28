@@ -8922,7 +8922,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             ks = self.keys(True, True, is_leaf=is_leaf)
             self.exclude(*ks, inplace=True)
             self.batch_size = input_dict_or_td.batch_size
-            self.update(input_dict_or_td, update_batch_size=True)
+            self.update(input_dict_or_td, update_batch_size=True, clone=clone)
             return self
         selection = None
         # whether keys_to_update has a deeper key, under which an entry that

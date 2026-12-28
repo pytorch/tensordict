@@ -4063,7 +4063,7 @@ class LazyStackedTensorDict(TensorDictBase):
     def _add_batch_dim(self, *, in_dim, vmap_level):
         if self.is_memmap():
             td = LazyStackedTensorDict.lazy_stack(
-                [td.cpu().as_tensor() for td in self.tensordicts], 0
+                [td.cpu().as_tensor() for td in self.tensordicts], self.stack_dim
             )
         else:
             td = self
@@ -5942,7 +5942,7 @@ class LazyStackedTensorDict(TensorDictBase):
                 if len(sources) < n:
                     hook_out, hook_in = self._hook_out, self._hook_in
                     self.__init__(
-                        *sources,
+                        *[td.clone() if clone else td.copy() for td in sources],
                         stack_dim=self.stack_dim,
                         stack_dim_name=self._td_dim_name,
                     )
@@ -5969,7 +5969,7 @@ class LazyStackedTensorDict(TensorDictBase):
             if update_batch_size:
                 self._reset_member_batch_size()
             if len(sources) > n and update_batch_size:
-                self.extend([td.copy() for td in sources[n:]])
+                self.extend([td.clone() if clone else td.copy() for td in sources[n:]])
             # without update_batch_size, the extra members of a longer source
             # are left out
             return self
@@ -7259,7 +7259,13 @@ class LazyStackedTensorDict(TensorDictBase):
         repeats = list(repeats)
         r_dim = repeats.pop(self.stack_dim)
         tds = [td.repeat(*repeats) for td in self.tensordicts]
-        tds = [td for _ in range(r_dim) for td in tds]
+        # each further repetition is a copy of its own, as torch copies
+        tds = (
+            tds
+            + [td.repeat(*repeats) for _ in range(r_dim - 1) for td in self.tensordicts]
+            if r_dim > 0
+            else []
+        )
         result = type(self)(
             *tds,
             stack_dim=self.stack_dim,
