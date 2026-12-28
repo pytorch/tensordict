@@ -46,25 +46,20 @@ target, only if a leaf comes from another device. Under
 `True` copies without synchronizing: synchronize before you
 read the results. `False` makes blocking copies. Defaults to
 `None`. It can also follow the device, dtype or tensor
-positionally, as in `to("cpu", torch.float64, False)`. A
-positional `True` is ignored for now, with a
-`FutureWarning`: the copies synchronize as for `None`.
-Starting with TensorDict 0.17, the default will change to
-honoring it as the keyword `True` is.
+positionally, as in `to("cpu", torch.float64, False)`.
+Since TensorDict 0.17, a positional `True` is honored as
+the keyword `True` is.
 - **memory_format** ([*memory_format*](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.memory_format)*,**optional*) - the memory format of
 the 4D and 5D tensors of the result, as in
 [`torch.nn.Module.to()`](https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html#torch.nn.Module.to). Defaults to `None`, which keeps
 the memory format.
-- **batch_size** ([*Size*](https://docs.pytorch.org/docs/stable/size.html#torch.Size)*,**optional*) - the batch size of the result.
-When the device or dtype changes, every nested tensordict gets
-exactly this batch size and the names are erased. Starting with
-TensorDict 0.17, the default will change to setting the batch
-size as `to(batch_size=...)` does without a device: nested
-tensordicts with more batch dimensions keep their batch size,
-nested lazy stacks stay lazy stacks (or raise, as there, if
-they need more batch dimensions) and the names are kept. A
-`FutureWarning` is emitted when the result will change.
-Defaults to `None`, which keeps the batch size.
+- **batch_size** ([*Size*](https://docs.pytorch.org/docs/stable/size.html#torch.Size)*,**optional*) - the batch size of the result,
+set as `to(batch_size=...)` sets it: nested tensordicts with
+more batch dimensions keep their batch size, nested lazy
+stacks stay lazy stacks (or raise, if they need more batch
+dimensions) and the names are kept. Since TensorDict 0.17,
+this holds when the device or dtype changes too. Defaults to
+`None`, which keeps the batch size.
 - **other** ([*TensorDictBase*](tensordict.TensorDictBase.html#tensordict.TensorDictBase)*,**optional*) - a tensordict whose device, and
 dtype if all its leaves share one, are those of the result.
 Defaults to `None`.

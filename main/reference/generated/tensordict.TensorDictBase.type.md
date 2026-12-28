@@ -6,10 +6,8 @@ Returns a tensordict whose tensor leaves are cast to `dst_type`.
 
 Each leaf is cast with [`torch.Tensor.type()`](https://docs.pytorch.org/docs/stable/generated/torch.Tensor.type.html#torch.Tensor.type).
 
-Unlike [`int()`](tensordict.TensorDictBase.int.html#tensordict.TensorDictBase.int), [`float()`](tensordict.TensorDictBase.float.html#tensordict.TensorDictBase.float) and `to(dtype)`, it returns an
-unlocked tensordict for a locked one, with a `FutureWarning`.
-Starting with TensorDict 0.17, the default will change to a locked
-result, as these casts return.
+A locked tensordict gives a locked result, as with [`int()`](tensordict.TensorDictBase.int.html#tensordict.TensorDictBase.int),
+[`float()`](tensordict.TensorDictBase.float.html#tensordict.TensorDictBase.float) and `to(dtype)`, since TensorDict 0.17.
 
 Parameters:
 
