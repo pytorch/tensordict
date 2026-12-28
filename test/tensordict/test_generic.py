@@ -21062,6 +21062,62 @@ print("done")
         with pytest.raises(RuntimeError, match="keys_to_update"):
             td0.update(td1, update_batch_size=True, keys_to_update=[("a",)])
 
+        # Shrinking a lazy stack with update_batch_size=True must reject inplace=True
+        # and keys_to_update before mutating or unlocking the destination (#4309).
+        def _mk_lazy(n, **keys):
+            return lazy_stack(
+                [TensorDict({k: torch.zeros(2) for k in keys}) for _ in range(n)]
+            )
+
+        for lock in (False, True):
+            dst = _mk_lazy(3, a=1)
+            if lock:
+                dst.lock_()
+            orig_members = list(dst.tensordicts)
+            src = _mk_lazy(2, a=1, b=1)
+            with pytest.raises(RuntimeError, match="inplace"):
+                dst.update(src, update_batch_size=True, inplace=True)
+            assert dst.batch_size == (3,)
+            assert dst.is_locked is lock
+            assert set(dst.keys()) == {"a"}
+            assert list(dst.tensordicts) == orig_members
+
+            # Dense shorter TensorDict source delegates to to_lazystack().
+            with pytest.raises(RuntimeError, match="inplace"):
+                dst.update(src.to_tensordict(), update_batch_size=True, inplace=True)
+            assert dst.batch_size == (3,)
+            assert dst.is_locked is lock
+            assert set(dst.keys()) == {"a"}
+
+        dst_locked = _mk_lazy(3, a=1).lock_()
+        with pytest.raises(RuntimeError, match="lock"):
+            dst_locked.update(_mk_lazy(2, a=1, b=1), update_batch_size=True)
+        assert dst_locked.batch_size == (3,)
+        assert dst_locked.is_locked is True
+        assert set(dst_locked.keys()) == {"a"}
+
+        dst_keys = _mk_lazy(3, a=1)
+        src_keys = _mk_lazy(2, a=1, b=1)
+        orig_keys_members = list(dst_keys.tensordicts)
+        with pytest.raises(RuntimeError, match="keys_to_update"):
+            dst_keys.update(src_keys, update_batch_size=True, keys_to_update=["a"])
+        assert dst_keys.batch_size == (3,)
+        assert set(dst_keys.keys()) == {"a"}
+        assert list(dst_keys.tensordicts) == orig_keys_members
+
+        with pytest.raises(RuntimeError, match="keys_to_update"):
+            dst_keys.update(
+                src_keys.to_tensordict(), update_batch_size=True, keys_to_update=["a"]
+            )
+        assert dst_keys.batch_size == (3,)
+        assert set(dst_keys.keys()) == {"a"}
+
+        # Unlocked shrink without inplace or keys_to_update continues to work.
+        dst_ok = _mk_lazy(3, a=1)
+        dst_ok.update(_mk_lazy(2, a=1, b=1), update_batch_size=True)
+        assert dst_ok.batch_size == (2,)
+        assert set(dst_ok.keys()) == {"a", "b"}
+
     def test_update_batch_size_names(self):
         # #4236: the fix for h5 and zarr files leaves this as it was: a new
         # batch size drops the old names, and takes those of a named
