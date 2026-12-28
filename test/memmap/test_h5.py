@@ -7383,13 +7383,51 @@ def test_sequence_inplace_writes_into_file(tmp_path, selected, inplace):
     # #4244: with inplace=True or None, the outputs still go into the file
     td = TensorDict(x=torch.arange(2.0), batch_size=[2])
     file = td.to_h5(tmp_path / "file.h5")
-    m1 = TensorDictModule(lambda x: x + 1, ["x"], ["y"])
-    m2 = TensorDictModule(lambda y: y * 2, ["y"], ["w"])
-    seq = TensorDictSequential(
-        m1, m2, inplace=inplace, selected_out_keys=["w"] if selected else None
-    )
-    assert seq(file) is file
-    assert (file["w"] == (td["x"] + 1) * 2).all()
+    try:
+        m1 = TensorDictModule(lambda x: x + 1, ["x"], ["y"])
+        m2 = TensorDictModule(lambda y: y * 2, ["y"], ["w"])
+        seq = TensorDictSequential(
+            m1, m2, inplace=inplace, selected_out_keys=["w"] if selected else None
+        )
+        assert seq(file) is file
+        assert (file["w"] == (td["x"] + 1) * 2).all()
+        if selected and inplace is None:
+            assert set(file.keys(True)) == {"x", "w"}
+    finally:
+        file.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize(
+    "kind", [False, "empty", "selected_out_keys", "tensordict_out"]
+)
+def test_sequence_copy_with_nested_file_does_not_write_into_file(tmp_path, kind):
+    # #4244: an in-memory TensorDict holding an h5 file must not let the
+    # sequence write into that file when isolating outputs
+    file = TensorDict(x=torch.arange(2.0), batch_size=[2]).to_h5(tmp_path / "sub.h5")
+    empty_file = TensorDict(batch_size=[2]).to_h5(tmp_path / "empty.h5")
+    try:
+        td = TensorDict(sub=file, empty=empty_file, batch_size=[2])
+        m1 = TensorDictModule(lambda x: x + 1, [("sub", "x")], [("sub", "y")])
+        m2 = TensorDictModule(lambda y: y * 2, [("sub", "y")], [("empty", "w")])
+        if kind == "selected_out_keys":
+            seq = TensorDictSequential(m1, m2, selected_out_keys=[("empty", "w")])
+            kwargs = {}
+        elif kind == "tensordict_out":
+            seq = TensorDictSequential(m1, m2)
+            kwargs = {"tensordict_out": TensorDict()}
+        else:
+            seq = TensorDictSequential(m1, m2, inplace=kind)
+            kwargs = {}
+        out = seq(td, **kwargs)
+        assert (out["empty", "w"] == (file["x"] + 1) * 2).all()
+        assert set(file.keys(True)) == {"x"}
+        assert set(empty_file.keys(True)) == (
+            {"w"} if kind == "selected_out_keys" else set()
+        )
+    finally:
+        file.close()
+        empty_file.close()
 
 
 if __name__ == "__main__":

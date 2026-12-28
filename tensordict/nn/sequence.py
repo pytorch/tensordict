@@ -551,20 +551,16 @@ class TensorDictSequential(TensorDictModule):
     def _copy_of_input(self, tensordict: TensorDictBase) -> TensorDictBase:
         """``tensordict.copy()``, into which the modules write their outputs without writing into a file or store of ``tensordict``.
 
-        The copy of a file or a store, or of a lazy stack of them, shares their
-        storage, so every group and the paths of the ``out_keys`` get new
-        containers there, as in :meth:`~.replace` (#4244).
+        The copy of a file or a store, or of a lazy stack or container holding
+        one, shares its storage, so every group and the paths of the
+        ``out_keys`` get new containers there, as in :meth:`~.replace` (#4244).
         """
-        if tensordict._copy_shares_storage or (
-            type(tensordict) is LazyStackedTensorDict
-            and any(td._copy_shares_storage for td in tensordict.tensordicts)
-        ):
-            # A nested sequence may write keys that are not in out_keys: every
-            # group, empty ones too, gets a new container ({} reaches a group).
-            keys = [*self._complete_out_keys, *tensordict.keys(True)]
-            copy = _copy_for_update(tensordict, dict.fromkeys(keys, {}))
-            if copy is not None:
-                return copy
+        # A nested sequence may write keys that are not in out_keys: every
+        # group, empty ones too, gets a new container ({} reaches a group).
+        keys = [*self._complete_out_keys, *tensordict.keys(True, False)]
+        copy = _copy_for_update(tensordict, dict.fromkeys(keys, {}))
+        if copy is not None:
+            return copy
         return tensordict.copy()
 
     def _module_iter(self):
@@ -616,11 +612,16 @@ class TensorDictSequential(TensorDictModule):
             or self.inplace == "empty"
         ):
             # With inplace=False or "empty", the modules must not write into the input.
-            # With inplace=True, or None without tensordict_out, the outputs go
-            # into the input, and the copy of a file shares it, as before.
+            # With selected_out_keys and inplace=None, unselected outputs must not be
+            # written into the input either. With inplace=True, or None without
+            # tensordict_out or selected_out_keys, the outputs go into the input.
             if (
                 self.inplace is True
-                or (self.inplace is None and tensordict_out is None)
+                or (
+                    self.inplace is None
+                    and tensordict_out is None
+                    and not self._select_before_return
+                )
                 or is_compiling()
             ):
                 tensordict_exec = tensordict.copy()

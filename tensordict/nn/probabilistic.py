@@ -2303,11 +2303,16 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
             or self.inplace == "empty"
         ):
             # With inplace=False or "empty", the modules must not write into the input.
-            # With inplace=True, or None without tensordict_out, the outputs go
-            # into the input, and the copy of a file shares it, as before.
+            # With selected_out_keys and inplace=None, unselected outputs must not be
+            # written into the input either. With inplace=True, or None without
+            # tensordict_out or selected_out_keys, the outputs go into the input.
             if (
                 self.inplace is True
-                or (self.inplace is None and tensordict_out is None)
+                or (
+                    self.inplace is None
+                    and tensordict_out is None
+                    and not self._select_before_return
+                )
                 or is_compiling()
             ):
                 tensordict_exec = tensordict.copy()
