@@ -1723,13 +1723,7 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
             )
         else:
             self.__dict__["_det_part"] = TensorDictSequential(*modules[:-1])
-        # get_dist runs a last sequence that has modules before its distribution
-        last = modules_list[-1]
-        self.__dict__["_last_runs_modules"] = (
-            isinstance(last, ProbabilisticTensorDictSequential)
-            and not last.return_composite
-            and (len(last.module) > 1 or last._last_runs_modules)
-        )
+        self.__dict__["_last_runs_modules"] = self._runs_last_modules(modules_list)
 
         kwargs = {
             "partial_tolerant": partial_tolerant,
@@ -1763,13 +1757,7 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
     def _refresh_keys(self) -> None:
         super()._refresh_keys()
         modules = list(self._module_iter())
-        # get_dist runs a last sequence that has modules before its distribution
-        last = modules[-1]
-        self.__dict__["_last_runs_modules"] = (
-            isinstance(last, ProbabilisticTensorDictSequential)
-            and not last.return_composite
-            and (len(last.module) > 1 or last._last_runs_modules)
-        )
+        self.__dict__["_last_runs_modules"] = self._runs_last_modules(modules)
         if not any(
             isinstance(
                 m, (ProbabilisticTensorDictModule, ProbabilisticTensorDictSequential)
@@ -1817,6 +1805,28 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
     _dist_sample = ProbabilisticTensorDictModule._dist_sample
     _draw_dist_sample = ProbabilisticTensorDictModule._draw_dist_sample
     _last_runs_modules = False
+
+    def _runs_last_modules(self, modules: list[torch.nn.Module]) -> bool:
+        # Whether get_dist runs the modules of the last module, a sequence with
+        # modules before its distribution. Not when an earlier module holds it
+        # (they ran already), nor when a method that get_dist relies on is
+        # overridden, which main calls or skips.
+        last = modules[-1]
+        if not (
+            isinstance(last, ProbabilisticTensorDictSequential)
+            and not last.return_composite
+            and (len(last.module) > 1 or last._last_runs_modules)
+        ):
+            return False
+        cls = ProbabilisticTensorDictSequential
+        own = ("get_dist_params", "build_dist_from_params", "_last_module")
+        nested = ("get_dist", "get_dist_params", "build_dist_from_params")
+        if any(getattr(type(self), n) is not getattr(cls, n) for n in own) or any(
+            getattr(type(last), n) is not getattr(cls, n) for n in nested
+        ):
+            return False
+        earlier = {id(m) for module in modules[:-1] for m in module.modules()}
+        return not any(id(m) in earlier for m in last.modules())
 
     def get_dist_params(
         self,
