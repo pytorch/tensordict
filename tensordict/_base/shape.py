@@ -55,7 +55,6 @@ from tensordict.utils import (
     _zip_strict,
     is_compiling,
     is_non_tensor,
-    lazy_legacy,
     unravel_key_list,
 )
 from torch import Tensor
@@ -624,44 +623,19 @@ class _ShapeOps:
             >>> assert td.get("y").shape == (3, 4)
 
         """
-        _lazy_legacy = lazy_legacy()
-
-        if _lazy_legacy:
-            return self._legacy_unsqueeze(*args, **kwargs)
-        else:
-            dim = _unsqueeze_dim(*args, **kwargs)
-            batch_dims = self.batch_dims
-            newdim = batch_dims + dim + 1 if dim < 0 else dim
-            if newdim > batch_dims or newdim < 0:
-                raise RuntimeError(
-                    f"unsqueezing is allowed for dims comprised between "
-                    f"`-td.batch_dims - 1` and `td.batch_dims` only. Got "
-                    f"dim={dim} with a batch size of {self.batch_size}."
-                )
-            result = self._unsqueeze(newdim)
-            if result._is_memmap or result._is_shared:
-                result.lock_()
-            return result
-
-    def _legacy_unsqueeze(self, dim: int) -> Self:
-        if dim < 0:
-            dim = self.batch_dims + dim + 1
-
-        if (dim > self.batch_dims) or (dim < 0):
+        dim = _unsqueeze_dim(*args, **kwargs)
+        batch_dims = self.batch_dims
+        newdim = batch_dims + dim + 1 if dim < 0 else dim
+        if newdim > batch_dims or newdim < 0:
             raise RuntimeError(
                 f"unsqueezing is allowed for dims comprised between "
-                f"`-td.batch_dims` and `td.batch_dims` only. Got "
+                f"`-td.batch_dims - 1` and `td.batch_dims` only. Got "
                 f"dim={dim} with a batch size of {self.batch_size}."
             )
-        from tensordict._lazy import _UnsqueezedTensorDict
-
-        return _UnsqueezedTensorDict(
-            source=self,
-            custom_op="unsqueeze",
-            inv_op="squeeze",
-            custom_op_kwargs={"dim": dim},
-            inv_op_kwargs={"dim": dim},
-        )
+        result = self._unsqueeze(newdim)
+        if result._is_memmap or result._is_shared:
+            result.lock_()
+        return result
 
     @overload
     def squeeze(self, dim: int | None = None) -> Self: ...
@@ -709,60 +683,16 @@ class _ShapeOps:
             >>> assert td.get("y").shape == (3, 1, 4)
 
         """
-        _lazy_legacy = lazy_legacy()
-
-        if _lazy_legacy:
-            return self._legacy_squeeze(*args, **kwargs)
+        dim = _squeeze_dim(*args, **kwargs)
+        if dim is not None:
+            dim = _maybe_correct_neg_dim(dim, self.batch_size)
+        if dim is not None and self.batch_size[dim] != 1:
+            result = self
         else:
-            dim = _squeeze_dim(*args, **kwargs)
-            if dim is not None:
-                dim = _maybe_correct_neg_dim(dim, self.batch_size)
-            if dim is not None and self.batch_size[dim] != 1:
-                result = self
-            else:
-                result = self._squeeze(dim)
-            if result._is_memmap or result._is_shared:
-                result.lock_()
-            return result
-
-    def _legacy_squeeze(self, dim: int | None = None) -> Self:
-        from tensordict._lazy import _SqueezedTensorDict
-
-        if dim is None:
-            size = self.size()
-            if len(self.size()) == 1 or size.count(1) == 0:
-                return self
-            first_singleton_dim = size.index(1)
-
-            squeezed_dict = _SqueezedTensorDict(
-                source=self,
-                custom_op="squeeze",
-                inv_op="unsqueeze",
-                custom_op_kwargs={"dim": first_singleton_dim},
-                inv_op_kwargs={"dim": first_singleton_dim},
-            )
-            return squeezed_dict.squeeze(dim=None)
-
-        if dim < 0:
-            dim = self.batch_dims + dim
-
-        if self.batch_dims and (dim >= self.batch_dims or dim < 0):
-            raise RuntimeError(
-                f"squeezing is allowed for dims comprised between 0 and "
-                f"td.batch_dims only. Got dim={dim} and batch_size"
-                f"={self.batch_size}."
-            )
-
-        if dim >= self.batch_dims or self.batch_size[dim] != 1:
-            return self
-
-        return _SqueezedTensorDict(
-            source=self,
-            custom_op="squeeze",
-            inv_op="unsqueeze",
-            custom_op_kwargs={"dim": dim},
-            inv_op_kwargs={"dim": dim},
-        )
+            result = self._squeeze(dim)
+        if result._is_memmap or result._is_shared:
+            result.lock_()
+        return result
 
     @overload
     def reshape(self, *shape: int): ...
@@ -792,12 +722,11 @@ class _ShapeOps:
             inplace (bool, optional): if ``True``, the tensordict keeps its
                 identity and keys, its leaves are replaced one by one, and the
                 call returns ``self``. A leaf keeps its storage when the
-                reshape can return a view of it. A lazy stack, an indexed
+                reshape can return a view of it. A lazy stack or an indexed
                 view (such as a slice of a
-                :class:`~tensordict.PersistentTensorDict`) or a legacy lazy
-                view (``set_lazy_legacy(True)``), or a tensordict that holds
-                one, raises a ``NotImplementedError`` unless the batch size
-                stays: call :meth:`to_tensordict` first. See
+                :class:`~tensordict.PersistentTensorDict`), or a tensordict
+                that holds one, raises a ``NotImplementedError`` unless the
+                batch size stays: call :meth:`to_tensordict` first. See
                 :ref:`inplace-conventions`. Defaults to ``False``.
 
         Returns:
@@ -925,11 +854,11 @@ class _ShapeOps:
             inplace (bool, optional): if ``True``, the tensordict keeps its
                 identity and keys, its leaves are replaced one by one, and the
                 call returns ``self``. It needs a ``dim`` and at least one
-                batch dimension. A lazy stack, an indexed view (such as a
-                slice of a :class:`~tensordict.PersistentTensorDict`) or a
-                legacy lazy view (``set_lazy_legacy(True)``), or a tensordict
-                that holds one, raises a ``NotImplementedError``: call
-                :meth:`to_tensordict` first. See :ref:`inplace-conventions`.
+                batch dimension. A lazy stack or an indexed view (such as a
+                slice of a :class:`~tensordict.PersistentTensorDict`), or a
+                tensordict that holds one, raises a ``NotImplementedError``:
+                call :meth:`to_tensordict` first. See
+                :ref:`inplace-conventions`.
                 Defaults to ``False``.
 
         Returns:
@@ -2081,44 +2010,15 @@ class _ShapeOps:
         if len(shape) == 1 and isinstance(shape[0], torch.dtype):
             dtype = shape[0]
             return self._view_dtype(dtype=dtype, batch_size=batch_size)
-        _lazy_legacy = lazy_legacy()
-
-        if _lazy_legacy:
-            return self._legacy_view(*shape, size=size)
-        else:
-            shape = torch.Size(
-                _get_shape_from_args(size=size)
-                if size is not None
-                else _get_shape_from_args(*shape)
-            )
-            result = self if shape == self.batch_size else self._view(shape)
-            if result._is_shared or result._is_memmap:
-                result.lock_()
-            return result
-
-    def _legacy_view(
-        self,
-        *shape: int,
-        size: list | tuple | torch.Size | None = None,
-    ) -> Self:
-        if len(shape) == 0 and size is not None:
-            return self.view(*size)
-        elif len(shape) == 1 and isinstance(shape[0], (list, tuple, torch.Size)):
-            return self.view(*shape[0])
-        elif not isinstance(shape, torch.Size):
-            shape = _infer_size_impl(shape, self.batch_size.numel())
-            shape = torch.Size(shape)
-        if shape == self.shape:
-            return self
-        from tensordict._lazy import _ViewedTensorDict
-
-        return _ViewedTensorDict(
-            source=self,
-            custom_op="view",
-            inv_op="view",
-            custom_op_kwargs={"size": shape},
-            inv_op_kwargs={"size": self.batch_size},
+        shape = torch.Size(
+            _get_shape_from_args(size=size)
+            if size is not None
+            else _get_shape_from_args(*shape)
         )
+        result = self if shape == self.batch_size else self._view(shape)
+        if result._is_shared or result._is_memmap:
+            result.lock_()
+        return result
 
     @_as_context_manager()
     def transpose(self, dim0, dim1):
@@ -2145,48 +2045,22 @@ class _ShapeOps:
             >>> print(tensordict.get("b").shape)
             torch.Size([3, 4])
         """
-        _lazy_legacy = lazy_legacy()
-
-        if _lazy_legacy:
-            return self._legacy_transpose(dim0, dim1)
-        else:
-            ndim = self.ndim
-            if dim0 < 0:
-                dim0 = ndim + dim0
-            if dim1 < 0:
-                dim1 = ndim + dim1
-            if dim0 < 0 or dim1 < 0 or dim0 >= ndim or dim1 >= ndim:
-                raise ValueError(
-                    "dim0 and dim1 must be within the range of the number of dimensions."
-                )
-            dim0, dim1 = min(dim0, dim1), max(dim0, dim1)
-            if dim0 == dim1:
-                return self
-            result = self._transpose(dim0, dim1)
-            if result._is_shared or result._is_memmap:
-                result.lock_()
-            return result
-
-    def _legacy_transpose(self, dim0, dim1):
+        ndim = self.ndim
         if dim0 < 0:
-            dim0 = self.ndim + dim0
+            dim0 = ndim + dim0
         if dim1 < 0:
-            dim1 = self.ndim + dim1
-        if any((dim0 < 0, dim1 < 0)):
+            dim1 = ndim + dim1
+        if dim0 < 0 or dim1 < 0 or dim0 >= ndim or dim1 >= ndim:
             raise ValueError(
-                "The provided dimensions are incompatible with the tensordict batch-size."
+                "dim0 and dim1 must be within the range of the number of dimensions."
             )
+        dim0, dim1 = min(dim0, dim1), max(dim0, dim1)
         if dim0 == dim1:
             return self
-        from tensordict._lazy import _TransposedTensorDict
-
-        return _TransposedTensorDict(
-            source=self,
-            custom_op="transpose",
-            inv_op="transpose",
-            custom_op_kwargs={"dim0": dim0, "dim1": dim1},
-            inv_op_kwargs={"dim0": dim0, "dim1": dim1},
-        )
+        result = self._transpose(dim0, dim1)
+        if result._is_shared or result._is_memmap:
+            result.lock_()
+        return result
 
     @_as_context_manager()
     def swapaxes(self, axis0: int, axis1: int):
@@ -2246,57 +2120,13 @@ class _ShapeOps:
             >>> td.permute(dims=[1, 0]).batch_size
             torch.Size([4, 3])
         """
-        _lazy_legacy = lazy_legacy()
-
-        if _lazy_legacy:
-            return self._legacy_permute(*args, **kwargs)
-        else:
-            dims = _get_shape_from_args(*args, kwarg_name="dims", **kwargs)
-            ndim = self.batch_dims
-            dims = [dim if dim >= 0 else ndim + dim for dim in dims]
-            result = self._permute(dims)
-            if result._is_shared or result._is_memmap:
-                result.lock_()
-            return result
-
-    def _legacy_permute(
-        self,
-        *dims_list: int,
-        dims: list[int] | None = None,
-    ) -> Self:
-        if len(dims_list) == 0:
-            dims_list = dims
-        elif len(dims_list) == 1 and not isinstance(dims_list[0], int):
-            dims_list = dims_list[0]
-        if len(dims_list) != len(self.shape):
-            raise RuntimeError(
-                f"number of dims don't match in permute (got {len(dims_list)}, expected {len(self.shape)}"
-            )
-
-        if not len(dims_list) and not self.batch_dims:
-            return self
-        if list(dims_list) == list(range(self.batch_dims)):
-            return self
-        min_dim, max_dim = -self.batch_dims, self.batch_dims - 1
-        seen = [False for dim in range(max_dim + 1)]
-        for idx in dims_list:
-            if idx < min_dim or idx > max_dim:
-                raise IndexError(
-                    f"dimension out of range (expected to be in range of [{min_dim}, {max_dim}], but got {idx})"
-                )
-            if seen[idx]:
-                raise RuntimeError("repeated dim in permute")
-            seen[idx] = True
-
-        from tensordict._lazy import _PermutedTensorDict
-
-        return _PermutedTensorDict(
-            source=self,
-            custom_op="permute",
-            inv_op="permute",
-            custom_op_kwargs={"dims": list(map(int, dims_list))},
-            inv_op_kwargs={"dims": list(map(int, dims_list))},
-        )
+        dims = _get_shape_from_args(*args, kwarg_name="dims", **kwargs)
+        ndim = self.batch_dims
+        dims = [dim if dim >= 0 else ndim + dim for dim in dims]
+        result = self._permute(dims)
+        if result._is_shared or result._is_memmap:
+            result.lock_()
+        return result
 
     @_as_context_manager()
     def movedim(

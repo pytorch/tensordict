@@ -1484,21 +1484,7 @@ def _positional_non_blocking(args):
     # first is not non_blocking: torch.Tensor.to does not read it as one
     for arg in args[1:]:
         if type(arg) is bool:
-            if not arg:
-                return False
-            if not is_compiling():
-                warnings.warn(
-                    "to() ignores a positional non_blocking=True: it copies as "
-                    "for the default non_blocking=None, which synchronizes "
-                    "after a copy to a device other than CUDA. Starting with "
-                    "TensorDict 0.17, the default will change to honoring it "
-                    "as the keyword non_blocking=True is, without that "
-                    "synchronization. Pass non_blocking=True by keyword to get "
-                    "the new behaviour now, or drop it to keep the current one.",
-                    FutureWarning,
-                    stacklevel=_user_stacklevel(),
-                )
-            return None
+            return arg
     return None
 
 

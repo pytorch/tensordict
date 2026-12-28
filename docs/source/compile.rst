@@ -181,6 +181,12 @@ On PyTorch 2.12, building a frozen ``tensor_only`` tensorclass whose custom
 ``__init__`` calls ``object.__setattr__`` raises ``InternalTorchDynamoError``
 inside a compiled function: build it outside.
 
+``load_state_dict`` inside a compiled function may not load the values of a
+:class:`~tensordict.NonTensorStack`, as in TensorDict 0.16. Depending on the
+tensordict, the destination keeps its values where it has the entry. Where it
+lacks the entry, the entry stays out or holds an empty tensordict. Call
+``load_state_dict`` outside the compiled function.
+
 torch.func
 ----------
 

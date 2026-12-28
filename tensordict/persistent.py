@@ -3511,20 +3511,6 @@ class PersistentTensorDict(
                 f"Cannot use non_blocking_pin=True {type(self).__name__}.to(). Call "
                 f"`to_tensordict()` before executing this code."
             )
-        if convert_to_format is not None and dtype is None:
-            warnings.warn(
-                f"{type(self).__name__}.to(memory_format=...) without a dtype "
-                "ignores the memory format. Starting with TensorDict 0.17, the "
-                "default will change to returning a TensorDict copy in that "
-                "memory format, as to(dtype, memory_format=...) does, which "
-                "raises where torch.Tensor.to raises. Call "
-                "to_tensordict().to(memory_format=...) to get the new "
-                "behaviour now.",
-                FutureWarning,
-                # skip to() and the _as_context_manager wrapper
-                stacklevel=4,
-            )
-            convert_to_format = None
         if (
             device is not None
             and dtype is None

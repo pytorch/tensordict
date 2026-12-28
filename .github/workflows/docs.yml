@@ -102,7 +102,6 @@ jobs:
           fi
 
           # Install docs requirements
-          export TD_GET_DEFAULTS_TO_NONE='1'
           python -m pip install -r docs/requirements.txt --quiet --root-user-action=ignore
 
           # Test tensordict installation
