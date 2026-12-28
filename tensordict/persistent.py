@@ -3116,6 +3116,10 @@ class PersistentTensorDict(
         if names is None and self._has_names() and out.batch_dims == self.batch_dims:
             out.names = self.names
         if recurse:
+            if names is None and batch_size is not None and out._has_names():
+                # each group gets the new batch size: give it the names of out,
+                # as the names setter of a TensorDict does
+                names = out.names
             for key in self.keys():
                 if self.entry_class(key) is torch.Tensor:
                     continue
@@ -3134,6 +3138,13 @@ class PersistentTensorDict(
                         non_blocking=False,
                     )
         return out
+
+    # Override: names=None reaches _empty as "keep the names", which are those
+    # of other dims after a reshape. The result has no names, as for a TensorDict.
+    def _reshape(self, shape, names, leaf_fn=None):
+        if names is None:
+            names = [None] * len(shape)
+        return super()._reshape(shape, names, leaf_fn)
 
     # Override: walk the cached sub-tensordicts, without reading the file.
     def _lock_sub_tensordicts(self):
