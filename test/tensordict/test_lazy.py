@@ -12962,6 +12962,27 @@ class TestLazyStackedTensorDict:
             with pytest.raises(TypeError):
                 lazy.where(cond, other)
 
+    def test_where_tensorclass_pad_condition_size_one(self):
+        # #2056: a tensorclass over a lazy stack, with a condition of size 1
+        # along the stack dim, keeps the extra keys of other, as a dense one does
+        @tensorclass
+        class TC:
+            a: torch.Tensor
+
+        lazy = lazy_stack(
+            [TensorDict(a=torch.zeros(2, 3) + i, batch_size=[2, 3]) for i in range(2)]
+        )
+        other = TensorDict(
+            a=-torch.ones(2, 2, 3, dtype=torch.float64),
+            z=torch.full((2, 2, 3), 7.0),
+            batch_size=[2, 2, 3],
+        )
+        cond = torch.ones(1, 1, 1, dtype=torch.bool)
+        cond[..., 0] = False
+        for td in (lazy.to_tensordict(), lazy):
+            with pytest.raises(ValueError, match="must correspond to the class"):
+                TC._from_tensordict(td).where(cond, other, pad=0)
+
     def test_lazy_mask_nested_stack(self):
         # Boolean-masking a lazy stack whose constituents are themselves lazy
         # stacks: the per-constituent scalar masks must behave like new-axis

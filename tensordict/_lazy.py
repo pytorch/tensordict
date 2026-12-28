@@ -1115,6 +1115,21 @@ def _where_pad_missing(result: TensorDictBase, other: TensorDictBase, pad) -> No
                 _where_pad_missing(dest, value, pad)
 
 
+def _where_condition(td: LazyStackedTensorDict, condition):
+    """The condition that ``td.where`` splits along the stack dim.
+
+    It broadcasts as in a dense tensordict: a condition of fewer dims is
+    expanded on the right, and one of size 1 along the stack dim is expanded
+    to the batch shape. All dims, not only the stack dim: a piece of one
+    element would select a member whole, keeping its dtype.
+    """
+    if condition.ndim < td.ndim:
+        condition = expand_right(condition, td.batch_size)
+    if condition.shape[td.stack_dim] == 1 < len(td.tensordicts):
+        condition = condition.expand(*td.batch_size, *condition.shape[td.ndim :])
+    return condition
+
+
 def _where_selects_whole(td: LazyStackedTensorDict, condition: Tensor) -> bool:
     """Whether ``td.where`` with a tensordict ``other`` selects a member whole.
 
@@ -1122,8 +1137,7 @@ def _where_selects_whole(td: LazyStackedTensorDict, condition: Tensor) -> bool:
     member whose condition has one element: there it pads the member with the
     entries of ``other`` that it lacks.
     """
-    if condition.ndim < td.ndim:
-        condition = expand_right(condition, td.batch_size)
+    condition = _where_condition(td, condition)
     for member, cond in zip(td.tensordicts, condition.unbind(td.stack_dim)):
         if cond.numel() <= 1 or (
             isinstance(member, LazyStackedTensorDict)
@@ -6591,16 +6605,9 @@ class LazyStackedTensorDict(TensorDictBase):
     # Override: where runs on each member, so that members with different
     # shapes work, and the result is a lazy stack.
     def _where(self, condition, other, *, out, pad, update_batch_size):
-        if condition.ndim < self.ndim:
-            condition = expand_right(condition, self.batch_size)
+        condition = _where_condition(self, condition)
         stack_dim = self.stack_dim
         size = len(self.tensordicts)
-        if condition.shape[stack_dim] == 1 < size:
-            # a dense tensordict broadcasts a condition of size 1 along the stack
-            # dim: expand it to the batch shape, so that each member gets its part
-            condition = condition.expand(
-                *self.batch_size, *condition.shape[self.ndim :]
-            )
         # with a tensordict condition, each member gets all of a tensor `other`,
         # whose where raises the TypeError of the dense where
         tensor_condition = not _is_tensor_collection(type(condition))
