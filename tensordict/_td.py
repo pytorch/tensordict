@@ -54,7 +54,6 @@ from tensordict.base import (
     _has_input,
     _has_packed,
     _holds_its_tensors,
-    _in_dense_is_empty,
     _InplaceWriteError,
     _is_accepted_class,
     _is_leaf_nontensor,
@@ -63,7 +62,6 @@ from tensordict.base import (
     _is_tensor_collection,
     _key_through_leaf_error,
     _load_metadata,
-    _members_hold_leaf,
     _MetaDataTypeError,
     _narrow_update_keys,
     _NESTED_TENSORS_AS_LISTS,
@@ -82,8 +80,6 @@ from tensordict.base import (
     _UNSET,
     _unwrap,
     _update_selected_entry,
-    _warn_empty_names,
-    _warn_lazy_is_empty,
     _wrap_extra_state,
     _write_back_members,
     _Written,
@@ -203,17 +199,6 @@ def _mps_available() -> bool:
     if _MPS_AVAILABLE is None:
         _MPS_AVAILABLE = torch.backends.mps.is_available()
     return _MPS_AVAILABLE
-
-
-def _nested_members_hold_leaf(td: TensorDict) -> bool:
-    """Whether a nested collection of ``td``, which lists no leaf, holds one in the members of a lazy stack (#2807)."""
-    for item in td._tensordict.values():
-        if type(item) is TensorDict:
-            if _nested_members_hold_leaf(item):
-                return True
-        elif _members_hold_leaf([item]):
-            return True
-    return False
 
 
 def _nested_copies(
@@ -1071,15 +1056,6 @@ class TensorDict(TensorDictBase):
                     return False
             else:
                 return False
-        # A nested lazy stack does not warn: this call warns once, as its own
-        # result is True (#2807).
-        if (
-            self._tensordict
-            and not is_compiling()
-            and _nested_members_hold_leaf(self)
-            and not _in_dense_is_empty()
-        ):
-            _warn_lazy_is_empty()
         return True
 
     # Functorch compatibility
@@ -1522,8 +1498,8 @@ class TensorDict(TensorDictBase):
         if batch_size is None and names is not None:
             names = list(names)
             if None not in names:
-                # a 0-dim tensordict drops names without None entries: drop
-                # them here, without the warning for a list of the wrong length
+                # a 0-dim tensordict rejects names: names without None entries
+                # are dropped
                 names = None
         # regular __init__ breaks because a tensor may have the same batch-size as the tensordict
         try:
@@ -2148,7 +2124,15 @@ class TensorDict(TensorDictBase):
                         f"Failed to update '{key}' in tensordict {self}"
                     )
                 else:
-                    dest_val = dest.maybe_to_stack()
+                    try:
+                        to_stack = dest.maybe_to_stack
+                    except AttributeError:
+                        # A tensordict, tensorclass or lazy-stack entry
+                        # cannot hold a non-tensor value at an index
+                        raise _InplaceWriteError(
+                            f"Failed to update '{key}' in tensordict {self}"
+                        ) from None
+                    dest_val = to_stack()
                 if (
                     idx is Ellipsis
                     and dest_val is dest
@@ -3205,12 +3189,12 @@ class TensorDict(TensorDictBase):
                 len(names)
                 != len(self._batch_size if batch_size is None else batch_size)
                 or len(set(names)) != len(names)
+                and list(names).count(None) != len(names)
             ):
-                # names that the names setter may reject or drop: the result
-                # keeps them as given
-                _warn_empty_names(
-                    names, self._batch_size if batch_size is None else batch_size, names
-                )
+                # the names setter rejects these names
+                result = self.empty(batch_size=batch_size, device=device, names=None)
+                result.names = names
+                return result
             return self._new_unsafe(
                 device=self._device if device is NO_DEFAULT else device,
                 batch_size=(
