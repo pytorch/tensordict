@@ -82,12 +82,12 @@ constructor raises a `RuntimeError`.
 - **device** ([*device*](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.device)*,**optional*) - the device of an empty stack. If
 tensordicts are given, the stack takes the device of the first
 one and ignores this argument. Defaults to `None`.
-- **names** ([*list*](https://docs.python.org/3/builtins/stdtypes.html#list)*of*[*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*,**optional*) - the dimension names of an empty stack.
-If tensordicts are given, the names come from them, and this
-argument is ignored with a `FutureWarning`. To name the dimensions
-of such a stack, pass `stack_dim_name`, or set `names` on the
-stack. Starting with TensorDict 0.17, the default will change to
-applying these names to the stack.
+- **names** ([*list*](https://docs.python.org/3/builtins/stdtypes.html#list)*of*[*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*,**optional*) - the names of the dimensions of the
+stack, stack dimension included, as the `names` setter takes them
+(since TensorDict 0.17). The names of the other dimensions are set
+on the given tensordicts themselves. If no tensordict is given,
+these are the names of `batch_size`, without the stack dimension.
+Defaults to `None`, which keeps the names of the tensordicts.
 - **stack_dim_name** ([*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*,**optional*) - the name of the stack dimension.
 Defaults to `None`.
 - **strict_shape** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, the batch sizes of the
@@ -205,15 +205,9 @@ Defaults to `None`.
 - **stack_dim** ([*int*](https://docs.python.org/3/builtins/functions.html#int)*,**optional*) - the stack dimension. Defaults to `0`.
 - **names** ([*list*](https://docs.python.org/3/builtins/stdtypes.html#list)*of*[*str*](https://docs.python.org/3/builtins/stdtypes.html#str)*,**optional*) - the names of the dimensions of the
 result, stack dimension included. Exclusive with
-`stack_dim_name`. Without a `batch_size`, only
-`names[stack_dim]` is used today and the members get no
-names. Starting with TensorDict 0.17, the default will change
-to giving the others to the members once their batch size is
-known (a [`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning) is emitted when this changes
-the result). Passing other entries whose number differs from
-the member batch dimensions is deprecated and will be removed
-in TensorDict 0.17 (a [`DeprecationWarning`](https://docs.python.org/3/builtins/exceptions.html#DeprecationWarning) is emitted);
-use `stack_dim_name` instead.
+`stack_dim_name`, which names only the stack dimension. A
+list with another number of names raises a `ValueError`
+(since TensorDict 0.17 also without a `batch_size`).
 
 Returns:
 

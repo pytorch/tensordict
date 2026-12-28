@@ -14,17 +14,16 @@ Parameters:
 dimensions.
 - **other** ([*TensorDictBase*](tensordict.TensorDictBase.html#tensordict.TensorDictBase)*,*[*Tensor*](https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor)*or**Number*) - the values to take
 where `condition` is `False`. A tensordict is paired with
-the tensordict key by key. On a
-[`LazyStackedTensorDict`](tensordict.LazyStackedTensorDict.html#tensordict.LazyStackedTensorDict), a tensor `other`
-that starts with the batch shape up to the stack dimension is
-split along that dimension, one piece per member, so it must
-have the stack size there: expand it to the batch shape first.
-The pieces line up with the leaves as in
-[`TensorDict`](tensordict.TensorDict.html#tensordict.TensorDict) only for the leaves with as
-many dims as `other`; for the others the lazy stack emits a
-[`FutureWarning`](https://docs.python.org/3/builtins/exceptions.html#FutureWarning): starting with TensorDict 0.17, the
-default will change to broadcasting like TensorDict.where,
-which aligns `other` with each leaf from the right.
+the tensordict key by key. A tensor broadcasts from the right
+with each leaf, as in [`torch.where()`](https://docs.pytorch.org/docs/stable/generated/torch.where.html#torch.where); on a
+[`LazyStackedTensorDict`](tensordict.LazyStackedTensorDict.html#tensordict.LazyStackedTensorDict), with each stacked
+leaf (since TensorDict 0.17). A tensor that does not start
+with the batch shape up to the stack dim goes whole to each
+member, as in 0.16. A lazy stack that holds a `Packed` entry
+splits along the stack dim a tensor that starts with the batch
+shape up to it, as 0.16 did. A lazy stack raises
+a `RuntimeError` where a member cannot hold its row of the
+result, or where that row mixes the data of several members.
 
 Keyword Arguments:
 

@@ -53,6 +53,12 @@ Note
 
 Duplicate keys in the sets are not checked.
 
+Note
+
+A key that only some members of a lazy stack hold goes to
+the part whose key set names it, in the members that hold it
+(since TensorDict 0.17 also with `strict=False`).
+
 Examples
 
 ```

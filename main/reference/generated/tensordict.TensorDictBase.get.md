@@ -31,7 +31,9 @@ the default passed to it, and without one raises a
 Keyword Arguments:
 
 - **as_list** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, a lazy stack returns the
-entries as a list, one item per stacked tensordict.
+entries as a list, one item per stacked tensordict. Since
+TensorDict 0.17, a dense tensordict with batch dimensions
+returns `list(tensor.unbind(0))`.
 Exclusive with `as_padded_tensor` and `as_nested_tensor`.
 Defaults to `False`.
 - **as_padded_tensor** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, a lazy stack pads
@@ -63,7 +65,9 @@ to `False`.
 - **as_nested_tensor** ([*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - if `True`, a lazy stack returns
 the entries as a nested tensor ([`torch.nested`](https://docs.pytorch.org/docs/stable/nested.html#module-torch.nested)). A lazy
 stack of lazy stacks raises a `ValueError`, as a nested
-tensor has a single nested level. Exclusive with `as_list`
+tensor has a single nested level. Since TensorDict 0.17, a
+dense tensordict with batch dimensions returns a nested tensor
+of the rows `tensor.unbind(0)`. Exclusive with `as_list`
 and `as_padded_tensor`. Defaults to `False`.
 - **layout** ([*layout*](https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.layout)*,**optional*) - with `as_nested_tensor=True`,
 the layout of the nested tensor: `torch.jagged` or
@@ -74,13 +78,6 @@ side of every dimension that gets the padding: `"left"` or
 - **padding_value** ([*float*](https://docs.python.org/3/builtins/functions.html#float)*,*[*int*](https://docs.python.org/3/builtins/functions.html#int)*or*[*bool*](https://docs.python.org/3/builtins/functions.html#bool)*,**optional*) - with
 `as_padded_tensor=True`, the value of the padding. Defaults
 to `0.0`.
-
-Note
-
-A dense tensordict ignores the keyword arguments today and
-warns for `as_list=True` and `as_nested_tensor=True`. Starting
-with TensorDict 0.17, the default will change to returning a list
-or a nested tensor, as a lazy stack does.
 
 Changed in version 0.7: A missing key returns `None` instead of raising `KeyError`.
 Use `td[key]` to raise a `KeyError`.

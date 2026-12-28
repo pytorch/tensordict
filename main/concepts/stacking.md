@@ -288,10 +288,9 @@ promote to `int64`, since torch pads with a double.
 - `as_nested_tensor=True` returns a nested tensor ([`torch.nested`](https://docs.pytorch.org/docs/stable/nested.html#module-torch.nested)). The
 default layout is `torch.jagged`. Set another one with `layout`.
 
-A dense tensordict returns the stored tensor for `as_list=True` and
-`as_nested_tensor=True`, and warns. Starting with TensorDict 0.17, the
-default will change to returning `list(tensor.unbind(0))` and a nested
-tensor, as a lazy stack does.
+Since TensorDict 0.17, a dense tensordict with batch dimensions also returns a
+list, `list(tensor.unbind(0))`, for `as_list=True` and a nested tensor of
+these rows for `as_nested_tensor=True`.
 
 For example, with three graphs of 2, 3, and 1 nodes, and 2 features for each
 node:
