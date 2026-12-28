@@ -769,6 +769,64 @@ class TestZarrRoundTrip:
         td_recon = TensorDict.from_zarr(tmp_path / "s.zarr")
         assert td_recon.names == ["x", "y"]
 
+    def test_named_store_new_batch_dims(self, tmp_path):
+        # a store written with names raised in reshape, apply with a batch size
+        # of other dims, and sum over all dims: they give the dense result
+        td = TensorDict(
+            a=torch.arange(12.0).reshape(4, 3), batch_size=[4, 3], names=["t", "e"]
+        )
+        td.to_zarr(tmp_path / "s.zarr")
+        ztd = PersistentTensorDict.from_zarr(tmp_path / "s.zarr")
+        for op in (
+            lambda t: t.reshape(-1),
+            lambda t: t.apply(lambda x: x[:, 0], batch_size=[4]),
+            lambda t: t.apply(lambda x: x.unsqueeze(-1), batch_size=[4, 3, 1]),
+            lambda t: t.sum(0),
+            lambda t: t.sum(),
+        ):
+            result, expected = op(ztd), op(td)
+            assert result.batch_size == expected.batch_size
+            assert result.names == expected.names
+            torch.testing.assert_close(result["a"], expected["a"])
+        ztd.close()
+
+    def test_named_store_empty_recurse_names_nested(self, tmp_path):
+        # empty(True, batch_size=...) gave a named root an unnamed group
+        td = TensorDict(
+            a=torch.zeros(4, 3),
+            n=TensorDict(x=torch.zeros(4, 3, 2), batch_size=[4, 3, 2]),
+            batch_size=[4, 3],
+            names=["t", "e"],
+        )
+        td.to_zarr(tmp_path / "s.zarr")
+        ztd = PersistentTensorDict.from_zarr(tmp_path / "s.zarr")
+        result = ztd.empty(True, batch_size=[4, 3])
+        assert result.names == ["t", "e"]
+        assert result["n"].names[:2] == ["t", "e"]
+        ztd.close()
+
+    def test_named_store_reshape_drops_names(self, tmp_path):
+        # reshape to as many dims kept the stored names, on dims of other data
+        td = TensorDict(
+            a=torch.arange(12.0).reshape(4, 3),
+            n=TensorDict(x=torch.zeros(4, 3, 2), batch_size=[4, 3, 2]),
+            batch_size=[4, 3],
+            names=["t", "e"],
+        )
+        td.to_zarr(tmp_path / "s.zarr")
+        ztd = PersistentTensorDict.from_zarr(tmp_path / "s.zarr")
+        for locked in (False, True):
+            if locked:
+                ztd.lock_()
+            result, expected = ztd.reshape(3, 4), td.reshape(3, 4)
+            assert result.names == expected.names == [None, None]
+            assert result["n"].names == expected["n"].names
+            assert result.is_locked is locked
+            torch.testing.assert_close(result["a"], expected["a"])
+        result, expected = ztd["n"].reshape(2, 3, 4), td["n"].reshape(2, 3, 4)
+        assert result.names == expected.names
+        ztd.close()
+
     def test_explicit_batch_size(self, tmp_path):
         td = TensorDict({"a": torch.randn(3, 4)}, batch_size=[3, 4])
         td.to_zarr(tmp_path / "s.zarr")

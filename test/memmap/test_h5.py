@@ -3207,6 +3207,67 @@ class TestH5Serialization:
         assert h5td["nested"].batch_size == torch.Size([3, 1, 2])
         h5td.close()
 
+    def test_named_file_new_batch_dims(self, tmp_path):
+        # a file written with names raised in reshape, apply with a batch size
+        # of other dims, and sum over all dims: they give the dense result
+        td = TensorDict(
+            a=torch.arange(12.0).reshape(4, 3), batch_size=[4, 3], names=["t", "e"]
+        )
+        path = tmp_path / "file.h5"
+        td.to_h5(path).close()
+        h5td = PersistentTensorDict.from_h5(path)
+        for op in (
+            lambda t: t.reshape(-1),
+            lambda t: t.apply(lambda x: x[:, 0], batch_size=[4]),
+            lambda t: t.apply(lambda x: x.unsqueeze(-1), batch_size=[4, 3, 1]),
+            lambda t: t.sum(0),
+            lambda t: t.sum(),
+        ):
+            result, expected = op(h5td), op(td)
+            assert result.batch_size == expected.batch_size
+            assert result.names == expected.names
+            torch.testing.assert_close(result["a"], expected["a"])
+        h5td.close()
+
+    def test_named_file_empty_recurse_names_nested(self, tmp_path):
+        # empty(True, batch_size=...) gave a named root an unnamed group
+        td = TensorDict(
+            a=torch.zeros(4, 3),
+            n=TensorDict(x=torch.zeros(4, 3, 2), batch_size=[4, 3, 2]),
+            batch_size=[4, 3],
+            names=["t", "e"],
+        )
+        path = tmp_path / "file.h5"
+        td.to_h5(path).close()
+        h5td = PersistentTensorDict.from_h5(path)
+        result = h5td.empty(True, batch_size=[4, 3])
+        assert result.names == ["t", "e"]
+        assert result["n"].names[:2] == ["t", "e"]
+        h5td.close()
+
+    def test_named_file_reshape_drops_names(self, tmp_path):
+        # reshape to as many dims kept the stored names, on dims of other data
+        td = TensorDict(
+            a=torch.arange(12.0).reshape(4, 3),
+            n=TensorDict(x=torch.zeros(4, 3, 2), batch_size=[4, 3, 2]),
+            batch_size=[4, 3],
+            names=["t", "e"],
+        )
+        path = tmp_path / "file.h5"
+        td.to_h5(path).close()
+        h5td = PersistentTensorDict.from_h5(path)
+        for locked in (False, True):
+            if locked:
+                h5td.lock_()
+            result, expected = h5td.reshape(3, 4), td.reshape(3, 4)
+            assert result.names == expected.names == [None, None]
+            assert result["n"].names == expected["n"].names
+            assert result.is_locked is locked
+            torch.testing.assert_close(result["a"], expected["a"])
+        result, expected = h5td["n"].reshape(2, 3, 4), td["n"].reshape(2, 3, 4)
+        assert result.names == expected.names
+        h5td.close()
+
     @pytest.mark.parametrize(
         "root_attr,nested_attr,nested",
         [
