@@ -2586,11 +2586,11 @@ class TestH5Serialization:
         assert set(h5td.keys(True, True)) == {"a", ("nested", "w")}
         h5td.close()
 
-    @pytest.mark.parametrize("key", [("n", ""), "n/", ("", "a")], ids=repr)
+    @pytest.mark.parametrize("key", [("n", ""), ("", "a"), ("n", "/")], ids=repr)
     @pytest.mark.parametrize("nested", [False, True])
     @pytest.mark.parametrize("op", ["del_", "delitem", "pop", "pop_default"])
     def test_del_empty_key_part_deletes_nothing(self, tmp_path, key, nested, op):
-        # #4273: "n/" or ("n", "") deleted "n", and ("", "a") is the path
+        # #4273: ("n", "") or ("n", "/") deleted "n", and ("", "a") is the path
         # "/a", which deleted "a" of the root even in a nested tensordict
         td = TensorDict(
             a=torch.zeros(3),
@@ -2635,10 +2635,15 @@ class TestH5Serialization:
         assert h5td.pop(("n", "zz"), None) is None
         h5td.del_("n/b")
         assert set(h5td.keys(True, True)) == {"a", ("n", "a")}
+        # a string key that holds a path deletes what h5py's path rules name, as on main
+        h5td.del_("n//a")
+        assert set(h5td.keys(True)) == {"a", "n"}
+        h5td.del_("n/")
+        assert set(h5td.keys(True)) == {"a"}
         h5td.close()
         read_only = PersistentTensorDict.from_h5(tmp_path / "file.h5", mode="r")
         with pytest.raises(KeyError, match="no write intent"):
-            read_only.del_("n/")
+            read_only.del_(("a", ""))
         read_only.close()
 
     def test_create_nested_existing(self, tmp_path):

@@ -3066,6 +3066,9 @@ class PersistentTensorDict(
         if (
             _check_path
             and "" in path.split("/")
+            # a part with a name ("n/", "/a") deletes what h5py's path rules
+            # name, as before: only an empty or all-slash part is refused
+            and (not key or any(not part.strip("/") for part in key))
             # h5py raises for a missing entry, and for the root or "."
             and (
                 self.backend == "zarr"
@@ -3077,7 +3080,8 @@ class PersistentTensorDict(
             and not self._storage_is_read_only()
         ):
             # #4273: with an empty part, the path names the group itself ("")
-            # or another entry ("n/" is "n"): raise before the file deletes it
+            # or another entry (("n", "") is "n/"): raise before the file
+            # deletes it
             if not path:
                 raise ValueError(
                     f"Cannot delete the key {key[0] if len(key) == 1 else key!r}: "

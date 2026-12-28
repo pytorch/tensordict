@@ -3381,7 +3381,7 @@ class TestZarrWriteOps:
         assert set(ztd.keys(True, True)) == {"a", ("b", "c")}
 
     @pytest.mark.parametrize(
-        "key", [(), "", ("",), ("n", ""), "n/", "/", ("", "a")], ids=repr
+        "key", [(), "", ("",), ("n", ""), "/", ("", "a"), ("n", "/")], ids=repr
     )
     @pytest.mark.parametrize(
         "level,op",
@@ -3395,7 +3395,7 @@ class TestZarrWriteOps:
     )
     def test_del_empty_key_part_deletes_nothing(self, tmp_path, key, level, op):
         # #4273: the path of an empty key named the group itself, so del_(())
-        # deleted the whole store, and "n/" or ("n", "") deleted "n"
+        # deleted the whole store, and ("n", "") deleted "n"
         if key == () and op.startswith("pop"):
             pytest.skip("pop raises for () before it deletes, as on TensorDict")
         td = TensorDict(
@@ -3449,6 +3449,11 @@ class TestZarrWriteOps:
         assert ztd.pop(("n", "zz"), None) is None
         ztd.del_("n/b")
         assert set(ztd.keys(True, True)) == {"a", ("n", "a")}
+        # a string key that holds a path deletes what h5py's path rules name, as on main
+        ztd.del_("n//a")
+        assert set(ztd.keys(True)) == {"a", "n"}
+        ztd.del_("n/")
+        assert set(ztd.keys(True)) == {"a"}
 
     def test_rename_clash_deep_renames_nothing(self, tmp_path):
         # #2979: a clash two levels down raises before any name is set, as on
