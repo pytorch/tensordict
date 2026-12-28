@@ -2124,7 +2124,15 @@ class TensorDict(TensorDictBase):
                         f"Failed to update '{key}' in tensordict {self}"
                     )
                 else:
-                    dest_val = dest.maybe_to_stack()
+                    try:
+                        to_stack = dest.maybe_to_stack
+                    except AttributeError:
+                        # A tensordict, tensorclass or lazy-stack entry
+                        # cannot hold a non-tensor value at an index
+                        raise _InplaceWriteError(
+                            f"Failed to update '{key}' in tensordict {self}"
+                        ) from None
+                    dest_val = to_stack()
                 if (
                     idx is Ellipsis
                     and dest_val is dest
