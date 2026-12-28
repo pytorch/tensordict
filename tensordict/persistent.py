@@ -2067,7 +2067,9 @@ class PersistentTensorDict(
     ``False``, and in-place changes to the tensor that you read do not reach
     the file. Writes (``ptd["a"] = value``) go to the file, and so do the
     in-place methods of the tensordict, such as ``ptd.add_(1)`` and
-    ``ptd.update_(other)``.
+    ``ptd.update_(other)``. Writes and nested group creation reject empty or
+    slash-only key parts with ``ValueError``, because they cannot name a
+    distinct entry in the file. Renaming such a key raises ``KeyError``.
 
     Use it to read or write existing HDF5 or Zarr data. To keep tensordict
     data on disk for fast reloads, use :meth:`~tensordict.TensorDictBase.memmap`
@@ -2514,10 +2516,10 @@ class PersistentTensorDict(
         if not is_tensor_collection(source):
             source = TensorDict(source, batch_size=batch_size)
         opener = backend_cls(locking=cls.LOCKING)
-        if backend == "h5":
-            # raises before an existing file is emptied (#4090)
-            for key in _nul_keys(source):
-                opener.path(key, new=True)
+        # Reject unrepresentable keys before an existing file is emptied.
+        for key in _invalid_file_keys(source, backend):
+            cls._check_mutation_key(key)
+            opener.path(key, new=True)
         file = opener.open_new_file(filename, metadata)
 
         # let's make a tensordict first
@@ -2632,6 +2634,19 @@ class PersistentTensorDict(
 
     def _process_key(self, key, *, new: bool = False) -> str:
         return self._backend.path(_unravel_key_to_tuple(key), new=new)
+
+    @staticmethod
+    def _check_mutation_key(
+        key: tuple[str, ...], *, error: type[Exception] = ValueError
+    ) -> None:
+        # Empty and all-slash parts are dropped when a backend resolves a
+        # path, so a write could reach a group or entry other than the key.
+        # Named path strings such as "n/a" retain their existing meaning.
+        if not key or any(not part.strip("/") for part in key):
+            raise error(
+                f"Cannot use key {key[0] if len(key) == 1 else key!r}: "
+                "an empty key or key part does not name an entry."
+            )
 
     def _check_batch_size(self, batch_size) -> None:
         if not len(batch_size):
@@ -3059,13 +3074,12 @@ class PersistentTensorDict(
         return renames
 
     # Override: deletes the node in the file.
-    def _del(self, key: tuple[str, ...], *, _check_path: bool = True) -> None:
+    def _del(self, key: tuple[str, ...]) -> None:
         path = self._process_key(key)
         # h5py raises a KeyError for a missing key, zarr does not
         missing = self.backend == "zarr" and not self._backend.contains(self.file, path)
         if (
-            _check_path
-            and "" in path.split("/")
+            "" in path.split("/")
             # a part with a name ("n/", "/a") deletes what h5py's path rules
             # name, as before: only an empty or all-slash part is refused
             and (not key or any(not part.strip("/") for part in key))
@@ -3341,6 +3355,8 @@ class PersistentTensorDict(
     def _rename_key(self, old_key: NestedKey, new_key: NestedKey) -> None:
         old = _unravel_key_to_tuple(old_key)
         new = _unravel_key_to_tuple(new_key)
+        self._check_mutation_key(old, error=KeyError)
+        self._check_mutation_key(new, error=KeyError)
         old_path = self._process_key(old)
         new_path = self._process_key(new, new=True)
         if (
@@ -3419,20 +3435,20 @@ class PersistentTensorDict(
                 nested._fill_((subkey,), value)
 
     def _create_nested_str(self, key):
+        self._check_mutation_key((key,))
         # The existing entry is replaced. On a read-only file, create_group
         # raises the ValueError it raised before entries were replaced (a
         # delete first would raise a KeyError instead).
         path = self._process_key(key, new=True)
         if not self._storage_is_read_only() and self._backend.contains(self.file, path):
-            # #4273: create_nested replaces the entry as on main; only del_
-            # and pop refuse an empty key part
-            self._del((key,), _check_path=False)
+            self._del((key,))
         self._backend.create_group(self.file, path)
         target_td = self._get_str(key, default=NO_DEFAULT)
         return target_td
 
     # Override: an existing group on the path keeps its entries.
     def _create_nested_tuple(self, key):
+        self._check_mutation_key(key)
         # raises before a group of the path is created (#4090)
         self._process_key(key, new=True)
         if self._storage_is_read_only():
@@ -3693,6 +3709,8 @@ class PersistentTensorDict(
         ignore_lock: bool = False,
         non_blocking: bool = False,
     ) -> PersistentTensorDict:
+        key_tuple = _unravel_key_to_tuple(key)
+        self._check_mutation_key(key_tuple)
         _refuse_packed(value, "A PersistentTensorDict")
         if not validated:
             value = self._validate_value(value, check_shape=idx is None, key=key)
@@ -3719,7 +3737,7 @@ class PersistentTensorDict(
             elif self.is_locked and not ignore_lock:
                 raise RuntimeError(_LOCK_ERROR)
         # shortcut set if we're placing a tensordict
-        key = _unravel_key_to_tuple(key)
+        key = key_tuple
         first_key, subkey = key[0], key[1:]
         if is_tensor_collection(value):
             # raises before a group of the path is created (#4090)
@@ -3925,6 +3943,7 @@ class PersistentTensorDict(
 
     def _set_tuple(self, key, value, *, inplace, validated, non_blocking):
         key = _unravel_key_to_tuple(key)
+        self._check_mutation_key(key)
         if len(key) == 1:
             return self._set_str(
                 key[0],
@@ -4174,16 +4193,18 @@ def _set_max_batch_size(source: PersistentTensorDict):
         curr_dim += 1
 
 
-def _nul_keys(td: TensorDictBase) -> list[tuple[str, ...]]:
-    """The nested keys of ``td`` that end in a part with a NUL character. No file or store is read."""
+def _invalid_file_keys(td: TensorDictBase, backend: str) -> list[tuple[str, ...]]:
+    """Returns keys with an unrepresentable part, without reading a file or store."""
     td = _unwrap(td)
     if isinstance(td, TensorDict):
         result = []
         for key, value in td._tensordict.items():
-            if "\0" in key:
+            if not key.strip("/") or (backend == "h5" and "\0" in key):
                 result.append((key,))
             elif is_tensor_collection(value) and not _pass_through(value):
-                result.extend((key, *nested) for nested in _nul_keys(value))
+                result.extend(
+                    (key, *nested) for nested in _invalid_file_keys(value, backend)
+                )
         return result
     from tensordict._lazy import LazyStackedTensorDict
 
@@ -4192,12 +4213,15 @@ def _nul_keys(td: TensorDictBase) -> list[tuple[str, ...]]:
         return [
             key
             for first in td.tensordicts[:1]
-            for key in _nul_keys(first)
-            if all(key in _nul_keys(member) for member in td.tensordicts[1:])
+            for key in _invalid_file_keys(first, backend)
+            if all(
+                key in _invalid_file_keys(member, backend)
+                for member in td.tensordicts[1:]
+            )
         ]
     for name in ("_source", "_param_td"):  # a view, a TensorDictParams
         if hasattr(td, name):
-            return _nul_keys(getattr(td, name))
+            return _invalid_file_keys(getattr(td, name), backend)
     # h5 and zarr in a local folder can't hold such a key; other stores raise
     # at the write
     return []

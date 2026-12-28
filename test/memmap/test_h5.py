@@ -932,18 +932,40 @@ class TestH5Serialization:
         "data,error",
         [
             ({"a": torch.ones(3), "a/": torch.zeros(3)}, TypeError),
-            ({"": torch.zeros(3), "/": torch.ones(3)}, TypeError),
-            ({"/": torch.ones(3), "": torch.zeros(3)}, KeyError),
+            ({"": torch.zeros(3), "/": torch.ones(3)}, ValueError),
+            ({"/": torch.ones(3), "": torch.zeros(3)}, ValueError),
             ({"a/": torch.zeros(3), "a": torch.ones(3)}, ValueError),
             ({"a/b": torch.zeros(3), "a": [{"c": torch.ones(3)}] * 3}, TypeError),
         ],
     )
     def test_slash_key_clash_keeps_h5_error(self, tmp_path, data, error):
-        # #3435: a clash that h5py rejects itself keeps its error
+        # #3435: named path clashes keep their backend errors; empty parts
+        # are rejected before any file is written.
         with pytest.raises(error) as excinfo:
             PersistentTensorDict.from_dict(data, tmp_path / "x.h5", backend="h5")
         assert type(excinfo.value) is error
         assert "replaced" not in str(excinfo.value)
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            {"": torch.zeros(3)},
+            {"n": {"/": {}}},
+            {("n", "", "a"): torch.zeros(3)},
+        ],
+    )
+    def test_empty_key_part_save_preserves_file(self, tmp_path, data):
+        path = tmp_path / "data.h5"
+        td = TensorDict(a=torch.ones(3), batch_size=[3])
+        td.to_h5(path).close()
+        with pytest.raises(ValueError, match="empty key"):
+            PersistentTensorDict.from_dict(
+                TensorDict(data, batch_size=[3]), path, backend="h5"
+            )
+        reopened = PersistentTensorDict.from_h5(path)
+        assert set(reopened.keys(True)) == {"a"}
+        torch.testing.assert_close(reopened.to_tensordict(), td)
+        reopened.close()
 
     def test_h5_nontensor(self, tmpdir):
         file = Path(tmpdir) / "file.h5"
@@ -2645,6 +2667,38 @@ class TestH5Serialization:
         with pytest.raises(KeyError, match="no write intent"):
             read_only.del_(("a", ""))
         read_only.close()
+
+    @pytest.mark.parametrize(
+        "key", ["", "/", ("n", ""), ("n", "/"), ("", "a"), ("new", "", "a")], ids=repr
+    )
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize(
+        "op", ["create_nested", "set", "rename_source", "rename_dest"]
+    )
+    def test_empty_key_part_mutation_preserves_file(self, tmp_path, key, nested, op):
+        td = TensorDict(
+            a=torch.zeros(3),
+            n={"a": torch.ones(3), "n": {"a": torch.full((3,), 2.0)}},
+            batch_size=[3],
+        )
+        path = tmp_path / "file.h5"
+        root = td.to_h5(path)
+        target = root["n"] if nested else root
+        error = KeyError if op.startswith("rename") else ValueError
+        with pytest.raises(error, match="empty key"):
+            if op == "create_nested":
+                target.create_nested(key)
+            elif op == "set":
+                target.set(key, torch.full((3,), 7.0))
+            elif op == "rename_source":
+                target.rename_key_(key, "new")
+            else:
+                target.rename_key_("a", key)
+        root.close()
+        reopened = PersistentTensorDict.from_h5(path)
+        assert set(reopened.keys(True)) == set(td.keys(True))
+        torch.testing.assert_close(reopened.to_tensordict(), td)
+        reopened.close()
 
     def test_create_nested_existing(self, tmp_path):
         # A string key replaces the existing entry. A tuple key keeps the

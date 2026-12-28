@@ -676,16 +676,38 @@ class TestZarrRoundTrip:
         "data,error",
         [
             ({"a": torch.ones(3), "a/": torch.zeros(3)}, TypeError),
-            ({"": torch.zeros(3), "/": torch.ones(3)}, TypeError),
+            ({"": torch.zeros(3), "/": torch.ones(3)}, ValueError),
         ],
     )
     def test_slash_key_clash_keeps_zarr_error(self, tmp_path, data, error):
-        # #3435: a clash that zarr rejects itself keeps its error
+        # #3435: named path clashes keep their backend errors; empty parts
+        # are rejected before any file is written.
         pytest.importorskip("zarr", minversion="3")
         with pytest.raises(error) as excinfo:
             PersistentTensorDict.from_dict(data, tmp_path / "x.zarr", backend="zarr")
         assert type(excinfo.value) is error
         assert "replaced" not in str(excinfo.value)
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            {"": torch.zeros(3)},
+            {"n": {"/": {}}},
+            {("n", "", "a"): torch.zeros(3)},
+        ],
+    )
+    def test_empty_key_part_save_preserves_file(self, tmp_path, data):
+        path = tmp_path / "data.zarr"
+        td = TensorDict(a=torch.ones(3), batch_size=[3])
+        td.to_zarr(path).close()
+        with pytest.raises(ValueError, match="empty key"):
+            PersistentTensorDict.from_dict(
+                TensorDict(data, batch_size=[3]), path, backend="zarr"
+            )
+        reopened = PersistentTensorDict.from_zarr(path)
+        assert set(reopened.keys(True)) == {"a"}
+        torch.testing.assert_close(reopened.to_tensordict(), td)
+        reopened.close()
 
     def test_empty_batch_size(self, tmp_path):
         td = TensorDict({"a": torch.randn(3)}, batch_size=[])
@@ -3287,6 +3309,82 @@ class TestZarrWriteOps:
         assert "nested" in ztd.keys()
         ztd["nested", "x"] = torch.zeros(3, 4)
         assert (ztd["nested", "x"] == 0).all()
+
+    @pytest.mark.parametrize(
+        "key",
+        ["", ("",), "/", "//", ("n", ""), ("n", "/"), ("", "n"), ("new", "", "a")],
+        ids=repr,
+    )
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("op", ["create_nested", "set", "update"])
+    def test_empty_key_part_write_preserves_store(self, tmp_path, key, nested, op):
+        # An empty path component can alias an existing group, including
+        # the store root; even a missing prefix must not be created.
+        td = TensorDict(
+            a=torch.zeros(3),
+            n={"a": torch.ones(3), "n": {"a": torch.full((3,), 2.0)}},
+            batch_size=[3],
+        )
+        path = tmp_path / "s.zarr"
+        root = td.to_zarr(path)
+        target = root["n"] if nested else root
+        with pytest.raises(ValueError, match="empty key"):
+            if op == "create_nested":
+                target.create_nested(key)
+            elif op == "set":
+                target.set(key, torch.full((3,), 7.0))
+            else:
+                target.update({key: torch.full((3,), 7.0)})
+        root.close()
+        reopened = PersistentTensorDict.from_zarr(path)
+        assert set(reopened.keys(True)) == set(td.keys(True))
+        torch.testing.assert_close(reopened.to_tensordict(), td)
+
+    @pytest.mark.parametrize(
+        "key",
+        ["", ("",), (), "/", "//", ("n", ""), ("n", "/"), ("", "a")],
+        ids=repr,
+    )
+    @pytest.mark.parametrize("level", ["root", "nested", "group"])
+    @pytest.mark.parametrize("source", [False, True])
+    def test_rename_empty_key_part_preserves_store(
+        self, tmp_path, monkeypatch, key, level, source
+    ):
+        # Reject both arguments before moving or deleting anything. The
+        # fallback zarr move can recursively copy a group into itself.
+        td = TensorDict(
+            a=torch.zeros(3),
+            n={"a": torch.ones(3), "n": {"a": torch.full((3,), 2.0)}},
+            batch_size=[3],
+        )
+        path = tmp_path / "s.zarr"
+        root = td.to_zarr(path)
+        if level == "nested":
+            target = root["n"]
+        elif level == "group":
+            target = PersistentTensorDict(
+                group=zarr.open_group(path, mode="r+", use_consolidated=False)["n"],
+                backend="zarr",
+                mode="r+",
+            )
+        else:
+            target = root
+
+        def unexpected_mutation(*args, **kwargs):
+            pytest.fail("invalid rename must not mutate the store")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(target._backend, "move", unexpected_mutation)
+            patch.setattr(target._backend, "delete", unexpected_mutation)
+            with pytest.raises(KeyError):
+                if source:
+                    target.rename_key_(key, "new")
+                else:
+                    target.rename_key_("a", key)
+        root.close()
+        reopened = PersistentTensorDict.from_zarr(path)
+        assert set(reopened.keys(True)) == set(td.keys(True))
+        torch.testing.assert_close(reopened.to_tensordict(), td)
 
     def test_create_nested_existing(self, ztd):
         # A tuple key keeps the groups already on the path, and a string key
