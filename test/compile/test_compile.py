@@ -2539,6 +2539,27 @@ class TestTD:
         assert data.get(("a", "b"))[0] == 10
         assert type(data).load_memmap(tmpdir).get(("a", "b"))[0] == 10
 
+    @pytest.mark.parametrize("kind", ["memmap", "mixed", "plain"])
+    def test_as_tensor_memmap(self, kind, mode, tmpdir):
+        # #2979: compiled as_tensor() gives plain tensors over the storage of
+        # the memory-mapped leaves, as eager code does, and keeps the others
+        data = TensorDict(a=torch.arange(3.0), b={"c": torch.ones(3)}, batch_size=[3])
+        if kind == "memmap":
+            data.memmap_(tmpdir)
+        elif kind == "mixed":
+            data["m"] = MemoryMappedTensor.from_tensor(torch.arange(3.0))
+        result = torch.compile(lambda td: td.as_tensor(), fullgraph=True, mode=mode)(
+            data
+        )
+        assert result.is_locked is data.is_locked
+        for key, leaf in data.items(True, True):
+            out = result.get(key)
+            assert type(out) is torch.Tensor
+            assert out.untyped_storage().data_ptr() == leaf.untyped_storage().data_ptr()
+            assert (out == leaf).all()
+            if type(leaf) is torch.Tensor:
+                assert out is leaf
+
     def test_split_across_batch_sizes(self, mode):
         # From the second batch size on, the batch size is dynamic: the split
         # sizes must be computed from a symbolic size under fullgraph=True.
@@ -3115,8 +3136,50 @@ class TestTD:
         assert result["nested"].batch_size == torch.Size(batch_size)
         assert result["nested", "a"].device == torch.device("meta")
 
+    @pytest.mark.parametrize("inner_batch_size", [[2, 3], [2], [], None])
+    def test_to_batch_size_new_device_deep(self, mode, inner_batch_size):
+        # #2374: the setter also sets the batch size of the nested tensordicts
+        # that the graph builds. None: a string entry, stored as NonTensorData
+        def to_meta(td):
+            return td.to("meta", batch_size=[2, 3])
+
+        if inner_batch_size is None:
+            m = "hello"
+        else:
+            m = TensorDict(x=torch.ones(2, 3, 5), batch_size=inner_batch_size)
+        td = TensorDict(n=TensorDict(m=m, batch_size=[2]), batch_size=[2])
+        to_meta_c = torch.compile(to_meta, fullgraph=True, mode=mode)
+        result = to_meta_c(td)
+        assert result["n"].batch_size == (2, 3)
+        assert result.get(("n", "m")).batch_size == (2, 3)
+        if inner_batch_size is None:
+            assert result["n", "m"] == "hello"
+        else:
+            assert result["n", "m", "x"].device == torch.device("meta")
+
+    @pytest.mark.parametrize("fullgraph", [True, False])
+    def test_to_batch_size_new_dtype_root_setattr(self, mode, fullgraph):
+        # #2374: a root TensorDict subclass with its own __setattr__, holding a
+        # nested tensordict with fewer batch dims
+        class Logged(TensorDict):
+            def __setattr__(self, key, value):
+                super().__setattr__(key, value)
+
+        def to_double(td):
+            return td.to(torch.float64, batch_size=[2, 3])
+
+        td = Logged(n=TensorDict(x=torch.zeros(2, 3), batch_size=[2]), batch_size=[2])
+        to_double_c = torch.compile(to_double, fullgraph=fullgraph, mode=mode)
+        result = to_double_c(td)
+        assert type(result) is Logged
+        assert result.batch_size == (2, 3)
+        assert result["n"].batch_size == (2, 3)
+        assert result["n", "x"].dtype == torch.float64
+        assert td["n"].batch_size == (2,)
+
     def test_to_batch_size_new_device_future_warning(self, mode):
-        # eager mode warns on this call; compiled code skips the warning
+        # compiled code sets the batch size as eager code does: the nested
+        # batch size and the names are kept (#2374)
         def to_meta(td):
             return td.to("meta", batch_size=[2, 3])
 
@@ -3126,8 +3189,9 @@ class TestTD:
             batch_size=[2],
             names=["r"],
         )
-        with pytest.warns(FutureWarning, match="Starting with TensorDict 0.17"):
-            expected = to_meta(td)
+        expected = to_meta(td)
+        assert expected["nested"].batch_size == (2, 3, 4)
+        assert expected.names == ["r", None]
         to_meta_c = torch.compile(to_meta, fullgraph=True, mode=mode)
         result = to_meta_c(td)
         assert result.batch_size == expected.batch_size
@@ -3147,6 +3211,12 @@ class TestTD:
             batch_size=[2],
         ).lock_()
         to_double_c = torch.compile(to_double, fullgraph=True, mode=mode)
+        if batch_size == [2, 3]:
+            # the nested lazy stack would need more batch dims, as with the
+            # batch-size setter
+            with pytest.raises(RuntimeError):
+                to_double_c(td)
+            return
         result = to_double_c(td)
         assert result.batch_size == torch.Size(batch_size)
         assert result.is_locked

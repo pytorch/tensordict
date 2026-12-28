@@ -3675,20 +3675,6 @@ _APPLY_NEST_KWARGS = frozenset(
 )
 
 
-def _warn_as_tensor_memmap() -> None:
-    """Warns that ``as_tensor()`` keeps :class:`~tensordict.MemoryMappedTensor` leaves, until 0.17 (#2979)."""
-    if is_compiling():
-        return
-    warnings.warn(
-        "as_tensor() keeps the MemoryMappedTensor leaves of the tensordict as "
-        "they are. Starting with TensorDict 0.17, the default will change to "
-        "returning them as plain torch.Tensor over the same storage, with "
-        "as_subclass(torch.Tensor).",
-        FutureWarning,
-        stacklevel=_user_stacklevel(),
-    )
-
-
 def _may_index_past_batch_dims(index, batch_dims: int) -> bool:
     """``False`` if ``index`` uses no more than ``batch_dims`` dims, ``True`` if it may use more (#3202).
 
@@ -13768,39 +13754,31 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
     def as_tensor(self) -> Self:
         """Returns a tensordict whose leaves are converted with their ``as_tensor()`` method, if they have one.
 
-        The leaves without an ``as_tensor()`` method, :class:`torch.Tensor`
-        and :class:`~tensordict.MemoryMappedTensor` included, are kept as they
-        are. No tensordict leaf type defines ``as_tensor()``, so the result
-        holds the same leaves as the tensordict. A locked tensordict gives a
-        locked result.
-
-        A tensordict with :class:`~tensordict.MemoryMappedTensor` leaves also
-        emits a :class:`FutureWarning`. Starting with TensorDict 0.17, the
-        default will change to returning those leaves as plain
+        :class:`~tensordict.MemoryMappedTensor` leaves become plain
         :class:`torch.Tensor` over the same storage, with
-        ``as_subclass(torch.Tensor)``, without a copy.
+        ``as_subclass(torch.Tensor)``, without a copy (since TensorDict 0.17).
+        The other leaves without an ``as_tensor()`` method,
+        :class:`torch.Tensor` included, are kept as they are: no other
+        tensordict leaf type defines one. A locked tensordict gives a locked
+        result.
         """
-        return self._as_tensor(warn=True)
-
-    def _as_tensor(self, *, warn: bool) -> Self:
-        has_memmap = False
 
         def as_tensor(tensor):
-            nonlocal has_memmap
             if type(tensor) is torch.Tensor:
                 # torch.Tensor has no as_tensor() method.
                 return tensor
             if isinstance(tensor, MemoryMappedTensor):
-                has_memmap = True
+                if is_compiling():
+                    # Dynamo cannot trace as_subclass here: a view is also a
+                    # plain tensor over the same storage
+                    return tensor.view_as(tensor)
+                return tensor.as_subclass(torch.Tensor)
             try:
                 return tensor.as_tensor()
             except AttributeError:
                 return tensor
 
-        result = self._fast_apply(as_tensor, propagate_lock=True)
-        if warn and has_memmap:
-            _warn_as_tensor_memmap()
-        return result
+        return self._fast_apply(as_tensor, propagate_lock=True)
 
     _CONFLICTING_BATCH_SIZES = "Conflicting batch sizes in {}: batch_size and auto_batch_size cannot be both specified."
 

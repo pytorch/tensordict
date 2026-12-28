@@ -369,21 +369,17 @@ class TestTensorDicts(TestTensorDictsBase):
 
     def test_as_tensor(self, td_name, device):
         td = getattr(self, td_name)(device)
-        # MemoryMappedTensor leaves are kept with a FutureWarning, since they
-        # become plain tensors in 0.17 (#2979); other tensordicts stay silent.
+        # MemoryMappedTensor leaves become plain tensors over the same
+        # storage (#2979); nothing warns.
         with warnings.catch_warnings(record=True) as record:
             warnings.simplefilter("always")
             tdt = td.as_tensor()
         record = [w for w in record if issubclass(w.category, FutureWarning)]
+        assert record == []
         if "memmap" in td_name:
-            assert len(record) == 1
-            assert "Starting with TensorDict 0.17" in str(record[0].message)
-            assert record[0].filename == __file__
-            assert type(tdt["a"]) is MemoryMappedTensor
+            assert type(tdt["a"]) is torch.Tensor
             assert tdt["a"].data_ptr() == td["a"].data_ptr()
             assert (tdt == td).all()
-        else:
-            assert record == []
 
     def test_assert(self, td_name, device):
         torch.manual_seed(1)
@@ -616,24 +612,10 @@ class TestTensorDicts(TestTensorDictsBase):
                     torch.device("cpu:1"), torch.int, batch_size=torch.Size([])
                 )
         else:
-            # These have batched nested entries, which keep their batch size
-            # in 0.17 instead of getting batch_size=[]
-            with (
-                pytest.warns(FutureWarning, match="TensorDict 0.17")
-                if td_name
-                in (
-                    "nested_td",
-                    "nested_tensorclass",
-                    "td_h5",
-                    "td_with_non_tensor",
-                    "td_with_non_tensor_and_metadata",
-                    "nested_typed_td",
-                )
-                else contextlib.nullcontext()
-            ):
-                td_dtype_device = td.to(
-                    torch.device("cpu:1"), torch.int, batch_size=torch.Size([])
-                )
+            # Batched nested entries keep their batch size (#2374)
+            td_dtype_device = td.to(
+                torch.device("cpu:1"), torch.int, batch_size=torch.Size([])
+            )
             assert all(t.dtype == torch.int for t in td_dtype_device.values(True, True))
             assert td_dtype_device.device == torch.device("cpu:1")
             assert td_dtype_device.batch_size == torch.Size([])
@@ -715,12 +697,8 @@ class TestTensorDicts(TestTensorDictsBase):
             value.dtype is torch.int
             for value in tdint.values(True, True, is_leaf=is_leaf)
         )
-        with (
-            pytest.warns(FutureWarning, match="type\\(\\) returns an unlocked")
-            if td.is_locked
-            else contextlib.nullcontext()
-        ):
-            tdint = td.type(torch.int)
+        tdint = td.type(torch.int)
+        assert tdint.is_locked is td.is_locked
         assert all(
             value.dtype is torch.int
             for value in tdint.values(True, True, is_leaf=is_leaf)
@@ -728,8 +706,7 @@ class TestTensorDicts(TestTensorDictsBase):
 
     @pytest.mark.parametrize("cast_filter", [None, lambda key, value: True])
     def test_type_locked(self, td_name, device, cast_filter):
-        # type() of a locked tensordict is unlocked, unlike int(): a
-        # FutureWarning says it stays locked from 0.17 (#2959)
+        # type() of a locked tensordict is locked, as int() is (#2959)
         td = getattr(self, td_name)(device)
         if td.is_locked:
             td.unlock_()
@@ -743,9 +720,8 @@ class TestTensorDicts(TestTensorDictsBase):
             if "Cannot lock" not in str(err):
                 raise
             pytest.skip(str(err))
-        with pytest.warns(FutureWarning, match="type\\(\\) returns an unlocked"):
-            tdint = td.type(torch.int, cast_filter=cast_filter)
-        assert not tdint.is_locked
+        tdint = td.type(torch.int, cast_filter=cast_filter)
+        assert tdint.is_locked
         assert td.int().is_locked
         is_leaf = lambda cls: issubclass(cls, torch.Tensor)
         assert all(

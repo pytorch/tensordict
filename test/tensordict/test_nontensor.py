@@ -6360,12 +6360,13 @@ class TestUnbatchedTensor:
             n=TensorDict(v=UnbatchedTensor(torch.ones(7)), batch_size=[3, 2]),
             batch_size=[3, 2],
         )
-        with pytest.warns(FutureWarning, match="batch_size"):
-            out = td.to(torch.float64, batch_size=[3])
+        out = td.to(torch.float64, batch_size=[3])
         for key in ("u", ("n", "v")):
             assert isinstance(out.get(key), UnbatchedTensor)
             assert out.get(key).dtype == torch.float64
-            assert out.get(key).batch_size == (3,)
+        assert out.get("u").batch_size == (3,)
+        # Since 0.17, "n" keeps its batch size, which its leaf takes
+        assert out.get(("n", "v")).batch_size == out.get("n").batch_size
         out = td.to(torch.float64, batch_size=[3, 2])
         assert out.get("u").dtype == torch.float64
 
@@ -6373,6 +6374,144 @@ class TestUnbatchedTensor:
         out = td.reshape(6)
         assert out["u"].shape == (5,)
         assert out.get("u").batch_size == (6,)
+
+    def test_unbatched_to_batch_size_nested(self):
+        # #2374: to(dtype, batch_size=...) gives each UnbatchedTensor leaf the
+        # batch size of the tensordict that holds it, and keeps the nested
+        # batch sizes and lazy stacks
+        td = TensorDict(
+            a=torch.ones(3, 2),
+            u=UnbatchedTensor(torch.ones(5)),
+            n=TensorDict(v=UnbatchedTensor(torch.ones(7)), batch_size=[3, 2]),
+            s=LazyStackedTensorDict(
+                *[TensorDict(w=torch.ones(2), batch_size=[2]) for _ in range(3)]
+            ),
+            batch_size=[3, 2],
+        )
+        out = td.to(torch.float64, batch_size=[3])
+        assert out.batch_size == (3,)
+        for key in ("u", ("n", "v")):
+            assert isinstance(out.get(key), UnbatchedTensor)
+            assert out.get(key).dtype == torch.float64
+        assert out.get("u").batch_size == (3,)
+        assert out.get("n").batch_size == (3, 2)
+        assert out.get(("n", "v")).batch_size == (3, 2)
+        assert isinstance(out.get("s"), LazyStackedTensorDict)
+        assert out.get("s").batch_size == (3, 2)
+        assert out.get(("s", "w")).dtype == torch.float64
+        # the input is left as it is
+        assert td.get("u").batch_size == (3, 2)
+        assert td.get(("n", "v")).batch_size == (3, 2)
+        out = td.lock_().to("cpu", batch_size=[3])
+        assert out.get("u").batch_size == (3,)
+        assert out.get(("n", "v")).batch_size == (3, 2)
+
+    @pytest.mark.parametrize("fullgraph", [True, False])
+    def test_unbatched_to_batch_size_nested_compile(self, fullgraph):
+        # #2374: the constructor gives s the root's batch size [2] and leaves
+        # its UnbatchedTensor at (). to(dtype, batch_size=<current>) keeps the
+        # batch size of s and gives it to the leaf, compiled or not
+        def fn(td):
+            return td.to(torch.float64, batch_size=[2])
+
+        for f in (fn, torch.compile(fn, backend="eager", fullgraph=fullgraph)):
+            td = TensorDict(
+                u=UnbatchedTensor(torch.ones(5)),
+                s=TensorDict(v=UnbatchedTensor(torch.ones(7)), batch_size=[]),
+                batch_size=[2],
+            )
+            out = f(td)
+            assert out.get("u").batch_size == (2,)
+            assert out.get("s").batch_size == (2,)
+            assert isinstance(out.get(("s", "v")), UnbatchedTensor)
+            assert out.get(("s", "v")).dtype == torch.float64
+            assert out.get(("s", "v")).batch_size == (2,)
+
+    @pytest.mark.parametrize("to_arg", [torch.float64, "cpu"])
+    def test_unbatched_to_batch_size_nested_shadow(self, to_arg):
+        # #2374: to(..., batch_size=<current>) reads the batch size of a nested
+        # shadow tensorclass from its tensordict, not from its batch_size field
+        @tensorclass(shadow=True)
+        class WithIntField:
+            batch_size: int
+            a: torch.Tensor
+
+        @tensorclass(shadow=True)
+        class WithTensorField:
+            batch_size: torch.Tensor
+            u: torch.Tensor
+
+        def nested(cls, field, **fields):
+            fields["batch_size"] = torch.zeros(3)
+            tc = cls._from_tensordict(TensorDict(fields, batch_size=[3]))
+            with warnings.catch_warnings():
+                # storing tc writes [3] into its field: set the field after
+                warnings.simplefilter("ignore", UserWarning)
+                td = TensorDict(t=tc, batch_size=[3])
+            td.get("t").batch_size = field
+            return td
+
+        out = nested(WithIntField, 7, a=torch.zeros(3)).to(to_arg, batch_size=[3])
+        assert out.get("t")._tensordict.batch_size == (3,)
+        assert out.get("t").batch_size == 7
+
+        td = nested(WithTensorField, torch.ones(3), u=UnbatchedTensor(torch.ones(4)))
+        out = td.to(to_arg, batch_size=[3])
+        assert out.get("t")._tensordict.batch_size == (3,)
+        assert (out.get("t").batch_size == 1).all()
+        u = out.get("t")._tensordict.get("u")
+        assert isinstance(u, UnbatchedTensor)
+        assert u.batch_size == (3,)
+
+    @pytest.mark.parametrize("to_arg", [torch.float64, "cpu"])
+    def test_to_batch_size_extend_nested_shadow(self, to_arg):
+        # #2374: to(..., batch_size=...) with more dims neither reads nor
+        # writes the batch_size field of a nested shadow tensorclass
+        @tensorclass(shadow=True)
+        class WithIntField:
+            batch_size: int
+            a: torch.Tensor
+
+        @tensorclass(shadow=True)
+        class WithAnyField:
+            batch_size: Any
+            u: torch.Tensor
+
+        def nested(cls, field, **fields):
+            fields["batch_size"] = torch.zeros(3, 2)
+            tc = cls._from_tensordict(TensorDict(fields, batch_size=[3, 2]))
+            with warnings.catch_warnings():
+                # storing tc writes [3, 2] into its field: set the field after
+                warnings.simplefilter("ignore", UserWarning)
+                td = TensorDict(t=tc, batch_size=[3])
+            td.get("t").batch_size = field
+            return td
+
+        td = nested(WithIntField, 7, a=torch.zeros(3, 2))
+        out = td.to(to_arg, batch_size=[3, 2])
+        assert out.batch_size == (3, 2)
+        assert out.get("t")._tensordict.batch_size == (3, 2)
+        assert out.get("t").batch_size == 7
+
+        td = nested(WithAnyField, torch.Size([5]), u=UnbatchedTensor(torch.ones(4)))
+        out = td.to(to_arg, batch_size=[3, 2])
+        assert out.batch_size == (3, 2)
+        assert out.get("t")._tensordict.batch_size == (3, 2)
+        assert out.get("t").batch_size == torch.Size([5])
+
+        # a nested shadow tensorclass with fewer batch dims gets the new size
+        # on its inner tensordict, and its field stays
+        tc = WithIntField._from_tensordict(
+            TensorDict({"a": torch.zeros(3, 2), "batch_size": torch.zeros(3)}, [3])
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            td = TensorDict(t=tc, b=torch.zeros(3, 2), batch_size=[3])
+        td.get("t").batch_size = 7
+        out = td.to(to_arg, batch_size=[3, 2])
+        assert out.batch_size == (3, 2)
+        assert out.get("t")._tensordict.batch_size == (3, 2)
+        assert out.get("t").batch_size == 7
 
     def test_unbatched_apply_batch_size(self):
         # https://github.com/pytorch/tensordict/issues/2499
