@@ -202,6 +202,8 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
     _reads_return_copies = True
     # and each sub-tensordict is a new TensorDict
     _nested_reads_return_copies = True
+    # update_ and copy_ leave the non-tensor entries of a store as they were (#3750)
+    _writes_back_non_tensors = False
     # update({key: self}) writes a copy of the data on the server
     _update_stores_copy_of_self = True
     _leaves_built_on_read = True
@@ -745,6 +747,8 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
     _reads_return_copies = True
     # and each sub-tensordict is a new TensorDict
     _nested_reads_return_copies = True
+    # update_ and copy_ leave the non-tensor entries of a store as they were (#3750)
+    _writes_back_non_tensors = False
     # update({key: self}) writes a copy of the data on the server
     _update_stores_copy_of_self = True
     _leaves_built_on_read = True

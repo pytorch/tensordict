@@ -368,6 +368,8 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
     _masked_select_on_dense_copy = True
     # each read fetches the entry from the server into a new tensor
     _reads_return_copies = True
+    # update_ and copy_ leave the non-tensor entries of a store as they were (#3750)
+    _writes_back_non_tensors = False
     # update({key: self}) writes a copy of the data on the server
     _update_stores_copy_of_self = True
     _leaves_built_on_read = True
