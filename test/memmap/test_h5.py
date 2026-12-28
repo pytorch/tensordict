@@ -2586,6 +2586,61 @@ class TestH5Serialization:
         assert set(h5td.keys(True, True)) == {"a", ("nested", "w")}
         h5td.close()
 
+    @pytest.mark.parametrize("key", [("n", ""), "n/", ("", "a")], ids=repr)
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("op", ["del_", "delitem", "pop", "pop_default"])
+    def test_del_empty_key_part_deletes_nothing(self, tmp_path, key, nested, op):
+        # #4273: "n/" or ("n", "") deleted "n", and ("", "a") is the path
+        # "/a", which deleted "a" of the root even in a nested tensordict
+        td = TensorDict(
+            a=torch.zeros(3),
+            n={"a": torch.ones(3), "n": {"a": torch.full((3,), 2.0)}},
+            batch_size=[3],
+        )
+        root = td.to_h5(tmp_path / "file.h5")
+        h5td = root["n"] if nested else root
+        with pytest.raises(KeyError, match="not found in PersistentTensorDict"):
+            if op == "del_":
+                h5td.del_(key)
+            elif op == "delitem":
+                del h5td[key]
+            elif op == "pop":
+                h5td.pop(key)
+            else:
+                h5td.pop(key, None)
+        root.close()
+        reopened = PersistentTensorDict.from_h5(tmp_path / "file.h5")
+        assert (reopened.to_tensordict() == td).all()
+        assert set(reopened.keys(True)) == set(td.keys(True))
+        reopened.close()
+
+    def test_del_empty_key_part_unchanged(self, tmp_path):
+        # #4273: the calls that raised before deleting, or deleted the entry
+        # that the key names, are as before
+        td = TensorDict(
+            a=torch.zeros(3), n={"a": torch.ones(3), "b": torch.ones(3)}, batch_size=[3]
+        )
+        h5td = td.to_h5(tmp_path / "file.h5")
+        for target in (h5td, h5td["n"]):
+            for key in [(), "", ("",)]:
+                with pytest.raises(ValueError, match=re.escape("No name (no name)")):
+                    target.del_(key)
+            for key in ["/", "//", "n/."]:
+                with pytest.raises(KeyError, match="Couldn't delete link"):
+                    target.del_(key)
+        with pytest.raises(KeyError, match="Couldn't delete link"):
+            h5td["n"].del_("n/")
+        assert h5td.pop("", None) is None
+        assert h5td.pop("zz", None) is None
+        assert h5td.pop(("n", "zz"), None) is None
+        h5td.del_("n/b")
+        assert set(h5td.keys(True, True)) == {"a", ("n", "a")}
+        h5td.close()
+        read_only = PersistentTensorDict.from_h5(tmp_path / "file.h5", mode="r")
+        with pytest.raises(KeyError, match="no write intent"):
+            read_only.del_("n/")
+        read_only.close()
+
     def test_create_nested_existing(self, tmp_path):
         # A string key replaces the existing entry. A tuple key keeps the
         # groups already on the path, as in TensorDict (#3008).

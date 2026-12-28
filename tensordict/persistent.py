@@ -3063,6 +3063,29 @@ class PersistentTensorDict(
         path = self._process_key(key)
         # h5py raises a KeyError for a missing key, zarr does not
         missing = self.backend == "zarr" and not self._backend.contains(self.file, path)
+        if (
+            "" in path.split("/")
+            # h5py raises for a missing entry, and for the root or "."
+            and (
+                self.backend == "zarr"
+                or (
+                    path.rstrip("/").rpartition("/")[2] not in ("", ".")
+                    and self._backend.contains(self.file, path)
+                )
+            )
+            and not self._storage_is_read_only()
+        ):
+            # #4273: with an empty part, the path names the group itself ("")
+            # or another entry ("n/" is "n"): raise before the file deletes it
+            if not path:
+                raise ValueError(
+                    f"Cannot delete the key {key[0] if len(key) == 1 else key!r}: "
+                    "an empty key names the group itself."
+                )
+            raise KeyError(
+                f"key {key[0] if len(key) == 1 else key!r} not found in "
+                f"{type(self).__name__}."
+            )
         # zarr raises its read-only error first
         self._backend.delete(self.file, path)
         # a sub-tensordict read before keeps the deleted group: drop it, so that

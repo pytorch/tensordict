@@ -3380,6 +3380,76 @@ class TestZarrWriteOps:
             ztd.del_(key)
         assert set(ztd.keys(True, True)) == {"a", ("b", "c")}
 
+    @pytest.mark.parametrize(
+        "key", [(), "", ("",), ("n", ""), "n/", "/", ("", "a")], ids=repr
+    )
+    @pytest.mark.parametrize(
+        "level,op",
+        [
+            (level, op)
+            for level in ("root", "nested")
+            for op in ("del_", "delitem", "pop", "pop_default")
+        ]
+        # a group opened on its own: pop does not find these keys
+        + [("group", "del_"), ("group", "delitem")],
+    )
+    def test_del_empty_key_part_deletes_nothing(self, tmp_path, key, level, op):
+        # #4273: the path of an empty key named the group itself, so del_(())
+        # deleted the whole store, and "n/" or ("n", "") deleted "n"
+        if key == () and op.startswith("pop"):
+            pytest.skip("pop raises for () before it deletes, as on TensorDict")
+        td = TensorDict(
+            a=torch.zeros(3),
+            n={"a": torch.ones(3), "n": {"a": torch.full((3,), 2.0)}},
+            batch_size=[3],
+        )
+        ztd = td.to_zarr(tmp_path / "s.zarr")
+        if level == "nested":
+            ztd = ztd["n"]
+        elif level == "group":
+            ztd = PersistentTensorDict(
+                group=zarr.open_group(tmp_path / "s.zarr", mode="r+")["n"],
+                backend="zarr",
+                mode="r+",
+            )
+        error = ValueError if key in ((), "", ("",)) else KeyError
+        match = "group itself" if error is ValueError else "not found in Persistent"
+        with pytest.raises(error, match=match):
+            if op == "del_":
+                ztd.del_(key)
+            elif op == "delitem":
+                del ztd[key]
+            elif op == "pop":
+                ztd.pop(key)
+            else:
+                ztd.pop(key, None)
+        reopened = PersistentTensorDict.from_zarr(tmp_path / "s.zarr", mode="r")
+        assert (reopened.to_tensordict() == td).all()
+        assert set(reopened.keys(True)) == set(td.keys(True))
+
+    def test_del_empty_key_part_unchanged(self, tmp_path):
+        # #4273: the calls that raised before deleting, or deleted the entry
+        # that the key names, are as before
+        td = TensorDict(
+            a=torch.zeros(3), n={"a": torch.ones(3), "b": torch.ones(3)}, batch_size=[3]
+        )
+        td.to_zarr(tmp_path / "s.zarr")
+        read_only = PersistentTensorDict.from_zarr(tmp_path / "s.zarr", mode="r")
+        for key in [(), "", "n/", ("n", ""), "/"]:
+            with pytest.raises(ValueError, match="read-only"):
+                read_only.del_(key)
+        ztd = PersistentTensorDict.from_zarr(tmp_path / "s.zarr", mode="r+")
+        with pytest.raises(KeyError, match="Only NestedKeys"):
+            ztd.pop(())
+        with pytest.raises(KeyError, match=re.escape("key ('n', 'n', '') not found")):
+            ztd.del_(("n", "n", ""))
+        with pytest.raises(ValueError, match="invalid"):
+            ztd.del_("n/.")
+        assert ztd.pop("zz", None) is None
+        assert ztd.pop(("n", "zz"), None) is None
+        ztd.del_("n/b")
+        assert set(ztd.keys(True, True)) == {"a", ("n", "a")}
+
     def test_rename_clash_deep_renames_nothing(self, tmp_path):
         # #2979: a clash two levels down raises before any name is set, as on
         # TensorDict
