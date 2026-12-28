@@ -1117,9 +1117,13 @@ class _H5Backend(_PersistentBackend):
         if not self.restores_metadata:
             return None
         try:
+            if not self._has_attr(group, _H5_METADATA_ATTR):
+                # an older or a foreign file: h5py is slow to raise for a
+                # missing attribute
+                return None
             metadata = json.loads(group.attrs[_H5_METADATA_ATTR])
         except Exception:
-            # no attribute (an older or a foreign file), or not ours
+            # not ours
             return None
         if not isinstance(metadata, dict):
             return None

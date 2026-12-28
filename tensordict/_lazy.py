@@ -6160,7 +6160,15 @@ class LazyStackedTensorDict(TensorDictBase):
             # before any other member is written.
             tds = self.tensordicts
             others = [i for i, plan in enumerate(plans) if plan is None]
-            if any(_holds_read_only_file(tds[i], keys_to_update) for i in others[1:]):
+            if (
+                len(others) > 1
+                # is_compiling() first: compiled code never reads the flag.
+                # Only a PersistentTensorDict, which sets it, is read-only.
+                and (is_compiling() or _td_base._FILES_OPENED)
+                and any(
+                    _holds_read_only_file(tds[i], keys_to_update) for i in others[1:]
+                )
+            ):
                 others.sort(
                     key=lambda i: not _holds_read_only_file(tds[i], keys_to_update)
                 )
