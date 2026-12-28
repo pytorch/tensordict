@@ -696,17 +696,21 @@ fields. The non-tensor fields are in ``_metadata``:
   {'label': 'hello'}
 
 A :class:`~tensordict.NonTensorStack` entry, which holds one non-tensor value
-per batch element (``td["text"] = ["a", "b"]`` makes one), is left out of the
-state dict except for its metadata, so ``load_state_dict`` keeps the values
-that the tensordict already holds. ``state_dict()`` emits a ``FutureWarning``
-for such entries. Starting with TensorDict 0.17, the default will change to
-storing these values in the state dict, and ``load_state_dict`` will write
-them. Exclude such entries
-before calling ``state_dict()``, and load with ``strict=False`` into a
-tensordict that already holds them, to get the same result on both releases.
-Note that ``strict=False`` turns off the key check for every key. Save their
-values with ``memmap()``, or with ``tolist()`` beside the state dict and
-``set()`` after loading.
+per batch element (``td["text"] = ["a", "b"]`` makes one), stores the list of
+its values in ``_metadata`` too, and ``load_state_dict`` writes them:
+
+  >>> from tensordict import TensorDict
+  >>> td = TensorDict({"text": ["a", "b"]}, batch_size=[2])
+  >>> other = TensorDict({"text": ["x", "y"]}, batch_size=[2])
+  >>> other.load_state_dict(td.state_dict()).get("text").tolist()
+  ['a', 'b']
+
+Before TensorDict 0.17, a state dict left these values out. Such a state dict
+still loads, and keeps the values that the tensordict already holds.
+``torch.load`` with ``weights_only=True`` reads strings, numbers, tensors, and
+the lists, tuples and dicts of these. Other values, such as NumPy arrays and
+objects of your classes, need :func:`torch.serialization.add_safe_globals`, or
+``weights_only=False`` for a file that you trust.
 
 .. _safe-loading:
 

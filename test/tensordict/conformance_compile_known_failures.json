@@ -73,9 +73,7 @@
  "nested_tensorclass serialization": [
   "state_dict()"
  ],
- "nested_tensorclass setitem": [
-  "td[mask] = 0"
- ],
+ "nested_tensorclass setitem": [],
  "nested_tensorclass shape": [],
  "nested_tensorclass update": [],
  "nested_typed_td apply": [],
@@ -216,9 +214,7 @@
  "td_with_non_tensor serialization": [
   "state_dict()"
  ],
- "td_with_non_tensor setitem": [
-  "td[mask] = 0"
- ],
+ "td_with_non_tensor setitem": [],
  "td_with_non_tensor shape": [],
  "td_with_non_tensor update": [],
  "td_with_non_tensor_and_metadata apply": [],
@@ -233,9 +229,7 @@
  "td_with_non_tensor_and_metadata serialization": [
   "state_dict()"
  ],
- "td_with_non_tensor_and_metadata setitem": [
-  "td[mask] = 0"
- ],
+ "td_with_non_tensor_and_metadata setitem": [],
  "td_with_non_tensor_and_metadata shape": [],
  "td_with_non_tensor_and_metadata update": [],
  "td_with_unbatched apply": [],

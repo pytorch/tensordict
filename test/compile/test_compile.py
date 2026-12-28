@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import copy
 import dataclasses
+import enum
 import gc
 import importlib.util
 import inspect
@@ -390,8 +391,8 @@ def test_where_non_tensor_data():
 @pytest.mark.parametrize("value", [3, [1, 2]], ids=type)
 @pytest.mark.parametrize("setitem", [False, True], ids=["set_at_", "setitem"])
 def test_set_at_cast_non_tensor(setitem, value, lazy):
-    # The FutureWarning for a value cast to a tensor in a non-tensor entry
-    # (gh-2522) is skipped under compile, which traces no warnings.warn
+    # A number or a list goes into a non-tensor entry as non-tensor data with
+    # set_at_, and td[index] = value leaves the entry unchanged (gh-2522)
     def fn(td):
         if setitem:
             td[:2] = value
@@ -405,7 +406,32 @@ def test_set_at_cast_non_tensor(setitem, value, lazy):
     if lazy:
         td = lazy_stack(td.unbind(0))
     torch.compile(fn, fullgraph=True, backend="eager")(td)
-    assert torch.equal(td[1]["a"], torch.as_tensor(value))
+    assert td[1]["a"] == ("s" if setitem else value)
+
+
+@pytest.mark.parametrize(
+    "value", [3, 1.5, True, enum.IntEnum("Level", ["A"]).A], ids=type
+)
+def test_set_at_number_non_tensor_mask_graphs(value):
+    # #2522: set_at_ of a number with a mask into a non-tensor entry builds
+    # as many graphs as with NonTensorData(number), also for an int subclass
+    mask = torch.tensor([True, False, True])
+    frames = []
+    for written in (value, NonTensorData(value)):
+
+        def fn(td, written=written):
+            td.set_at_("a", written, mask)
+            return td
+
+        td = TensorDict(
+            a=NonTensorData("s", batch_size=[3]), b=torch.zeros(3), batch_size=[3]
+        )
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("eager")
+        torch.compile(fn, backend=counter)(td)
+        assert td.get("a").tolist() == [value, "s", value]
+        frames.append(counter.frame_count)
+    assert frames[0] == frames[1]
 
 
 @pytest.mark.parametrize("lazy", [False, True], ids=["dense", "lazy"])
@@ -530,8 +556,8 @@ def test_setitem_past_batch_dims_raises_compiled():
 @pytest.mark.parametrize("where", ["top", "nested", "lazy"])
 @pytest.mark.parametrize("flatten", [False, True])
 def test_state_dict_non_tensor_stack_compiles(where, flatten):
-    # #3721: the FutureWarning for a NonTensorStack that the state dict leaves
-    # out is skipped under compile, so the call compiles without a graph break
+    # #3721: the state dict of a NonTensorStack, which stores its values,
+    # compiles without a graph break
     if where == "lazy":
         td = lazy_stack(
             [
@@ -546,14 +572,30 @@ def test_state_dict_non_tensor_stack_compiles(where, flatten):
             batch_size=[2],
         )
         td["s" if where == "top" else ("n", "s")] = NonTensorStack("x", "y")
-    with pytest.warns(FutureWarning, match="NonTensorStack"):
-        expected = td.state_dict(flatten=flatten)["a"] + 1
+    expected = td.state_dict(flatten=flatten)["a"] + 1
     out = torch.compile(
         lambda td: td.state_dict(flatten=flatten)["a"] + 1,
         fullgraph=True,
         backend="eager",
     )(td)
     torch.testing.assert_close(out, expected)
+
+
+def test_load_flat_state_dict_non_tensor_stack_compiled_missing():
+    # #3721: compiled, a flat state dict leaves out a NonTensorStack that the
+    # destination lacks, as in 0.16, rather than adding an empty tensordict
+    src = TensorDict(x=torch.zeros(2), t=NonTensorStack("a", "b"), batch_size=[2])
+    sd = src.state_dict()
+
+    def load(td):
+        td.load_state_dict(sd)
+        return td
+
+    td = torch.compile(load, backend="eager")(
+        TensorDict(x=torch.ones(2), batch_size=[2])
+    )
+    assert list(td.keys()) == ["x"]
+    assert (td["x"] == 0).all()
 
 
 @pytest.mark.parametrize("op", ["copy_", "update_"])

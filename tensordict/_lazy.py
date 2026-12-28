@@ -92,15 +92,14 @@ from tensordict.base import (
     _READ_ONLY_CALL,
     _register_tensor_class,
     _rename_entries,
+    _SCALAR_OR_LIST_TYPES,
     _SELF_NESTING_ERROR,
-    _SET_AT_CAST_TYPES,
     _set_at_each_key,
     _set_lazy_stack_type,
     _unwrap,
     _UPDATE_ROOT,
     _warn_names_length,
     _warn_read_only,
-    _warn_set_at_cast,
     _warn_stack_dim_name_taken,
     _write_back_members,
     _Written,
@@ -1849,7 +1848,7 @@ class LazyStackedTensorDict(TensorDictBase):
     # stack dim. None if these dims have no names.
     _empty_stack_names = None
     _lazy = True
-    _set_at_warns_cast = True
+    _set_at_each_key_skips_non_tensor = True
     _leaves_built_on_read = True
     _inplace_shape_ops_unsupported = True
     _flatten_lenient = True
@@ -3187,14 +3186,7 @@ class LazyStackedTensorDict(TensorDictBase):
         )
 
     def _set_at_str(
-        self,
-        key,
-        value,
-        index,
-        *,
-        validated,
-        non_blocking: bool,
-        warn_cast: bool = True,
+        self, key, value, index, *, validated, non_blocking: bool, index_read=False
     ):
         if not self._is_vmapped and self._ellipsis_covers_entry_dims(key, index):
             # torch reads the index on the entry, where the Ellipsis also
@@ -3208,15 +3200,14 @@ class LazyStackedTensorDict(TensorDictBase):
             return self
         if not validated and not self._is_vmapped and isinstance(value, numbers.Number):
             # each member writes a Python scalar in the dtype of its entry, as
-            # torch does. A non-tensor entry casts it to a tensor: only the
-            # first member warns, once for the whole stack.
+            # torch does, or as non-tensor data into a non-tensor entry
             self._set_at_members(
                 key,
                 value,
                 index,
                 validated=False,
                 non_blocking=non_blocking,
-                warn_cast=warn_cast,
+                index_read=index_read,
             )
             return self
         converted = False
@@ -3282,22 +3273,29 @@ class LazyStackedTensorDict(TensorDictBase):
             if is_tensor_collection(entry) and not is_non_tensor(entry):
                 # the value is written to each entry of the nested tensordicts
                 if (
-                    warn_cast
-                    and isinstance(original, _SET_AT_CAST_TYPES)
+                    isinstance(original, _SCALAR_OR_LIST_TYPES)
                     and entry._has_non_tensor
                     and not (self._is_shared or self._is_memmap)
                 ):
-                    _warn_set_at_cast(None, original)
-                self._get_str(key, NO_DEFAULT)[index] = value
+                    # as td[index] = value does, which leaves the non-tensor
+                    # entries unchanged
+                    value = original
+                dest = self._get_str(key, NO_DEFAULT)
+                if is_tensorclass(dest):
+                    dest = dest._tensordict
+                dest[index] = value
                 return self
             if (
-                warn_cast
-                and getattr(type(entry), "_is_non_tensor", False)
-                and isinstance(original, _SET_AT_CAST_TYPES)
+                getattr(type(entry), "_is_non_tensor", False)
+                and isinstance(original, _SCALAR_OR_LIST_TYPES)
                 # shared and memmap members refuse the write
                 and not (self._is_shared or self._is_memmap)
             ):
-                _warn_set_at_cast(key, original)
+                # each member stores the whole value as non-tensor data
+                self._set_at_members(
+                    key, original, index, validated=False, non_blocking=non_blocking
+                )
+                return self
             feature_ndim = entry.ndim
             if not _is_unbatched(entry):
                 feature_ndim -= entry_batch_dims
@@ -3345,28 +3343,29 @@ class LazyStackedTensorDict(TensorDictBase):
         )
 
     def _set_at_members(
-        self, key, value, index, *, validated, non_blocking: bool, warn_cast=False
+        self, key, value, index, *, validated, non_blocking: bool, index_read=False
     ):
         """Write ``value``, the same for every element, at ``index`` of each member that the index reaches.
 
-        With ``warn_cast``, the first member may warn of a cast to a tensor in
-        a non-tensor entry, and the others do not.
+        With ``index_read``, from ``td[index] = value``, the members that take
+        it write a number into their nested collections directly.
         """
         for member, member_index, _ in self._split_index(index).parts:
             td = self.tensordicts[member]
             member_index = () if member_index is None else member_index
-            # the members of a NonTensorStack are NonTensorData tensorclasses,
-            # which do not have the attribute
-            if getattr(type(td), "_set_at_warns_cast", False):
+            # only TensorDict and LazyStackedTensorDict members take
+            # index_read; tensorclasses do not have the attribute
+            if index_read and getattr(
+                type(td), "_set_at_each_key_skips_non_tensor", False
+            ):
                 td._set_at_str(
                     key,
                     value,
                     member_index,
                     validated=validated,
                     non_blocking=non_blocking,
-                    warn_cast=warn_cast,
+                    index_read=True,
                 )
-                warn_cast = False
             else:
                 td._set_at_str(
                     key,

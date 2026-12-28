@@ -2,7 +2,6 @@
 #
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
-import warnings
 from typing import Any, Dict, List, Tuple
 
 import torch
@@ -13,7 +12,6 @@ from tensordict.persistent import PersistentTensorDict
 from tensordict.utils import (
     _is_tensorclass,
     _shape,
-    _user_stacklevel,
     is_compiling,
     is_non_tensor,
 )
@@ -361,49 +359,15 @@ def _tensordict_constructor(
     )
     for key, item in non_tensor_items:
         if isinstance(item, _PytreeNonTensorStack):
+            # Keep the leaf that the stack was flattened to, or that the
+            # function of tree_map returned for it, if it fits.
             leaf = result._get_str(key, None)
-            try:
-                result.set_non_tensor(key, item.stack)
-            except AttributeError:
-                # The values of the stack are not all equal, so it has no
-                # single value to set: keep the leaf that the stack was
-                # flattened to, already in result.
-                if not (
-                    is_non_tensor(leaf)
-                    and leaf.batch_size[: result.batch_dims] == result.batch_size
-                ):
-                    raise
-                continue
-            if (
+            if not (
                 is_non_tensor(leaf)
                 and leaf.batch_size[: result.batch_dims] == result.batch_size
             ):
-                _warn_non_tensor_stack_rebuilt(key, leaf, result._get_str(key, None))
+                result.set_non_tensor(key, item.stack)
     return result
-
-
-def _warn_non_tensor_stack_rebuilt(key: str, leaf: Any, rebuilt: Any) -> None:
-    """Warns that ``leaf``, the value the pytree function returned for a stack of equal values, was replaced by ``rebuilt``."""
-    if (
-        not isinstance(leaf, LazyStackedTensorDict)
-        and leaf.batch_size == rebuilt.batch_size
-        and leaf.device == rebuilt.device
-    ):
-        # Imported here: tensordict.tensorclass imports this module.
-        from tensordict.tensorclass import _check_equal
-
-        if leaf.data is rebuilt.data or _check_equal(leaf.data, rebuilt.data):
-            return
-    warnings.warn(
-        f"The NonTensorStack at key {key!r} holds the same value in every "
-        "element, so tree_unflatten (and tree_map) rebuilds it from the input "
-        "as a NonTensorData and drops the value that the function returned "
-        "for it. Starting with TensorDict 0.17, the default will change to "
-        "keeping that value, as when the values differ: the entry then stays "
-        "a NonTensorStack.",
-        FutureWarning,
-        stacklevel=_user_stacklevel(),
-    )
 
 
 def _lazy_tensordict_constructor(
