@@ -21081,6 +21081,18 @@ print("done")
         assert td.names == ["env"]
         assert (td["a"] == 1).all()
 
+    @pytest.mark.parametrize("clone", [False, True])
+    def test_update_batch_size_clone(self, clone):
+        # with a new batch size, clone=True copies the leaves of the source,
+        # as it does for the same batch size
+        src = TensorDict(a=torch.ones(2, 2), n={"b": torch.ones(2)}, batch_size=[2])
+        td = TensorDict(a=torch.zeros(3, 2), batch_size=[3])
+        td.update(src, update_batch_size=True, clone=clone)
+        assert td.batch_size == (2,)
+        assert (td == src).all()
+        assert (td["a"].data_ptr() == src["a"].data_ptr()) is not clone
+        assert (td["n", "b"].data_ptr() == src["n", "b"].data_ptr()) is not clone
+
     def test_update_batch_size_prefix(self):
         # #2957: a destination batch size that is a prefix of the source's is
         # replaced, as for any other mismatch, since TensorDict 0.17. More
