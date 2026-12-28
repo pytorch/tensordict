@@ -2835,6 +2835,14 @@ class _Serialization:
             robust_key=robust_key,
         )
         _complete_save(save)
+        # circular import: _td imports base
+        from tensordict._td import _view_root
+
+        source = _view_root(result)
+        if source is not result and not source.is_locked:
+            # the memory-mapped copy of a file is not locked, and a view of an
+            # unlocked tensordict cannot be
+            source.lock_()
         return _td_method(result, "lock_")()
 
     def memmap_like(

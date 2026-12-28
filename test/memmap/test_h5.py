@@ -2485,6 +2485,39 @@ class TestH5Serialization:
         assert np.array_equal(out.get("l").data, expected.get("l").data)
         assert np.array_equal(out.get("l").data, [1, 2, 3])
 
+    @pytest.mark.parametrize("method", ["memmap", "save"])
+    def test_h5_view_memmap(self, tmp_path, method):
+        # the view of a file gives the view of its memory-mapped copy, as the
+        # view of a dense tensordict does
+        td = TensorDict(
+            a=torch.arange(12.0).reshape(4, 3), n={"b": torch.ones(4)}, batch_size=[4]
+        )
+        h5td = PersistentTensorDict.from_dict(td, filename=tmp_path / "file.h5")
+        out = getattr(h5td[1:3], method)(tmp_path / "memmap")
+        expected = td._get_sub_tensordict(slice(1, 3)).memmap(tmp_path / "dense")
+        h5td.close()
+        assert type(out) is type(expected)
+        assert (out.is_locked, out.is_memmap()) == (
+            expected.is_locked,
+            expected.is_memmap(),
+        )
+        assert (out == expected).all()
+        loaded = TensorDict.load_memmap(tmp_path / "memmap")
+        assert (loaded == expected).all()
+
+    @pytest.mark.parametrize("idx", [slice(1, 3), 1, [0, 2]])
+    def test_h5_view_memmap_threads(self, tmp_path, idx):
+        # a threaded memmap() of the view of a file writes every entry
+        td = TensorDict(
+            a=torch.arange(12.0).reshape(4, 3), n={"b": torch.ones(4)}, batch_size=[4]
+        )
+        h5td = PersistentTensorDict.from_dict(td, filename=tmp_path / "file.h5")
+        for i in range(5):
+            out = h5td[idx].memmap(tmp_path / f"memmap{i}", num_threads=2)
+            assert (out == td[idx]).all()
+            assert (TensorDict.load_memmap(tmp_path / f"memmap{i}") == td[idx]).all()
+        h5td.close()
+
     def test_rename_key_missing(self, tmp_path):
         # the error names the missing source key, not the free destination
         td = TensorDict({"a": torch.zeros(3), ("b", "c"): torch.zeros(3)}, [3])
@@ -3316,6 +3349,40 @@ class TestH5Serialization:
             # a call that keeps the batch size still works
             assert getattr(h5td, op_name)(*same_args, inplace=True) is h5td
         h5td.close()
+
+    def test_masked_select_copies_nested_group(self, tmp_path):
+        # masked_select copies the data: a nested group of the file, or of a
+        # view of it, is not a view of the file
+        td = TensorDict(
+            a=torch.arange(3.0),
+            n=TensorDict(x=torch.arange(3.0), batch_size=[3]),
+            batch_size=[3],
+        )
+        h5td = PersistentTensorDict.from_dict(td, filename=tmp_path / "file.h5")
+        mask = torch.tensor([True, False, True])
+        for data in (h5td, h5td[:]):
+            out = data.masked_select(mask)
+            assert type(out["n"]) is TensorDict
+            assert set(out.keys(True, True)) == {"a", ("n", "x")}
+            assert (out == td.masked_select(mask)).all()
+            out["n"].zero_()
+            assert (h5td["n", "x"] == torch.arange(3.0)).all()
+        h5td.close()
+
+    def test_masked_select_view_keeps_tensorclass(self):
+        # a view of a dense tensordict is not copied: its nested tensorclass
+        # stays one, as in the masked_select of the dense tensordict
+        tc = _NestedData(
+            a=torch.arange(3.0), n=TensorDict(batch_size=[3]), batch_size=[3]
+        )
+        td = TensorDict(n=TensorDict(tc=tc, batch_size=[3]), batch_size=[3])
+        mask = torch.tensor([True, False, True])
+        expected = td.masked_select(mask)
+        view = td._get_sub_tensordict(slice(None))
+        holder = TensorDict(q=view, batch_size=[3])
+        for out in (view.masked_select(mask), holder.masked_select(mask)["q"]):
+            assert type(out["n", "tc"]) is type(expected["n", "tc"]) is _NestedData
+            assert (out["n", "tc"].a == expected["n", "tc"].a).all()
 
     @pytest.mark.parametrize(
         "op",

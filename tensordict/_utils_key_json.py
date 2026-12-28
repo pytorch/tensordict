@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import functools
+import os
 
 __all__ = [
     "_decode_key_from_filesystem",
@@ -44,9 +45,9 @@ def _encode_key(key: str) -> str:
 
 def _is_safe_legacy_key(key: str, *, is_collection: bool = False) -> bool:
     """Return whether a raw legacy key stays beneath its memmap prefix."""
-    if "/" in key or "\\" in key:
+    if "/" in key or (os.name == "nt" and "\\" in key):
         return False
-    if len(key) >= 2 and key[0].isalpha() and key[1] == ":":
+    if os.name == "nt" and len(key) >= 2 and key[0].isalpha() and key[1] == ":":
         # A drive-relative path such as ``C:payload`` escapes a prefix on
         # Windows even though it has no slash.
         return False
