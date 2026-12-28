@@ -97,7 +97,7 @@ def _set_built_batch_size(
             else:
                 value_batch_size = value.batch_size
             if len(value_batch_size) < len(batch_size):
-                _set_built_batch_size(value, batch_size, root=False)
+                _set_built_batch_size(value, batch_size, root=False, keep=False)
             else:
                 _set_built_batch_size(value, value_batch_size, root=False, keep=True)
         elif _is_unbatched(value):
@@ -1092,6 +1092,9 @@ class _DeviceOps:
                 )
             else:
                 apply_kwargs["device"] = device if device is not None else self.device
+                # passed although it is the default: Dynamo guards on a
+                # default that it reads
+                apply_kwargs["batch_size"] = None
                 apply_kwargs["out"] = self if inplace else None
                 apply_kwargs["checked"] = True
                 apply_kwargs["call_on_unbatched"] = True
@@ -1163,13 +1166,15 @@ class _DeviceOps:
                         **apply_kwargs,
                     )
                 if batch_size is not None and not inplace:
-                    _set_built_batch_size(result, torch.Size(batch_size))
+                    _set_built_batch_size(
+                        result, torch.Size(batch_size), root=True, keep=False
+                    )
 
         if inplace:
             # For a lazy stack, _fast_apply returns a new stack of its members (#3702)
             result = self
         if batch_size is not None:
-            if _has_library_setattr(type(result)):
+            if result is not self and _has_library_setattr(type(result)):
                 # Calls the setter as a function: the Dynamo of torch 2.11 raises
                 # on `result.batch_size = ...` for a tensordict made in the graph
                 type(result).batch_size.fset(result, batch_size)
