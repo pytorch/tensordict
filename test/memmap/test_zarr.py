@@ -3388,10 +3388,9 @@ class TestZarrWriteOps:
             for level in ("root", "nested", "group")
             for op in ("del_", "delitem", "pop", "pop_default")
             # pop raises for () before it deletes, as on TensorDict. A group
-            # opened on its own reads its consolidated metadata, where get
-            # does not find the keys that name the group itself, so pop
-            # deletes nothing for them. It finds the others: ("n", "") is
-            # "n/n", which pop deleted
+            # freshly opened on its own reads its consolidated metadata, where
+            # get does not find the keys that name the group itself, so pop
+            # deletes nothing for them
             if not (
                 op.startswith("pop")
                 and (key == () or (level == "group" and key in ("", ("",), "/")))
@@ -3418,15 +3417,20 @@ class TestZarrWriteOps:
             )
         error = ValueError if key in ((), "", ("",)) else KeyError
         match = "group itself" if error is ValueError else "not found in Persistent"
-        with pytest.raises(error, match=match):
-            if op == "del_":
-                ztd.del_(key)
-            elif op == "delitem":
-                del ztd[key]
-            elif op == "pop":
-                ztd.pop(key)
-            else:
-                ztd.pop(key, None)
+        if op == "pop_default" and ztd.get(key, None) is None:
+            # a key that the file does not find is missing: pop returns the
+            # default, as on TensorDict (zarr 3.1 on a group opened on its own)
+            assert ztd.pop(key, None) is None
+        else:
+            with pytest.raises(error, match=match):
+                if op == "del_":
+                    ztd.del_(key)
+                elif op == "delitem":
+                    del ztd[key]
+                elif op == "pop":
+                    ztd.pop(key)
+                else:
+                    ztd.pop(key, None)
         reopened = PersistentTensorDict.from_zarr(tmp_path / "s.zarr", mode="r")
         assert (reopened.to_tensordict() == td).all()
         assert set(reopened.keys(True)) == set(td.keys(True))
