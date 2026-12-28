@@ -3683,6 +3683,11 @@ class _StateFromSource:
     def _storage_is_read_only(self) -> bool:
         return self._source._storage_is_read_only()
 
+    # Override: the storage is the source's.
+    @property
+    def _writes_back_non_tensors(self):
+        return self._source._writes_back_non_tensors
+
     # Override: the entries are the source's.
     @property
     def _has_non_tensor(self):

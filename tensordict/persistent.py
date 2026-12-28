@@ -3138,6 +3138,12 @@ class PersistentTensorDict(
     def _storage_is_read_only(self) -> bool:
         return self._backend.is_read_only(self.file)
 
+    @property
+    def _writes_back_non_tensors(self) -> bool:
+        # _set replaces a stack by deleting it first, and the options of the
+        # new array can refuse its type or shape only then
+        return not self._dataset_kwargs
+
     def _write_back_to(self, result: TensorDictBase) -> None:
         """Writes the dense copy of a ``with self.to(...)`` block back into the file, on exit.
 

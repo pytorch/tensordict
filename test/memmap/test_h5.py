@@ -5577,6 +5577,127 @@ def test_update_keys_to_update_writes_nested_file(tmp_path):
                 assert (file["x"] == 6).all()
 
 
+def _update_non_tensor(data, call, new, nested):
+    """Calls ``call`` on ``data`` with ``x`` set to ones and the string ``s`` set to ``new``, at the root or under ``n``."""
+    source = TensorDict(
+        x=torch.ones(3), s=NonTensorData(new, batch_size=[3]), batch_size=[3]
+    )
+    prefix = ()
+    if nested:
+        source = TensorDict(n=source, batch_size=[3])
+        prefix = ("n",)
+    if call == "update_dict":
+        return data.update_(source.to_dict())
+    if call == "update_keys":
+        return data.update_(source, keys_to_update=[(*prefix, "s")])
+    if call == "update_clone":
+        return data.update_(source, clone=True)
+    if call == "update_string":
+        # no tensor: the route without a plan
+        return data.update_(source.exclude((*prefix, "x")))
+    if call == "lazy_stack":
+        return lazy_stack([data]).update_(lazy_stack([source]))
+    return getattr(data, call)(source)
+
+
+_NON_TENSOR_CALLS = [
+    "update_dict",
+    "update_",
+    "copy_",
+    "update_keys",
+    "update_clone",
+    "update_string",
+    "lazy_stack",
+]
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("nested", [False, True], ids=["root", "group"])
+@pytest.mark.parametrize("call", _NON_TENSOR_CALLS)
+def test_update_writes_non_tensor_of_file(tmp_path, call, nested):
+    # #3750: update_ and copy_ wrote the tensors of the file and kept the old
+    # string: they changed the copy that the file reads
+    td = TensorDict(x=torch.zeros(3), s="old", batch_size=[3])
+    if nested:
+        td = TensorDict(n=td, batch_size=[3])
+    file = PersistentTensorDict.from_dict(td, filename=tmp_path / "file.h5")
+    prefix = ("n",) if nested else ()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _update_non_tensor(file, call, "much longer", nested)
+    assert file[(*prefix, "s")] == "much longer"
+    assert (
+        file[(*prefix, "x")] == (call not in ("update_keys", "update_string"))
+    ).all()
+    file.close()
+    reopened = PersistentTensorDict.from_h5(tmp_path / "file.h5")
+    assert reopened[(*prefix, "s")] == "much longer"
+    reopened.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("call", _NON_TENSOR_CALLS)
+def test_update_non_tensor_of_file_keeps_unstorable_value(tmp_path, call):
+    # #3750: a value that the h5 dataset cannot store, here an int for a
+    # string, keeps the stored string, without an error or a warning, after
+    # the tensors are written
+    file = PersistentTensorDict.from_dict(
+        TensorDict(x=torch.zeros(3), s="old", batch_size=[3]),
+        filename=tmp_path / "file.h5",
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _update_non_tensor(file, call, 3, False)
+    assert file["s"] == "old"
+    assert (file["x"] == (call not in ("update_keys", "update_string"))).all()
+    file.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_update_non_tensor_of_read_only_file(tmp_path):
+    # #3750: update_ of the strings of a file opened read-only writes nothing,
+    # without an error or a warning
+    TensorDict(x=torch.zeros(3), s="old", batch_size=[3]).to_h5(
+        tmp_path / "file.h5"
+    ).close()
+    file = PersistentTensorDict.from_h5(tmp_path / "file.h5")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _update_non_tensor(file, "update_keys", "new", False)
+    assert file["s"] == "old"
+    file.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("call", ["update_", "copy_"])
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"fletcher32": True}, {"dtype": "f4"}],
+    ids=["none", "fletcher32", "dtype"],
+)
+def test_update_non_tensor_stack_of_file(tmp_path, call, options):
+    # #3750: update_ and copy_ write a new stack of strings over a stack of
+    # ints. The options of a file can refuse the new stack only after the old
+    # one is deleted: there, the old stack stays, as before
+    TensorDict(x=torch.zeros(3), s=NonTensorStack(1, 2, 3), batch_size=[3]).to_h5(
+        tmp_path / "file.h5"
+    ).close()
+    file = PersistentTensorDict(filename=tmp_path / "file.h5", mode="r+", **options)
+    source = TensorDict(
+        x=torch.ones(3), s=NonTensorStack("a", "b", "c"), batch_size=[3]
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        getattr(file, call)(source)
+    expected = [1, 2, 3] if options else ["a", "b", "c"]
+    assert file["s"].tolist() == expected
+    assert (file["x"] == 1).all()
+    file.close()
+    reopened = PersistentTensorDict.from_h5(tmp_path / "file.h5")
+    assert reopened["s"].tolist() == expected
+    reopened.close()
+
+
 def _lazy_source(name):
     """A lazy stack, or a tensordict that holds one, with a batch size of [2, 3]."""
     n = TensorDict(y=torch.arange(1.0, 13).view(2, 3, 2), batch_size=[2, 3])

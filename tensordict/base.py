@@ -5532,6 +5532,9 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
     # as for an h5 or zarr file or a store. The in-place methods then write
     # their results back (see _write_back_inplace and _write_back).
     _reads_return_copies = False
+    # Whether update_ and copy_ write the non-tensor leaves of these copies
+    # back too (#3750).
+    _writes_back_non_tensors = True
     # Whether a sub-tensordict read with _get_str is a new TensorDict filled
     # from the stored data, as in the lazy stores. update() then writes the
     # leaves it merges into the sub-tensordict back (see _update_write_back).
@@ -9435,7 +9438,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             keys_to_update = None
         # The tensor leaves of self that the copy_ calls of _apply_nest below
         # change, to write back where they are copies of the stored data
-        written = None
+        written = non_tensors = None
         # The keys of the non-tensor values that a shared or memory-mapped
         # leaf of self cannot store: they are skipped on every route (#2487).
         skipped = []
@@ -9446,6 +9449,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     self._update_copies(input_dict_or_td, non_blocking, keys_to_update)
                     return self
                 written = []
+                non_tensors = []
 
             named = True
 
@@ -9466,8 +9470,12 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                                 skipped.append(name if len(name) > 1 else name[0])
                                 return None
                         dest.copy_(source, non_blocking=non_blocking)
-                        if written is not None and isinstance(dest, Tensor):
-                            written.append((name, dest))
+                        if written is not None:
+                            if isinstance(dest, Tensor):
+                                written.append((name, dest))
+                            elif non_tensors is not None:
+                                # a copy too (#3750)
+                                non_tensors.append((name, dest))
 
             if entries is not None:
                 # the fast route: self is an exact TensorDict, which reads
@@ -9535,6 +9543,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     self._update_copies(input_dict_or_td, non_blocking, None)
                     return self
                 written = []
+                non_tensors = []
 
             def inplace_update(name, source, dest):
                 if source is None:
@@ -9549,8 +9558,12 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                         skipped.append(name)
                         return None
                 dest.copy_(source, non_blocking=non_blocking)
-                if written is not None and isinstance(dest, Tensor):
-                    written.append((name, dest))
+                if written is not None:
+                    if isinstance(dest, Tensor):
+                        written.append((name, dest))
+                    elif non_tensors is not None:
+                        # a copy too (#3750)
+                        non_tensors.append((name, dest))
 
             named = True
 
@@ -9565,6 +9578,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         )
         if written:
             self._write_back(*zip(*written), "update_")
+        if non_tensors:
+            self._write_back_non_tensors(non_tensors)
         if skipped:
             _warn_update_skipped(skipped)
         return self
@@ -9749,7 +9764,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             vals = dict(zip(keys, vals))
             vals = [vals[k] for k in new_keys]
         has_non_tensor = input_dict_or_td._has_non_tensor
-        if not self._reads_return_copies and not has_non_tensor and not new_rows:
+        reads_copies = self._reads_return_copies
+        if not reads_copies and not has_non_tensor and not new_rows:
             return vals, other_val, None
         if self._storage_is_read_only():
             # finish() can't write back: raise before the other plans copy
@@ -9776,6 +9792,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # copy_ raises for a NonTensorStack into a NonTensorData:
             # these leaves are skipped too.
             skipped = []
+            # the non-tensor leaves of the copies that self reads (#3750)
+            non_tensors = [] if reads_copies else None
 
             def inplace_update(name, source, dest):
                 if (
@@ -9791,6 +9809,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                         skipped.append(name)
                     else:
                         dest.copy_(source, non_blocking=non_blocking)
+                        if non_tensors is not None:
+                            non_tensors.append((name, dest))
 
             input_dict_or_td._apply_nest(
                 inplace_update,
@@ -9801,6 +9821,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 named=True,
                 is_leaf=_is_leaf_written,
             )
+            if non_tensors:
+                self._write_back_non_tensors(non_tensors)
             if skipped:
                 _warn_update_skipped(skipped)
 
@@ -10723,6 +10745,29 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 validated=True,
                 non_blocking=False,
             )
+
+    def _write_back_non_tensors(self, leaves: list) -> None:
+        """Writes the non-tensor leaves that ``update_`` changed back to storage, after the tensor leaves (#3750).
+
+        Only called when ``_reads_return_copies`` is set, and writes nothing
+        unless ``_writes_back_non_tensors`` is set. ``leaves`` holds the pairs
+        of a key and the changed copy of the leaf under it. Where the write
+        fails, as for an int in an h5 string dataset or for a file opened
+        read-only, the stored value stays as it was, without an error.
+        """
+        if not self._writes_back_non_tensors:
+            return
+        for key, value in leaves:
+            try:
+                self._set_tuple(
+                    _unravel_key_to_tuple(key),
+                    value,
+                    inplace=True,
+                    validated=True,
+                    non_blocking=False,
+                )
+            except (TypeError, ValueError, OSError):
+                pass
 
     def _storage_is_read_only(self) -> bool:
         """Whether the storage of a tensordict that reads copies cannot be written."""

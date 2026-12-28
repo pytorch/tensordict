@@ -2994,6 +2994,106 @@ class TestZarrWriteOps:
         reopened = PersistentTensorDict.from_zarr(tmp_path / "t.zarr")
         assert reopened["s"] == "new"
 
+    @staticmethod
+    def _update_non_tensor(data, call, new, nested):
+        """Calls ``call`` on ``data`` with ``x`` set to ones and the string ``s`` set to ``new``, at the root or under ``n``."""
+        source = TensorDict(
+            x=torch.ones(3), s=NonTensorData(new, batch_size=[3]), batch_size=[3]
+        )
+        prefix = ()
+        if nested:
+            source = TensorDict(n=source, batch_size=[3])
+            prefix = ("n",)
+        if call == "update_dict":
+            return data.update_(source.to_dict())
+        if call == "update_keys":
+            return data.update_(source, keys_to_update=[(*prefix, "s")])
+        if call == "update_clone":
+            return data.update_(source, clone=True)
+        if call == "update_string":
+            # no tensor: the route without a plan
+            return data.update_(source.exclude((*prefix, "x")))
+        if call == "lazy_stack":
+            return lazy_stack([data]).update_(lazy_stack([source]))
+        return getattr(data, call)(source)
+
+    @pytest.mark.parametrize("nested", [False, True], ids=["root", "group"])
+    @pytest.mark.parametrize(
+        "call",
+        [
+            "update_dict",
+            "update_",
+            "copy_",
+            "update_keys",
+            "update_clone",
+            "update_string",
+            "lazy_stack",
+        ],
+    )
+    def test_update_writes_non_tensor(self, tmp_path, call, nested):
+        # #3750: update_ and copy_ wrote the tensors of the store and kept the
+        # old string: they changed the copy that the store reads
+        td = TensorDict(x=torch.zeros(3), s="old", batch_size=[3])
+        if nested:
+            td = TensorDict(n=td, batch_size=[3])
+        store = td.to_zarr(tmp_path / "t.zarr")
+        prefix = ("n",) if nested else ()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            self._update_non_tensor(store, call, "much longer", nested)
+        assert store[(*prefix, "s")] == "much longer"
+        assert (
+            store[(*prefix, "x")] == (call not in ("update_keys", "update_string"))
+        ).all()
+        reopened = PersistentTensorDict.from_zarr(tmp_path / "t.zarr")
+        assert reopened[(*prefix, "s")] == "much longer"
+
+    @pytest.mark.parametrize(
+        "call", ["update_", "copy_", "update_keys", "update_string"]
+    )
+    def test_update_writes_non_tensor_of_other_type(self, tmp_path, call):
+        # #3750: as on a TensorDict, a value of another type replaces the string
+        store = TensorDict(x=torch.zeros(3), s="old", batch_size=[3])
+        store = store.to_zarr(tmp_path / "t.zarr")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            self._update_non_tensor(store, call, 3, False)
+        assert store["s"] == 3
+        assert (store["x"] == (call not in ("update_keys", "update_string"))).all()
+
+    @pytest.mark.parametrize("call", ["update_", "copy_"])
+    @pytest.mark.parametrize("filtered", [False, True], ids=["none", "filters"])
+    def test_update_non_tensor_stack(self, tmp_path, call, filtered):
+        # #3750: update_ and copy_ write a new stack of strings over a stack of
+        # ints. The filters of a store opened with them can refuse the new
+        # stack only after the old one is deleted: there, the old stack stays,
+        # as before
+        TensorDict(x=torch.zeros(3), s=NonTensorStack(1, 2, 3), batch_size=[3]).to_zarr(
+            tmp_path / "t.zarr"
+        )
+        options = {}
+        if filtered:
+            try:
+                import numcodecs.zarr3 as nz
+            except ImportError as err:
+                # also zarr < 3.1.3, which numcodecs refuses
+                pytest.skip(f"numcodecs.zarr3 not available: {err}")
+            options = {"filters": [nz.Delta(dtype="<f4")]}
+        store = PersistentTensorDict(
+            filename=tmp_path / "t.zarr", mode="r+", backend="zarr", **options
+        )
+        source = TensorDict(
+            x=torch.ones(3), s=NonTensorStack("a", "b", "c"), batch_size=[3]
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            getattr(store, call)(source)
+        expected = [1, 2, 3] if filtered else ["a", "b", "c"]
+        assert store["s"].tolist() == expected
+        assert (store["x"] == 1).all()
+        reopened = PersistentTensorDict.from_zarr(tmp_path / "t.zarr")
+        assert reopened["s"].tolist() == expected
+
     def test_inplace_methods_tensor_write_nested_store(self, ztd, tmp_path):
         # #4106: the in-place math with a tensor operand writes to the zarr
         # store that a tensordict holds and returns the tensordict
