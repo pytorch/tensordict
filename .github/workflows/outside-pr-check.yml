@@ -1,0 +1,48 @@
+# Close pull requests from outside the maintainers that are for no issue
+# labeled `actionable`. The rule is in CONTRIBUTING.md ("Before you open a pull
+# request"), and .github/scripts/outside_pr_check.sh applies it.
+#
+# It runs on a schedule rather than on each pull request: GitHub blocks
+# `pull_request_target` here, and a `pull_request` run of a first-time
+# contributor waits until a maintainer approves it.
+#
+# A manual run only prints what it would close, unless `dry_run` is unchecked.
+#------------------------------------------------------------
+
+name: Outside PR check
+
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only print what would be closed
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: write
+
+concurrency:
+  group: ${{ github.workflow }}
+
+jobs:
+  check:
+    if: github.repository == 'pytorch/tensordict'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github
+          persist-credentials: false
+
+      - name: Close outside pull requests that are for no actionable issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: bash .github/scripts/outside_pr_check.sh
