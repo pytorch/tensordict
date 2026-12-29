@@ -402,6 +402,108 @@ class TestTensorDictStore:
         assert torch.allclose(store_td["inner", "a"], inner["a"])
         assert torch.allclose(store_td["inner", "b"], inner["b"])
 
+    # #4354: a key with a dot is one plain key, as in TensorDict
+    @pytest.mark.parametrize("cache_metadata", [True, False])
+    def test_dotted_keys(self, store_kwargs, cache_metadata):
+        store = TensorDictStore(
+            batch_size=[2], cache_metadata=cache_metadata, **store_kwargs
+        )
+        td = TensorDict(batch_size=[2])
+        reader = None
+        try:
+            for d in (td, store):
+                d["p.q"] = torch.zeros(2)
+                d["p"] = TensorDict(q=torch.ones(2), batch_size=[2])
+                d["a%2Eb"] = torch.full((2,), 2.0)
+                d["a", "b.c%"] = torch.full((2,), 3.0)
+                d["x.y"] = TensorDict({"z.w": torch.full((2,), 4.0)}, [2])
+            # only the parts with "." or "%" are escaped on the server
+            assert store._get_all_keys() == {
+                "p%2Eq",
+                "p.q",
+                "a%252Eb",
+                "a.b%2Ec%",
+                "x%2Ey.z%2Ew",
+            }
+            reader = TensorDictStore.from_store(td_id=store._td_id, **store_kwargs)
+
+            def check(s):
+                assert set(s.keys(True)) == set(td.keys(True))
+                assert set(s.keys()) == set(td.keys())
+                for key in td.keys(True):
+                    assert key in s.keys(True)
+                    assert s.entry_class(key) in (td.entry_class(key), TensorDictStore)
+                for key in td.keys(True, True):
+                    torch.testing.assert_close(s[key], td[key])
+                    torch.testing.assert_close(s.get_at(key, 1), td[key][1])
+                assert (s.to_tensordict() == td).all()
+                assert (s[0] == td[0]).all()
+                assert s.get(("p", "q.z"), None) is None
+                assert ("a.b", "c%") not in s.keys(True)
+
+            check(store)
+            check(reader)
+            for d in (td, store):
+                d.rename_key_("p.q", ("a", "m.n"))
+                d.set_("a%2Eb", torch.full((2,), 5.0))
+                d.set_at_(("a", "b.c%"), 6.0, 0)
+                d[1] = TensorDict({"x.y": {"z.w": 7.0}}, [])
+                del d["p"]
+            check(store)
+            # a reader that cached the keys before the moves does not see them
+            reader.close()
+            reader = TensorDictStore.from_store(td_id=store._td_id, **store_kwargs)
+            check(reader)
+            flat = TensorDict(
+                {"layer.weight": torch.ones(2), "layer.bias": torch.zeros(2)}
+            )
+            copy = TensorDictStore.from_tensordict(flat, **store_kwargs)
+            try:
+                assert set(copy.keys(True)) == {"layer.weight", "layer.bias"}
+                assert (copy.to_tensordict() == flat).all()
+            finally:
+                copy.clear_redis()
+                copy.close()
+        finally:
+            if reader is not None:
+                reader.close()
+            store.clear_redis()
+            store.close()
+
+    # #4354: a name with "%" round-trips, and only a "%" before "2E", "252E"...
+    # is escaped, so the other names keep the path that older versions wrote
+    def test_percent_keys(self, store_kwargs):
+        names = {
+            "%": "%",
+            "%25": "%25",
+            "x%25y": "x%25y",
+            "%2": "%2",
+            "%2E": "%252E",
+            "%252E": "%25252E",
+            "%%2E": "%%252E",
+            "%25.": "%25%2E",
+            "%.": "%%2E",
+        }
+        store = TensorDictStore(batch_size=[2], **store_kwargs)
+        try:
+            for i, name in enumerate(names):
+                store[name] = torch.full((2,), float(i))
+            store["n", "%2E"] = torch.full((2,), -1.0)
+            assert store._get_all_keys() == {*names.values(), "n.%252E"}
+            reader = TensorDictStore.from_store(td_id=store._td_id, **store_kwargs)
+            try:
+                for s in (store, reader):
+                    assert set(s.keys(True, True)) == {*names, ("n", "%2E")}
+                    for i, name in enumerate(names):
+                        torch.testing.assert_close(s[name], torch.full((2,), float(i)))
+                    torch.testing.assert_close(s["n", "%2E"], torch.full((2,), -1.0))
+                    assert (s.to_tensordict() == store.to_tensordict()).all()
+            finally:
+                reader.close()
+        finally:
+            store.clear_redis()
+            store.close()
+
     def test_batch_size(self, store_td):
         """Verify batch_size is correctly stored and accessible."""
         assert store_td.batch_size == torch.Size([10])
@@ -3004,6 +3106,60 @@ class TestLazyStackedTensorDictStore:
     def test_from_lazy_stack_keys(self, store_stack):
         store_td, tds, lazy_td = store_stack
         assert set(store_td.keys()) == {"a", "b"}
+
+    # #4354: a key with a dot is one plain key, as in TensorDict
+    def test_dotted_keys(self, store_kwargs):
+        tds = [
+            TensorDict(
+                {
+                    "p.q": torch.zeros(3),
+                    "p": {"q": torch.ones(3)},
+                    "a%2Eb": torch.full((3,), 2.0),
+                    "a": {"b.c%": torch.full((3,), 3.0)},
+                    "r.s": torch.zeros(i + 1),
+                }
+            )
+            for i in range(2)
+        ]
+        lazy = lazy_stack(tds)
+        store = LazyStackedTensorDictStore.from_lazy_stack(lazy, **store_kwargs)
+        try:
+            # only the parts with "." or "%" are escaped on the server
+            assert store._get_all_keys() == {
+                "p%2Eq",
+                "p.q",
+                "a%252Eb",
+                "a.b%2Ec%",
+                "r%2Es",
+            }
+
+            def check():
+                assert set(store.keys(True)) == set(lazy.keys(True))
+                assert set(store.keys()) == set(lazy.keys())
+                for key in lazy.keys(True, True):
+                    assert key in store.keys(True)
+                    for i, td in enumerate(tds):
+                        torch.testing.assert_close(store[i][key], td[key])
+                    if key != "r.s":
+                        torch.testing.assert_close(store[key], lazy[key])
+                        torch.testing.assert_close(store.get_at(key, 1), lazy[key][1])
+                assert store.get(("p", "q.z"), None) is None
+                assert ("a.b", "c%") not in store.keys(True)
+
+            check()
+            for d in (store, lazy):
+                d[1]["r.s"] = torch.full((2,), 4.0)
+                d[1].set_at_("p.q", 5.0, 0)
+                d[0].set_at_(("a", "b.c%"), 6.0, 1)
+                d.set_at_("a%2Eb", 7.0, 1)
+            check()
+            for d in (store, lazy):
+                d.rename_key_("p.q", ("a", "m.n"))
+                del d["p"]
+            check()
+        finally:
+            store.clear_redis()
+            store.close()
 
     def test_keys_values_items_order(self, store_kwargs):
         """keys(), values() and items() follow the sorted order of the key paths."""
