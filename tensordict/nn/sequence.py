@@ -650,12 +650,15 @@ class TensorDictSequential(TensorDictModule):
             or self.inplace is False
             or self.inplace == "empty"
         ):
-            # With inplace=False or "empty", the modules must not write into the input.
-            # With inplace=True, or None without tensordict_out, the outputs go
-            # into the input, and the copy of a file shares it, as before.
+            # With inplace=False or "empty", the modules must not write into the input,
+            # and with None and selected_out_keys, only the selected keys go there.
+            # With inplace=True, the outputs go into the input, and the copy of a file
+            # shares it, as before. Compiled code copies as before. The second clause
+            # is false in eager code: it only keeps the order of the tests, so that
+            # compiled code keeps the guards it had before.
             if (
                 self.inplace is True
-                or (self.inplace is None and tensordict_out is None)
+                or (self.inplace is None and tensordict_out is None and is_compiling())
                 or is_compiling()
             ):
                 tensordict_exec = tensordict.copy()

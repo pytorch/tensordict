@@ -4458,6 +4458,33 @@ def test_sequence_copy_does_not_write_into_file(tmp_path, inplace):
 
 
 @pytest.mark.skipif(not _has_zarr, reason="zarr>=3.0 not found.")
+@pytest.mark.parametrize("nested", [False, True])
+def test_sequence_selected_out_keys_does_not_write_into_file(tmp_path, nested):
+    # #4244: with selected_out_keys, the outputs that were not selected went
+    # into the file
+    td = TensorDict(x=torch.arange(2.0), n=TensorDict(z=torch.ones(2)), batch_size=[2])
+    seq = TensorDictSequential(
+        TensorDictModule(lambda x: x + 1, ["x"], [("n", "y")]),
+        TensorDictModule(lambda y: y * 2, [("n", "y")], ["w"]),
+        selected_out_keys=["w"],
+    )
+    if nested:
+        file = td["n"].to_zarr(tmp_path / "file.zarr")
+        data = TensorDict(x=td["x"], n=file, batch_size=[2])
+    else:
+        file = data = td.to_zarr(tmp_path / "file.zarr")
+    out = seq(data)
+    assert out is data
+    assert (out["w"] == (td["x"] + 1) * 2).all()
+    assert set(out.keys(True, True)) == {"x", ("n", "z"), "w"}
+    reopened = PersistentTensorDict(
+        filename=tmp_path / "file.zarr", batch_size=[2], backend="zarr"
+    )
+    assert set(reopened.keys(True, True)) == set(file.keys(True, True))
+    assert set(file.keys(True, True)) == ({"z"} if nested else {"x", ("n", "z"), "w"})
+
+
+@pytest.mark.skipif(not _has_zarr, reason="zarr>=3.0 not found.")
 def test_update_select_missing_parent_zarr_source(tmp_path):
     # #3360: update() from a zarr store into an entry that the destination lacks
     # writes only the listed keys, as from the same data in memory. The
