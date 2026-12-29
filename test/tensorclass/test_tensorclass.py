@@ -8591,15 +8591,17 @@ class TestTensorClass:
         tc.update(make(TC, "s", "d", 3.0))
         assert tc.x.tolist() == [3.0, 3.0] and tc.s == "d"
 
-        # a value that is not a field raises only if keys_to_update selects
-        # it, as for tensors
+        # a value that is not a field raises, also when keys_to_update leaves
+        # it out or is invalid, as before
         other = make(Other, "nope", "v", 4.0)
-        tc.update(other, keys_to_update=["x"])
-        assert tc.x.tolist() == [4.0, 4.0] and "nope" not in tc._non_tensordict
-        for keys_to_update in (["x", "nope"], [5], "x"):
-            # invalid keys raise the error that they raised before
+        for keys_to_update in (["x"], ["x", "nope"], [5], "x"):
             with pytest.raises(AttributeError, match="no such field"):
                 tc.update(other, keys_to_update=keys_to_update)
+        assert tc.x.tolist() == [3.0, 3.0] and "nope" not in tc._non_tensordict
+        # a key that is not a str or a tuple raises the error of TensorDict
+        with pytest.raises(RuntimeError, match="Sequence<NestedKey>"):
+            tc.update(make(TC, "s", "e", 5.0), keys_to_update=["x", np.array([1, 2])])
+        assert tc.x.tolist() == [3.0, 3.0] and tc.s == "d"
 
     @pytest.mark.parametrize("source_type", ["tensordict", "dict"])
     def test_update_at_lazy_stack(self, source_type):

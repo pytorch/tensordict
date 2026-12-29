@@ -4769,24 +4769,9 @@ def _update(
         if not type(self).__expected_keys__.issuperset(source_keys):
             _check_field_keys(self, source_keys, keys_to_update)
         if non_tensordict:
-            if keys_to_update is not None and isinstance(keys_to_update, (list, tuple)):
-                # as update_() does: write only the values that the keys
-                # select. Keys that name each of them as a string or a 1-tuple
-                # leave none out.
-                for name in non_tensordict:
-                    if name not in keys_to_update and (name,) not in keys_to_update:
-                        selected = [
-                            _unravel_key_to_tuple(key) for key in keys_to_update
-                        ]
-                        # with an invalid key, the call raises as before
-                        if all(selected):
-                            non_tensordict = {
-                                k: v
-                                for k, v in non_tensordict.items()
-                                if (k,) in selected
-                            }
-                        break
-            # a locked instance takes them where it takes the other entries
+            # a locked instance takes them where it takes the other entries.
+            # All of them are checked, also those that keys_to_update leaves
+            # out, so that the call raises what it raised before.
             _check_field_keys(self, non_tensordict, ignore_lock=source.is_empty())
         self._tensordict.update(
             source,
@@ -4797,6 +4782,25 @@ def _update(
             update_batch_size=update_batch_size,
             is_leaf=is_leaf,
         )
+        if (
+            non_tensordict
+            and keys_to_update is not None
+            and isinstance(keys_to_update, (list, tuple))
+            and source is not self._tensordict
+        ):
+            # As update_() does: write only the values that the keys select.
+            # TensorDict.update has raised for keys that are not a str or a
+            # tuple of them, so the comparisons call no other object's __eq__.
+            # It checks nothing for a source whose TensorDict is self's, as
+            # when the source is self: such a call keeps main's behavior.
+            # Keys that name each value as a str or a 1-tuple leave none out.
+            for name in non_tensordict:
+                if name not in keys_to_update and (name,) not in keys_to_update:
+                    selected = [_unravel_key_to_tuple(key) for key in keys_to_update]
+                    non_tensordict = {
+                        k: v for k, v in non_tensordict.items() if (k,) in selected
+                    }
+                    break
         # Drop the _non_tensordict values of the fields just written, as the
         # TensorDict branch below does. The fields in the source's
         # _non_tensordict are not in its TensorDict, so only the other keys
