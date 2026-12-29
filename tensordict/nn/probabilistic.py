@@ -1723,6 +1723,7 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
             )
         else:
             self.__dict__["_det_part"] = TensorDictSequential(*modules[:-1])
+        self.__dict__["_last_runs_modules"] = self._runs_last_modules(modules_list)
 
         kwargs = {
             "partial_tolerant": partial_tolerant,
@@ -1756,6 +1757,7 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
     def _refresh_keys(self) -> None:
         super()._refresh_keys()
         modules = list(self._module_iter())
+        self.__dict__["_last_runs_modules"] = self._runs_last_modules(modules)
         if not any(
             isinstance(
                 m, (ProbabilisticTensorDictModule, ProbabilisticTensorDictSequential)
@@ -1802,6 +1804,30 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
 
     _dist_sample = ProbabilisticTensorDictModule._dist_sample
     _draw_dist_sample = ProbabilisticTensorDictModule._draw_dist_sample
+    _last_runs_modules = False
+
+    def _runs_last_modules(self, modules: list[torch.nn.Module]) -> bool:
+        # Whether get_dist runs the modules of the last module, a sequence with
+        # modules before its distribution. Not when an earlier module holds it
+        # (they ran already), nor when a method that get_dist relies on is
+        # overridden: get_dist_params followed by build_dist_from_params then
+        # calls each override.
+        last = modules[-1]
+        if not (
+            isinstance(last, ProbabilisticTensorDictSequential)
+            and not last.return_composite
+            and (len(last.module) > 1 or last._last_runs_modules)
+        ):
+            return False
+        cls = ProbabilisticTensorDictSequential
+        own = ("get_dist_params", "build_dist_from_params", "_last_module")
+        nested = ("get_dist", "get_dist_params", "build_dist_from_params")
+        if any(getattr(type(self), n) is not getattr(cls, n) for n in own) or any(
+            getattr(type(last), n) is not getattr(cls, n) for n in nested
+        ):
+            return False
+        earlier = {id(m) for module in modules[:-1] for m in module.modules()}
+        return not any(id(m) in earlier for m in last.modules())
 
     def get_dist_params(
         self,
@@ -1994,7 +2020,9 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
         If ``return_composite`` is ``False``, this is the distribution of the
         last module. The method runs the modules before it with
         :meth:`get_dist_params`, so the intermediate entries are written into
-        ``tensordict``.
+        ``tensordict``. Without ``tensordict_out``, it also runs the modules of
+        a nested sequence in the last position, before its distribution, unless
+        a module before it holds that sequence or one of its modules.
 
         If ``return_composite`` is ``True``, this is a
         :class:`~tensordict.nn.distributions.CompositeDistribution` that holds
@@ -2025,7 +2053,15 @@ class ProbabilisticTensorDictSequential(TensorDictSequential):
             RuntimeError: if the sequence has no probabilistic module.
         """
         if not self.return_composite:
+            runs_last = (
+                tensordict_out is None
+                and not is_compiling()
+                and self._last_runs_modules
+            )
             tensordict_out = self.get_dist_params(tensordict, tensordict_out, **kwargs)
+            if runs_last:
+                # Its own modules before its distribution compute the parameters
+                return self._last_module.get_dist(tensordict_out, **kwargs)
             return self.build_dist_from_params(tensordict_out)
         return self._composite_dist(tensordict, keep_samples=False)
 

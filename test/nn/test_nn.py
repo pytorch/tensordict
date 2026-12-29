@@ -5124,6 +5124,167 @@ class TestTDSequence:
             lp["sample0_log_prob"], Normal(out["loc0"], 1.0).log_prob(out["sample0"])
         )
 
+    @pytest.mark.parametrize(
+        "build", ["nested", "nested_twice", "set_item", "raw_input"]
+    )
+    def test_probtdseq_nested_last_get_dist_runs_its_modules(self, build):
+        # get_dist and log_prob run the modules of a nested sequence in the
+        # last position, instead of reading the parameters stored in the input.
+        net = nn.Linear(1, 1, bias=False)
+
+        def prob():
+            return ProbabilisticTensorDictModule(
+                ["loc"],
+                ["action"],
+                distribution_class=Normal,
+                distribution_kwargs={"scale": 1.0},
+            )
+
+        # raw_input: the nested module reads a key of the input, not of pre
+        in_key = "x" if build == "raw_input" else "obs"
+        actor = ProbabilisticTensorDictSequential(
+            TensorDictModule(net, [in_key], ["loc"]), prob()
+        )
+        if build == "nested_twice":
+            actor = ProbabilisticTensorDictSequential(actor)
+        pre = TensorDictModule(lambda x: x, ["x"], ["obs"])
+        if build == "set_item":
+            policy = ProbabilisticTensorDictSequential(pre, prob())
+            policy[1] = actor
+        else:
+            policy = ProbabilisticTensorDictSequential(pre, actor)
+        nn.init.constant_(net.weight, 1.0)
+        data = policy(TensorDict(x=torch.ones(1, 1), batch_size=[1]))
+        nn.init.constant_(net.weight, 3.0)
+        expected = Normal(3.0, 1.0).log_prob(torch.ones(1, 1))
+        torch.testing.assert_close(policy.log_prob(data.copy()), expected)
+        torch.testing.assert_close(policy.get_dist(data.copy()).loc, 3 * data["x"])
+        out = TensorDict(batch_size=[1])
+        torch.testing.assert_close(policy.log_prob(data.copy(), out), expected)
+        fresh = TensorDict(x=torch.ones(1, 1), batch_size=[1])
+        torch.testing.assert_close(policy.get_dist(fresh).loc, 3 * fresh["x"])
+        # With tensordict_out, get_dist builds the distribution from it, which
+        # lacks the input keys and the parameters, as before
+        with pytest.raises(ValueError):
+            policy.get_dist(fresh, TensorDict(batch_size=[1]))
+
+    @staticmethod
+    def _nested_last_policy(net, outer_cls=None, inner_cls=None):
+        actor = (inner_cls or ProbabilisticTensorDictSequential)(
+            TensorDictModule(net, ["obs"], ["loc"]),
+            ProbabilisticTensorDictModule(
+                ["loc"],
+                ["action"],
+                distribution_class=Normal,
+                distribution_kwargs={"scale": 1.0},
+            ),
+        )
+        pre = TensorDictModule(lambda x: x, ["x"], ["obs"])
+        return (outer_cls or ProbabilisticTensorDictSequential)(pre, actor)
+
+    @staticmethod
+    def _stale_input():
+        # the parameters that a rollout stored, while the network now gives 3
+        return TensorDict(
+            x=torch.ones(2, 1),
+            loc=torch.ones(2, 1),
+            action=torch.ones(2, 1),
+            batch_size=[2],
+        )
+
+    @pytest.mark.parametrize(
+        "override",
+        [
+            "outer_get_dist_params",
+            "outer_build_dist_from_params",
+            "outer_last_module",
+            "inner_get_dist",
+            "inner_get_dist_params",
+            "inner_build_dist_from_params",
+        ],
+    )
+    def test_probtdseq_nested_last_get_dist_keeps_overrides(self, override):
+        # With an override of a method that get_dist relies on, get_dist stays
+        # get_dist_params followed by build_dist_from_params, and calls it
+        def shift(dist):
+            return Normal(dist.loc + 100, dist.scale)
+
+        class Seq(ProbabilisticTensorDictSequential):
+            if override.endswith("get_dist_params"):
+
+                def get_dist_params(self, tensordict, *args, **kwargs):
+                    out = super().get_dist_params(tensordict, *args, **kwargs)
+                    if "loc" in out.keys():
+                        out["loc"] = out["loc"] + 100
+                    return out
+
+            elif override.endswith("build_dist_from_params"):
+
+                def build_dist_from_params(self, tensordict):
+                    return shift(super().build_dist_from_params(tensordict))
+
+            elif override == "inner_get_dist":
+
+                def get_dist(self, tensordict, *args, **kwargs):
+                    return shift(super().get_dist(tensordict, *args, **kwargs))
+
+            else:
+
+                @property
+                def _last_module(self):
+                    return super()._last_module
+
+        net = nn.Linear(1, 1, bias=False)
+        nn.init.constant_(net.weight, 3.0)
+        outer = override.startswith("outer")
+        policy = self._nested_last_policy(
+            net, outer_cls=Seq if outer else None, inner_cls=None if outer else Seq
+        )
+        data = self._stale_input()
+        expected = policy.build_dist_from_params(policy.get_dist_params(data.copy()))
+        torch.testing.assert_close(policy.get_dist(data.copy()).loc, expected.loc)
+
+    @pytest.mark.parametrize("pattern", ["flat", "nested", "head_in_model"])
+    def test_probtdseq_get_dist_runs_each_module_once(self, pattern):
+        # A network runs once per get_dist or log_prob call. With the head
+        # inside the model, as in PPO's ProbabilisticTensorDictSequential(model,
+        # actor_head), the model already runs the head.
+        calls = []
+
+        class Net(nn.Linear):
+            def forward(self, x):
+                calls.append(1)
+                return super().forward(x)
+
+        net = Net(1, 1, bias=False)
+        nn.init.constant_(net.weight, 3.0)
+        head = TensorDictModule(net, ["obs"], ["loc"])
+        prob = ProbabilisticTensorDictModule(
+            ["loc"],
+            ["action"],
+            distribution_class=Normal,
+            distribution_kwargs={"scale": 1.0},
+        )
+        pre = TensorDictModule(lambda x: x, ["x"], ["obs"])
+        if pattern == "flat":
+            policy = ProbabilisticTensorDictSequential(pre, head, prob)
+        else:
+            actor = ProbabilisticTensorDictSequential(head, prob)
+            model = (
+                TensorDictSequential(pre, actor) if pattern == "head_in_model" else pre
+            )
+            policy = ProbabilisticTensorDictSequential(model, actor)
+        data = self._stale_input()
+        for call in (
+            lambda: policy.get_dist(data.copy()).loc,
+            lambda: policy.log_prob(data.copy()),
+            lambda: policy.log_prob(data.copy(), TensorDict(batch_size=[2])),
+        ):
+            calls.clear()
+            call()
+            assert len(calls) == 1
+        torch.testing.assert_close(policy.get_dist(data.copy()).loc, 3 * data["x"])
+
     @pytest.mark.parametrize("nested", [False, True])
     @pytest.mark.parametrize("lazy", [False, True])
     @pytest.mark.parametrize("interaction", [None, "random"])

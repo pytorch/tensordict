@@ -12,7 +12,7 @@ from typing import Any, Callable, Iterable, List, overload, TYPE_CHECKING
 
 from tensordict._nestedkey import NestedKey
 from tensordict._td import TensorDict
-from tensordict.base import _copy_for_update
+from tensordict.base import _copy_for_update, _held_files, is_tensor_collection
 from tensordict.nn.common import (
     dispatch,
     TensorDictModule,
@@ -203,6 +203,8 @@ class TensorDictSequential(TensorDictModule):
 
     module: nn.ModuleList
     _select_before_return = False
+    # The groups that the out_keys write into, as key prefixes
+    _out_groups: tuple = ()
 
     @property
     def out_keys(self):
@@ -213,6 +215,9 @@ class TensorDictSequential(TensorDictModule):
     def out_keys(self, value: List[NestedKey]):
         self._out_keys = self._out_keys_apparent = unravel_key_list(list(value))
         self._complete_out_keys = list(self._out_keys)
+        self._out_groups = tuple(
+            dict.fromkeys(k[:-1] for k in self._out_keys if isinstance(k, tuple))
+        )
 
     @overload
     def __init__(
@@ -553,11 +558,20 @@ class TensorDictSequential(TensorDictModule):
 
         The copy of a file or a store, or of a lazy stack of them, shares their
         storage, so every group and the paths of the ``out_keys`` get new
-        containers there, as in :meth:`~.replace` (#4244).
+        containers there, as in :meth:`~.replace` (#4244). The same holds for a
+        file nested on the path of an ``out_key``, as in ``TensorDict(n=file)``.
         """
-        if tensordict._copy_shares_storage or (
-            type(tensordict) is LazyStackedTensorDict
-            and any(td._copy_shares_storage for td in tensordict.tensordicts)
+        if (
+            tensordict._copy_shares_storage
+            or (
+                type(tensordict) is LazyStackedTensorDict
+                and any(td._copy_shares_storage for td in tensordict.tensordicts)
+            )
+            or (
+                self._out_groups
+                and type(tensordict) is not LazyStackedTensorDict
+                and self._out_groups_hold_file(tensordict)
+            )
         ):
             # A nested sequence may write keys that are not in out_keys: every
             # group, empty ones too, gets a new container ({} reaches a group).
@@ -566,6 +580,27 @@ class TensorDictSequential(TensorDictModule):
             if copy is not None:
                 return copy
         return tensordict.copy()
+
+    def _out_groups_hold_file(self, tensordict: TensorDictBase) -> bool:
+        """Whether a file is nested on the path of an out_key, as in ``TensorDict(n=file)``."""
+        for group in self._out_groups:
+            sub = tensordict
+            for part in group:
+                # no KeyError raised and caught for a group the input lacks
+                sub = (
+                    sub._tensordict.get(part)
+                    if type(sub) is TensorDict
+                    else sub._get_str(part, None)
+                )
+                if type(sub) is not TensorDict:
+                    if (
+                        sub is not None
+                        and is_tensor_collection(sub)
+                        and _held_files(sub)
+                    ):
+                        return True
+                    break
+        return False
 
     def _module_iter(self):
         if isinstance(self.module, nn.ModuleDict):
