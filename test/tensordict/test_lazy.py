@@ -10234,6 +10234,34 @@ class TestLazyStackedTensorDict:
         expected[(slice(None),) * stack_dim + (0,)]["a"].add_(10)
         assert (out.to_tensordict() == expected).all()
 
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    def test_repeat_negative_count_stack_dim_raises(self, stack_dim):
+        # #4310: a negative count along the stack dim raises a RuntimeError, as
+        # in a TensorDict, instead of returning an empty stack
+        td = TensorDict(
+            a=torch.zeros(2, 3, 4), b={"c": torch.zeros(2, 3)}, batch_size=[2, 3]
+        )
+        lazy = lazy_stack(list(td.unbind(stack_dim)), stack_dim)
+        repeats = [1, 1]
+        repeats[stack_dim] = -1
+        with pytest.raises(RuntimeError, match="negative dimension"):
+            td.repeat(*repeats)
+        with pytest.raises(RuntimeError, match="negative dimension"):
+            lazy.repeat(*repeats)
+        # also with members that hold only non-tensor data
+        nt = TensorDict(s=NonTensorData("x", batch_size=[2, 3]), batch_size=[2, 3])
+        nt = lazy_stack(list(nt.unbind(stack_dim)), stack_dim)
+        with pytest.raises(RuntimeError, match="negative dimension"):
+            nt.repeat(*repeats)
+        # a count of 0 does not raise
+        lazy.repeat(*[max(r, 0) for r in repeats])
+        # the same under a meta default device; a stack with no members returns
+        with torch.device("meta"):
+            with pytest.raises(RuntimeError, match="negative dimension"):
+                lazy.repeat(*repeats)
+            assert LazyStackedTensorDict(stack_dim=0).repeat(-1).batch_size == (0,)
+        assert LazyStackedTensorDict(stack_dim=0).repeat(-1).batch_size == (0,)
+
     def test_densify_paths(self):
         # an exclusive key is stacked with empty entries for the members that
         # lack it

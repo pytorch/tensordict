@@ -5916,9 +5916,10 @@ class LazyStackedTensorDict(TensorDictBase):
             n = len(self.tensordicts)
             sources = input_dict_or_td.tensordicts
             if len(sources) != n and update_batch_size:
-                # the extra members of the source are appended (#2206), after
-                # the checks of TensorDictBase._update_entries for a source of
-                # another batch size
+                # a source of another length runs the checks of
+                # TensorDictBase._update_entries first. A shorter one then
+                # rebuilds the stack, and a longer one's extra members are
+                # appended below (#2206)
                 if inplace:
                     raise RuntimeError(
                         "Source and destination tensor collection shapes mismatch, but "
@@ -7258,6 +7259,14 @@ class LazyStackedTensorDict(TensorDictBase):
         repeats = list(repeats)
         r_dim = repeats.pop(self.stack_dim)
         tds = [td.repeat(*repeats) for td in self.tensordicts]
+        if r_dim < 0 and self.tensordicts:
+            # a negative count along a stack dim of size > 0 raises torch's error
+            # for the batch shape, as a TensorDict does. This runs after the
+            # members, which raise first for a negative count along another dim.
+            # The expanded 0-d CPU tensor holds no data.
+            torch.empty((), device="cpu").expand(self.batch_size).repeat(
+                *repeats[: self.stack_dim], r_dim, *repeats[self.stack_dim :]
+            )
         # each further repetition is a copy of its own, as torch copies
         tds = (
             tds
