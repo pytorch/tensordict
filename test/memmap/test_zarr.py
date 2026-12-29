@@ -974,6 +974,150 @@ class TestZarrRoundTrip:
         td_recon = from_zarr(tmp_path / "s.zarr")
         assert (td_recon["a"] == td["a"]).all()
 
+    # #4314: the dtype option is the dtype of each new array, as in h5
+    @pytest.mark.parametrize(
+        "route", ["set", "update", "sub", "from_dict", "to_zarr", "group", "clone"]
+    )
+    @pytest.mark.parametrize(
+        "kwargs,source,expected",
+        [
+            ({"dtype": "<f4"}, torch.float64, torch.float32),
+            ({"dtype": np.float32, "chunks": 2}, torch.float64, torch.float32),
+            ({"dtype": "int64"}, torch.float64, torch.int64),
+            ({"dtype": None}, torch.float32, torch.float32),
+        ],
+        ids=["f4", "np_float32_chunks", "int64", "none"],
+    )
+    def test_dtype_option(self, tmp_path, route, kwargs, source, expected):
+        import zarr
+
+        value = torch.tensor([1.0, -2.0, 3.0], dtype=source)
+        path = tmp_path / "s.zarr"
+        source = TensorDict(x=value, n=TensorDict(), batch_size=[])
+        if route == "from_dict":
+            td = PersistentTensorDict.from_dict(
+                source, filename=path, backend="zarr", **kwargs
+            )
+            y = td["x"]
+        elif route == "to_zarr":
+            y = source.to_zarr(path, **kwargs)["x"]
+        elif route == "clone":
+            source.to_zarr(path)
+            td = PersistentTensorDict(
+                filename=path, backend="zarr", mode="r", batch_size=[], **kwargs
+            )
+            y = td.clone(newfile=tmp_path / "c.zarr")["x"]
+        else:
+            if route == "group":
+                td = PersistentTensorDict(
+                    group=zarr.open_group(path, mode="w"),
+                    backend="zarr",
+                    batch_size=[],
+                    **kwargs,
+                )
+            else:
+                td = PersistentTensorDict(
+                    filename=path, backend="zarr", mode="w", batch_size=[], **kwargs
+                )
+            if route == "update":
+                td.update({"y": value})
+                y = td["y"]
+            elif route == "sub":
+                td.create_nested("n")
+                td["n"].set("b", value)
+                y = td["n", "b"]
+            else:
+                y = td.set("y", value)["y"]
+        assert y.dtype == expected
+        assert y.tolist() == [1, -2, 3]
+
+    # #4314: values that the dtype option cannot hold raise, as in h5, and keep
+    # the old array
+    @pytest.mark.parametrize(
+        "dtype,value",
+        [
+            ("<U1", torch.tensor([1.5, 2.5])),
+            ("<f4", NonTensorStack("a", "bb")),
+            ("bool", torch.tensor([0.5, 2.5])),
+        ],
+        ids=["str_dtype_float", "float_dtype_strings", "bool_dtype_float"],
+    )
+    def test_dtype_option_refuses(self, tmp_path, dtype, value):
+        path = tmp_path / "s.zarr"
+        TensorDict(x=torch.zeros(2), batch_size=[2]).to_zarr(path)
+        td = PersistentTensorDict(
+            filename=path, backend="zarr", mode="r+", batch_size=[2], dtype=dtype
+        )
+        for key in ("x", "y"):
+            with pytest.raises(TypeError, match="Cannot store values of dtype"):
+                td.set(key, value)
+        assert td["x"].tolist() == [0, 0]
+        assert "y" not in td.keys()
+
+    # #4314: a number that the integer dtype option cannot hold raises, as on
+    # main, instead of wrapping; one that it can hold is stored as h5 stores it
+    @pytest.mark.parametrize("route", ["set", "clone"])
+    @pytest.mark.parametrize(
+        "dtype,value,expected",
+        [
+            ("int8", torch.tensor([2, 300]), None),
+            ("uint8", torch.tensor([1.5, -2.5], dtype=torch.float64), None),
+            ("int8", torch.tensor([0, 255], dtype=torch.uint8), None),
+            ("int64", torch.tensor([1.0, float("nan")], dtype=torch.float64), None),
+            ("int8", torch.tensor([2, -1]), [2, -1]),
+            ("uint8", torch.tensor([1.5, 3.0], dtype=torch.float64), [1, 3]),
+            ("bool", torch.tensor([0, 2]), [False, True]),
+        ],
+        ids=[
+            "i64_300_int8",
+            "f64_neg_uint8",
+            "u8_255_int8",
+            "f64_nan_int64",
+            "i64_int8",
+            "f64_uint8",
+            "i64_bool",
+        ],
+    )
+    def test_dtype_option_integer_range(self, tmp_path, route, dtype, value, expected):
+        path = tmp_path / "s.zarr"
+        if route == "clone":
+            TensorDict(y=value, batch_size=[]).to_zarr(path)
+            td = PersistentTensorDict(
+                filename=path, backend="zarr", mode="r", batch_size=[], dtype=dtype
+            )
+            write = lambda: td.clone(newfile=tmp_path / "c.zarr")
+        else:
+            td = PersistentTensorDict(
+                filename=path, backend="zarr", mode="w", batch_size=[], dtype=dtype
+            )
+            write = lambda: td.set("y", value)
+        if expected is None:
+            with pytest.raises(TypeError, match="Cannot store values from"):
+                write()
+            if route == "set":
+                assert "y" not in td.keys()
+        else:
+            y = write()["y"]
+            assert y.dtype == getattr(torch, dtype)
+            assert y.tolist() == expected
+
+    # #4314: a cloned non-tensor value keeps its encoding
+    def test_dtype_option_clone_non_tensor(self, tmp_path):
+        path = tmp_path / "s.zarr"
+        TensorDict(
+            x=torch.ones(2, dtype=torch.float64),
+            s=NonTensorData("hello"),
+            i=NonTensorStack(1, 2),
+            batch_size=[2],
+        ).to_zarr(path)
+        td = PersistentTensorDict(
+            filename=path, backend="zarr", mode="r", batch_size=[2], dtype="<f4"
+        )
+        clone = td.clone(newfile=tmp_path / "c.zarr")
+        assert clone["x"].dtype == torch.float32
+        assert clone["s"] == "hello"
+        assert clone["i"].tolist() == [1, 2]
+
 
 class _BytesSubclass(bytes):
     pass
