@@ -11,6 +11,28 @@ possible.
 [`ARCHITECTURE.md`](ARCHITECTURE.md) maps the code: what each module is for,
 the class hierarchy, and the places a new operation touches.
 
+## Before you open a pull request
+
+If you don't maintain tensordict, open a pull request only when at least one
+of these holds:
+
+- You opened the issue, about a problem you hit.
+- You hit the bug in your own use of tensordict, and the pull request says
+  how.
+- A maintainer agreed in the issue that you take it. A comment such as "I'd
+  like to work on this", a label, or a general "PRs welcome" is not an
+  agreement.
+
+Pull requests that meet none of these three cases will be closed at once,
+with neither a human nor an agent review. For a feature, open the feature request first, and
+wait for a maintainer to agree.
+
+The maintainers have coding agents too, so a fix for someone else's issue
+rarely helps them. An issue for a bug that you hit in your own work, with a
+minimal script that reproduces it, helps a lot. So does a feature request for
+a concrete project of yours. [`AGENTS.md`](AGENTS.md) says the same to coding
+agents.
+
 ## Installing the library
 Install the library as suggested in the README. For advanced features,
 it is preferable to install the nightly built of pytorch.
