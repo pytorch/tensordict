@@ -1851,7 +1851,7 @@ class _ZarrBackend(_PersistentBackend):
             dtype = value.dtype
         else:
             value = np.asarray(value)
-            dtype = value.dtype
+            dtype = kwargs.get("dtype", value.dtype)
             if attributes:
                 # the strings of a stack, in zarr's variable-length
                 # string type: an element can then be replaced by a longer string
@@ -1859,13 +1859,10 @@ class _ZarrBackend(_PersistentBackend):
                 kwargs = {**kwargs, "attributes": attributes}
                 dtype = str
         parent, name = self._parent_and_name(file, key)
+        create_kwargs = self._create_kwargs(value.shape, kwargs)
+        create_kwargs["dtype"] = dtype
         try:
-            array = parent.create_array(
-                name,
-                shape=value.shape,
-                dtype=dtype,
-                **self._create_kwargs(value.shape, kwargs),
-            )
+            array = parent.create_array(name, shape=value.shape, **create_kwargs)
         except (ContainsArrayError, ContainsGroupError):
             return False
         if value.size:
@@ -1877,13 +1874,18 @@ class _ZarrBackend(_PersistentBackend):
         parent, name = self._parent_and_name(dest_file, key)
         # the source attributes take precedence over user-passed ones
         attributes = {**(kwargs.get("attributes") or {}), **src_node.attrs}
-        array = parent.create_array(
-            name,
-            shape=src_node.shape,
-            # NumPy 1.x exposes variable-length strings as ambiguous object dtype.
-            dtype=src_node.metadata.dtype,
-            **self._create_kwargs(src_node.shape, {**kwargs, "attributes": attributes}),
+        create_kwargs = self._create_kwargs(
+            src_node.shape, {**kwargs, "attributes": attributes}
         )
+        if (
+            "dtype" not in create_kwargs
+            or self.is_non_tensor(src_node)
+            or self.wrote_non_tensor(src_node)
+        ):
+            # NumPy 1.x exposes variable-length strings as ambiguous object dtype.
+            # Keep the storage dtype of non-tensor payloads and string columns.
+            create_kwargs["dtype"] = src_node.metadata.dtype
+        array = parent.create_array(name, shape=src_node.shape, **create_kwargs)
         if src_node.size:
             array[...] = src_node[...]
 
