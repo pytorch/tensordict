@@ -232,7 +232,7 @@ function raises an error.
 | --- | --- | --- | --- | --- | --- |
 | Same keys and shapes | `TensorDict` | lazy stack | `TensorDict` | `TensorDict` | `TensorDict` |
 | Entry shapes differ | raises | lazy stack | lazy stack | raises | raises, unless only the `pad_dim` dimension differs |
-| Keys differ | raises | lazy stack | lazy stack | raises `KeyError` | raises `TypeError` |
+| Keys differ | raises | lazy stack | lazy stack | raises `KeyError` | `TensorDict`, without the keys that not every input has |
 | Batch sizes differ (same number of dimensions) | raises | lazy stack, `-1` in the batch size | lazy stack, `-1` in the batch size | `TensorDict` | `TensorDict` (padded) |
 | Tensorclass instances | the tensorclass | the tensorclass | the tensorclass | the tensorclass | the tensorclass |
 | Lazy stacks | lazy stack | lazy stack | lazy stack | lazy stack | `TensorDict` |
