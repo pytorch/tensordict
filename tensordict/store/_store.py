@@ -636,12 +636,15 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         self,
         items: list[tuple[str, Any]],
         idx: int | slice | torch.Tensor | list | range,
+        tensor_items: dict[str, tuple[torch.Tensor, object]] | None = None,
     ):
         """Batch read-modify-write for multiple non-tensor keys at once.
 
         Equivalent to calling :meth:`_aset_non_tensor_at` for each item, but
         uses a single pipeline for the reads and a single pipeline for the
-        writes, avoiding per-key ``_run_sync`` overhead.
+        writes, avoiding per-key ``_run_sync`` overhead. The *tensor_items*
+        are written with :meth:`_abatch_set_at` once the non-tensor values are
+        checked, so that a raise writes nothing.
         """
         if not items:
             return
@@ -662,11 +665,26 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
             raw_meta = raw_results[2 * i + 1]
             meta = _decode_meta(raw_meta) if raw_meta else {}
 
-            if data is not None and meta.get("encoding") == "json_array":
+            if (
+                data is not None
+                and meta.get("encoding") == "json_array"
+                and meta.get("is_non_tensor") == "1"
+            ):
                 text = data.decode() if isinstance(data, bytes) else data
                 array = json.loads(text)
-            elif data is not None:
-                blob_val = self._deserialize_non_tensor(data, meta)
+            elif data is not None or meta:
+                blob_val = (
+                    None if data is None else self._deserialize_non_tensor(data, meta)
+                )
+                if meta.get("is_non_tensor") != "1":
+                    # a tensor whose bytes happen to be JSON, such as uint8
+                    # digits, or that has no bytes: raise as the bytes of
+                    # other tensors do
+                    raise json.JSONDecodeError(
+                        f"key {key_path!r} holds a tensor, not a non-tensor value",
+                        "",
+                        0,
+                    )
                 array = [blob_val] * batch_dim
             else:
                 array = [None] * batch_dim
@@ -686,6 +704,8 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
             write_pipe.hset(self._meta_key(key_path), mapping=new_meta)
             write_pipe.sadd(self._keys_registry_key, key_path)
 
+        if tensor_items:
+            await self._abatch_set_at(tensor_items)
         # Phase 3: single write pipeline
         await write_pipe.execute()
         if self._keys_cache[0] is not None:
@@ -1261,10 +1281,12 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
             _non_tensor_write_positions(
                 index, self._batch_size[0] if self._batch_size else 1
             )
-        if tensor_items:
-            self._run_sync(self._abatch_set_at(tensor_items))
         if non_tensor_items:
-            self._run_sync(self._abatch_set_non_tensor_at(non_tensor_items, index))
+            self._run_sync(
+                self._abatch_set_non_tensor_at(non_tensor_items, index, tensor_items)
+            )
+        elif tensor_items:
+            self._run_sync(self._abatch_set_at(tensor_items))
 
     def _get_str(self, key, default=NO_DEFAULT, **kwargs):
         key_path = self._full_key_path(key)
