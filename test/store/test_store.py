@@ -2338,6 +2338,50 @@ class TestTensorDictStore:
             store.clear_redis()
             store.close()
 
+    @pytest.mark.parametrize("cache_metadata", [True, False])
+    @pytest.mark.parametrize("earlier_tensor", [True, False])
+    @pytest.mark.parametrize("write", ["setitem", "slice", "set_at_", "update_at_"])
+    def test_indexed_tensor_into_non_tensor_writes_nothing(
+        self, store_kwargs, write, earlier_tensor, cache_metadata
+    ):
+        # #4356: an indexed tensor write into a string that replaced a tensor
+        # wrote the tensor's bytes over the string's, so the string was lost
+        store = TensorDictStore(
+            batch_size=[3], cache_metadata=cache_metadata, **store_kwargs
+        )
+        try:
+            store["y"] = torch.zeros(3)
+            if earlier_tensor:
+                store["x"] = torch.zeros(3)
+            store["x"] = "hello"
+            with pytest.raises(KeyError, match="x holds a non-tensor value"):
+                if write == "setitem":
+                    store[0] = TensorDict(
+                        x=torch.tensor(2.0), y=torch.tensor(1.0), z=torch.tensor(1.0)
+                    )
+                elif write == "slice":
+                    store[0:2] = TensorDict(
+                        x=torch.full((2,), 2.0),
+                        y=torch.ones(2),
+                        z=torch.ones(2),
+                        batch_size=[2],
+                    )
+                elif write == "set_at_":
+                    store.set_at_("x", torch.tensor(2.0), 0)
+                else:
+                    store.update_at_({"x": torch.tensor(2.0)}, 0)
+            fresh = TensorDictStore.from_store(td_id=store._td_id, **store_kwargs)
+            try:
+                for reader in (store, fresh):
+                    assert reader["x"] == "hello"
+                    torch.testing.assert_close(reader["y"], torch.zeros(3))
+                    assert set(reader.keys()) == {"x", "y"}
+            finally:
+                fresh.close()
+        finally:
+            store.clear_redis()
+            store.close()
+
 
 def _indexed_store(store_kwargs, stacked, source):
     if stacked:
