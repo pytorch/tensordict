@@ -20,6 +20,7 @@ import pytest
 import torch
 from tensordict import (
     assert_allclose_td,
+    is_leaf_nontensor,
     is_tensor_collection,
     lazy_stack,
     LazyStackedTensorDict,
@@ -96,6 +97,19 @@ def _stored_batch_size(store, store_kwargs):
         return reader.batch_size
     finally:
         reader.close()
+
+
+def _record_reads(store, monkeypatch):
+    """Patch ``type(store)._run_sync`` to record the names of the server calls it runs."""
+    names = set()
+    run_sync = type(store)._run_sync
+
+    def recording_run_sync(self, coro):
+        names.add(coro.__name__)
+        return run_sync(self, coro)
+
+    monkeypatch.setattr(type(store), "_run_sync", recording_run_sync)
+    return names
 
 
 def _count_round_trips(store, monkeypatch):
@@ -728,6 +742,75 @@ class TestTensorDictStore:
         assert list(store_td.keys()) == ["R", "n-x", "n", "x"]
         assert list(store_td["n"].keys()) == ["a", "b"]
         assert list(store_td.to_tensordict().keys(True, True)) == keys
+
+    @pytest.mark.parametrize("root", [False, True])
+    def test_keys_include_nested_of_holder(self, store_td, root):
+        # #4337: keys(include_nested=True) of a TensorDict that holds a store
+        # raised NotImplementedError
+        store_td["x"] = torch.zeros(10)
+        store_td["n", "b"] = torch.ones(10)
+        store_td["n", "a"] = torch.full((10,), 2.0)
+        store_td["n", "m", "y"] = torch.zeros(10, 3)
+        value = store_td if root else store_td["n"]
+        td = TensorDict(x=torch.ones(10), v=value, batch_size=[10])
+        twin = TensorDict(x=torch.ones(10), v=value.to_tensordict(), batch_size=[10])
+        for kwargs in (
+            {},
+            {"leaves_only": True},
+            {"sort": True},
+            {"leaves_only": True, "sort": True},
+        ):
+            keys = list(twin.keys(True, **kwargs))
+            assert list(td.keys(True, **kwargs)) == keys
+            assert len(td.keys(True, **kwargs)) == len(keys)
+        # a store reads non-tensor data back as the raw value, which the walk
+        # would take for a leaf: it still raises, and writes nothing
+        for key in (("n", "m", "t"), ("n", "s")):
+            store_td[key] = "hello"
+            stored = sorted(map(str, store_td.keys(True, True)))
+            for call in (
+                lambda: list(td.keys(True)),
+                lambda: len(td.keys(True)),
+                lambda: list(td.keys(True, sort=True)),
+                lambda: list(td.keys(True, True, is_leaf=is_leaf_nontensor)),
+                lambda: lazy_stack([td, td]).flatten_keys(),
+            ):
+                with pytest.raises(NotImplementedError, match="TensorDictStore"):
+                    call()
+            assert sorted(map(str, store_td.keys(True, True))) == stored
+            assert set(td.keys()) == {"x", "v"}
+
+    def test_keys_include_nested_of_holder_reads_no_data(self, store_td, monkeypatch):
+        # #4337: the keys of a TensorDict that holds a store come from the key
+        # registry and the metadata, as the store's own keys do
+        store_td["x"] = torch.zeros(10)
+        store_td["n", "a"] = torch.ones(10)
+        store_td["n", "m", "y"] = torch.zeros(10, 3)
+        td = TensorDict(x=torch.ones(10), v=store_td, batch_size=[10])
+        reads = _record_reads(store_td, monkeypatch)
+        assert list(td.keys(True, True)) == [
+            "x",
+            ("v", "n", "a"),
+            ("v", "n", "m", "y"),
+            ("v", "x"),
+        ]
+        assert len(td.keys(True)) == 7
+        assert list(td.keys(True, sort=True))[0] == "v"
+        assert reads and reads <= {"_aget_all_keys", "_aget_metadata_batch"}
+
+    def test_sequence_selected_out_keys_of_holder(self, store_td):
+        # #4337: TensorDictSequential with selected_out_keys raised
+        # NotImplementedError on a TensorDict that holds a store
+        store_td["n", "a"] = torch.zeros(10)
+        td = TensorDict(x=torch.arange(10.0), n=store_td["n"], batch_size=[10])
+        seq = TensorDictSequential(
+            TensorDictModule(lambda x: x + 1, ["x"], [("n", "y")]),
+            TensorDictModule(lambda y: y + 1, [("n", "y")], [("n", "z")]),
+            selected_out_keys=[("n", "z")],
+        )
+        out = seq(td)
+        assert out is td
+        torch.testing.assert_close(out["n", "z"], torch.arange(10.0) + 2)
 
     def test_contains(self, store_td):
         """Test __contains__ via 'in' operator."""
@@ -2890,6 +2973,44 @@ class TestLazyStackedTensorDictStore:
         finally:
             store_td.clear_redis()
             store_td.close()
+
+    @pytest.mark.parametrize("element", [False, True])
+    def test_keys_include_nested_of_holder(self, store_stack, element):
+        # #4337: keys(include_nested=True) of a TensorDict that holds a store
+        # raised NotImplementedError
+        store_td, _, _ = store_stack
+        store_td["n", "c"] = torch.ones(5, 4, 2)
+        value = store_td[0] if element else store_td
+        batch_size = value.batch_size[:1]
+        td = TensorDict(x=torch.ones(batch_size), v=value, batch_size=batch_size)
+        twin = TensorDict(
+            x=torch.ones(batch_size), v=value.to_tensordict(), batch_size=batch_size
+        )
+        for kwargs in ({}, {"leaves_only": True}, {"sort": True}):
+            keys = list(twin.keys(True, **kwargs))
+            assert list(td.keys(True, **kwargs)) == keys
+            assert len(td.keys(True, **kwargs)) == len(keys)
+
+    @pytest.mark.parametrize("element", [False, True])
+    def test_keys_include_nested_of_holder_reads_no_data(
+        self, store_stack, element, monkeypatch
+    ):
+        # #4337: the keys of a TensorDict that holds a store come from the key
+        # registry and the metadata, as the store's own keys do
+        store_td, _, _ = store_stack
+        store_td["n", "c"] = torch.ones(5, 4, 2)
+        value = store_td[0] if element else store_td
+        batch_size = value.batch_size[:1]
+        td = TensorDict(x=torch.ones(batch_size), v=value, batch_size=batch_size)
+        reads = _record_reads(store_td, monkeypatch)
+        assert list(td.keys(True, True)) == [
+            "x",
+            ("v", "a"),
+            ("v", "b"),
+            ("v", "n", "c"),
+        ]
+        assert len(td.keys(True)) == 6
+        assert reads and reads <= {"_aget_all_keys", "_aget_metadata_batch"}
 
     def test_keys_include_nested(self, store_kwargs):
         """keys(include_nested=True) yields the sub-tensordict keys, as TensorDict does."""

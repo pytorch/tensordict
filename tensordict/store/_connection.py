@@ -18,6 +18,7 @@ import threading
 from typing import Any
 
 import torch
+from tensordict._td import TensorDict
 from tensordict.base import _InplaceWriteError
 from tensordict.store._utils import (
     _bytes_to_tensor,
@@ -159,6 +160,34 @@ def _read_stored_metadata(
         return loop.run_until_complete(_read())
     finally:
         loop.close()
+
+
+# A leaf of the key structure below: the keys walk reads only its type
+_STRUCTURE_LEAF = torch.empty(0, device="cpu")
+
+
+def _key_structure_items(td, connection, prefix_dot: str):
+    """Returns the ``(key, value)`` pairs that the keys view of a tensordict that holds ``td`` walks.
+
+    They come from the key registry and the metadata, without reading the
+    data, in the order of ``td.keys()``: a sub-tensordict is a ``TensorDict``
+    of the same keys, and a leaf is a placeholder tensor. A store reads
+    non-tensor data back as the raw value, so a store that holds some raises
+    ``NotImplementedError``, as the walk did before (#4337).
+    """
+    paths = sorted(k for k in td._get_all_keys() if k.startswith(prefix_dot))
+    non_tensor: dict = {}
+    connection._run_sync(connection._aget_metadata_batch(paths, non_tensor=non_tensor))
+    if non_tensor:
+        raise NotImplementedError(type(td))
+    structure: dict = {}
+    for path in paths:
+        *parents, leaf = path[len(prefix_dot) :].split(_KEY_SEP)
+        d = structure
+        for part in parents:
+            d = d.setdefault(part, {})
+        d[leaf] = _STRUCTURE_LEAF
+    return TensorDict(structure, batch_size=[])._tensordict.items()
 
 
 class _StoreConnection:

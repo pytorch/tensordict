@@ -62,6 +62,7 @@ from tensordict.store._connection import (
     _client_settings,
     _connect_kwargs,
     _KEY_SEP,
+    _key_structure_items,
     _read_stored_metadata,
     _StoreConnection,
 )
@@ -1640,6 +1641,12 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
                 self._meta_cache.pop(dst, None)
         if plan is None:
             _raise_missing_key(self, "rename_key_", old_key)
+
+    # The keys walk of a tensordict that holds the store, from the key registry
+    # and the metadata (#4337).
+    def _key_structure_items(self):
+        prefix = self._prefix
+        return _key_structure_items(self, self, prefix + _KEY_SEP if prefix else "")
 
     def entry_class(self, key: NestedKey) -> type:
         if isinstance(key, str):
