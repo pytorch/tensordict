@@ -12,7 +12,7 @@
 #   - it was opened before SINCE, when this rule took effect.
 #
 # It only reads the pull requests through the API, and never checks out or runs
-# their code. If a request to the API fails, it stops, and closes nothing more.
+# their code. It closes nothing that it could not check.
 #
 # env:
 #   REPO      owner/name
@@ -23,6 +23,8 @@ set -euo pipefail
 SINCE="${SINCE:-2026-12-30T00:00:00Z}"
 
 message="This pull request was closed without a review, because it is not for an issue labeled \`actionable\`. See [Before you open a pull request](https://github.com/$REPO/blob/main/CONTRIBUTING.md#before-you-open-a-pull-request).
+
+If it is for an issue labeled \`actionable\`, open a new pull request that says \`Closes #N\` for that issue.
 
 If you hit a bug in your own use of tensordict, please open an issue with a minimal script that reproduces it."
 
@@ -48,7 +50,10 @@ unlinked=$(jq -r --arg repo "$REPO" --arg since "$SINCE" --argjson actionable "$
 while read -r number login; do
     [[ -n "$number" ]] || continue
     # "write" covers the maintain role, and "read" the triage role.
-    permission=$(gh api "repos/$REPO/collaborators/$login/permission" --jq .permission)
+    if ! permission=$(gh api "repos/$REPO/collaborators/$login/permission" --jq .permission); then
+        echo "::warning::Could not read the access of $login, so #$number stays open"
+        continue
+    fi
     if [[ "$permission" == admin || "$permission" == write ]]; then
         continue
     fi
