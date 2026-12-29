@@ -93,9 +93,28 @@ def _str_to_dtype(s: str) -> torch.dtype:
     return getattr(torch, s.split(".")[-1])
 
 
+# NumPy has no such dtype: _tensor_to_bytes reads their bytes as uint8
+_DTYPES_WITHOUT_NUMPY = frozenset(
+    {
+        torch.bfloat16,
+        torch.complex32,
+        torch.float4_e2m1fn_x2,
+        torch.float8_e4m3fn,
+        torch.float8_e4m3fnuz,
+        torch.float8_e5m2,
+        torch.float8_e5m2fnuz,
+        torch.float8_e8m0fnu,
+    }
+)
+
+
 def _tensor_to_bytes(tensor: torch.Tensor) -> bytes:
     """Serialize a tensor to raw bytes."""
-    return tensor.detach().contiguous().cpu().numpy().tobytes()
+    tensor = tensor.detach().contiguous().cpu()
+    # a nested tensor goes to numpy(), which raises as for the other dtypes
+    if tensor.dtype in _DTYPES_WITHOUT_NUMPY and not tensor.is_nested:
+        tensor = tensor.reshape(-1).view(torch.uint8)
+    return tensor.numpy().tobytes()
 
 
 def _bytes_to_tensor(

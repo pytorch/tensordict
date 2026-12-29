@@ -1413,6 +1413,9 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         ignore_lock: bool = False,
         non_blocking: bool = False,
     ):
+        # set_ copies into the entry. The validated values that inplace=True
+        # brings are the copies that in-place methods write back: they fit it.
+        copy_into = inplace is True and not validated
         inplace = self._convert_inplace(inplace, key)
         _refuse_packed(value, "A TensorDictStore")
         if not validated:
@@ -1441,6 +1444,8 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
             return self
 
         if isinstance(value, torch.Tensor):
+            if copy_into:
+                value = self._cast_into_entry(key, key_path, value)
             self._run_sync(self._aset_tensor(key_path, value))
             return self
 

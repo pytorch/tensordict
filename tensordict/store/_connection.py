@@ -18,6 +18,7 @@ import threading
 from typing import Any
 
 import torch
+from tensordict.base import _InplaceWriteError
 from tensordict.store._utils import (
     _bytes_to_tensor,
     _compute_byte_ranges,
@@ -396,6 +397,42 @@ class _StoreConnection:
                     self._meta_cache[kp] = (shape, dtype)
 
         return result
+
+    def _cast_into_entry(self, key, key_path: str, value: torch.Tensor):
+        """Returns ``value`` as ``set_`` copies it into the tensor entry ``key_path``, as on a TensorDict.
+
+        The value is cast to the dtype of the entry and broadcast to its shape.
+        It is kept for a new key, for an entry that holds no tensor or
+        elements of different shapes, and by a store without a metadata cache,
+        where the check would cost a round trip on each call.
+        """
+        meta = self._meta_cache
+        if meta is None:
+            return value
+        if key_path not in meta:
+            try:
+                meta = self._run_sync(
+                    self._aget_metadata_batch(
+                        [key_path],
+                        non_tensor={},
+                        # a lazy store also keeps the layout of each entry
+                        layouts=getattr(self, "_layouts", None),
+                    )
+                )
+            except KeyError:
+                return value
+        shape, dtype = meta.get(key_path, (None, None))
+        if shape is None or (value.dtype == dtype and list(value.shape) == shape):
+            return value
+        # the shape of a read: a lazy store can hold its stack dim first
+        shape = [*self.batch_size, *shape[self.batch_dims :]]
+        try:
+            return _prepare_indexed_value(value, shape, dtype, ...)
+        except RuntimeError as err:
+            raise _InplaceWriteError(
+                f"Failed to update {key!r} in {type(self).__name__}: the value of "
+                f"shape {value.shape} does not fit the entry of shape {torch.Size(shape)}"
+            ) from err
 
     async def _adel_key(self, key_path: str):
         """Delete a key's data, metadata, and registry entry."""
