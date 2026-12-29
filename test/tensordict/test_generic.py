@@ -18311,6 +18311,22 @@ print("done")
         assert td is td3
         assert "d" not in td
 
+    def test_split_keys_inplace_key_then_parent(self):
+        # a nested key and then its parent, with inplace=True: by hash seed,
+        # the parent was deleted first, and the nested key then raised a
+        # KeyError after the entries were gone
+        names = [f"n{i}" for i in range(10)]
+        source = {name: TensorDict(b=torch.zeros(3), c=torch.ones(3)) for name in names}
+        td = TensorDict(source, batch_size=[3])
+        td["d"] = torch.zeros(3)
+        expected = td.split_keys([(name, "b") for name in names], names)
+        out = td.split_keys([(name, "b") for name in names], names, inplace=True)
+        assert out[-1] is td
+        assert list(td.keys()) == ["d"]
+        for part, expected_part in zip(out, expected):
+            assert set(part.keys(True, True)) == set(expected_part.keys(True, True))
+        assert set(out[1].keys(True, True)) == {(name, "c") for name in names}
+
     @staticmethod
     def _split_keys_rollout():
         return TensorDict(
