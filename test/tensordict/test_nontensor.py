@@ -3315,6 +3315,25 @@ class TestNonTensorData:
         assert data_memmap.is_memmap()
         assert data_memmap._is_memmap
 
+    def test_memmap_stack_no_rows(self, tmp_path):
+        # memmap() saves a stack without rows, as memmap_() does
+        td = TensorDict(
+            text=NonTensorStack("a", "b"), x=torch.zeros(2), batch_size=[2]
+        )[:0]
+        saved = td.memmap(tmp_path / "td")
+        assert isinstance(saved.get("text"), NonTensorStack)
+        assert saved.get("text").batch_size == (0,)
+        # locked, as the other saved entries
+        assert saved.get("text").is_locked
+        loaded = TensorDict.load_memmap(tmp_path / "td")
+        assert isinstance(loaded.get("text"), NonTensorStack)
+        assert loaded.get("text").batch_size == (0,)
+        assert loaded.get("text").tolist() == []
+        stack = NonTensorStack("a", "b")[:0].memmap(tmp_path / "stack")
+        assert isinstance(stack, NonTensorStack) and stack.batch_size == (0,)
+        stack = NonTensorStack("a", "b")[:0].memmap(tmp_path / "t", num_threads=2)
+        assert stack.batch_size == (0,) and stack.is_locked
+
     @pytest.mark.parametrize(
         "value",
         [

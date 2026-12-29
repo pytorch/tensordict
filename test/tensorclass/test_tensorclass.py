@@ -8566,6 +8566,43 @@ class TestTensorClass:
             tc.update_(source(a=torch.full((3,), 5.0), c=torch.ones(3)))
         assert (tc.a == 5).all() and (tc.b == 3).all() and tc.c is None
 
+    def test_update_keys_to_update_non_tensor(self):
+        # update writes only the non-tensor values that keys_to_update
+        # selects, as update_ does
+        class TC(TensorClass):
+            x: torch.Tensor
+            s: str = None
+
+        class Other(TensorClass):
+            x: torch.Tensor
+            nope: str = None
+
+        def make(cls, key, s, value):
+            return cls.from_tensordict(
+                TensorDict(x=torch.full((2,), value), batch_size=[2]),
+                non_tensordict={key: s},
+            )
+
+        tc = make(TC, "s", "a", 0.0)
+        tc.update(make(TC, "s", "b", 1.0), keys_to_update=["x"])
+        assert tc.x.tolist() == [1.0, 1.0] and tc.s == "a"
+        tc.update(make(TC, "s", "c", 2.0), keys_to_update=[("s",)])
+        assert tc.x.tolist() == [1.0, 1.0] and tc.s == "c"
+        tc.update(make(TC, "s", "d", 3.0))
+        assert tc.x.tolist() == [3.0, 3.0] and tc.s == "d"
+
+        # a value that is not a field raises, also when keys_to_update leaves
+        # it out or is invalid, as before
+        other = make(Other, "nope", "v", 4.0)
+        for keys_to_update in (["x"], ["x", "nope"], [5], "x"):
+            with pytest.raises(AttributeError, match="no such field"):
+                tc.update(other, keys_to_update=keys_to_update)
+        assert tc.x.tolist() == [3.0, 3.0] and "nope" not in tc._non_tensordict
+        # a key that is not a str or a tuple raises the error of TensorDict
+        with pytest.raises(RuntimeError, match="Sequence<NestedKey>"):
+            tc.update(make(TC, "s", "e", 5.0), keys_to_update=["x", np.array([1, 2])])
+        assert tc.x.tolist() == [3.0, 3.0] and tc.s == "d"
+
     @pytest.mark.parametrize("source_type", ["tensordict", "dict"])
     def test_update_at_lazy_stack(self, source_type):
         @tensorclass
