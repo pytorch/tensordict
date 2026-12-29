@@ -3150,8 +3150,9 @@ def _clone_leaf(value: Any) -> Any:
     if torch.overrides.is_tensor_like(value):
         return torch.clone(value)
     try:
-        # str, int, None, arrays
-        return copy.copy(value)
+        # str, int, None, arrays, and other objects: a deep copy, so that
+        # nothing in the result (a tensor an object holds) is shared
+        return copy.deepcopy(value)
     except Exception:
         # a value that cannot be copied raises the TypeError of torch.clone
         return torch.clone(value)

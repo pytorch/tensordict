@@ -21315,10 +21315,34 @@ print("done")
         out = getattr(out, "data", out)
         assert type(out) is ScalarLike
         assert out.t.data_ptr() != src.t.data_ptr()
+
+        # an object that holds a tensor is copied deeply: nothing is shared
+        class Holder:
+            def __init__(self, t):
+                self.t = t
+
+        class NoDeepCopy:
+            def __deepcopy__(self, memo):
+                raise RuntimeError("no deep copy")
+
+        src = Holder(torch.zeros(2))
+        td = TensorDict()
+        td.update({"k": {"q": src} if nested else src}, clone=True)
+        out = td.get(("k", "q") if nested else "k")
+        out = getattr(out, "data", out)
+        assert type(out) is Holder
+        assert out.t.data_ptr() != src.t.data_ptr()
+        # a shallow copy that raises does not matter: the copy is deep
+        nocopy = NoCopy()
+        td = TensorDict()
+        td.update({"k": {"q": nocopy} if nested else nocopy}, clone=True)
+        out = td.get(("k", "q") if nested else "k")
+        out = getattr(out, "data", out)
+        assert type(out) is NoCopy and out is not nocopy
         # a value that cannot be copied raises the TypeError of torch.clone
         with pytest.raises(TypeError, match="clone"):
             TensorDict().update(
-                {"k": {"q": NoCopy()} if nested else NoCopy()}, clone=True
+                {"k": {"q": NoDeepCopy()} if nested else NoDeepCopy()}, clone=True
             )
 
     @set_list_to_stack(True)
