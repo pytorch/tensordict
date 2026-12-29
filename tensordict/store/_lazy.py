@@ -42,6 +42,7 @@ from tensordict.base import (
 from tensordict.store._connection import (
     _client_settings,
     _connect_kwargs,
+    _key_structure_items,
     _read_stored_metadata,
     _StoreConnection,
 )
@@ -498,6 +499,11 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
             "Cannot rename keys on a stack element view. "
             "Rename on the parent LazyStackedTensorDictStore instead."
         )
+
+    # The keys walk of a tensordict that holds the store, from the key registry
+    # and the metadata (#4337).
+    def _key_structure_items(self):
+        return _key_structure_items(self, self._parent, "")
 
     def entry_class(self, key: NestedKey) -> type:
         return self._parent.entry_class(key)
@@ -2028,6 +2034,11 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
                 self._meta_cache.pop(dst_kp, None)
         if plan is None:
             _raise_missing_key(self, "rename_key_", old_key)
+
+    # The keys walk of a tensordict that holds the store, from the key registry
+    # and the metadata (#4337).
+    def _key_structure_items(self):
+        return _key_structure_items(self, self, "")
 
     def entry_class(self, key: NestedKey) -> type:
         if isinstance(key, str):

@@ -4879,9 +4879,15 @@ class _TensorDictKeysView:
         if _is_packed(type(tensordict)):
             return tensordict._tensordict.items()
         if isinstance(tensordict, TensorDictBase):
-            # TensorDictStore (#4337) and the other tensordicts that read their
-            # entries on demand. A store reads non-tensor data back as the raw
-            # value, which the walk would take for a leaf: raise, as before.
+            key_structure_items = getattr(
+                type(tensordict), "_key_structure_items", None
+            )
+            if key_structure_items is not None:
+                # a store lists its keys without reading its data (#4337)
+                return key_structure_items(tensordict)
+            # The other tensordicts that read their entries on demand. A value
+            # that is not a tensor nor a tensor collection would be taken for a
+            # leaf: raise, as before.
             items = [
                 (key, tensordict._get_str(key, NO_DEFAULT)) for key in tensordict.keys()
             ]
