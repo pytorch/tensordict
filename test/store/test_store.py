@@ -2277,6 +2277,67 @@ class TestTensorDictStore:
         store_td.del_("obs")
         assert key_path not in store_td._meta_cache
 
+    @pytest.mark.parametrize("cache_metadata", [True, False])
+    @pytest.mark.parametrize(
+        "write", ["setitem", "update", "non_tensor_data", "nested", "sub"]
+    )
+    # read as the float32 tensor of shape [3]: 7 bytes of JSON fail in
+    # frombuffer, 8 bytes in reshape, and 12 bytes give garbage
+    @pytest.mark.parametrize("value", ["hello", "123456", "0123456789"])
+    def test_non_tensor_replaces_cached_tensor(
+        self, store_kwargs, write, value, cache_metadata
+    ):
+        # #4350: a non-tensor value written over a tensor was read with the
+        # tensor's cached shape and dtype
+        store = TensorDictStore(
+            batch_size=[], cache_metadata=cache_metadata, **store_kwargs
+        )
+        try:
+            key = ("a", "x") if write in ("nested", "sub") else "x"
+            store[key] = torch.zeros(3)
+            if write == "setitem":
+                store["x"] = value
+            elif write == "update":
+                store.update({"x": value})
+            elif write == "non_tensor_data":
+                store["x"] = NonTensorData(value)
+            elif write == "nested":
+                store["a", "x"] = value
+            else:
+                store["a"]["x"] = value
+            assert store[key] == value
+            assert store.get(key) == value
+            assert store.to_tensordict()[key] == value
+        finally:
+            store.clear_redis()
+            store.close()
+
+    @pytest.mark.parametrize("cache_metadata", [True, False])
+    def test_tensor_replaces_non_tensor_new_store(self, store_kwargs, cache_metadata):
+        # #4351: a tensor write merged its metadata into the old entry's on
+        # the server, so a tensor over a string kept the string's fields, and a
+        # new store object read the tensor as a string
+        store = TensorDictStore(
+            batch_size=[], cache_metadata=cache_metadata, **store_kwargs
+        )
+        try:
+            store["x"] = "hello"
+            store["x"] = torch.arange(3)
+            store["y"] = torch.zeros(3)
+            store["y"] = "hello"
+            fresh = TensorDictStore.from_store(td_id=store._td_id, **store_kwargs)
+            try:
+                torch.testing.assert_close(fresh["x"], torch.arange(3))
+                assert fresh["y"] == "hello"
+                meta = fresh._run_sync(fresh._aget_metadata("x"))
+                assert meta["is_non_tensor"] == "0"
+                assert (meta["shape"], meta["dtype"]) == ("[3]", "torch.int64")
+            finally:
+                fresh.close()
+        finally:
+            store.clear_redis()
+            store.close()
+
 
 def _indexed_store(store_kwargs, stacked, source):
     if stacked:
