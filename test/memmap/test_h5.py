@@ -6277,15 +6277,16 @@ def test_update_inplace_file_rows_into_held_file(tmp_path):
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_update_inplace_shorter_lazy_source_into_held_file(tmp_path):
-    # #4182: with another number of rows, the entry becomes a lazy stack in
-    # memory, as before
+    # #4182, #4309: with another number of rows, inplace=True raises, as for
+    # a TensorDict entry, and the file keeps its rows
     old = TensorDict(x=torch.zeros(3), batch_size=[3])
     file = PersistentTensorDict.from_dict(old, filename=tmp_path / "file.h5")
     td = TensorDict(n=file)
     source = lazy_stack([TensorDict(x=torch.ones(())) for _ in range(2)])
-    td.update({"n": source}, inplace=True, update_batch_size=True)
-    assert td["n"].batch_size == (2,)
-    assert (td["n", "x"] == 1).all()
+    with pytest.raises(RuntimeError, match="update was called with inplace=True"):
+        td.update({"n": source}, inplace=True, update_batch_size=True)
+    assert td["n"] is file
+    assert file.batch_size == (3,)
     assert (file["x"] == 0).all()
     file.close()
 
