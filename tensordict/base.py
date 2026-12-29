@@ -8,6 +8,7 @@ from __future__ import annotations
 import abc
 import bisect
 import collections
+import copy
 import enum
 import gc
 import importlib
@@ -3137,6 +3138,24 @@ def _flatten_keys_leaves(
                 for subkey, subval in _flatten_keys_leaves(val, is_leaf)
             )
     return result
+
+
+def _clone_leaf(value: Any) -> Any:
+    """Returns a copy of a leaf of a value that ``update(clone=True)`` copies with ``tree_map``."""
+    # tensors and tensor collections
+    if hasattr(value, "clone"):
+        return value.clone()
+    # a tensor-like without a clone method: torch.clone dispatches to its
+    # __torch_function__, which gives a copy that shares nothing
+    if torch.overrides.is_tensor_like(value):
+        return torch.clone(value)
+    try:
+        # str, int, None, arrays, and other objects: a deep copy, so that
+        # nothing in the result (a tensor an object holds) is shared
+        return copy.deepcopy(value)
+    except Exception:
+        # a value that cannot be copied raises the TypeError of torch.clone
+        return torch.clone(value)
 
 
 def _is_leaf_nontensor(cls: Type) -> bool:
@@ -8951,7 +8970,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             if clone and hasattr(value, "clone"):
                 value = value.clone()
             elif clone:
-                value = tree_map(torch.clone, value)
+                # tensors are cloned, other leaves (str, int, None) copied
+                value = tree_map(_clone_leaf, value)
             elif (
                 (
                     value is self

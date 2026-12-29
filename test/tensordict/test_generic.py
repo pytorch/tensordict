@@ -21259,6 +21259,92 @@ print("done")
             assert out.batch_size == ()
         assert not [w for w in record if issubclass(w.category, FutureWarning)]
 
+    @pytest.mark.parametrize("value", ["abc", 3, 2.5, [1, 2], None, {"b": "s"}])
+    def test_update_clone_non_tensor(self, value):
+        # clone=True raised a TypeError for a value that is not a tensor: it
+        # gives the entries of clone=False
+        td, expected = TensorDict(), TensorDict()
+        td.update({"a": value}, clone=True)
+        expected.update({"a": value})
+        assert set(td.keys(True, True)) == set(expected.keys(True, True))
+        for key, val in expected.items(True, True):
+            assert type(td.get(key)) is type(val)
+            if isinstance(val, torch.Tensor):
+                assert (td.get(key) == val).all()
+            else:
+                assert td[key] == expected[key]
+
+    @pytest.mark.parametrize("sub", [False, True])
+    def test_update_clone_array(self, sub):
+        # clone=True raised for a NumPy array, which clone=False shares: it is
+        # copied
+        array, t = np.zeros(2), torch.zeros(2)
+        td = TensorDict(batch_size=[2])
+        dest = td._get_sub_tensordict(slice(None)) if sub else td
+        dest.update({"a": array, "n": {"b": [1.0, 2.0], "t": t}}, clone=True)
+        array += 1
+        t += 1
+        assert (td["a"] == 0).all()
+        assert (td["n", "t"] == 0).all()
+        assert (
+            td["n", "b"] == torch.tensor([1.0, 2.0], dtype=td["n", "b"].dtype)
+        ).all()
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_update_clone_tensor_like(self, nested):
+        # a tensor-like without a clone method goes through torch.clone, as
+        # before: the stored value shares nothing with the source
+        class ScalarLike:
+            def __init__(self, t):
+                self.t = t
+
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                if func is torch.clone:
+                    return cls(args[0].t.clone())
+                return NotImplemented
+
+        class NoCopy:
+            def __copy__(self):
+                raise RuntimeError("no copy")
+
+        src = ScalarLike(torch.zeros(2))
+        td = TensorDict()
+        td.update({"k": {"q": src} if nested else src}, clone=True)
+        out = td.get(("k", "q") if nested else "k")
+        out = getattr(out, "data", out)
+        assert type(out) is ScalarLike
+        assert out.t.data_ptr() != src.t.data_ptr()
+
+        # an object that holds a tensor is copied deeply: nothing is shared
+        class Holder:
+            def __init__(self, t):
+                self.t = t
+
+        class NoDeepCopy:
+            def __deepcopy__(self, memo):
+                raise RuntimeError("no deep copy")
+
+        src = Holder(torch.zeros(2))
+        td = TensorDict()
+        td.update({"k": {"q": src} if nested else src}, clone=True)
+        out = td.get(("k", "q") if nested else "k")
+        out = getattr(out, "data", out)
+        assert type(out) is Holder
+        assert out.t.data_ptr() != src.t.data_ptr()
+        # a shallow copy that raises does not matter: the copy is deep
+        nocopy = NoCopy()
+        td = TensorDict()
+        td.update({"k": {"q": nocopy} if nested else nocopy}, clone=True)
+        out = td.get(("k", "q") if nested else "k")
+        out = getattr(out, "data", out)
+        assert type(out) is NoCopy and out is not nocopy
+        # a value that cannot be copied raises the TypeError of torch.clone
+        with pytest.raises(TypeError, match="clone"):
+            TensorDict().update(
+                {"k": {"q": NoDeepCopy()} if nested else NoDeepCopy()}, clone=True
+            )
+
     @set_list_to_stack(True)
     def test_update_nested_dict(self):
         t = TensorDict({"a": {"d": [[[0]] * 3] * 2}}, [2, 3])

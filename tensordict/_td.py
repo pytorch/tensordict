@@ -4210,7 +4210,8 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
             if clone and hasattr(value, "clone"):
                 value = value.clone()
             elif clone:
-                value = tree_map(torch.clone, value)
+                # tensors are cloned, other leaves (str, int, None) copied
+                value = tree_map(_td_base._clone_leaf, value)
             elif value is self and (keys_to_update is None or firstkey not in keys):
                 # with keys_to_update, a merge of self into a sub-tensordict
                 # can leave out the entry that holds the sub-tensordict
