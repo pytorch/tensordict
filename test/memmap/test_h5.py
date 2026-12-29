@@ -2679,6 +2679,95 @@ class TestH5Serialization:
             read_only.del_(("a", ""))
         read_only.close()
 
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_rename_key_to_slash_part_deletes_nothing(self, tmp_path, nested):
+        # #4294: ("n", "/") is the path "n//", which is "n": rename_key_
+        # deleted it to make room, then moved "a" there
+        td = TensorDict(
+            a=torch.zeros(3),
+            n={"a": torch.ones(3), "n": {"a": torch.full((3,), 2.0)}},
+            batch_size=[3],
+        )
+        root = td.to_h5(tmp_path / "file.h5")
+        with pytest.raises(KeyError, match="already present"):
+            (root["n"] if nested else root).rename_key_("a", ("n", "/"))
+        root.close()
+        reopened = PersistentTensorDict.from_h5(tmp_path / "file.h5", mode="r")
+        assert (reopened.to_tensordict() == td).all()
+        assert set(reopened.keys(True)) == set(td.keys(True))
+        # a read-only file raises its own error, as before
+        with pytest.raises(KeyError, match="no write intent"):
+            (reopened["n"] if nested else reopened).rename_key_("a", ("n", "/"))
+        reopened.close()
+
+    @pytest.mark.parametrize(
+        "key",
+        [
+            ("", "a"),
+            ("n", "", "a"),
+            ("n", "", "b"),
+            ("", "n", "a"),
+            ("", "", "b"),
+            ("", "x", "b"),
+        ],
+        ids=repr,
+    )
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("op", ["set", "set_str", "update"])
+    def test_set_empty_key_part_writes_nothing(self, tmp_path, key, nested, op):
+        # #4293: ("", "a") is the path "/a", the root's "a": set replaced it,
+        # or wrote a new root entry such as "b" or ("x", "b"), then raised a
+        # KeyError for ""
+        td = TensorDict(
+            a=torch.zeros(3),
+            n={"a": torch.ones(3), "n": {"a": torch.full((3,), 2.0)}},
+            batch_size=[3],
+        )
+        root = td.to_h5(tmp_path / "file.h5")
+        h5td = root["n"] if nested else root
+        with pytest.raises(KeyError, match="key  not found in PersistentTensorDict"):
+            if op == "set":
+                h5td.set(key, torch.full((3,), 7.0))
+            elif op == "set_str":
+                h5td.set(key, "s")
+            else:
+                h5td.update({key: torch.full((3,), 7.0)})
+        root.close()
+        reopened = PersistentTensorDict.from_h5(tmp_path / "file.h5")
+        assert (reopened.to_tensordict() == td).all()
+        assert set(reopened.keys(True)) == set(td.keys(True))
+        reopened.close()
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_set_inplace_empty_key_part_unchanged(self, tmp_path, nested):
+        # #4293: in-place writes raise before they write, with the errors of h5py,
+        # and set(inplace=True) of a missing key writes nothing stray
+        td = TensorDict(
+            a=torch.zeros(3),
+            n={"a": torch.ones(3), "n": {"a": torch.full((3,), 2.0)}},
+            batch_size=[3],
+        )
+        root = td.to_h5(tmp_path / "file.h5")
+        h5td = root["n"] if nested else root
+        v = torch.full((3,), 7.0)
+        with pytest.raises(TypeError, match="A name should be string or bytes"):
+            h5td.set_(("", "n"), v)
+        with pytest.raises(TypeError, match="A name should be string or bytes"):
+            h5td.set(("", "n"), v, inplace=True)
+        with pytest.raises(TypeError, match="A name should be string or bytes"):
+            h5td.set_at_(("", "n"), 9.0, 0)
+        with pytest.raises(KeyError, match="Unable to synchronously open object"):
+            h5td.set_at_(("", "b"), 9.0, 0)
+        with pytest.raises(KeyError, match="not found in PersistentTensorDict"):
+            h5td.set_(("", "b"), v)
+        with pytest.raises(KeyError, match="key  not found in PersistentTensorDict"):
+            h5td.set(("", "b"), v, inplace=True)
+        root.close()
+        reopened = PersistentTensorDict.from_h5(tmp_path / "file.h5")
+        assert (reopened.to_tensordict() == td).all()
+        assert set(reopened.keys(True)) == set(td.keys(True))
+        reopened.close()
+
     def test_create_nested_existing(self, tmp_path):
         # A string key replaces the existing entry. A tuple key keeps the
         # groups already on the path, as in TensorDict (#3008).

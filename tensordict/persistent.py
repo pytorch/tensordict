@@ -1956,6 +1956,12 @@ class _ZarrBackend(_PersistentBackend):
     def move(self, file, old_key, new_key) -> None:
         if self.contains(file, new_key):
             raise KeyError(f"key {new_key} already present in TensorDict.")
+        if not old_key.strip("/") and not file.read_only:
+            # #4294: the path names the group itself, which the copy below
+            # would copy into its own child, then delete. zarr raises first
+            # where it finds no node, as before, else h5py's error:
+            file[old_key]
+            raise KeyError(f"key {old_key} not found in TensorDict.")
         try:
             file.move(old_key, new_key)
             self._after_structural_change(file)
@@ -3371,6 +3377,14 @@ class PersistentTensorDict(
             # neither key lies under the other
             and old[: len(new)] != new
             and new[: len(old)] != old
+            # #4294: a key with an empty part names another entry, or on zarr
+            # the group itself (h5py raises for it): the move below raises
+            and (
+                all(part.strip("/") for part in new)
+                or not (self.backend == "zarr" or new_path.strip("/"))
+                # a read-only file raises its error from the delete, as before
+                or self._storage_is_read_only()
+            )
             and self._backend.contains(self.file, new_path)
             and self._backend.contains(self.file, old_path)
         ):
@@ -3444,12 +3458,48 @@ class PersistentTensorDict(
         # delete first would raise a KeyError instead).
         path = self._process_key(key, new=True)
         if not self._storage_is_read_only() and self._backend.contains(self.file, path):
+            if error := self._empty_part_write_error((key,)):
+                # #4293: the path names the group itself or another entry
+                raise ValueError(error)
             # #4273: create_nested replaces the entry as on main; only del_
             # and pop refuse an empty key part
             self._del((key,), _check_path=False)
         self._backend.create_group(self.file, path)
         target_td = self._get_str(key, default=NO_DEFAULT)
         return target_td
+
+    def _empty_part_write_error(self, key: tuple, node=None) -> str | None:
+        """The error of a write at ``key`` that would replace data the key does not name, or ``None`` (#4293).
+
+        zarr reads a path without its empty parts: a key that is empty, or has
+        a part that is empty or holds only slashes, names the group itself or
+        another entry. Called where the write would delete or overwrite an
+        existing entry, with its ``node`` if read.
+        """
+        if (
+            self.backend != "zarr"
+            or (key and all(part.strip("/") for part in key))
+            or self._storage_is_read_only()
+        ):
+            return None
+        path = self._process_key(key, new=True)
+        if node is None:
+            # the node that zarr reads at the path, without its empty parts:
+            # the consolidated metadata of a group opened on its own does not
+            # list ""
+            name = "/".join(part for part in path.split("/") if part)
+            try:
+                node = self.file[name] if name else self.file
+            except self._backend.missing_errors:
+                return None
+        if not self._backend.is_array(node) and not any(self._backend.keys(node)):
+            # an empty group loses nothing
+            return None
+        return f"Cannot write the key {key[0] if len(key) == 1 else key!r}: " + (
+            "an empty key part names another entry."
+            if "/".join(key).strip("/")
+            else "an empty key names the group itself."
+        )
 
     # Override: an existing group on the path keeps its entries.
     def _create_nested_tuple(self, key):
@@ -3468,6 +3518,15 @@ class PersistentTensorDict(
                     # a locked sub-tensordict is not written into: creating
                     # the group raises for the existing name, as before
                     self._backend.create_group(self.file, key[0])
+                if (
+                    len(key) == 2
+                    and not key[0].strip("/")
+                    and key[1].strip("/")
+                    and (error := self._empty_part_write_error(key))
+                ):
+                    # #4293: the group that key[0] names is this one: creating
+                    # key[1] there would replace an entry of this group
+                    raise ValueError(error)
                 # a sub-tensordict read before under this key would keep a
                 # replaced group
                 self._forget_nested(key)
@@ -3823,8 +3882,17 @@ class PersistentTensorDict(
             # a group in the path may be locked without self (#3989)
             written = key if self._is_locked or len(key) > 1 else None
             # could be called before but will go under further refactoring of set
+            parts = key
             key = self._process_key(key)
             array = self.file[key]
+            if (
+                self.backend == "zarr"
+                and self._backend.is_array(array)
+                and (error := self._empty_part_write_error(parts, array))
+            ):
+                # #4293: zarr reads the path without its empty parts: the
+                # write would go into another entry
+                raise ValueError(error)
             # a write into a dataset leaves the groups as they are
             keep_groups = written is not None and self._backend.is_array(array)
             stack = non_tensor and (
@@ -3868,11 +3936,27 @@ class PersistentTensorDict(
             if written is not None:
                 self._erase_owner_cache(written, keep_groups)
         else:
+            if (
+                not first_key
+                and len(key) > 1
+                and key[-1].strip("/")
+                and self.backend == "h5"
+                and not self._storage_is_read_only()
+            ):
+                # #4293: h5 writes ("", "b") or ("", "n", "b") from the root of
+                # the file ("/b", "/n/b"), then raises for the group "": raise
+                # first
+                self._get_tuple(key[:1], default=NO_DEFAULT)
+            parts = key
             key = self._process_key(key, new=True)
             self._backend.check_storable(value, self._dataset_kwargs)
             if not self._backend.try_create_dataset(
                 self.file, key, value, self._dataset_kwargs
             ):
+                if error := self._empty_part_write_error(parts):
+                    # #4293: zarr reads the path without its empty parts: it
+                    # names the group itself or another entry
+                    raise ValueError(error)
                 warnings.warn(
                     "Replacing an array with another one is inefficient. "
                     "Consider using different names or populating in-place using `inplace=True`."

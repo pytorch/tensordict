@@ -3521,6 +3521,185 @@ class TestZarrWriteOps:
         ztd.del_("n/")
         assert set(ztd.keys(True)) == {"a"}
 
+    @pytest.mark.parametrize(
+        "key,op",
+        [
+            (key, op)
+            for key in [
+                "",
+                ("",),
+                "/",
+                ("", ""),
+                ("n", ""),
+                ("n", "/"),
+                ("", "a"),
+                ("n", "", "a"),
+            ]
+            for op in [
+                "create_nested",
+                "set",
+                "set_str",
+                "setitem",
+                "update",
+                "update_td",
+            ]
+            # td[key] = value raises a TypeError for the other keys, as before
+            if op != "setitem" or key in (("", "a"), ("n", "", "a"))
+            # a TensorDict source merges {"a": value} into the group that ""
+            # names, as on main
+            if op != "update_td" or key not in (("", "a"), ("n", "", "a"))
+        ],
+        ids=repr,
+    )
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_write_empty_key_part_replaces_nothing(self, tmp_path, key, nested, op):
+        # #4293: zarr read the path without its empty parts, so the key named
+        # the group itself or another entry, which the write replaced: ""
+        # deleted the whole store, and ("n", "") emptied "n"
+        td = TensorDict(
+            a=torch.zeros(3),
+            n={"a": torch.ones(3), "n": {"a": torch.full((3,), 2.0)}},
+            batch_size=[3],
+        )
+        ztd = td.to_zarr(tmp_path / "s.zarr")
+        if nested:
+            ztd = ztd["n"]
+        value = torch.full((3,), 7.0)
+        # with consolidated metadata, zarr raises its own error first for
+        # create_nested(("", "")) at the root, before it writes, as before
+        own_error = (op, key, nested) == ("create_nested", ("", ""), False)
+        with pytest.raises(
+            Exception if own_error else ValueError,
+            match=None if own_error else "Cannot write the key",
+        ):
+            if op == "create_nested":
+                ztd.create_nested(key)
+            elif op == "set":
+                ztd.set(key, value)
+            elif op == "set_str":
+                ztd.set(key, "s")
+            elif op == "setitem":
+                ztd[key] = value
+            elif op == "update":
+                ztd.update({key: value})
+            else:
+                ztd.update(TensorDict({key: value}, batch_size=[3]))
+        reopened = PersistentTensorDict.from_zarr(tmp_path / "s.zarr", mode="r")
+        assert (reopened.to_tensordict() == td).all()
+        assert set(reopened.keys(True)) == set(td.keys(True))
+
+    @pytest.mark.parametrize("key", ["", ("",), ("n", "")], ids=repr)
+    def test_write_empty_key_part_group_replaces_nothing(self, tmp_path, key):
+        # #4293: in a group opened on its own, set("") replaced the group's
+        # entries with the tensor
+        td = TensorDict(
+            a=torch.zeros(3),
+            n={"a": torch.ones(3), "n": {"a": torch.full((3,), 2.0)}},
+            batch_size=[3],
+        )
+        td.to_zarr(tmp_path / "s.zarr")
+        ztd = PersistentTensorDict(
+            group=zarr.open_group(tmp_path / "s.zarr", mode="r+")["n"],
+            backend="zarr",
+            mode="r+",
+        )
+        with pytest.raises(ValueError, match="Cannot write the key"):
+            ztd.set(key, torch.full((3,), 7.0))
+        reopened = PersistentTensorDict.from_zarr(tmp_path / "s.zarr", mode="r")
+        assert (reopened.to_tensordict() == td).all()
+        assert set(reopened.keys(True)) == set(td.keys(True))
+
+    @pytest.mark.parametrize("key", [("", "a"), ("", "n")], ids=repr)
+    def test_create_nested_through_locked_empty_key_handle(self, tmp_path, key):
+        # #4293: a locked tensordict read at "" is not written into: zarr
+        # raises for the existing group, as before
+        from zarr.errors import ContainsGroupError
+
+        td = TensorDict(
+            a=torch.zeros(3),
+            n={"a": torch.ones(3), "n": {"a": torch.full((3,), 2.0)}},
+            batch_size=[3],
+        )
+        ztd = td.to_zarr(tmp_path / "s.zarr")
+        ztd[""].lock_()
+        with pytest.raises(ContainsGroupError):
+            ztd.create_nested(key)
+        reopened = PersistentTensorDict.from_zarr(tmp_path / "s.zarr", mode="r")
+        assert (reopened.to_tensordict() == td).all()
+        assert set(reopened.keys(True)) == set(td.keys(True))
+
+    def test_write_empty_key_part_unchanged(self, tmp_path):
+        # #4293: a key with an empty part that names no entry, and a string
+        # key that holds a path, write as before
+        td = TensorDict(
+            a=torch.zeros(3),
+            n={"a": torch.ones(3), "n": {"a": torch.full((3,), 2.0)}},
+            batch_size=[3],
+        )
+        ztd = td.to_zarr(tmp_path / "s.zarr")
+        # a group made by the call itself has nothing to lose
+        ztd["n"].create_nested(("n", "n", ""))
+        ztd.create_nested(("x", ""))
+        ztd.set(("y", "", "b"), torch.full((3,), 7.0))
+        reopened = PersistentTensorDict.from_zarr(tmp_path / "s.zarr", mode="r")
+        assert {("n", "n", "n"), "x", ("y", "b")} <= set(reopened.keys(True))
+        assert (reopened["y", "b"] == 7).all()
+        for key in td.keys(True, True):
+            assert (reopened[key] == td[key]).all()
+        # the key names the group of the tensordict it is written to
+        with pytest.raises(ValueError, match="an empty key names the group itself"):
+            ztd["n"].set("", torch.full((3,), 7.0))
+
+    def test_write_through_empty_key_handle_unchanged(self, tmp_path):
+        # #4293: a tensordict read at an empty key part is the group itself:
+        # it writes the entries it lists, as before
+        td = TensorDict(
+            a=torch.zeros(3),
+            n={"a": torch.ones(3), "n": {"a": torch.full((3,), 2.0)}},
+            batch_size=[3],
+        )
+        ztd = td.to_zarr(tmp_path / "s.zarr")
+        ztd[""].set_("a", torch.full((3,), 5.0))
+        ztd.get(("",)).set("a", torch.full((3,), 6.0))
+        ztd["n", ""]["a"] = torch.full((3,), 7.0)
+        ztd["n", ""].update({"b": torch.full((3,), 8.0)})
+        reopened = PersistentTensorDict.from_zarr(tmp_path / "s.zarr", mode="r")
+        assert (reopened["a"] == 6).all()
+        assert (reopened["n", "a"] == 7).all()
+        assert (reopened["n", "b"] == 8).all()
+        assert (reopened["n", "n", "a"] == 2).all()
+
+    @pytest.mark.parametrize("key", ["", (), ("",), "/", "//", ("", "")], ids=repr)
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_rename_key_naming_group_renames_nothing(self, tmp_path, key, nested):
+        # #4294: the path of the key named the group itself, which was copied
+        # into its child "new", then deleted with the whole store. In a nested
+        # tensordict, the copy never ended.
+        td = TensorDict(a=torch.zeros(3), n={"b": torch.ones(3)}, batch_size=[3])
+        ztd = td.to_zarr(tmp_path / "s.zarr")
+        with pytest.raises(KeyError, match="not found in TensorDict"):
+            (ztd["n"] if nested else ztd).rename_key_(key, "new")
+        reopened = PersistentTensorDict.from_zarr(tmp_path / "s.zarr", mode="r")
+        assert (reopened.to_tensordict() == td).all()
+        assert set(reopened.keys(True)) == set(td.keys(True))
+
+    @pytest.mark.parametrize("new_key", ["/", "//", ("n", "/")], ids=repr)
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_rename_key_to_slash_deletes_nothing(self, tmp_path, new_key, nested):
+        # #4294: "/" named the group itself, and ("n", "/") named "n": the
+        # existing entry was deleted before the move
+        td = TensorDict(
+            a=torch.zeros(3),
+            n={"a": torch.ones(3), "n": {"a": torch.ones(3)}},
+            batch_size=[3],
+        )
+        ztd = td.to_zarr(tmp_path / "s.zarr")
+        with pytest.raises(KeyError, match="already present"):
+            (ztd["n"] if nested else ztd).rename_key_("a", new_key)
+        reopened = PersistentTensorDict.from_zarr(tmp_path / "s.zarr", mode="r")
+        assert (reopened.to_tensordict() == td).all()
+        assert set(reopened.keys(True)) == set(td.keys(True))
+
     def test_rename_clash_deep_renames_nothing(self, tmp_path):
         # #2979: a clash two levels down raises before any name is set, as on
         # TensorDict
