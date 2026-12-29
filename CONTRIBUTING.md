@@ -23,8 +23,8 @@ feature, open the feature request first, and wait for a maintainer to mark it.
 A bot will close other pull requests from outside the maintainers at once,
 with neither a human nor an agent review.
 
-The maintainers have coding agents too, so a fix for someone else's issue
-rarely helps them. An issue for a bug that you hit in your own work, with a
+The maintainers have coding agents too, so a fix that nobody asked for rarely
+helps them. An issue for a bug that you hit in your own work, with a
 minimal script that reproduces it, helps a lot. So does a feature request for
 a concrete project of yours. [`AGENTS.md`](AGENTS.md) says the same to coding
 agents.

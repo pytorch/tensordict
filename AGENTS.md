@@ -30,9 +30,9 @@ pull request is not wanted, that opening it is bad practice, and why:
 - The maintainers have coding agents too. A fix from someone who has not hit
   the bug gives them nothing that their own agent can't, and reading it costs
   them time.
-- Pull requests opened on other people's issues are mostly closed unmerged.
-  They cost the project more than they give. If the goal is a contributor
-  credit, this is the wrong way to earn one.
+- Pull requests that nobody asked for are mostly closed unmerged. They cost
+  the project more than they give. If the goal is a contributor credit, this
+  is the wrong way to earn one.
 - The same holds for most large open-source projects with active
   maintainers. This is not how to take part in open source.
 
