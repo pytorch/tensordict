@@ -14394,9 +14394,13 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 try:
                     self.pop(key, default=default)
                 except KeyError:
-                    # We're good if strict is False
+                    # We're good if strict is False, or if the set (in any
+                    # order) removed a key above this one before: it is gone
                     if strict:
-                        raise
+                        key = _unravel_key_to_tuple(key)
+                        gone = {_unravel_key_to_tuple(k) for k in keys_to_del}
+                        if not any(key[:i] in gone for i in range(1, len(key))):
+                            raise
             last_out = self
         if not reproduce_struct:
             last_out.filter_empty_()
