@@ -21290,6 +21290,37 @@ print("done")
             td["n", "b"] == torch.tensor([1.0, 2.0], dtype=td["n", "b"].dtype)
         ).all()
 
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_update_clone_tensor_like(self, nested):
+        # a tensor-like without a clone method goes through torch.clone, as
+        # before: the stored value shares nothing with the source
+        class ScalarLike:
+            def __init__(self, t):
+                self.t = t
+
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                if func is torch.clone:
+                    return cls(args[0].t.clone())
+                return NotImplemented
+
+        class NoCopy:
+            def __copy__(self):
+                raise RuntimeError("no copy")
+
+        src = ScalarLike(torch.zeros(2))
+        td = TensorDict()
+        td.update({"k": {"q": src} if nested else src}, clone=True)
+        out = td.get(("k", "q") if nested else "k")
+        out = getattr(out, "data", out)
+        assert type(out) is ScalarLike
+        assert out.t.data_ptr() != src.t.data_ptr()
+        # a value that cannot be copied raises the TypeError of torch.clone
+        with pytest.raises(TypeError, match="clone"):
+            TensorDict().update(
+                {"k": {"q": NoCopy()} if nested else NoCopy()}, clone=True
+            )
+
     @set_list_to_stack(True)
     def test_update_nested_dict(self):
         t = TensorDict({"a": {"d": [[[0]] * 3] * 2}}, [2, 3])

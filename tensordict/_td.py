@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import copy
 import json
 import os
 import weakref
@@ -4212,9 +4211,7 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
                 value = value.clone()
             elif clone:
                 # tensors are cloned, other leaves (str, int, None) copied
-                value = tree_map(
-                    lambda x: x.clone() if hasattr(x, "clone") else copy.copy(x), value
-                )
+                value = tree_map(_td_base._clone_leaf, value)
             elif value is self and (keys_to_update is None or firstkey not in keys):
                 # with keys_to_update, a merge of self into a sub-tensordict
                 # can leave out the entry that holds the sub-tensordict
