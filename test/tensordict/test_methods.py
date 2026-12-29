@@ -2100,6 +2100,18 @@ class TestTensorDicts(TestTensorDictsBase):
                 torch.testing.assert_close(out[key], func(value, 0, flag))
 
     @pytest.mark.parametrize("name", ["var", "std"])
+    @pytest.mark.parametrize("flag", [False, True])
+    def test_var_std_unbiased_keyword(self, td_name, device, name, flag):
+        td = getattr(self, td_name)(device).float()
+        func = getattr(torch, name)
+        out = func(td, 0, unbiased=flag, keepdim=True)
+        out_all = func(td, unbiased=flag)
+        for key, value in td.items(True, True):
+            if not isinstance(value, UnbatchedTensor):
+                torch.testing.assert_close(out[key], func(value, 0, flag, True))
+                torch.testing.assert_close(out_all[key], func(value, flag))
+
+    @pytest.mark.parametrize("name", ["var", "std"])
     def test_var_std_without_positional_bool_silent(self, td_name, device, name):
         # #3720: calls without a positional bool don't warn, and correction=0
         # by name gives the result of torch's unbiased=False on every leaf.

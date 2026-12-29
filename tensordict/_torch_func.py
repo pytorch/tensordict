@@ -1268,26 +1268,27 @@ def _stack_uninit_params(list_of_params, dim: int = 0, out=None):
     return out
 
 
-def _positional_unbiased_as_correction(args: tuple, kwargs: dict) -> tuple:
-    # #3720: torch's parser has checked the arguments of torch.var and torch.std
-    # against their overloads, so a positional argument after dim, or a bool
-    # alone, is unbiased, which td.var and td.std take as correction
+def _unbiased_as_correction(args: tuple, kwargs: dict) -> tuple:
+    # #3720: torch's parser has checked the overloads. A bool alone, a bool
+    # after dim and unbiased= all specify the correction for td.var and td.std.
     if args and isinstance(args[0], bool):
         return args[1:], {**kwargs, "correction": int(args[0])}
     if len(args) > 1:
         return (args[0], *args[2:]), {**kwargs, "correction": int(args[1])}
+    if "unbiased" in kwargs:
+        kwargs["correction"] = int(kwargs.pop("unbiased"))
     return args, kwargs
 
 
 @implements_for_td(torch.var)
 def _var(td: T, *args: Any, **kwargs: Any) -> T:
-    args, kwargs = _positional_unbiased_as_correction(args, kwargs)
+    args, kwargs = _unbiased_as_correction(args, kwargs)
     return td.var(*args, **kwargs)
 
 
 @implements_for_td(torch.std)
 def _std(td: T, *args: Any, **kwargs: Any) -> T:
-    args, kwargs = _positional_unbiased_as_correction(args, kwargs)
+    args, kwargs = _unbiased_as_correction(args, kwargs)
     return td.std(*args, **kwargs)
 
 

@@ -516,21 +516,22 @@ def test_lazy_get_padded_mixed_dtypes_compiles():
 
 @pytest.mark.parametrize("name", ["var", "std"])
 @pytest.mark.parametrize("flag", [False, True])
-def test_var_std_positional_bool_compiles(name, flag):
-    # #3720: a positional bool is unbiased, as torch reads it, also under
-    # compile, without a graph break
+def test_var_std_unbiased_compiles(name, flag):
     td = TensorDict(
         a=torch.randn(3, 4),
         b=TensorDict(c=torch.randn(3, 2), batch_size=[3]),
         batch_size=[3],
     )
     func = getattr(torch, name)
-    out = torch.compile(lambda td: func(td, 0, flag), fullgraph=True, backend="eager")(
-        td
-    )
+
+    def reduce(td):
+        return func(td, 0, flag), func(td, 0, unbiased=flag)
+
+    out, out_kw = torch.compile(reduce, fullgraph=True, backend="eager")(td)
     expected = getattr(td, name)(0, correction=int(flag))
     for key, value in expected.items(True, True):
         torch.testing.assert_close(out.get(key), value)
+        torch.testing.assert_close(out_kw.get(key), value)
 
 
 def test_setitem_past_batch_dims_raises_compiled():
