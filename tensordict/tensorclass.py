@@ -4769,6 +4769,23 @@ def _update(
         if not type(self).__expected_keys__.issuperset(source_keys):
             _check_field_keys(self, source_keys, keys_to_update)
         if non_tensordict:
+            if keys_to_update is not None and isinstance(keys_to_update, (list, tuple)):
+                # as update_() does: write only the values that the keys
+                # select. Keys that name each of them as a string or a 1-tuple
+                # leave none out.
+                for name in non_tensordict:
+                    if name not in keys_to_update and (name,) not in keys_to_update:
+                        selected = [
+                            _unravel_key_to_tuple(key) for key in keys_to_update
+                        ]
+                        # with an invalid key, the call raises as before
+                        if all(selected):
+                            non_tensordict = {
+                                k: v
+                                for k, v in non_tensordict.items()
+                                if (k,) in selected
+                            }
+                        break
             # a locked instance takes them where it takes the other entries
             _check_field_keys(self, non_tensordict, ignore_lock=source.is_empty())
         self._tensordict.update(
@@ -9273,7 +9290,13 @@ class NonTensorStack(LazyStackedTensorDict):
                 )
             )
         if not inplace:
-            results = self.lazy_stack(results, dim=self.stack_dim)
+            if results:
+                results = self.lazy_stack(results, dim=self.stack_dim)
+            else:
+                # lazy_stack needs members: a stack without any is copied, and
+                # locked as TensorDict._memmap_ locks its result
+                results = self._clone()
+                results._is_locked = True
         else:
             results = self
         if not memmaped and prefix is not None:
