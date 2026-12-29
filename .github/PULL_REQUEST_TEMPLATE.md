@@ -5,10 +5,10 @@ Describe your changes in detail.
 ## Motivation and Context
 
 Why is this change required? What problem does it solve?
-If it fixes an open issue, please link to the issue here.
-You can use the syntax `close #15213` if this solves the issue #15213
+Link the issue that this pull request is for, with `Closes #N`, `Fixes #N`, or
+`Part of #N`.
 
-- [ ] I have raised an issue to propose this change ([required](https://github.com/pytorch/tensordict/issues) for new features and bug fixes)
+- [ ] The issue is labeled `actionable`, or I maintain tensordict (**required**: see [Before you open a pull request](https://github.com/pytorch/tensordict/blob/main/CONTRIBUTING.md#before-you-open-a-pull-request))
 
 ## Types of changes
 

@@ -5,27 +5,24 @@
 [![CPU Benchmarks](https://img.shields.io/badge/Benchmarks-CPU-blue)](https://pytorch.github.io/tensordict/dev/bench/cpu/)
 [![GPU Benchmarks](https://img.shields.io/badge/Benchmarks-GPU-blue)](https://pytorch.github.io/tensordict/dev/bench/gpu/)
 
-We want to make contributing to this project as easy and transparent as
-possible.
+This page says how to report a bug, ask for a feature, and, once a maintainer
+agrees, send a pull request.
 
 [`ARCHITECTURE.md`](ARCHITECTURE.md) maps the code: what each module is for,
 the class hierarchy, and the places a new operation touches.
 
 ## Before you open a pull request
 
-If you don't maintain tensordict, open a pull request only when at least one
-of these holds:
+If you don't maintain tensordict, open a pull request only for an issue
+labeled `actionable`. A maintainer adds that label when they will review an
+outside fix for the issue. Say `Closes #N`, `Fixes #N`, or `Part of #N` for
+that issue in the pull request. A comment such as "I'd like to work on this",
+or a general "PRs welcome", does not make an issue `actionable`. For a
+feature, open the feature request first, and wait for a maintainer to mark it.
 
-- You opened the issue, about a problem you hit.
-- You hit the bug in your own use of tensordict, and the pull request says
-  how.
-- A maintainer agreed in the issue that you take it. A comment such as "I'd
-  like to work on this", a label, or a general "PRs welcome" is not an
-  agreement.
-
-Pull requests that meet none of these three cases will be closed at once,
-with neither a human nor an agent review. For a feature, open the feature request first, and
-wait for a maintainer to agree.
+Pull requests from outside the maintainers that link no `actionable` issue
+will be closed at once, with neither a human nor an agent review. A bot closes
+them.
 
 The maintainers have coding agents too, so a fix for someone else's issue
 rarely helps them. An issue for a bug that you hit in your own work, with a
@@ -101,7 +98,8 @@ means, and what comes back.
   implemented, unless that changes what the user does.
 
 ## Pull Requests
-We actively welcome your pull requests.
+Outside the maintainers, a pull request needs an issue labeled `actionable`:
+see [Before you open a pull request](#before-you-open-a-pull-request).
 
 1. Fork the repo and create your branch from `main`.
 2. If you've added code that should be tested, add tests.
@@ -110,7 +108,7 @@ We actively welcome your pull requests.
 5. Make sure your code lints.
 6. If you haven't already, complete the Contributor License Agreement ("CLA").
 
-When submitting a PR, we encourage you to link it to the related issue (if any) and add some tags to it.
+Link the issue that the pull request is for, with `Closes #N`, `Fixes #N`, or `Part of #N`.
 
 ## Contributor License Agreement ("CLA")
 In order to accept your pull request, we need you to submit a CLA. You only need
