@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import functools
 import io
+import json
 import os
 import posixpath
 import shutil
@@ -35,6 +36,7 @@ from pathlib import Path, PurePosixPath
 
 import numpy as np
 import torch
+from tensordict._utils_key_json import _encode_key_for_filesystem
 from tensordict.memmap import (
     _nested_shape,
     _raise_if_jagged,
@@ -1062,6 +1064,29 @@ def _holds_shadow_tensorclass(value) -> bool:
     return isinstance(value, TensorDictBase)
 
 
+def _has_new_names(td, prefix: Path) -> bool:
+    """Whether a memory-mapped TensorDict has dim names that its ``meta.json`` lacks.
+
+    Names set after ``memmap()`` are not written to the directory, so a pack
+    of it would lose them. The directory is still packed for a tree with a
+    shadow tensorclass, whose fields can hide the methods read here, and for a
+    key that a save with ``robust_key=False`` names another way.
+    """
+    if _holds_shadow_tensorclass(td):
+        return False
+    with open(prefix / "meta.json", "rb") as f:
+        stored = json.loads(f.read()).get("_names")
+    names = list(td.names) if td._has_names() else None
+    # a key named "_names" keeps its entry there (a dict)
+    if stored == names or isinstance(stored, dict):
+        return False
+    return all(
+        _encode_key_for_filesystem(part) == part
+        for key in td.keys(include_nested=True)
+        for part in ((key,) if isinstance(key, str) else key)
+    )
+
+
 def _save_as_archive(
     td,
     archive_path: str | Path,
@@ -1077,7 +1102,8 @@ def _save_as_archive(
 
     If ``td`` is already memory-mapped on disk, its directory is packed
     directly, unless it is a tensorclass that holds no shadow tensorclass,
-    whose directory lacks the class. Otherwise the tensordict is written
+    whose directory lacks the class, or it has dim names that its directory
+    lacks. Otherwise the tensordict is written
     through a metadata-only staging directory next to ``archive_path`` (see
     :func:`_write_archive_from_td`): tensor bytes are streamed from memory
     into the zip in a single pass.
@@ -1106,7 +1132,8 @@ def _save_as_archive(
         if not hidden and (
             not _is_tensorclass(type(td)) or _holds_shadow_tensorclass(td)
         ):
-            return pack_memmap(saved_prefix, archive_path, compression=compression)
+            if not _has_new_names(td, saved_prefix):
+                return pack_memmap(saved_prefix, archive_path, compression=compression)
         # Like the pack, copy the files of the leaves whatever
         # ``copy_existing`` says.
         copy_existing = True

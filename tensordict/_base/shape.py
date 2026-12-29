@@ -20,6 +20,7 @@ from collections.abc import Iterable
 from typing import Callable, List, overload, Sequence, TYPE_CHECKING
 
 import numpy as np
+import tensordict.base as _td_base
 import torch
 from tensordict._archive import _td_method
 from tensordict._nestedkey import NestedKey
@@ -3281,8 +3282,14 @@ class _ShapeOps:
             # count the mask as the leaves do, so that they share one symbol
             # (see _advanced_shape)
             dim = mask_expand.nonzero().shape[0]
+            reads_views = False
         else:
             dim = int(mask.sum().item())
+            # the index of a group of a file, or of a view, is a view
+            reads_views = type(self) is not TensorDict and (
+                type(self)._reads_return_copies is True
+                or type(self) is _td_base._SUBTENSORDICT_TYPE
+            )
         other_dim = self.shape[mask.ndim :]
         batch_size = torch.Size([dim, *other_dim])
         if inplace:
@@ -3305,4 +3312,17 @@ class _ShapeOps:
                 d[key] = _unbatched_with_batch_size(value, batch_size)
             else:
                 d[key] = value[mask_expand]
+        if reads_views:
+            # circular import: persistent imports base
+            from tensordict._td import _view_root
+            from tensordict.persistent import PersistentTensorDict
+
+            view_type = _td_base._SUBTENSORDICT_TYPE
+            for key, value in d.items():
+                # copy the view of a file, which holds no tensorclass that the
+                # copy would turn into a TensorDict
+                if type(value) is view_type and isinstance(
+                    _view_root(value), PersistentTensorDict
+                ):
+                    d[key] = value.to_tensordict()
         return TensorDict(device=self.device, source=d, batch_size=batch_size)

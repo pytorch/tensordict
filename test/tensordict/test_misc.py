@@ -3376,6 +3376,34 @@ class TestMemmap:
         assert "normal_key" in td_loaded
         assert_allclose_td(td, td_loaded)
 
+    @pytest.mark.skipif(
+        os.name == "nt", reason="a backslash separates paths on Windows"
+    )
+    def test_memmap_robust_key_backward_compatibility_backslash(self, tmp_path):
+        # a legacy save names the files of a key with a backslash after the
+        # key: they are in the folder of the save, and the load reads them
+        td = TensorDict(
+            {"a\\b": torch.randn(3), "..\\x": torch.randn(3), "n\\m": {"c": 1}}
+        )
+        td.memmap(tmp_path / "save", robust_key=False)
+        loaded = TensorDict.load_memmap(tmp_path / "save")
+        assert set(loaded.keys(True, True)) == set(td.keys(True, True))
+        assert_allclose_td(td, loaded)
+        assert os.listdir(tmp_path) == ["save"]
+
+    @pytest.mark.skipif(
+        os.name == "nt", reason="C:x is a drive-relative path on Windows"
+    )
+    def test_memmap_robust_key_backward_compatibility_drive_letter(self, tmp_path):
+        # a legacy save of a key that starts with a letter and a colon names
+        # its files after the key, in the folder of the save
+        td = TensorDict({"x:pos": torch.randn(3), "C:outside": {"c": 1}})
+        td.memmap(tmp_path / "save", robust_key=False)
+        loaded = TensorDict.load_memmap(tmp_path / "save")
+        assert set(loaded.keys(True, True)) == set(td.keys(True, True))
+        assert_allclose_td(td, loaded)
+        assert os.listdir(tmp_path) == ["save"]
+
     def test_memmap_robust_key_default_no_warning(self, tmpdir):
         """Test that robust_key=None uses robust encoding without warnings."""
         import warnings

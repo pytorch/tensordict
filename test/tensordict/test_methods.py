@@ -7995,6 +7995,10 @@ def _to_float(td, td_name, tmpdir):
     return td
 
 
+class _ShadowX(TensorClass, shadow=True):
+    x: torch.Tensor
+
+
 class TestMemmapArchive:
     """Format-level tests for single-file memmap archives (.tdz)."""
 
@@ -8746,6 +8750,53 @@ class TestMemmapArchive:
         archive = tmp_path / "data.tdz"
         tdm.save(archive)
         assert (TensorDict.load_memmap(archive) == td).all()
+
+    @pytest.mark.parametrize("rename", ["setter", "rename_"])
+    def test_archive_memmapped_source_names_set_later(self, tmp_path, rename):
+        # names set after memmap() are not in its directory: the archive
+        # keeps them, as a save to a directory does
+        td = self._nested_td()
+        tdm = td.memmap(tmp_path / "plain")
+        if rename == "setter":
+            tdm.names = ["time"]
+        else:
+            tdm.rename_("time")
+        tdm.save(tmp_path / "data.tdz")
+        loaded = TensorDict.load_memmap(tmp_path / "data.tdz")
+        assert loaded.names == ["time"]
+        assert loaded["b"].names == ["time"]
+        assert (loaded == td).all()
+
+    @pytest.mark.parametrize("case", ["names_key", "shadow"])
+    def test_archive_memmapped_source_packed(self, tmp_path, monkeypatch, case):
+        # the folder is packed as it is: a key named "_names" holds its entry
+        # in meta.json, and the fields of a shadow tensorclass can hide the
+        # methods that a write from the object calls
+        if case == "names_key":
+            td = TensorDict(_names=torch.zeros(3), a=torch.ones(3), batch_size=[3])
+            tdm = td.memmap(tmp_path / "plain")
+        else:
+            td = TensorDict(c=_ShadowX(x=torch.ones(3), batch_size=[3]), batch_size=[3])
+            tdm = td.memmap(tmp_path / "plain")
+            tdm.names = ["time"]
+
+        def write(*args, **kwargs):
+            raise AssertionError("the archive was not packed")
+
+        monkeypatch.setattr(tensordict_archive, "_write_archive_from_td", write)
+        tdm.save(tmp_path / "data.tdz")
+        loaded = TensorDict.load_memmap(tmp_path / "data.tdz")
+        assert set(loaded.keys(True, True)) == set(td.keys(True, True))
+
+    def test_archive_memmapped_source_legacy_keys_names_set_later(self, tmp_path):
+        # a save with robust_key=False names the file of "a b" after the key:
+        # the archive keeps that name, which a load with robust_key=False reads
+        td = TensorDict({"a b": torch.arange(3.0)}, batch_size=[3])
+        tdm = td.memmap(tmp_path / "plain", robust_key=False)
+        tdm.names = ["time"]
+        tdm.save(tmp_path / "data.tdz")
+        loaded = TensorDict.load_memmap(tmp_path / "data.tdz", robust_key=False)
+        assert (loaded["a b"] == td["a b"]).all()
 
     def test_archive_memmap_like(self, tmp_path):
         td = TensorDict(

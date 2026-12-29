@@ -4,6 +4,7 @@
 # LICENSE file in the root directory of this source tree.
 
 import importlib
+import os
 
 
 def test_utils_key_json_import_paths_are_preserved():
@@ -26,4 +27,4 @@ def test_filesystem_key_roundtrip_and_default():
     assert utils_module._get_robust_key_setting_with_warning(key, None) is True
     assert utils_module._is_safe_legacy_key("ordinary")
     assert not utils_module._is_safe_legacy_key("../outside")
-    assert not utils_module._is_safe_legacy_key("C:outside")
+    assert utils_module._is_safe_legacy_key("C:outside") is (os.name != "nt")
