@@ -243,7 +243,7 @@ function raises an error.
      - lazy stack
      - lazy stack
      - raises ``KeyError``
-     - raises ``TypeError``
+     - ``TensorDict``, without the keys that not every input has
    * - Batch sizes differ (same number of dimensions)
      - raises
      - lazy stack, ``-1`` in the batch size

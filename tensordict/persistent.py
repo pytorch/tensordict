@@ -2550,6 +2550,11 @@ class PersistentTensorDict(
             _set_max_batch_size(out)
             if batch_dims is not None:
                 out.auto_batch_size_(batch_dims=batch_dims)
+        if names is None:
+            names = _source_names(input_dict)
+            # a batch size with other dims than the source drops them
+            if names is not None and len(names) != out.batch_dims:
+                names = None
         if names is not None:
             out.names = names
         out._write_attrs_metadata()
