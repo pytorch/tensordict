@@ -8,7 +8,7 @@ Why is this change required? What problem does it solve?
 Link the issue that this pull request is for, with `Closes #N`, `Fixes #N`, or
 `Part of #N`.
 
-- [ ] The issue is labeled `actionable`, or I maintain tensordict (**required**: see [Before you open a pull request](https://github.com/pytorch/tensordict/blob/main/CONTRIBUTING.md#before-you-open-a-pull-request))
+- [ ] The issue is labeled `actionable`, or I maintain tensordict (**required**, or a bot closes this pull request: see [Before you open a pull request](https://github.com/pytorch/tensordict/blob/main/CONTRIBUTING.md#before-you-open-a-pull-request))
 
 ## Types of changes
 

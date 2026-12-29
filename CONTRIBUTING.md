@@ -20,9 +20,8 @@ that issue in the pull request. A comment such as "I'd like to work on this",
 or a general "PRs welcome", does not make an issue `actionable`. For a
 feature, open the feature request first, and wait for a maintainer to mark it.
 
-Pull requests from outside the maintainers that link no `actionable` issue
-will be closed at once, with neither a human nor an agent review. A bot closes
-them.
+A bot will close other pull requests from outside the maintainers at once,
+with neither a human nor an agent review.
 
 The maintainers have coding agents too, so a fix for someone else's issue
 rarely helps them. An issue for a bug that you hit in your own work, with a
