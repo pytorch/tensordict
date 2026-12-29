@@ -1730,6 +1730,25 @@ def test_remove_duplicates_2dims(dim, device):
         assert (output_tensordict == expected_output).all()
 
 
+def test_remove_duplicates_size_zero_and_default_device():
+    # A size-0 dim gives an empty result
+    td = TensorDict(x=torch.zeros(0, 2), y=torch.zeros(0), batch_size=[0])
+    out, indices = remove_duplicates(td, "x", return_indices=True)
+    assert out.batch_size == (0,)
+    assert out["x"].shape == (0, 2)
+    assert indices.shape == (0,)
+    td = TensorDict(x=torch.zeros(2, 0), batch_size=[2, 0])
+    assert remove_duplicates(td, "x", dim=1).batch_size == (2, 0)
+    # A tensordict without a device works on the device of its leaves, as one
+    # on CUDA does when the default device is the CPU
+    td = TensorDict(x=torch.tensor([7, 1, 7, 3]), y=torch.arange(4), batch_size=[4])
+    with torch.device("meta"):
+        out, indices = remove_duplicates(td, "x", return_indices=True)
+    assert out["x"].tolist() == [1, 3, 7]
+    assert out["y"].tolist() == [1, 3, 0]
+    assert indices.tolist() == [2, 0, 2, 1]
+
+
 def test_parse_tensor_dict_string():
     td = TensorDict(a=0)
     assert str(td) == str(parse_tensor_dict_string(str(td)))
@@ -1966,6 +1985,43 @@ def test_assert_close_keeps_torch_message():
         "key ('x',) does not match, got mse = 0.0100,\textra\n"
     )
     assert "Tensor-likes are not close!" in str(err.value)
+
+
+def test_assert_close_nested_rows():
+    # Jagged tensors with the same values in other rows are not close
+    def jagged(*rows):
+        return torch.nested.nested_tensor(
+            [torch.tensor(row) for row in rows], layout=torch.jagged
+        )
+
+    a = jagged([1.0, 2.0], [3.0])
+    assert assert_close(TensorDict(x=a), TensorDict(x=jagged([1.0, 2.0], [3.0])))
+    with pytest.raises(AssertionError, match="key \\('x',\\) does not match"):
+        assert_close(TensorDict(x=a), TensorDict(x=jagged([1.0], [2.0, 3.0])))
+    # with holes: the same values and offsets, other lengths
+    values, offsets = torch.arange(4.0), torch.tensor([0, 2, 4])
+
+    def holes(*lengths):
+        return torch.nested.nested_tensor_from_jagged(
+            values, offsets, lengths=torch.tensor(lengths)
+        )
+
+    assert assert_close(TensorDict(x=holes(2, 1)), TensorDict(x=holes(2, 1)))
+    with pytest.raises(AssertionError, match="key \\('x',\\) does not match"):
+        assert_close(TensorDict(x=holes(2, 1)), TensorDict(x=holes(1, 2)))
+    # the same rows from offsets that start elsewhere, or with lengths
+    ones = torch.ones(6, 2)
+
+    def rows(offsets, lengths=None):
+        return torch.nested.nested_tensor_from_jagged(
+            ones, torch.tensor(offsets), lengths=lengths
+        )
+
+    assert assert_close(TensorDict(x=rows([0, 2, 4])), TensorDict(x=rows([2, 4, 6])))
+    assert assert_close(
+        TensorDict(x=rows([0, 2, 4], torch.tensor([2, 2]))),
+        TensorDict(x=rows([0, 2, 4])),
+    )
 
 
 def test_expand_as_right_fewer_dims_message():

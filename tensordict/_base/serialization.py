@@ -1116,6 +1116,22 @@ class _Serialization:
                 )
             )
             return self
+        if (
+            self._is_non_tensor
+            and _metadata is not None
+            and "data" in local_metadata.get("_non_tensor", ())
+        ):
+            # the state of a NonTensorData: one value for all the elements
+            from tensordict.tensorclass import NonTensorData
+
+            self.update_(
+                NonTensorData(
+                    local_metadata["_non_tensor"]["data"],
+                    batch_size=batch_size,
+                    device=self.device,
+                )
+            )
+            return self
 
         for key, item in state_dict.items():
             if isinstance(item, dict):
@@ -1757,6 +1773,9 @@ class _Serialization:
                 total_storage[-8:] = len_metadata
                 total_storage[-8 - metadata_dict_json.numel() : -8] = metadata_dict_json
             storage = total_storage[:-suffix]
+            if use_buffer:
+                # the anonymous memory map of a MemoryMappedTensor cannot be pickled
+                storage = storage.as_subclass(torch.Tensor)
 
         use_threads = (num_threads or 0) > 1 and (return_early or len(flat_dict) > 1)
         if use_threads:
