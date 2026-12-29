@@ -4878,6 +4878,19 @@ class _TensorDictKeysView:
             )
         if _is_packed(type(tensordict)):
             return tensordict._tensordict.items()
+        if isinstance(tensordict, TensorDictBase):
+            # TensorDictStore (#4337) and the other tensordicts that read their
+            # entries on demand. A store reads non-tensor data back as the raw
+            # value, which the walk would take for a leaf: raise, as before.
+            items = [
+                (key, tensordict._get_str(key, NO_DEFAULT)) for key in tensordict.keys()
+            ]
+            for _, value in items:
+                if not isinstance(value, Tensor) and not _is_tensor_collection(
+                    type(value)
+                ):
+                    raise NotImplementedError(type(tensordict))
+            return items
         raise NotImplementedError(type(tensordict))
 
     def _keys(self) -> KeysView[str]:
