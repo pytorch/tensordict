@@ -2745,6 +2745,28 @@ class TestLazyStackedTensorDict:
         torch.testing.assert_close(stack.to_tensordict(), td.masked_fill_(mask, 1.0))
 
     @pytest.mark.parametrize("stack_dim", [0, 1])
+    @pytest.mark.parametrize("mask_shape", [(1, 3), (1, 1), (1, 3, 5)])
+    def test_masked_fill_mask_broadcasts_stack_dim(self, stack_dim, mask_shape):
+        # a mask of size 1 along the stack dim broadcasts, as in TensorDict
+        td = TensorDict(
+            a=torch.zeros(4, 3, 5), n={"b": torch.zeros(4, 3)}, batch_size=[4, 3]
+        )
+        stack = lazy_stack(list(td.unbind(stack_dim)), stack_dim)
+        mask_shape = list(mask_shape)
+        if stack_dim == 1:
+            mask_shape[:2] = [4, 1] if mask_shape[1] == 3 else [1, 1]
+        mask = torch.arange(math.prod(mask_shape)).view(mask_shape) % 2 == 0
+        if len(mask_shape) == 3:
+            # a mask with a feature dim fills the leaves that have it
+            td, stack = td.exclude("n"), stack.exclude("n")
+        expected = td.masked_fill(mask, 1.0)
+        torch.testing.assert_close(
+            stack.masked_fill(mask, 1.0).to_tensordict(), expected
+        )
+        assert stack.masked_fill_(mask, 1.0) is stack
+        torch.testing.assert_close(stack.to_tensordict(), expected)
+
+    @pytest.mark.parametrize("stack_dim", [0, 1])
     @pytest.mark.parametrize("index", [(), slice(1, None)])
     def test_masked_fill_params(self, stack_dim, index):
         # Out-of-place masked_fill leaves the parameters untouched, as on a
@@ -6860,6 +6882,29 @@ class TestLazyStackedTensorDict:
         with pytest.raises(RuntimeError, match="uint8_t without overflow"):
             ls.get("r", as_padded_tensor=True, padding_value=-1)
 
+    @pytest.mark.parametrize("padding_side", ["right", "left"])
+    def test_get_padded_zero_dim(self, padding_side):
+        # 0-d entries have no dim to pad: they are stacked, as get() does
+        ls = lazy_stack(
+            [TensorDict(a=torch.tensor(1.0)), TensorDict(a=torch.tensor(2))]
+        )
+        out = ls.get("a", as_padded_tensor=True, padding_side=padding_side)
+        torch.testing.assert_close(out, ls.get("a"))
+        assert out.dtype == torch.float32
+        # members with batch dims and 0-d leaves read a padded 1-d entry
+        ls = lazy_stack(
+            [
+                TensorDict(n=TensorDict(a=torch.tensor(1.0))),
+                TensorDict(n=TensorDict(a=torch.tensor(2.0))),
+            ]
+        )
+        out = ls.get(("n", "a"), as_padded_tensor=True, padding_side=padding_side)
+        assert out.tolist() == [1.0, 2.0]
+        # 0-d and 1-d entries still raise
+        ls = lazy_stack([TensorDict(a=torch.tensor(1.0)), TensorDict(a=torch.ones(2))])
+        with pytest.raises(RuntimeError):
+            ls.get("a", as_padded_tensor=True, padding_side=padding_side)
+
     def test_lazy_stack_nested_tensordict_as_list(self):
         """Regression test: as_list should return list for leaf tensors,
         but properly stack nested TensorDicts"""
@@ -8688,6 +8733,30 @@ class TestLazyStackedTensorDict:
             LazyStackedTensorDict(stack_dim=dim).extend(
                 [td, TensorDict({"a": torch.ones(17)}, [17])]
             )
+
+    def test_non_tensor_stack_append_insert_extend(self):
+        # a NonTensorStack takes its own member type, NonTensorData
+        s = NonTensorStack("a", "b")
+        s.append(NonTensorData("c"))
+        s.insert(0, s.tensordicts[0])
+        s.extend([NonTensorData("d"), MetaData("e")])
+        s.extend(NonTensorStack("f", "g"))
+        assert s.batch_size == torch.Size([8])
+        assert s.tolist() == ["a", "a", "b", "c", "d", "e", "f", "g"]
+        with pytest.raises(
+            TypeError, match="Expected new value to be TensorDictBase instance"
+        ):
+            s.append(torch.rand(10))
+        # a lazy stack of tensordicts still refuses it
+        lstd = lazy_stack([TensorDict(), TensorDict()])
+        with pytest.raises(
+            TypeError, match="Expected new value to be TensorDictBase instance"
+        ):
+            lstd.append(NonTensorData("c"))
+        with pytest.raises(
+            TypeError, match="Expected new value to be TensorDictBase instance"
+        ):
+            lstd.extend([NonTensorData("c")])
 
     @pytest.mark.parametrize("dim", range(3))
     @pytest.mark.parametrize("method", ["append", "insert", "extend"])

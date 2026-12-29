@@ -495,6 +495,9 @@ def _pad_tensors(
             # lazy stack of lazy stacks gets here with tensors that the inner
             # stacks have padded, or members can be ragged after dim 0: pad
             # every other dim to its largest size, then pad dim 0 as before.
+            # 0-d tensors have no dim to pad: they are stacked.
+            if ndim == 0 and all(t.ndim == 0 for t in tensors):
+                return torch.stack(tensors)
             if ndim < 2 or any(t.ndim != ndim for t in tensors):
                 raise
     max_shape = [max(sizes) for sizes in zip(*(t.shape[1:] for t in tensors))]
@@ -6746,6 +6749,13 @@ class LazyStackedTensorDict(TensorDictBase):
             # a mask of the leading dims, which may not include the stack dim
             mask = expand_right(mask, self.batch_size)
         mask_unbind = mask.unbind(dim=self.stack_dim)
+        if (
+            len(mask_unbind) == 1
+            and len(self.tensordicts) != 1
+            and not _has_minus_one(self._batch_size)
+        ):
+            # a mask that broadcasts along the stack dim
+            mask_unbind = mask_unbind * len(self.tensordicts)
         for _mask, td in _zip_strict(mask_unbind, self.tensordicts):
             td.masked_fill_(_mask, value)
         return self
@@ -6757,12 +6767,17 @@ class LazyStackedTensorDict(TensorDictBase):
             return super()._masked_fill(mask, value)
         if mask.ndim < self.batch_dims:
             mask = expand_right(mask, self.batch_size)
+        mask_unbind = mask.unbind(dim=self.stack_dim)
+        if (
+            len(mask_unbind) == 1
+            and len(self.tensordicts) != 1
+            and not _has_minus_one(self._batch_size)
+        ):
+            mask_unbind = mask_unbind * len(self.tensordicts)
         return self._new_lazy_unsafe(
             *[
                 td.masked_fill(_mask, value)
-                for _mask, td in _zip_strict(
-                    mask.unbind(dim=self.stack_dim), self.tensordicts
-                )
+                for _mask, td in _zip_strict(mask_unbind, self.tensordicts)
             ],
             stack_dim=self.stack_dim,
             stack_dim_name=self._td_dim_name,
@@ -6782,10 +6797,13 @@ class LazyStackedTensorDict(TensorDictBase):
             tensordict (TensorDictBase): the tensordict to insert. It must have
                 the device of the other members and as many batch dimensions.
                 Its sizes must match theirs, except where the batch size of
-                the lazy stack is ``-1``.
+                the lazy stack is ``-1``. A :class:`~tensordict.NonTensorStack`
+                also takes a :class:`~tensordict.NonTensorData`.
 
         Raises:
-            TypeError: if ``tensordict`` is not a tensordict.
+            TypeError: if ``tensordict`` is not a tensordict, or, for a
+                :class:`~tensordict.NonTensorStack`, not a
+                :class:`~tensordict.NonTensorData` either.
             ValueError: if the device of ``tensordict`` differs from that of
                 the members, or if its batch size does not fit the lazy stack.
             RuntimeError: if the lazy stack is locked.
@@ -6800,7 +6818,10 @@ class LazyStackedTensorDict(TensorDictBase):
             >>> td[0]["a"]
             tensor([1., 1., 1.])
         """
-        if not isinstance(tensordict, TensorDictBase):
+        if not isinstance(tensordict, TensorDictBase) and not (
+            # a NonTensorStack takes its own member type, NonTensorData
+            self._is_non_tensor and is_non_tensor(tensordict)
+        ):
             raise TypeError(
                 "Expected new value to be TensorDictBase instance but got "
                 f"{type(tensordict)} instead."
@@ -6857,7 +6878,8 @@ class LazyStackedTensorDict(TensorDictBase):
             tensordict (TensorDictBase): the tensordict to append. It must have
                 the device of the other members and as many batch dimensions.
                 Its sizes must match theirs, except where the batch size of
-                the lazy stack is ``-1``.
+                the lazy stack is ``-1``. A :class:`~tensordict.NonTensorStack`
+                also takes a :class:`~tensordict.NonTensorData`.
         """
         self.insert(len(self.tensordicts), tensordict)
 
@@ -6868,15 +6890,32 @@ class LazyStackedTensorDict(TensorDictBase):
         Args:
             tensordict (list of TensorDictBase or TensorDictBase): the
                 tensordicts to append. A tensordict is unbound along the stack
-                dimension and its parts are appended.
+                dimension and its parts are appended. A
+                :class:`~tensordict.NonTensorStack` also takes a list of
+                :class:`~tensordict.NonTensorData`, or another
+                :class:`~tensordict.NonTensorStack`.
         """
+        source = tensordict
         if _is_tensor_collection(type(tensordict)):
             tensordict = tensordict.unbind(self.stack_dim)
         # a generator would otherwise be used up by the type check
         tensordict = list(tensordict)
         if not tensordict:
             return
-        if any(not isinstance(tensordict, TensorDictBase) for tensordict in tensordict):
+        if any(
+            not isinstance(tensordict, TensorDictBase) for tensordict in tensordict
+        ) and not (
+            # a NonTensorStack takes its own member type, NonTensorData, but
+            # not the rows of a single NonTensorData
+            self._is_non_tensor
+            and (
+                isinstance(source, LazyStackedTensorDict)
+                or not _is_tensor_collection(type(source))
+            )
+            and all(
+                isinstance(td, TensorDictBase) or is_non_tensor(td) for td in tensordict
+            )
+        ):
             raise TypeError(
                 "Expected new value to be TensorDictBase instance but got "
                 f"{[type(tensordict) for tensordict in tensordict]} instead."
