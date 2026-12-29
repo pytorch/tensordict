@@ -533,6 +533,48 @@ def test_var_std_positional_bool_compiles(name, flag):
         torch.testing.assert_close(out.get(key), value)
 
 
+@pytest.mark.parametrize("name", ["var", "std"])
+@pytest.mark.parametrize("flag", [False, True])
+def test_var_std_unbiased_by_name_compiles(name, flag):
+    # #3720: unbiased by name is read as torch reads it, also under compile,
+    # without a graph break
+    td = TensorDict(
+        a=torch.randn(3, 4),
+        b=TensorDict(c=torch.randn(3, 2), batch_size=[3]),
+        batch_size=[3],
+    )
+    func = getattr(torch, name)
+    out = torch.compile(
+        lambda td: func(td, 0, unbiased=flag), fullgraph=True, backend="eager"
+    )(td)
+    expected = getattr(td, name)(0, correction=int(flag))
+    for key, value in expected.items(True, True):
+        torch.testing.assert_close(out.get(key), value)
+
+
+@pytest.mark.parametrize("name", ["var", "std"])
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda func, x: func(x, 0, unbiased=True, correction=0),
+        lambda func, x: func(x, 0, unbiased=False, correction=1),
+        lambda func, x: func(x, 0, True, unbiased=False),
+        lambda func, x: func(x, True, unbiased=False),
+        lambda func, x: func(x, 0, unbiased=0),
+    ],
+    ids=["with_correction_0", "with_correction_1", "twice", "bool_twice", "int"],
+)
+def test_var_std_unbiased_by_name_invalid_raises_compiled(name, call):
+    # #3720: under compile, where torch's parser doesn't check the arguments,
+    # an unbiased by name that a tensor rejects raises the same TypeError
+    td = TensorDict(a=torch.randn(3, 4), batch_size=[3])
+    func = getattr(torch, name)
+    for x in (td["a"], td):
+        torch._dynamo.reset()
+        with pytest.raises(TypeError, match="invalid combination of arguments"):
+            torch.compile(lambda x: call(func, x), backend="eager")(x)
+
+
 def test_setitem_past_batch_dims_raises_compiled():
     # #3202: td[:, idx] = value raises an IndexError under compile too, before
     # it writes anything
