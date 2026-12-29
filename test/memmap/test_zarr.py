@@ -769,6 +769,22 @@ class TestZarrRoundTrip:
         td_recon = TensorDict.from_zarr(tmp_path / "s.zarr")
         assert td_recon.names == ["x", "y"]
 
+    def test_from_dict_keeps_names_of_flat_source(self, tmp_path):
+        # from_dict dropped the names of a source without a nested entry
+        td = TensorDict(a=torch.ones(4, 3), batch_size=[4, 3], names=["t", "e"])
+        ztd = PersistentTensorDict.from_dict(td, tmp_path / "s.zarr", backend="zarr")
+        assert ztd.names == ["t", "e"]
+        ztd.close()
+        ztd = PersistentTensorDict.from_zarr(tmp_path / "s.zarr")
+        assert ztd.names == ["t", "e"]
+        ztd.close()
+        # a batch size with other dims than the source still returns
+        ztd = PersistentTensorDict.from_dict(
+            td, tmp_path / "b.zarr", backend="zarr", batch_size=[4]
+        )
+        assert ztd.batch_size == torch.Size([4])
+        ztd.close()
+
     def test_named_store_new_batch_dims(self, tmp_path):
         # a store written with names raised in reshape, apply with a batch size
         # of other dims, and sum over all dims: they give the dense result

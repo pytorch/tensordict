@@ -3156,6 +3156,20 @@ class TestH5Serialization:
             "b": {"batch_size": [3, 4, 2], "version": 1},
         }
 
+    def test_from_dict_keeps_names_of_flat_source(self, tmp_path):
+        # from_dict dropped the names of a source without a nested entry
+        td = TensorDict(a=torch.ones(4, 3), batch_size=[4, 3], names=["t", "e"])
+        h5td = PersistentTensorDict.from_dict(td, tmp_path / "s.h5")
+        assert h5td.names == ["t", "e"]
+        h5td.close()
+        h5td = PersistentTensorDict.from_h5(tmp_path / "s.h5")
+        assert h5td.names == ["t", "e"]
+        h5td.close()
+        # a batch size with other dims than the source still returns
+        h5td = PersistentTensorDict.from_dict(td, tmp_path / "b.h5", batch_size=[4])
+        assert h5td.batch_size == torch.Size([4])
+        h5td.close()
+
     def test_clone_empty_nested(self, tmp_path):
         # #3412: clone(newfile=) raised a KeyError on an empty nested
         # tensordict, which has no leaf to copy
