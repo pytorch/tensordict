@@ -29,6 +29,7 @@ from tensordict import (
     TensorDict,
 )
 from tensordict.base import TensorDictBase
+from tensordict.nn import TensorDictModule, TensorDictSequential
 from tensordict.store import LazyStackedTensorDictStore, TensorDictStore
 from tensordict.store._connection import _client_settings, _connect_kwargs
 from tensordict.store._lazy import _StoreStackElementView
@@ -225,6 +226,24 @@ class TestTensorDictStore:
                 getattr(store_td, method)(key, torch.ones(10))
         assert set(store_td.keys(True, True)) == {("n", "y")}
         assert (store_td["n", "y"] == 0).all()
+
+    def test_sequence_selected_out_keys_writes_only_selected(self, store_td):
+        # #4244: with selected_out_keys, the outputs that were not selected went
+        # into the store
+        x = torch.arange(10.0)
+        store_td.update(
+            TensorDict(
+                x=x, n=TensorDict(z=torch.ones(10), batch_size=[10]), batch_size=[10]
+            )
+        )
+        seq = TensorDictSequential(
+            TensorDictModule(lambda x: x + 1, ["x"], [("n", "y")]),
+            TensorDictModule(lambda y: y * 2, [("n", "y")], ["w"]),
+            selected_out_keys=["w"],
+        )
+        assert seq(store_td) is store_td
+        assert set(store_td.keys(True, True)) == {"x", ("n", "z"), "w"}
+        torch.testing.assert_close(store_td["w"], (x + 1) * 2)
 
     @pytest.mark.parametrize("key", [("n", "y"), ("n", "m", "y")])
     @pytest.mark.parametrize("method", ["set", "set_", "set_at_"])

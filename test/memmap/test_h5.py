@@ -8437,6 +8437,96 @@ def test_sequence_inplace_writes_into_file(tmp_path, selected, inplace):
     assert (file["w"] == (td["x"] + 1) * 2).all()
 
 
+def _selected_sequence():
+    """Three modules with intermediate and nested keys, of which only ``w`` is selected."""
+    return TensorDictSequential(
+        TensorDictModule(lambda x: x + 1, ["x"], [("n", "y")]),
+        TensorDictModule(lambda y: y * 2, [("n", "y")], ["s"]),
+        TensorDictModule(lambda s: s - 1, ["s"], ["w"]),
+        selected_out_keys=["w"],
+    )
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("source", ["file", "nested", "tensorclass", "lazy_stack"])
+def test_sequence_selected_out_keys_does_not_write_into_file(tmp_path, source):
+    # #4244: with selected_out_keys, the outputs that were not selected went
+    # into the file
+    td = TensorDict(
+        x=torch.arange(4.0).reshape(2, 2),
+        n=TensorDict(z=torch.ones(2, 2)),
+        batch_size=[2],
+    )
+    if source == "file":
+        data = td.to_h5(tmp_path / "file.h5")
+        files = [data]
+    elif source == "lazy_stack":
+        files = [t.to_h5(tmp_path / f"{i}.h5") for i, t in enumerate(td.unbind(0))]
+        data = LazyStackedTensorDict(*files, stack_dim=0)
+    else:
+        holder = TensorDict if source == "nested" else _XAndN
+        files = [td["n"].to_h5(tmp_path / "file.h5")]
+        data = holder(x=td["x"], n=files[0], batch_size=[2])
+        td = holder(x=td["x"], n=td["n"], batch_size=[2])
+    expected = _selected_sequence()(td)
+    out = _selected_sequence()(data)
+    assert out is data
+    assert set(out.keys(True, True)) == set(expected.keys(True, True))
+    for key in expected.keys(True, True):
+        assert (out.get(key) == expected.get(key)).all()
+    on_disk = {"z"} if source in ("nested", "tensorclass") else {"x", ("n", "z"), "w"}
+    for file in files:
+        assert set(file.keys(True, True)) == on_disk
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_probabilistic_sequence_selected_out_keys_does_not_write_into_file(tmp_path):
+    # #4244: with selected_out_keys, the outputs that were not selected went
+    # into the file
+    def sequence():
+        return ProbabilisticTensorDictSequential(
+            TensorDictModule(lambda x: x + 1, ["x"], [("n", "y")]),
+            TensorDictModule(lambda y: y.abs() + 1, [("n", "y")], ["w"]),
+            ProbabilisticTensorDictModule(
+                in_keys={"loc": ("n", "y"), "scale": "w"},
+                out_keys=["s"],
+                distribution_class=torch.distributions.Normal,
+                default_interaction_type="mode",
+            ),
+            selected_out_keys=["s"],
+        )
+
+    td = TensorDict(
+        x=torch.arange(4.0).reshape(2, 2),
+        n=TensorDict(z=torch.ones(2, 2)),
+        batch_size=[2],
+    )
+    file = td.to_h5(tmp_path / "file.h5")
+    expected = sequence()(td)
+    out = sequence()(file)
+    assert out is file
+    assert set(out.keys(True, True)) == set(expected.keys(True, True))
+    for key in expected.keys(True, True):
+        assert (out.get(key) == expected.get(key)).all()
+    assert set(file.keys(True, True)) == {"x", ("n", "z"), "s"}
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_sequence_selected_out_keys_locked_input_does_not_write_into_file(tmp_path):
+    # #4244: on a locked input that holds a file, the outputs went into the
+    # file before the call raised
+    n = TensorDict(z=torch.ones(2, 2), batch_size=[2])
+    x = torch.arange(4.0).reshape(2, 2)
+    twin = TensorDict(x=x, n=n.clone(), batch_size=[2]).lock_()
+    with pytest.raises(RuntimeError, match="locked") as expected:
+        _selected_sequence()(twin)
+    file = n.to_h5(tmp_path / "file.h5")
+    data = TensorDict(x=x, n=file, batch_size=[2]).lock_()
+    with pytest.raises(type(expected.value), match="locked"):
+        _selected_sequence()(data)
+    assert set(file.keys(True, True)) == set(twin["n"].keys(True, True)) == {"z"}
+
+
 if __name__ == "__main__":
     args, unknown = argparse.ArgumentParser().parse_known_args()
     pytest.main([__file__, "--capture", "no", "--exitfirst"] + unknown)
