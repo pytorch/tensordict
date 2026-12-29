@@ -158,7 +158,8 @@ Parameters:
 **tensordict** ([*TensorDictBase*](tensordict.TensorDictBase.html#tensordict.TensorDictBase)) - the tensordict to append. It must have
 the device of the other members and as many batch dimensions.
 Its sizes must match theirs, except where the batch size of
-the lazy stack is `-1`.
+the lazy stack is `-1`. A [`NonTensorStack`](tensordict.NonTensorStack.html#tensordict.NonTensorStack)
+also takes a [`NonTensorData`](tensordict.NonTensorData.html#tensordict.NonTensorData).
 
 extend(*tensordict: [list](https://docs.python.org/3/builtins/stdtypes.html#list)[T] | T*) → [None](https://docs.python.org/3/builtins/constants.html#None)
 
@@ -168,7 +169,10 @@ Parameters:
 
 **tensordict** ([*list*](https://docs.python.org/3/builtins/stdtypes.html#list)*of*[*TensorDictBase*](tensordict.TensorDictBase.html#tensordict.TensorDictBase)*or*[*TensorDictBase*](tensordict.TensorDictBase.html#tensordict.TensorDictBase)) - the
 tensordicts to append. A tensordict is unbound along the stack
-dimension and its parts are appended.
+dimension and its parts are appended. A
+[`NonTensorStack`](tensordict.NonTensorStack.html#tensordict.NonTensorStack) also takes a list of
+[`NonTensorData`](tensordict.NonTensorData.html#tensordict.NonTensorData), or another
+[`NonTensorStack`](tensordict.NonTensorStack.html#tensordict.NonTensorStack).
 
 *classmethod*from_dict(*input_dict: [Dict](https://docs.python.org/3/library/typing.html#typing.Dict)[[str](https://docs.python.org/3/builtins/stdtypes.html#str), [Dict](https://docs.python.org/3/library/typing.html#typing.Dict)[[NestedKey](tensordict.NestedKey.html#tensordict.NestedKey), [Any](https://docs.python.org/3/library/typing.html#typing.Any)]] | [List](https://docs.python.org/3/library/typing.html#typing.List)[[Dict](https://docs.python.org/3/library/typing.html#typing.Dict)[[NestedKey](tensordict.NestedKey.html#tensordict.NestedKey), [Any](https://docs.python.org/3/library/typing.html#typing.Any)]]*, **other*, *auto_batch_size: [bool](https://docs.python.org/3/builtins/functions.html#bool) = False*, *batch_size=None*, *device=None*, *batch_dims=None*, *stack_dim_name=None*, *stack_dim=0*, *names: [list](https://docs.python.org/3/builtins/stdtypes.html#list)[[str](https://docs.python.org/3/builtins/stdtypes.html#str)] | [None](https://docs.python.org/3/builtins/constants.html#None) = None*)
 
@@ -315,11 +319,14 @@ dimension.
 - **tensordict** ([*TensorDictBase*](tensordict.TensorDictBase.html#tensordict.TensorDictBase)) - the tensordict to insert. It must have
 the device of the other members and as many batch dimensions.
 Its sizes must match theirs, except where the batch size of
-the lazy stack is `-1`.
+the lazy stack is `-1`. A [`NonTensorStack`](tensordict.NonTensorStack.html#tensordict.NonTensorStack)
+also takes a [`NonTensorData`](tensordict.NonTensorData.html#tensordict.NonTensorData).
 
 Raises:
 
-- [**TypeError**](https://docs.python.org/3/builtins/exceptions.html#TypeError) - if `tensordict` is not a tensordict.
+- [**TypeError**](https://docs.python.org/3/builtins/exceptions.html#TypeError) - if `tensordict` is not a tensordict, or, for a
+ [`NonTensorStack`](tensordict.NonTensorStack.html#tensordict.NonTensorStack), not a
+ [`NonTensorData`](tensordict.NonTensorData.html#tensordict.NonTensorData) either.
 - [**ValueError**](https://docs.python.org/3/builtins/exceptions.html#ValueError) - if the device of `tensordict` differs from that of
  the members, or if its batch size does not fit the lazy stack.
 - [**RuntimeError**](https://docs.python.org/3/builtins/exceptions.html#RuntimeError) - if the lazy stack is locked.
