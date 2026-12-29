@@ -242,9 +242,7 @@ Returns the distribution that the sequence samples from, given the input `tensor
 If `return_composite` is `False`, this is the distribution of the
 last module. The method runs the modules before it with
 `get_dist_params()`, so the intermediate entries are written into
-`tensordict`. Without `tensordict_out`, it also runs the modules of
-a nested sequence in the last position, before its distribution, unless
-a module before it holds that sequence or one of its modules.
+`tensordict`.
 
 If `return_composite` is `True`, this is a
 [`CompositeDistribution`](tensordict.nn.distributions.CompositeDistribution.html#tensordict.nn.distributions.CompositeDistribution) that holds
