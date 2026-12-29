@@ -74,6 +74,7 @@ from tensordict._torch_func import _POINTWISE_FUNCTIONS, TD_HANDLED_FUNCTIONS
 from tensordict.base import (
     _current_definition,
     _get_rows,
+    _get_state_dict_metadata,
     _is_accepted_class,
     _is_leaf_nontensor,
     _is_packed,
@@ -6347,7 +6348,7 @@ def _load_state_dict(
         )
 
     if from_flatten is None:
-        _metadata = getattr(state_dict, "_metadata", None)
+        _metadata = _get_state_dict_metadata(state_dict)
         if _metadata is not None:
             td = super(type(self), self).__getattribute__("_tensordict")
             td_keys = {
@@ -6366,7 +6367,7 @@ def _load_state_dict(
             self, nested_sd, strict=strict, assign=assign, from_flatten=False
         )
 
-    _metadata = getattr(state_dict, "_metadata", None)
+    _metadata = _get_state_dict_metadata(state_dict)
     if _metadata is not None:
         local_metadata = _metadata.get("", {})
         non_tensor = local_metadata.get("_non_tensor", {})
@@ -6407,7 +6408,7 @@ def _load_state_dict(
             if k not in expected_keys:
                 raise KeyError(f"Key '{k}' wasn't expected in the state-dict.")
 
-    _metadata = getattr(state_dict, "_metadata", None)
+    _metadata = _get_state_dict_metadata(state_dict)
     if _metadata is not None:
         local_metadata = _metadata.get("", {})
         batch_size = local_metadata.get("batch_size", td.batch_size)
@@ -8631,7 +8632,7 @@ class _MetaDataMeta(_TensorClassMeta):
                 if "_tensordict" in state_dict and "_non_tensordict" in state_dict:
                     non_tensor = state_dict["_non_tensordict"]
                 else:
-                    metadata = getattr(state_dict, "_metadata", None)
+                    metadata = _get_state_dict_metadata(state_dict)
                     non_tensor = (
                         metadata.get("", {}).get("_non_tensor", {})
                         if metadata is not None

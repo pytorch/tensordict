@@ -50,6 +50,7 @@ from tensordict._td_memmap import (
 )
 from tensordict.base import (
     _default_is_leaf,
+    _get_state_dict_metadata,
     _is_leaf_nontensor,
     _is_packed,
     _is_tensor_collection,
@@ -1014,7 +1015,7 @@ class _Serialization:
         """
         _refuse_packed(self, "load_state_dict")
         if from_flatten is None:
-            _metadata = getattr(state_dict, "_metadata", None)
+            _metadata = _get_state_dict_metadata(state_dict)
             if _metadata is not None:
                 sd_keys = set(state_dict.keys())
                 self_keys = set(self.keys())
@@ -1046,7 +1047,7 @@ class _Serialization:
             )
 
         # Read _metadata before copy (copy may not preserve custom attributes)
-        _metadata = getattr(state_dict, "_metadata", None)
+        _metadata = _get_state_dict_metadata(state_dict)
 
         if is_compiling():
             state_dict = type(state_dict)(state_dict)
@@ -1119,7 +1120,7 @@ class _Serialization:
 
         for key, item in state_dict.items():
             if isinstance(item, dict):
-                item_metadata = getattr(item, "_metadata", {}).get("", {})
+                item_metadata = (_get_state_dict_metadata(item) or {}).get("", {})
                 if "_non_tensor_stack" in item_metadata:
                     _load_non_tensor_stack(self, key, item_metadata, assign)
                     continue

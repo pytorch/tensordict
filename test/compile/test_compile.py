@@ -598,6 +598,146 @@ def test_load_flat_state_dict_non_tensor_stack_compiled_missing():
     assert (td["x"] == 0).all()
 
 
+@pytest.mark.parametrize(
+    "case",
+    ["string", "nested_string", "stack", "metadata", "typed_metadata", "only_string"],
+)
+@pytest.mark.parametrize("flatten", [True, False])
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize("assign", [False, True])
+def test_load_state_dict_non_tensor_compiled(case, flatten, strict, assign):
+    # #4313: Dynamo constant-folds getattr(od, "_metadata", None) on an
+    # OrderedDict with no tensor entries, dropping _metadata under compile.
+    from tensordict import MetaData
+
+    def make_pair(name):
+        if name == "string":
+            return (
+                TensorDict(a=torch.zeros(2), t="x", batch_size=[2]),
+                TensorDict(a=torch.ones(2), t="new", batch_size=[2]),
+                "t",
+            )
+        if name == "nested_string":
+            return (
+                TensorDict(a=torch.zeros(2), n={"t": "x"}, batch_size=[2]),
+                TensorDict(a=torch.ones(2), n={"t": "new"}, batch_size=[2]),
+                ("n", "t"),
+            )
+        if name == "stack":
+            return (
+                TensorDict(
+                    a=torch.zeros(2), t=NonTensorStack("x", "y"), batch_size=[2]
+                ),
+                TensorDict(
+                    a=torch.ones(2), t=NonTensorStack("new", "new"), batch_size=[2]
+                ),
+                "t",
+            )
+        if name == "metadata":
+            return (
+                TensorDict(
+                    a=torch.zeros(2), m=MetaData("x", batch_size=[2]), batch_size=[2]
+                ),
+                TensorDict(
+                    a=torch.ones(2), m=MetaData("new", batch_size=[2]), batch_size=[2]
+                ),
+                "m",
+            )
+        if name == "typed_metadata":
+            return (
+                TensorDict(
+                    a=torch.zeros(2),
+                    m=MetaData[str]("x", batch_size=[2]),
+                    batch_size=[2],
+                ),
+                TensorDict(
+                    a=torch.ones(2),
+                    m=MetaData[str]("new", batch_size=[2]),
+                    batch_size=[2],
+                ),
+                "m",
+            )
+        return (
+            TensorDict(t="x", batch_size=[2]),
+            TensorDict(t="new", batch_size=[2]),
+            "t",
+        )
+
+    def load(dst, sd, strict, assign):
+        return dst.load_state_dict(sd, strict=strict, assign=assign)
+
+    dst_eager, src, key = make_pair(case)
+    dst_compiled, _, _ = make_pair(case)
+    sd = src.state_dict(flatten=flatten)
+
+    load(dst_eager, sd, strict, assign)
+    torch._dynamo.reset()
+    torch.compile(load, backend="eager")(dst_compiled, sd, strict, assign)
+
+    if "a" in dst_eager.keys():
+        torch.testing.assert_close(dst_compiled["a"], dst_eager["a"])
+    got_eager = dst_eager.get(key)
+    got_compiled = dst_compiled.get(key)
+    assert got_compiled.tolist() == got_eager.tolist()
+
+
+@pytest.mark.parametrize("kind", ["string", "stack"])
+@pytest.mark.parametrize("flatten", [True, False])
+def test_load_state_dict_non_tensor_compiled_repeated_calls(kind, flatten):
+    def make_dst():
+        if kind == "string":
+            return TensorDict(a=torch.zeros(2), t="x", batch_size=[2])
+        return TensorDict(a=torch.zeros(2), t=NonTensorStack("x", "y"), batch_size=[2])
+
+    def make_src(tag, val):
+        if kind == "string":
+            return TensorDict(a=torch.full((2,), val), t=tag, batch_size=[2])
+        return TensorDict(
+            a=torch.full((2,), val), t=NonTensorStack(tag, tag), batch_size=[2]
+        )
+
+    def load(dst, sd):
+        return dst.load_state_dict(sd)
+
+    torch._dynamo.reset()
+    compiled_load = torch.compile(load, backend="eager")
+    dst = make_dst()
+    compiled_load(dst, make_src("first", 1.0).state_dict(flatten=flatten))
+    assert dst["a"].tolist() == [1.0, 1.0]
+    assert dst.get("t").tolist() == ["first", "first"]
+
+    compiled_load(dst, make_src("second", 2.0).state_dict(flatten=flatten))
+    assert dst["a"].tolist() == [2.0, 2.0]
+    assert dst.get("t").tolist() == ["second", "second"]
+
+
+def test_load_state_dict_params_non_tensor_compiled():
+    from tensordict.nn import TensorDictParams
+
+    params = TensorDictParams(TensorDict(w=torch.zeros(2), tag="old", batch_size=[]))
+    sd = TensorDict(w=torch.ones(2), tag="new", batch_size=[]).state_dict()
+
+    def load(p, state):
+        return p.load_state_dict(state)
+
+    torch._dynamo.reset()
+    torch.compile(load, backend="eager")(params, sd)
+    assert params["w"].tolist() == [1.0, 1.0]
+    assert params["tag"] == "new"
+
+
+def test_load_state_dict_plain_dict_fullgraph():
+    td = TensorDict(a=torch.zeros(2), batch_size=[2])
+    sd = {"a": torch.ones(2)}
+
+    def load(dst, state):
+        return dst.load_state_dict(state)
+
+    torch._dynamo.reset()
+    torch.compile(load, fullgraph=True, backend="eager")(td, sd)
+    assert td["a"].tolist() == [1.0, 1.0]
+
+
 @pytest.mark.parametrize("op", ["copy_", "update_"])
 @pytest.mark.parametrize("stack_dim", [0, 1])
 @pytest.mark.parametrize("n", [4, 5])

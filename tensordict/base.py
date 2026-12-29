@@ -83,6 +83,7 @@ from tensordict.utils import (
     _convert_list_to_stack,
     _copy_cached_result,
     _DEFER_DYNAMO,
+    _disable_compile,
     _erase_cache_first,
     _expand_as_right_by_shape,
     _foreach,
@@ -2929,6 +2930,30 @@ def _is_accepted_class(cls: type) -> bool:
 _TENSOR_COLLECTION_MEMO = {}
 
 
+@_disable_compile
+def _getattr_metadata(state_dict):
+    return getattr(state_dict, "_metadata", None)
+
+
+def _get_state_dict_metadata(state_dict):
+    """Read ``state_dict._metadata`` safely under ``torch.compile``.
+
+    Dynamo traces ``OrderedDict`` as a ``ConstDictVariable``. For an
+    ``OrderedDict`` without tensor entries (such as the empty dicts that
+    ``state_dict()`` builds for ``NonTensorData``, ``NonTensorStack``, or
+    tensorless nested tensordicts), ``getattr(sd, "_metadata", None)`` falls
+    back to constant folding on ``as_python_constant()``, which reconstructs
+    the ``OrderedDict`` without its ``_metadata`` attribute and silently
+    returns ``None``. Plain ``dict`` objects cannot carry ``_metadata``, so
+    they return ``None`` directly without breaking ``fullgraph=True``.
+    """
+    if type(state_dict) is dict:
+        return None
+    if is_compiling():
+        return _getattr_metadata(state_dict)
+    return getattr(state_dict, "_metadata", None)
+
+
 def _unflatten_state_dict(flat_sd):
     """Convert a flat state_dict (dot-separated keys with _metadata) to nested OrderedDicts.
 
@@ -2939,7 +2964,7 @@ def _unflatten_state_dict(flat_sd):
     for each submodule, only annotates a node that holds data: a submodule
     without parameters or buffers (a ``ReLU``) gets no node.
     """
-    _metadata = getattr(flat_sd, "_metadata", None)
+    _metadata = _get_state_dict_metadata(flat_sd)
     root = collections.OrderedDict()
     root._metadata = collections.OrderedDict()
 
