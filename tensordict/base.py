@@ -8,6 +8,7 @@ from __future__ import annotations
 import abc
 import bisect
 import collections
+import copy
 import enum
 import gc
 import importlib
@@ -8951,7 +8952,10 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             if clone and hasattr(value, "clone"):
                 value = value.clone()
             elif clone:
-                value = tree_map(torch.clone, value)
+                # tensors are cloned, other leaves (str, int, None) copied
+                value = tree_map(
+                    lambda x: x.clone() if hasattr(x, "clone") else copy.copy(x), value
+                )
             elif (
                 (
                     value is self

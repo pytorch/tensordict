@@ -21259,6 +21259,37 @@ print("done")
             assert out.batch_size == ()
         assert not [w for w in record if issubclass(w.category, FutureWarning)]
 
+    @pytest.mark.parametrize("value", ["abc", 3, 2.5, [1, 2], None, {"b": "s"}])
+    def test_update_clone_non_tensor(self, value):
+        # clone=True raised a TypeError for a value that is not a tensor: it
+        # gives the entries of clone=False
+        td, expected = TensorDict(), TensorDict()
+        td.update({"a": value}, clone=True)
+        expected.update({"a": value})
+        assert set(td.keys(True, True)) == set(expected.keys(True, True))
+        for key, val in expected.items(True, True):
+            assert type(td.get(key)) is type(val)
+            if isinstance(val, torch.Tensor):
+                assert (td.get(key) == val).all()
+            else:
+                assert td[key] == expected[key]
+
+    @pytest.mark.parametrize("sub", [False, True])
+    def test_update_clone_array(self, sub):
+        # clone=True raised for a NumPy array, which clone=False shares: it is
+        # copied
+        array, t = np.zeros(2), torch.zeros(2)
+        td = TensorDict(batch_size=[2])
+        dest = td._get_sub_tensordict(slice(None)) if sub else td
+        dest.update({"a": array, "n": {"b": [1.0, 2.0], "t": t}}, clone=True)
+        array += 1
+        t += 1
+        assert (td["a"] == 0).all()
+        assert (td["n", "t"] == 0).all()
+        assert (
+            td["n", "b"] == torch.tensor([1.0, 2.0], dtype=td["n", "b"].dtype)
+        ).all()
+
     @set_list_to_stack(True)
     def test_update_nested_dict(self):
         t = TensorDict({"a": {"d": [[[0]] * 3] * 2}}, [2, 3])
