@@ -536,6 +536,8 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         meta = {
             "shape": json.dumps(shape),
             "dtype": _dtype_to_str(dtype),
+            # HSET merges: clear the flag of a non-tensor entry this replaces
+            "is_non_tensor": "0",
         }
         pipe = self._client.pipeline()
         pipe.set(self._data_key(key_path), data)
@@ -574,6 +576,9 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         pipe.hset(self._meta_key(key_path), mapping=meta)
         pipe.sadd(self._keys_registry_key, key_path)
         await pipe.execute()
+        if self._meta_cache is not None:
+            # the entry may have held a tensor: its shape and dtype are stale
+            self._meta_cache.pop(key_path, None)
         if self._keys_cache[0] is not None:
             self._keys_cache[0].add(key_path)
 
