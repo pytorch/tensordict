@@ -6749,13 +6749,6 @@ class LazyStackedTensorDict(TensorDictBase):
             # a mask of the leading dims, which may not include the stack dim
             mask = expand_right(mask, self.batch_size)
         mask_unbind = mask.unbind(dim=self.stack_dim)
-        if (
-            len(mask_unbind) == 1
-            and len(self.tensordicts) != 1
-            and not _has_minus_one(self._batch_size)
-        ):
-            # a mask that broadcasts along the stack dim
-            mask_unbind = mask_unbind * len(self.tensordicts)
         for _mask, td in _zip_strict(mask_unbind, self.tensordicts):
             td.masked_fill_(_mask, value)
         return self
@@ -6767,17 +6760,12 @@ class LazyStackedTensorDict(TensorDictBase):
             return super()._masked_fill(mask, value)
         if mask.ndim < self.batch_dims:
             mask = expand_right(mask, self.batch_size)
-        mask_unbind = mask.unbind(dim=self.stack_dim)
-        if (
-            len(mask_unbind) == 1
-            and len(self.tensordicts) != 1
-            and not _has_minus_one(self._batch_size)
-        ):
-            mask_unbind = mask_unbind * len(self.tensordicts)
         return self._new_lazy_unsafe(
             *[
                 td.masked_fill(_mask, value)
-                for _mask, td in _zip_strict(mask_unbind, self.tensordicts)
+                for _mask, td in _zip_strict(
+                    mask.unbind(dim=self.stack_dim), self.tensordicts
+                )
             ],
             stack_dim=self.stack_dim,
             stack_dim_name=self._td_dim_name,

@@ -2745,28 +2745,6 @@ class TestLazyStackedTensorDict:
         torch.testing.assert_close(stack.to_tensordict(), td.masked_fill_(mask, 1.0))
 
     @pytest.mark.parametrize("stack_dim", [0, 1])
-    @pytest.mark.parametrize("mask_shape", [(1, 3), (1, 1), (1, 3, 5)])
-    def test_masked_fill_mask_broadcasts_stack_dim(self, stack_dim, mask_shape):
-        # a mask of size 1 along the stack dim broadcasts, as in TensorDict
-        td = TensorDict(
-            a=torch.zeros(4, 3, 5), n={"b": torch.zeros(4, 3)}, batch_size=[4, 3]
-        )
-        stack = lazy_stack(list(td.unbind(stack_dim)), stack_dim)
-        mask_shape = list(mask_shape)
-        if stack_dim == 1:
-            mask_shape[:2] = [4, 1] if mask_shape[1] == 3 else [1, 1]
-        mask = torch.arange(math.prod(mask_shape)).view(mask_shape) % 2 == 0
-        if len(mask_shape) == 3:
-            # a mask with a feature dim fills the leaves that have it
-            td, stack = td.exclude("n"), stack.exclude("n")
-        expected = td.masked_fill(mask, 1.0)
-        torch.testing.assert_close(
-            stack.masked_fill(mask, 1.0).to_tensordict(), expected
-        )
-        assert stack.masked_fill_(mask, 1.0) is stack
-        torch.testing.assert_close(stack.to_tensordict(), expected)
-
-    @pytest.mark.parametrize("stack_dim", [0, 1])
     @pytest.mark.parametrize("index", [(), slice(1, None)])
     def test_masked_fill_params(self, stack_dim, index):
         # Out-of-place masked_fill leaves the parameters untouched, as on a
