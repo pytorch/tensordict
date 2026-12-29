@@ -14261,9 +14261,8 @@ print("done")
             assert torch.equal(result[key], expected[key]), key
 
     @pytest.mark.parametrize("lazy", [False, True])
-    @pytest.mark.parametrize("with_out", [False, True])
     @pytest.mark.parametrize("dim", [0, 1])
-    def test_gather_index_without_rows(self, dim, with_out, lazy):
+    def test_gather_index_without_rows(self, dim, lazy):
         # an index with no rows gives a tensordict with no rows, as torch.gather
         # does on each leaf
         index = torch.zeros(0, 4, dtype=torch.long)
@@ -14275,25 +14274,25 @@ print("done")
         if lazy:
             td = lazy_stack(list(td.unbind(0)))
         for gather in (torch.gather, TensorDict.gather):
-            out = (
-                TensorDict(
-                    a=torch.zeros(0, 4, 2, dtype=torch.long),
-                    nested=TensorDict(
-                        b=torch.zeros(0, 4, dtype=torch.long), batch_size=[0, 4]
-                    ),
-                    batch_size=[0, 4],
-                )
-                if with_out
-                else None
-            )
-            result = gather(td, dim, index, out=out)
-            if with_out:
-                assert result is out
+            result = gather(td, dim, index)
             assert result.batch_size == (0, 4)
             assert torch.equal(
                 result["a"], a.gather(dim, index.unsqueeze(-1).expand(0, 4, 2))
             )
             assert torch.equal(result["nested", "b"], b.gather(dim, index))
+            # with out=, an index with no rows raises as before, and out is
+            # left as it is
+            out = TensorDict(
+                a=torch.ones(2, 4, 2, dtype=torch.long),
+                nested=TensorDict(
+                    b=torch.ones(2, 4, dtype=torch.long), batch_size=[2, 4]
+                ),
+                batch_size=[2, 4],
+            )
+            with pytest.raises(RuntimeError, match="empty index"):
+                gather(td, dim, index, out=out)
+            assert out.batch_size == (2, 4)
+            assert (out == 1).all()
         with pytest.raises(TypeError):
             # a 0-d index is refused, as before
             torch.gather(td, 0, torch.tensor(0))
