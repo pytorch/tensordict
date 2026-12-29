@@ -710,6 +710,68 @@ class TestZarrRoundTrip:
         assert td_recon["x"].dtype == dtype
         assert (td_recon["x"] == value).all()
 
+    @pytest.mark.parametrize("dtype", ["<f4", np.float32])
+    @pytest.mark.parametrize("method", ["set", "from_dict", "to_zarr"])
+    def test_configured_storage_dtype(self, tmp_path, dtype, method):
+        # #4314: an explicit dtype must be passed to Zarr exactly once.
+        path = tmp_path / "typed.zarr"
+        value = torch.tensor([1.25, 2.5], dtype=torch.float64)
+        source = TensorDict(
+            x=value,
+            text=NonTensorStack("long", "short"),
+            meta=NonTensorData({"key": "value"}),
+            batch_size=[2],
+        )
+        if method == "set":
+            td = PersistentTensorDict(
+                filename=path, backend="zarr", mode="w", batch_size=[2], dtype=dtype
+            )
+            td.update(source)
+        elif method == "from_dict":
+            td = PersistentTensorDict.from_dict(
+                source, filename=path, backend="zarr", dtype=dtype
+            )
+        else:
+            td = source.to_zarr(path, dtype=dtype)
+        try:
+            torch.testing.assert_close(td["x"], value.float())
+            td.set("x", value + 1)
+            torch.testing.assert_close(td["x"], (value + 1).float())
+        finally:
+            td.close()
+        reopened = from_zarr(path, mode="r")
+        try:
+            torch.testing.assert_close(reopened["x"], (value + 1).float())
+            assert reopened["text"].tolist() == ["long", "short"]
+            assert reopened["meta"] == {"key": "value"}
+        finally:
+            reopened.close()
+
+    def test_clone_configured_storage_dtype(self, tmp_path):
+        path = tmp_path / "source.zarr"
+        value = torch.tensor([1.25, 2.5], dtype=torch.float64)
+        source = TensorDict(
+            x=value,
+            text=NonTensorStack("long", "short"),
+            meta=NonTensorData({"key": "value"}),
+            batch_size=[2],
+        )
+        source.to_zarr(path).close()
+        td = PersistentTensorDict(
+            filename=path, backend="zarr", mode="r+", dtype=np.float32
+        )
+        try:
+            clone = td.clone(newfile=tmp_path / "clone.zarr")
+            try:
+                torch.testing.assert_close(clone["x"], value.float())
+                assert clone["text"].tolist() == ["long", "short"]
+                assert clone["meta"] == {"key": "value"}
+                torch.testing.assert_close(td["x"], value)
+            finally:
+                clone.close()
+        finally:
+            td.close()
+
     def test_bfloat16_raises(self, tmp_path):
         td = TensorDict({"x": torch.zeros(3, dtype=torch.bfloat16)}, batch_size=[3])
         with pytest.raises((TypeError, RuntimeError, ValueError)):
