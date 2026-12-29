@@ -1271,11 +1271,20 @@ def _stack_uninit_params(list_of_params, dim: int = 0, out=None):
 def _positional_unbiased_as_correction(args: tuple, kwargs: dict) -> tuple:
     # #3720: torch's parser has checked the arguments of torch.var and torch.std
     # against their overloads, so a positional argument after dim, or a bool
-    # alone, is unbiased, which td.var and td.std take as correction
+    # alone, is unbiased, which td.var and td.std take as correction. So is a
+    # bool unbiased by name when nothing else sets correction. Under compile the
+    # parser doesn't run: any other unbiased stays, and td.var raises
     if args and isinstance(args[0], bool):
         return args[1:], {**kwargs, "correction": int(args[0])}
     if len(args) > 1:
         return (args[0], *args[2:]), {**kwargs, "correction": int(args[1])}
+    # the key tests come first, so that calls without unbiased guard nothing new
+    if (
+        "unbiased" in kwargs
+        and "correction" not in kwargs
+        and isinstance(kwargs["unbiased"], bool)
+    ):
+        kwargs["correction"] = int(kwargs.pop("unbiased"))
     return args, kwargs
 
 

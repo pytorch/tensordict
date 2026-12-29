@@ -2117,6 +2117,29 @@ class TestTensorDicts(TestTensorDictsBase):
             if not isinstance(value, UnbatchedTensor):
                 torch.testing.assert_close(out[key], func(value, 0, False))
 
+    @pytest.mark.parametrize("name", ["var", "std"])
+    @pytest.mark.parametrize("flag", [False, True])
+    def test_var_std_unbiased_by_name(self, td_name, device, name, flag):
+        # #3720: torch.var and torch.std take unbiased by name, as torch does
+        td = getattr(self, td_name)(device).float()
+        func = getattr(torch, name)
+        out = func(td, 0, unbiased=flag)
+        out_keepdim = func(td, 0, unbiased=flag, keepdim=True)
+        out_dim = func(td, dim=(0,), unbiased=flag)
+        out_all = func(td, unbiased=flag)
+        assert (out == getattr(td, name)(0, correction=int(flag))).all()
+        assert (out_all == getattr(td, name)(correction=int(flag))).all()
+        for key, value in td.items(True, True):
+            if not isinstance(value, UnbatchedTensor):
+                expected = func(value, 0, unbiased=flag)
+                torch.testing.assert_close(out[key], expected)
+                torch.testing.assert_close(out_dim[key], expected)
+                torch.testing.assert_close(
+                    out_keepdim[key], func(value, 0, unbiased=flag, keepdim=True)
+                )
+        with pytest.raises(TypeError, match="invalid combination of arguments"):
+            func(td, 0, unbiased=flag, correction=int(flag))
+
     def test_maximum(self, td_name, device):
         td = getattr(self, td_name)(device)
         if td_name == "td_params":
