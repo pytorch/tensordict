@@ -12468,6 +12468,50 @@ class TestLazyStackedTensorDict:
         lazy["b"] = torch.zeros(n, 3)
         assert list(source.keys()) == ["a"]
 
+    @pytest.mark.parametrize("source", ["lazy", "dense", "lazy1"])
+    @pytest.mark.parametrize(
+        "kwargs", [{"inplace": True}, {"keys_to_update": ["a"]}], ids=str
+    )
+    @pytest.mark.parametrize("extra_dest_key", [False, True])
+    def test_lazy_update_shorter_source_raises(self, source, kwargs, extra_dest_key):
+        # #4309: update(..., update_batch_size=True) from a source with fewer
+        # members raises as a TensorDict does for inplace=True and
+        # keys_to_update, and changes neither the stack nor the source
+        src = lazy_stack(
+            [
+                TensorDict(
+                    a=torch.full((3,), 10.0 + i), c=torch.ones(3), batch_size=[3]
+                )
+                for i in range(2)
+            ]
+        )
+        if source == "dense":
+            src = src.to_tensordict()
+        elif source == "lazy1":
+            src = lazy_stack(list(src.to_tensordict().unbind(1)), 1)
+        src_before = src.to_tensordict()
+        lazy = lazy_stack(self._members(3))
+        if extra_dest_key:
+            lazy.set("b", torch.zeros(3, 3))
+        dense = lazy.to_tensordict()
+        before = lazy.to_tensordict()
+        members = list(lazy.tensordicts)
+        if kwargs.get("inplace"):
+            lazy.lock_()
+            dense.lock_()
+        with pytest.raises(RuntimeError) as dense_err:
+            dense.update(src, update_batch_size=True, **kwargs)
+        with pytest.raises(RuntimeError) as err:
+            lazy.update(src, update_batch_size=True, **kwargs)
+        assert str(err.value) == str(dense_err.value)
+        assert lazy.batch_size == (3, 3)
+        assert all(a is b for a, b in zip(lazy.tensordicts, members, strict=True))
+        assert lazy.is_locked is bool(kwargs.get("inplace"))
+        assert set(lazy.keys()) == set(before.keys())
+        assert (lazy.to_tensordict() == before).all()
+        assert src.batch_size == (2, 3) and set(src.keys()) == {"a", "c"}
+        assert (src.to_tensordict() == src_before).all()
+
     @pytest.mark.parametrize("members", ["lazy0", "lazy1", "dense"])
     def test_lazy_update_batch_size_members_grow(self, members):
         # update(..., update_batch_size=True) can grow the members of a lazy

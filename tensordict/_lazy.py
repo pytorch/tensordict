@@ -5916,20 +5916,19 @@ class LazyStackedTensorDict(TensorDictBase):
             n = len(self.tensordicts)
             sources = input_dict_or_td.tensordicts
             if len(sources) != n and update_batch_size:
-                if len(sources) > n:
-                    # the extra members of the source are appended (#2206), after
-                    # the checks of TensorDictBase._update_entries for a source of
-                    # another batch size
-                    if inplace:
-                        raise RuntimeError(
-                            "Source and destination tensor collection shapes mismatch, but "
-                            "update was called with inplace=True, which cannot be achieved."
-                        )
-                    if keys_to_update is not None:
-                        raise RuntimeError(
-                            "Updating tensordicts of different batch-size with keys_to_update "
-                            "is currently not supported."
-                        )
+                # the extra members of the source are appended (#2206), after
+                # the checks of TensorDictBase._update_entries for a source of
+                # another batch size
+                if inplace:
+                    raise RuntimeError(
+                        "Source and destination tensor collection shapes mismatch, but "
+                        "update was called with inplace=True, which cannot be achieved."
+                    )
+                if keys_to_update is not None:
+                    raise RuntimeError(
+                        "Updating tensordicts of different batch-size with keys_to_update "
+                        "is currently not supported."
+                    )
                 keys_source = set(input_dict_or_td.keys(True))
                 keys_dest = set(self.keys(True))
                 if not keys_dest.issubset(keys_source):
