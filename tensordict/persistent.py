@@ -1808,8 +1808,35 @@ class _ZarrBackend(_PersistentBackend):
             return file.require_group(path), name
         return file, key
 
+    @staticmethod
+    def _array_dtype(value, kwargs):
+        # #4314: the dtype option is the dtype of each new array, as in h5py.
+        # HDF5 converts each kind of number only into these kinds
+        target = kwargs.get("dtype")
+        if target is None:
+            return value.dtype
+        target = np.dtype(target)
+        casts = {"b": "biuf", "i": "biuf", "u": "biuf", "f": "iuf", "c": "c"}
+        if target.kind not in casts.get(value.dtype.kind, ""):
+            raise TypeError(
+                f"Cannot store values of dtype {value.dtype} in a zarr array of "
+                f"dtype {target}, the dtype option."
+            )
+        if target.kind in "iu" and value.size:
+            # NumPy would wrap a number that the integers cannot hold. Python
+            # compares ints and floats exactly, and NaN fails both tests
+            data, info = value[...], np.iinfo(target.str)
+            low, high = data.min().item(), data.max().item()
+            if not (info.min - 1 < low and high < info.max + 1):
+                raise TypeError(
+                    f"Cannot store values from {low} to {high} in a zarr array "
+                    f"of dtype {target}, the dtype option."
+                )
+        return target
+
     def _create_kwargs(self, shape, kwargs):
         create_kwargs = dict(kwargs)
+        create_kwargs.pop("dtype", None)
         if "compressors" not in create_kwargs:
             create_kwargs["compressors"] = None
         chunks = create_kwargs.pop("chunks", None)
@@ -1851,7 +1878,7 @@ class _ZarrBackend(_PersistentBackend):
             dtype = value.dtype
         else:
             value = np.asarray(value)
-            dtype = value.dtype
+            dtype = self._array_dtype(value, kwargs)
             if attributes:
                 # the strings of a stack, in zarr's variable-length
                 # string type: an element can then be replaced by a longer string
@@ -1877,11 +1904,15 @@ class _ZarrBackend(_PersistentBackend):
         parent, name = self._parent_and_name(dest_file, key)
         # the source attributes take precedence over user-passed ones
         attributes = {**(kwargs.get("attributes") or {}), **src_node.attrs}
+        dtype = src_node.metadata.dtype
+        # a payload keeps its bytes, as try_create_dataset writes them
+        if kwargs.get("dtype") is not None and not self._non_tensor_marker(src_node):
+            dtype = self._array_dtype(src_node, kwargs)
         array = parent.create_array(
             name,
             shape=src_node.shape,
             # NumPy 1.x exposes variable-length strings as ambiguous object dtype.
-            dtype=src_node.metadata.dtype,
+            dtype=dtype,
             **self._create_kwargs(src_node.shape, {**kwargs, "attributes": attributes}),
         )
         if src_node.size:
