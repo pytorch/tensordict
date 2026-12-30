@@ -954,6 +954,24 @@ class TestTensorDictStore:
             store_td.clear_redis()
             store_td.close()
 
+    def test_set__casts_without_metadata_cache_4357(self, store_kwargs):
+        # #4357: with cache_metadata=False, set_ took the dtype and the shape
+        # of the value instead of copying into the entry
+        dense = TensorDict(a=torch.zeros(10, 3), batch_size=[10])
+        store_td = TensorDictStore(
+            batch_size=[10], cache_metadata=False, **store_kwargs
+        )
+        try:
+            store_td["a"] = torch.zeros(10, 3)
+            for td in (dense, store_td):
+                td.set_("a", torch.full((10, 1), 1 / 3, dtype=torch.float64))
+                with pytest.raises(ValueError, match="Failed to update 'a'"):
+                    td.set_("a", torch.ones(10, 4))
+            torch.testing.assert_close(store_td["a"], dense["a"])
+        finally:
+            store_td.clear_redis()
+            store_td.close()
+
     def test_set__casts_on_new_handle(self, store_td, store_kwargs):
         # a new handle has no metadata in its cache: set_ reads it first
         store_td["a"] = torch.zeros(10, 3)
@@ -3357,6 +3375,28 @@ class TestLazyStackedTensorDictStore:
                 td.set_(("n", "c"), torch.full(shape, 2.7))
             for key in ("a", "b", ("n", "c")):
                 torch.testing.assert_close(store_td[key], lazy_td[key])
+        finally:
+            store_td.clear_redis()
+            store_td.close()
+
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    def test_set__casts_without_metadata_cache_4357(self, store_kwargs, stack_dim):
+        # #4357: with cache_metadata=False, set_ took the dtype and the shape
+        # of the value instead of copying into the entry
+        lazy_td = lazy_stack(
+            [TensorDict(a=torch.zeros(4, 3), batch_size=[4]) for _ in range(5)],
+            stack_dim,
+        )
+        store_td = LazyStackedTensorDictStore.from_lazy_stack(
+            lazy_td, cache_metadata=False, **store_kwargs
+        )
+        try:
+            shape = lazy_td.batch_size
+            for td in (lazy_td, store_td):
+                td.set_("a", torch.full((*shape, 1), 1 / 3, dtype=torch.float64))
+            with pytest.raises(ValueError, match="Failed to update 'a'"):
+                store_td.set_("a", torch.ones(*shape, 4))
+            torch.testing.assert_close(store_td["a"], lazy_td["a"])
         finally:
             store_td.clear_redis()
             store_td.close()
