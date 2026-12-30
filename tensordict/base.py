@@ -691,7 +691,10 @@ def _mixes_lazy_stacks(td: TensorDictBase, others: tuple) -> bool:
     ``("0", "a")``, which a dense operand does not have (#1932).
     """
     cls = type(td)
-    if cls is _TENSORDICT_TYPE or cls is _LAZY_STACK_TYPE:
+    # Eager only: compiled code would have more guards
+    if not is_dynamo_compiling() and (
+        cls is _TENSORDICT_TYPE or cls is _LAZY_STACK_TYPE
+    ):
         # the most common operands: of the class of td, or tensors and numbers
         for other in others:
             if type(other) is not cls and type(other) not in _UNCOUNTED:
@@ -778,7 +781,7 @@ def _any_stack_dim_differs(
     """
     differ = False
     for other in others:
-        if type(other) not in _UNCOUNTED:
+        if type(other) not in (float, Tensor):
             longer = []
             for path in paths:
                 if _stack_dims_differ(td, other, path, longer):
