@@ -1014,6 +1014,17 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         # SETRANGE / Lua path below.
         all_keys = await self._aget_all_keys()
         new_kps = [kp for kp in key_paths if kp not in all_keys]
+        # The bytes of a non-tensor entry are not a tensor's: check before
+        # writing anything (#4356)
+        non_tensor = {}
+        meta_map = await self._aget_metadata_batch(
+            [kp for kp in key_paths if kp in all_keys], non_tensor=non_tensor
+        )
+        if non_tensor:
+            raise KeyError(
+                f"the entry {next(iter(non_tensor))} holds a non-tensor value, "
+                "so a tensor cannot be written into it at an index"
+            )
         if new_kps:
             batch_dim = self._batch_size[0] if self._batch_size else 0
             pipe = self._client.pipeline()
@@ -1040,13 +1051,12 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
                 }
                 pipe.hset(self._meta_key(kp), mapping=meta)
                 pipe.sadd(self._keys_registry_key, kp)
+                meta_map[kp] = (full_shape, value.dtype)
                 if self._meta_cache is not None:
                     self._meta_cache[kp] = (full_shape, value.dtype)
                 if self._keys_cache[0] is not None:
                     self._keys_cache[0].add(kp)
             await pipe.execute()
-
-        meta_map = await self._aget_metadata_batch(key_paths)
 
         # ---- Phase 1: classify each key --------------------------------
         direct_kps: list[str] = []  # int, step-1 slice
