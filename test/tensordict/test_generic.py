@@ -47,6 +47,7 @@ from tensordict import (
     is_leaf_nontensor,
     lazy_stack,
     LazyStackedTensorDict,
+    Packed,
     PackLayout,
     PersistentTensorDict,
     set_capture_non_tensor_stack,
@@ -23229,6 +23230,31 @@ print("done")
             td.update_at_(value, done)
         assert td["obs"].tolist() == [0.0, 1.0, 0.0]
         assert not td["n", "done"].any()
+
+    @pytest.mark.parametrize("op", ["masked_fill_", "setitem"])
+    @pytest.mark.parametrize("mask_is_entry", [False, True])
+    def test_mask_of_a_batch_with_a_packed_entry(self, op, mask_is_entry, monkeypatch):
+        # #4368: the mask can be an entry of the rows, if each sample has one
+        done = torch.tensor([True, False, True])
+        rows = TensorDict(done=done, batch_size=[3])
+        packed = Packed(rows, counts=torch.ones(3, dtype=torch.long))
+        td = TensorDict(p=packed, obs=torch.ones(3), batch_size=[3])
+        mask = done if mask_is_entry else torch.tensor([1, 0, 1]) == 1
+        clone = torch.Tensor.clone
+        copied = []
+
+        def counted(self, *args, **kwargs):
+            copied.append(self is mask)
+            return clone(self, *args, **kwargs)
+
+        monkeypatch.setattr(torch.Tensor, "clone", counted)
+        if op == "masked_fill_":
+            td.masked_fill_(mask, 0)
+        else:
+            td[mask] = 0
+        assert any(copied) is mask_is_entry
+        assert td["obs"].tolist() == [0.0, 1.0, 0.0]
+        assert not done.any()
 
     def test_mask_made_in_inference_mode_with_grad(self):
         # autograd cannot save an inference tensor: the write uses a copy

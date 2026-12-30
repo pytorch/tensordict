@@ -2214,19 +2214,21 @@ class TestTD:
         assert (result == expected).all()
 
     @pytest.mark.parametrize("dynamic", [False, True])
-    @pytest.mark.parametrize("mask_is_entry", [False, True])
+    @pytest.mark.parametrize("mask_is", ["fresh", "entry", "view", "sibling view"])
     @pytest.mark.parametrize("nested", [False, True])
     @pytest.mark.parametrize(
         "op",
         ["setitem", "setitem_dict", "update_at_", "setitem_number", "masked_fill_"],
     )
-    def test_td_write_rows_bool_mask(self, mode, op, nested, mask_is_entry, dynamic):
+    def test_td_write_rows_bool_mask(self, mode, op, nested, mask_is, dynamic):
         # The rows of other[mask] and those that the write selects are counted
         # once, also if the mask is an entry, which is read before the writes
         # (#4368)
         def write(td, other, mask):
-            if mask_is_entry:
-                mask = td["done"]
+            if mask_is == "entry":
+                mask = td["next", "done"] if nested else td["done"]
+            elif mask_is != "fresh":
+                mask = td["done"][:]
             if op == "setitem":
                 td[mask] = other[mask]
             elif op == "setitem_dict":
@@ -2247,12 +2249,15 @@ class TestTD:
             )
             if nested:
                 td["next"] = td.clone()
+            if mask_is == "sibling view":
+                # the entries are views too
+                td = torch.cat([td, td])[:6]
             return td
 
         mask = torch.arange(6) % 2 == 0
         write_c = torch.compile(write, fullgraph=True, mode=mode, dynamic=dynamic)
         result = write_c(make(0), make(1), mask)
-        selected = make(0)["done"] if mask_is_entry else mask
+        selected = mask if mask_is == "fresh" else make(0)["done"]
         expected = make(0)
         for key, leaf in expected.items(True, True):
             if op in ("setitem_number", "masked_fill_"):
@@ -2261,21 +2266,84 @@ class TestTD:
                 leaf[selected] = make(1)[key][selected]
         assert (result == expected).all()
 
-    def test_td_write_rows_mask_of_another_shape(self, mode):
-        # A mask longer than the batch raises, as in eager mode, also if the
-        # elements past the batch are False
-        def write(td, value, mask):
-            td[mask] = value
+    @pytest.mark.parametrize("op", ["setitem", "update_at_"])
+    def test_td_write_rows_index_is_an_entry(self, mode, op):
+        # The index is read before the writes (#4368)
+        def write(td, value):
+            if op == "setitem":
+                td[td["index"]] = value
+            else:
+                td.update_at_(value, td["index"])
+            return td
+
+        td = TensorDict(
+            index=torch.tensor([2, 2, 0]), obs=torch.ones(3), batch_size=[3]
+        )
+        value = TensorDict(index=torch.tensor(1), obs=torch.tensor(0.0))
+        result = torch.compile(write, fullgraph=True, mode=mode)(td, value)
+        assert result["obs"].tolist() == [0.0, 1.0, 0.0]
+        assert result["index"].tolist() == [1, 2, 1]
+
+    @pytest.mark.parametrize("op", ["setitem", "update_at_"])
+    def test_td_write_rows_mask_of_another_shape(self, mode, op):
+        # A mask longer than the batch raises, as in eager mode, also if it is
+        # a view of an entry and the elements past the batch are False
+        def write(td, value):
+            mask = td["done"].view(-1)
+            if op == "setitem":
+                td[mask] = value
+            else:
+                td.update_at_(value, mask)
             return td
 
         write_c = torch.compile(write, mode=mode)
-        mask = torch.tensor([True, False, True, False])
-        td = TensorDict(obs=torch.zeros(3), batch_size=[3])
+        done = torch.tensor([[True, False], [False, False]])
+        td = TensorDict(obs=torch.zeros(2, 2), done=done, batch_size=[2, 2])
         value = TensorDict(obs=torch.ones(()), batch_size=[])
         for fn in (write, write_c):
             with pytest.raises((IndexError, RuntimeError)):
-                fn(td, value, mask)
+                fn(td, value)
             assert (td["obs"] == 0).all()
+
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize(
+        "op", ["setitem_number", "setitem_row", "update_at_", "masked_fill_"]
+    )
+    def test_td_write_rows_fresh_mask_is_used_as_is(self, mode, op, nested):
+        # The positions in the mask, or a copy, would make reduce-overhead
+        # record a CUDA graph for each new number of True elements
+        def write(td, other, mask):
+            if op == "setitem_number":
+                td[mask] = 0
+            elif op == "setitem_row":
+                td[mask] = other[0]
+            elif op == "update_at_":
+                td.update_at_(other[0], mask)
+            else:
+                td.masked_fill_(mask, 0)
+            return td
+
+        def make():
+            td = TensorDict(
+                done=torch.arange(6) % 3 == 0, obs=torch.arange(6.0), batch_size=[6]
+            )
+            if nested:
+                td["next"] = td.clone()
+            return td
+
+        nodes = []
+
+        def backend(gm, example_inputs):
+            nodes.extend(gm.graph.nodes)
+            return gm
+
+        mask = torch.arange(6) % 2 == 0
+        write_c = torch.compile(write, fullgraph=True, backend=backend)
+        assert (write_c(make(), make(), mask) == write(make(), make(), mask)).all()
+        assert not [node for node in nodes if node.target == "clone"]
+        writes = [node for node in nodes if node.target is operator.setitem]
+        assert len(writes) == (0 if op == "masked_fill_" else 4 if nested else 2)
+        assert all(node.args[1].op == "placeholder" for node in writes)
 
     @pytest.mark.parametrize("dynamic", [False, True])
     @pytest.mark.parametrize("stack_dim", [0, 1])

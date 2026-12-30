@@ -3456,6 +3456,7 @@ def _may_hold(td: Any, tensor: Tensor) -> bool:
         if type(value) is Tensor:
             if value is tensor:
                 return True
+        # a memory-mapped tensor is never the mask, which is an exact Tensor
         elif not isinstance(value, MemoryMappedTensor) and _may_hold(value, tensor):
             return True
     return False
@@ -3491,8 +3492,29 @@ def _index_to_write_at(td: Any, index: Tensor) -> Tensor:
     return index.clone()
 
 
+def _is_traced_entry(td: Any, index: Tensor, base: Tensor | None) -> bool:
+    """Whether compiled code can tell that ``index``, a view of ``base``, is an entry of ``td`` or shares ``base`` with one.
+
+    Any other index is used as it is: its positions would cost a CUDA graph for
+    each new number of True elements (``mode="reduce-overhead"``). Each read of
+    ``_base`` adds a node to the graph.
+    """
+    td = _unwrap_params(td)
+    if type(td) is not _TENSORDICT_TYPE:
+        return False
+    for value in td._tensordict.values():
+        if type(value) is Tensor:
+            if value is index or (
+                base is not None and (value is base or value._base is base)
+            ):
+                return True
+        elif _is_traced_entry(value, index, base):
+            return True
+    return False
+
+
 def _is_batch_mask(td: Any, index: Tensor) -> bool:
-    """Whether compiled code can write at ``index.nonzero()`` instead of the mask ``index``.
+    """Whether compiled code can write at ``index.nonzero()`` instead of a copy of the mask ``index``.
 
     For the tracer, a copy of the mask has another number of True elements than
     the mask, which selected the rows of the value. A mask of another shape is
@@ -6065,16 +6087,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # Index with (list,), as __getitem__ does: torch reads a bare nested
             # list, and _SubTensorDict any bare list, as per-dim indices
             index = (index,)
-        elif isinstance(index, Tensor):
-            if not is_compiling():
-                index = _index_to_write_at(self, index)
-            elif isinstance(value, (TensorDictBase, dict)) and _is_batch_mask(
-                self, index
-            ):
-                # not in a function, where it would add a graph break
-                index = index.nonzero().unbind(-1)
-            else:
-                index = index.clone()
+        elif isinstance(index, Tensor) and not is_compiling():
+            index = _index_to_write_at(self, index)
 
         # perf: the class first, as isinstance() with an abstract class looks in
         # a cache that all threads share
@@ -6131,6 +6145,17 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
             if _PACKED is not None:
                 value = _check_packed_write(self, value, index)
+            if (
+                # here, in the graph of the writes: without fullgraph=True, the
+                # same in a function, or before the batch size, adds a graph break
+                isinstance(index, Tensor)
+                and is_compiling()
+                and _is_traced_entry(self, index, index._base)
+            ):
+                if _is_batch_mask(self, index):
+                    index = index.nonzero().unbind(-1)
+                else:
+                    index = index.clone()
             keys = set(self.keys())
             subtd = None
             for value_key, item in value.items():
@@ -6155,6 +6180,12 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         else:
             # read the index as getitem does, also if there is no key to write
             index = _entry_index(index)
+            if (
+                isinstance(index, Tensor)
+                and is_compiling()
+                and _is_traced_entry(self, index, index._base)
+            ):
+                index = index.clone()
             _set_at_each_key(self, value, index)
 
     def __delitem__(self, key: NestedKey) -> Self:
@@ -10021,12 +10052,12 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         if isinstance(idx, Tensor):
             if not is_compiling():
                 idx = _index_to_write_at(self, idx)
-            elif any(
-                _is_nested_td(value) for value in input_dict_or_td.values()
-            ) and _is_batch_mask(self, idx):
-                idx = idx.nonzero().unbind(-1)
-            else:
-                idx = idx.clone()
+            elif _is_traced_entry(self, idx, idx._base):
+                # the positions, as in td[idx] = value, which writes nested values
+                if _is_batch_mask(self, idx):
+                    idx = idx.nonzero().unbind(-1)
+                else:
+                    idx = idx.clone()
         for key, value in input_dict_or_td.items():
             firstkey, *nextkeys = _unravel_key_to_tuple(key)
             if keys_to_update:
@@ -13904,7 +13935,10 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     [0., 0., 0., 0.]])
         """
         if isinstance(mask, Tensor):
-            mask = mask.clone() if is_compiling() else _index_to_write_at(self, mask)
+            if not is_compiling():
+                mask = _index_to_write_at(self, mask)
+            elif _is_traced_entry(self, mask, mask._base):
+                mask = mask.clone()
         self._masked_fill_(mask, value)
         return self
 
