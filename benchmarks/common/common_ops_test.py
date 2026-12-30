@@ -941,6 +941,14 @@ def test_flat_non_tensor_stack(benchmark, op, n):
         benchmark(lambda: pickle.loads(pickle.dumps(td)))
 
 
+@pytest.mark.parametrize("index", ["int", "mask"])
+def test_setitem_number(benchmark, index):
+    """``td[index] = 0`` on 10 small entries, which resets rows."""
+    td = TensorDict({f"x{i}": torch.ones(16, 4) for i in range(10)}, batch_size=[16])
+    idx = 3 if index == "int" else torch.arange(16) % 4 == 0
+    benchmark(td.__setitem__, idx, 0)
+
+
 def test_setitem(benchmark, td, c):
     def exec_setitem():
         tdc = td.clone()
