@@ -23087,7 +23087,7 @@ print("done")
         assert td["nested", "obs"].tolist() == [0.0, 2.0]
 
     @pytest.mark.parametrize("op", ["masked_fill_", "setitem", "update_at_"])
-    @pytest.mark.parametrize("kind", ["dense", "tensorclass", "lazy"])
+    @pytest.mark.parametrize("kind", ["dense", "tensorclass", "memmap", "lazy"])
     def test_mask_copied_only_if_it_can_be_an_entry(self, op, kind, monkeypatch):
         # #4368: a write copies a mask that is an entry, once for all nested
         # tensordicts, and does not copy a mask that no entry can share. A lazy
@@ -23122,9 +23122,9 @@ print("done")
             td = source = make()
             if kind == "lazy":
                 td = LazyStackedTensorDict(source, make(), stack_dim=1)
-            mask = source.get("done")
-            if not mask_is_entry:
-                mask = mask.clone()
+            elif kind == "memmap":
+                td = source = source.memmap_()
+            mask = source.get("done") if mask_is_entry else torch.tensor([1, 0, 1]) == 1
             value = td[:2].apply(torch.zeros_like)
             monkeypatch.setattr(torch.Tensor, "clone", counted)
             if op == "masked_fill_":
@@ -23204,6 +23204,31 @@ print("done")
             td.update_at_(td[0].apply(torch.zeros_like), mask)
         assert td["obs"].tolist() == [0.0, 1.0, 0.0]
         assert not mask.any()
+
+    @pytest.mark.parametrize("op", ["masked_fill_", "setitem", "update_at_"])
+    @pytest.mark.parametrize("kind", ["dense", "typed", "lazy"])
+    def test_mask_is_an_entry_of_a_nested_tensordict(self, op, kind):
+        # #4368: the entries after the nested tensordict are written too
+        done = torch.tensor([True, False, True])
+        nested = TensorDict(done=done, batch_size=[3])
+        if kind == "typed":
+
+            class State(TypedTensorDict):
+                done: torch.Tensor
+
+            nested = State.from_tensordict(nested)
+        elif kind == "lazy":
+            nested = LazyStackedTensorDict(nested, nested.clone(), stack_dim=1)
+        td = TensorDict(n=nested, obs=torch.ones(3), batch_size=[3])
+        value = td[0].apply(torch.zeros_like)
+        if op == "masked_fill_":
+            td.masked_fill_(done, 0)
+        elif op == "setitem":
+            td[done] = value
+        else:
+            td.update_at_(value, done)
+        assert td["obs"].tolist() == [0.0, 1.0, 0.0]
+        assert not td["n", "done"].any()
 
     def test_mask_made_in_inference_mode_with_grad(self):
         # autograd cannot save an inference tensor: the write uses a copy

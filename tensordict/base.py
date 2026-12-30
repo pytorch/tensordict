@@ -3454,7 +3454,7 @@ def _may_hold(td: Any, tensor: Tensor) -> bool:
         if type(value) is Tensor:
             if value is tensor:
                 return True
-        elif _may_hold(value, tensor):
+        elif not isinstance(value, MemoryMappedTensor) and _may_hold(value, tensor):
             return True
     return False
 

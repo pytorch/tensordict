@@ -2216,7 +2216,10 @@ class TestTD:
     @pytest.mark.parametrize("dynamic", [False, True])
     @pytest.mark.parametrize("mask_is_entry", [False, True])
     @pytest.mark.parametrize("nested", [False, True])
-    @pytest.mark.parametrize("op", ["setitem", "setitem_dict", "update_at_"])
+    @pytest.mark.parametrize(
+        "op",
+        ["setitem", "setitem_dict", "update_at_", "setitem_number", "masked_fill_"],
+    )
     def test_td_write_rows_bool_mask(self, mode, op, nested, mask_is_entry, dynamic):
         # The rows of other[mask] and those that the write selects are counted
         # once, also if the mask is an entry, which is read before the writes
@@ -2228,6 +2231,10 @@ class TestTD:
                 td[mask] = other[mask]
             elif op == "setitem_dict":
                 td[mask] = {"done": other["done"][mask], "obs": other["obs"][mask]}
+            elif op == "setitem_number":
+                td[mask] = 0
+            elif op == "masked_fill_":
+                td.masked_fill_(mask, 0)
             else:
                 td.update_at_(other[mask], mask)
             return td
@@ -2248,7 +2255,9 @@ class TestTD:
         selected = make(0)["done"] if mask_is_entry else mask
         expected = make(0)
         for key, leaf in expected.items(True, True):
-            if op != "setitem_dict" or isinstance(key, str):
+            if op in ("setitem_number", "masked_fill_"):
+                leaf[selected] = 0
+            elif op != "setitem_dict" or isinstance(key, str):
                 leaf[selected] = make(1)[key][selected]
         assert (result == expected).all()
 
