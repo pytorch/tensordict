@@ -10,6 +10,7 @@ import concurrent.futures
 import contextvars
 import functools
 import html
+import importlib.util
 import itertools
 import logging
 import math
@@ -18,6 +19,7 @@ import os
 import queue
 import re
 import sys
+import sysconfig
 import threading
 import time
 import warnings
@@ -123,9 +125,17 @@ def _can_defer_dynamo() -> bool:
     return torch.__version__ >= "2.16"
 
 
-# Importing Dynamo takes about as long as importing torch. It also imports
-# Triton, whose native extension can enable the GIL on free-threaded Python.
-_DEFER_DYNAMO = _can_defer_dynamo()
+# Import Dynamo with tensordict, although that takes about as long as importing
+# torch. Otherwise two threads can import it from both ends at once, such as one
+# that takes an optimizer step and one that calls torch.compile. That raises on
+# PyTorch 2.16, and so does every later torch.compile call of the process.
+# On free-threaded Python, Dynamo also imports Triton, whose native extension
+# can enable the GIL: import Dynamo late there.
+_DEFER_DYNAMO = (
+    bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+    and importlib.util.find_spec("triton") is not None
+    and _can_defer_dynamo()
+)
 if _DEFER_DYNAMO and not TYPE_CHECKING:
     from torch._functorch.vmap import _add_batch_dim, _remove_batch_dim
 

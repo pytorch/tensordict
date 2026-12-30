@@ -2222,6 +2222,44 @@ def test_eager_use_does_not_load_dynamo():
     assert result.stdout.strip() == "[]"
 
 
+@pytest.mark.skipif(
+    bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+    and importlib.util.find_spec("triton") is not None,
+    reason="free-threaded Python with Triton imports Dynamo late",
+)
+def test_first_compile_during_optimizer_step():
+    # Both import Dynamo if tensordict has not: on PyTorch 2.16, two threads
+    # that do so at once raise, and torch.compile keeps raising after that.
+    code = (
+        "import threading, torch, tensordict\n"
+        "barrier = threading.Barrier(2)\n"
+        "errors = []\n"
+        "def step():\n"
+        "    param = torch.nn.Parameter(torch.ones(3))\n"
+        "    optim = torch.optim.Adam([param])\n"
+        "    param.sum().backward()\n"
+        "    optim.step()\n"
+        "def compile_():\n"
+        "    torch.compile(torch.neg)\n"
+        "def run(fn):\n"
+        "    barrier.wait()\n"
+        "    try:\n"
+        "        fn()\n"
+        "    except BaseException as err:\n"
+        "        errors.append(repr(err))\n"
+        "threads = [threading.Thread(target=run, args=(fn,)) for fn in (step, compile_)]\n"
+        "[thread.start() for thread in threads]\n"
+        "[thread.join() for thread in threads]\n"
+        "assert not errors, errors\n"
+        "neg = torch.compile(lambda x: -x, backend='eager')\n"
+        "assert (neg(torch.ones(2)) == -1).all()\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=300
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize(
     "version, can_defer",
     [
