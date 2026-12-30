@@ -9,6 +9,7 @@ import gc
 import importlib
 import inspect
 import io
+import json
 import pickle
 import ssl
 import uuid
@@ -6256,6 +6257,55 @@ class TestNonTensorIndexing:
             with pytest.raises(TypeError, match="Non-tensor indexed writes"):
                 store[0, :] = TensorDict({"obs": torch.ones(2), "label": "z"}, [2])
             torch.testing.assert_close(store["obs"], obs)
+        finally:
+            store.clear_redis()
+            store.close()
+
+    @pytest.mark.parametrize("cache_metadata", [True, False])
+    @pytest.mark.parametrize(
+        "dtype", [torch.uint8, torch.int8, torch.float32, None, "json_array"]
+    )
+    def test_non_tensor_into_tensor_at_index_writes_nothing(
+        self, store_kwargs, dtype, cache_metadata
+    ):
+        # #4355: a non-tensor value written at an index into a tensor entry
+        # replaced a uint8 tensor (or one with no bytes, or with a stale
+        # encoding) with a list, and wrote the tensors of the value before it
+        # raised for other dtypes
+        store = TensorDictStore(
+            batch_size=[3], cache_metadata=cache_metadata, **store_kwargs
+        )
+        try:
+            if dtype is None:
+                x = torch.zeros(3, 0)
+                store[0] = {"x": x[0]}
+            elif isinstance(dtype, str):
+                # a tensor written over an indexed non-tensor value keeps
+                # its "json_array" encoding in the metadata
+                store[0] = {"x": "b"}
+                x = torch.tensor([91, 49, 93], dtype=torch.uint8)  # b"[1]"
+                store["x"] = x
+            else:
+                x = torch.tensor([49, 50, 51], dtype=dtype)
+                store["x"] = x
+            store["y"] = torch.zeros(3)
+            for value in (
+                TensorDict(x=NonTensorData("a"), y=torch.ones(()), batch_size=[]),
+                {"x": "a", "y": torch.ones(())},
+            ):
+                with pytest.raises(json.JSONDecodeError):
+                    store[0] = value
+            fresh = TensorDictStore.from_store(td_id=store._td_id, **store_kwargs)
+            try:
+                for reader in (store, fresh):
+                    if dtype is None:
+                        # an entry with no bytes reads as missing, on main too
+                        assert reader._is_tensor_entry("x")
+                    else:
+                        torch.testing.assert_close(reader["x"], x)
+                    torch.testing.assert_close(reader["y"], torch.zeros(3))
+            finally:
+                fresh.close()
         finally:
             store.clear_redis()
             store.close()
