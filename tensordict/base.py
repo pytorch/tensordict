@@ -690,35 +690,31 @@ def _mixes_lazy_stacks(td: TensorDictBase, others: tuple) -> bool:
     The pointwise ops flatten a lazy stack into one key per member, such as
     ``("0", "a")``, which a dense operand does not have (#1932).
     """
-    cls = type(td)
-    # Eager only: compiled code would have more guards
-    if not is_dynamo_compiling() and (
-        cls is _TENSORDICT_TYPE or cls is _LAZY_STACK_TYPE
-    ):
-        # the most common operands: of the class of td, or tensors and numbers
-        for other in others:
-            if type(other) is not cls and type(other) not in _UNCOUNTED:
-                break
-        else:
-            return False
     # a cheap filter first: lazy stacks set _lazy, numbers and tensors do not have it
     lazy = td._lazy
+    tds = []
     for other in others:
         other_lazy = getattr(type(other), "_lazy", None)
-        if other_lazy is None and _is_tensorclass(type(other)):
+        if other_lazy is None:
+            if not _is_tensorclass(type(other)):
+                continue
             # a tensorclass counts as the tensordict it wraps
             other = other._tensordict
             other_lazy = other._lazy
+        if other_lazy and type(other) is type(td):
+            # the most common operand of a lazy stack is another one
+            continue
+        tds.append(other)
         if other_lazy is False and type(other)._wrapped_attr is not None:
             # a TypedTensorDict counts as the tensordict it wraps
             other_lazy = getattr(other, type(other)._wrapped_attr)._lazy
         lazy = lazy or other_lazy
-    if not lazy:
+    if not lazy or not tds:
         return False
     from tensordict._lazy import LazyStackedTensorDict
 
     is_stack = isinstance(td, LazyStackedTensorDict)
-    for other in map(_unwrap_tensorclass, others):
+    for other in map(_unwrap_tensorclass, tds):
         if not isinstance(other, TensorDictBase):
             continue
         if not is_stack and type(other)._wrapped_attr is not None:
@@ -781,7 +777,7 @@ def _any_stack_dim_differs(
     """
     differ = False
     for other in others:
-        if type(other) not in (float, Tensor):
+        if not isinstance(other, (float, Tensor)):
             longer = []
             for path in paths:
                 if _stack_dims_differ(td, other, path, longer):
