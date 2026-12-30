@@ -2355,9 +2355,17 @@ class PersistentTensorDict(
         # before the check of the batch size, which reads the nested groups
         out._backend.restores_metadata = True
         if batch_size is None:
-            out._restore_batch_size(
-                infer_unfit=auto_batch_size, resized=auto_batch_size
-            )
+            try:
+                out._restore_batch_size(
+                    infer_unfit=auto_batch_size, resized=auto_batch_size
+                )
+            except ValueError as err:
+                # since #4290, such as for an array that another tool added
+                raise ValueError(
+                    f"{err} The file stores this batch size. Pass "
+                    "auto_batch_size=True to infer the batch size from the "
+                    "entries, as TensorDict 0.16 did."
+                ) from err
         else:
             out._check_batch_size(out._batch_size)
         return out
@@ -2688,10 +2696,11 @@ class PersistentTensorDict(
             if torch.Size(size[: len(batch_size)]) != batch_size:
                 # metadata alone cannot tell opaque-encoded non-tensor payloads
                 # apart from genuine arrays (h5); fetch the node to double check
-                if self._backend.is_non_tensor(self._get_array(key)):
+                array = self._get_array(key)
+                if self._backend.is_non_tensor(array):
                     continue
                 raise ValueError(
-                    f"batch size and array size mismatch: array.shape={tuple(size)}, batch_size={batch_size}."
+                    f"batch size and array size mismatch: array.shape={tuple(size)}, batch_size={batch_size}, array {array.name!r}."
                 )
 
     def _get_array(self, key, default=NO_DEFAULT):
