@@ -431,14 +431,12 @@ class _StoreConnection:
         """Returns ``value`` as ``set_`` copies it into the tensor entry ``key_path``, as on a TensorDict.
 
         The value is cast to the dtype of the entry and broadcast to its shape.
-        It is kept for a new key, for an entry that holds no tensor or
-        elements of different shapes, and by a store without a metadata cache,
-        where the check would cost a round trip on each call.
+        It is kept for a new key, and for an entry that holds no tensor or
+        elements of different shapes. A store without a metadata cache reads
+        the metadata of the entry from the server on each call.
         """
         meta = self._meta_cache
-        if meta is None:
-            return value
-        if key_path not in meta:
+        if meta is None or key_path not in meta:
             try:
                 meta = self._run_sync(
                     self._aget_metadata_batch(
