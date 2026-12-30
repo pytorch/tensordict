@@ -1675,7 +1675,11 @@ class TensorDict(TensorDictBase):
         batch_dims = len(batch_size)
         device = self._device
         if type(source) is TensorDict:
-            if batch_size[: source.batch_dims] == source.batch_size[:batch_dims]:
+            if (
+                # first, as a slice of a torch.Size costs more than the comparison
+                batch_size == source._batch_size
+                or batch_size[: source.batch_dims] == source.batch_size[:batch_dims]
+            ):
                 source = source._tensordict
         if type(source) is dict:
             # Validate before writing so a fallback preserves the general

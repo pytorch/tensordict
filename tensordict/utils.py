@@ -1038,6 +1038,10 @@ def _unfold_sequence(seq):
                 raise _CallableInCacheKey
 
 
+# the types of the arguments that are their own cache key
+_PLAIN_CACHE_KEYS = frozenset({bool, int, str})
+
+
 def _make_cache_key(args, kwargs):
     """Creates a key for the cache such that memory footprint is minimized.
 
@@ -1046,7 +1050,7 @@ def _make_cache_key(args, kwargs):
     # Fast path for the common args
     if not args and not kwargs:
         return ((), ())
-    elif not kwargs and len(args) == 1 and type(args[0]) is str:
+    elif not kwargs and _PLAIN_CACHE_KEYS.issuperset(map(type, args)):
         return (args, ())
     else:
         try:

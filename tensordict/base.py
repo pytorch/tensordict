@@ -690,6 +690,14 @@ def _mixes_lazy_stacks(td: TensorDictBase, others: tuple) -> bool:
     The pointwise ops flatten a lazy stack into one key per member, such as
     ``("0", "a")``, which a dense operand does not have (#1932).
     """
+    cls = type(td)
+    if cls is _TENSORDICT_TYPE or cls is _LAZY_STACK_TYPE:
+        # the most common operands: of the class of td, or tensors and numbers
+        for other in others:
+            if type(other) is not cls and type(other) not in _UNCOUNTED:
+                break
+        else:
+            return False
     # a cheap filter first: lazy stacks set _lazy, numbers and tensors do not have it
     lazy = td._lazy
     for other in others:
@@ -746,11 +754,10 @@ def _match_stack_dims(
         paths = _stack_paths(td, keys)
     else:
         # a locked td lists its keys once: the paths belong to that list
-        cache = cache["_stack_paths"]
-        listed, paths = cache.get(0, (None, None))
-        if listed is not keys:
-            paths = _stack_paths(td, keys)
-            cache[0] = keys, paths
+        held = cache.get("_stack_paths")
+        if held is None or held[0] is not keys:
+            held = cache["_stack_paths"] = keys, _stack_paths(td, keys)
+        paths = held[1]
     if paths:
         # torch 2.11 cannot compile a comparison of a tensor with a string
         strict = isinstance(default, str) and default == "ignore"
@@ -771,7 +778,7 @@ def _any_stack_dim_differs(
     """
     differ = False
     for other in others:
-        if not isinstance(other, (float, Tensor)):
+        if type(other) not in _UNCOUNTED:
             longer = []
             for path in paths:
                 if _stack_dims_differ(td, other, path, longer):
