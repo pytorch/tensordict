@@ -14,6 +14,7 @@ import asyncio
 import importlib.util
 import inspect
 import json
+import re
 import threading
 from typing import Any
 
@@ -40,6 +41,40 @@ _has_redis = importlib.util.find_spec("redis") is not None
 
 # Separator used for nested key paths in Redis keys
 _KEY_SEP = "."
+
+
+def _key_path(key) -> str:
+    """Returns the key path of a string or tuple key: its parts joined by ``_KEY_SEP``.
+
+    A ``"."`` in a part is written ``"%2E"``, so that it does not split the
+    part (#4354), and a ``"%"`` that is followed by ``"2E"``, ``"252E"``,
+    ``"25252E"``... is written ``"%25"``. :func:`_path_key` reverses it. A
+    part without such a sequence keeps the path that older versions wrote.
+    """
+    if isinstance(key, str):
+        key = (key,)
+    return _KEY_SEP.join(
+        (_ESCAPED_PERCENT.sub("%25", part) if "%" in part else part).replace(".", "%2E")
+        for part in key
+    )
+
+
+def _path_key(path: str) -> list[str]:
+    """Returns the parts of a key path that :func:`_key_path` built."""
+    parts = path.split(_KEY_SEP)
+    if "%" in path:
+        parts = [_ESCAPE.sub(_unescape, p) for p in parts]
+    return parts
+
+
+# A "%" that _key_path escapes, and the sequences that _path_key reads back:
+# "%2E" is ".", and "%25" followed by "2E", "252E"... is "%".
+_ESCAPED_PERCENT = re.compile(r"%(?=(?:25)*2E)")
+_ESCAPE = re.compile(r"%(?:25)*2E")
+
+
+def _unescape(match: re.Match) -> str:
+    return "%" + match[0][3:] if len(match[0]) > 3 else "."
 
 
 def _server_key(namespace: str, td_id: str, suffix: str) -> str:
@@ -182,7 +217,7 @@ def _key_structure_items(td, connection, prefix_dot: str):
         raise NotImplementedError(type(td))
     structure: dict = {}
     for path in paths:
-        *parents, leaf = path[len(prefix_dot) :].split(_KEY_SEP)
+        *parents, leaf = _path_key(path[len(prefix_dot) :])
         d = structure
         for part in parents:
             d = d.setdefault(part, {})

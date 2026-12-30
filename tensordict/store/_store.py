@@ -61,8 +61,10 @@ else:
 from tensordict.store._connection import (
     _client_settings,
     _connect_kwargs,
+    _key_path,
     _KEY_SEP,
     _key_structure_items,
+    _path_key,
     _read_stored_metadata,
     _StoreConnection,
 )
@@ -133,10 +135,12 @@ def _iter_registry_keys(paths, include_nested, leaves_only):
     ``TensorDict.keys(True)`` does. The paths of a nested tensordict are
     contiguous once sorted, so each prefix is yielded once.
     """
+    # without an escaped part, the paths split as they are
+    plain = "%" not in "".join(paths)
     if not include_nested:
         seen = set()
         for path in paths:
-            parts = path.split(_KEY_SEP)
+            parts = path.split(_KEY_SEP) if plain else _path_key(path)
             top_key = parts[0]
             if top_key in seen:
                 continue
@@ -147,13 +151,13 @@ def _iter_registry_keys(paths, include_nested, leaves_only):
         return
     if leaves_only:
         for path in paths:
-            parts = path.split(_KEY_SEP)
+            parts = path.split(_KEY_SEP) if plain else _path_key(path)
             yield tuple(parts) if len(parts) > 1 else parts[0]
         return
     # The parent of the previous path: its prefixes are not yielded yet.
     open_prefix: tuple[str, ...] = ()
     for path in paths:
-        parts = tuple(path.split(_KEY_SEP))
+        parts = tuple(path.split(_KEY_SEP) if plain else _path_key(path))
         prefix = parts[:-1]
         if prefix != open_prefix:
             # yield the prefixes this path leaves, deepest first
@@ -246,15 +250,9 @@ class _StoreTDKeysView(_TensorDictKeysView):
             return False
         td = self.tensordict
         prefix = td._prefix
-        if isinstance(key, str):
-            full_key = (prefix + _KEY_SEP + key) if prefix else key
-        else:
-            # tuple key
-            full_key = (
-                (prefix + _KEY_SEP + _KEY_SEP.join(key))
-                if prefix
-                else _KEY_SEP.join(key)
-            )
+        full_key = _key_path(key)
+        if prefix:
+            full_key = prefix + _KEY_SEP + full_key
         all_keys = td._get_all_keys()
         # Exact leaf match, or prefix match (nested tensordict)
         prefix_check = full_key + _KEY_SEP
@@ -510,8 +508,9 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         """Redis key for the stored TensorClass fully-qualified class path."""
         return self._redis_key("__tensorclass__")
 
-    def _full_key_path(self, key: str) -> str:
+    def _full_key_path(self, key: str | tuple[str, ...]) -> str:
         """Build the full dot-separated key path including prefix."""
+        key = _key_path(key)
         if self._prefix:
             return self._prefix + _KEY_SEP + key
         return key
@@ -1219,7 +1218,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         source: dict = {}
         for kp, value in result_map.items():
             rel_key = kp[prefix_len:] if prefix else kp
-            parts = rel_key.split(_KEY_SEP)
+            parts = _path_key(rel_key)
             d = source
             for part in parts[:-1]:
                 d = d.setdefault(part, {})
@@ -1250,7 +1249,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
             # a scalar is written to every tensor entry, in its dtype; the
             # non-tensor entries are left as they are
             key_paths = [
-                self._full_key_path(_KEY_SEP.join(_unravel_key_to_tuple(key)))
+                self._full_key_path(_unravel_key_to_tuple(key))
                 for key in self.keys(include_nested=True, leaves_only=True)
             ]
             non_tensor = {}
@@ -1275,7 +1274,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         non_tensor_items: list[tuple[str, Any]] = []
         for key in value.keys(include_nested=True, leaves_only=False):
             key_tuple = _unravel_key_to_tuple(key)
-            key_path = self._full_key_path(_KEY_SEP.join(key_tuple))
+            key_path = self._full_key_path(key_tuple)
             val = value.get(key)
             if isinstance(val, NonTensorData):
                 non_tensor_items.append((key_path, val.data))
@@ -1336,7 +1335,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         if len(key) == 1:
             return self._get_str(key[0], default, **kwargs)
 
-        full_path = self._full_key_path(_KEY_SEP.join(key))
+        full_path = self._full_key_path(key)
         all_keys = self._get_all_keys()
 
         # Direct leaf hit — single fetch
@@ -1394,7 +1393,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
             return self._get_at_str(key[0], idx, default=default, **kwargs)
 
         # Direct resolution: join tuple to full path and check for leaf key
-        full_path = self._full_key_path(_KEY_SEP.join(key))
+        full_path = self._full_key_path(key)
         all_keys = self._get_all_keys()
 
         if full_path in all_keys:
@@ -1521,7 +1520,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
             )
             return self
         # Direct set with full key path
-        key_path = self._full_key_path(_KEY_SEP.join(key))
+        key_path = self._full_key_path(key)
         if not validated:
             value = self._validate_value(value, check_shape=True, key=key)
         if self.is_locked and not inplace:
@@ -1532,7 +1531,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         elif is_non_tensor(value):
             self._write_non_tensor(key_path, value)
         elif is_tensor_collection(value):
-            nested_prefix = self._full_key_path(_KEY_SEP.join(key))
+            nested_prefix = self._full_key_path(key)
             nested = TensorDictStore._new_nested(
                 parent=self,
                 key_prefix=nested_prefix,
@@ -1555,7 +1554,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
             # the leaves that the store lacks, so check first that it has them.
             for subkey in value.keys(True, True, is_leaf=_is_leaf_nontensor):
                 subkey = _unravel_key_to_tuple(subkey)
-                if _KEY_SEP.join((key_path, *subkey)) not in all_keys:
+                if key_path + _KEY_SEP + _key_path(subkey) not in all_keys:
                     raise KeyError(
                         f"key {(key, *subkey)} not found in {type(self).__name__}"
                     )
@@ -1605,7 +1604,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
 
     # Override: deletes the keys on the server.
     def _del(self, key: tuple[str, ...]) -> None:
-        key_path = self._full_key_path(_KEY_SEP.join(key))
+        key_path = self._full_key_path(key)
 
         all_keys = self._get_all_keys()
         # Delete exact key
@@ -1634,17 +1633,8 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
 
     # Override: renames the keys on the server, without reading the data.
     def _rename_key(self, old_key: NestedKey, new_key: NestedKey) -> None:
-        if isinstance(old_key, str):
-            old_path = self._full_key_path(old_key)
-        else:
-            old_key_tuple = _unravel_key_to_tuple(old_key)
-            old_path = self._full_key_path(_KEY_SEP.join(old_key_tuple))
-
-        if isinstance(new_key, str):
-            new_path = self._full_key_path(new_key)
-        else:
-            new_key_tuple = _unravel_key_to_tuple(new_key)
-            new_path = self._full_key_path(_KEY_SEP.join(new_key_tuple))
+        old_path = self._full_key_path(_unravel_key_to_tuple(old_key))
+        new_path = self._full_key_path(_unravel_key_to_tuple(new_key))
 
         async def _arename(old_path, new_path):
             all_keys = await self._aget_all_keys()
@@ -1686,11 +1676,9 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         return _key_structure_items(self, self, prefix + _KEY_SEP if prefix else "")
 
     def entry_class(self, key: NestedKey) -> type:
-        if isinstance(key, str):
-            key_path = self._full_key_path(key)
-        else:
+        if not isinstance(key, str):
             key = _unravel_key_to_tuple(key)
-            key_path = self._full_key_path(_KEY_SEP.join(key))
+        key_path = self._full_key_path(key)
 
         all_keys = self._get_all_keys()
         # Direct leaf
@@ -1772,7 +1760,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
             if value is None:
                 continue
             rel = kp[strip:]
-            parts = rel.split(_KEY_SEP)
+            parts = _path_key(rel)
             d = source
             for part in parts[:-1]:
                 d = d.setdefault(part, {})
@@ -2097,7 +2085,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
         entries = []
         for key, (elem_shape, dtype) in schema.items():
             if isinstance(key, tuple):
-                key = _KEY_SEP.join(_unravel_key_to_tuple(key))
+                key = _unravel_key_to_tuple(key)
             elem_size = torch.tensor([], dtype=dtype).element_size()
             entries.append((key, list(elem_shape), dtype, elem_size))
 
@@ -2311,7 +2299,7 @@ class TensorDictStore(_StoreConnection, _StoreUnsupported, TensorDictBase):
                 shapes[key_path] = (value.shape, None)
         for key_path, (shape, _) in shapes.items():
             if torch.Size(shape[: len(new_size)]) != new_size:
-                key = unravel_key(tuple(key_path[len(prefix) :].split(_KEY_SEP)))
+                key = unravel_key(tuple(_path_key(key_path[len(prefix) :])))
                 raise RuntimeError(
                     f"the entry {key} has shape {torch.Size(shape)} which "
                     f"is incompatible with the batch-size {new_size}."

@@ -42,7 +42,9 @@ from tensordict.base import (
 from tensordict.store._connection import (
     _client_settings,
     _connect_kwargs,
+    _key_path,
     _key_structure_items,
+    _path_key,
     _read_stored_metadata,
     _StoreConnection,
 )
@@ -91,7 +93,7 @@ def _empty_structure(key_paths: set[str]) -> dict:
     structure: dict = {}
     for key_path in sorted(key_paths):
         d = structure
-        for part in key_path.split(_KEY_SEP)[:-1]:
+        for part in _path_key(key_path)[:-1]:
             d = d.setdefault(part, {})
     return structure
 
@@ -120,7 +122,7 @@ def _writes_existing_leaves(key_paths: set[str], key_path: str, value: Any) -> b
     if is_tensor_collection(value):
         prefix = key_path + _KEY_SEP
         return all(
-            prefix + _KEY_SEP.join(_unravel_key_to_tuple(sub_key)) in key_paths
+            prefix + _key_path(_unravel_key_to_tuple(sub_key)) in key_paths
             for sub_key in value.keys(include_nested=True, leaves_only=True)
         )
     return key_path in key_paths
@@ -178,7 +180,7 @@ def _getranges(pipe, key: str, ranges: list[tuple[int, int]]) -> None:
 def _check_shape_fits(key_path: str, shape: list[int], batch_size: torch.Size) -> None:
     """Raises if ``batch_size`` is not the leading dims of the entry ``shape``."""
     if torch.Size(shape[: len(batch_size)]) != batch_size:
-        key = unravel_key(tuple(key_path.split(_KEY_SEP)))
+        key = unravel_key(tuple(_path_key(key_path)))
         raise RuntimeError(
             f"the entry {key} has shape {torch.Size(shape)} which is "
             f"incompatible with the batch-size {batch_size}."
@@ -255,7 +257,7 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
 
     def _get_str(self, key, default=NO_DEFAULT, **kwargs):
         all_keys = self._get_all_keys()
-        key_path = key
+        key_path = _key_path(key)
 
         # Nested prefix, in the order of the keys view
         prefix_check = key_path + _KEY_SEP
@@ -267,7 +269,7 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
             source: dict = {}
             for kp, tensor in result.items():
                 rel = kp[len(prefix_check) :]
-                parts = rel.split(_KEY_SEP)
+                parts = _path_key(rel)
                 d = source
                 for part in parts[:-1]:
                     d = d.setdefault(part, {})
@@ -333,7 +335,9 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
             and inplace is not True
             and (
                 (self.is_locked and inplace is False)
-                or not _writes_existing_leaves(self._get_all_keys(), key, value)
+                or not _writes_existing_leaves(
+                    self._get_all_keys(), _key_path(key), value
+                )
             )
         ):
             raise RuntimeError(_LOCK_ERROR)
@@ -341,7 +345,7 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
         if is_tensor_collection(value):
             for sub_key in value.keys(include_nested=True, leaves_only=True):
                 sub_tuple = _unravel_key_to_tuple(sub_key)
-                full_kp = key + _KEY_SEP + _KEY_SEP.join(sub_tuple)
+                full_kp = _key_path(key) + _KEY_SEP + _key_path(sub_tuple)
                 self._run_sync(
                     self._parent._aset_element_key(
                         self._element_idx, full_kp, value.get(sub_key)
@@ -351,14 +355,14 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
 
         if isinstance(value, torch.Tensor):
             self._run_sync(
-                self._parent._aset_element_key(self._element_idx, key, value)
+                self._parent._aset_element_key(self._element_idx, _key_path(key), value)
             )
             return self
 
         try:
             value = torch.as_tensor(value)
             self._run_sync(
-                self._parent._aset_element_key(self._element_idx, key, value)
+                self._parent._aset_element_key(self._element_idx, _key_path(key), value)
             )
         except (ValueError, TypeError):
             raise TypeError(
@@ -376,7 +380,7 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
                 validated=validated,
                 non_blocking=non_blocking,
             )
-        key_path = _KEY_SEP.join(key)
+        key_path = _key_path(key)
         _refuse_packed(value, "A TensorDictStore")
         if not validated:
             value = self._validate_value(value, check_shape=True, key=key)
@@ -396,7 +400,7 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
         elif is_tensor_collection(value):
             for sub_key in value.keys(include_nested=True, leaves_only=True):
                 sub_tuple = _unravel_key_to_tuple(sub_key)
-                full_kp = key_path + _KEY_SEP + _KEY_SEP.join(sub_tuple)
+                full_kp = key_path + _KEY_SEP + _key_path(sub_tuple)
                 self._run_sync(
                     self._parent._aset_element_key(
                         self._element_idx, full_kp, value.get(sub_key)
@@ -428,7 +432,7 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
 
         for key, item in items:
             key_tuple = _unravel_key_to_tuple(key)
-            key_path = _KEY_SEP.join(key_tuple)
+            key_path = _key_path(key_tuple)
             existing = (
                 self._get_str(key_tuple[0]) if len(key_tuple) == 1 else self.get(key)
             )
@@ -442,10 +446,10 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
 
     def _set_at_str(self, key, value, idx, *, validated, non_blocking):
         # Read the element entry, patch it locally, write it back. ``key`` is a
-        # key path: a nested entry is read as a new TensorDict, so its leaves
-        # are written back under their full keys.
+        # string or a nested key: a nested entry is read as a new TensorDict,
+        # so its leaves are written back under their full keys.
         existing = self._get_str(key)
-        if not validated and _KEY_SEP in key and isinstance(value, dict):
+        if not validated and not isinstance(key, str) and isinstance(value, dict):
             # nested keys keep the TensorDict.set_at_ handling of a dict
             # value, which reads it at the batch size of the element
             value = self._validate_value(value, check_shape=False)
@@ -454,14 +458,16 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
             self._set_str(key, existing, inplace=True, validated=True, ignore_lock=True)
         else:
             self._run_sync(
-                self._parent._aset_element_key(self._element_idx, key, existing)
+                self._parent._aset_element_key(
+                    self._element_idx, _key_path(key), existing
+                )
             )
         return self
 
     def _set_at_tuple(self, key, value, idx, *, validated, non_blocking):
         key = _unravel_key_to_tuple(key)
         return self._set_at_str(
-            _KEY_SEP.join(key),
+            key if len(key) > 1 else key[0],
             value,
             idx,
             validated=validated,
@@ -521,7 +527,7 @@ class _StoreStackElementView(_StoreUnsupported, TensorDictBase):
         result_map = self._run_sync(self._parent._abatch_get_element(self._element_idx))
         source: dict = {}
         for kp, tensor in result_map.items():
-            parts = kp.split(_KEY_SEP)
+            parts = _path_key(kp)
             d = source
             for part in parts[:-1]:
                 d = d.setdefault(part, {})
@@ -622,10 +628,7 @@ class _LazyStackedStoreKeysView(_TensorDictKeysView):
             # keys(include_nested=False) has no nested key, as in TensorDict
             return False
         td = self.tensordict
-        if isinstance(key, str):
-            full_key = key
-        else:
-            full_key = _KEY_SEP.join(key)
+        full_key = _key_path(key)
         all_keys = td._get_all_keys()
         prefix_check = full_key + _KEY_SEP
         found = full_key in all_keys or any(
@@ -970,7 +973,7 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
 
         for raw_key in leaf_keys:
             key_tuple = _unravel_key_to_tuple(raw_key)
-            key_path = _KEY_SEP.join(key_tuple)
+            key_path = _key_path(key_tuple)
 
             # Gather per-element info to decide homogeneous vs heterogeneous
             first_tensor = tds[0].get(raw_key)
@@ -1371,7 +1374,7 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
     async def _aset_element(self, element_idx: int, value_td: TensorDictBase):
         """Write the keys of ``value_td`` for a single stack element via pipelined SETRANGE."""
         value_paths = {
-            _KEY_SEP.join(_unravel_key_to_tuple(key))
+            _key_path(_unravel_key_to_tuple(key))
             for key in value_td.keys(
                 include_nested=True, leaves_only=True, is_leaf=_is_leaf_nontensor
             )
@@ -1408,7 +1411,7 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
         write_pipe = self._client.pipeline()
         hi = 0
         for kp, meta, dtype, homogeneous in parsed_metas:
-            key_parts = kp.split(_KEY_SEP)
+            key_parts = _path_key(kp)
             raw_key = tuple(key_parts) if len(key_parts) > 1 else key_parts[0]
             value = value_td.get(raw_key)
             shape = (
@@ -1625,7 +1628,7 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
 
         source: dict = {}
         for kp, value in result_map.items():
-            parts = kp.split(_KEY_SEP)
+            parts = _path_key(kp)
             d = source
             for part in parts[:-1]:
                 d = d.setdefault(part, {})
@@ -1696,13 +1699,13 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
         items: dict[str, tuple[torch.Tensor, object]] = {}
         for key in value.keys(include_nested=True, leaves_only=True):
             key_tuple = _unravel_key_to_tuple(key)
-            key_path = _KEY_SEP.join(key_tuple)
+            key_path = _key_path(key_tuple)
             items[key_path] = (value.get(key), index)
 
         self._run_sync(self._abatch_set_at(items))
 
     def _get_str(self, key, default=NO_DEFAULT, **kwargs):
-        key_path = key
+        key_path = _key_path(key)
         all_keys = self._get_all_keys()
 
         # Check nested, in the order of the keys view
@@ -1714,7 +1717,7 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
             source: dict = {}
             for kp, tensor in result.items():
                 rel = kp[len(prefix_check) :]
-                parts = rel.split(_KEY_SEP)
+                parts = _path_key(rel)
                 d = source
                 for part in parts[:-1]:
                     d = d.setdefault(part, {})
@@ -1737,11 +1740,11 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
         # different shapes
         if len(key) > 1:
             try:
-                return self._get_str(_KEY_SEP.join(key), NO_DEFAULT, **kwargs)
+                return self._get_str(key, NO_DEFAULT, **kwargs)
             except KeyError:
                 all_keys = self._get_all_keys()
                 for i in range(1, len(key)):
-                    if _KEY_SEP.join(key[:i]) in all_keys:
+                    if _key_path(key[:i]) in all_keys:
                         rest = key[i] if len(key) == i + 1 else key[i:]
                         raise _KeyThroughLeafError(
                             f"{key[i - 1]!r} is a Tensor, not a tensordict, "
@@ -1771,17 +1774,19 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
             and inplace is not True
             and (
                 inplace is False
-                or not _writes_existing_leaves(self._get_all_keys(), key, value)
+                or not _writes_existing_leaves(
+                    self._get_all_keys(), _key_path(key), value
+                )
             )
         ):
             raise RuntimeError(_LOCK_ERROR)
 
-        key_path = key
+        key_path = _key_path(key)
 
         if is_tensor_collection(value):
             for sub_key in value.keys(include_nested=True, leaves_only=True):
                 sub_tuple = _unravel_key_to_tuple(sub_key)
-                full_kp = key_path + _KEY_SEP + _KEY_SEP.join(sub_tuple)
+                full_kp = key_path + _KEY_SEP + _key_path(sub_tuple)
                 tensor = value.get(sub_key)
                 self._run_sync(self._aset_full_tensor(full_kp, tensor, inplace))
             return self
@@ -1838,7 +1843,7 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
                 validated=validated,
                 non_blocking=non_blocking,
             )
-        key_path = _KEY_SEP.join(key)
+        key_path = _key_path(key)
         _refuse_packed(value, "A TensorDictStore")
         if not validated:
             value = self._validate_value(value, check_shape=True, key=key)
@@ -1858,7 +1863,7 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
         elif is_tensor_collection(value):
             for sub_key in value.keys(include_nested=True, leaves_only=True):
                 sub_tuple = _unravel_key_to_tuple(sub_key)
-                full_kp = key_path + _KEY_SEP + _KEY_SEP.join(sub_tuple)
+                full_kp = key_path + _KEY_SEP + _key_path(sub_tuple)
                 self._run_sync(
                     self._aset_full_tensor(full_kp, value.get(sub_key), inplace)
                 )
@@ -1886,13 +1891,13 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
             if isinstance(idx, tuple) and any(i is Ellipsis for i in idx):
                 idx = convert_ellipsis_to_idx(idx, self.batch_size)
             return {
-                prefix + _KEY_SEP.join(_unravel_key_to_tuple(subkey)): (leaf, idx)
+                prefix + _key_path(_unravel_key_to_tuple(subkey)): (leaf, idx)
                 for subkey, leaf in value.items(True, True, is_leaf=_is_leaf_nontensor)
             }
         return {key_path: (value, idx)}
 
     def _set_at_str(self, key, value, idx, *, validated, non_blocking):
-        items = self._set_at_items(key, value, idx)
+        items = self._set_at_items(_key_path(key), value, idx)
         self._run_sync(self._abatch_set_at(items))
         return self
 
@@ -1902,19 +1907,20 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
             return self._set_at_str(
                 key[0], value, idx, validated=validated, non_blocking=non_blocking
             )
-        key_path = _KEY_SEP.join(key)
+        key_path = _key_path(key)
         items = self._set_at_items(key_path, value, idx)
         self._run_sync(self._abatch_set_at(items))
         return self
 
     def _get_at_str(self, key, idx, default=NO_DEFAULT, **kwargs):
+        key_path = _key_path(key)
         try:
-            result = self._run_sync(self._abatch_get_at([key], idx))
+            result = self._run_sync(self._abatch_get_at([key_path], idx))
         except KeyError:
             # not a leaf: a sub-tensordict, or a missing key
             value = self._get_str(key, default, **kwargs)
             return value if value is default else value[idx]
-        tensor = result.get(key)
+        tensor = result.get(key_path)
         if tensor is None:
             if default is not NO_DEFAULT:
                 return default
@@ -1925,7 +1931,7 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
         key = _unravel_key_to_tuple(key)
         if len(key) == 1:
             return self._get_at_str(key[0], idx, default=default, **kwargs)
-        key_path = _KEY_SEP.join(key)
+        key_path = _key_path(key)
         try:
             result = self._run_sync(self._abatch_get_at([key_path], idx))
         except KeyError:
@@ -1958,7 +1964,7 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
 
     # Override: deletes the keys on the server.
     def _del(self, key: tuple[str, ...]) -> None:
-        key_path = _KEY_SEP.join(key)
+        key_path = _key_path(key)
 
         all_keys = self._get_all_keys()
         found = key_path in all_keys
@@ -1974,14 +1980,8 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
 
     # Override: renames the keys on the server, without reading the data.
     def _rename_key(self, old_key: NestedKey, new_key: NestedKey) -> None:
-        if isinstance(old_key, str):
-            old_path = old_key
-        else:
-            old_path = _KEY_SEP.join(_unravel_key_to_tuple(old_key))
-        if isinstance(new_key, str):
-            new_path = new_key
-        else:
-            new_path = _KEY_SEP.join(_unravel_key_to_tuple(new_key))
+        old_path = _key_path(_unravel_key_to_tuple(old_key))
+        new_path = _key_path(_unravel_key_to_tuple(new_key))
 
         async def _arename():
             all_keys = await self._aget_all_keys()
@@ -2041,10 +2041,7 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
         return _key_structure_items(self, self, "")
 
     def entry_class(self, key: NestedKey) -> type:
-        if isinstance(key, str):
-            key_path = key
-        else:
-            key_path = _KEY_SEP.join(_unravel_key_to_tuple(key))
+        key_path = _key_path(_unravel_key_to_tuple(key))
         all_keys = self._get_all_keys()
         if key_path in all_keys:
             return torch.Tensor
@@ -2404,7 +2401,7 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
                 continue
             if clone:
                 value = value.clone()
-            if inplace and _KEY_SEP.join(key) in all_keys:
+            if inplace and _key_path(key) in all_keys:
                 self.set_(key, value, non_blocking=non_blocking)
             else:
                 # a locked store raises here, as update does
@@ -2456,7 +2453,7 @@ class LazyStackedTensorDictStore(_StoreConnection, _StoreUnsupported, TensorDict
                 key[: len(k)] == k for k in keys_to_update
             ):
                 continue
-            key_path = _KEY_SEP.join(key)
+            key_path = _key_path(key)
             if key_path in all_keys:
                 if lazy and not self._run_sync(self._ais_homogeneous([key_path]))[0]:
                     # the elements of the input, which a lazy stack does not
