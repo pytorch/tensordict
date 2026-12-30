@@ -3503,7 +3503,7 @@ def _is_traced_entry(td: Any, index: Tensor, base: Tensor | None) -> bool:
     if type(td) is not _TENSORDICT_TYPE:
         return False
     for value in td._tensordict.values():
-        if type(value) is Tensor:
+        if isinstance(value, Tensor):
             if value is index or (
                 base is not None and (value is base or value._base is base)
             ):
