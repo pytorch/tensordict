@@ -7410,6 +7410,23 @@ def test_from_h5_auto_batch_size_unbatched(tmp_path):
 
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_from_h5_array_added_by_another_tool_error(tmp_path):
+    # since #4290, an array that does not fit the stored batch size raises:
+    # the error names it, and auto_batch_size=True, which reads the file
+    path = tmp_path / "f.h5"
+    TensorDict(obs=torch.zeros(5, 3), batch_size=[5]).to_h5(path).close()
+    with h5py.File(path, "a") as f:
+        f["mean"] = np.zeros(3)
+    with pytest.raises(ValueError, match="array '/mean'.*auto_batch_size=True"):
+        TensorDict.from_h5(path)
+    file = TensorDict.from_h5(path, auto_batch_size=True)
+    try:
+        assert file.batch_size == torch.Size([])
+    finally:
+        file.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 def test_from_h5_batch_dims_unbatched(tmp_path):
     # #3263: batch_dims turns on auto_batch_size, also for a stored batch size
     # that the entries do not fit
