@@ -8382,6 +8382,54 @@ class TestTensorClass:
             tc.update_at_(source, slice(1, 3))
         assert tc.a.tolist() == [0.0, 1.0, 1.0, 0.0]
 
+    @pytest.mark.parametrize(
+        "op", ["masked_fill_", "setitem", "update_at_", "update_at_broadcast"]
+    )
+    def test_mask_is_a_field(self, op):
+        # #4368: a mask that is one of the fields (tc.done) writes every field,
+        # the ones after it included
+        @tensorclass
+        class TC:
+            done: torch.Tensor
+            obs: torch.Tensor
+
+        tc = TC(
+            done=torch.tensor([True, False, True, False]),
+            obs=torch.arange(4.0) + 1,
+            batch_size=[4],
+        )
+        if op == "masked_fill_":
+            tc.masked_fill_(tc.done, 0)
+        elif op == "setitem":
+            tc[tc.done] = 0
+        elif op == "update_at_":
+            tc.update_at_(tc[:2].apply(torch.zeros_like), tc.done)
+        else:
+            tc.update_at_(tc[0].apply(torch.zeros_like), tc.done)
+        assert not tc.done.any()
+        assert tc.obs.tolist() == [0.0, 2.0, 0.0, 4.0]
+
+    def test_masked_fill__lazy_stack_of_tensorclasses(self):
+        # a lazy stack of tensorclass members fills their fields, without the
+        # warning that a private method of a tensorclass gives
+        @tensorclass
+        class TC:
+            done: torch.Tensor
+            obs: torch.Tensor
+
+        source = TC(
+            done=torch.tensor([True, False, True, False]),
+            obs=torch.arange(4.0) + 1,
+            batch_size=[4],
+        )
+        stack = LazyStackedTensorDict(*source.unbind(0))
+        assert type(stack.tensordicts[0]) is TC
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            stack.masked_fill_(source.done, 0)
+        assert source.obs.tolist() == [0.0, 2.0, 0.0, 4.0]
+        assert not source.done.any()
+
     def test_update_at_lazy_stack_of_tensorclasses(self):
         # #4040: a source with the shape of the index is written at the index
         @tensorclass

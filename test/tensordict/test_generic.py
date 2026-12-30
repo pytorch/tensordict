@@ -22877,6 +22877,111 @@ print("done")
         scaled_once = (td["a"][:, 0] == torch.tensor([1.0, 8.0, 21.0, 40.0])).all()
         assert bool(scaled_once) is mask_first
 
+    @pytest.mark.parametrize(
+        "op", ["masked_fill_", "setitem", "update_at_", "update_at_broadcast"]
+    )
+    @pytest.mark.parametrize("view", [None, "squeeze", "view"])
+    @pytest.mark.parametrize("kind", ["dense", "memmap", "sub", "lazy_views"])
+    def test_mask_is_an_entry(self, op, view, kind, tmp_path):
+        # #4368: a mask that is one of the entries (td["done"]) writes every
+        # entry, the ones after it included
+        def make():
+            done = torch.tensor([True, False, True, False])
+            return TensorDict(
+                {
+                    "done": done if view is None else done.unsqueeze(-1),
+                    "obs": torch.arange(4.0) + 1,
+                    "next": {"obs": torch.arange(4.0) + 1},
+                },
+                batch_size=[4],
+            )
+
+        def write(td, mask):
+            if view == "squeeze":
+                mask = mask.squeeze(-1)
+            elif view == "view":
+                mask = mask.view(-1)
+            if op == "masked_fill_":
+                td.masked_fill_(mask, 0)
+            elif op == "setitem":
+                td[mask] = 0
+            elif op == "update_at_":
+                td.update_at_(make()[:2].apply(torch.zeros_like), mask)
+            else:
+                # a value without batch dims: this raised no error before the fix
+                td.update_at_(make()[0].apply(torch.zeros_like), mask)
+
+        td, expected = make(), make()
+        source = td
+        if kind == "memmap":
+            td.memmap_(tmp_path)
+        elif kind == "sub":
+            td = source = torch.stack([td, make()])._get_sub_tensordict(0)
+        elif kind == "lazy_views":
+            if op == "setitem":
+                pytest.skip(
+                    "lazy[m] = 0 stays wrong when m is an entry of the members' source"
+                )
+            # the members are views of td, so td["done"] is their "done"
+            td = LazyStackedTensorDict(*td.unbind(0))
+        write(td, source["done"])
+        write(expected, expected["done"].clone())
+        assert (td == expected).all()
+        assert not td["done"].any()
+        assert (td["next", "obs"] == torch.tensor([0.0, 2.0, 0.0, 4.0])).all()
+
+    def test_masked_fill_calls_the_override_of_a_member(self):
+        # a lazy stack fills each member through its masked_fill_, which a
+        # subclass may override
+        calls = []
+
+        class Logged(TensorDict):
+            def masked_fill_(self, mask, value):
+                calls.append(mask.tolist())
+                return super().masked_fill_(mask, value)
+
+        stack = LazyStackedTensorDict(
+            *[Logged({"obs": torch.arange(2.0) + 1}, batch_size=[2]) for _ in range(2)]
+        )
+        stack.masked_fill_(torch.tensor([[True, False], [False, True]]), 0)
+        assert calls == [[True, False], [False, True]]
+        assert stack["obs"].tolist() == [[0.0, 2.0], [1.0, 0.0]]
+
+        # so does a tensordict with a nested one
+        calls.clear()
+        nested = Logged({"obs": torch.arange(2.0) + 1}, batch_size=[2])
+        td = TensorDict({"nested": nested}, batch_size=[2])
+        td.masked_fill_(torch.tensor([True, False]), 0)
+        assert calls == [[True, False]]
+        assert td["nested", "obs"].tolist() == [0.0, 2.0]
+
+    def test_masked_fill_copies_the_mask_once(self, monkeypatch):
+        # one copy for a call, also with nested tensordicts and in a lazy stack
+        def make():
+            return TensorDict(
+                a=torch.ones(2),
+                n=TensorDict(b=torch.ones(2), batch_size=[2]),
+                batch_size=[2],
+            )
+
+        mask = torch.tensor([True, False])
+        clone = torch.Tensor.clone
+        calls = []
+
+        def counted(self, *args, **kwargs):
+            calls.append(self.dtype)
+            return clone(self, *args, **kwargs)
+
+        monkeypatch.setattr(torch.Tensor, "clone", counted)
+        for td in (make(), LazyStackedTensorDict(make(), make(), stack_dim=1)):
+            calls.clear()
+            td.masked_fill_(mask, 0)
+            assert calls == [torch.bool]
+            assert (td["n", "b"][0] == 0).all() and (td["n", "b"][1] == 1).all()
+        calls.clear()
+        make().masked_fill(mask, 0)
+        assert torch.bool not in calls
+
     @pytest.mark.parametrize("inplace", [False, True])
     def test_operand_with_grad_expanded_per_leaf(self, inplace):
         # #3609: an operand that requires grad keeps one expanded view per

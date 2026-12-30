@@ -5992,6 +5992,10 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # Index with (list,), as __getitem__ does: torch reads a bare nested
             # list, and _SubTensorDict any bare list, as per-dim indices
             index = (index,)
+        elif isinstance(index, torch.Tensor):
+            # an index that shares memory with an entry (td["done"]) would
+            # change as that entry is written, before the entries after it
+            index = index.clone()
 
         # perf: the class first, as isinstance() with an abstract class looks in
         # a cache that all threads share
@@ -9935,6 +9939,10 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             keys_to_update = _narrow_update_keys(input_dict_or_td, keys_to_update)
         if isinstance(input_dict_or_td, dict):
             input_dict_or_td = _flatten_nested_dicts(input_dict_or_td)
+        if isinstance(idx, Tensor):
+            # an index that shares memory with an entry (td["done"]) would
+            # change as that entry is written, before the entries after it
+            idx = idx.clone()
         for key, value in input_dict_or_td.items():
             firstkey, *nextkeys = _unravel_key_to_tuple(key)
             if keys_to_update:
@@ -13811,6 +13819,10 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     [0., 0., 0., 0.],
                     [0., 0., 0., 0.]])
         """
+        if isinstance(mask, Tensor):
+            # a mask that shares memory with a leaf (td["done"]) would change
+            # as that leaf is filled, before the leaves after it
+            mask = mask.clone()
         self._masked_fill_(mask, value)
         return self
 
@@ -13818,7 +13830,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
     def _masked_fill_(self, mask: Tensor, value: float | bool) -> Self:
         """Writes ``value`` into each tensor leaf where ``mask`` is True.
 
-        Called by :meth:`masked_fill_`, which returns ``self`` afterwards.
+        Called by :meth:`masked_fill_`, which copies ``mask`` first (it can be
+        one of the leaves) and returns ``self`` afterwards.
         ``mask`` is aligned with the leading dims of each leaf
         (:func:`~tensordict.utils.expand_as_right`). The base implementation
         fills the leaves in place and must return ``self``; through
@@ -13828,9 +13841,14 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         its members (a lazy stack).
         """
         expanded = {}
+        TensorDict = _TENSORDICT_TYPE
         for item in self.values():
             mask_expand = _expand_as_right_by_shape(expanded, mask, item)
-            item.masked_fill_(mask_expand, value)
+            if type(item) is TensorDict:
+                # masked_fill_ copied the mask; a subclass may override it
+                item._masked_fill_(mask_expand, value)
+            else:
+                item.masked_fill_(mask_expand, value)
         return self
 
     def masked_fill(self, mask: Tensor, value: float | bool) -> Self:

@@ -1232,7 +1232,12 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
 
     # Override: the source fills, with its checks.
     def _masked_fill_(self, mask, value):
-        self._source.masked_fill_(mask, value)
+        source = self._source
+        if type(source) is TensorDict:
+            # masked_fill_ copied the mask; a subclass may override it
+            source._masked_fill_(mask, value)
+        else:
+            source.masked_fill_(mask, value)
         return self
 
     # Override: the source moves to shared memory, with its checks.
