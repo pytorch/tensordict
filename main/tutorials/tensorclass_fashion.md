@@ -252,7 +252,7 @@ loss: 2.172683 [57600/60000]
 Test Error:
  Accuracy: 49.5%, Avg loss: 2.162514
 
-Tensorclass training done! time: 1.6696 s
+Tensorclass training done! time: 1.6990 s
 ```
 
 ## Conclusion

@@ -392,7 +392,7 @@ Train the model for one epoch, and test it once:
     Test Error: 
      Accuracy: 49.5%, Avg loss: 2.162514 
 
-    Tensorclass training done! time:  1.6696 s
+    Tensorclass training done! time:  1.6990 s
 
 
 
