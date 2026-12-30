@@ -1976,6 +1976,51 @@ def test_compiled_lazy_stack_update_own_rows_new_strings(kind, equal):
 
 
 @pytest.mark.parametrize("equal", [True, False])
+@pytest.mark.parametrize("cls", [NonTensorData, MetaData])
+@pytest.mark.parametrize("lazy", [False, True])
+def test_compiled_update_non_tensor_rows_new_strings(lazy, cls, equal):
+    # #3501: compiled code neither compares nor writes the rows of a
+    # NonTensorStack into a NonTensorData: each new string would compile again,
+    # and fullgraph=True raises after a few
+    compiled = torch.compile(TensorDict.update_, backend="eager", fullgraph=True)
+    for i in range(10):
+        old = f"call {i}"
+        rows = [old, old] if equal else [f"{old}, row 0", f"{old}, row 1"]
+        source = TensorDict(a=torch.ones(2), s=NonTensorStack(*rows))
+        if lazy:
+            # a source that cannot be split along the stack dim
+            td = lazy_stack([TensorDict(a=torch.zeros(()), s=cls(old))] * 2)
+        else:
+            source.batch_size = [2]
+            entry = cls(old, batch_size=[2])
+            td = TensorDict(a=torch.zeros(2), s=entry, batch_size=[2])
+        compiled(td, source)
+        assert (td["a"] == 1).all()
+        assert td.get("s").tolist() == [old, old]
+
+
+@pytest.mark.parametrize("cls", [NonTensorData, MetaData])
+@pytest.mark.parametrize("write", ["setitem", "update_at_"])
+def test_compiled_setitem_non_tensor_rows_new_ints(write, cls):
+    # #3501: a write at [:] reads the entry with tolist(), and must still compile
+    # when the entry changes between calls
+    def fn(td, source):
+        if write == "setitem":
+            td[:] = source
+        else:
+            td.update_at_(source, slice(None))
+
+    compiled = torch.compile(fn, backend="eager", fullgraph=True)
+    for step in range(3):
+        entry = cls(step, batch_size=[2])
+        td = TensorDict(a=torch.zeros(2), step=entry, batch_size=[2])
+        rows = NonTensorStack(step, step)
+        compiled(td, TensorDict(a=torch.ones(2), step=rows, batch_size=[2]))
+        assert (td["a"] == 1).all()
+        assert td.get("step").tolist() == [step, step]
+
+
+@pytest.mark.parametrize("equal", [True, False])
 @pytest.mark.parametrize("write", ["up", "swap", "reverse"])
 def test_compiled_lazy_stack_update_own_rows_post_init(write, equal):
     # #4064: the copy of a row does not run __post_init__ again. Equal rows were

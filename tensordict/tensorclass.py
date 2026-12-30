@@ -89,6 +89,7 @@ from tensordict.base import (
     _unsupported_operand,
     CompatibleType,
 )
+from tensordict.persistent import _exactly_equal
 from tensordict.utils import (  # @manual=//pytorch/tensordict:_C
     _compact_repr,
     _expands_to,
@@ -7898,6 +7899,20 @@ class NonTensorDataBase(TensorClass):
         """
         if not self.batch_size:
             return self.data
+        td = self._tensordict
+        data = self._non_tensordict.get("data", _UNSET)
+        if (
+            not as_linked_list
+            and not is_compiling()
+            and (type(self) is NonTensorData or type(self) is MetaData)
+            and type(td) is TensorDict
+            and not td._tensordict
+            and not (td._is_shared or td._is_memmap)
+            and data is not _UNSET
+        ):
+            # perf: each row reads the stored value, so build the list from
+            # it rather than unbind one entry per row
+            return _filled_list(data, td.batch_size)
         result = [
             ntd.tolist(
                 convert_tensors=convert_tensors,
@@ -9709,8 +9724,10 @@ class NonTensorStack(LazyStackedTensorDict):
             )
         return data
 
-    def _holds_only(self, data, first) -> bool:
-        # Whether every item, at every depth, holds ``data``, the value of the item ``first``
+    def _holds_only(self, data, first, exactly=False) -> bool:
+        # Whether every item, at every depth, holds ``data``, the value of the item ``first``.
+        # ``exactly``: also count values that only _exactly_equal finds equal,
+        # as NaN and a dict that holds an array
         cls = type(data)
         scalar = cls in _SCALAR_TYPES or cls is bytes
         for item in self.tensordicts:
@@ -9721,11 +9738,15 @@ class NonTensorStack(LazyStackedTensorDict):
                 if type(value) is not cls:
                     value = item.data
                 elif scalar:
-                    if value is data or value == data:
+                    if (
+                        value is data
+                        or value == data
+                        or (exactly and _exactly_equal(value, data))
+                    ):
                         continue
                     return False
             elif isinstance(item, NonTensorStack):
-                if item._holds_only(data, first):
+                if item._holds_only(data, first, exactly):
                     continue
                 return False
             else:
@@ -9734,6 +9755,7 @@ class NonTensorStack(LazyStackedTensorDict):
                 id(value) != id(data)
                 and not _check_equal(value, data)
                 and not _same_shared_value(first, data, item, value)
+                and not (exactly and _exactly_equal(value, data))
             ):
                 return False
         return True
@@ -9792,7 +9814,10 @@ def _init_flat(self, members, stack_dim_name=None):
 
 
 def _is_plain_member(td):
-    """Whether ``td`` is a NonTensorData with an empty batch size and nothing else to check."""
+    """Whether ``td`` is a NonTensorData with an empty batch size and nothing else to check.
+
+    ``_flat_values`` inlines these checks.
+    """
     if type(td) is not NonTensorData:
         return False
     inner = td._tensordict
@@ -9882,13 +9907,27 @@ def _flat_values(stack):
         return values
     append = values.append
     for td in stack.tensordicts:
-        if not _is_plain_member(td):
+        # perf: _is_plain_member, inlined to save a call per row
+        inner = td._tensordict if type(td) is NonTensorData else None
+        if not (
+            type(inner) is TensorDict
+            and not (inner._batch_size or inner._tensordict or inner._is_shared)
+            and not (inner._is_memmap or inner._is_locked)
+            and inner._td_dim_names is None
+        ):
             break
         data = td._non_tensordict.get("data", _UNSET)
         if data is _UNSET:
             break
         append(data)
     return values
+
+
+def _filled_list(value, shape) -> list:
+    """A nested list of ``shape`` whose items are all ``value``, each inner list its own object."""
+    if len(shape) == 1:
+        return [value] * shape[0]
+    return [_filled_list(value, shape[1:]) for _ in range(shape[0])]
 
 
 def _share_memory_nontensor(data, manager: multiprocessing.managers.SyncManager):
