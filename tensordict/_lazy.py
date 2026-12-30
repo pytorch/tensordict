@@ -6319,6 +6319,15 @@ class LazyStackedTensorDict(TensorDictBase):
                             raise ValueError(
                                 "cannot update stacked tensordicts with different shapes."
                             )
+            elif isinstance(value, LazyStackedTensorDict) and not is_compiling():
+                # a NonTensorStack, the only leaf that is a lazy stack
+                dest = member._get_tuple(_unravel_key_to_tuple(key), None)
+                if is_non_tensor(dest) and value.batch_dims > dest.batch_dims:
+                    # one value per member, as for a tensor (#3671)
+                    dim = self.stack_dim + value.batch_dims - dest.batch_dims - 1
+                    if dim >= 0 and value.batch_size[dim] in (len(self.tensordicts), 1):
+                        row = i if value.batch_size[dim] > 1 else 0
+                        value = value[(slice(None),) * dim + (row,)]
             piece[key] = value
         return TensorDict(piece, batch_size=[])
 
