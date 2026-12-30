@@ -9260,11 +9260,12 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         A :class:`~tensordict.NonTensorStack` of the input writes its rows
         into a :class:`~tensordict.NonTensorData` entry, as
         ``td[:] = input_dict_or_td`` does (since TensorDict 0.17). Rows that
-        all equal the value of the entry leave it as it is. Where the entry
-        cannot take other rows in place, such as a
-        :class:`~tensordict.MetaData`, an entry of a file, or an entry with
-        another number of batch dims than the rows, it is skipped with that
-        warning.
+        all equal the value of the entry, or that are the items of a list that
+        it holds, leave it as it is. Where the entry cannot take other rows in
+        place, such as a :class:`~tensordict.MetaData`, an entry of a file, or
+        an entry with another number of batch dims than the rows, it is skipped
+        with that warning. If the input has no tensor entry in common with the
+        tensordict, such rows raise an error.
         Compiled code does not write such rows: the entry keeps its old value,
         without a warning.
 
@@ -9837,7 +9838,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                             # again for each new string
                             return
                         try:
-                            if source._holds_only(dest.data, dest, exactly=True):
+                            if source._changes_nothing_in(dest):
                                 # nothing to write, whatever the shape of the
                                 # rows and the storage of the entry
                                 return

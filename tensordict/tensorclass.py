@@ -9760,6 +9760,18 @@ class NonTensorStack(LazyStackedTensorDict):
                 return False
         return True
 
+    def _changes_nothing_in(self, entry) -> bool:
+        # Whether a write of these rows leaves the NonTensorData ``entry`` as it is:
+        # each row equals its value, it has no elements, or the rows are the items
+        # of the list that it holds (a dict's list of strings becomes a stack)
+        data = entry.data
+        if self._holds_only(data, entry, exactly=True) or 0 in entry.batch_size:
+            return True
+        if type(data) is not list:
+            return False
+        rows = self.tolist()
+        return _check_equal(rows, data) or _exactly_equal(rows, data)
+
 
 _register_tensor_class(NonTensorStack)
 

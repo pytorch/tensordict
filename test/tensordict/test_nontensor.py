@@ -2691,6 +2691,42 @@ class TestNonTensorData:
         assert type(td.get("s")) is cls
         assert td.get("s").tolist() == ["old"] * 3
 
+    @pytest.mark.parametrize("cls", [NonTensorData, MetaData])
+    @pytest.mark.parametrize("batch_size", [[], [3]])
+    @pytest.mark.parametrize("tags", [["p"], ["p", "q", "r"], [["p", "q"], ["r", "s"]]])
+    def test_update__equal_list_into_data_silent(self, tags, batch_size, cls):
+        # a dict's list of strings becomes a NonTensorStack, also where the
+        # entry holds the list as one value
+        td = TensorDict(x=torch.zeros(3), batch_size=batch_size)
+        entry = cls(tags, batch_size=td.batch_size)
+        td.set("tags", entry)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            td.update_({"x": torch.ones(3), "tags": [tag[:] for tag in tags]})
+        assert (td["x"] == 1).all()
+        assert td.get("tags") is entry
+        assert td["tags"] == tags
+
+    @pytest.mark.parametrize("cls", [NonTensorData, MetaData])
+    def test_update__other_list_into_data_warns(self, cls):
+        td = TensorDict(x=torch.zeros(3), tags=cls(["p", "q"]))
+        with pytest.warns(UserWarning, match=r"update_\(\) skipped .*'tags'"):
+            td.update_({"x": torch.ones(3), "tags": ["r", "s"]})
+        assert td["tags"] == ["p", "q"]
+
+    @pytest.mark.parametrize("rows", [1, 0])
+    def test_update__rows_into_empty_data_silent(self, rows):
+        # an empty selection has nothing to write
+        td = TensorDict(x=torch.zeros(3), s=NonTensorData("x", batch_size=[3]))
+        td.batch_size = [3]
+        source = TensorDict(x=torch.ones(1), s=NonTensorStack("y"), batch_size=[1])
+        empty = td[torch.zeros(3, dtype=torch.bool)]
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            empty.update_(source[:rows])
+        assert empty.get("s").tolist() == []
+        assert empty.batch_size == torch.Size([0])
+
     @pytest.mark.parametrize("dest", ["data", "data_2d", "meta", "lazy"])
     @pytest.mark.parametrize(
         "make",
