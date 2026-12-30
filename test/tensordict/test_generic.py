@@ -1564,7 +1564,7 @@ class TestGeneric:
     @pytest.mark.parametrize("share_memory", [False, True])
     @pytest.mark.parametrize("view", ["padding", "slice", "row"])
     def test_consolidate_return_early_source_reuse(
-        self, view, share_memory, num_threads
+        self, view, share_memory, num_threads, monkeypatch
     ):
         # #3571, #3592: with return_early=True the workers copy after
         # consolidate has returned, so a leaf that needs padding or that has
@@ -1580,6 +1580,11 @@ class TestGeneric:
             td = TensorDict(a=buffers[0], nested={"b": buffers[1]}, batch_size=[8])
             source = td[4:] if view == "slice" else td.unbind(0)[2]
         expected = source.clone()
+        # a new pool: one that earlier calls used can have fewer than
+        # num_threads workers and an idle count that keeps it from starting
+        # more (CPython's ThreadPoolExecutor can keep counting a worker idle
+        # after it has taken a task), so that not every hold below would start
+        monkeypatch.setattr(tensordict.utils, "_SHARED_EXECUTORS", {})
         executor = tensordict.utils._get_shared_executor(num_threads)
         release = threading.Event()
         started = [threading.Event() for _ in range(num_threads)]
@@ -1600,6 +1605,7 @@ class TestGeneric:
                 buffer.fill_(-1)
         finally:
             release.set()
+            executor.shutdown()
         td_c = future.result()
         assert (td_c == expected).all()
         assert (source == -1).all()
