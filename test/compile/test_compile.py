@@ -2214,6 +2214,61 @@ class TestTD:
         assert (result == expected).all()
 
     @pytest.mark.parametrize("dynamic", [False, True])
+    @pytest.mark.parametrize("mask_is_entry", [False, True])
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("op", ["setitem", "setitem_dict", "update_at_"])
+    def test_td_write_rows_bool_mask(self, mode, op, nested, mask_is_entry, dynamic):
+        # The rows of other[mask] and those that the write selects are counted
+        # once, also if the mask is an entry, which is read before the writes
+        # (#4368)
+        def write(td, other, mask):
+            if mask_is_entry:
+                mask = td["done"]
+            if op == "setitem":
+                td[mask] = other[mask]
+            elif op == "setitem_dict":
+                td[mask] = {"done": other["done"][mask], "obs": other["obs"][mask]}
+            else:
+                td.update_at_(other[mask], mask)
+            return td
+
+        def make(value):
+            td = TensorDict(
+                done=torch.arange(6) % 3 == value,
+                obs=torch.arange(6.0) + 10 * value,
+                batch_size=[6],
+            )
+            if nested:
+                td["next"] = td.clone()
+            return td
+
+        mask = torch.arange(6) % 2 == 0
+        write_c = torch.compile(write, fullgraph=True, mode=mode, dynamic=dynamic)
+        result = write_c(make(0), make(1), mask)
+        selected = make(0)["done"] if mask_is_entry else mask
+        expected = make(0)
+        for key, leaf in expected.items(True, True):
+            if op != "setitem_dict" or isinstance(key, str):
+                leaf[selected] = make(1)[key][selected]
+        assert (result == expected).all()
+
+    def test_td_write_rows_mask_of_another_shape(self, mode):
+        # A mask longer than the batch raises, as in eager mode, also if the
+        # elements past the batch are False
+        def write(td, value, mask):
+            td[mask] = value
+            return td
+
+        write_c = torch.compile(write, mode=mode)
+        mask = torch.tensor([True, False, True, False])
+        td = TensorDict(obs=torch.zeros(3), batch_size=[3])
+        value = TensorDict(obs=torch.ones(()), batch_size=[])
+        for fn in (write, write_c):
+            with pytest.raises((IndexError, RuntimeError)):
+                fn(td, value, mask)
+            assert (td["obs"] == 0).all()
+
+    @pytest.mark.parametrize("dynamic", [False, True])
     @pytest.mark.parametrize("stack_dim", [0, 1])
     @pytest.mark.parametrize("value", [1, torch.tensor(2.0)], ids=["int", "tensor"])
     @pytest.mark.parametrize("mask_dims", [1, 2])

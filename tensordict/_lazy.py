@@ -6750,11 +6750,7 @@ class LazyStackedTensorDict(TensorDictBase):
             mask = expand_right(mask, self.batch_size)
         mask_unbind = mask.unbind(dim=self.stack_dim)
         for _mask, td in _zip_strict(mask_unbind, self.tensordicts):
-            if type(td) is TensorDict:
-                # masked_fill_ copied the mask; a subclass may override it
-                td._masked_fill_(_mask, value)
-            else:
-                td.masked_fill_(_mask, value)
+            _td_base._masked_fill_entry(td, _mask, value)
         return self
 
     # Override: each member returns its own filled copy, so that a member

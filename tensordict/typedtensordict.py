@@ -18,6 +18,7 @@ from tensordict._td_memmap import _TOP_LEVEL_SAVE
 from tensordict.base import (
     _is_packed,
     _is_tensor_collection,
+    _masked_fill_entry,
     _register_tensor_class,
     _Written,
     NO_DEFAULT,
@@ -1232,12 +1233,7 @@ class TypedTensorDict(_StateFromSource, TensorDictBase, metaclass=_TypedTensorDi
 
     # Override: the source fills, with its checks.
     def _masked_fill_(self, mask, value):
-        source = self._source
-        if type(source) is TensorDict:
-            # masked_fill_ copied the mask; a subclass may override it
-            source._masked_fill_(mask, value)
-        else:
-            source.masked_fill_(mask, value)
+        _masked_fill_entry(self._source, mask, value)
         return self
 
     # Override: the source moves to shared memory, with its checks.
