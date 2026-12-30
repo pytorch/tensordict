@@ -1093,11 +1093,17 @@ class TestContainersMatchDense:
                 assert result[key].shape == leaf[lst].shape, case
                 if device != "meta":
                     assert torch.equal(result[key], leaf[lst]), case
-            # a shorter list is read by every leaf
+            # a shorter list is read by every leaf, unless the first two
+            # entries are on the CPU and the next two read the index tensor too
             short = lst[: _LIST_MIN - 1]
             calls.clear()
             td[short]
-            assert calls and all(index == (short,) for index in calls), case
+            assert calls, case
+            if case == "other device later":
+                assert all(index is calls[0] for index in calls), case
+                assert type(calls[0]) is torch.Tensor, case
+            else:
+                assert all(index == (short,) for index in calls), case
 
     @pytest.mark.parametrize("td_name", ["nested", "memmap"])
     def test_dataloader_int_list(self, td_name):
