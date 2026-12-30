@@ -94,6 +94,7 @@ from torch.autograd import forward_ad
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.nn.parameter import UninitializedTensorMixin
+from torch.overrides import TorchFunctionMode
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_leaves
 
@@ -9803,6 +9804,134 @@ print("done")
         td.set_at_("c", 7.5, index)
         expected_c[index] = 7.5
         assert (td["c"] == expected_c).all()
+
+    @pytest.mark.parametrize("value", [0, True, 5, 0.5, -1.5])
+    @pytest.mark.parametrize(
+        "index", [1, slice(1, 3), [0, 2], torch.tensor([True, False, True, False])]
+    )
+    def test_setitem_number_casts_once_per_dtype(self, value, index):
+        # the entries of one dtype in a tensordict share the cast of the number,
+        # and each reads as if torch.tensor(value, dtype=...) was written into it
+        class CountCasts(TorchFunctionMode):
+            casts = 0
+
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                self.casts += func is torch.tensor
+                return func(*args, **(kwargs or {}))
+
+        base = torch.arange(8).view(4, 2)
+        dtypes = (torch.float32, torch.int64, torch.bool, torch.float32, torch.int64)
+        td = TensorDict(
+            {str(i): base.to(d, copy=True) for i, d in enumerate(dtypes)}, [4]
+        )
+        td["n"] = td.clone()
+        td["s"] = "x"
+        with warnings.catch_warnings(), CountCasts() as mode:
+            warnings.simplefilter("error")
+            td[index] = value
+        for entries in (td, td["n"]):
+            for i, dtype in enumerate(dtypes):
+                expected = base.to(dtype, copy=True)
+                expected[index] = torch.tensor(value, dtype=dtype)
+                assert entries[str(i)].dtype == dtype
+                assert (entries[str(i)] == expected).all()
+        assert td["s"] == "x"
+        # three dtypes, in td and in its nested tensordict
+        assert mode.casts == 6
+
+    @pytest.mark.parametrize(
+        "case", ["numpy", "td_subclass", "parameter", "meta", "tracing", "compiling"]
+    )
+    def test_setitem_number_casts_per_entry(self, case, monkeypatch):
+        # only an exact int, float or bool, written into exact CPU tensors of a
+        # TensorDict, outside compiled or traced code, shares its cast
+        casts = []
+        cast_scalar = tensordict.utils._cast_scalar
+
+        def recorded_cast(value, tensor):
+            casts.append(value)
+            return cast_scalar(value, tensor)
+
+        for module in (tensordict_base, tensordict._td):
+            monkeypatch.setattr(module, "_cast_scalar", recorded_cast, raising=False)
+        if case == "tracing":
+            monkeypatch.setattr(tensordict_base, "_is_jit_tracing", lambda: True)
+        if case == "compiling":
+            monkeypatch.setattr(tensordict_base, "is_compiling", lambda: True)
+
+        class SubTD(TensorDict):
+            pass
+
+        def entry():
+            entry = torch.ones(4, 2, device="meta" if case == "meta" else "cpu")
+            if case == "parameter":
+                entry = nn.Parameter(entry, requires_grad=False)
+            return entry
+
+        cls = SubTD if case == "td_subclass" else TensorDict
+        td = cls(a=entry(), b=entry(), batch_size=[4])
+        td[1] = np.float64(3.0) if case == "numpy" else 3.0
+        assert casts == [3.0, 3.0]
+        if case != "meta":
+            assert (td["a"][1] == 3).all() and (td["b"][0] == 1).all()
+
+    @pytest.mark.parametrize("value", [0, 1.0, 5])
+    @pytest.mark.parametrize("case", ["vmap", "grad", "sparse_csr", "overflow"])
+    def test_setitem_number_is_written_as_tensor(self, case, value):
+        # td[index] = number does what a write of torch.tensor(number, dtype=...)
+        # into one entry after the other does. torch runs other ops for a plain
+        # number (since 2.15), with other errors and other grad_fn
+        mask = torch.tensor([True, False, True, False])
+
+        def write_td(index, value, *entries):
+            td = TensorDict({str(i): e for i, e in enumerate(entries)}, [4])
+            td[index] = value
+
+        def write_each(index, value, *entries):
+            for entry in entries:
+                entry[index] = torch.tensor(value, dtype=entry.dtype)
+
+        def outcome(write):
+            if case == "vmap":
+                # a mask per sample: the number of written rows is not known
+
+                def write_sample(x, mask):
+                    x = x.clone()
+                    write(mask, value, x)
+                    return x
+
+                torch.vmap(write_sample)(torch.ones(2, 4), torch.stack([mask, ~mask]))
+            if case == "grad":
+                x = torch.ones(4, 2, requires_grad=True)
+                entries = x * 2, x * 3
+                write(mask, value, *entries)
+                (entries[0] * entries[1]).sum().backward()
+                return [type(e.grad_fn) for e in entries], x.grad.tolist()
+            if case == "sparse_csr":
+                with warnings.catch_warnings():
+                    # torch warns that sparse CSR support is in beta
+                    warnings.simplefilter("ignore", UserWarning)
+                    write(1, value, torch.ones(4, 2).to_sparse_csr())
+            if case == "overflow":
+                # int8 cannot hold the number: the entries before it are written
+                dtypes = (torch.int64, torch.int8, torch.int64)
+                entries = [torch.ones(4, dtype=dtype) for dtype in dtypes]
+                with pytest.raises(RuntimeError, match="overflow"):
+                    write(mask, value + 300, *entries)
+                return [entry.tolist() for entry in entries]
+
+        def result(write):
+            try:
+                return outcome(write)
+            except Exception as err:
+                return type(err), str(err)
+
+        expected = result(write_each)
+        assert result(write_td) == expected
+        # vmap and sparse_csr raise, grad and overflow return
+        assert (expected[0] in (RuntimeError, TypeError)) == (
+            case in ("vmap", "sparse_csr")
+        )
 
     @pytest.mark.parametrize("value", [2, 1.5, True])
     @pytest.mark.parametrize("tracing", [False, True])
