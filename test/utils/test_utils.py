@@ -57,6 +57,7 @@ from tensordict.utils import (
     _cache_while_locked,
     _can_defer_dynamo,
     _check_recursive_properties,
+    _DEFER_DYNAMO,
     _get_shared_executor,
     _getitem_batch_size,
     _make_cache_key,
@@ -2201,7 +2202,8 @@ def test_eager_import_does_not_load_triton(tmp_path):
 
 
 @pytest.mark.skipif(
-    not _can_defer_dynamo(), reason="PyTorch 2.16 and later can import Dynamo late"
+    not _DEFER_DYNAMO,
+    reason="only free-threaded Python with Triton imports Dynamo late",
 )
 def test_eager_use_does_not_load_dynamo():
     # Dynamo and SymPy take about as long to import as torch, and only
