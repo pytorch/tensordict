@@ -3448,6 +3448,8 @@ def _is_nested_tuple_of_numbers(value: tuple) -> bool:
 def _may_hold(td: Any, tensor: Tensor) -> bool:
     """Whether ``tensor`` itself is an entry of ``td``: ``True`` too if ``td`` holds anything that this does not read."""
     td = _unwrap_params(td)
+    if _is_packed(type(td)):
+        td = _unwrap_params(td.rows)
     if type(td) is not _TENSORDICT_TYPE:
         return True
     for value in td._tensordict.values():
