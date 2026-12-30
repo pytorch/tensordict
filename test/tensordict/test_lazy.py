@@ -3212,6 +3212,24 @@ class TestLazyStackedTensorDict:
             assert out is self_td
             assert [td["nested", "b"].data_ptr() for td in members] == data_ptrs
 
+    @pytest.mark.parametrize("op", ["addcmul", "addcmul_", "addcdiv_", "lerp", "lerp_"])
+    @pytest.mark.parametrize("lazy_self", [True, False])
+    @pytest.mark.parametrize("lazy_first", [True, False])
+    def test_arithmetic_with_stack_and_dense(self, op, lazy_self, lazy_first):
+        # One operand is of the kind of self and the other one is not: a check
+        # that stops at the first (#1932) would pair rows with whole entries.
+        def make(lazy):
+            td = TensorDict(a=torch.rand(2, 3) + 1, b=torch.rand(2) + 1, batch_size=[2])
+            return lazy_stack(list(td.unbind(0))) if lazy else td
+
+        self_td, others = make(lazy_self), [make(lazy_first), make(not lazy_first)]
+        expected = getattr(self_td.to_tensordict(), op)(
+            *[other.to_tensordict() for other in others]
+        )
+        out = getattr(self_td, op)(*others)
+        assert type(out) is type(self_td)
+        assert_allclose_td(out.to_tensordict(), expected)
+
     def test_arithmetic_with_dense_mismatched_keys(self):
         # As with two dense tensordicts, a key that only one operand has raises
         dense = TensorDict(a=torch.ones(2, 3), z=torch.ones(2, 3), batch_size=[2, 3])
