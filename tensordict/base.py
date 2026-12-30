@@ -4977,7 +4977,7 @@ def _warn_update_skipped(skipped: list) -> None:
     """Warns that ``update_`` skipped the non-tensor entries under the keys ``skipped``."""
     warnings.warn(
         f"update_() skipped the non-tensor entries {skipped} of the source: "
-        "the shared or memory-mapped destination cannot store their values.",
+        "the destination cannot store their values in place.",
         UserWarning,
         stacklevel=_user_stacklevel(),
     )
@@ -9257,6 +9257,17 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         shared buffer cannot store (for example ``None``, or an int where a
         string is shared) is skipped, with a :class:`UserWarning` that names
         its key.
+        A :class:`~tensordict.NonTensorStack` of the input writes its rows
+        into a :class:`~tensordict.NonTensorData` entry, as
+        ``td[:] = input_dict_or_td`` does (since TensorDict 0.17). Rows that
+        all equal the value of the entry, or that are the items of a list that
+        it holds, leave it as it is. Where the entry cannot take other rows in
+        place, such as a :class:`~tensordict.MetaData`, an entry of a file, or
+        an entry with another number of batch dims than the rows, it is skipped
+        with that warning. If the input has no tensor entry in common with the
+        tensordict, such rows raise an error.
+        Compiled code does not write such rows: the entry keeps its old value,
+        without a warning.
 
         Args:
             input_dict_or_td (TensorDictBase or dict, optional): the entries to
@@ -9813,24 +9824,77 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
             # _items_list leaves out the non-tensor leaves: copy them here.
             # Like the tensor leaves, keys missing in self are skipped.
-            # copy_ raises for a NonTensorStack into a NonTensorData:
-            # these leaves are skipped too.
+            # A NonTensorStack goes into a NonTensorData as td[:] = value
+            # writes it, one value per row (#3501).
             skipped = []
 
             def inplace_update(name, source, dest):
-                if (
-                    _is_non_tensor(type(source))
-                    and _is_non_tensor(type(dest))
-                    and (
-                        not isinstance(source, NonTensorStack)
-                        or isinstance(dest, NonTensorStack)
-                    )
-                ):
-                    source = _stored_value(source, dest)
-                    if source is None:
-                        skipped.append(name)
-                    else:
-                        dest.copy_(source, non_blocking=non_blocking)
+                if not (_is_non_tensor(type(source)) and _is_non_tensor(type(dest))):
+                    return
+                if isinstance(source, NonTensorStack):
+                    if not isinstance(dest, NonTensorStack):
+                        if is_compiling():
+                            # a comparison would break the graph, or compile
+                            # again for each new string
+                            return
+                        try:
+                            if source._changes_nothing_in(dest):
+                                # nothing to write, whatever the shape of the
+                                # rows and the storage of the entry
+                                return
+                        except Exception:
+                            # values that can't be compared: write the rows
+                            pass
+                    if (
+                        source.batch_size != dest.batch_size
+                        and source.batch_dims == dest.batch_dims
+                        and not self._reads_return_copies
+                    ):
+                        # one row for all, as the tensors broadcast (#3506). With
+                        # another number of dims, expand would take rows for columns
+                        try:
+                            source = source.expand(dest.batch_size)
+                        except RuntimeError:
+                            pass
+                    if not isinstance(dest, NonTensorStack):
+                        from tensordict import NonTensorData
+
+                        if (
+                            type(dest) is not NonTensorData
+                            or dest._is_shared
+                            or dest._is_memmap
+                            or source.batch_size != dest.batch_size
+                        ):
+                            # a MetaData keeps its class and its type check
+                            skipped.append(name)
+                            return
+                        parent: Any = self
+                        *path, key = _unravel_key_to_tuple(name)
+                        for part in path:
+                            while _is_tensorclass(type(parent)):
+                                parent = parent._tensordict
+                            if type(parent) is not _TENSORDICT_TYPE:
+                                break
+                            parent = parent._tensordict[part]
+                        while _is_tensorclass(type(parent)):
+                            parent = parent._tensordict
+                        if type(parent) is not _TENSORDICT_TYPE:
+                            # a member of a nested lazy stack, or a file
+                            skipped.append(name)
+                            return
+                        parent._set_at_str(
+                            key,
+                            source,
+                            slice(None),
+                            validated=True,
+                            non_blocking=non_blocking,
+                        )
+                        return
+                source = _stored_value(source, dest)
+                if source is None:
+                    skipped.append(name)
+                else:
+                    dest.copy_(source, non_blocking=non_blocking)
 
             input_dict_or_td._apply_nest(
                 inplace_update,

@@ -4806,6 +4806,23 @@ def test_update_nested_file_from_some_rows(tmp_path, row_files):
 
 @pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
 @pytest.mark.parametrize("method", ["update_", "copy_"])
+def test_update_one_row_stack_into_file_strings(tmp_path, method):
+    # #3506: update_ broadcasts a one-row NonTensorStack only in memory. A
+    # file reads copies of its strings, and a write into them would be lost:
+    # the file either raises and keeps its rows, or gets the new rows.
+    data = TensorDict(x=torch.zeros(3), s=NonTensorStack("a", "b", "c"), batch_size=[3])
+    file = PersistentTensorDict.from_dict(data, filename=tmp_path / "f.h5")
+    source = TensorDict(x=torch.ones(1), s=NonTensorStack("p"), batch_size=[1])
+    try:
+        getattr(file, method)(source)
+    except ValueError:
+        assert file.get("s").tolist() == ["a", "b", "c"]
+    else:
+        assert file.get("s").tolist() == ["p", "p", "p"]
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("method", ["update_", "copy_"])
 @pytest.mark.parametrize("dim", [0, 1])
 @pytest.mark.parametrize("values", ["all", "one member", "none"])
 def test_update_nested_file_from_lazy_stack(tmp_path, method, dim, values):
