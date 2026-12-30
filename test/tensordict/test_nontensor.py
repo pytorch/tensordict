@@ -2401,13 +2401,14 @@ class TestNonTensorData:
         )
 
     def test_update__stack_into_data_still_skipped(self):
-        # A NonTensorStack in the source stays skipped where the destination
-        # holds a NonTensorData
+        # #3501: a NonTensorStack in the source is no longer skipped where the
+        # destination holds a NonTensorData: its rows are written, as
+        # td[:] = source writes them
         td = TensorDict(x=torch.zeros(2), s=NonTensorData("hello"), batch_size=[2])
         source = TensorDict(x=torch.ones(2), s=NonTensorStack("a", "b"), batch_size=[2])
         td.update_(source)
         assert (td["x"] == 1).all()
-        assert td["s"] == "hello"
+        assert td["s"] == ["a", "b"]
 
     @pytest.mark.parametrize("locked", [False, True])
     @pytest.mark.parametrize("write", ["update_", "copy_", "update_at_"])
