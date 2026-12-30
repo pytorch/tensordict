@@ -9,6 +9,7 @@ import gc
 import importlib
 import inspect
 import io
+import json
 import pickle
 import ssl
 import uuid
@@ -1052,6 +1053,24 @@ class TestTensorDictStore:
             store_td["a"] = torch.zeros(10, 3)
             store_td.set_("a", torch.ones(10, 3))
             torch.testing.assert_close(store_td["a"], torch.ones(10, 3))
+        finally:
+            store_td.clear_redis()
+            store_td.close()
+
+    def test_set__casts_without_metadata_cache_4357(self, store_kwargs):
+        # #4357: with cache_metadata=False, set_ took the dtype and the shape
+        # of the value instead of copying into the entry
+        dense = TensorDict(a=torch.zeros(10, 3), batch_size=[10])
+        store_td = TensorDictStore(
+            batch_size=[10], cache_metadata=False, **store_kwargs
+        )
+        try:
+            store_td["a"] = torch.zeros(10, 3)
+            for td in (dense, store_td):
+                td.set_("a", torch.full((10, 1), 1 / 3, dtype=torch.float64))
+                with pytest.raises(ValueError, match="Failed to update 'a'"):
+                    td.set_("a", torch.ones(10, 4))
+            torch.testing.assert_close(store_td["a"], dense["a"])
         finally:
             store_td.clear_redis()
             store_td.close()
@@ -2440,6 +2459,50 @@ class TestTensorDictStore:
             store.clear_redis()
             store.close()
 
+    @pytest.mark.parametrize("cache_metadata", [True, False])
+    @pytest.mark.parametrize("earlier_tensor", [True, False])
+    @pytest.mark.parametrize("write", ["setitem", "slice", "set_at_", "update_at_"])
+    def test_indexed_tensor_into_non_tensor_writes_nothing(
+        self, store_kwargs, write, earlier_tensor, cache_metadata
+    ):
+        # #4356: an indexed tensor write into a string that replaced a tensor
+        # wrote the tensor's bytes over the string's, so the string was lost
+        store = TensorDictStore(
+            batch_size=[3], cache_metadata=cache_metadata, **store_kwargs
+        )
+        try:
+            store["y"] = torch.zeros(3)
+            if earlier_tensor:
+                store["x"] = torch.zeros(3)
+            store["x"] = "hello"
+            with pytest.raises(KeyError, match="x holds a non-tensor value"):
+                if write == "setitem":
+                    store[0] = TensorDict(
+                        x=torch.tensor(2.0), y=torch.tensor(1.0), z=torch.tensor(1.0)
+                    )
+                elif write == "slice":
+                    store[0:2] = TensorDict(
+                        x=torch.full((2,), 2.0),
+                        y=torch.ones(2),
+                        z=torch.ones(2),
+                        batch_size=[2],
+                    )
+                elif write == "set_at_":
+                    store.set_at_("x", torch.tensor(2.0), 0)
+                else:
+                    store.update_at_({"x": torch.tensor(2.0)}, 0)
+            fresh = TensorDictStore.from_store(td_id=store._td_id, **store_kwargs)
+            try:
+                for reader in (store, fresh):
+                    assert reader["x"] == "hello"
+                    torch.testing.assert_close(reader["y"], torch.zeros(3))
+                    assert set(reader.keys()) == {"x", "y"}
+            finally:
+                fresh.close()
+        finally:
+            store.clear_redis()
+            store.close()
+
 
 def _indexed_store(store_kwargs, stacked, source):
     if stacked:
@@ -3469,6 +3532,28 @@ class TestLazyStackedTensorDictStore:
                 td.set_(("n", "c"), torch.full(shape, 2.7))
             for key in ("a", "b", ("n", "c")):
                 torch.testing.assert_close(store_td[key], lazy_td[key])
+        finally:
+            store_td.clear_redis()
+            store_td.close()
+
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    def test_set__casts_without_metadata_cache_4357(self, store_kwargs, stack_dim):
+        # #4357: with cache_metadata=False, set_ took the dtype and the shape
+        # of the value instead of copying into the entry
+        lazy_td = lazy_stack(
+            [TensorDict(a=torch.zeros(4, 3), batch_size=[4]) for _ in range(5)],
+            stack_dim,
+        )
+        store_td = LazyStackedTensorDictStore.from_lazy_stack(
+            lazy_td, cache_metadata=False, **store_kwargs
+        )
+        try:
+            shape = lazy_td.batch_size
+            for td in (lazy_td, store_td):
+                td.set_("a", torch.full((*shape, 1), 1 / 3, dtype=torch.float64))
+            with pytest.raises(ValueError, match="Failed to update 'a'"):
+                store_td.set_("a", torch.ones(*shape, 4))
+            torch.testing.assert_close(store_td["a"], lazy_td["a"])
         finally:
             store_td.clear_redis()
             store_td.close()
@@ -6328,6 +6413,55 @@ class TestNonTensorIndexing:
             with pytest.raises(TypeError, match="Non-tensor indexed writes"):
                 store[0, :] = TensorDict({"obs": torch.ones(2), "label": "z"}, [2])
             torch.testing.assert_close(store["obs"], obs)
+        finally:
+            store.clear_redis()
+            store.close()
+
+    @pytest.mark.parametrize("cache_metadata", [True, False])
+    @pytest.mark.parametrize(
+        "dtype", [torch.uint8, torch.int8, torch.float32, None, "json_array"]
+    )
+    def test_non_tensor_into_tensor_at_index_writes_nothing(
+        self, store_kwargs, dtype, cache_metadata
+    ):
+        # #4355: a non-tensor value written at an index into a tensor entry
+        # replaced a uint8 tensor (or one with no bytes, or with a stale
+        # encoding) with a list, and wrote the tensors of the value before it
+        # raised for other dtypes
+        store = TensorDictStore(
+            batch_size=[3], cache_metadata=cache_metadata, **store_kwargs
+        )
+        try:
+            if dtype is None:
+                x = torch.zeros(3, 0)
+                store[0] = {"x": x[0]}
+            elif isinstance(dtype, str):
+                # a tensor written over an indexed non-tensor value keeps
+                # its "json_array" encoding in the metadata
+                store[0] = {"x": "b"}
+                x = torch.tensor([91, 49, 93], dtype=torch.uint8)  # b"[1]"
+                store["x"] = x
+            else:
+                x = torch.tensor([49, 50, 51], dtype=dtype)
+                store["x"] = x
+            store["y"] = torch.zeros(3)
+            for value in (
+                TensorDict(x=NonTensorData("a"), y=torch.ones(()), batch_size=[]),
+                {"x": "a", "y": torch.ones(())},
+            ):
+                with pytest.raises(json.JSONDecodeError):
+                    store[0] = value
+            fresh = TensorDictStore.from_store(td_id=store._td_id, **store_kwargs)
+            try:
+                for reader in (store, fresh):
+                    if dtype is None:
+                        # an entry with no bytes reads as missing, on main too
+                        assert reader._is_tensor_entry("x")
+                    else:
+                        torch.testing.assert_close(reader["x"], x)
+                    torch.testing.assert_close(reader["y"], torch.zeros(3))
+            finally:
+                fresh.close()
         finally:
             store.clear_redis()
             store.close()
