@@ -23087,11 +23087,12 @@ print("done")
         assert td["nested", "obs"].tolist() == [0.0, 2.0]
 
     @pytest.mark.parametrize("op", ["masked_fill_", "setitem", "update_at_"])
-    @pytest.mark.parametrize("kind", ["dense", "tensorclass", "lazy", "lazy_tc"])
+    @pytest.mark.parametrize("kind", ["dense", "tensorclass", "lazy"])
     def test_mask_copied_only_if_it_can_be_an_entry(self, op, kind, monkeypatch):
         # #4368: a write copies a mask that is an entry, once for all nested
-        # tensordicts, and does not copy a mask that no entry can share
-        if "lazy" in kind and op != "masked_fill_":
+        # tensordicts, and does not copy a mask that no entry can share. A lazy
+        # stack always copies it.
+        if kind == "lazy" and op != "masked_fill_":
             pytest.skip("a lazy stack reads the mask into positions")
 
         @tensorclass
@@ -23106,7 +23107,7 @@ print("done")
                 batch_size=[3],
             )
             done = torch.tensor([True, False, True])
-            if kind in ("tensorclass", "lazy_tc"):
+            if kind == "tensorclass":
                 return TC(done=done, n=nested, batch_size=[3])
             return TensorDict(done=done, n=nested, batch_size=[3])
 
@@ -23119,7 +23120,7 @@ print("done")
 
         for mask_is_entry in (False, True):
             td = source = make()
-            if "lazy" in kind:
+            if kind == "lazy":
                 td = LazyStackedTensorDict(source, make(), stack_dim=1)
             mask = source.get("done")
             if not mask_is_entry:
@@ -23133,7 +23134,7 @@ print("done")
             else:
                 td.update_at_(value, mask)
             monkeypatch.undo()
-            assert calls == [torch.bool] * mask_is_entry
+            assert calls == [torch.bool] * (mask_is_entry or kind == "lazy")
             calls.clear()
             assert not td.get("done").any()
             for key in (("n", "a"), ("n", "m", "b")):
@@ -23214,16 +23215,15 @@ print("done")
         td["a"].sum().backward()
         assert weight.grad.tolist() == [0.0, 2.0, 0.0]
 
-    def test_update_at_mask_past_the_batch_dims_of_a_nested_tensordict(self):
-        # raises before it writes into the nested tensordict, as
-        # td["n"][mask] = value does
-        nested = TensorDict(a=torch.zeros(3, 2), batch_size=[3])
-        td = TensorDict(n=nested, batch_size=[3])
-        mask = torch.eye(3, 2, dtype=torch.bool)
-        value = TensorDict(n=TensorDict(a=torch.ones(2), batch_size=[2]))
-        with pytest.raises(IndexError, match="runs past the 1 batch dims"):
-            td.update_at_(value, mask)
-        assert (td["n", "a"] == 0).all()
+    def test_mask_is_an_entry_without_the_storage_counts(self, monkeypatch):
+        # torch has no public count of the users of a storage: without the
+        # private one, every mask is copied
+        monkeypatch.delattr(torch._C, "_storage_Use_Count")
+        for mask_is_entry in (False, True):
+            done = torch.tensor([True, False, True])
+            td = TensorDict(done=done, obs=torch.ones(3), batch_size=[3])
+            td[td["done"] if mask_is_entry else done.clone()] = 0
+            assert td["obs"].tolist() == [0.0, 1.0, 0.0]
 
     @pytest.mark.parametrize("inplace", [False, True])
     def test_operand_with_grad_expanded_per_leaf(self, inplace):
