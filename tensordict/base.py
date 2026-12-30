@@ -81,6 +81,7 @@ from tensordict.utils import (
     _as_context_manager,
     _cache_while_locked,
     _canonicalize_tensor,
+    _cast_scalar,
     _CloudpickleWrapper,
     _compact_repr,
     _convert_list_to_stack,
@@ -3581,7 +3582,22 @@ def _set_at_each_key(td: TensorDictBase, value: Any, index: IndexType) -> None:
     if not isinstance(index, (int, slice, Tensor)):
         # a lazy stack passes the index on as it is
         index = _entry_index(index)
-    for key in td.keys():
+    # perf: read the entries from the dict of a TensorDict, and cast a number
+    # once per dtype. is_compiling() before the type of the number: compiled
+    # code gets no new guard
+    eager = type(td) is _TENSORDICT_TYPE and not is_compiling()
+    casts = None
+    if eager and type(value) in (int, float, bool) and not _is_jit_tracing():
+        casts = {}
+    for key in td._tensordict if eager else td.keys():
+        if casts is not None:
+            leaf = td._tensordict[key]
+            if type(leaf) is Tensor and leaf.is_cpu:
+                cast = casts.get(leaf.dtype)
+                if cast is None:
+                    cast = casts[leaf.dtype] = _cast_scalar(value, leaf)
+                leaf[index] = cast
+                continue
         if skip_non_tensor and _is_non_tensor(td.entry_class(key)):
             continue
         td._set_at_str(
