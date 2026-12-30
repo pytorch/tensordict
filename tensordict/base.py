@@ -3485,10 +3485,11 @@ def _index_to_write_at(td: Any, index: Tensor) -> Tensor:
     storage has one user, which is this tensor object, it was not made from or
     given to NumPy (``resizable``), it is not mapped from a file or shared
     memory, and the object is no entry. Anything else is copied. This reads
-    counts and flags on the host, never the data, and costs less than a copy.
-    Compiled code cannot read them, and copies the index.
+    counts and flags on the host, never the data: it costs about as much as a
+    copy on a CPU, and far less than one on a GPU.
+    Compiled code cannot read them: there, the callers copy the index.
     """
-    if type(index) is Tensor and not is_compiling():
+    if type(index) is Tensor:
         try:
             storage = index.untyped_storage()
             if (
@@ -6129,16 +6130,16 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             # list, and _SubTensorDict any bare list, as per-dim indices
             index = (index,)
         elif not index_checked and isinstance(index, torch.Tensor):
-            if (
-                is_compiling()
-                and isinstance(value, (TensorDictBase, dict))
-                and _is_batch_mask(self, index)
+            if not is_compiling():
+                index = _index_to_write_at(self, index)
+            elif isinstance(value, (TensorDictBase, dict)) and _is_batch_mask(
+                self, index
             ):
                 # not in a function, where it would add a graph break
                 index = index.nonzero().unbind(-1)
                 index = index[0] if len(index) == 1 else index
             else:
-                index = _index_to_write_at(self, index)
+                index = index.clone()
 
         # perf: the class first, as isinstance() with an abstract class looks in
         # a cache that all threads share
@@ -10090,18 +10091,15 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         if isinstance(input_dict_or_td, dict):
             input_dict_or_td = _flatten_nested_dicts(input_dict_or_td)
         if isinstance(idx, Tensor):
-            if (
-                is_compiling()
-                and any(
-                    _is_tensor_collection(type(value))
-                    for value in input_dict_or_td.values()
-                )
-                and _is_batch_mask(self, idx)
-            ):
+            if not is_compiling():
+                idx = _index_to_write_at(self, idx)
+            elif any(
+                _is_nested_td(value) for value in input_dict_or_td.values()
+            ) and _is_batch_mask(self, idx):
                 idx = idx.nonzero().unbind(-1)
                 idx = idx[0] if len(idx) == 1 else idx
             else:
-                idx = _index_to_write_at(self, idx)
+                idx = idx.clone()
         TensorDict = _TENSORDICT_TYPE
         for key, value in input_dict_or_td.items():
             firstkey, *nextkeys = _unravel_key_to_tuple(key)
@@ -13993,7 +13991,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     [0., 0., 0., 0.]])
         """
         if isinstance(mask, Tensor):
-            mask = _index_to_write_at(self, mask)
+            mask = mask.clone() if is_compiling() else _index_to_write_at(self, mask)
         self._masked_fill_(mask, value)
         return self
 
