@@ -22849,14 +22849,16 @@ print("done")
                 leaves = dict(reversed(leaves.items()))
             return TensorDict(leaves, batch_size=[4])
 
+        # since #4368, a mask that is one of the leaves is read before any
+        # leaf is filled, so every leaf is filled
         td, expected = make(), make()
         assert td.masked_fill_(td["done"], 0) is td
-        mask = expected["done"]
+        mask = expected["done"].clone()
         for leaf in expected.values():
             leaf.masked_fill_(expand_as_right(mask, leaf), 0)
         assert (td == expected).all()
         assert (td["done"] == 0).all()
-        assert bool((td["a"] == 0).any()) is not mask_first
+        assert (td["a"][[0, 2]] == 0).all() and (td["b"][[0, 2]] == 0).all()
 
         td, expected = make(), make()
         other = td.apply(lambda x: ~x if x.dtype == torch.bool else -x)
