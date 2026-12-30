@@ -7417,7 +7417,9 @@ def test_from_h5_array_added_by_another_tool_error(tmp_path):
     TensorDict(obs=torch.zeros(5, 3), batch_size=[5]).to_h5(path).close()
     with h5py.File(path, "a") as f:
         f["mean"] = np.zeros(3)
-    with pytest.raises(ValueError, match="array '/mean'.*auto_batch_size=True"):
+    with pytest.raises(
+        ValueError, match="array '/mean'. .*Pass auto_batch_size=True to infer"
+    ):
         TensorDict.from_h5(path)
     file = TensorDict.from_h5(path, auto_batch_size=True)
     try:
