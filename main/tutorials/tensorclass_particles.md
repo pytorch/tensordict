@@ -33,7 +33,7 @@ torch.manual_seed(0)
 ```
 
 ```
-<torch._C.Generator object at 0x7f2ab1da66d0>
+<torch._C.Generator object at 0x7f42dbda66d0>
 ```
 
 ## The state of a system
