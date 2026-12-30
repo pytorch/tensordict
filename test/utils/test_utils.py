@@ -57,6 +57,7 @@ from tensordict.utils import (
     _cache_while_locked,
     _can_defer_dynamo,
     _check_recursive_properties,
+    _DEFER_DYNAMO,
     _get_shared_executor,
     _getitem_batch_size,
     _make_cache_key,
@@ -2201,7 +2202,8 @@ def test_eager_import_does_not_load_triton(tmp_path):
 
 
 @pytest.mark.skipif(
-    not _can_defer_dynamo(), reason="PyTorch 2.16 and later can import Dynamo late"
+    not _DEFER_DYNAMO,
+    reason="only free-threaded Python with Triton imports Dynamo late",
 )
 def test_eager_use_does_not_load_dynamo():
     # Dynamo and SymPy take about as long to import as torch, and only
@@ -2220,6 +2222,44 @@ def test_eager_use_does_not_load_dynamo():
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "[]"
+
+
+@pytest.mark.skipif(
+    bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+    and importlib.util.find_spec("triton") is not None,
+    reason="free-threaded Python with Triton imports Dynamo late",
+)
+def test_first_compile_during_optimizer_step():
+    # Both import Dynamo if tensordict has not: on PyTorch 2.16, two threads
+    # that do so at once raise, and torch.compile keeps raising after that.
+    code = (
+        "import threading, torch, tensordict\n"
+        "barrier = threading.Barrier(2)\n"
+        "errors = []\n"
+        "def step():\n"
+        "    param = torch.nn.Parameter(torch.ones(3))\n"
+        "    optim = torch.optim.Adam([param])\n"
+        "    param.sum().backward()\n"
+        "    optim.step()\n"
+        "def compile_():\n"
+        "    torch.compile(torch.neg)\n"
+        "def run(fn):\n"
+        "    barrier.wait()\n"
+        "    try:\n"
+        "        fn()\n"
+        "    except BaseException as err:\n"
+        "        errors.append(repr(err))\n"
+        "threads = [threading.Thread(target=run, args=(fn,)) for fn in (step, compile_)]\n"
+        "[thread.start() for thread in threads]\n"
+        "[thread.join() for thread in threads]\n"
+        "assert not errors, errors\n"
+        "neg = torch.compile(lambda x: -x, backend='eager')\n"
+        "assert (neg(torch.ones(2)) == -1).all()\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=300
+    )
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize(
