@@ -62,6 +62,7 @@ from tensordict._indexing import (
     _getitem_batch_size,
     _getitem_names,
     _is_new_dim_index,
+    _LIST_INDEX_MIN_ENTRIES,
     _LIST_INDEX_MIN_LEN,
     _list_to_indices,
     _mask_to_indices,
@@ -14555,21 +14556,30 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 elif (
                     cls is list
                     and eager
-                    and len(index[0]) >= _LIST_INDEX_MIN_LEN
-                    and type(index[0][0]) is int
                     and type(self) is TensorDict
-                    and len(self._tensordict) > 1
+                    and (
+                        len(self._tensordict) >= _LIST_INDEX_MIN_ENTRIES
+                        or (
+                            len(index[0]) >= _LIST_INDEX_MIN_LEN
+                            and len(self._tensordict) > 1
+                        )
+                    )
+                    and index[0]
+                    and type(index[0][0]) is int
                 ):
                     # perf: torch turns a list of ints, the index that a
                     # DataLoader passes, into an index tensor once per leaf.
                     # In eager mode, a TensorDict whose first two entries are
                     # tensors on the CPU builds that tensor once, as
                     # list_index, for a list that is long enough to earn the
-                    # tensor back. Looking at two entries only keeps the test
-                    # cheap for the tensordicts in which a single entry would
-                    # read it. A tensordict that starts with a leaf on another
-                    # device keeps the list: two such leaves earn the tensor
-                    # back only with a longer list.
+                    # tensor back, or for any list if the next two entries
+                    # also read it (tensors or TensorDicts). Looking at the
+                    # first entries only keeps the test cheap for the
+                    # tensordicts in which a single entry would read it. A
+                    # tensordict that starts with a leaf on another device
+                    # keeps the list: two such leaves earn the tensor back
+                    # only with a longer list.
+                    readers = (Tensor, MemoryMappedTensor, TensorDict)
                     values = iter(self._tensordict.values())
                     first = next(values)
                     cls = type(first)
@@ -14580,6 +14590,13 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                             (cls is Tensor or cls is MemoryMappedTensor)
                             and first.is_cpu
                             and second.is_cpu
+                            and (
+                                len(index[0]) >= _LIST_INDEX_MIN_LEN
+                                or (
+                                    type(next(values)) in readers
+                                    and type(next(values)) in readers
+                                )
+                            )
                         ):
                             list_index = _list_to_indices(index[0])
             try:

@@ -529,6 +529,12 @@ def _mask_to_indices(index, batch_size, device):
 # with a CPU build), which a shorter list does not always earn back when two
 # or three leaves read it.
 _LIST_INDEX_MIN_LEN = 64
+# The fewest entries for which td[list] turns a list of any length into an
+# index tensor, if the first two are tensors on the CPU and the next two read
+# it too. Torch builds that tensor for each leaf, so with four leaves one
+# tensor costs less for any list (torch 2.11 to 2.16, CPU and CUDA builds).
+# With three, a list of one int takes up to 2% longer.
+_LIST_INDEX_MIN_ENTRIES = 4
 
 
 def _list_to_indices(lst):
@@ -536,9 +542,10 @@ def _list_to_indices(lst):
 
     Torch reads a list of ints in an index as an int64 index tensor, and builds
     that tensor once per leaf it indexes: this builds it once. The caller
-    checks that ``lst`` is a ``list`` of at least ``_LIST_INDEX_MIN_LEN``
-    elements that starts with an ``int`` and that the first two entries are
-    tensors on the CPU, so that the other calls pay next to nothing for this.
+    checks that ``lst`` is a ``list`` that starts with an ``int``, that the
+    first two entries are tensors on the CPU, and that ``lst`` has at least
+    ``_LIST_INDEX_MIN_LEN`` elements or the next two entries are tensors or
+    TensorDicts, so that the other calls pay next to nothing for this.
     Returns ``None``, and the leaves then take the list, when ``lst`` holds
     anything but plain ints (torch reads a bool, a nested list or a tensor in
     a list otherwise), when an int does not fit int64, so that indexing raises

@@ -867,6 +867,142 @@ class TestContainersMatchDense:
         assert (td[lst]["n", "b"] == result["n", "b"]).all()
         assert all(type(index) is tuple for _, index in calls)
 
+    def test_getitem_short_int_list_converted_once(self, monkeypatch):
+        # #3568: a tensordict whose first two entries are tensors on the CPU
+        # and whose next two are tensors or TensorDicts turns a list of ints of
+        # any length into one index tensor; with fewer entries, a list shorter
+        # than _LIST_MIN is read by each leaf
+        calls = []
+        get_item = tensordict.base._get_item
+
+        def recording(item, index):
+            calls.append(index)
+            return get_item(item, index)
+
+        monkeypatch.setattr(tensordict.base, "_get_item", recording)
+        assert tensordict._indexing._LIST_INDEX_MIN_ENTRIES == 4
+
+        def make(num):
+            return TensorDict(
+                {f"x{i}": torch.arange(4) + i for i in range(num)}, batch_size=[4]
+            )
+
+        for lst in ([2], [0, 2], [-1, 0, 3], ([3, 0, 1] * _LIST_MIN)[: _LIST_MIN - 1]):
+            calls.clear()
+            result = make(4)[lst]
+            assert len(calls) == 4
+            assert type(calls[0]) is torch.Tensor
+            assert calls[0].dtype is torch.int64 and calls[0].tolist() == lst
+            assert all(index is calls[0] for index in calls)
+            for i in range(4):
+                assert result[f"x{i}"].tolist() == (torch.arange(4) + i)[lst].tolist()
+            # with one entry fewer, each leaf reads the list
+            calls.clear()
+            assert make(3)[lst].batch_size == (len(lst),)
+            assert calls == [(lst,)] * 3
+        # a list of _LIST_MIN ints is turned into a tensor from two entries on
+        lst = [0, 2] * (_LIST_MIN // 2)
+        for num in (2, 3):
+            calls.clear()
+            make(num)[lst]
+            assert len(calls) == num and type(calls[0]) is torch.Tensor
+            assert all(index is calls[0] for index in calls)
+        # the leaves of a nested TensorDict share the tensor of the outer one
+        calls.clear()
+        TensorDict(
+            a=torch.arange(4),
+            b=torch.arange(4),
+            n={"c": torch.arange(4), "d": torch.arange(4)},
+            e=torch.arange(4),
+            batch_size=[4],
+        )[[1]]
+        assert len(calls) == 5 and type(calls[0]) is torch.Tensor
+        assert all(index is calls[0] for index in calls)
+        # a memory-mapped entry reads the tensor too
+        calls.clear()
+        TensorDict(
+            a=torch.arange(4),
+            b=torch.arange(4),
+            m=MemoryMappedTensor.from_tensor(torch.arange(4)),
+            c=torch.arange(4),
+            batch_size=[4],
+        )[[1]]
+        assert len(calls) == 4 and type(calls[0]) is torch.Tensor
+        assert all(index is calls[0] for index in calls)
+        # the lists that torch does not read as an int64 index tensor, the
+        # tensordicts whose first two entries are not both tensors on the CPU
+        # and those whose third or fourth entry is neither a tensor nor a
+        # TensorDict keep the list
+        td = make(4)
+        for case, kept_lst in {
+            "empty": [],
+            "bools": [True, False, True, False],
+            "int and bool": [0, True],
+            "NumPy ints": [np.int64(0), np.int64(2)],
+            "int and NumPy int": [0, np.int64(2)],
+            "nested": [[0, 1], [2, 0]],
+            "0-d tensors": [torch.tensor(0), torch.tensor(2)],
+            "int and 0-d tensor": [0, torch.tensor(2)],
+        }.items():
+            calls.clear()
+            td[kept_lst]
+            assert calls, case
+            assert all(index == (kept_lst,) for index in calls), case
+        calls.clear()
+        with pytest.raises((ValueError, RuntimeError, OverflowError)):
+            td[[0, 2**70]]
+        assert calls == [([0, 2**70],)]
+        for case, td_kept in {
+            "nested first": TensorDict(
+                n={"b": torch.arange(4)},
+                a=torch.arange(4),
+                c=torch.arange(4),
+                d=torch.arange(4),
+                batch_size=[4],
+            ),
+            "non-tensor second": TensorDict(
+                a=torch.arange(4),
+                s=NonTensorData("x", batch_size=[4]),
+                c=torch.arange(4),
+                d=torch.arange(4),
+                batch_size=[4],
+            ),
+            "meta first": TensorDict(
+                m=torch.arange(4, device="meta"),
+                a=torch.arange(4),
+                c=torch.arange(4),
+                d=torch.arange(4),
+                batch_size=[4],
+            ),
+            "non-tensor third": TensorDict(
+                a=torch.arange(4),
+                b=torch.arange(4),
+                s=NonTensorData("x", batch_size=[4]),
+                d=torch.arange(4),
+                e=torch.arange(4),
+                batch_size=[4],
+            ),
+            "parameter fourth": TensorDict(
+                a=torch.arange(4),
+                b=torch.arange(4),
+                c=torch.arange(4),
+                p=torch.nn.Parameter(torch.zeros(4)),
+                e=torch.arange(4),
+                batch_size=[4],
+            ),
+            "tensorclass fourth": TensorDict(
+                a=torch.arange(4),
+                b=torch.arange(4),
+                c=torch.arange(4),
+                t=_ShortcutTC(x=torch.arange(4), batch_size=[4]),
+                batch_size=[4],
+            ),
+        }.items():
+            calls.clear()
+            assert td_kept[[0, 2]].batch_size == (2,), case
+            assert calls, case
+            assert all(index == ([0, 2],) for index in calls), case
+
     def test_getitem_int_list_errors(self):
         # #3568: the errors of a list index are those of torch
         td = _shortcut_nested()
@@ -957,11 +1093,17 @@ class TestContainersMatchDense:
                 assert result[key].shape == leaf[lst].shape, case
                 if device != "meta":
                     assert torch.equal(result[key], leaf[lst]), case
-            # a shorter list is read by every leaf
+            # a shorter list is read by every leaf, unless the first two
+            # entries are on the CPU and the next two read the index tensor too
             short = lst[: _LIST_MIN - 1]
             calls.clear()
             td[short]
-            assert calls and all(index == (short,) for index in calls), case
+            assert calls, case
+            if case == "other device later":
+                assert all(index is calls[0] for index in calls), case
+                assert type(calls[0]) is torch.Tensor, case
+            else:
+                assert all(index == (short,) for index in calls), case
 
     @pytest.mark.parametrize("td_name", ["nested", "memmap"])
     def test_dataloader_int_list(self, td_name):
