@@ -1405,6 +1405,67 @@ def test_compiled_tensorclass_copy_of_itself_reordered(fullgraph):
     assert counter.frame_count == 1
 
 
+def test_compiled_lazy_stack_setitem_tensor_index_frames():
+    # since #4341, a compiled write into a lazy stack at a tensor index
+    # compiled once per key: Dynamo skipped _update_entries as a frame
+    index = torch.tensor([2, 0, 1])
+
+    def write(stack, value):
+        stack[index] = value
+        return stack
+
+    frames = []
+    for num_keys in (2, 12):
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("eager")
+        compiled = torch.compile(write, backend=counter)
+        for i in range(3):
+            td = TensorDict(
+                {f"k{j}": torch.full((4, 3), float(j)) for j in range(num_keys)},
+                batch_size=[4, 3],
+            )
+            stack = lazy_stack(list(td.unbind(0)), 0)
+            value = td[:3] + 10 * (i + 1)
+            compiled(stack, value)
+            for j in range(num_keys):
+                assert (stack[index][f"k{j}"] == j + 10 * (i + 1)).all()
+                assert (stack[3][f"k{j}"] == j).all()
+        frames.append(counter.frame_count)
+    assert frames[1] == frames[0]
+
+
+def test_compiled_sub_tensordict_update_frames():
+    # since #4341, the update of a sub-tensordict from a frame that runs
+    # eagerly (a graph break in a loop) compiled once per key: Dynamo skipped
+    # _SubTensorDict._update_entries as a frame
+    def write(td, value):
+        for _ in range(1):
+            torch._dynamo.graph_break()
+            td._get_sub_tensordict(0).update(value)
+        return td
+
+    frames = []
+    for num_keys in (2, 12):
+        torch._dynamo.reset()
+        counter = CompileCounterWithBackend("eager")
+        compiled = torch.compile(write, backend=counter)
+        for i in range(3):
+            td = TensorDict(
+                {f"k{j}": torch.zeros(4, 3) for j in range(num_keys)},
+                batch_size=[4, 3],
+            )
+            value = TensorDict(
+                {f"k{j}": torch.full((3,), float(i + j)) for j in range(num_keys)},
+                batch_size=[3],
+            )
+            compiled(td, value)
+            for j in range(num_keys):
+                assert (td[0][f"k{j}"] == i + j).all()
+                assert (td[1:][f"k{j}"] == 0).all()
+        frames.append(counter.frame_count)
+    assert frames[1] == frames[0]
+
+
 @pytest.mark.parametrize("source", ["repeat", "shift", "reverse"])
 def test_compiled_tensorclass_copy_of_itself_new_stacks(source):
     # #3822: a compiled copy_ into new lazy stacks of tensorclasses from their

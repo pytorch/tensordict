@@ -45,6 +45,7 @@ from typing import (
 
 import numpy as np
 import torch
+import torch.utils._pytree
 
 # Import _contextlib, and with it tensordict.utils, before _archive. When
 # tensordict.utils was first imported from tensordict.memmap, which _archive
@@ -135,7 +136,6 @@ from torch._subclasses.fake_tensor import is_fake
 from torch.autograd import forward_ad
 from torch.compiler import allow_in_graph, is_compiling, is_dynamo_compiling
 from torch.nn.parameter import Buffer, UninitializedTensorMixin
-from torch.utils._pytree import tree_map
 
 __all__ = [
     "NO_DEFAULT",
@@ -8970,8 +8970,11 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             if clone and hasattr(value, "clone"):
                 value = value.clone()
             elif clone:
-                # tensors are cloned, other leaves (str, int, None) copied
-                value = tree_map(_clone_leaf, value)
+                # tensors are cloned, other leaves (str, int, None) copied.
+                # Spelled torch.utils...: Dynamo compiles a frame that starts
+                # here only if the method names a torch module (since #4341,
+                # a compiled lazy[index] = value recompiled once per key)
+                value = torch.utils._pytree.tree_map(_clone_leaf, value)
             elif (
                 (
                     value is self

@@ -28,6 +28,7 @@ from typing import (
 import numpy as np
 import tensordict.base as _td_base
 import torch
+import torch.utils._pytree
 from tensordict._archive import (
     _empty_nested_sizes,
     _file_size,
@@ -142,7 +143,6 @@ from torch import Tensor
 from torch._functorch.vmap import _maybe_remove_batch_dim
 from torch.compiler import is_compiling, is_dynamo_compiling
 from torch.nn.modules.module import _EXTRA_STATE_KEY_SUFFIX
-from torch.utils._pytree import tree_map
 
 if TYPE_CHECKING:
     from types import EllipsisType
@@ -4210,8 +4210,10 @@ class _SubTensorDict(_NoShapeOps, _StateFromSource, TensorDictBase):
             if clone and hasattr(value, "clone"):
                 value = value.clone()
             elif clone:
-                # tensors are cloned, other leaves (str, int, None) copied
-                value = tree_map(_td_base._clone_leaf, value)
+                # tensors are cloned, other leaves (str, int, None) copied;
+                # spelled torch.utils... so that Dynamo compiles this frame,
+                # as in TensorDictBase._update_entries
+                value = torch.utils._pytree.tree_map(_td_base._clone_leaf, value)
             elif value is self and (keys_to_update is None or firstkey not in keys):
                 # with keys_to_update, a merge of self into a sub-tensordict
                 # can leave out the entry that holds the sub-tensordict
