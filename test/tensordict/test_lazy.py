@@ -3212,6 +3212,28 @@ class TestLazyStackedTensorDict:
             assert out is self_td
             assert [td["nested", "b"].data_ptr() for td in members] == data_ptrs
 
+    @pytest.mark.parametrize("op", ["addcmul", "addcmul_", "addcdiv_", "lerp", "lerp_"])
+    @pytest.mark.parametrize("lazy_self", [True, False])
+    @pytest.mark.parametrize("lazy_first", [True, False])
+    def test_arithmetic_with_stack_and_dense(self, op, lazy_self, lazy_first):
+        # One operand is of the kind of self and the other one is not: a check
+        # that stops at the first (#1932) would pair rows with whole entries.
+        def make(lazy):
+            td = TensorDict(a=torch.rand(2, 3) + 1, b=torch.rand(2) + 1, batch_size=[2])
+            return lazy_stack(list(td.unbind(0))) if lazy else td
+
+        self_td, others = make(lazy_self), [make(lazy_first), make(not lazy_first)]
+        if op.endswith("_"):
+            # An entry that only the dense operand has is ignored, but one per
+            # member that it lacks raises
+            others[lazy_first]["extra"] = torch.ones(2)
+        expected = getattr(self_td.to_tensordict(), op)(
+            *[other.to_tensordict() for other in others]
+        )
+        out = getattr(self_td, op)(*others)
+        assert type(out) is type(self_td)
+        assert_allclose_td(out.to_tensordict(), expected)
+
     def test_arithmetic_with_dense_mismatched_keys(self):
         # As with two dense tensordicts, a key that only one operand has raises
         dense = TensorDict(a=torch.ones(2, 3), z=torch.ones(2, 3), batch_size=[2, 3])
@@ -3528,6 +3550,20 @@ class TestLazyStackedTensorDict:
                 getattr(td, op)(other)
                 expected = values * i if op == "add_" else values
                 assert (td["n", "x"] == expected).all()
+
+    def test_arithmetic_other_stack_dim_locked_after_partial_update_(self):
+        # update_() with some of the keys keeps no paths for the calls with all
+        # of them: these find the stack along another dim too (#4075)
+        values = torch.arange(1.0, 5.0).view(2, 2)
+
+        def stack(dim):
+            return self._stack_of_values(values, dim, "root").select("x")
+
+        td = TensorDict(m=stack(0), n=stack(0), batch_size=[2, 2]).lock_()
+        td.update_(TensorDict(m=stack(0), batch_size=[2, 2]))
+        td.add_(TensorDict(m=stack(0), n=stack(1), batch_size=[2, 2]))
+        assert (td["m", "x"] == values * 2).all()
+        assert (td["n", "x"] == values * 2).all()
 
     @pytest.mark.parametrize("held", [True, False])
     @pytest.mark.parametrize(

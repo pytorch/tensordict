@@ -1213,6 +1213,19 @@ def test_lazy_stack_get_leaf(benchmark, members):
     benchmark(td.get, "obs")
 
 
+@pytest.mark.parametrize("op", ["update", "add", "lerp_"])
+def test_lazy_stack_with_lazy_stack(benchmark, op):
+    # a call with another lazy stack, small enough that its checks count
+    td, other = (
+        LazyStackedTensorDict.lazy_stack(
+            [TensorDict(a=torch.randn(32, 4), batch_size=[32]) for _ in range(2)]
+        )
+        for _ in range(2)
+    )
+    args = (0.5,) if op == "lerp_" else ()
+    benchmark(getattr(td, op), other, *args)
+
+
 @pytest.mark.parametrize("members", [8, 256])
 @pytest.mark.parametrize("op", ["build", "slice"])
 def test_lazy_stack_build_slice(benchmark, op, members):

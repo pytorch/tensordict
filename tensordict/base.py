@@ -692,22 +692,29 @@ def _mixes_lazy_stacks(td: TensorDictBase, others: tuple) -> bool:
     """
     # a cheap filter first: lazy stacks set _lazy, numbers and tensors do not have it
     lazy = td._lazy
+    tds = []
     for other in others:
         other_lazy = getattr(type(other), "_lazy", None)
-        if other_lazy is None and _is_tensorclass(type(other)):
+        if other_lazy is None:
+            if not _is_tensorclass(type(other)):
+                continue
             # a tensorclass counts as the tensordict it wraps
             other = other._tensordict
             other_lazy = other._lazy
+        if other_lazy and type(other) is type(td):
+            # the most common operand of a lazy stack is another one
+            continue
+        tds.append(other)
         if other_lazy is False and type(other)._wrapped_attr is not None:
             # a TypedTensorDict counts as the tensordict it wraps
             other_lazy = getattr(other, type(other)._wrapped_attr)._lazy
         lazy = lazy or other_lazy
-    if not lazy:
+    if not lazy or not tds:
         return False
     from tensordict._lazy import LazyStackedTensorDict
 
     is_stack = isinstance(td, LazyStackedTensorDict)
-    for other in map(_unwrap_tensorclass, others):
+    for other in map(_unwrap_tensorclass, tds):
         if not isinstance(other, TensorDictBase):
             continue
         if not is_stack and type(other)._wrapped_attr is not None:
@@ -746,11 +753,10 @@ def _match_stack_dims(
         paths = _stack_paths(td, keys)
     else:
         # a locked td lists its keys once: the paths belong to that list
-        cache = cache["_stack_paths"]
-        listed, paths = cache.get(0, (None, None))
-        if listed is not keys:
-            paths = _stack_paths(td, keys)
-            cache[0] = keys, paths
+        held = cache.get("_stack_paths")
+        if held is None or held[0] is not keys:
+            held = cache["_stack_paths"] = keys, _stack_paths(td, keys)
+        paths = held[1]
     if paths:
         # torch 2.11 cannot compile a comparison of a tensor with a string
         strict = isinstance(default, str) and default == "ignore"

@@ -1046,16 +1046,20 @@ def _make_cache_key(args, kwargs):
     # Fast path for the common args
     if not args and not kwargs:
         return ((), ())
-    elif not kwargs and len(args) == 1 and type(args[0]) is str:
-        return (args, ())
-    else:
-        try:
-            return (
-                tuple(_unfold_sequence(args)),
-                tuple(_unfold_sequence(sorted(kwargs.items()))),
-            )
-        except _CallableInCacheKey:
-            return None
+    if not kwargs:
+        for arg in args:
+            cls = type(arg)
+            if cls is not bool and cls is not str and cls is not int:
+                break
+        else:
+            return (args, ())
+    try:
+        return (
+            tuple(_unfold_sequence(args)),
+            tuple(_unfold_sequence(sorted(kwargs.items()))),
+        )
+    except _CallableInCacheKey:
+        return None
 
 
 def _cache_while_locked(fun):
