@@ -2125,6 +2125,20 @@ class PersistentTensorDict(
     an attribute, comes back as ``str`` (since TensorDict 0.17, as with the
     other backends). Strings that other tools wrote come back as ``bytes``.
 
+    .. warning::
+        When another tool also reads the file, check the format of string
+        columns before calling :meth:`~tensordict.TensorDictBase.set_`.
+        A list of distinct strings or a :class:`~tensordict.NonTensorStack`
+        can replace the dataset with a new one in tensordict's stack format.
+        The values can read back correctly even if the dtype or attributes
+        have changed.
+
+        To write into an existing column, pass a NumPy array compatible
+        with its dtype. For example, use ``np.array([b"xx", b"yy", b"zz"])``
+        for an HDF5 byte string column or ``np.array(["xx", "yy", "zz"])``
+        for a Zarr Unicode column of length three. Check each value against
+        the column width first. Fixed-width strings can be truncated.
+
     With the h5 backend, a Python ``int``, ``float``, ``bool`` or ``complex``
     comes back as a NumPy scalar, such as ``numpy.int64``. Starting with
     TensorDict 0.18, the default will change to the Python value for the
