@@ -78,6 +78,7 @@ from tensordict.utils import (
     unravel_key,
 )
 from torch import Tensor
+from torch.compiler import is_compiling
 from torch.utils.data import get_worker_info
 
 _has_h5 = importlib.util.find_spec("h5py", None) is not None
@@ -2645,7 +2646,7 @@ class PersistentTensorDict(
     def _make_nested(self, key, group):
         """Builds (and caches the backend of) a nested PersistentTensorDict."""
         nested_batch_size = self._nested_batch_size_from_attrs(group)
-        out = self._nested_tensordicts[key] = PersistentTensorDict(
+        out = PersistentTensorDict(
             group=group,
             batch_size=(
                 nested_batch_size if nested_batch_size is not None else self.batch_size
@@ -2658,10 +2659,19 @@ class PersistentTensorDict(
             allow_pickle=self._backend.allow_pickle,
             **self._dataset_kwargs,
         )
+        # threads that read one group of a locked file get one tensordict, which
+        # unlock_() reaches
+        out = self._nested_tensordicts.setdefault(key, out)
         # share the backend instance so per-store state (e.g. the consolidated
         # metadata flag of the zarr backend) is tracked once per store
         out._backend = self._backend
         out._nested_parent = (weakref.ref(self), key)
+        if self._is_locked:
+            # lock_() locks only the groups that were read before it
+            out._propagate_lock(
+                [*self._lock_parents_weakrefs, weakref.ref(self)],
+                is_compiling=is_compiling(),
+            )
         return out
 
     def _link_nested(self):

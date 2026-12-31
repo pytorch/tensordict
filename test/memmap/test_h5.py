@@ -5302,6 +5302,151 @@ def test_locked_file_gives_its_groups_after_write(tmp_path):
     file.close()
 
 
+def _three_groups(batch_size):
+    # a file with a group in a group in a group
+    def group(**entries):
+        entries["x"] = torch.zeros(*batch_size, 2)
+        return TensorDict(entries, batch_size=batch_size)
+
+    return group(a=group(b=group(c=group())))
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("opener", ["from_h5", "filename"])
+@pytest.mark.parametrize("batch_size", [[], [3]])
+@pytest.mark.parametrize("hold", ["file", "td", "lazy", "pickle"])
+def test_locked_file_locks_groups_read_later(tmp_path, opener, batch_size, hold):
+    # since #4290, from_h5 reads no group of a file with batch size [], so that
+    # lock_() left them open: h["a"].del_("x") deleted the entry in the file
+    files = []
+    for i in range(2):
+        path = tmp_path / f"{i}.h5"
+        _three_groups(batch_size).to_h5(path).close()
+        if opener == "from_h5":
+            files.append(PersistentTensorDict.from_h5(path, mode="r+"))
+        else:
+            files.append(
+                PersistentTensorDict(filename=path, mode="r+", batch_size=batch_size)
+            )
+    file = root = files[0]
+    if hold == "td":
+        root = TensorDict(f=file)
+    elif hold == "lazy":
+        root = lazy_stack(files)
+    root.lock_()
+    if hold == "pickle":
+        root = file = pickle.loads(pickle.dumps(file))
+    for key in ("a", ("a", "b"), ("a", "b", "c")):
+        group = file[key]
+        assert group.is_locked
+        for write in (
+            lambda group=group: group.del_("x"),
+            lambda group=group: group.set("new", torch.zeros(3, 2)),
+            lambda key=key: file.set((key, "new"), torch.zeros(3, 2)),
+        ):
+            with pytest.raises(RuntimeError, match="Cannot modify locked"):
+                write()
+        with pytest.raises(RuntimeError, match="part of a locked graph"):
+            group.unlock_()
+        # a write into an entry is allowed, and the locked root reads it
+        root.detach()
+        group.set_("x", torch.ones(*batch_size, 2))
+        assert (group["x"] == 1).all()
+        for value in (file, file.detach()):
+            assert (value[key]["x"] == 1).all()
+    # unlock_() reaches the groups that were read while the file was locked
+    group = file["a", "b", "c"]
+    with root.unlock_():
+        assert not group.is_locked
+        group.set("new", torch.ones(3, 2))
+    assert group.is_locked
+    root.unlock_()
+    assert not group.is_locked
+    group.del_("x")
+    assert set(file["a", "b", "c"].keys()) == {"new"}
+    for opened in (file, *files):
+        opened.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_locked_file_threads_read_one_group(tmp_path, monkeypatch):
+    # since #4290: of two threads that first read a group of a locked file, each
+    # got a tensordict of its own, and unlock_() reaches only one of them
+    _three_groups([]).to_h5(tmp_path / "file.h5").close()
+    file = PersistentTensorDict.from_h5(tmp_path / "file.h5", mode="r+").lock_()
+    read_size = PersistentTensorDict._nested_batch_size_from_attrs
+    other = []
+
+    def read_group_meanwhile(self, group):
+        if self is file and not other:
+            other.append(None)
+            other[0] = file._get_str("a", None)
+        return read_size(self, group)
+
+    monkeypatch.setattr(
+        PersistentTensorDict, "_nested_batch_size_from_attrs", read_group_meanwhile
+    )
+    group = file["a"]
+    assert other[0] is group
+    file.unlock_()
+    assert not group.is_locked
+    file.close()
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+@pytest.mark.parametrize("wrap", ["stack", "typed", "tensorclass", "held"])
+def test_update_keys_locked_nested_stacks_after_file(tmp_path, wrap):
+    # since #4290, once the process has opened a file, update_ with
+    # keys_to_update looks for one opened read-only before it writes: that read
+    # must not cache the old values of a locked stack
+    class Typed(TypedTensorDict):
+        a: torch.Tensor
+
+    class Data(TensorClass):
+        a: torch.Tensor
+        s: str
+
+    def stacks(value, text):
+        def inner():
+            members = [
+                TensorDict(a=torch.full((2,), value), s=MetaData(text))
+                for _ in range(2)
+            ]
+            if wrap == "held":
+                members = [TensorDict(n=member) for member in members]
+            stack = lazy_stack(members)
+            if wrap == "typed":
+                return Typed.from_tensordict(stack)
+            return Data.from_tensordict(stack) if wrap == "tensorclass" else stack
+
+        return lazy_stack([inner() for _ in range(3)])
+
+    TensorDict(z=torch.zeros(2)).to_h5(tmp_path / "file.h5").close()
+    td = stacks(0.0, "old").lock_()
+    prefix = ("n",) if wrap == "held" else ()
+    td.update_(stacks(1.0, "new"), keys_to_update=[(*prefix, "a"), (*prefix, "s")])
+    for row in td.unbind(0):
+        assert (row[(*prefix, "a")] == 1).all()
+        assert row[(*prefix, "s")] == "new"
+
+
+@pytest.mark.skipif(not _has_h5py, reason="h5py not found.")
+def test_update_keys_nested_stacks_of_mixed_entries_after_file(tmp_path):
+    # since #4290: the look before the write stacked the entries, which raised
+    # for a tensor next to a string
+    def stacks(value, text):
+        return lazy_stack(
+            [lazy_stack([TensorDict(s=text), TensorDict(s=value)]) for _ in range(2)]
+        )
+
+    TensorDict(z=torch.zeros(2)).to_h5(tmp_path / "file.h5").close()
+    td = stacks(torch.zeros(2), "old")
+    td.update_(stacks(torch.ones(2), "new"), keys_to_update=["s"])
+    for stack in td.tensordicts:
+        assert stack.tensordicts[0]["s"] == "new"
+        assert (stack.tensordicts[1]["s"] == 1).all()
+
+
 def _replace_group_through(other):
     del other["a"]
     other.set("a", torch.ones(3))

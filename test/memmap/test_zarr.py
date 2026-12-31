@@ -4941,6 +4941,30 @@ def test_update_batch_size_zarr_unchanged(tmp_path, batch_size):
     assert (file["n", "b"] == 0).all()
 
 
+@pytest.mark.skipif(not _has_zarr, reason="zarr>=3.0 not found.")
+@pytest.mark.parametrize("batch_size", [[], [3]])
+def test_locked_store_locks_groups_read_later(tmp_path, batch_size):
+    # since #4290 for h5 files, see test_h5.py: lock_() left the groups that
+    # were read later open
+    x = torch.zeros(3, 2)
+    inner = TensorDict(x=x, batch_size=batch_size)
+    data = TensorDict(
+        x=x, a=TensorDict(x=x, b=inner, batch_size=batch_size), batch_size=batch_size
+    )
+    data.to_zarr(tmp_path / "file.zarr").close()
+    store = from_zarr(tmp_path / "file.zarr", mode="r+").lock_()
+    for key in ("a", ("a", "b")):
+        group = store[key]
+        assert group.is_locked
+        with pytest.raises(RuntimeError, match="Cannot modify locked"):
+            group.del_("x")
+        assert (group.set_("x", x + 1)["x"] == 1).all()
+    store.unlock_()
+    assert not group.is_locked
+    group.del_("x")
+    assert not list(group.keys())
+
+
 if __name__ == "__main__":
     args, unknown = argparse.ArgumentParser().parse_known_args()
     pytest.main([__file__, "--capture", "no", "--exitfirst"] + unknown)
