@@ -1206,6 +1206,10 @@ def _holds_read_only_file(td: TensorDictBase, keys: list | None) -> bool:
         td = _unwrap(td)
         if td._reads_return_copies:
             return td._storage_is_read_only()
+        if isinstance(td, LazyStackedTensorDict):
+            # not the entries of the stack: a locked one would cache what it
+            # reads here, and return it after the write
+            return any(_holds_read_only_file(member, keys) for member in td.tensordicts)
     elif keys is not None:
         # the walk of _reads_copies_under, for the common case at less cost
         for key in keys:
@@ -1221,8 +1225,6 @@ def _holds_read_only_file(td: TensorDictBase, keys: list | None) -> bool:
             return False
     if keys is not None and not _reads_copies_under(td, keys):
         return False
-    if isinstance(td, LazyStackedTensorDict):
-        return any(_holds_read_only_file(member, None) for member in td.tensordicts)
     return any(
         _holds_read_only_file(value, None)
         for value in td.values()

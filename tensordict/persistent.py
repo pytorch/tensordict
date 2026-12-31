@@ -175,6 +175,9 @@ class _PersistentBackend:
     # set by from_h5, whose h5 files restore their stored batch sizes and
     # names (#3263): an h5 file opened otherwise keeps those of the call
     restores_metadata = False
+    # set by from_h5 without a batch_size, which read every group before 0.17:
+    # lock_() then reads the groups, so that it locks them all
+    lock_reads_groups = False
 
     def __init__(self, locking=None):
         self.locking = locking
@@ -2355,6 +2358,7 @@ class PersistentTensorDict(
         # before the check of the batch size, which reads the nested groups
         out._backend.restores_metadata = True
         if batch_size is None:
+            out._backend.lock_reads_groups = True
             try:
                 out._restore_batch_size(
                     infer_unfit=auto_batch_size, resized=auto_batch_size
@@ -2645,7 +2649,7 @@ class PersistentTensorDict(
     def _make_nested(self, key, group):
         """Builds (and caches the backend of) a nested PersistentTensorDict."""
         nested_batch_size = self._nested_batch_size_from_attrs(group)
-        out = self._nested_tensordicts[key] = PersistentTensorDict(
+        out = PersistentTensorDict(
             group=group,
             batch_size=(
                 nested_batch_size if nested_batch_size is not None else self.batch_size
@@ -2658,6 +2662,9 @@ class PersistentTensorDict(
             allow_pickle=self._backend.allow_pickle,
             **self._dataset_kwargs,
         )
+        # threads that read one group get one tensordict: the one that lock_()
+        # locks
+        out = self._nested_tensordicts.setdefault(key, out)
         # share the backend instance so per-store state (e.g. the consolidated
         # metadata flag of the zarr backend) is tracked once per store
         out._backend = self._backend
@@ -3205,6 +3212,14 @@ class PersistentTensorDict(
     # Override: walk the cached sub-tensordicts, without reading the file.
     def _lock_sub_tensordicts(self):
         return list(self._nested_tensordicts.values())
+
+    # Override: reads the groups first, so that the lock reaches them all. The
+    # objects of a closed h5 file are false.
+    def _propagate_lock(self, lock_parents_weakrefs=None, *, is_compiling):
+        if self._backend.lock_reads_groups and not is_compiling and self.file:
+            for name, group in self._backend.groups(self.file):
+                self._process_array((name,), group)
+        super()._propagate_lock(lock_parents_weakrefs, is_compiling=is_compiling)
 
     def _storage_is_read_only(self) -> bool:
         return self._backend.is_read_only(self.file)
@@ -4200,6 +4215,7 @@ class PersistentTensorDict(
             )
             clone.mode = self.mode
             clone._backend.restores_metadata = self._backend.restores_metadata
+            clone._backend.lock_reads_groups = self._backend.lock_reads_groups
             clone._nested_tensordicts = nested_tds
             clone._link_nested()
             clone._pin_mem = False
