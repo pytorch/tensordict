@@ -471,12 +471,12 @@ def _flat_keys(td):
 def _unwrap_shared_values(state_dict, metadata, td):
     # The state dict of shared data holds the multiprocessing wrappers of its
     # non-tensor values: give the entries of td that are not shared the values.
-    shared = [
+    shared = {
         key
         for key, meta in metadata.items()
         if isinstance(meta, dict)
-        and isinstance(meta.get("_non_tensor", {}).get("data"), _SHARED_VALUE_TYPES)
-    ]
+        and isinstance((meta.get("_non_tensor") or {}).get("data"), _SHARED_VALUE_TYPES)
+    }
     if not shared:
         return state_dict
     metadata = dict(metadata)
