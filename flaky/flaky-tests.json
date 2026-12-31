@@ -1,16 +1,16 @@
 {
-  "generated_at": "2026-12-30T06:19:58.646097+00:00",
+  "generated_at": "2026-12-31T06:21:01.758080+00:00",
   "repository": "pytorch/tensordict",
   "analysis_period": {
-    "start": "2026-12-28",
-    "end": "2026-12-30",
+    "start": "2026-12-29",
+    "end": "2026-12-31",
     "runs_analyzed": 30
   },
   "summary": {
-    "total_tests": 86520,
+    "total_tests": 86847,
     "flaky_count": 1,
     "flaky_case_count": 1,
-    "new_flaky_count": 1,
+    "new_flaky_count": 0,
     "resolved_count": 0
   },
   "flaky_tests": [
@@ -39,10 +39,10 @@
       ],
       "failures": 1,
       "failure_rate": 0.0323,
-      "avg_duration_s": 1.946,
+      "avg_duration_s": 1.95,
       "first_seen_flaky": "2026-12-29T06:20:00+00:00",
       "last_failed": "2026-12-29T06:20:00+00:00",
-      "is_new": true
+      "is_new": false
     }
   ],
   "resolved_test_families": [],
